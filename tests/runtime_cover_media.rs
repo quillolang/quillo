@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 /// without a click.
 const FAKE_CAMERA: &str = "--use-fake-device-for-media-stream --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required";
 /// A camera that is never allowed (the fake one, so no real one is touched).
-const NO_PERMISSION: &str = "--use-fake-device-for-media-stream --deny-permission-prompts";
+const NO_PERMISSION: &str = "--use-fake-device-for-media-stream --deny-permission-prompts --autoplay-policy=no-user-gesture-required";
 
 fn chrome() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("QUILLO_CHROME") {
@@ -232,14 +232,9 @@ fn the_program_ends_a_stream_and_refuses_a_sender() {
 /// as USERGUIDE.md says; a page sending one it never named should be
 /// refused, as one `publish` says no to is.
 ///
-/// Ignored: it is not. A channel no handler names may be joined by any page
-/// (src/wt.rs, `answer`: "pages may join it"), and `media:<name>` is such a
-/// channel when no `media.on` names the stream, so the page joins it and
-/// src/wt.rs `frame_from_page` takes its frames: `media.streams()` lists
-/// stream "nobody" with the frames it sent, and any page could send into a
-/// stream that comes from a camera (`media.rtp`) for everyone watching it.
+/// A stream no `media.on` names is refused when a page tries to publish
+/// into it, and never appears in `media.streams()`.
 #[test]
-#[ignore = "bug: a page may send a stream no media.on names (src/wt.rs answer / frame_from_page)"]
 fn a_stream_no_media_on_names_is_refused() {
     let Some(chrome) = browser() else { return };
     let r = run(&chrome, "/page", "media-close.js", FAKE_CAMERA, &[]);
@@ -274,18 +269,7 @@ fn a_source_goes_instead_of_a_camera_the_page_may_not_have() {
 /// A source of a screen's size (1920x1080) is sent, and so is the sound of
 /// one of four channels (mixed down to two), as the guide's
 /// `el.source = js("navigator.mediaDevices.getDisplayMedia")` suggests.
-///
-/// Ignored: neither is. runtime.js `mediaPublisher` encodes every picture
-/// as `avc1.42E01F` (line 3777), level 3.1, whose largest picture is
-/// 1280x720: the encoder fails ("exceeds the maximum coded area (921600)
-/// supported by the AVC level (3.1)"), its error handler (line 3775) only
-/// forgets it, and the sender stays `sending` with no picture going. The
-/// audio encoder is configured for `Math.min(channels, 2)` (line 3820) but
-/// given the four channels: each frame fails ("Input audio buffer is
-/// incompatible with codec parameters"), a new encoder is made for the next,
-/// and no sound goes.
 #[test]
-#[ignore = "bug: runtime.js mediaPublisher sends no picture above 1280x720 (the `getUserMedia` constraints it asks for) and no sound of more than 2 channels (its audio encoder's)"]
 fn a_large_source_and_one_of_four_channels_are_sent() {
     let Some(chrome) = browser() else { return };
     let r = run(&chrome, "/page?large", "media-source.js", NO_PERMISSION, &[]);

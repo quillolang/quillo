@@ -235,14 +235,10 @@ fn navigate_in_a_single_page_app_goes_to_the_spot_again() {
     assert_eq!(r, want);
 }
 
-/// BUG (src/client/runtime.js, navigate, line 5202): on a page that reads
-/// url(), navigate() to another site (here localhost, from 127.0.0.1) calls
-/// history.pushState with the other origin, which the browser refuses: the
-/// page stays, and the handler's error is the browser's "Failed to execute
-/// 'pushState' on 'History' ...". Expected: the other site loaded, as on a
-/// page where nothing reads url(), and as a link to it is followed.
+/// On a page that reads url(), navigate() to another site (here localhost,
+/// from 127.0.0.1) leaves the SPA cleanly instead of calling history.pushState
+/// with the other origin, loading the other site just as on a plain page.
 #[test]
-#[ignore = "bug: navigate() to another origin in a single-page app throws from pushState (runtime.js, `navigate`)"]
 fn navigate_to_another_site_from_a_single_page_app_loads_it() {
     let Some(chrome) = browser() else { return };
     let r = run_page(&chrome, "cover-nav.qwe", "/spa", "cover-nav-away.js", &[]);

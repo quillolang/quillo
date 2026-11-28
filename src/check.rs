@@ -4086,6 +4086,8 @@ struct Checker {
     hint: Option<Vec<T>>,
     /// Warn where a value may be null and null does not work (`--strict-null`).
     strict_null: bool,
+    /// Whether the name being resolved is an HTML/view element tag (`<Div>` vs `Div`).
+    in_tag: bool,
     /// See `Options::references`.
     references: bool,
     /// See `Options::confined`.
@@ -4352,6 +4354,7 @@ impl Checker {
             over_budget: false,
             hint: None,
             strict_null: false,
+            in_tag: false,
             references: true,
             held: false,
             letting: Vec::new(),
@@ -7505,12 +7508,13 @@ impl Checker {
     fn suggest(&self, name: &str) -> String {
         // `<DIV CLASS="a">`, pasted from older HTML, whose tags are any case: a capital starts a
         // view's name here (FEEDBACK36.md, Q-449; branch feedback36-39).
-        const HTML_TAGS: &[&str] = &["a", "abbr", "article", "aside", "b", "body", "br", "button", "caption", "center", "code", "dd", "div", "dl", "dt", "em",
+        const HTML_TAGS: &[&str] = &["a", "abbr", "article", "aside", "audio", "b", "body", "br", "button", "canvas", "caption", "center", "code", "dd", "details", "dialog", "div", "dl", "dt", "em",
             "font", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "i", "iframe", "img", "input", "label", "li", "link",
-            "main", "meta", "nav", "ol", "option", "p", "pre", "script", "section", "select", "small", "span", "strong", "style", "table", "tbody", "td",
-            "textarea", "th", "thead", "title", "tr", "u", "ul"];
+            "main", "meta", "nav", "ol", "option", "p", "pre", "script", "section", "select", "small", "span", "strong", "style", "summary", "svg", "table", "tbody", "td",
+            "textarea", "th", "thead", "title", "tr", "u", "ul", "video"];
         let lower = name.to_ascii_lowercase();
-        if name.len() > 1 && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) && HTML_TAGS.contains(&lower.as_str()) {
+        let tag_caps = self.in_tag || (name.len() > 1 && name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
+        if tag_caps && HTML_TAGS.contains(&lower.as_str()) {
             return format!(" (HTML tags are written in lowercase here, <{}>: a capital letter starts a view's name)", lower);
         }
         // Other languages' names for what Quillo has (FEEDBACK45.md, Q-517; branch feedback40-43).
@@ -15106,7 +15110,9 @@ impl Checker {
             self.error(crate::parser::FRAGMENTS);
             return;
         }
+        let was_tag = std::mem::replace(&mut self.in_tag, true);
         let (t, sig) = self.ident(&el.tag);
+        self.in_tag = was_tag;
         let Some(sig) = sig else {
             if t.bits != 0 && t.bits & FN == 0 {
                 // `let Tag = "h1"` then `<Tag>`: React's dynamic tag (Q-577).

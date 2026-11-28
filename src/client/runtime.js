@@ -5951,11 +5951,13 @@ function mediaPublisher(el) {
   const video = (track) => {
     const set = track.getSettings();
     const w = (set.width || 640) & ~1, h = (set.height || 480) & ~1;
+    // Level 3.1 (1F) tops out at 921,600 px (~720p); use 4.0 (28) up to 1080p and 5.1 (33) above.
+    const px = w * h, lvl = px <= 921600 ? "1F" : px <= 2097152 ? "28" : "33";
     venc = new VideoEncoder({
       output: (chunk) => { st.video++; send(1, chunk.type === "key", Math.round(chunk.timestamp * 0.09), chunk); },
       error: () => { venc = null; },
     });
-    venc.configure({ codec: "avc1.42E01F", width: w, height: h, bitrate: 1500000, framerate: 30, latencyMode: "realtime", avc: { format: "annexb" } });
+    venc.configure({ codec: "avc1.42E0" + lvl, width: w, height: h, bitrate: 1500000, framerate: 30, latencyMode: "realtime", avc: { format: "annexb" } });
     let n = 0;
     const encode = (frame) => {
       // A keyframe every 2 seconds, so a page that starts watching shows a picture soon.
@@ -6000,7 +6002,22 @@ function mediaPublisher(el) {
           });
           aenc.configure({ codec: "opus", sampleRate: value.sampleRate, numberOfChannels: Math.min(value.numberOfChannels, 2), bitrate: 64000 });
         }
-        if (aenc.state === "configured") aenc.encode(value);
+        if (aenc.state === "configured") {
+          if (value.numberOfChannels > 2) {
+            const n = value.numberOfFrames, ch = value.numberOfChannels, scale = 1 / Math.ceil(ch / 2);
+            const out = new Float32Array(n * 2), plane = new Float32Array(n);
+            for (let i = 0; i < ch; i++) {
+              value.copyTo(plane, { planeIndex: i, format: "f32-planar" });
+              const base = (i & 1) * n;
+              for (let j = 0; j < n; j++) out[base + j] += plane[j] * scale;
+            }
+            const mixed = new AudioData({ format: "f32-planar", sampleRate: value.sampleRate, numberOfFrames: n, numberOfChannels: 2, timestamp: value.timestamp, data: out });
+            aenc.encode(mixed);
+            mixed.close();
+          } else {
+            aenc.encode(value);
+          }
+        }
         value.close();
       }
     })().catch(() => {});
@@ -8358,21 +8375,20 @@ function navigate(to, opts, link) {
   if (scriptURL(to)) fail(`\`navigate\` is not given a ${scriptScheme(to)} URL`);
   const o = navOptions(opts);
   const full = withBase(to);
-  // Moves in place: the route's page, as a link's (see `W.inPlace`).
-  if (QW.ip && QW.ipGo) {
-    if (Nav.by) Nav.last = Math.max(Nav.last, Nav.by);
-    QW.ipGo(new URL(full, location.href), o);
-    return null;
-  }
-  // Nothing on the page follows url(): load the page there.
-  if (!Nav.on) {
-    // A run's move, for one begun before it (see `B.navigate`; FEEDBACK61.md, Q-902; branch
-    // feedback61).
-    if (Nav.by) Nav.last = Math.max(Nav.last, Nav.by);
-    location.assign(full);
-    return null;
-  }
   const u = new URL(full, location.href);
+  // Moves in place: the route's page, same-origin only (see `W.inPlace`).
+  if (QW.ip && QW.ipGo && u.origin === location.origin) {
+    if (Nav.by) Nav.last = Math.max(Nav.last, Nav.by);
+    QW.ipGo(u, o);
+    return null;
+  }
+  // Nothing on the page follows url(), or another site: load the page there (`pushState` refuses
+  // cross-origin URLs; see `B.navigate`, FEEDBACK61.md Q-902).
+  if (!Nav.on || u.origin !== location.origin) {
+    if (Nav.by) Nav.last = Math.max(Nav.last, Nav.by);
+    location[o.replace ? "replace" : "assign"](u.href);
+    return null;
+  }
   // A spot on this page: the browser goes there itself, as for a link.
   if (u.hash && u.pathname === location.pathname && u.search === location.search) {
     if (u.hash !== location.hash) location.hash = u.hash;

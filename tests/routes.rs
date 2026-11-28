@@ -1151,3 +1151,34 @@ route GET / = <html><body><Host/></body></html>
     let esm = r.text();
     assert!(esm.starts_with("export default function ($rt)") && esm.contains("Row entry number 29"), "{}", esm);
 }
+
+#[test]
+fn lazy_chunk_routes_do_not_poison_eager_route_bundles() {
+    let items: String = (0..30).map(|i| format!("<li class=\"row-item-{i}\">Row entry number {i}: deferred heavy section content</li>")).collect();
+    let src = format!(
+        r#"component Heavy() {{
+    state count = 0
+    <section id="heavy"><ul>{items}</ul><button id="hbtn" @click={{() => {{ count += 1 }}}}>{{count}}</button></section>
+}}
+component Light() {{
+    state n = 0
+    <button @click={{() => {{ n += 1 }}}}>{{n}}</button>
+}}
+component App() {{
+    let p = url().path
+    <div>{{p == "/heavy" ? <Heavy/> : <Light/>}}</div>
+}}
+route GET /*rest = <html><body><App/></body></html>
+"#
+    );
+    let mut it = app(&src);
+    let other_srcs = scripts_of(&get(&mut it, "/other").text());
+    let other_bundle = get(&mut it, &other_srcs[1]).text();
+    assert!(other_bundle.contains("W.lazy(\"Heavy\""), "{}", other_bundle);
+
+    let heavy_srcs = scripts_of(&get(&mut it, "/heavy").text());
+    let heavy_bundle = get(&mut it, &heavy_srcs[1]).text();
+    assert!(!heavy_bundle.contains("W.lazy(\"Heavy\""), "{}", heavy_bundle);
+    assert!(heavy_bundle.contains("Row entry number 29"), "{}", heavy_bundle);
+    assert_ne!(other_srcs[1], heavy_srcs[1]);
+}

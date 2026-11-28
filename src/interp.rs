@@ -4058,8 +4058,8 @@ impl Interp {
         };
         // With the page states its code reads, the only ones its page carries (FEEDBACK75.md,
         // Q-1058; branch feedback75).
-        let (made, states, chunks) = crate::client::bundle_for_states_with_chunks(self, &sorted, runtime.as_deref()).ok()?;
-        Some(self.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep_with_chunks(key, made, states, chunks))
+        let (made, states, chunks, lazy_key) = crate::client::bundle_for_states_with_chunks(self, &sorted, runtime.as_deref()).ok()?;
+        Some(self.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep_with_chunks(key, made, states, chunks, &lazy_key))
     }
 
     pub fn bundle_by_hash(&self, hash: &str) -> Option<Arc<String>> {

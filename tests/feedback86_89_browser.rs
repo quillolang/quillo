@@ -4391,6 +4391,13 @@ component Box() {
 route GET /*rest = <html><body><Box/></body></html>
 "##;
 
+fn is_rec_request(line: &str) -> bool {
+    line.split("/_quillo/r/f")
+        .nth(1)
+        .and_then(|rest| rest.split(".js").next())
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 #[test]
 fn the_failure_code_loads_once_on_the_first_failure() {
     let Some((v, log)) = in_chrome(
@@ -4410,7 +4417,7 @@ fn the_failure_code_loads_once_on_the_first_failure() {
         return;
     };
     assert_eq!((&v["before"], &v["errs"], &v["p"], &v["q"]), (&serde_json::json!(0), &serde_json::json!(2), &serde_json::json!("hard"), &serde_json::json!("easy")), "{}", v);
-    let rec: Vec<&str> = log.lines().filter(|l| l.contains("/_quillo/r/f")).collect();
+    let rec: Vec<&str> = log.lines().filter(|l| is_rec_request(l)).collect();
     assert_eq!(rec.len(), 1, "{}", log);
 }
 
@@ -4674,7 +4681,7 @@ fn the_failure_code_is_tried_again_when_back_online() {
         return;
     };
     assert_eq!((&v["before"], &v["p"]), (&serde_json::json!(false), &serde_json::json!("hard")), "{}", v);
-    assert!(log.lines().filter(|l| l.contains("/_quillo/r/f")).count() >= 1, "{}", log);
+    assert!(log.lines().filter(|l| is_rec_request(l)).count() >= 1, "{}", log);
 }
 
 /// The failure code's file not found (a page from before the program changed): the page loads

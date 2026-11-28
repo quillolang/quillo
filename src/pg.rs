@@ -73,6 +73,9 @@ pub struct Conn {
     /// In a transaction Quillo began (`batch`), where a statement that fails to prepare would
     /// end it.
     in_tx: bool,
+    /// Closed by the server or failed with a connection/shutdown error, so
+    /// `give_back` drops it even before `client.is_closed()` catches up.
+    broken: bool,
     /// The pool's schema changes, and the count of them its statements were prepared under
     /// (`Pool::schema`).
     schema: (Arc<Schema>, u64),
@@ -359,7 +362,7 @@ fn watch(st: &DbState, config: &postgres::Config, tls: Connector) {
         let r = (|| -> Result<(), String> {
             if c.as_ref().map_or(true, |c| c.client.is_closed()) {
                 let client = config.connect(tls.clone()).map_err(|e| describe(&e))?;
-                c = Some(Conn { client, stmts: HashMap::new(), conflict: None, aside: false, money: None, typed: HashMap::new(), in_tx: false, schema: (Arc::default(), 0), owner: Owner::Nobody, dirty: false });
+                c = Some(Conn { client, stmts: HashMap::new(), conflict: None, aside: false, money: None, typed: HashMap::new(), in_tx: false, broken: false, schema: (Arc::default(), 0), owner: Owner::Nobody, dirty: false });
             }
             let conn = c.as_mut().expect("connected");
             let print = match conn.query(FINGERPRINT, &[], Some(1))?.first() {
@@ -622,7 +625,7 @@ impl Pool {
     fn connect(&self) -> Result<Conn, String> {
         let client = self.config.connect(self.tls.clone()).map_err(|e| describe(&e))?;
         let schema = (self.schema.clone(), self.schema.count.load(Relaxed));
-        Ok(Conn { client, stmts: HashMap::new(), conflict: None, aside: false, money: None, typed: HashMap::new(), in_tx: false, schema, owner: Owner::Nobody, dirty: false })
+        Ok(Conn { client, stmts: HashMap::new(), conflict: None, aside: false, money: None, typed: HashMap::new(), in_tx: false, broken: false, schema, owner: Owner::Nobody, dirty: false })
     }
 
     /// An idle connection or a new one, or None when all `max` are taken.
@@ -722,7 +725,7 @@ impl Pool {
             return;
         }
         let mut g = self.idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if c.client.is_closed() {
+        if c.broken || c.client.is_closed() {
             g.1 -= 1;
         } else {
             g.0.push(c);
@@ -1198,7 +1201,7 @@ impl Conn {
         if let Some(s) = self.stmts.get(sql) {
             return Ok(s.clone());
         }
-        let s = self.client.prepare(sql).map_err(|e| describe(&e))?;
+        let s = self.client.prepare(sql).map_err(|e| self.failed(&e))?;
         if self.stmts.len() >= 256 {
             self.stmts.clear();
         }
@@ -1275,12 +1278,12 @@ impl Conn {
     /// transaction.
     fn probe(&mut self, sql: &str, types: &[Type]) -> Result<Result<postgres::Statement, Option<usize>>, String> {
         if self.in_tx {
-            self.client.batch_execute("savepoint quillo_types").map_err(|e| describe(&e))?;
+            self.client.batch_execute("savepoint quillo_types").map_err(|e| self.failed(&e))?;
         }
         let s = self.client.prepare_typed(sql, types).map_err(|e| refused_at(&e));
         if self.in_tx {
             let back = if s.is_ok() { "release savepoint quillo_types" } else { "rollback to savepoint quillo_types; release savepoint quillo_types" };
-            self.client.batch_execute(back).map_err(|e| describe(&e))?;
+            self.client.batch_execute(back).map_err(|e| self.failed(&e))?;
         }
         Ok(s)
     }
@@ -1302,7 +1305,10 @@ impl Conn {
         let digits = match (has_money(&rows), self.money) {
             (false, _) => 2,
             (true, Some(d)) => d,
-            (true, None) => *self.money.insert(money_digits(self.client.query_one(MONEY_DIGITS, &[]))?),
+            (true, None) => {
+                let d = money_digits(self.client.query_one(MONEY_DIGITS, &[]).map_err(|e| self.failed(&e)))?;
+                *self.money.insert(d)
+            }
         };
         values(&rows, limit, digits)
     }
@@ -1353,6 +1359,9 @@ impl Conn {
     /// run again.
     fn failed(&mut self, e: &postgres::Error) -> String {
         use postgres::error::SqlState;
+        if e.is_closed() || e.as_db_error().is_none() || e.code().is_some_and(|c| c.code().starts_with("57P") || c.code().starts_with("08")) {
+            self.broken = true;
+        }
         if let (Some(c), Some(code)) = (self.conflict.as_mut(), e.code()) {
             if *code == SqlState::T_R_SERIALIZATION_FAILURE || *code == SqlState::T_R_DEADLOCK_DETECTED {
                 *c = true;

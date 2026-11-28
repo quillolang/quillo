@@ -13,6 +13,19 @@ Lean browser client: smaller shaken runtimes, lazy-loaded chunks and DevTools, d
   - Compile simple reactive components directly to static HTML shells plus text/attribute/event slot patchers (`W.slot`, `W.slotText`, `W.slotOn`, `W.slotMis`) without constructing the full `Sig`/`Inst` graph, with SVG/attribute/structural mismatch guards.
   - Compile eligible keyed `{for ... in ...}` lists into single cached `<template>` clones with direct slot patching (`W.klist`) and LIS reconciliation.
 
+### Fixed
+
+- **Checker & project layout (`Q-517`, `Q-1301`)**:
+  - Give capitalized HTML tag hints (`in <Div>`, `<P>`, `<Span>`) directly instead of confusing them with missing components (`src/check.rs`).
+  - Hold `service <prefix>` module splits behind `--split` confirmation alongside `take`, `files`, and `mount` (`src/service.rs`).
+- **Browser runtime & media**:
+  - Treat cross-origin targets in SPA `navigate()` as full browser navigations before in-place navigation checks (`src/client/runtime.js`).
+  - Select appropriate H.264 AVC levels up to 1080p in `mediaPublisher`, downmix >2-channel planar audio to stereo `f32-planar`, and launch Chrome tests with `--autoplay-policy=no-user-gesture-required` (`src/client/runtime.js`).
+- **Database, bundling & test reliability**:
+  - Track fatal connection failures on `pg::Conn` so connections dying right as they return to `Pool::give_back` are dropped instead of re-handed out (`src/pg.rs`).
+  - Key `Bundles::by_set` on lazy chunk sets as well as component sets so lazy routes do not poison eager bundles on other routes (`src/client.rs`, `src/interp.rs`).
+  - Serialize parallel `later` worker tests in `tests/cover_db.rs` and distinguish 17-char recovery runtime hashes from 16-char runtime hashes starting with `f` in `tests/feedback86_89_browser.rs`.
+
 ## 0.8.13 (2026-11-28)
 
 Performance release across the JIT compiler, interpreter hot paths, list/range pipelines,

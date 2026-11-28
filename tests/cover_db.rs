@@ -94,6 +94,10 @@ fn a_name_is_quoted_as_sqlite_and_postgres_quote_it_for_shards() {
 
 // ---- calls made later, in tenants ------------------------------------------------------------
 
+/// Serialize tests touching the process-global in-memory `later` waiting queue (`service::deliver`)
+/// so parallel runs do not drain each other's unnoted calls before `later.status` checks `tries: 0`.
+static LATER_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A program with a database per tenant and service `mail` at an address no one answers at.
 fn later_program(name: &str, extra: &str) -> (PathBuf, Interp) {
     let d = dir(name);
@@ -113,6 +117,7 @@ fn system_rows(d: &Path) -> Vec<(String, i64, i64)> {
 
 #[test]
 fn a_tenants_call_not_made_yet_is_looked_at_again_when_it_is_next_due() {
+    let _turn = LATER_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (d, mut it) = later_program("later-tenant-due", "");
     let id = eval(&mut it, "with_tenant(\"acme\", () => mail.later.send(1))");
     assert!(id.starts_with('"') && id.len() == 26, "{}", id);
@@ -135,6 +140,7 @@ fn a_tenants_call_not_made_yet_is_looked_at_again_when_it_is_next_due() {
 
 #[test]
 fn a_tenant_with_nothing_waiting_is_let_go_after_an_hour_and_one_that_cannot_say_is_asked_in_a_minute() {
+    let _turn = LATER_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let (d, mut it) = later_program("later-tenant-seen", "");
     // The system database made by a first call, then notes of tenants that have nothing waiting.
     eval(&mut it, "with_tenant(\"acme\", () => mail.later.send(1))");
@@ -157,6 +163,7 @@ fn a_tenant_with_nothing_waiting_is_let_go_after_an_hour_and_one_that_cannot_say
 
 #[test]
 fn a_call_whose_tenant_cannot_be_noted_waits_in_memory() {
+    let _turn = LATER_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let d = dir("later-tenant-unnoted");
     std::fs::write(d.join("mail.qwe"), "server fn send(x) = x\n").unwrap();
     // A system database whose table of tenants is not Quillo's: nothing can be noted in it.
@@ -176,6 +183,7 @@ fn a_call_whose_tenant_cannot_be_noted_waits_in_memory() {
 
 #[test]
 fn a_tenants_call_is_noted_in_a_system_database_on_mariadb() {
+    let _turn = LATER_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let Some(m) = support::mariadb("cover-db-later") else { return };
     let (_d, mut it) = later_program("later-tenant-maria", &format!("db.system({0:?})\nlet sys = db.connect({0:?})", m.url("cover_sys")));
     eval(&mut it, "with_tenant(\"acme\", () => mail.later.send(1))");

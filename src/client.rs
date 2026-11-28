@@ -554,14 +554,14 @@ pub fn bundle_for(it: &Interp, roots: &[String], rt: Option<&RuntimeFile>) -> Re
 
 /// `bundle_for`, and the page states its code reads (see `Compiler::states`; FEEDBACK75.md, Q-1058).
 pub fn bundle_for_states(it: &Interp, roots: &[String], rt: Option<&RuntimeFile>) -> Result<(PageBundle, Arc<Vec<String>>), QuilloError> {
-    bundle_for_states_with_chunks(it, roots, rt).map(|(b, s, _)| (b, s))
+    bundle_for_states_with_chunks(it, roots, rt).map(|(b, s, _, _)| (b, s))
 }
 
 pub(crate) fn bundle_for_states_with_chunks(
     it: &Interp,
     roots: &[String],
     rt: Option<&RuntimeFile>,
-) -> Result<(PageBundle, Arc<Vec<String>>, Vec<(String, Arc<String>)>), QuilloError> {
+) -> Result<(PageBundle, Arc<Vec<String>>, Vec<(String, Arc<String>)>, String), QuilloError> {
     let mut c = compiled(it, Some(roots))?;
     let set = components_of(it, &c.0);
     let mut sorted_roots = roots.to_vec();
@@ -591,6 +591,13 @@ pub(crate) fn bundle_for_states_with_chunks(
         c = compiled_with(it, Some(&set), &lazy_map)?;
     }
     let (full, boots) = c;
+    let lazy_key = if lazy_map.is_empty() {
+        String::new()
+    } else {
+        let mut names: Vec<&str> = lazy_map.keys().map(String::as_str).collect();
+        names.sort();
+        names.join(",")
+    };
     // Keep `<head>` styles, libs, hints, translation keys and page states from the full set even when
     // deferred subcomponents load lazily in chunks.
     let (meta_c, _) = if lazy_map.is_empty() { (full, boots) } else {
@@ -602,10 +609,10 @@ pub(crate) fn bundle_for_states_with_chunks(
         let states = Arc::new(m.0.states.clone());
         if let Some(rt) = rt {
             if let Some(js) = rt.wrap(&program_text(it, &full, boots, false)) {
-                return Ok((PageBundle { js, set, split: true, styles, libs, hints, t_keys }, states, chunks));
+                return Ok((PageBundle { js, set, split: true, styles, libs, hints, t_keys }, states, chunks, lazy_key));
             }
         }
-        return Ok((PageBundle { js: assemble("(function () {", &program_text(it, &full, boots, true), "})();"), set, split: false, styles, libs, hints, t_keys }, states, Vec::new()));
+        return Ok((PageBundle { js: assemble("(function () {", &program_text(it, &full, boots, true), "})();"), set, split: false, styles, libs, hints, t_keys }, states, Vec::new(), String::new()));
     };
     let (c, boots) = (meta_c, boots);
     let styles = styles_of(it, &c);
@@ -614,14 +621,14 @@ pub(crate) fn bundle_for_states_with_chunks(
     let t_keys = c.t_keys.clone().map(Arc::new);
     let states = Arc::new(c.states.clone());
     if c.dev {
-        return Ok((PageBundle { js: dev::bundle(it, &c, boots), set, split: false, styles, libs, hints, t_keys }, states, Vec::new()));
+        return Ok((PageBundle { js: dev::bundle(it, &c, boots), set, split: false, styles, libs, hints, t_keys }, states, Vec::new(), String::new()));
     }
     if let Some(rt) = rt {
         if let Some(js) = rt.wrap(&program_text(it, &c, boots, false)) {
-            return Ok((PageBundle { js, set, split: true, styles, libs, hints, t_keys }, states, chunks));
+            return Ok((PageBundle { js, set, split: true, styles, libs, hints, t_keys }, states, chunks, lazy_key));
         }
     }
-    Ok((PageBundle { js: assemble("(function () {", &program_text(it, &c, boots, true), "})();"), set, split: false, styles, libs, hints, t_keys }, states, Vec::new()))
+    Ok((PageBundle { js: assemble("(function () {", &program_text(it, &c, boots, true), "})();"), set, split: false, styles, libs, hints, t_keys }, states, Vec::new(), String::new()))
 }
 
 pub struct PageBundle {
@@ -948,10 +955,10 @@ impl Bundles {
 
     /// `keep`, with the page states the bundle's code reads (FEEDBACK75.md, Q-1058).
     pub fn keep_with(&mut self, roots: String, b: PageBundle, states: Arc<Vec<String>>) -> PageRef {
-        self.keep_with_chunks(roots, b, states, Vec::new())
+        self.keep_with_chunks(roots, b, states, Vec::new(), "")
     }
 
-    pub(crate) fn keep_with_chunks(&mut self, roots: String, b: PageBundle, states: Arc<Vec<String>>, chunks: Vec<(String, Arc<String>)>) -> PageRef {
+    pub(crate) fn keep_with_chunks(&mut self, roots: String, b: PageBundle, states: Arc<Vec<String>>, chunks: Vec<(String, Arc<String>)>, lazy_key: &str) -> PageRef {
         if !chunks.is_empty() {
             if self.chunks.len() > 4 * KEPT {
                 self.chunks.clear();
@@ -960,7 +967,13 @@ impl Bundles {
                 self.chunks.insert(h, js);
             }
         }
-        let set = b.set.join(",");
+        // Key by both reachable component set and deferred chunk names so a route rendering a heavy
+        // component eagerly never reuses a cached bundle from another route that split it into W.lazy.
+        let mut set = b.set.join(",");
+        if !lazy_key.is_empty() {
+            set.push_str(";lazy=");
+            set.push_str(lazy_key);
+        }
         self.tick += 1;
         if self.by_roots.len() > 4 * KEPT {
             self.by_roots.clear();

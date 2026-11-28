@@ -554,6 +554,13 @@ fn pick(urls: &[String], tried: &[String], o: &Opts) -> Option<String> {
 /// The statements of a program and the files it `use`s. Every file's paths count from
 /// `base`, the program's folder (FEEDBACK19.md, Q-154; branch feedback19-fixes).
 fn statements(path: &Path, base: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<Stmt>) -> Result<(), String> {
+    let mut from = Vec::new();
+    statements_from(path, base, seen, &mut from)?;
+    out.extend(from.into_iter().map(|(_, s)| s));
+    Ok(())
+}
+
+fn statements_from(path: &Path, base: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<(PathBuf, Stmt)>) -> Result<(), String> {
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     if !seen.insert(key) {
         return Ok(());
@@ -577,7 +584,7 @@ fn statements(path: &Path, base: &Path, seen: &mut HashSet<PathBuf>, out: &mut V
     for s in stmts {
         if let Stmt::Use(file, _, _, options) = &s {
             if crate::ast::is_script(file) {
-                out.push(s);
+                out.push((path.to_path_buf(), s));
                 continue;
             }
             // A path written without its extension is the file there; one written with it is
@@ -586,12 +593,12 @@ fn statements(path: &Path, base: &Path, seen: &mut HashSet<PathBuf>, out: &mut V
             // (FEEDBACK55.md, Q-819; branch feedback55).
             let used = crate::modules::resolve_use(base, path, file, options.implied);
             if crate::native::is_rust(&used) {
-                out.push(s);
+                out.push((path.to_path_buf(), s));
                 continue;
             }
-            statements(&base.join(used), base, seen, out)?;
+            statements_from(&base.join(used), base, seen, out)?;
         }
-        out.push(s);
+        out.push((path.to_path_buf(), s));
     }
     Ok(())
 }
@@ -731,15 +738,19 @@ pub fn declared(path: &Path) -> Result<Vec<(String, Option<String>, PathBuf)>, S
             continue;
         }
         let mut stmts = Vec::new();
-        statements(&p, p.parent().unwrap_or(Path::new(".")), &mut HashSet::new(), &mut stmts)?;
+        statements_from(&p, p.parent().unwrap_or(Path::new(".")), &mut HashSet::new(), &mut stmts)?;
         let dir = p.parent().unwrap_or(Path::new(".")).to_path_buf();
-        for s in stmts {
+        for (decl_file, s) in stmts {
             if let Stmt::Service(name, prefix, file, _, _, mcp) = s {
                 // `service mcp crm = "https://..."` is no Quillo service to start (FEEDBACK56.md,
                 // Q-853; branch feedback56).
                 if mcp && prefix.is_none() {
                     continue;
                 }
+                // Under `quillo.confirmed`, a taken file's `service /x` is not served at /x unless
+                // confirmed (`route_ok`), so `--split` does not pass `--base /x` or claim "served
+                // under /x" while still starting it for its calls (FEEDBACK83.md, Q-1301).
+                let prefix = prefix.filter(|pre| !crate::confirm::held() || crate::confirm::route_ok(Some(&decl_file.to_string_lossy()), &format!("service {}", pre)));
                 let full = dir.join(&file);
                 match found.iter_mut().find(|(n, _, _)| *n == name) {
                     Some((_, pre, _)) => {

@@ -318,7 +318,6 @@ fn a_connection_that_died_is_replaced() {
 }
 
 #[test]
-#[ignore = "finding: a connection given back right after the server ended it is kept, so the next caller gets a reset (seen on Linux; `is_closed` is set a moment later)"]
 fn a_connection_given_back_as_it_dies_is_not_handed_out_again() {
     let Some(pg) = server("died-race") else { return };
     let pool = quillo::pg::Pool::open(&format!("{}?pool_size=1", pg.url)).unwrap();

@@ -309,6 +309,9 @@ fn suggestions_are_steady_and_near() {
         ("print(math.sqr(4))\n", "(did you mean `math.sqrt`?)"),
         ("let s = \"a\"\nprint(s.toUpperCase())\n", "(did you mean `upper`?)"),
         ("let xs = [1]\nprint(xs.lenght)\n", "`len(x)` is how many it holds"),
+        ("route GET / = <Div>x</Div>\n", "(HTML tags are written in lowercase here, <div>: a capital letter starts a view's name)"),
+        ("route GET / = <P>x</P>\n", "(HTML tags are written in lowercase here, <p>: a capital letter starts a view's name)"),
+        ("component C() {\n  <Span>x</Span>\n}\nroute GET / = <html><body><C/></body></html>\n", "(HTML tags are written in lowercase here, <span>: a capital letter starts a view's name)"),
     ] {
         for _ in 0..20 {
             let d = diags(src);

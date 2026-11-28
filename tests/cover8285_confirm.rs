@@ -2273,13 +2273,16 @@ fn a_taken_files_mount_and_service_lines_are_held_to_the_list() {
     for (line, route) in [(1, "mount /x"), (2, "mount /admin"), (3, "service /y"), (5, "service /m")] {
         assert!(out.contains(&format!("kit/k.qwe:{}: error: adds a route {}: not confirmed for this file", line, route)), "{}", out);
     }
-    for opts in [&[][..], &["--no-check"][..]] {
+    for opts in [&[][..], &["--no-check"][..], &["--no-check", "--split"][..]] {
         let (g, port, log) = serve(&d, opts);
         let got = pages(port);
         assert_eq!(got[3..], ["admin", "1 2"], "{:?}: {}", opts, read(&log));
         assert!(got[..3].iter().all(|b| b == "not found\n"), "{:?}: {:?}", opts, got);
         assert!(log_has(&log, "quillo: kit/k.qwe: mount /x is not mounted: it is not confirmed for this file", 30), "{}", read(&log));
         assert!(log_has(&log, "quillo: kit/k.qwe: service /y is not served at /y (its calls are made as before): it is not confirmed", 30), "{}", read(&log));
+        if opts.contains(&"--split") {
+            assert!(!read(&log).contains("served under /y") && !read(&log).contains("served under /m"), "{}", read(&log));
+        }
         drop(g);
     }
     // Confirmed: each is the developer's, and served.
