@@ -2621,7 +2621,12 @@ pub fn serve_http(it: &mut Interp, req: &crate::server::HttpRequest, path: &str)
             return r;
         }
     }
-    if crate::server::essence(header(req, "content-type").unwrap_or("")) != "application/json" {
+    let mut ctypes = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    let ctype_ok = match (ctypes.next(), ctypes.next()) {
+        (Some((_, v)), None) => crate::server::essence(v) == "application/json",
+        _ => false,
+    };
+    if !ctype_ok {
         return plain(415, "send the message as JSON (content-type: application/json)\n");
     }
     // The request a tool runs in: its session, tenant and `request` come from it.
@@ -2721,11 +2726,6 @@ fn json_answer(status: u16, j: J) -> crate::server::HttpResponse {
     }
 }
 
-/// A request header's value, the first of its name (names in any case, RFC 9110).
-fn header<'a>(req: &'a crate::server::HttpRequest, name: &str) -> Option<&'a str> {
-    req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-}
-
 /// A mirrored header's value: missing, held twice with two values (a proxy could route by one and
 /// the door read the other), or holding what no header may, it is a mismatch.
 fn given<'a>(req: &'a crate::server::HttpRequest, name: &str) -> Result<&'a str, Fault> {
@@ -2816,6 +2816,16 @@ fn caller(it: &mut Interp, req: &crate::server::HttpRequest) -> Result<Caller, c
     }
     match crate::session::signed_in(it) {
         Some((data, owner)) => {
+            if owner.starts_with("id ") {
+                match session_ended(it, &owner) {
+                    Ok(true) => return Err(unauthorized(true)),
+                    Ok(false) => {}
+                    Err(why) => {
+                        crate::httpd::error_line(&format!("the MCP door cannot check ended sessions: {}", why));
+                        return Err(crate::server::plain(503, "the MCP door cannot check tokens now\n"));
+                    }
+                }
+            }
             // The limit counts by the user, as a token's does: a new sign-in is no new minute
             // (C.4, found in review).
             let key = match user_of(&data) {
@@ -2864,6 +2874,8 @@ const TOKEN_PURPOSE: &str = "quillo mcp token";
 /// What a token's row is sealed for.
 const ROW_PURPOSE: &str = "quillo mcp token row";
 const TOKENS: &str = "_quillo_mcp_tokens";
+const ENDED_SESSIONS: &str = "_quillo_mcp_ended";
+const ENDED_PURPOSE: &str = "quillo mcp ended session";
 /// How long a token is good unless `max_age` or the session's own says: a session's 30 days.
 const TOKEN_AGE: u64 = 30 * 86_400;
 const TOKEN_COLUMNS: &str = "select hash, id, owner, place, who, session, made, expires, seal from _quillo_mcp_tokens";
@@ -3127,6 +3139,119 @@ pub(crate) fn end_tokens(it: &mut Interp, sessions: &[(String, Option<Value>)]) 
         take_away(it, &Whose::Made { owner: owner.clone(), user }, &place, None)?;
     }
     Ok(())
+}
+
+static ENDED_IN_MEMORY: std::sync::Mutex<Option<HashMap<String, i64>>> = std::sync::Mutex::new(None);
+
+fn ended_seal(owner: &str, place: &str, expires: i64) -> String {
+    crate::session::digest(ENDED_PURPOSE, &format!("{}\0{}\0{}", owner, place, expires))
+}
+
+fn remember_ended_in_memory(place: &str, ids: &[&str], now: i64, expires: i64) {
+    let mut guard = ENDED_IN_MEMORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.retain(|_, exp| *exp > now);
+    for owner in ids {
+        if map.len() >= MEMORY_IN_ALL {
+            break;
+        }
+        map.insert(format!("{}\0{}", place, owner), expires);
+    }
+}
+
+fn ended_in_memory(place: &str, owner: &str, now: i64) -> bool {
+    let mut guard = ENDED_IN_MEMORY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.get(&format!("{}\0{}", place, owner)).is_some_and(|exp| *exp > now)
+}
+
+fn record_ended_on_db(it: &mut Interp, on: Option<usize>, place: &str, ids: &[&str], now: i64, expires: i64) -> Result<(), String> {
+    if !crate::db::own_table_there(it, on, ENDED_SESSIONS)? {
+        let mysql = crate::db::kind_on(it, on);
+        let ddl = format!(
+            "create table if not exists _quillo_mcp_ended (owner varchar(128) primary key, place text not null, expires bigint not null, seal varchar(64) not null){}",
+            if mysql { " character set utf8mb4 collate utf8mb4_bin" } else { "" }
+        );
+        crate::db::own_table_make(it, on, ENDED_SESSIONS, &ddl)?;
+    }
+    sql(it, on, false, vec![Value::str("delete from _quillo_mcp_ended where expires <= ?"), Value::Int(now)])?;
+    for owner in ids {
+        let seal = ended_seal(owner, place, expires);
+        sql(it, on, false, vec![Value::str("delete from _quillo_mcp_ended where owner = ?"), Value::str(owner)])?;
+        sql(
+            it,
+            on,
+            false,
+            vec![
+                Value::str("insert into _quillo_mcp_ended (owner, place, expires, seal) values (?, ?, ?, ?)"),
+                Value::str(owner),
+                Value::str(place),
+                Value::Int(expires),
+                Value::str(&seal),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Records hidden session IDs ended by `end_session()` so copied cookies cannot reopen `/_quillo/mcp` (`F96-2`).
+/// Falls back to bounded in-memory tracking when the database is missing, read-only, or cannot create tables.
+pub(crate) fn record_ended_sessions(it: &mut Interp, owners: &[String]) -> Result<(), String> {
+    let ids: Vec<&str> = owners.iter().map(String::as_str).filter(|o| o.starts_with("id ")).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let place = crate::session::place(it);
+    let now = now_ms();
+    let expires = now + (TOKEN_AGE as i64) * 1000;
+    let on = match crate::db::system_store(it, false) {
+        Ok(crate::db::OwnStore::On(on)) => Some(on),
+        Ok(crate::db::OwnStore::Nowhere | crate::db::OwnStore::NotYet) | Err(_) => None,
+    };
+    if let Some(on) = on {
+        if record_ended_on_db(it, on, &place, &ids, now, expires).is_ok() {
+            return Ok(());
+        }
+    }
+    remember_ended_in_memory(&place, &ids, now, expires);
+    Ok(())
+}
+
+fn session_ended(it: &mut Interp, owner: &str) -> Result<bool, String> {
+    let place = crate::session::place(it);
+    let now = now_ms();
+    if ended_in_memory(&place, owner, now) {
+        return Ok(true);
+    }
+    match crate::db::system_store(it, false)? {
+        crate::db::OwnStore::Nowhere | crate::db::OwnStore::NotYet => Ok(false),
+        crate::db::OwnStore::On(on) => {
+            if !crate::db::own_table_there(it, on, ENDED_SESSIONS)? {
+                return Ok(false);
+            }
+            let res = sql(
+                it,
+                on,
+                true,
+                vec![Value::str("select expires, seal from _quillo_mcp_ended where owner = ? and place = ?"), Value::str(owner), Value::str(&place)],
+            )?;
+            let Value::List(list) = res else { return Ok(false) };
+            for row in list.iter() {
+                let Value::Map(m) = row else { continue };
+                let expires = match m.get("expires") {
+                    Some(Value::Int(n)) => *n,
+                    Some(v) => v.display().parse().unwrap_or(0),
+                    None => 0,
+                };
+                let seal = m.get("seal").map(Value::display).unwrap_or_default();
+                let want = ended_seal(owner, &place, expires);
+                if expires > now && crate::crypto::same(want.as_bytes(), seal.as_bytes()) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// The caller a token names, the session it stands for made the call's; None when it is no

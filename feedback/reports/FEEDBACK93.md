@@ -476,9 +476,9 @@ which names are refused. HTTP/1.1 ignores trailers even when the client sends
   `http://` and `"h2c"` on `https://` are clear errors; `public_only` holds on each;
   redirects and streams work over h2c and HTTP/2.
 
-## Status (0.8.17)
+## Status (0.8.17 / 0.8.18)
 
-Assigned `Q-1430`–`Q-1439` in `feedback/INDEX.md`. All code and doc findings (`F93-1`–`F93-18`, except optional HTTP-to-HTTPS redirect listener / default HSTS in `F93-15` and `PING` rate-limit note `F93-19`) resolved in `0.8.17` and verified in `tests/feedback93_95.rs`.
+Assigned `Q-1430`–`Q-1439` in `feedback/INDEX.md`. All code and doc findings (`F93-1`–`F93-18`, except optional HTTP-to-HTTPS redirect listener / default HSTS in `F93-15` and `PING` rate-limit note `F93-19`) resolved and verified in `tests/feedback93_95.rs` (`F93-4` HTTP/3 `stop_stream(H3_INTERNAL_ERROR)` completed in `0.8.18`).
 
 ## Not tested
 

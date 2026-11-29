@@ -11718,7 +11718,7 @@ route GET /alive = "yes"
     // A server fn's arguments: the list of them is a level.
     assert!(matches!(post("/_quillo/rpc/works", &format!("[{}]", list(127))), (200, t) if t.starts_with("{\"ok\":[255,")));
     assert!(matches!(post("/_quillo/rpc/pworks", &format!("[{}]", map(127))), (200, t) if t.starts_with("{\"ok\":[763,")));
-    assert_eq!(post("/_quillo/rpc/works", &format!("[{}]", list(128))), (400, r#"{"error":"the arguments' JSON it nests more than 128 deep"}"#.to_string()));
+    assert_eq!(post("/_quillo/rpc/works", &format!("[{}]", list(128))), (400, r#"{"error":"the arguments' JSON nests more than 128 deep"}"#.to_string()));
     // The session is kept as `{"e": ..., "d": {"deep": ...}}`: two levels around what is set.
     let set = support::send(port, "POST", "/sess", &json, &list(126));
     assert_eq!((set.status, set.body.as_str()), (200, "set"));

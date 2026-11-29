@@ -19,8 +19,8 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.17, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
-Features marked *(since 0.8.17)* are built and not released yet: they come in the next
+This guide is for Quillo 0.8.18, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+Features marked *(since 0.8.18)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
 https://github.com/quillolang/quillo/blob/v0.6.0/USERGUIDE.md.
@@ -3357,6 +3357,9 @@ grows on each. A note added from anywhere else (another tab, another visitor, a
   topic under it (`room:7`, `room:lobby`), and `publish("db:*")` every table's. So a
   topic built from a visitor's text must not end in `:*`: write `` `room:${id}` `` with
   an `id` the program checked (an int), not one taken as it came.
+- Topic keys stay the same across visitors and restarts so cached pages keep updating, so
+  whether and when a topic changes is not secret from anyone who once loaded that page:
+  keep emails, tokens and other private text out of topic names.
 - A loader that gives an error value makes the state that error value, sent whole. A load
   that fails leaves the page's state as it was, and the console says so once
   (FEEDBACK61.md, Q-899):
@@ -5165,7 +5168,7 @@ check that an upload is an image at all, eight files at a time. A PNG's colour p
 (`iCCP`), which is compressed, is read up to 4 MiB once inflated; a larger one is an error
 value (`the PNG's colour profile (iCCP) is larger than the 4 MiB read`), for `image.info`
 and `image.convert` alike *(since 0.8.9: a 146 KB PNG made `image.info` take 264 MiB)*.
-Decoding is limited to 12,000 pixels a side
+Decoding is limited to 12,000 pixels a side (and `image.convert` to 40 megapixels)
 and 512 MiB, so a small file claiming to be enormous is refused before anything is
 allocated; both run off the event loop. At most four conversions run at once (fewer on
 a machine with fewer cores), so many uploads together cannot each take 512 MiB; the rest
@@ -5290,11 +5293,12 @@ fn touch() {
   `set_session({ ...s, cart: (s.cart ?? []) + [item] })`, kept one item. Keep what must
   not be lost (a cart, a draft) in a table, keyed by an id in the session.
 - `end_session()` removes the cookie from the browser, ends the session's MCP tokens
+  and stops that cookie from opening `/_quillo/mcp`
   (see [Tools for AI clients](#tools-for-ai-clients)), and stops the notifications turned
   on in it (see [Notifications](#notifications)); with routes tagged `offline`, the pages
   kept for it go from the device (see [Pages that work offline](#pages-that-work-offline)).
-  But a copy of the cookie someone kept stays
-  valid until it expires. To end sessions on the server (log out everywhere, a stolen
+  For routes, a copy of the cookie someone kept stays
+  valid until it expires: to end sessions on routes too (log out everywhere, a stolen
   laptop), keep an id in the session and check it against the database.
 - The session cookie is `__Host-quillo_session` when it is `Secure` and for the whole
   site (as in production): browsers take a cookie with that prefix only from the very
@@ -5890,7 +5894,8 @@ commits: the work and its answer are kept together, or neither is.
   for another function, and never answers it from its record. Calls inside `parallel`'s
   functions get ids of their own and are not chained. A retry after a restart sends the same
   ids only with `QUILLO_SECRET` (or the services' secret) set; without one, ids last as long as
-  the process. The same signed call sent again is refused (409). Stripping `x-quillo-root` or
+  the process. The same signed call sent again returns its remembered answer without running
+  again; a call past the time window or with anything changed is refused (401). Stripping `x-quillo-root` or
   replaying a signed answer takes someone on the path between the programs: use TLS between
   them. Upgrade services before
   their callers: a 0.8.11 service remembers an error value it gave for 11 minutes, which a
@@ -7910,7 +7915,7 @@ What each does at its edges, where the answer is not what another language would
 | `read_file(path)` | text: bytes that are not UTF-8 are replaced; a missing file is an error value |
 | `write_file(path, v)` | `v` as text, folders made, the file replaced; `null` or an error value |
 | `escape(s)` | `& < > " '` as entities |
-| `json.parse(s)` | an error value for bad JSON, for a number past a float (`1e400`) and for half of a character (a lone `\ud83d`), on both sides; an int past 64 bits becomes a float; a key given twice keeps the last value; keys in the order written, on both sides; at most 128 levels deep, on both sides, past which it is `invalid JSON: it nests more than 128 deep` (`request.json` and an `http` answer's `json` are `null`, a stream's line is its text, and a database's JSON cell is that error); every other reader of JSON (sessions, channels, a `server fn`'s arguments, a service's body) takes the same depth |
+| `json.parse(s)` | an error value for bad JSON, for a number past a float (`1e400`) and for half of a character (a lone `\ud83d`), on both sides; an int past 64 bits becomes a float; a key given twice keeps the last value; keys in the order written, on both sides; at most 128 levels deep (`invalid JSON: it nests more than 128 deep`) and 1,000,000 container items (or one for each 8 bytes past 8 MB, `too many values: more values than JSON of its length may have`; `request.json` and an `http` answer's `json` are `null`, `/_quillo/rpc/` answers 400, a stream's line is its text, and a database's JSON cell is that error); every other reader of JSON (sessions, channels, a `server fn`'s arguments, a service's body) takes the same limits |
 | `json.stringify(v, pretty)` | indented by two spaces when `pretty` is true; a whole float as `2.0` (`-0.0` too), so it reads back as a float, and an exponent where JavaScript writes one (`1e+21`, `1e-7`), on both sides; markup as its HTML; a decimal as a string, NaN and infinities as `null`, an error value as `{"error": ...}`; a function is an error value naming where it is (`` json.stringify: `a.f` is a function, which cannot be written as JSON ``), where it was written as text; JSON past 256 MiB, or nested more than 10,000 deep, is an error value, counted before it is made, as lists that hold one part twice can double at each step *(since 0.7)*, in a `parallel` call's function too, on its smaller stack *(since 0.8.8: 20,000 deep there stopped the server)*; a route's answer the same, a 500 with the reason in the log |
 
 What is not in the standard library, and what to do instead:

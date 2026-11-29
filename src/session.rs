@@ -846,6 +846,12 @@ fn ended(it: &mut Interp, line: u32) -> R {
             return fail(line, format!("`end_session`: the session's MCP tokens could not be ended, so it was not: {}", why));
         }
     }
+    if it.mcp.is_some() {
+        let ended_ids: Vec<String> = sessions.iter().map(|(o, _)| o.clone()).collect();
+        if let Err(why) = crate::mcp::record_ended_sessions(it, &ended_ids) {
+            return fail(line, format!("`end_session`: the session could not be ended at the MCP door: {}", why));
+        }
+    }
     // Its notifications stop coming to this device, as its tokens end (FEEDBACK67.md, B.3; branch
     // pwa): a sign-out that could not unbind them fails, rather than leave the next person on the
     // device someone else's.

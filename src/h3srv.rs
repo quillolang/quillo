@@ -358,6 +358,10 @@ mod imp {
         }
 
         fn reset(&mut self, reset_code: u64) {
+            self.writing = None;
+            self.buf.clear();
+            self.small_len = 0;
+            self.pos = 0;
             let _ = self.stream.reset(quinn::VarInt::from_u64(reset_code).unwrap_or(quinn::VarInt::MAX));
         }
 
@@ -682,19 +686,29 @@ mod imp {
             },
         )
         .await;
-        if let Some(DirectResult::Complete {
-            mut stream,
-            msg: OutMsg::Complete { status, headers, body, trailers },
-        }) = direct
-        {
-            let Some(h3_resp) = build_h3_response(status, headers) else {
-                let _ = send_simple(&mut stream, 500, "invalid headers\n").await;
-                return;
-            };
-            let use_cork = body.len() < 16 * 1024;
-            if use_cork {
-                let _ = tokio::task::unconstrained(async {
-                    let _cork = H3CorkGuard::enter();
+        match direct {
+            Some(DirectResult::Complete { mut stream, msg: OutMsg::Complete { status, headers, body, trailers } }) => {
+                let Some(h3_resp) = build_h3_response(status, headers) else {
+                    let _ = send_simple(&mut stream, 500, "invalid headers\n").await;
+                    return;
+                };
+                let use_cork = body.len() < 16 * 1024;
+                if use_cork {
+                    let _ = tokio::task::unconstrained(async {
+                        let _cork = H3CorkGuard::enter();
+                        if stream.send_response(h3_resp).await.is_err() {
+                            return;
+                        }
+                        if !body.is_empty() && stream.send_data(body).await.is_err() {
+                            return;
+                        }
+                        if !trailers.is_empty() && stream.send_trailers(to_trailer_map(trailers)).await.is_err() {
+                            return;
+                        }
+                        let _ = stream.finish().await;
+                    })
+                    .await;
+                } else {
                     if stream.send_response(h3_resp).await.is_err() {
                         return;
                     }
@@ -705,20 +719,15 @@ mod imp {
                         return;
                     }
                     let _ = stream.finish().await;
-                })
-                .await;
-            } else {
-                if stream.send_response(h3_resp).await.is_err() {
-                    return;
                 }
-                if !body.is_empty() && stream.send_data(body).await.is_err() {
-                    return;
-                }
-                if !trailers.is_empty() && stream.send_trailers(to_trailer_map(trailers)).await.is_err() {
-                    return;
-                }
-                let _ = stream.finish().await;
             }
+            Some(DirectResult::Complete { mut stream, msg: OutMsg::Abort }) => {
+                stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+            }
+            Some(DirectResult::Complete { mut stream, .. }) => {
+                let _ = send_simple(&mut stream, 500, "internal error\n").await;
+            }
+            Some(DirectResult::Streamed) | None => {}
         }
     }
 
@@ -804,6 +813,10 @@ mod imp {
                     }
                 }
                 if queued_aborted {
+                    if !queued_buf.is_empty() && tokio::task::unconstrained(stream.send_response(h3_resp)).await.is_ok() {
+                        let _ = tokio::task::unconstrained(stream.send_data(Bytes::from(queued_buf))).await;
+                    }
+                    stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                     return;
                 }
                 if queued_done {
@@ -832,6 +845,7 @@ mod imp {
                 while let Some(msg) = rx.recv().await {
                     match msg {
                         OutMsg::Abort => {
+                            stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                             return;
                         }
                         OutMsg::Data(bytes) => {
@@ -863,6 +877,10 @@ mod imp {
                                 }
                             }
                             if aborted {
+                                if !buf.is_empty() {
+                                    let _ = tokio::task::unconstrained(stream.send_data(Bytes::from(buf))).await;
+                                }
+                                stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                                 return;
                             }
                             if !buf.is_empty() && tokio::task::unconstrained(stream.send_data(Bytes::from(buf))).await.is_err() {
@@ -893,7 +911,9 @@ mod imp {
                 }
                 let _ = tokio::task::unconstrained(stream.finish()).await;
             }
-            Some(OutMsg::Abort) => {}
+            Some(OutMsg::Abort) => {
+                stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+            }
             _ => {
                 let _ = send_simple(stream, 500, "internal error\n").await;
             }

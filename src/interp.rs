@@ -1224,22 +1224,53 @@ pub fn data_url(url: &str) -> bool {
     url_scheme_of(url) == Some("data:")
 }
 
-/// Navigational/active attributes where `data:` URLs are blocked alongside script URLs (`F94-6`).
+/// Whether `url` uses a `blob:` scheme (ignoring leading whitespace and ASCII control chars).
+pub fn blob_url(url: &str) -> bool {
+    url_scheme_of(url) == Some("blob:")
+}
+
+/// Navigational/active attributes where `data:` (and for `<script src>`, `blob:`) URLs are blocked alongside script URLs (`F94-6`, `F97-3`).
 pub fn unsafe_attr_url(tag: &str, name: &str, url: &str) -> bool {
     if script_url(url) {
         return true;
     }
+    let k = name.to_ascii_lowercase();
+    let t = tag.to_ascii_lowercase();
+    if blob_url(url) && k == "src" && t == "script" {
+        return true;
+    }
     if data_url(url) {
-        let k = name.to_ascii_lowercase();
-        let t = tag.to_ascii_lowercase();
         return matches!(k.as_str(), "href" | "action" | "formaction" | "xlink:href")
-            || (k == "src" && matches!(t.as_str(), "iframe" | "embed"))
+            || (k == "src" && matches!(t.as_str(), "iframe" | "embed" | "script"))
             || (k == "data" && t == "object");
     }
     false
 }
 
-/// Scans the leading scheme of `url` for `javascript:`, `vbscript:`, or `data:`.
+/// Extracts and validates the redirect target in an HTTP `refresh` header or `<meta http-equiv="refresh" content>` (`F97-6`).
+pub(crate) fn unsafe_refresh_scheme(v: &str) -> Option<&'static str> {
+    let (_, rest) = v.split_once([';', ','])?;
+    let rest = rest.trim_start();
+    let tail = rest.get(..3).filter(|s| s.eq_ignore_ascii_case("url")).map(|_| rest[3..].trim_start())?;
+    let mut url = tail.strip_prefix('=')?.trim();
+    if (url.starts_with('"') && url.ends_with('"')) || (url.starts_with('\'') && url.ends_with('\'')) {
+        if url.len() >= 2 {
+            url = &url[1..url.len() - 1];
+        }
+    }
+    match url_scheme_of(url) {
+        Some(s @ ("javascript:" | "vbscript:" | "data:")) => Some(s),
+        _ => None,
+    }
+}
+
+fn shows_unsafe_refresh(tag: &str, name: &str, v: &Value) -> bool {
+    tag.eq_ignore_ascii_case("meta")
+        && name.eq_ignore_ascii_case("content")
+        && matches!(v, Value::Str(s) | Value::Css(s) if unsafe_refresh_scheme(s).is_some())
+}
+
+/// Scans the leading scheme of `url` for `javascript:`, `vbscript:`, `data:`, or `blob:`.
 fn url_scheme_of(url: &str) -> Option<&'static str> {
     // Paths and fragments, the usual case, have no scheme.
     if matches!(url.as_bytes().first(), Some(b'/' | b'#' | b'?')) {
@@ -1265,6 +1296,8 @@ fn url_scheme_of(url: &str) -> Option<&'static str> {
         Some("vbscript:")
     } else if scheme.starts_with(b"data:") {
         Some("data:")
+    } else if scheme.starts_with(b"blob:") {
+        Some("blob:")
     } else {
         None
     }
@@ -1275,7 +1308,7 @@ fn url_scheme_of(url: &str) -> Option<&'static str> {
 /// was told of javascript:; FEEDBACK55.md; branch feedback55).
 pub fn script_scheme(url: &str) -> Option<&'static str> {
     match url_scheme_of(url) {
-        Some("data:") => None,
+        Some("data:" | "blob:") => None,
         other => other,
     }
 }
@@ -8881,6 +8914,7 @@ impl Interp {
             let v = match (&v, name) {
                 _ if url_attr(name) && shows_unsafe_attr_url(&el.tag, name, &v) => Value::str(BLOCKED_URL),
                 _ if anim_value_attr(&el.tag, name) && shows_script_url_in_list(&v) => Value::str(BLOCKED_URL),
+                _ if shows_unsafe_refresh(&el.tag, name, &v) => Value::str(BLOCKED_URL),
                 (Value::Str(s) | Value::Css(s), "href" | "src" | "action" | "formaction" | "poster") if !self.base.is_empty() => {
                     Value::str(self.with_base(s))
                 }
@@ -9147,6 +9181,7 @@ impl Interp {
         let v = match (&v, name) {
             _ if url_attr(name) && shows_unsafe_attr_url(tag, name, &v) => Value::str(BLOCKED_URL),
             _ if anim_value_attr(tag, name) && shows_script_url_in_list(&v) => Value::str(BLOCKED_URL),
+            _ if shows_unsafe_refresh(tag, name, &v) => Value::str(BLOCKED_URL),
             (Value::Str(s) | Value::Css(s), "href" | "src" | "action" | "formaction" | "poster") if !self.base.is_empty() => {
                 Value::str(self.with_base(s))
             }

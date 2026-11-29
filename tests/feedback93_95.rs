@@ -46,6 +46,16 @@ route GET /big = repeat("a", 262144)
 route GET /ok = { proto: request.protocol, scheme: request.scheme }
 route GET /none204 = respond(204, "", { trailers: { "x-t": "1" } })
 route GET /hdr11 = respond(200, "ok", { "keep-alive": "timeout=1", "upgrade": "foo" })
+route GET /badstream = stream((send) => {
+    send("one\n")
+    sleep(50)
+    send(str(1 / len(request.query)))
+    send("two\n")
+})
+route GET /badstream_sync = stream((send) => {
+    send("one\n")
+    send(str(1 / len(request.query)))
+})
 "#,
     )
     .unwrap();
@@ -78,6 +88,12 @@ must(h2_204.status == 204 && len(h2_204.trailers) == 0 && h2_204.headers["conten
 
 let h3 = http.get("https://localhost:{port}/ok", {{}}, {{ http: "3", ca: ca, public_only: false }})
 must(h3.ok && h3.json.proto == "HTTP/3.0" && h3.headers["date"] != null, `h3 localhost: ${{h3}}`)
+
+// F93-4: mid-stream failure over HTTP/3 must return an error/reset instead of succeeding cleanly
+let h3_bad = http.get("https://localhost:{port}/badstream", {{}}, {{ http: "3", ca: ca, public_only: false }})
+must(h3_bad.error != null, `h3 badstream should error: ${{h3_bad}}`)
+let h3_bad_sync = http.get("https://localhost:{port}/badstream_sync", {{}}, {{ http: "3", ca: ca, public_only: false }})
+must(h3_bad_sync.error != null, `h3 badstream_sync should error: ${{h3_bad_sync}}`)
 
 let tick = http.post("https://127.0.0.1:{port}/_quillo/wt-ticket", {{}}, {{ "sec-fetch-site": "same-origin" }}, {{ http: "2", ca: ca, public_only: false }})
 must(tick.ok && tick.json.port != null && tick.json.port != {port}, `wt ticket: ${{tick}}`)

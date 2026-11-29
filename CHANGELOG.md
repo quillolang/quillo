@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.18 (2026-11-30)
+
+Security, protocol, and resilience hardening across HTTP/3 stream aborts (`F93-4`), the HTTP MCP door, session revocation, JSON pre-scan budgets, URL/refresh sanitization, HTTP client framing, image decode diagnostics, and log redaction (`FEEDBACK93`/`FEEDBACK96`–`FEEDBACK97`).
+
+### Fixed
+
+- **HTTP/3 Stream Error Reset (`F93-4`, `src/h3srv.rs`)**:
+  - Stopped `RequestStream` with `Code::H3_INTERNAL_ERROR` (`RESET_STREAM`) whenever a streaming response aborts mid-stream (`OutMsg::Abort`) instead of dropping the QUIC send stream (which sent a clean `FIN`), and cleared `FastSendStream` pending write state on `reset()`.
+- **MCP Door, Session Revocation & Images (`FEEDBACK96`, `Q-1470`–`Q-1474`)**:
+  - Enforced a strict single `content-type: application/json` check on `/_quillo/mcp` (`F96-1`); recorded ended hidden session IDs during `end_session()` (`_quillo_mcp_ended` / memory fallback) so copied cookies cannot reopen `/_quillo/mcp` (`F96-2`); replaced raw `image` crate debug struct output (`ChunkType { ... }`) with clean error text (`F96-5`); and updated `USERGUIDE.md` / `book/` docs for safe service call replay semantics (`F96-3`) and the `40` megapixel `image.convert` limit (`F96-4`).
+- **JSON Pre-Scan, URL/Refresh Sanitization, HTTP Client & Log Redaction (`FEEDBACK97`, `Q-1480`–`Q-1485`)**:
+  - Added a zero-allocation container-item budget pre-scan (`exceeds_json_budget`) in [src/value.rs](src/value.rs) before JSON deserialization (`F97-2`), labeled budget errors distinctly in `json.parse` and `/_quillo/rpc/`, logged budget rejections for `request.json` and `http` `.json`, and fixed the `"the arguments' JSON nests more than 128 deep"` wording (`F97-1`, `F97-6`).
+  - Blocked `data:` and `blob:` in `<script src>` (`src/interp.rs`, `src/client/runtime.js`), blocked `data:` in `markdown` / `markdown_page` links (`src/builtins.rs`), and sanitized `javascript:` / `vbscript:` / `data:` URLs in `refresh` headers and `<meta http-equiv="refresh" content>` (`F97-3`, `F97-6`).
+  - Rejected invalid, negative, overflowed, or conflicting `Content-Length` headers in the HTTP client (`src/fetch.rs`, `F97-5`), added `passphrase`, `pin`, and `csrf` to URL query log redaction (`src/server.rs`, `F97-6`), and documented non-secret live topic keys (`F97-4`).
+
 ## 0.8.17 (2026-11-29)
 
 Reliability, event-loop responsiveness, protocol conformance (`HTTP/1.1` over TLS, `HTTP/2`, `HTTP/3`, WebTransport, FastCGI), security hardening, and SQLite compute/tenant isolation improvements (FEEDBACK92–95).

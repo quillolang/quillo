@@ -632,7 +632,7 @@ check that an upload is an image at all, eight files at a time. A PNG's colour p
 (`iCCP`), which is compressed, is read up to 4 MiB once inflated; a larger one is an error
 value (`the PNG's colour profile (iCCP) is larger than the 4 MiB read`), for `image.info`
 and `image.convert` alike *(since 0.8.9: a 146 KB PNG made `image.info` take 264 MiB)*.
-Decoding is limited to 12,000 pixels a side
+Decoding is limited to 12,000 pixels a side (and `image.convert` to 40 megapixels)
 and 512 MiB, so a small file claiming to be enormous is refused before anything is
 allocated; both run off the event loop. At most four conversions run at once (fewer on
 a machine with fewer cores), so many uploads together cannot each take 512 MiB; the rest
@@ -757,11 +757,12 @@ fn touch() {
   `set_session({ ...s, cart: (s.cart ?? []) + [item] })`, kept one item. Keep what must
   not be lost (a cart, a draft) in a table, keyed by an id in the session.
 - `end_session()` removes the cookie from the browser, ends the session's MCP tokens
+  and stops that cookie from opening `/_quillo/mcp`
   (see [Tools for AI clients](#tools-for-ai-clients)), and stops the notifications turned
   on in it (see [Notifications](#notifications)); with routes tagged `offline`, the pages
   kept for it go from the device (see [Pages that work offline](#pages-that-work-offline)).
-  But a copy of the cookie someone kept stays
-  valid until it expires. To end sessions on the server (log out everywhere, a stolen
+  For routes, a copy of the cookie someone kept stays
+  valid until it expires: to end sessions on routes too (log out everywhere, a stolen
   laptop), keep an id in the session and check it against the database.
 - The session cookie is `__Host-quillo_session` when it is `Secure` and for the whole
   site (as in production): browsers take a cookie with that prefix only from the very
@@ -1357,7 +1358,8 @@ commits: the work and its answer are kept together, or neither is.
   for another function, and never answers it from its record. Calls inside `parallel`'s
   functions get ids of their own and are not chained. A retry after a restart sends the same
   ids only with `QUILLO_SECRET` (or the services' secret) set; without one, ids last as long as
-  the process. The same signed call sent again is refused (409). Stripping `x-quillo-root` or
+  the process. The same signed call sent again returns its remembered answer without running
+  again; a call past the time window or with anything changed is refused (401). Stripping `x-quillo-root` or
   replaying a signed answer takes someone on the path between the programs: use TLS between
   them. Upgrade services before
   their callers: a 0.8.11 service remembers an error value it gave for 11 minutes, which a

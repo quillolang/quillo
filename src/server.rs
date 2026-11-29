@@ -130,6 +130,12 @@ fn body_parts(req: &HttpRequest, ctype: &str, held: bool) -> Result<((Value, Val
                 made = n;
                 v
             }
+            Err(ref e) if Value::is_json_budget_err(e) => {
+                if said_once("json-budget-body".into()) {
+                    eprintln!("quillo: ignored request JSON body ({})", e);
+                }
+                Value::Nil
+            }
             Err(_) => Value::Nil,
         }
     } else {
@@ -2830,7 +2836,7 @@ impl Interp {
         // review; branch feedback55).
         let bad = || rpc_error(400, "the body must be a JSON array of arguments");
         if crate::value::json_depth(json_args) > crate::value::JSON_NESTING {
-            return rpc_error(400, &format!("the arguments' JSON {}", crate::value::json_too_deep()));
+            return rpc_error(400, &format!("the arguments' JSON nests more than {} deep", crate::value::JSON_NESTING));
         }
         let Ok(text) = std::str::from_utf8(json_args) else { return bad() };
         let held = crate::httpd::MEMORY_LIMITED.load(std::sync::atomic::Ordering::Relaxed);
@@ -2845,6 +2851,9 @@ impl Interp {
                 Some(((_, json, _, _), made)) if boundary.is_none() && !text.starts_with('\u{FEFF}') => (json.clone(), *made),
                 _ => match Value::parse_json_body(text, held) {
                     Ok(Ok(v)) => v,
+                    Ok(Err(ref e)) if Value::is_json_budget_err(e) => {
+                        return rpc_error(400, &format!("the arguments' JSON has {}", e));
+                    }
                     Ok(Err(_)) => return bad(),
                     Err(_) => return over_memory_answer(),
                 },
@@ -7543,17 +7552,17 @@ pub fn log_url(u: &str) -> std::borrow::Cow<'_, str> {
 /// `auth`) (Q-1158, review).
 /// Session ids and `Authorization` too (`session_id`, `sid`, `PHPSESSID`, `tokens`) (Q-1158, recheck).
 const SECRET_NAMES: &[&str] = &[
-    "password", "passwd", "pwd", "pass", "token", "tokens", "code", "secret", "key", "otp", "state", "samlrequest", "samlresponse", "ticket", "sig", "signature", "credential", "credentials", "verifier",
+    "password", "passwd", "pwd", "pass", "passphrase", "pin", "csrf", "token", "tokens", "code", "secret", "key", "otp", "state", "samlrequest", "samlresponse", "ticket", "sig", "signature", "credential", "credentials", "verifier",
     "jwt", "auth", "authorization", "session", "sessionid", "sid",
 ];
 
 /// Words that mark a secret wherever they are in a name (`id_token_hint`, `password_confirm`,
 /// `session_id`); each is one of `SECRET_NAMES`, which a one-word name is looked up in alone.
-const SECRET_ANYWHERE: &[&str] = &["password", "passwd", "token", "tokens", "secret", "signature", "credential", "credentials", "verifier", "jwt", "authorization", "session"];
+const SECRET_ANYWHERE: &[&str] = &["password", "passwd", "passphrase", "csrf", "token", "tokens", "secret", "signature", "credential", "credentials", "verifier", "jwt", "authorization", "session"];
 
 /// What a name's last word ends with that marks a secret, words run together (`apikey`,
 /// `accesstoken`, `clientsecret`, `newpassword`, `jsessionid`, `PHPSESSID`).
-const SECRET_ENDS: &[&str] = &["key", "token", "secret", "password", "sessionid", "sessid"];
+const SECRET_ENDS: &[&str] = &["key", "token", "secret", "password", "passphrase", "sessionid", "sessid"];
 
 /// Whether a query's `name=value` has a value the log writes `[hidden]` (see `log_url`): the launch
 /// token's, or a secret's. A name is decoded only where it has a `%` or a `+`.
@@ -7565,7 +7574,7 @@ fn hidden_in_log(pair: &str) -> bool {
     let one_of = |w: &str, list: &[&str]| list.iter().any(|s| w.eq_ignore_ascii_case(s));
     // Each end is told by its last letter first, as few names end in one (Q-1158, recheck).
     let ends = |w: &str| {
-        matches!(w.as_bytes().last().map(u8::to_ascii_lowercase), Some(b'y' | b'n' | b't' | b'd'))
+        matches!(w.as_bytes().last().map(u8::to_ascii_lowercase), Some(b'y' | b'n' | b't' | b'd' | b'e'))
             && SECRET_ENDS.iter().any(|s| w.len() >= s.len() && w.as_bytes()[w.len() - s.len()..].eq_ignore_ascii_case(s.as_bytes()))
     };
     // One small word, as most names are (`page`, `q`, `password`): itself, and its end.
@@ -7618,14 +7627,14 @@ fn hidden_in_log(pair: &str) -> bool {
 /// names are none (FEEDBACK78.md, Q-1158, recheck: the list grew; branch feedback75).
 fn secret_name(w: &str) -> bool {
     let of_length: &[&str] = match w.len() {
-        3 => &["pwd", "otp", "key", "sig", "jwt", "sid"],
-        4 => &["pass", "code", "auth"],
+        3 => &["pwd", "otp", "key", "sig", "jwt", "sid", "pin"],
+        4 => &["pass", "code", "auth", "csrf"],
         5 => &["token", "state"],
         6 => &["tokens", "secret", "passwd", "ticket"],
         7 => &["session"],
         8 => &["password", "verifier"],
         9 => &["signature", "sessionid"],
-        10 => &["credential"],
+        10 => &["credential", "passphrase"],
         11 => &["credentials", "samlrequest"],
         12 => &["samlresponse"],
         13 => &["authorization"],

@@ -2742,6 +2742,10 @@ fn site_headers(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             Value::Str(s) | Value::Css(s) if name == "location" && runs_or_carries(s) => {
                 return fail(line, format!("`site_headers`: `location` is not given a {} URL, got {}", carried_scheme(s).unwrap_or("data:"), v.repr()))
             }
+            Value::Str(s) | Value::Css(s) if name == "refresh" && crate::interp::unsafe_refresh_scheme(s).is_some() => {
+                let scheme = crate::interp::unsafe_refresh_scheme(s).unwrap_or("data:");
+                return fail(line, format!("`site_headers`: `refresh` is not given a {} URL, got {}", scheme, v.repr()))
+            }
             Value::Str(s) | Value::Css(s) if !s.contains(['\r', '\n']) => Some(s.to_string()),
             Value::Int(_) | Value::Bool(_) => Some(v.display().to_string()),
             other => return fail(line, format!("`site_headers`: the value of `{}` is text on one line, or null, got {}", name, other.repr())),
@@ -3118,6 +3122,9 @@ pub(crate) fn answer_headers(h: &Map, f: &str, line: u32) -> Result<Vec<(String,
     if let Some((_, v)) = out.iter().find(|(k, v)| k == "location" && runs_or_carries(v)) {
         return fail(line, format!("`{}` header `location` is not given a {} URL, got {}", f, carried_scheme(v).unwrap_or("data:"), Value::str(v.as_str()).repr()));
     }
+    if let Some((scheme, v)) = out.iter().filter(|(k, _)| k == "refresh").find_map(|(_, v)| crate::interp::unsafe_refresh_scheme(v).map(|s| (s, v))) {
+        return fail(line, format!("`{}` header `refresh` is not given a {} URL, got {}", f, scheme, Value::str(v.as_str()).repr()));
+    }
     // Header text often comes from the request; a line break in it would
     // let the sender add headers (or a whole response) of their own.
     if let Some((k, _)) = out.iter().find(|(k, v)| !crate::server::valid_header(k, if v == crate::server::DROPPED { "" } else { v })) {
@@ -3145,6 +3152,7 @@ fn json_parse(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // Q-977; branch security).
     Ok(match Value::parse_json_held(&s).map_err(|o| o.at(line))? {
         Ok(v) => v,
+        Err(e) if Value::is_json_budget_err(&e) => Value::err(Value::str(format!("too many values: {}", e))),
         Err(e) => Value::err(Value::str(format!("invalid JSON: {}", e))),
     })
 }
@@ -5522,14 +5530,15 @@ pub(crate) fn markdown(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
         Some(v) => return fail(line, format!("`markdown` expects options as a map, got {}", v.type_name())),
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let safe = |u: CowStr<'static>| if crate::interp::script_url(&u) { CowStr::Borrowed(crate::interp::BLOCKED_URL) } else { u };
+    let safe_link = |u: CowStr<'static>| if crate::interp::script_url(&u) || crate::interp::data_url(&u) { CowStr::Borrowed(crate::interp::BLOCKED_URL) } else { u };
+    let safe_img = |u: CowStr<'static>| if crate::interp::script_url(&u) { CowStr::Borrowed(crate::interp::BLOCKED_URL) } else { u };
     let events = Parser::new_ext(&s, opts).map(|e| match e {
         Event::Html(h) | Event::InlineHtml(h) if !html_ok => Event::Text(h),
         Event::Start(Tag::Link { link_type, dest_url, title, id }) => {
-            Event::Start(Tag::Link { link_type, dest_url: safe(dest_url.into_static()), title, id })
+            Event::Start(Tag::Link { link_type, dest_url: safe_link(dest_url.into_static()), title, id })
         }
         Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
-            Event::Start(Tag::Image { link_type, dest_url: safe(dest_url.into_static()), title, id })
+            Event::Start(Tag::Image { link_type, dest_url: safe_img(dest_url.into_static()), title, id })
         }
         e => e,
     });

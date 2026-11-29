@@ -8809,16 +8809,27 @@ const URL_ATTRS = ["href", "src", "action", "formaction", "poster", "xlink:href"
 // URLs, each of `values` (split by ;) too, as on the server.
 const animValueAttr = (el, k) => (el.localName === "set" || el.localName === "animate") && /^(to|from|by|values)$/i.test(k);
 
-// javascript:, vbscript:, and (on navigational attributes) data: URLs.
+// javascript:, vbscript:, and (on navigational attributes) data:/blob: URLs.
 function scriptURL(u) { return scriptScheme(u) !== ""; }
-function dataURL(u) { return String(u).replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, "").slice(0, 5).toLowerCase() === "data:"; }
+function cleanScheme(u) { return String(u).replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, "").slice(0, 5).toLowerCase(); }
+function dataURL(u) { return cleanScheme(u) === "data:"; }
+function blobURL(u) { return cleanScheme(u) === "blob:"; }
 function unsafeAttrURL(el, k, u) {
   if (scriptURL(u)) return true;
-  if (!dataURL(u)) return false;
   const attr = k.toLowerCase(), tag = el ? el.localName : "";
+  if (blobURL(u) && attr === "src" && tag === "script") return true;
+  if (!dataURL(u)) return false;
   return attr === "href" || attr === "action" || attr === "formaction" || attr === "xlink:href"
-    || (attr === "src" && (tag === "iframe" || tag === "embed"))
+    || (attr === "src" && (tag === "iframe" || tag === "embed" || tag === "script"))
     || (attr === "data" && tag === "object");
+}
+function unsafeRefresh(el, k, s) {
+  if (!el || el.localName !== "meta" || k.toLowerCase() !== "content") return false;
+  const m = String(s).match(/^[^;,]*[;,]\s*url\s*=\s*(.+)$/i);
+  if (!m) return false;
+  let u = m[1].trim();
+  if ((u.startsWith('"') && u.endsWith('"') || u.startsWith("'") && u.endsWith("'")) && u.length >= 2) u = u.slice(1, -1);
+  return scriptURL(u) || dataURL(u);
 }
 // Which of the two it is, for a refusal to name the one given, as on the server (FEEDBACK55.md;
 // branch feedback55).
@@ -9037,7 +9048,7 @@ function setProp(el, k, v, old) {
   if (k === "href" || k === "src" || k === "action" || k === "formaction" || k === "poster") v = withBase(v);
   let s = v === true ? "" : JSON_ATTR && (Array.isArray(v) || isMap(v)) ? JSON_ATTR(v) : noNul(display(v));
   // The text the attribute will say, whatever the value's type (html too).
-  if (URL_ATTRS.includes(k.toLowerCase()) && unsafeAttrURL(el, k, s) || animValueAttr(el, k) && s.split(";").some(scriptURL)) v = s = "about:blank#blocked";
+  if (URL_ATTRS.includes(k.toLowerCase()) && unsafeAttrURL(el, k, s) || animValueAttr(el, k) && s.split(";").some(scriptURL) || unsafeRefresh(el, k, s)) v = s = "about:blank#blocked";
   if (claiming && el.getAttribute(k) !== s) attrDiffers(el, k, s); // dev
   // What the server's page already says is not written again while taking it up: that starts a
   // frame or a player over, and asks the server twice. One with a listener is started over all

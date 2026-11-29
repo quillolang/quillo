@@ -197,18 +197,37 @@ fn turned(o: Orientation) -> bool {
     matches!(o, Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH)
 }
 
+fn friendly_image_err(e: image::ImageError) -> String {
+    let raw = e.to_string();
+    let looks_like_debug = raw.contains("ChunkType {") || (raw.contains("{ ") && raw.contains(": "));
+    if !looks_like_debug {
+        return raw;
+    }
+    match e {
+        image::ImageError::Decoding(ref d) => match d.format_hint() {
+            image::error::ImageFormatHint::Exact(fmt) => format!("corrupt or invalid {} image", format_name(fmt)),
+            image::error::ImageFormatHint::Name(name) => format!("corrupt or invalid {} image", name),
+            _ => "corrupt or invalid image".into(),
+        },
+        image::ImageError::Unsupported(_) => "unsupported image format".into(),
+        image::ImageError::Limits(_) => "image exceeds size or memory limits".into(),
+        image::ImageError::IoError(io) => io.to_string(),
+        _ => "invalid image".into(),
+    }
+}
+
 /// The image decoded and turned as its EXIF orientation says (FEEDBACK55.md, Q-825; branch
 /// feedback55): `decode` alone left a phone's photo on its side, with no EXIF in what was
 /// written for a browser to turn it by.
 fn decode_upright(path: &Path) -> Result<DynamicImage, String> {
-    let mut d = reader(path)?.into_decoder().map_err(|e| e.to_string())?;
+    let mut d = reader(path)?.into_decoder().map_err(friendly_image_err)?;
     let o = d.orientation().unwrap_or(Orientation::NoTransforms);
     // As `ImageReader::decode` does: the pixels taken from the budget, and the decoder's own
     // buffers held to what is left, so both stay within `MOST_BYTES` (found in review).
     let mut l = limits();
-    l.reserve(d.total_bytes()).map_err(|e| e.to_string())?;
-    d.set_limits(l).map_err(|e| e.to_string())?;
-    let mut img = DynamicImage::from_decoder(d).map_err(|e| e.to_string())?;
+    l.reserve(d.total_bytes()).map_err(friendly_image_err)?;
+    d.set_limits(l).map_err(friendly_image_err)?;
+    let mut img = DynamicImage::from_decoder(d).map_err(friendly_image_err)?;
     img.apply_orientation(o);
     Ok(img)
 }
@@ -251,7 +270,7 @@ fn info(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let found = it.unlocked(move || header_turn(|| -> Result<(u32, u32, &'static str, bool), String> {
         let r = reader(&path)?;
         let format = format_name(r.format().unwrap_or(ImageFormat::Png));
-        let mut d = r.into_decoder().map_err(|e| e.to_string())?;
+        let mut d = r.into_decoder().map_err(friendly_image_err)?;
         let (w, h) = d.dimensions();
         if w > MOST_SIDE || h > MOST_SIDE {
             return Err(format!("{}×{} pixels is larger than {} a side", w, h, MOST_SIDE));
@@ -479,7 +498,7 @@ fn in_turn<T>(bytes: u64, f: impl FnOnce() -> Result<T, String>) -> Result<T, St
 /// will have) and what it gives, and the copy encoded. An error past `MOST_PIXELS` or
 /// `MOST_BYTES_ONE`.
 fn cost_of(src: &Path, job: &Job) -> Result<u64, String> {
-    let mut d = reader(src)?.into_decoder().map_err(|e| e.to_string())?;
+    let mut d = reader(src)?.into_decoder().map_err(friendly_image_err)?;
     let (w, h) = d.dimensions();
     let bpp = d.color_type().bytes_per_pixel() as u64;
     let alpha = d.color_type().has_alpha();

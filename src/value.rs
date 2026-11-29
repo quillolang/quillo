@@ -1630,11 +1630,23 @@ impl Value {
         }
     }
 
+    pub const JSON_BUDGET_ERR: &str = "more values than JSON of its length may have";
+
+    pub fn is_json_budget_err(e: &serde_json::Error) -> bool {
+        e.to_string().contains(Self::JSON_BUDGET_ERR)
+    }
+
     /// `parse_json`, counted against `room` bytes where given (`parse_json_body`): whether
     /// `--max-memory` stopped it, and the bytes it made.
     fn parse_json_as(text: &str, room: Option<usize>) -> (serde_json::Result<Value>, bool, usize) {
         use serde::Deserialize;
         let budget = (text.len() / 8).max(JSON_VALUES);
+        if room.is_none() {
+            if let Some(items) = exceeds_json_budget(text, budget) {
+                let msg = format!("{} ({} items or more; limit is {})", Self::JSON_BUDGET_ERR, items, budget);
+                return (Err(<serde_json::Error as serde::de::Error>::custom(msg)), false, 0);
+            }
+        }
         let outer = JSON.with(|j| j.enter(budget));
         let mut de = serde_json::Deserializer::from_str(text);
         de.disable_recursion_limit();
@@ -2192,10 +2204,62 @@ fn nested<R, E: serde::de::Error>(f: impl FnOnce() -> Result<R, E>) -> Result<R,
     r
 }
 
+/// Zero-allocation pre-scan for large JSON payloads (`F97-2`): aborts before deserializing
+/// if the number of container items exceeds `budget`.
+fn exceeds_json_budget(text: &str, budget: usize) -> Option<usize> {
+    if text.len() < JSON_VALUES {
+        return None;
+    }
+    let trimmed = text.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{FEFF}');
+    if !matches!(trimmed.as_bytes().first(), Some(b'[' | b'{')) {
+        return None;
+    }
+    let mut items = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut last_open = false;
+    for &b in trimmed.as_bytes() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if last_open {
+            last_open = false;
+            if !matches!(b, b']' | b'}') {
+                items += 1;
+                if items > budget {
+                    return Some(items);
+                }
+            }
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => last_open = true,
+            b',' => {
+                items += 1;
+                if items > budget {
+                    return Some(items);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// One more value read from JSON, or an error past the budget.
 fn one_more<E: serde::de::Error>() -> Result<(), E> {
     JSON.with(|j| match j.left.get() {
-        0 => Err(E::custom("more values than JSON of its length may have")),
+        0 => Err(E::custom(Value::JSON_BUDGET_ERR)),
         n => {
             j.left.set(n - 1);
             Ok(())

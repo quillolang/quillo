@@ -1414,6 +1414,9 @@ grows on each. A note added from anywhere else (another tab, another visitor, a
   topic under it (`room:7`, `room:lobby`), and `publish("db:*")` every table's. So a
   topic built from a visitor's text must not end in `:*`: write `` `room:${id}` `` with
   an `id` the program checked (an int), not one taken as it came.
+- Topic keys stay the same across visitors and restarts so cached pages keep updating, so
+  whether and when a topic changes is not secret from anyone who once loaded that page:
+  keep emails, tokens and other private text out of topic names.
 - A loader that gives an error value makes the state that error value, sent whole. A load
   that fails leaves the page's state as it was, and the console says so once
   (FEEDBACK61.md, Q-899):

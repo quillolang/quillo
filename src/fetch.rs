@@ -1720,6 +1720,27 @@ fn finish_async_head(
     Ok((status, headers, cookies, reader, trailers))
 }
 
+fn checked_content_length<'a>(vals: impl IntoIterator<Item = &'a str>, url: &str) -> Result<Option<u64>, String> {
+    let mut parsed: Option<u64> = None;
+    for raw in vals {
+        for part in raw.split(',') {
+            let s = part.trim();
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("{}: invalid Content-Length header {:?}", url, raw.trim()));
+            }
+            let n = s.parse::<u64>().map_err(|_| format!("{}: Content-Length {} is too large", url, s))?;
+            if let Some(prev) = parsed {
+                if prev != n {
+                    return Err(format!("{}: conflicting Content-Length headers ({} and {})", url, prev, n));
+                }
+            } else {
+                parsed = Some(n);
+            }
+        }
+    }
+    Ok(parsed)
+}
+
 fn head_of(o: Opts, url: &str, method: &str, resp: TransportResponse) -> Result<Head, String> {
     let resp = match resp {
         TransportResponse::H2(mut r) => {
@@ -1773,6 +1794,10 @@ fn head_of(o: Opts, url: &str, method: &str, resp: TransportResponse) -> Result<
         }
         headers.push((n.clone(), values.join(if n == "set-cookie" { "\n" } else { ", " })));
     }
+    let chunked = headers.iter().any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
+    if !chunked {
+        checked_content_length(resp.all("content-length"), url)?;
+    }
     let coding = headers.iter().find(|(k, _)| k == "content-encoding").map(|(_, v)| v.trim().to_ascii_lowercase());
     let reader = decoded(coding.as_deref(), resp.into_reader())?;
     if coding.is_some() {
@@ -1821,10 +1846,14 @@ fn after_interim(o: Opts, url: &str, method: &str, mut rest: Body) -> Result<Hea
                 }
                 let mut headers: Vec<(String, String)> = Vec::new();
                 let mut cookies = Vec::new();
+                let mut cl_values: Vec<String> = Vec::new();
                 for h in r.headers.iter() {
                     let (k, v) = (h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).trim().to_string());
                     if k == "set-cookie" {
                         cookies.push(v.clone());
+                    }
+                    if k == "content-length" {
+                        cl_values.push(v.clone());
                     }
                     match headers.iter_mut().find(|(n, _)| *n == k) {
                         Some((_, old)) => {
@@ -1836,11 +1865,13 @@ fn after_interim(o: Opts, url: &str, method: &str, mut rest: Body) -> Result<Hea
                 }
                 let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
                 let after: Body = Box::new(std::io::Cursor::new(buf[n..].to_vec()).chain(rest));
+                let chunked = header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked"));
+                let cl_len = if chunked { None } else { checked_content_length(cl_values.iter().map(String::as_str), url)? };
                 let framed: Body = if method == "HEAD" || matches!(status, 204 | 304) {
                     Box::new(std::io::empty())
-                } else if header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
+                } else if chunked {
                     Box::new(Dechunk { inner: after, left: 0, done: false })
-                } else if let Some(len) = header("content-length").and_then(|l| l.parse::<u64>().ok()) {
+                } else if let Some(len) = cl_len {
                     Box::new(after.take(len))
                 } else {
                     after
@@ -2112,7 +2143,17 @@ fn do_request(it: &mut Interp, fname: &str, method: &str, url: &Value, body: &Va
     // Read straight into values, with a budget of them: an answer of 8 MB of `0,` took 633 MB
     // (FEEDBACK51.md, Q-660; branch feedback51-fixes). Each list, map and text held to
     // `--max-memory` as it is made (FEEDBACK71.md, Q-977; branch security).
-    let json = Value::parse_json_held(&reply.body).map_err(|s| s.at(line))?.unwrap_or(Value::Nil);
+    let json = match Value::parse_json_held(&reply.body).map_err(|s| s.at(line))? {
+        Ok(v) => v,
+        Err(ref e) if Value::is_json_budget_err(e) => {
+            static WARNED_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !WARNED_BUDGET.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("quillo: `http` response `.json` ignored body ({})", e);
+            }
+            Value::Nil
+        }
+        Err(_) => Value::Nil,
+    };
     let mut m = Map::new();
     m.insert("status".into(), Value::Int(reply.status as i64));
     m.insert("ok".into(), Value::Bool((200..300).contains(&reply.status)));

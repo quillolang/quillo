@@ -127,7 +127,7 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("delete_cookie", "name, options", "Removes a cookie; `options` gives the `path` and `domain` it was set with."),
     ("session", "", "The session as a map, `{}` when there is none."),
     ("set_session", "data, options", "Replaces the session, for 30 days unless `max_age` says; null ends it. The browser can read it."),
-    ("end_session", "", "Forgets the session, removes its cookie and ends its MCP tokens; a copy of the cookie someone kept stays valid till it expires."),
+    ("end_session", "", "Forgets the session, removes its cookie, ends its MCP tokens and closes `/_quillo/mcp` for that cookie; on routes a kept cookie stays valid till it expires."),
     // The MCP door's tokens (FEEDBACK56.md, Q-859; branch feedback56)
     ("mcp_token", "options", "A token for `/_quillo/mcp`, tied to this session and given once; `user` and `max_age` (30 days) as options."),
     ("mcp_tokens", "options", "The session's MCP tokens, or `{ user }`'s: `{ id, user, made, expires }` each, never the token."),

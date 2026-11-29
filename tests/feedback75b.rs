@@ -261,7 +261,8 @@ fn a_server_fns_arguments_are_read_with_a_budget() {
     assert_eq!(r, (400, r#"{"error":"missing argument `b` for `add`"}"#.to_string()));
     assert!(peak < 48 * MB, "1 MB of zeros made {} MB", peak / MB);
     let (r, peak) = peak_of(|| rpc(&mut it, "add", &zeros_arg(2_000_000)));
-    assert_eq!(r, (400, r#"{"error":"the body must be a JSON array of arguments"}"#.to_string()));
+    assert_eq!(r.0, 400, "{}", r.1);
+    assert!(r.1.contains("more values than JSON of its length may have"), "{}", r.1);
     assert!(peak < 64 * MB, "4 MB of zeros made {} MB", peak / MB);
     // The budget's edge, a request's body's in 0.8.8: a million values (the list in the
     // arguments is one), and one past it.
@@ -356,12 +357,12 @@ fn a_server_fns_arguments_read_as_before() {
     assert_eq!((r.status, r.text()), (400, r#"{"error":"the body must be a JSON array of arguments"}"#.to_string()));
     let deep = |n: usize| format!("[{}0{}]", "[".repeat(n), "]".repeat(n));
     assert_eq!(rpc(&mut it, "echo", &deep(127)).0, 200);
-    assert_eq!(rpc(&mut it, "echo", &deep(128)), (400, r#"{"error":"the arguments' JSON it nests more than 128 deep"}"#.to_string()));
+    assert_eq!(rpc(&mut it, "echo", &deep(128)), (400, r#"{"error":"the arguments' JSON nests more than 128 deep"}"#.to_string()));
     // Past 128 and not UTF-8: said too deep, as 0.8.8 said it.
     let mut bad = deep(128).into_bytes();
     bad.insert(1, 0xff);
     let r = send_bytes(&mut it, "POST", "/_quillo/rpc/echo", &[("Content-Type", "application/json")], bad);
-    assert_eq!((r.status, r.text()), (400, r#"{"error":"the arguments' JSON it nests more than 128 deep"}"#.to_string()));
+    assert_eq!((r.status, r.text()), (400, r#"{"error":"the arguments' JSON nests more than 128 deep"}"#.to_string()));
     // Ordinary arguments 0.8.8 read with no limit are read: 2 MB of one-key maps.
     assert_eq!(rpc(&mut it, "tally", &format!("[{}]", list_of(r#"{"a":0}"#, 250_000))), (200, r#"{"ok":250000}"#.to_string()));
 }
