@@ -12651,7 +12651,25 @@ impl Checker {
                 let names: Vec<String> = self.fns.iter().map(|f| f.name.clone()).collect();
                 self.drawers.extend(names);
             }
+            if n == "respond" && self.builtin_in_scope("respond") && self.in_component().is_none() {
+                if let Some(Expr::Map(opts)) = args.get(2) {
+                    if let Some((_, Expr::Map(hs))) = opts.iter().find(|(k, _)| k == "headers") {
+                        if let Some((_, loc)) = hs.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")) {
+                            if !self.redirect_url_safe(loc) {
+                                self.warn("`respond` `location` header comes from a value: if a visitor can choose it, they can send users to another site (open redirect); pass it through `local_path(...) ?? \"/\"`");
+                            }
+                        }
+                    }
+                }
+            }
             if (n == "redirect" || n == "navigate") && self.builtin_in_scope(n) {
+                if n == "redirect" && self.in_component().is_none() {
+                    if let Some(target) = args.first() {
+                        if !self.redirect_url_safe(target) {
+                            self.warn("`redirect` target comes from a value: if a visitor can choose it, they can send users to another site (open redirect); pass it through `local_path(...) ?? \"/\"`");
+                        }
+                    }
+                }
                 if let Some((t, whole)) = args.first().and_then(link_start) {
                     // A 307 or 308 is followed with the request's own method (found in review).
                     // One not written as a number may be either (found in review).
@@ -13642,6 +13660,30 @@ impl Checker {
             Expr::Match(_, arms, _) => arms.iter().all(|a| self.url_fixed(&a.body)),
             Expr::Block(stmts) => matches!(stmts.last(), Some(Stmt::Expr(e)) if self.url_fixed(e)),
             _ => false,
+        }
+    }
+
+    /// Whether a `redirect(...)` or `location` header target is safe from open-redirect injection (`F94-2`):
+    /// a fixed URL/path, a local path prefix `"/..."` not starting with `"//"`, or passed through `local_path(...)`.
+    fn redirect_url_safe(&self, e: &Expr) -> bool {
+        let local_prefix = |s: &str| s.starts_with('/') && !s.starts_with("//") && !s.starts_with("/\\");
+        match e {
+            Expr::Lit(Lit::Str(_)) => true,
+            Expr::Template(parts) => match parts.as_slice() {
+                [TPart::Expr(x)] => self.redirect_url_safe(x),
+                [TPart::Lit(p), ..] if local_prefix(p) => true,
+                _ => self.url_fixed(e),
+            },
+            Expr::Binary(BinOp::Add, a, _, _) => match &**a {
+                Expr::Lit(Lit::Str(p)) if local_prefix(p) => true,
+                _ => self.redirect_url_safe(a) && self.url_fixed(e),
+            },
+            Expr::Call(f, _, _) if matches!(&**f, Expr::Ident(n, _) if n == "local_path") && self.builtin_in_scope("local_path") => true,
+            Expr::Coalesce(a, b) => self.redirect_url_safe(a) && self.redirect_url_safe(b),
+            Expr::If(_, a, b) => self.redirect_url_safe(a) && b.as_deref().map_or(true, |b| self.redirect_url_safe(b)),
+            Expr::Match(_, arms, _) => arms.iter().all(|a| self.redirect_url_safe(&a.body)),
+            Expr::Block(stmts) => matches!(stmts.last(), Some(Stmt::Expr(inner)) if self.redirect_url_safe(inner)),
+            _ => self.url_fixed(e),
         }
     }
 

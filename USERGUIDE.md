@@ -19,8 +19,8 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.16, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
-Features marked *(since 0.8.16)* are built and not released yet: they come in the next
+This guide is for Quillo 0.8.17, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+Features marked *(since 0.8.17)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
 https://github.com/quillolang/quillo/blob/v0.6.0/USERGUIDE.md.
@@ -90,7 +90,8 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--join-as URL` *(since 0.7)* | with `--join`, when the app must call the copy at another address than the one it connects from (`https://billing-3.internal:8443`); it must lead to where the copy joined from |
 | `--no-join`, `--allow-join A,B` *(since 0.7)* | on the app, to take no copies that join, or only copies of these services |
 | `--register URL`, `--service S` | to run several servers behind limer: join its pool at its admin address (the pool named `S`, else the file's name), and share live updates with its other servers; needs `LIMER_ADMIN_SECRET` (see [Several servers](#several-servers)) |
-| `--wt-port N` | when the UDP port of the HTTP port's number is taken or not open: the UDP port pages connect to over WebTransport (see [Channels](#channels)) |
+| `--wt-port N` | when the UDP port of the HTTP port's number is taken or not open (when `--https`/`--http3` uses that UDP port for HTTP/3 without `--wt-port`, WebTransport moves to the next free UDP port automatically): the UDP port pages connect to over WebTransport (see [Channels](#channels)) |
+| `--allowed-hosts A,B` | hostnames and `.domain` suffixes the server answers for under `--watch` (besides localhost/loopback) or via `page_url()` (see [The page's address](#the-pages-address)) |
 | `--https` | serve HTTPS directly (TLS 1.2/1.3, HTTP/2 ALPN, HTTP/1.1, and HTTP/3 over QUIC with `Alt-Svc`) using `--tls-cert` and `--tls-key`, or an auto-generated local dev certificate under `--watch` |
 | `--http3` | also listen for HTTP/3 over QUIC on UDP (`--h3-port` or `--port`, with `--tls-cert`/`--tls-key` or `--watch` dev cert) |
 | `--h3-port N` | the UDP port HTTP/3 listens on (default: the HTTP port) |
@@ -5369,7 +5370,7 @@ fn touch() {
 
 #### Who a proxy says the visitor is
 
-Quillo ends no TLS itself and speaks no Kerberos. A proxy in front does: it checks a client
+With `--https`, Quillo ends TLS itself for HTTPS and HTTP/3; it speaks no Kerberos, so behind a proxy ending mutual TLS or Kerberos, the proxy checks a client
 certificate from the company's CA, or signs a person in with Kerberos (SPNEGO, Windows'
 integrated sign-in), and says who it was in a header. Name that header when the program
 starts, beside the proxy *(since 0.8.9: the program read the header itself)*:
@@ -5512,8 +5513,8 @@ route GET /intranet {
   an `etag` is a 304 to a `GET` or `HEAD` whose `If-None-Match` holds it, as files are:
   `` respond(200, v, { etag: `"${version}"` }) ``, and the log and the metrics count it as
   a 304. Header names are written in lower case, and a name or value with a control character (a line break) is
-  a runtime error. `content-length`, `transfer-encoding`, `connection` and `date` are
-  the server's, whatever is given. `trailers` in the map (`respond(200, body, { trailers: { "x-checksum": sum } })`) sends HTTP/2 and HTTP/3 trailing headers after the body (ignored on HTTP/1.1).
+  a runtime error. `content-length`, `transfer-encoding`, `connection` (only `"close"` on HTTP/1.1 is acted on), `keep-alive`, `proxy-connection`, `te`, `upgrade` (outside 101) and `date` are
+  the server's, whatever is given. `trailers` in the map (`respond(200, body, { trailers: { "x-checksum": sum } })`) sends HTTP/2 and HTTP/3 trailing headers after the body (ignored on HTTP/1.1, and on statuses without a body such as 204, 205 or 304). Hop-by-hop, framing, `host`, `content-length` and `content-encoding` headers cannot be sent as trailers and raise a runtime error.
 - A page whose route, group middleware or server fn reads `request.headers`,
   `request.cookies` or `request.ip`, or passes `request` on, is `private`, whatever its
   status, and a translated page varies by `Accept-Language` and `Cookie`. Middleware that
@@ -5547,9 +5548,7 @@ route GET /intranet {
 - Every answer carries `server: Quillo` (unless the route or `site_headers` sets `server`), `date`,
   `x-request-id` and `x-content-type-options: nosniff`. Every HTML page carries
   `x-frame-options: SAMEORIGIN`, unless the route sets one or a
-  `content-security-policy` with `frame-ancestors`. None carries `Strict-Transport-Security`
-  from Quillo, which serves plain HTTP, whatever `X-Forwarded-Proto` says: the proxy in front
-  that serves HTTPS sends it, or the program does, with
+  `content-security-policy` with `frame-ancestors`. Quillo sends no `Strict-Transport-Security` by default (behind a proxy that ends TLS, the proxy sends it); under `--https` or behind TLS, a program can set it with
   `site_headers({ "strict-transport-security": "max-age=31536000" })`. A page made from who the visitor is
   (it called `session()` or `cookie()`, set a cookie, or read a header of the request or its
   `ip`) carries `cache-control: private` and `vary: cookie`, so a shared cache never gives
@@ -6140,7 +6139,7 @@ Each packet adds a line, `hall: 21.5 °C`, to every page open on `/`, without a 
   back to where a packet came from, from the port it came to (as most protocols expect).
   `data` is text, a list of byte values, or any other value as JSON; a packet holds up to
   65,507 bytes. Both return `null`, or an error value when the host has no address or the
-  system refuses the packet; more than 65,507 bytes, `null` data, or a `from` port the
+  system refuses the packet; a port outside `1..65535`, more than 65,507 bytes, `null` data, or a `from` port the
   program does not listen on is a runtime error. A host name with both kinds of address
   is sent to over IPv4. They need the `net` effect.
 - With [`--reload`](#options-of-quillo-run) and [`--watch`](#options-of-quillo-run), a port the program still listens on stays open, and its
@@ -7312,7 +7311,7 @@ server fn refund(account: int, cents: int) for ["shop"] {
   the SPIFFE id whole, as Istio's policies name principals
   (`for ["spiffe://cluster.local/ns/shop/sa/shop"]`) *(since 0.8.7: its last part, so a
   workload called `shop` in any namespace was `shop`)*, else the subject's CN
-  (`for ["shop"]`). Quillo ends no TLS itself, so the header is believed only from an
+  (`for ["shop"]`). Behind a proxy ending mutual TLS, the header is believed only from an
   address the option [`--trust-proxy`](#options-of-quillo-run) names
   (`quillo run billing.qwe --as-service --trust-proxy 10.0.0.2`); from anyone else it is
   a 401. More precisely:
@@ -9169,10 +9168,9 @@ program started from elsewhere (`quillo run app/main.qwe`, or a service manager)
 with `unable to open database`. Start the program in its folder (systemd's
 `WorkingDirectory=`), or give an absolute path: `pragma database_list` gives the
 database's, so `db.exec("vacuum into ?", db.one("pragma database_list").file + ".bak")`
-puts the copy beside it from any folder. Under a `quillo.confirmed` *(since 0.8.11)*, a file
-SQL attaches (`attach`, `vacuum into`) is held as `db.open`'s is, to what the file running the
-statement was confirmed to write, counted from that same folder (see [What a program
-reaches](#what-a-program-reaches)).
+puts the copy beside it from any folder. SQLite `attach` and `vacuum into` are confined to the
+program's folder (and [`--allow-path`](#options-of-quillo-run)), cannot attach another tenant's
+database, and are additionally held per file when a `quillo.confirmed` *(since 0.8.11)* is in force (see [What a program reaches](#what-a-program-reaches)).
 
 **PostgreSQL:**
 
@@ -9582,6 +9580,7 @@ route GET /signup =                 // at www.example.com, which needs no databa
     </form>
 
 route POST /signup { form: { name: str } } with db {
+    if !re.test(name, "^[a-z0-9][a-z0-9_-]{0,62}$") { reply 400 "Choose a lowercase name (a-z, 0-9, -, _)" }
     let made = new_tenant(name, () => db.exec("insert into settings (plan) values ('free')"))   // makes acme.db
     if is_err(made) { reply 409 "That name is taken" }
     redirect(`https://${name}.example.com/`)
@@ -10054,10 +10053,10 @@ language server's `initializationOptions: { "strictNull": true }`.
 One thread runs an event loop (kqueue on macOS, epoll on Linux) over every connection,
 reads and parses requests, runs the program on them and writes the answers. Each request
 runs as a coroutine with its own stack. A handler runs on its own from start to end,
-except while it waits: a database query, `http.*` or `sleep` pauses it, the waiting is
+except while it waits: a PostgreSQL or MySQL query, `http.*` or `sleep` pauses it, the waiting is
 done elsewhere (on a pool thread, or for PostgreSQL on connections all requests share,
 with queries pipelined, and a `sleep` of 5 ms or more on a timer, holding no thread),
-and the loop answers other requests meanwhile. Code is written
+and the loop answers other requests meanwhile. (A SQLite query runs under the interpreter's lock on the loop's thread, stops at [`--max-compute`](#options-of-quillo-run), and logs a warning past 5 s.) Code is written
 as if it simply waited; there is no `async` or `await`. Updating shared state such as
 `todos = todos | push(t)` is safe without locks, since only one handler runs at a time.
 
@@ -10146,7 +10145,7 @@ How long a wait may last:
   the pool's are in use (`?pool_max=N` in the URL allows more) `` *(since 0.8.9: it waited
   on a thread with no limit, and took the threads other requests, and the transactions
   holding the connections, needed)*.
-- A query has no limit from Quillo: give the database one (on PostgreSQL,
+- With [`--max-compute`](#options-of-quillo-run), long SQLite statements are interrupted and answered as a 500 too; for PostgreSQL or MySQL, give the database a statement limit (on PostgreSQL,
   `alter role app set statement_timeout = '5s'`).
 - Inside a SQLite transaction a wait holds up every request, since another request's SQL
   would land in the transaction: keep `http.*`, `sleep` and Rust (`.qwer`) calls out of

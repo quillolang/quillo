@@ -129,7 +129,8 @@ route GET /log = stream((out) => { for line in tail_log() { out(line) } },
   `private` a page with a session gets. A header the route does not name keeps Quillo's.
   A list is one header per item for `set-cookie` alone (`{ "set-cookie": ["a=1", "b=2"]
   }` sends two), and an error for any other header, as a map is.
-- `content-length`, `transfer-encoding`, `connection` and `date` are the server's,
+- `content-length`, `transfer-encoding`, `connection` (only `"close"` on HTTP/1.1 is acted on),
+  `keep-alive`, `proxy-connection`, `te`, `upgrade` (outside 101) and `date` are the server's,
   whatever is given. `server: Quillo` is sent unless the route or `site_headers` sets
   `server` (`null` for none, a text in its place; the route's own wins) *(since 0.8.10:
   `site_headers` could not take it away)*; `x-request-id` and

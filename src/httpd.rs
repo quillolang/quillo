@@ -1679,7 +1679,7 @@ impl Loop {
                 // A client that takes none of its answer for this long
                 // would hold the connection and the answer forever.
                 None => match c.stalled {
-                    Some(since) if !c.output.is_empty() => now.duration_since(since) > SLOW,
+                    Some(since) if !c.output.is_empty() || c.tls.as_ref().is_some_and(|t| t.wants_write()) => now.duration_since(since) > SLOW,
                     // Idle from the end of its last answer, as nginx's `keepalive_timeout` counts:
                     // stamped only when its request began, a connection whose answer took longer
                     // than `IDLE` (a stream, a long wait) was closed within a second of the
@@ -1693,7 +1693,9 @@ impl Loop {
                         c.active = now;
                         false
                     }
-                    _ => c.output.is_empty() && now.duration_since(c.active) > idle,
+                    _ => c.output.is_empty()
+                        && !c.tls.as_ref().is_some_and(|t| t.wants_write())
+                        && now.duration_since(c.active) > idle,
                 },
             };
             if stale {
@@ -2538,24 +2540,49 @@ fn read_conn(c: &mut Conn, buf: &mut [u8]) -> std::io::Result<usize> {
 /// Writes as much of `output` as the socket (and TLS session, if any) takes; `true` when all of it.
 fn flush(c: &mut Conn) -> std::io::Result<bool> {
     if let Some(ref mut tls) = c.tls {
-        if !c.output.is_empty() {
-            let _ = tls.writer().write_all(&c.output);
-            c.output.clear();
-        }
-        while tls.wants_write() {
-            match tls.write_tls(&mut c.stream) {
-                Ok(0) => return Err(ErrorKind::WriteZero.into()),
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+        let mut done = 0;
+        let mut drained_any = false;
+        loop {
+            while done < c.output.len() {
+                match tls.writer().write(&c.output[done..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        done += n;
+                        drained_any = true;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut blocked = false;
+            while tls.wants_write() {
+                match tls.write_tls(&mut c.stream) {
+                    Ok(0) => {
+                        c.output.drain(..done);
+                        return Err(ErrorKind::WriteZero.into());
+                    }
+                    Ok(_) => drained_any = true,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        blocked = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        c.output.drain(..done);
+                        return Err(e);
+                    }
+                }
+            }
+            if blocked || done >= c.output.len() {
+                break;
             }
         }
-        let empty = !tls.wants_write();
+        c.output.drain(..done);
+        let empty = c.output.is_empty() && !tls.wants_write();
         c.stalled = match c.stalled {
             _ if empty => None,
-            Some(since) => Some(since),
-            None => Some(Instant::now()),
+            Some(since) if !drained_any => Some(since),
+            _ => Some(Instant::now()),
         };
         return Ok(empty);
     }
@@ -3089,10 +3116,23 @@ pub(crate) fn finish_request(
     // Whether it came through a proxy `--trust-proxy` names: what such a proxy says of the client
     // (the certificate it checked) is believed then only. A client's own such header is dropped
     // (FEEDBACK38.md, Q-462; branch feedback36-39).
+    let mut proto_out = proto;
+    if web_server_scheme() {
+        if let Some((_, p)) = hs.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-quillo-fcgi-proto")) {
+            proto_out = match p.as_str() {
+                "HTTP/1.0" => "HTTP/1.0",
+                "HTTP/1.1" => "HTTP/1.1",
+                "HTTP/2.0" => "HTTP/2.0",
+                "HTTP/3.0" => "HTTP/3.0",
+                _ => proto_out,
+            };
+        }
+    }
     hs.retain(|(k, _)| {
         !k.eq_ignore_ascii_case(PROXIED)
             && !k.eq_ignore_ascii_case(crate::server::PROTO_MARK)
             && !k.eq_ignore_ascii_case(crate::server::SCHEME_MARK)
+            && !k.eq_ignore_ascii_case("x-quillo-fcgi-proto")
     });
     if TRUSTED.get().is_some_and(|nets| peer.parse().is_ok_and(|ip| trusted(ip, nets))) {
         hs.push((PROXIED.into(), "1".into()));
@@ -3103,7 +3143,7 @@ pub(crate) fn finish_request(
             remote = visitor;
         }
     }
-    hs.push((crate::server::PROTO_MARK.into(), proto.into()));
+    hs.push((crate::server::PROTO_MARK.into(), proto_out.into()));
     if tls {
         hs.push((crate::server::SCHEME_MARK.into(), "https".into()));
     }
@@ -3298,7 +3338,11 @@ fn write_head_as(out: &mut Vec<u8>, resp: &HttpResponse, len: Option<u64>, close
     let mut server = false;
     let mut has_alt_svc = false;
     for (k, v) in &resp.headers {
-        let skip = ["content-length", "transfer-encoding", "connection", "date"].iter().any(|h| k.eq_ignore_ascii_case(h))
+        let skip = ["content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "date"]
+            .iter()
+            .any(|h| k.eq_ignore_ascii_case(h))
+            || (resp.status != 101 && k.eq_ignore_ascii_case("upgrade"))
+            || (resp.status == 204 && k.eq_ignore_ascii_case("content-type"))
             || k.starts_with(crate::server::TRAILER_PREFIX);
         // Nor one the program named `null`, `server: null` taking Quillo's away too (FEEDBACK55.md,
         // Q-710; branch feedback55).
@@ -3345,14 +3389,8 @@ fn write_head_as(out: &mut Vec<u8>, resp: &HttpResponse, len: Option<u64>, close
         }
     }
     out.extend_from_slice(b"date: ");
-    DATE.with(|d| {
-        let mut d = d.borrow_mut();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if d.0 != now {
-            *d = (now, http_date(now));
-        }
-        crate::interp::push_short_bytes(out, d.1.as_bytes());
-    });
+    let date = current_date_string();
+    crate::interp::push_short_bytes(out, date.as_bytes());
     out.extend_from_slice(b"\r\n");
     if close {
         out.extend_from_slice(b"connection: close\r\n");
@@ -3363,6 +3401,17 @@ fn write_head_as(out: &mut Vec<u8>, resp: &HttpResponse, len: Option<u64>, close
 
 thread_local! {
     static DATE: RefCell<(u64, String)> = const { RefCell::new((u64::MAX, String::new())) };
+}
+
+pub(crate) fn current_date_string() -> String {
+    DATE.with(|d| {
+        let mut d = d.borrow_mut();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        if d.0 != now {
+            *d = (now, http_date(now));
+        }
+        d.1.clone()
+    })
 }
 
 fn push_num(out: &mut Vec<u8>, mut n: u64) {

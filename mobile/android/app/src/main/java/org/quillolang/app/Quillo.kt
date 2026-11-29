@@ -35,4 +35,7 @@ object Quillo {
 
     /** The app went behind the home screen. */
     external fun suspend()
+
+    /** The app came back to the foreground. */
+    external fun resume()
 }

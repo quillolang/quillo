@@ -54,6 +54,9 @@ pub trait Sink {
 
     /// Queues or writes HTTP/2 / HTTP/3 trailers at the end of a stream.
     fn trailers(&mut self, _t: &[(String, String)]) {}
+
+    /// Signals that the stream aborted due to an error before finishing normally.
+    fn abort(&mut self) {}
 }
 
 /// The stream a function is sending on.

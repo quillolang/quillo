@@ -481,100 +481,127 @@ mod imp {
                     }
                 };
                 h3_rt.block_on(async move {
-                    let udp_sock = match std::net::UdpSocket::bind(addr) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = init_tx.send(Err(format!("cannot listen for HTTP/3 on UDP {}: {}", addr, e)));
-                            return;
-                        }
-                    };
-                    #[cfg(unix)]
-                    {
-                        use std::os::fd::AsRawFd;
-                        let size: libc::c_int = 4 << 20;
-                        for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
-                            for want in [size, size / 2, size / 4] {
-                                let ok = unsafe {
-                                    libc::setsockopt(
-                                        udp_sock.as_raw_fd(),
-                                        libc::SOL_SOCKET,
-                                        opt,
-                                        &want as *const libc::c_int as *const libc::c_void,
-                                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                                    )
-                                };
-                                if ok == 0 {
-                                    break;
+                    let mut bound_addrs = vec![addr];
+                    if addr.ip() == std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST) && addr.port() != 0 {
+                        bound_addrs.push(SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), addr.port()));
+                    }
+                    let mut endpoints = Vec::new();
+                    for (idx, at) in bound_addrs.into_iter().enumerate() {
+                        let udp_sock = match std::net::UdpSocket::bind(at) {
+                            Ok(s) => s,
+                            Err(e) if idx == 0 => {
+                                let _ = init_tx.send(Err(format!("cannot listen for HTTP/3 on UDP {}: {}", at, e)));
+                                return;
+                            }
+                            Err(_) => continue,
+                        };
+                        #[cfg(unix)]
+                        {
+                            use std::os::fd::AsRawFd;
+                            let size: libc::c_int = 4 << 20;
+                            for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+                                for want in [size, size / 2, size / 4] {
+                                    let ok = unsafe {
+                                        libc::setsockopt(
+                                            udp_sock.as_raw_fd(),
+                                            libc::SOL_SOCKET,
+                                            opt,
+                                            &want as *const libc::c_int as *const libc::c_void,
+                                            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                                        )
+                                    };
+                                    if ok == 0 {
+                                        break;
+                                    }
                                 }
                             }
                         }
+                        let Some(runtime) = quinn::default_runtime() else {
+                            let _ = init_tx.send(Err("HTTP/3: no async runtime".to_string()));
+                            return;
+                        };
+                        let endpoint = match quinn::Endpoint::new(Default::default(), Some(srv_cfg.clone()), udp_sock, runtime) {
+                            Ok(e) => e,
+                            Err(e) if idx == 0 => {
+                                let _ = init_tx.send(Err(format!("cannot listen for HTTP/3 on UDP {}: {}", at, e)));
+                                return;
+                            }
+                            Err(_) => continue,
+                        };
+                        endpoints.push(endpoint);
                     }
-                    let Some(runtime) = quinn::default_runtime() else {
-                        let _ = init_tx.send(Err("HTTP/3: no async runtime".to_string()));
+                    let Some(first) = endpoints.first() else {
+                        let _ = init_tx.send(Err(format!("cannot listen for HTTP/3 on UDP {}", addr)));
                         return;
                     };
-                    let endpoint = match quinn::Endpoint::new(Default::default(), Some(srv_cfg), udp_sock, runtime) {
-                        Ok(e) => e,
-                        Err(e) => {
-                            let _ = init_tx.send(Err(format!("cannot listen for HTTP/3 on UDP {}: {}", addr, e)));
-                            return;
-                        }
-                    };
-                    let bound_port = endpoint.local_addr().map_or(addr.port(), |a| a.port());
+                    let bound_port = first.local_addr().map_or(addr.port(), |a| a.port());
                     H3_PORT.store(bound_port, Ordering::Relaxed);
                     eprintln!("quillo: HTTP/3 (QUIC) on UDP port {}", bound_port);
                     let _ = init_tx.send(Ok(bound_port));
 
-                    let stop = crate::httpd::stop_notice().notified();
-                    tokio::pin!(stop);
-                    loop {
-                        let incoming = tokio::select! {
-                            biased;
-                            _ = &mut stop => {
-                                endpoint.close(0u32.into(), b"shutting down");
-                                H3_PORT.store(0, Ordering::Relaxed);
-                                break;
-                            }
-                            inc = endpoint.accept() => inc,
-                        };
-                        let Some(incoming) = incoming else { break };
+                    let mut tasks = Vec::with_capacity(endpoints.len());
+                    for endpoint in endpoints {
                         let apps = apps.clone();
-                        tokio::spawn(async move {
-                            let Ok(Ok(conn)) = tokio::time::timeout(std::time::Duration::from_secs(10), incoming).await else { return };
-                            let peer_ip: Arc<str> = Arc::from(conn.remote_address().ip().to_string());
-                            let h3_conn = FastH3Conn::new(conn);
-                            let mut builder = h3::server::builder();
-                            builder.max_field_section_size(64 * 1024).send_grease(false);
-                            let Ok(mut server_conn) = builder.build(h3_conn).await else { return };
-                            let stop_conn = crate::httpd::stop_notice().notified();
-                            tokio::pin!(stop_conn);
-                            loop {
-                                let accepted = tokio::select! {
-                                    biased;
-                                    _ = &mut stop_conn => {
-                                        let _ = server_conn.shutdown(0).await;
-                                        break;
-                                    }
-                                    res = server_conn.accept() => res,
-                                };
-                                match accepted {
-                                    Ok(Some(resolver)) => {
-                                        let apps = apps.clone();
-                                        let peer_ip = peer_ip.clone();
-                                        tokio::spawn(async move {
-                                            let Ok((req, stream)) = resolver.resolve_request().await else { return };
-                                            handle_h3_stream(req, stream, apps, 0, peer_ip).await;
-                                        });
-                                    }
-                                    Ok(None) | Err(_) => break,
-                                }
-                            }
-                        });
+                        tasks.push(tokio::spawn(async move {
+                            serve_h3_endpoint(endpoint, apps).await;
+                        }));
                     }
+                    for t in tasks {
+                        let _ = t.await;
+                    }
+                    H3_PORT.store(0, Ordering::Relaxed);
                 });
             })
             .map_err(|e| format!("cannot start HTTP/3 thread: {}", e))?;
         init_rx.recv().unwrap_or_else(|_| Err("HTTP/3 listener failed to start".into()))
+    }
+
+    async fn serve_h3_endpoint(endpoint: quinn::Endpoint, apps: Arc<Vec<Arc<App>>>) {
+        let stop = crate::httpd::stop_notice().notified();
+        tokio::pin!(stop);
+        loop {
+            let incoming = tokio::select! {
+                biased;
+                _ = &mut stop => {
+                    endpoint.close(0u32.into(), b"shutting down");
+                    break;
+                }
+                inc = endpoint.accept() => inc,
+            };
+            let Some(incoming) = incoming else { break };
+            let apps = apps.clone();
+            tokio::spawn(async move {
+                let Ok(Ok(conn)) = tokio::time::timeout(std::time::Duration::from_secs(10), incoming).await else { return };
+                let peer_ip: Arc<str> = Arc::from(conn.remote_address().ip().to_string());
+                let h3_conn = FastH3Conn::new(conn);
+                let mut builder = h3::server::builder();
+                builder.max_field_section_size(64 * 1024).send_grease(false);
+                let Ok(mut server_conn) = builder.build(h3_conn).await else { return };
+                let stop_conn = crate::httpd::stop_notice().notified();
+                tokio::pin!(stop_conn);
+                loop {
+                    let accepted = tokio::select! {
+                        biased;
+                        _ = &mut stop_conn => {
+                            let _ = server_conn.shutdown(0).await;
+                            break;
+                        }
+                        res = server_conn.accept() => res,
+                    };
+                    match accepted {
+                        Ok(Some(resolver)) => {
+                            let apps = apps.clone();
+                            let peer_ip = peer_ip.clone();
+                            tokio::spawn(async move {
+                                let Ok((req, stream)) = resolver.resolve_request().await else { return };
+                                handle_h3_stream(req, stream, apps, 0, peer_ip).await;
+                            });
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            });
+        }
     }
 
     async fn handle_h3_stream<T>(
@@ -589,48 +616,49 @@ mod imp {
         T::SendStream: Send,
     {
         let (parts, _) = request.into_parts();
+        let (method, url, mut hs, has_ce) = match crate::h2srv::normalize_h2_h3_request(&parts) {
+            Ok(v) => v,
+            Err((status, msg)) => {
+                let _ = send_simple(&mut stream, status, &format!("{}\n", msg)).await;
+                return;
+            }
+        };
         let max_body = apps[start % apps.len()].max_body;
         let mut body = Vec::new();
         let may_have_body = !matches!(parts.method, http::Method::GET | http::Method::HEAD)
             || parts.headers.contains_key(http::header::CONTENT_LENGTH);
         if may_have_body {
-            while let Ok(Some(mut chunk)) = stream.recv_data().await {
-                let n = chunk.remaining();
-                if body.len().saturating_add(n) > max_body {
-                    let _ = send_simple(&mut stream, 413, "request body too large\n").await;
-                    return;
+            let slow = std::time::Duration::from_secs(30);
+            let body_started = std::time::Instant::now();
+            loop {
+                match tokio::time::timeout(slow, stream.recv_data()).await {
+                    Ok(Ok(Some(mut chunk))) => {
+                        let n = chunk.remaining();
+                        if body.len().saturating_add(n) > max_body {
+                            let _ = send_simple(&mut stream, 413, "request body too large\n").await;
+                            return;
+                        }
+                        while chunk.has_remaining() {
+                            let slice = chunk.chunk();
+                            body.extend_from_slice(slice);
+                            let len = slice.len();
+                            chunk.advance(len);
+                        }
+                        let elapsed = body_started.elapsed();
+                        if elapsed > slow && body.len() < (elapsed.as_secs_f64() * 1024.0) as usize {
+                            let _ = send_simple(&mut stream, 408, "request took too long\n").await;
+                            return;
+                        }
+                    }
+                    Ok(Ok(None)) | Ok(Err(_)) => break,
+                    Err(_) => {
+                        let _ = send_simple(&mut stream, 408, "request took too long\n").await;
+                        return;
+                    }
                 }
-                while chunk.has_remaining() {
-                    let slice = chunk.chunk();
-                    body.extend_from_slice(slice);
-                    let len = slice.len();
-                    chunk.advance(len);
-                }
             }
         }
-        let method = parts.method.as_str().to_string();
-        let url = parts
-            .uri
-            .path_and_query()
-            .map(|pq| pq.as_str().to_string())
-            .unwrap_or_else(|| "/".into());
-        let mut hs = Vec::with_capacity(parts.headers.len() + 4);
-        let mut has_host = false;
-        for (k, v) in parts.headers.iter() {
-            let name = k.as_str().to_string();
-            if name == "host" {
-                has_host = true;
-            }
-            if let Ok(val) = v.to_str() {
-                hs.push((name, val.to_string()));
-            }
-        }
-        if !has_host {
-            if let Some(auth) = parts.uri.authority() {
-                hs.push(("host".into(), auth.as_str().to_string()));
-            }
-        }
-        let body = if body.is_empty() {
+        let body = if body.is_empty() || !has_ce {
             body
         } else {
             match crate::httpd::decode_gzip_body(&mut hs, body, max_body) {
@@ -749,6 +777,7 @@ mod imp {
                 }
                 let mut queued_buf: Vec<u8> = Vec::new();
                 let mut queued_trailers: Option<Vec<(String, String)>> = None;
+                let mut queued_aborted = false;
                 let mut queued_done = false;
                 loop {
                     match rx.try_recv() {
@@ -762,6 +791,10 @@ mod imp {
                             queued_done = true;
                             break;
                         }
+                        Ok(OutMsg::Abort) => {
+                            queued_aborted = true;
+                            break;
+                        }
                         Ok(_) => {}
                         Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                             queued_done = true;
@@ -769,6 +802,9 @@ mod imp {
                         }
                         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                     }
+                }
+                if queued_aborted {
+                    return;
                 }
                 if queued_done {
                     let _ = tokio::task::unconstrained(async move {
@@ -795,9 +831,13 @@ mod imp {
                 }
                 while let Some(msg) = rx.recv().await {
                     match msg {
+                        OutMsg::Abort => {
+                            return;
+                        }
                         OutMsg::Data(bytes) => {
                             let mut buf: Vec<u8> = if bytes.is_empty() { Vec::new() } else { bytes.to_vec() };
                             let mut pending_trailers = None;
+                            let mut aborted = false;
                             let mut disconnected = false;
                             while buf.len() < 64 * 1024 {
                                 match rx.try_recv() {
@@ -810,6 +850,10 @@ mod imp {
                                         pending_trailers = Some(ts);
                                         break;
                                     }
+                                    Ok(OutMsg::Abort) => {
+                                        aborted = true;
+                                        break;
+                                    }
                                     Ok(_) => {}
                                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                                         disconnected = true;
@@ -817,6 +861,9 @@ mod imp {
                                     }
                                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                                 }
+                            }
+                            if aborted {
+                                return;
                             }
                             if !buf.is_empty() && tokio::task::unconstrained(stream.send_data(Bytes::from(buf))).await.is_err() {
                                 return;
@@ -846,6 +893,7 @@ mod imp {
                 }
                 let _ = tokio::task::unconstrained(stream.finish()).await;
             }
+            Some(OutMsg::Abort) => {}
             _ => {
                 let _ = send_simple(stream, 500, "internal error\n").await;
             }

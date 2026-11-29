@@ -5985,11 +5985,11 @@ fn the_named_paths_are_not_written_while_nothing_is_there() {
         assert_eq!(get(&format!("/w/{}", p)), "refused", "{}", p);
     }
     assert!(!env.exists() && !key.exists());
-    // Beside them, and the certificate, as before.
+    // Beside them is writable; `--tls-cert` cannot be overwritten (F94-1).
     for p in ["conf/app.env2", "conf/key.pem.bak", "conf/other.txt"] {
         assert_eq!(get(&format!("/w/{}", p)), "written", "{}", p);
     }
-    assert_eq!(get("/w/conf/cert.pem"), "written");
+    assert_eq!(get("/w/conf/cert.pem"), "refused");
 }
 
 // ---- slice 5: the database layer reads SQL as each database does (Q-708, Q-727, Q-728, Q-729,

@@ -2600,10 +2600,36 @@ mod quic {
             .unwrap_or_else(|_| unreachable!())
     }
 
+    fn block_on_pg<F, T>(fut: F) -> T
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let rt = crate::pg::runtime();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::Builder::new()
+                .name("quillo-wt-init".into())
+                .spawn(move || rt.block_on(fut))
+                .expect("spawn wt init helper")
+                .join()
+                .expect("wt init helper panicked")
+        } else {
+            rt.block_on(fut)
+        }
+    }
+
     fn start(http: u16) -> Result<Running, String> {
         let rt = crate::pg::runtime();
-        let port = match PORT.load(Relaxed) {
-            0 => http,
+        let explicit_port = PORT.load(Relaxed);
+        let h3_port = crate::h3srv::port();
+        let mut port = match explicit_port {
+            0 => {
+                if h3_port == http && http != 0 {
+                    http.checked_add(1).unwrap_or(0)
+                } else {
+                    http
+                }
+            }
             p => p,
         };
         let ip = ADDR
@@ -2616,11 +2642,11 @@ mod quic {
         } else {
             std::net::IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED)
         };
-        let addr = SocketAddr::new(ip, port);
         let (id, own) = match TLS_CERT.get().zip(TLS_KEY.get()) {
             Some((cert, key)) => {
-                let id = rt
-                    .block_on(Identity::load_pemfiles(cert, key))
+                let cert_buf = cert.clone();
+                let key_buf = key.clone();
+                let id = block_on_pg(async move { Identity::load_pemfiles(&cert_buf, &key_buf).await })
                     .map_err(|e| format!("cannot read the certificate: {}", e))?;
                 // A file with no certificate in it reads, and wtransport then panics on it: said
                 // here instead (FEEDBACK31.md, Q-381; branch feedback27-35-fixes).
@@ -2643,29 +2669,44 @@ mod quic {
         // ticket, keeps the page's own host name, which its certificate hash and its origin go
         // with, and needs nothing of the page. A machine with no IPv6 loopback keeps 127.0.0.1
         // (FEEDBACK80.md, Q-1266; branch feedback72-81).
-        let mut addrs = vec![addr];
-        if addr.ip() == std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST) {
-            addrs.push(SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port));
+        let first_server = match Endpoint::server(config(SocketAddr::new(ip, port), id.clone_identity())) {
+            Ok(s) => Arc::new(s),
+            Err(e) if explicit_port == 0 && port != 0 => {
+                let fallback = Endpoint::server(config(SocketAddr::new(ip, 0), id.clone_identity()))
+                    .map_err(|e2| format!("cannot listen on UDP port {}: {} (fallback: {})", port, e, e2))?;
+                port = fallback.local_addr().map(|a| a.port()).unwrap_or(0);
+                Arc::new(fallback)
+            }
+            Err(e) => return Err(format!("cannot listen on UDP port {}: {}", port, e)),
+        };
+        if port == 0 {
+            port = first_server.local_addr().map(|a| a.port()).unwrap_or(port);
         }
-        let mut servers = Vec::new();
-        for (i, at) in addrs.into_iter().enumerate() {
-            let server = match Endpoint::server(config(at, id.clone_identity())) {
-                Ok(s) => Arc::new(s),
-                Err(e) if i == 0 => {
-                    return Err(format!("cannot listen on UDP port {}: {}", port, e))
+        let mut servers = vec![(SocketAddr::new(ip, port), first_server.clone())];
+        rt.spawn({
+            let server = first_server;
+            async move {
+                loop {
+                    let incoming = server.accept().await;
+                    tokio::spawn(session(incoming));
                 }
-                Err(_) => continue,
-            };
-            rt.spawn({
-                let server = server.clone();
-                async move {
-                    loop {
-                        let incoming = server.accept().await;
-                        tokio::spawn(session(incoming));
+            }
+        });
+        if ip == std::net::IpAddr::from(std::net::Ipv4Addr::LOCALHOST) && port != 0 {
+            let v6_addr = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port);
+            if let Ok(s) = Endpoint::server(config(v6_addr, id.clone_identity())) {
+                let s = Arc::new(s);
+                rt.spawn({
+                    let server = s.clone();
+                    async move {
+                        loop {
+                            let incoming = server.accept().await;
+                            tokio::spawn(session(incoming));
+                        }
                     }
-                }
-            });
-            servers.push((at, server));
+                });
+                servers.push((v6_addr, s));
+            }
         }
         if own {
             // A new certificate before this one ends; pages connecting after
@@ -2711,7 +2752,7 @@ mod quic {
             s.close(GOING.into(), b"server stopping");
         }
         let servers = r.servers.clone();
-        let _ = crate::pg::runtime().block_on(async move {
+        let _ = block_on_pg(async move {
             tokio::time::timeout(Duration::from_millis(500), async {
                 for s in &servers {
                     s.wait_idle().await;

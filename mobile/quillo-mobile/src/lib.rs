@@ -301,4 +301,9 @@ mod android {
     pub extern "system" fn Java_org_quillolang_app_Quillo_suspend<'l>(_: JNIEnv<'l>, _: JObject<'l>) {
         super::quillo_suspend();
     }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_quillolang_app_Quillo_resume<'l>(_: JNIEnv<'l>, _: JObject<'l>) {
+        super::quillo_resume();
+    }
 }

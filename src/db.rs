@@ -857,7 +857,9 @@ unsafe extern "C" fn quillo_open(vfs: *mut rusqlite::ffi::sqlite3_vfs, name: rus
         let path = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned();
         let refused = match std::panic::catch_unwind(|| {
             // By the name SQLite opens and where it really is, as a write of the file is judged.
-            crate::builtins::own_file_apart(Path::new(&path)).map(|why| format!("{}: {}", path, why))
+            crate::builtins::own_file_apart(Path::new(&path))
+                .map(|why| format!("{}: {}", path, why))
+                .or_else(|| attach_sql_refused(&path))
         }) {
             Ok(why) => why,
             Err(_) => Some(format!("{}: {}", path, OWN_QUILLO_OPEN)),
@@ -1063,14 +1065,79 @@ impl Drop for LaterInPlace {
 /// branch feedback86-89).
 #[inline(always)]
 fn sqlite_released<T>(it: &mut Interp, m: &Mutex<Connection>, mut f: impl FnMut(&Connection) -> Result<T, String>) -> Result<T, String> {
+    let _run = SqliteRunGuard::enter(it);
     let c = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let r = f(&c);
+    if let Err(ref e) = r {
+        if DB_PROGRESS_HIT.get() && (e.contains("interrupted") || unsafe { rusqlite::ffi::sqlite3_errcode(c.handle()) } == rusqlite::ffi::SQLITE_INTERRUPT) {
+            return Err(crate::httpd::over_compute());
+        }
+    }
     if r.is_ok() {
         return r;
     }
     let busy = busy_now(&c);
     drop(c);
     sqlite_again(it, m, f, r, busy)
+}
+
+thread_local! {
+    static SQLITE_EXEC_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SQLITE_BASE: std::cell::RefCell<Option<Arc<Path>>> = const { std::cell::RefCell::new(None) };
+    static SQLITE_TENANT: std::cell::RefCell<Option<Arc<str>>> = const { std::cell::RefCell::new(None) };
+    static DB_PROGRESS_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static DB_PROGRESS_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SqliteRunGuard {
+    prev_base: Option<Arc<Path>>,
+    prev_tenant: Option<Arc<str>>,
+    prev_until: Option<std::time::Instant>,
+    prev_hit: bool,
+    started: std::time::Instant,
+}
+
+impl SqliteRunGuard {
+    fn enter(it: &mut Interp) -> Self {
+        SQLITE_EXEC_DEPTH.with(|d| d.set(d.get() + 1));
+        let prev_base = SQLITE_BASE.with(|b| b.borrow_mut().replace(it.base_dir.clone()));
+        let tenant = it.tenant();
+        let prev_tenant = SQLITE_TENANT.with(|t| std::mem::replace(&mut *t.borrow_mut(), tenant));
+        let until = crate::httpd::compute_left().map(|left| std::time::Instant::now() + left);
+        let prev_until = DB_PROGRESS_UNTIL.with(|u| u.replace(until));
+        let prev_hit = DB_PROGRESS_HIT.with(|h| h.replace(false));
+        Self { prev_base, prev_tenant, prev_until, prev_hit, started: std::time::Instant::now() }
+    }
+}
+
+impl Drop for SqliteRunGuard {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed();
+        let hit = DB_PROGRESS_HIT.with(|h| h.replace(self.prev_hit));
+        DB_PROGRESS_UNTIL.with(|u| u.set(self.prev_until));
+        SQLITE_TENANT.with(|t| *t.borrow_mut() = self.prev_tenant.take());
+        SQLITE_BASE.with(|b| *b.borrow_mut() = self.prev_base.take());
+        SQLITE_EXEC_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        if !hit && elapsed >= std::time::Duration::from_secs(5) {
+            static LAST_SLOW_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let prev = LAST_SLOW_LOG.load(std::sync::atomic::Ordering::Relaxed);
+            if now >= prev + 5 && LAST_SLOW_LOG.compare_exchange(prev, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed).is_ok() {
+                eprintln!("quillo: warning: a SQLite query ran for {:.1}s and held its instance", elapsed.as_secs_f64());
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn sqlite_progress(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+    let Some(until) = DB_PROGRESS_UNTIL.with(|u| u.get()) else {
+        return 0;
+    };
+    if std::time::Instant::now() >= until {
+        DB_PROGRESS_HIT.with(|h| h.set(true));
+        return 1;
+    }
+    0
 }
 
 /// Whether the connection's last statement ended on another's lock (`SQLITE_BUSY`, any of its
@@ -1199,11 +1266,9 @@ fn connect(path: &str) -> Result<Connection, rusqlite::Error> {
     // found in review of the coverage fixes; branch feedback82-85). Where none does, `db.open`
     // takes any path, and so may a statement: no statement pays for asking. SAFETY: the
     // connection is open, and the callback keeps no pointer: it is handed none.
-    if crate::confirm::held() {
-        let rc = unsafe { rusqlite::ffi::sqlite3_set_authorizer(c.handle(), Some(authorize), std::ptr::null_mut()) };
-        if rc != rusqlite::ffi::SQLITE_OK {
-            return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rc), Some("the database's statements could not be held".into())));
-        }
+    let rc = unsafe { rusqlite::ffi::sqlite3_set_authorizer(c.handle(), Some(authorize), std::ptr::null_mut()) };
+    if rc != rusqlite::ffi::SQLITE_OK {
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rc), Some("the database's statements could not be held".into())));
     }
     // Quillo's own statements (its first page is made by a table of its own, `wal`).
     let _own = OwnSql::enter();
@@ -1215,6 +1280,8 @@ fn connect(path: &str) -> Result<Connection, rusqlite::Error> {
     // SAFETY: the handle is the connection's own, which the handler lives no longer than.
     let h = unsafe { c.handle() } as usize;
     c.busy_handler(Some(move |count| sqlite_busy(h, count)))?;
+    // SAFETY: `c` is open and `sqlite_progress` keeps no pointers.
+    unsafe { rusqlite::ffi::sqlite3_progress_handler(c.handle(), 10_000, Some(sqlite_progress), std::ptr::null_mut()) };
     // The statements a program makes, compiled once each (see `rows`).
     c.set_prepared_statement_cache_capacity(64);
     // Kept from being written over while it is open (FEEDBACK55.md, Q-702; branch feedback55).
@@ -3033,7 +3100,7 @@ unsafe extern "C" fn authorize(_: *mut std::ffi::c_void, action: std::ffi::c_int
     // Only a taken file's statement is judged so: the main file's and Quillo's own go on with two
     // looks at the thread, no name read, where each action read its names first (measured,
     // 100,000 `db.exec` of the main file under a hold, for the fixes of the review of a65644e).
-    if OWN_SQL.with(|c| c.get()) == 0 && STATEMENTS_TAKEN.get() {
+    if OWN_SQL.with(|c| c.get()) == 0 && crate::confirm::held() && STATEMENTS_TAKEN.get() {
         let writes = match action {
             ffi::SQLITE_INSERT | ffi::SQLITE_UPDATE | ffi::SQLITE_DELETE | ffi::SQLITE_CREATE_TABLE | ffi::SQLITE_CREATE_TEMP_TABLE | ffi::SQLITE_DROP_TABLE | ffi::SQLITE_DROP_TEMP_TABLE | ffi::SQLITE_CREATE_VIEW | ffi::SQLITE_CREATE_TEMP_VIEW => own_name(a1),
             ffi::SQLITE_CREATE_INDEX | ffi::SQLITE_CREATE_TEMP_INDEX | ffi::SQLITE_DROP_INDEX | ffi::SQLITE_DROP_TEMP_INDEX | ffi::SQLITE_CREATE_TRIGGER | ffi::SQLITE_CREATE_TEMP_TRIGGER | ffi::SQLITE_DROP_TRIGGER | ffi::SQLITE_DROP_TEMP_TRIGGER => own_name(a1) || own_name(a2),
@@ -3140,7 +3207,7 @@ unsafe extern "C" fn authorize(_: *mut std::ffi::c_void, action: std::ffi::c_int
     }
     match action {
         ffi::SQLITE_ATTACH => {}
-        ffi::SQLITE_FUNCTION => return if text(a2).is_some_and(|f| f.to_bytes().eq_ignore_ascii_case(b"load_extension")) { ffi::SQLITE_DENY } else { ffi::SQLITE_OK },
+        ffi::SQLITE_FUNCTION if crate::confirm::held() => return if text(a2).is_some_and(|f| f.to_bytes().eq_ignore_ascii_case(b"load_extension")) { ffi::SQLITE_DENY } else { ffi::SQLITE_OK },
         // The folder SQLite makes its temporary files in, the whole process's: not moved by a
         // held program's code, which would have them made anywhere (found trying to get round
         // the hold of ATTACH).
@@ -3149,7 +3216,7 @@ unsafe extern "C" fn authorize(_: *mut std::ffi::c_void, action: std::ffi::c_int
         // `../outside/proxy.lock` (FEEDBACK83.md, Q-1300, found by the review of 4bc1ac9; branch
         // feedback82-85). No other pragma names a file: `journal_mode` and `wal` keep theirs
         // beside the database.
-        ffi::SQLITE_PRAGMA => {
+        ffi::SQLITE_PRAGMA if OWN_SQL.with(|c| c.get()) == 0 && crate::confirm::held() => {
             let named = |n: &[u8]| text(a1).is_some_and(|p| p.to_bytes().eq_ignore_ascii_case(n));
             let why = match text(a2) {
                 Some(_) if named(b"temp_store_directory") || named(b"data_store_directory") => "the folder of SQLite's temporary files is not moved where a quillo.confirmed holds the run",
@@ -3197,29 +3264,86 @@ unsafe extern "C" fn authorize(_: *mut std::ffi::c_void, action: std::ffi::c_int
         }
         _ => return ffi::SQLITE_OK,
     }
-    if !crate::confirm::held() {
+    if OWN_SQL.with(|c| c.get()) > 0 {
         return ffi::SQLITE_OK;
     }
-    // A name worked out in the SQL (`attach ? as x`) is given as none: it is refused.
+    // A name worked out in the SQL (`attach ? as x`) is given as none: under `quillo.confirmed` it is refused.
     let name = text(a1).map(|n| n.to_string_lossy().into_owned());
-    let judged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        STATEMENTS_OF.with(|s| match s.try_borrow() {
-            Ok(s) => crate::confirm::attach_ok(s.file.as_deref(), s.base.as_deref(), name.as_deref()),
-            Err(_) => crate::confirm::attach_ok(None, None, name.as_deref()),
-        })
-    }));
-    match judged {
-        Ok(Ok(())) => ffi::SQLITE_OK,
-        Ok(Err(why)) => {
+    if crate::confirm::held() {
+        let judged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            STATEMENTS_OF.with(|s| match s.try_borrow() {
+                Ok(s) => crate::confirm::attach_ok(s.file.as_deref(), s.base.as_deref(), name.as_deref()),
+                Err(_) => crate::confirm::attach_ok(None, None, name.as_deref()),
+            })
+        }));
+        match judged {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => {
+                STATEMENTS_OF.with(|s| {
+                    if let Ok(mut s) = s.try_borrow_mut() {
+                        s.refused = Some(why);
+                    }
+                });
+                return ffi::SQLITE_DENY;
+            }
+            Err(_) => return ffi::SQLITE_DENY,
+        }
+    }
+    if let Some(ref name) = name {
+        if let Some(why) = attach_sql_refused(name) {
             STATEMENTS_OF.with(|s| {
                 if let Ok(mut s) = s.try_borrow_mut() {
                     s.refused = Some(why);
                 }
             });
-            ffi::SQLITE_DENY
+            return ffi::SQLITE_DENY;
         }
-        Err(_) => ffi::SQLITE_DENY,
     }
+    ffi::SQLITE_OK
+}
+
+/// Refuses `ATTACH` / `VACUUM INTO` paths outside the program's folder (`--allow-path`) or
+/// belonging to another tenant (`F95-2`), whether or not `quillo.confirmed` is in force.
+fn attach_sql_refused(name: &str) -> Option<String> {
+    if SQLITE_EXEC_DEPTH.with(|d| d.get()) == 0 || OWN_SQL.with(|c| c.get()) > 0 {
+        return None;
+    }
+    if name.is_empty() || name == ":memory:" {
+        return None;
+    }
+    if name.starts_with("file:") {
+        return Some(format!("{}: attached SQLite databases cannot use `file:` URIs", name));
+    }
+    let p = Path::new(name);
+    let base_owned = SQLITE_BASE.with(|b| b.borrow().clone());
+    let base = base_owned.as_deref().unwrap_or_else(|| Path::new("."));
+    let full = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| base.join(p), |cwd| cwd.join(p))
+    };
+    if let Some(why) = crate::builtins::own_file_apart(&full) {
+        return Some(format!("{}: {}", full.display(), why));
+    }
+    if !crate::builtins::allowed_db_attach_path(&full, base) {
+        return Some(format!("{}: SQLite cannot attach or copy files outside the program's folder", name));
+    }
+    let folded_full = Path::new(&crate::builtins::fold_name(
+        &crate::statics::sys_form_of(&crate::builtins::real_as_made(&full)).to_string_lossy(),
+    ))
+    .to_path_buf();
+    let target_tenant = tenant_name_of_file(&folded_full);
+    if let Some(target_t) = target_tenant {
+        let cur = SQLITE_TENANT.with(|t| t.borrow().clone());
+        match cur {
+            Some(ref me) if !target_t.eq_ignore_ascii_case(me) => {
+                return Some(format!("{}: cannot attach another tenant's database ({})", name, target_t));
+            }
+            None => {}
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Every SQLite file the program has open (`db.open`, `db.connect`, a tenant's, `$QUILLO_DB`),
@@ -3235,6 +3359,7 @@ struct Opened {
     ids: std::collections::HashMap<crate::statics::FileId, usize>,
     folded: std::collections::BTreeMap<String, usize>,
     templates: Vec<(String, String)>,
+    tenant_paths: std::collections::HashMap<std::path::PathBuf, String>,
 }
 
 /// The program's (FEEDBACK55.md, Q-702; branch feedback55).
@@ -3406,21 +3531,39 @@ pub(crate) fn opened_under(dir: &Path) -> bool {
 /// Whether `p`, folded, is where a target with `{tenant}` puts a tenant's database (or its
 /// journal): one name in the place of `{tenant}` (FEEDBACK55.md, Q-702; branch feedback55).
 pub(crate) fn tenant_file(p: &Path) -> bool {
+    tenant_name_of_file(p).is_some()
+}
+
+/// Returns the tenant name owning `p` (folded path) if `p` matches an opened tenant DB or `{tenant}` template (F95-2).
+pub(crate) fn tenant_name_of_file(p: &Path) -> Option<String> {
     let o = opened_files();
+    if let Some(t) = o.tenant_paths.get(p) {
+        return Some(t.clone());
+    }
     if o.templates.is_empty() {
-        return false;
+        return None;
     }
     let s = p.to_string_lossy();
     let mut forms = vec![&*s];
     forms.extend(["-wal", "-shm", "-journal"].iter().filter_map(|x| s.strip_suffix(x)));
-    o.templates.iter().any(|(before, after)| {
-        forms.iter().any(|f| {
-            f.len() > before.len() + after.len() && f.starts_with(before.as_str()) && f.ends_with(after.as_str()) && {
+    for (before, after) in &o.templates {
+        for f in &forms {
+            if f.len() > before.len() + after.len() && f.starts_with(before.as_str()) && f.ends_with(after.as_str()) {
                 let name = &f[before.len()..f.len() - after.len()];
-                !name.contains(['/', std::path::MAIN_SEPARATOR])
+                if !name.contains(['/', std::path::MAIN_SEPARATOR]) {
+                    return Some(name.to_string());
+                }
             }
-        })
-    })
+        }
+    }
+    None
+}
+
+fn note_tenant_path(p: &Path, tenant: &str) {
+    let real = crate::builtins::real_as_made(p);
+    let folded = Path::new(&crate::builtins::fold_name(&crate::statics::sys_form_of(&real).to_string_lossy())).to_path_buf();
+    let mut o = SQLITE_FILES.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    o.tenant_paths.insert(folded, tenant.to_string());
 }
 
 /// Puts a database in WAL mode, safely when several connections (several
@@ -3693,6 +3836,7 @@ fn tenant_backend(it: &mut Interp, dbs: &Arc<TenantDbs>) -> Result<Arc<Backend>,
     crate::confirm::db_ok(dbs.held, &it.base_dir, &target).map_err(|e| format!("tenant {}: {}", name, e))?;
     if !is_server_url(&target) && target != ":memory:" {
         let full = if Path::new(&target).is_absolute() { Path::new(&target).to_path_buf() } else { it.base_dir.join(&target) };
+        note_tenant_path(&full, &name);
         // Never a file of the program's own `.quillo`, judged before its folder is made
         // (`new_tenant`'s too).
         if let Some(why) = crate::builtins::quillo_refused(it, &full).or_else(|| made_refused(&full)) {
@@ -5596,6 +5740,7 @@ fn exec_inner(
             announce_as(it, scan, on, false)
         }
         Ok(_) => announce(it, scan, on),
+        Err(e) if crate::httpd::is_compute_stop(e) => return fail(line, e.clone()),
         Err(_) => {}
     }
     Ok(res.unwrap_or_else(db_err))
@@ -6519,6 +6664,11 @@ fn query_as(it: &mut Interp, args: Vec<Value>, line: u32, limit: Option<usize>, 
     // branch security).
     if matches!(&rows, Err(e) if e == ROWS_OVER) {
         return Err(crate::httpd::OverMemory.at(line));
+    }
+    if let Err(e) = &rows {
+        if crate::httpd::is_compute_stop(e) {
+            return fail(line, e.clone());
+        }
     }
     if !own {
         committed_inside(&rows, &scan, f, line)?;

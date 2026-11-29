@@ -505,6 +505,7 @@ db.open("data/{tenant}.db")         // a SQLite file per tenant
 db.migrate()                        // run for each tenant's database when it is made
 
 route POST /signup { form: { name: str } } with db {
+    if !re.test(name, "^[a-z0-9][a-z0-9_-]{0,62}$") { reply 400 "Choose a lowercase name (a-z, 0-9, -, _)" }
     let made = new_tenant(name, () => db.exec("insert into settings (plan) values ('free')"))   // makes acme.db
     if is_err(made) { reply 409 "That name is taken" }
     redirect(`https://${name}.example.com/`)
@@ -546,9 +547,11 @@ Built in, nothing to install: the database runs inside the server process, in a 
 next to the program or in memory, with foreign keys on and WAL mode. It is SQLite 3.46,
 with JSON and FTS5 full-text search, and without math functions (`sin`, `radians`).
 Booleans are stored as `0` and `1`, and a column declared `boolean` reads them back as
-`true` and `false`. Queries run on the server's own thread: a long one holds up the
-other requests of its instance. Several processes may share the file: readers do not
-wait, writers take turns, for up to 5 seconds before a write fails as a conflict.
+`true` and `false`. Queries run under the interpreter's lock on the server's thread, stop
+at `--max-compute`, and log a warning past 5 s. SQLite `attach` and `vacuum into` are confined
+to the program's folder (and `--allow-path`) and cannot attach another tenant's database.
+Several processes may share the file: readers do not wait, writers take turns, for up to 5
+seconds before a write fails as a conflict.
 
 ### PostgreSQL
 
@@ -667,9 +670,10 @@ Functions without `with` may do anything.
   whatever its name; `file("app.db")` sends one on purpose.
 - **Streaming, `COPY`, `LISTEN`/`NOTIFY`.** Page with `limit`; insert many rows with
   `values (?, ?), (?, ?)`; use `publish` for notifications.
-- **Per-query time limits, read-only connections, encryption at rest.** These are the
-  database server's settings (`statement_timeout`, a read-only role, the disk's
-  encryption); SQLite has none of them here.
+- **Per-query time limits, read-only connections, encryption at rest.** With `--max-compute`,
+  long SQLite statements are interrupted and answered as a 500; for PostgreSQL or MySQL,
+  use the database server's settings (`statement_timeout`, a read-only role, the disk's
+  encryption). SQLite has no per-connection encryption here.
 
 The [reference](#standard-library-database) has the rest: parameters and their
 traps, type conversions in full, pools and connections, tenants' schemas.

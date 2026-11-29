@@ -1652,7 +1652,7 @@ fn file_once(it: &mut Interp, args: &[Value], line: u32, hosted: Option<&Path>, 
     let sent = hosted.map(|served| crate::statics::Hosted { served: served.to_path_buf(), program: it.base_dir.to_path_buf(), etag: info.etag.clone(), id: info.id });
     let mut copy: Option<Arc<[u8]>> = None;
     if let Some(h) = &sent {
-        if info.id.is_some_and(|id| own_id(id, info.links, info.born).is_some()) || sqlite_journal(&full) {
+        if info.id.is_some_and(|id| own_id(id, info.links, info.born).is_some_and(hidden_from_visitors)) || sqlite_journal(&full) {
             return Ok(Some(not_found()));
         }
         if crate::statics::small(&info) {
@@ -1949,9 +1949,11 @@ fn own() -> std::sync::RwLockReadGuard<'static, Own> {
 pub(crate) const OWN_SOURCE: &str = "it is one of the program's own files";
 pub(crate) const OWN_SETTINGS: &str = "it is the program's settings (.env)";
 pub const OWN_TLS_KEY: &str = "it is the server's TLS key";
+pub const OWN_TLS_CERT: &str = "it is the server's TLS certificate";
 /// A policy the program runs under, by its file's identity: a hard link to it under another name
 /// was served (FEEDBACK75.md, Q-1088, found in review; branch feedback75).
 pub const OWN_POLICY: &str = "it is the program's policy";
+pub(crate) const OWN_APP_TOML: &str = "it is the app's settings (app.toml)";
 /// What the program's files were confirmed to reach (FEEDBACK83.md, Q-1300; branch feedback82-85).
 pub const OWN_CONFIRMED: &str = "it is what the program was confirmed to reach (quillo.confirmed)";
 /// What Quillo keeps for the program beside its files (FEEDBACK85.md, Q-1340, found by the review
@@ -2038,6 +2040,9 @@ pub fn protect_settings(dir: &Path, named: Option<&Path>) {
     if !env_there {
         protect_named(&abs.join(".env"), OWN_SETTINGS);
     }
+    // `quillo.policy` and `app.toml` beside the program cannot be written/overwritten even when absent (F94-1).
+    protect_named(&abs.join("quillo.policy"), OWN_POLICY);
+    protect_named(&abs.join("app.toml"), OWN_APP_TOML);
     let plain = |p: &Path| p.components().filter(|c| !matches!(c, Component::CurDir)).collect::<std::path::PathBuf>();
     if let Some(f) = kept.as_ref().filter(|f| plain(f) != plain(&dir.join(".env")) && plain(f) != plain(&abs.join(".env"))) {
         protect_named(f, OWN_SETTINGS);
@@ -2091,10 +2096,14 @@ pub(crate) fn own_meta(m: &std::fs::Metadata) -> Option<&'static str> {
 /// bytes are the caller's to judge, as they are sent (`sqlite_head`) (FEEDBACK55.md, Q-701 and
 /// Q-702; branch feedback55). The folders are named as the system names the file, so
 /// `/System/Volumes/Data/private/tmp` is `/private/tmp`.
+pub(crate) fn hidden_from_visitors(w: &'static str) -> bool {
+    !matches!(w, OWN_TLS_CERT | OWN_APP_TOML)
+}
+
 pub(crate) fn open_hosted(served: &Path, program: &Path, full: &Path) -> Result<(std::fs::File, std::fs::Metadata), Judged> {
     use Judged::{Refused, Replaced};
     let (f, m) = crate::statics::open_regular(full).map_err(|_| Refused)?;
-    if own_meta(&m).is_some() || crate::statics::id_of(&m).is_some_and(|id| named_id(id).is_some()) {
+    if own_meta(&m).is_some_and(hidden_from_visitors) || crate::statics::id_of(&m).and_then(named_id).is_some_and(hidden_from_visitors) {
         return Err(Refused);
     }
     // Unlinked since it was opened (another saved in its place): no name is left to judge it by,
@@ -4175,6 +4184,13 @@ pub(crate) fn own_file_apart(full: &Path) -> Option<&'static str> {
     }
     // A journal's database is read only where it is a file of bytes, as `own_target` reads it.
     both.iter().filter(|f| crate::db::journal_of(f).is_some_and(|db| std::fs::metadata(&db).map_or(true, |m| m.is_file()))).find_map(|f| crate::db::database_file(f))
+}
+
+/// Whether `full` resolves inside `base` (the program's folder) or an `--allow-path` folder for SQLite ATTACH/VACUUM (F95-2).
+pub(crate) fn allowed_db_attach_path(full: &Path, base: &Path) -> bool {
+    let real = real_as_made(full);
+    let Some(real_base) = crate::statics::real_dir(base) else { return false };
+    crate::statics::within(&real, &real_base) || allowed_dir(&real).is_some()
 }
 
 /// Whether `file()` or `files()` keep the file asked for as `rel` (from the program's folder, as

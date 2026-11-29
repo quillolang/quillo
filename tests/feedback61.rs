@@ -2266,24 +2266,22 @@ fn what_a_waiting_page_sends_is_read_as_it_comes() {
         got
     };
     assert_eq!(ended(&mut c), [0x88, 2, 0x03, 0xf1]);
-    // Not masked, reserved bits set, or a new message before the last ended: passed over.
+    // Not masked, reserved bits set, or a new message before the last ended: closed with 1002 (F94-4).
     let mut odd = ws_frame(0x1, true, b"rsv");
     odd[0] |= 0x40;
-    let mut w = plain(0x1, b"bare");
-    w.extend(odd);
-    w.extend(ws_frame(0x1, false, b"one"));
-    w.extend(ws_frame(0x1, true, b"two"));
+    let mut mid = ws_frame(0x1, false, b"one");
+    mid.extend(ws_frame(0x1, true, b"two"));
+    for bad in [plain(0x1, b"bare"), odd, mid, ws_frame(0x0, true, b"stray")] {
+        let (mut c, mut s) = page(&bad);
+        assert_eq!(heard(&mut s).0, Heard::Gone);
+        assert_eq!(ended(&mut c), [0x88, 2, 0x03, 0xea]);
+    }
+    // A valid binary message (0x2): skipped silently; socket stays open.
+    let mut w = ws_frame(0x2, true, b"bin");
     w.extend(ws_frame(0x1, true, b"ok"));
     let (_c, mut s) = page(&w);
     assert_eq!(heard(&mut s).0, Heard::Text(false));
-    assert_eq!(heard(&mut s).0, Heard::Text(false));
-    assert_eq!(heard(&mut s).0, Heard::Text(false));
     assert_eq!(heard(&mut s), (Heard::Text(true), "ok".into()));
-    // A binary message and a stray part: passed over, nothing told.
-    let mut w = ws_frame(0x2, true, b"bin");
-    w.extend(ws_frame(0x0, true, b"stray"));
-    let (_c, mut s) = page(&w);
-    assert_eq!(heard(&mut s), (Heard::Nothing, String::new()));
     // A pong or a close of 126 bytes, one more than a control frame may have: the socket ends with
     // 1002 (a protocol error). One of 125 is a close as any other, answered with its code.
     for (op, len, want) in [(0xA, 126, 1002u16), (0x8, 126, 1002), (0x8, 125, 1000)] {
@@ -5114,11 +5112,9 @@ fn ws_rest(c: &mut std::net::TcpStream) -> Vec<u8> {
     got
 }
 
-// The frame reader's paths no test took: a message one of whose later parts is not masked is passed
-// over whole, its masked parts after that too (`taken = false`), whatever its length, the limit being
-// for what is taken: at the limit and one byte past it, and under it; an empty part; a character split
-// between parts, taken whole when masked. A close between a message's parts ends the socket with a
-// close of its code, a message passed over or not. Each time, what follows is read as it should be.
+// RFC 6455 compliance (F94-4): a fragmented message whose continuation part is unmasked closes
+// with 1002; valid masked fragments up to the limit succeed and over-limit closes with 1009;
+// a close between masked parts answers with its code.
 #[test]
 fn a_message_whose_later_part_is_not_masked_is_passed_over_and_a_close_between_parts_ends_it() {
     use quillo::ws::Heard;
@@ -5127,116 +5123,78 @@ fn a_message_whose_later_part_is_not_masked_is_passed_over_and_a_close_between_p
         let h = s.heard(16, Duration::from_millis(300), |p| got.extend_from_slice(p));
         (h, String::from_utf8_lossy(&got).into_owned())
     };
-    let mut w = ws_frame(0x1, false, b"ab");
-    w.extend(bare_frame(0x0, true, b"cd"));
-    w.extend(ws_frame(0x1, false, b"a"));
-    w.extend(bare_frame(0x0, false, b"b"));
-    w.extend(ws_frame(0x0, true, b"c"));
-    w.extend(ws_frame(0x1, false, b"x"));
-    w.extend(bare_frame(0x0, true, b""));
-    w.extend(ws_frame(0x1, false, &[0xc3]));
-    w.extend(bare_frame(0x0, true, &[0xa9]));
-    w.extend(ws_frame(0x1, false, &[0xc3]));
+    let mut bare_cont = ws_frame(0x1, false, b"ab");
+    bare_cont.extend(bare_frame(0x0, true, b"cd"));
+    let (mut c, mut s) = ws_pair(&bare_cont);
+    assert_eq!(heard(&mut s).0, Heard::Gone, "bare continuation closes with 1002");
+    assert_eq!(ws_rest(&mut c), [0x88, 2, 0x03, 0xea]);
+
+    let mut w = ws_frame(0x1, false, &[0xc3]);
     w.extend(ws_frame(0x0, true, &[0xa9]));
     w.extend(ws_frame(0x1, false, b""));
     w.extend(ws_frame(0x0, true, b""));
     w.extend(ws_frame(0x1, true, b"ok"));
     let (_c, mut s) = ws_pair(&w);
-    assert_eq!(heard(&mut s).0, Heard::Text(false), "a bare last part");
-    assert_eq!(heard(&mut s).0, Heard::Text(false), "a masked part after a bare one");
-    assert_eq!(heard(&mut s).0, Heard::Text(false), "an empty bare part");
-    assert_eq!(heard(&mut s).0, Heard::Text(false), "é split, its second byte bare");
     assert_eq!(heard(&mut s), (Heard::Text(true), "é".into()), "é split, masked");
     assert_eq!(heard(&mut s), (Heard::Text(true), String::new()), "two empty parts");
     assert_eq!(heard(&mut s), (Heard::Text(true), "ok".into()));
     assert_eq!(heard(&mut s), (Heard::Nothing, String::new()));
-    // The limit (16 here): 8 and 8 masked is taken; 16 masked and 1 bare, 17 in all, and 15 and 1, are
-    // passed over, not refused, and the socket stays; 16 and 1 masked are refused with 1009.
+    // At limit (16) passes; 16 + 1 masked closes with 1009.
     let mut w = ws_frame(0x1, false, &[b'x'; 8]);
     w.extend(ws_frame(0x0, true, &[b'x'; 8]));
-    w.extend(ws_frame(0x1, false, &[b'y'; 16]));
-    w.extend(bare_frame(0x0, true, b"y"));
-    w.extend(ws_frame(0x1, false, &[b'z'; 15]));
-    w.extend(bare_frame(0x0, true, b"z"));
-    w.extend(ws_frame(0x1, false, &[b'v'; 4]));
-    w.extend(bare_frame(0x0, true, &[b'v'; 300]));
     w.extend(ws_frame(0x1, true, b"ok"));
-    let (mut c2, mut s2) = ws_pair(&w);
+    let (_c2, mut s2) = ws_pair(&w);
     assert_eq!(heard(&mut s2), (Heard::Text(true), "x".repeat(16)));
-    assert_eq!(heard(&mut s2).0, Heard::Text(false), "16 and 1 bare");
-    assert_eq!(heard(&mut s2).0, Heard::Text(false), "15 and 1 bare");
-    assert_eq!(heard(&mut s2).0, Heard::Text(false), "4 and 300 bare");
     assert_eq!(heard(&mut s2), (Heard::Text(true), "ok".into()));
-    assert!(s2.send("still"), "the socket stays");
-    let mut frame = [0u8; 7];
-    use std::io::Read;
-    c2.read_exact(&mut frame).unwrap();
-    assert_eq!(&frame, b"\x81\x05still", "no close came before it");
     let mut w = ws_frame(0x1, false, &[b'y'; 16]);
     w.extend(ws_frame(0x0, true, b"y"));
     let (mut c3, mut s3) = ws_pair(&w);
     assert_eq!(heard(&mut s3).0, Heard::Gone);
     assert_eq!(ws_rest(&mut c3), [0x88, 2, 0x03, 0xf1]);
-    // A close between parts: of a message being taken, with a code and with none, and of one passed
-    // over; the socket ends with a close of its code, and what came after is not read.
-    let between = |code: &[u8], bare_part: bool| {
+    // A close between parts of a masked message ends the socket with its code.
+    let between = |code: &[u8]| {
         let mut w = ws_frame(0x1, false, b"ab");
-        if bare_part {
-            w.extend(bare_frame(0x0, false, b"cd"));
-        }
         w.extend(ws_frame(0x8, true, code));
         w.extend(ws_frame(0x1, true, b"after"));
         w
     };
-    for (code, bare_part, want) in [(&[0x03, 0xe8][..], false, vec![0x88, 2, 0x03, 0xe8]), (&[][..], false, vec![0x88, 0]), (&[0x03, 0xe9][..], true, vec![0x88, 2, 0x03, 0xe9])] {
-        let (mut c, mut s) = ws_pair(&between(code, bare_part));
+    for (code, want) in [(&[0x03, 0xe8][..], vec![0x88, 2, 0x03, 0xe8]), (&[][..], vec![0x88, 0])] {
+        let (mut c, mut s) = ws_pair(&between(code));
         assert_eq!(heard(&mut s).0, Heard::Gone, "{:?}", code);
         assert_eq!(ws_rest(&mut c), want, "{:?}", code);
     }
 }
 
-// server.rs's page_said: a message of topics passed over (a later part not masked, reserved bits, a new
-// message before it ended) changes nothing: the topics followed stay, and none is answered. One
-// longer than the most a page follows, passed over, does not end the socket. A message after them is
-// followed. A close between the parts of a message of topics is answered at once with its code, and
-// the page's thread ends.
+// RFC 6455 compliance (F94-4): invalid/unmasked/RSV client frames on /_quillo/live close the
+// connection with 1002; valid frames still update followed topics and a close between parts
+// is answered promptly.
 #[test]
 fn topics_passed_over_leave_the_topics_followed_and_a_close_between_parts_is_answered() {
     use std::io::Write;
     let s = served("q900-passed-over", LIVE_SOCKET);
     let seq = s.seq();
-    let mut p = live_ws(s.port, &format!("since={}&s=&t=a", seq)).unwrap();
     let head = |since: u64| format!("since={}&s=\n", since);
     let quiet = Duration::from_millis(400);
     let soon = Duration::from_secs(2);
-    let mut w = ws_frame(0x1, false, head(seq).as_bytes());
-    w.extend(bare_frame(0x0, true, b"b"));
-    let mut odd = ws_frame(0x1, true, format!("{}c", head(seq)).as_bytes());
-    odd[0] |= 0x40;
-    w.extend(odd);
-    w.extend(ws_frame(0x1, false, format!("{}d", head(seq)).as_bytes()));
-    w.extend(ws_frame(0x1, true, format!("{}e", head(seq)).as_bytes()));
-    // The most a page follows (see topics_sent_down_the_open_socket_are_followed), and one byte more.
-    // Each topic after its signature and a `.` (changed for 0.8.12: FEEDBACK51.md, Q-666).
-    const MOST: usize = 128 + 256 * (448 * 3 + 1) + 256 * (16 + 2);
-    let first = format!("{}g", head(seq));
-    w.extend(ws_frame(0x1, false, first.as_bytes()));
-    w.extend(bare_frame(0x0, true, ",".repeat(MOST + 1 - first.len()).as_bytes()));
-    p.0.write_all(&w).unwrap();
-    assert_eq!(p.told(quiet), None, "a message passed over was answered");
-    for t in ["b", "c", "d", "e", "g"] {
-        s.bump(t);
-    }
-    assert_eq!(p.told(quiet), None, "a topic passed over is followed");
+
+    // Invalid unmasked continuation closes the live socket with 1002 without subscribing `b`.
+    let mut p_bad = live_ws(s.port, &format!("since={}&s=&t=a", seq)).unwrap();
+    let mut bad = ws_frame(0x1, false, head(seq).as_bytes());
+    bad.extend(bare_frame(0x0, true, b"b"));
+    p_bad.0.write_all(&bad).unwrap();
+    assert_eq!(p_bad.frame(soon), Some((0x8, 1002u16.to_be_bytes().to_vec())));
+    assert!(p_bad.ended(soon));
+
+    // Valid masked updates + close between parts still work cleanly.
+    let mut p = live_ws(s.port, &format!("since={}&s=&t=a", seq)).unwrap();
     s.bump("a");
-    assert_eq!(p.told(soon).expect("a, still followed")["changed"], serde_json::json!(["a"]));
+    assert_eq!(p.told(soon).expect("a followed")["changed"], serde_json::json!(["a"]));
     p.text(&format!("{}f", head(s.seq())));
     assert_eq!(p.told(soon).expect("answered")["changed"], serde_json::json!([]));
     s.bump("a");
     assert_eq!(p.told(quiet), None);
     s.bump("f");
     assert_eq!(p.told(soon).unwrap()["changed"], serde_json::json!(["f"]));
-    // A close between the parts.
     p.send(0x1, false, head(s.seq()).as_bytes());
     let t0 = Instant::now();
     p.send(0x8, true, &1000u16.to_be_bytes());

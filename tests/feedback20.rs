@@ -489,7 +489,7 @@ fn an_error_line_is_an_object_where_the_log_is_objects() {
     let (d, f) = app("json-log", "route GET /boom = 1 / 0\nroute GET /value = int(\"x\")\n");
     let log = d.join("log.txt");
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_quillo"))
-        .args(["run", f.to_str().unwrap(), "--port", "0", "--log", "json", "--no-check"])
+        .args(["run", f.to_str().unwrap(), "--port", "0", "--log", "json", "--no-check", "--trust-proxy", "127.0.0.1"])
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(&log).unwrap())
         .spawn()

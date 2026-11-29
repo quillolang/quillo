@@ -93,7 +93,7 @@ fn the_log_and_print_keep_the_text() {
     let d = dir("log", &[("main.qwe", LEAKS)]);
     let log = std::fs::File::create(d.join("log.txt")).unwrap();
     let out = std::fs::File::create(d.join("out.txt")).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_quillo")).arg("run").arg(d.join("main.qwe")).args(["--port", "0"]).env("QUILLO_SECRET", "a secret for this test, long enough to use").stdin(Stdio::null()).stdout(out).stderr(log).spawn().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_quillo")).arg("run").arg(d.join("main.qwe")).args(["--port", "0", "--trust-proxy", "127.0.0.1"]).env("QUILLO_SECRET", "a secret for this test, long enough to use").stdin(Stdio::null()).stdout(out).stderr(log).spawn().unwrap();
     support::stop_with_tests(&child);
     let mut _server = support::Guard::new(child);
     let port = support::port_in_log(&mut _server.0, &d.join("log.txt"), STARTS);

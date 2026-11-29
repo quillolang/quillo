@@ -832,7 +832,8 @@ fn h3_call(
     let res: Result<H3Resp, String> = rt.block_on(async move {
         let mut last_err = None;
         let mut connected = None;
-        for addr in prep.addrs {
+        for (idx, addr) in prep.addrs.iter().enumerate() {
+            let addr = *addr;
             let bind_addr: SocketAddr = if addr.is_ipv6() {
                 ([0u16; 8], 0).into()
             } else {
@@ -853,17 +854,24 @@ fn h3_call(
                     continue;
                 }
             };
-            let wait = connect_limit.min(op_timeout());
-            if wait.is_zero() {
-                return Err("timed out".into());
+            let rem_addrs = (prep.addrs.len() - idx) as u32;
+            let budget = connect_limit.min(op_timeout());
+            if budget.is_zero() {
+                last_err = Some("timed out".into());
+                break;
             }
+            let wait = if rem_addrs > 1 {
+                (budget / rem_addrs).max(Duration::from_millis(500).min(budget))
+            } else {
+                budget
+            };
             match tokio::time::timeout(wait, connecting).await {
                 Ok(Ok(conn)) => {
                     connected = Some(conn);
                     break;
                 }
                 Ok(Err(e)) => last_err = Some(e.to_string()),
-                Err(_) => return Err("timed out".into()),
+                Err(_) => last_err = Some("timed out".into()),
             }
         }
         let conn = connected.ok_or_else(|| last_err.unwrap_or_else(|| "cannot connect over HTTP/3".into()))?;
@@ -1903,6 +1911,21 @@ impl Read for Dechunk {
     }
 }
 
+/// Formats a TLS/transport error with human advice and the target URL (F93-17).
+fn friendly_tls_err(url: &str, e: &str) -> String {
+    if e.contains("CaUsedAsEndEntity") {
+        return format!("{}: the server's certificate is a CA certificate (re-issue a leaf/end-entity certificate with Basic Constraints CA:FALSE)", url);
+    }
+    if e.contains("Error while decoding chunks") {
+        return format!("{}: server ended the chunked response early", url);
+    }
+    if e.starts_with(url) {
+        e.to_string()
+    } else {
+        format!("{}: {}", url, e)
+    }
+}
+
 /// A call cut short by its `timeout` says so, in those words.
 fn timed_out(o: Opts, url: &str, e: String) -> String {
     if o.timeout_ms > 0 && e.contains("timed out") {
@@ -1915,7 +1938,7 @@ fn timed_out(o: Opts, url: &str, e: String) -> String {
         let host = e[..at].rsplit(": ").next().unwrap_or("").trim();
         return format!("{}: refused by public_only: {} is not on the public internet", url, host);
     }
-    e
+    friendly_tls_err(url, &e)
 }
 
 /// Answers kept by `cache`: by method, URL, headers and options, until

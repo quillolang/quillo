@@ -14,8 +14,8 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.16, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
-Features marked *(since 0.8.16)* are built and not released yet: they come in the next
+This guide is for Quillo 0.8.17, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+Features marked *(since 0.8.17)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
 https://github.com/quillolang/quillo/blob/v0.6.0/USERGUIDE.md.
@@ -85,7 +85,8 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--join-as URL` *(since 0.7)* | with `--join`, when the app must call the copy at another address than the one it connects from (`https://billing-3.internal:8443`); it must lead to where the copy joined from |
 | `--no-join`, `--allow-join A,B` *(since 0.7)* | on the app, to take no copies that join, or only copies of these services |
 | `--register URL`, `--service S` | to run several servers behind limer: join its pool at its admin address (the pool named `S`, else the file's name), and share live updates with its other servers; needs `LIMER_ADMIN_SECRET` (see [Several servers](#several-servers)) |
-| `--wt-port N` | when the UDP port of the HTTP port's number is taken or not open: the UDP port pages connect to over WebTransport (see [Channels](#channels)) |
+| `--wt-port N` | when the UDP port of the HTTP port's number is taken or not open (when `--https`/`--http3` uses that UDP port for HTTP/3 without `--wt-port`, WebTransport moves to the next free UDP port automatically): the UDP port pages connect to over WebTransport (see [Channels](#channels)) |
+| `--allowed-hosts A,B` | hostnames and `.domain` suffixes the server answers for under `--watch` (besides localhost/loopback) or via `page_url()` (see [The page's address](#the-pages-address)) |
 | `--https` | serve HTTPS directly (TLS 1.2/1.3, HTTP/2 ALPN, HTTP/1.1, and HTTP/3 over QUIC with `Alt-Svc`) using `--tls-cert` and `--tls-key`, or an auto-generated local dev certificate under `--watch` |
 | `--http3` | also listen for HTTP/3 over QUIC on UDP (`--h3-port` or `--port`, with `--tls-cert`/`--tls-key` or `--watch` dev cert) |
 | `--h3-port N` | the UDP port HTTP/3 listens on (default: the HTTP port) |

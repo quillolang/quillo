@@ -5576,7 +5576,16 @@ for (const k of Object.keys(B.date)) B.date[k] = meta(B.date[k], "date." + k, nu
 // and reliable ones on a stream), else a WebSocket. It is opened again when
 // it drops, and the channels joined again.
 
-const Chan = { subs: new Map(), media: new Map(), joined: new Set(), refused: new Set(), waiting: new Map(), conn: null, running: false, wt: true };
+const Chan = { subs: new Map(), media: new Map(), joined: new Set(), refused: new Set(), waiting: new Map(), conn: null, running: false, wt: true, wake: null };
+if (typeof addEventListener === "function") {
+  addEventListener("online", () => chanWake(true));
+  addEventListener("focus", () => chanWake(false));
+  if (typeof docGet === "function") addEventListener("visibilitychange", () => { if (!docGet("hidden")) chanWake(false); });
+}
+function chanWake(wtAgain) {
+  if (wtAgain) Chan.wt = true;
+  if (Chan.wake) Chan.wake();
+}
 
 B.channel = {
   open: meta((name, f, opts) => {
@@ -5642,8 +5651,12 @@ function chanStart() {
       Chan.conn = null;
       Chan.joined.clear();
       if (!Chan.subs.size && !Chan.media.size) break;
-      await new Promise((r) => setTimeout(r, wait));
-      wait = Math.min(wait * 2, 15000);
+      let woken = false;
+      await new Promise((r) => {
+        const t = setTimeout(() => { Chan.wake = null; r(); }, wait);
+        Chan.wake = () => { woken = true; clearTimeout(t); Chan.wake = null; r(); };
+      });
+      wait = woken ? 500 : Math.min(wait * 2, 15000);
     }
     Chan.running = false;
   })();
@@ -6894,6 +6907,7 @@ function byNow() {
 }
 let effectQueue = [];
 let flushing = false;
+let flushDepth = 0;
 let calcIds = 0;
 
 // What owns what is made while it runs: a component, a row, a branch.
@@ -7240,33 +7254,37 @@ function flush() {
   // No effect is a handler's (see `ownerOf`), nor the code of markup being made (see `Writer`).
   Handling = false;
   Writer = null;
-  while (effectQueue.length) {
-    if (++rounds > 1000) {
-      effectQueue = [];
-      report("updates go round in a loop: something sets what it reads");
-      break;
-    }
-    let q = effectQueue;
-    effectQueue = [];
-    // In the order they were made (mostly so already).
-    for (let i = 1; i < q.length; i++) if (q[i - 1].id > q[i].id) { q.sort((a, b) => a.id - b.id); break; }
-    for (let i = 0; i < q.length; i++) {
-      const c = q[i];
-      if (!c.dead) fresh(c);
-      // What this woke goes first when it was made earlier: a row's `cond &&` before
-      // the place inside it, which must not run once its branch has gone
-      // (FEEDBACK25.md, Q-311; branch feedback26-fixes).
-      if (effectQueue.length && i + 1 < q.length && effectQueue.some((n) => n.id < q[i + 1].id) && ++jumps < 100000) {
-        q = q.slice(i + 1).concat(effectQueue).sort((a, b) => a.id - b.id);
+  flushDepth++;
+  try {
+    while (effectQueue.length) {
+      if (++rounds > 1000) {
         effectQueue = [];
-        i = -1;
+        report("updates go round in a loop: something sets what it reads");
+        break;
+      }
+      let q = effectQueue;
+      effectQueue = [];
+      // In the order they were made (mostly so already).
+      for (let i = 1; i < q.length; i++) if (q[i - 1].id > q[i].id) { q.sort((a, b) => a.id - b.id); break; }
+      for (let i = 0; i < q.length; i++) {
+        const c = q[i];
+        if (!c.dead) fresh(c);
+        // What this woke goes first when it was made earlier: a row's `cond &&` before
+        // the place inside it, which must not run once its branch has gone
+        // (FEEDBACK25.md, Q-311; branch feedback26-fixes).
+        if (effectQueue.length && i + 1 < q.length && effectQueue.some((n) => n.id < q[i + 1].id) && ++jumps < 100000) {
+          q = q.slice(i + 1).concat(effectQueue).sort((a, b) => a.id - b.id);
+          effectQueue = [];
+          i = -1;
+        }
       }
     }
+  } finally {
+    Run = run;
+    Handling = wasH;
+    Writer = wasW;
+    if (--flushDepth === 0) flushing = effectQueue.length ? (queueMicrotask(flush), true) : false;
   }
-  Run = run;
-  Handling = wasH;
-  Writer = wasW;
-  flushing = false;
 }
 
 
@@ -8453,7 +8471,7 @@ function navScrollAt() {
 function navScrollBack(at) {
   if (!at) return;
   const href = location.href, until = Date.now() + 2000;
-  let n = Nav.back = Math.max(Nav.back, 0) + 1;
+  let n = Nav.back = Math.max(Nav.back, 0) + 1, same = 0, lastX = -1, lastY = -1;
   // The person's own scroll, or a key, ends it; its listeners go as it ends.
   const evs = ["wheel", "touchstart", "keydown"];
   const stop = () => {
@@ -8466,7 +8484,9 @@ function navScrollBack(at) {
     if (n < 0) return;
     if (n !== Nav.back || location.href !== href) { stop(); return; }
     window.scrollTo(at[0], at[1]);
-    if (Math.abs(scrollY - at[1]) < 2 && Math.abs(scrollX - at[0]) < 2 || Date.now() > until) { stop(); return; }
+    same = Math.abs(scrollX - lastX) < 1 && Math.abs(scrollY - lastY) < 1 ? same + 1 : 0;
+    lastX = scrollX; lastY = scrollY;
+    if (Math.abs(scrollY - at[1]) < 2 && Math.abs(scrollX - at[0]) < 2 || same > 15 || Date.now() > until) { stop(); return; }
     requestAnimationFrame(look);
   };
   requestAnimationFrame(look);
@@ -8789,8 +8809,17 @@ const URL_ATTRS = ["href", "src", "action", "formaction", "poster", "xlink:href"
 // URLs, each of `values` (split by ;) too, as on the server.
 const animValueAttr = (el, k) => (el.localName === "set" || el.localName === "animate") && /^(to|from|by|values)$/i.test(k);
 
-// javascript: and vbscript: URLs, read as browsers read them.
+// javascript:, vbscript:, and (on navigational attributes) data: URLs.
 function scriptURL(u) { return scriptScheme(u) !== ""; }
+function dataURL(u) { return String(u).replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, "").slice(0, 5).toLowerCase() === "data:"; }
+function unsafeAttrURL(el, k, u) {
+  if (scriptURL(u)) return true;
+  if (!dataURL(u)) return false;
+  const attr = k.toLowerCase(), tag = el ? el.localName : "";
+  return attr === "href" || attr === "action" || attr === "formaction" || attr === "xlink:href"
+    || (attr === "src" && (tag === "iframe" || tag === "embed"))
+    || (attr === "data" && tag === "object");
+}
 // Which of the two it is, for a refusal to name the one given, as on the server (FEEDBACK55.md;
 // branch feedback55).
 function scriptScheme(u) {
@@ -9008,7 +9037,7 @@ function setProp(el, k, v, old) {
   if (k === "href" || k === "src" || k === "action" || k === "formaction" || k === "poster") v = withBase(v);
   let s = v === true ? "" : JSON_ATTR && (Array.isArray(v) || isMap(v)) ? JSON_ATTR(v) : noNul(display(v));
   // The text the attribute will say, whatever the value's type (html too).
-  if (URL_ATTRS.includes(k.toLowerCase()) && scriptURL(s) || animValueAttr(el, k) && s.split(";").some(scriptURL)) v = s = "about:blank#blocked";
+  if (URL_ATTRS.includes(k.toLowerCase()) && unsafeAttrURL(el, k, s) || animValueAttr(el, k) && s.split(";").some(scriptURL)) v = s = "about:blank#blocked";
   if (claiming && el.getAttribute(k) !== s) attrDiffers(el, k, s); // dev
   // What the server's page already says is not written again while taking it up: that starts a
   // frame or a player over, and asks the server twice. One with a listener is started over all
@@ -11115,8 +11144,18 @@ const SLOT_MIS = {};
 function slotMis() { throw SLOT_MIS; }
 function slotMount(inst, el, claim) {
   for (const k of Object.keys(inst.s0)) if (inst.s0[k] instanceof PropOf) inst.s0[k] = inst.props[inst.s0[k].name];
-  let dirty = false, patch;
-  const upd = () => { if (dirty) return; dirty = true; try { patch(false); } finally { dirty = false; } };
+  let dirty = false, again = false, patch;
+  const upd = () => {
+    if (inst.dead) return;
+    if (dirty) { again = true; return; }
+    dirty = true;
+    try {
+      let n = 0;
+      do { again = false; patch(false); } while (again && ++n < 100);
+    } finally {
+      dirty = false;
+    }
+  };
   const init = (c) => {
     patch = inst.def.$slot(el, inst.s0, inst.props, upd, c);
     if (c) patch(true);

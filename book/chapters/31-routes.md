@@ -837,7 +837,7 @@ fn touch() {
 
 ### Who a proxy says the visitor is
 
-Quillo ends no TLS itself and speaks no Kerberos. A proxy in front does: it checks a client
+With `--https`, Quillo ends TLS itself for HTTPS and HTTP/3; it speaks no Kerberos, so behind a proxy ending mutual TLS or Kerberos, the proxy checks a client
 certificate from the company's CA, or signs a person in with Kerberos (SPNEGO, Windows'
 integrated sign-in), and says who it was in a header. Name that header when the program
 starts, beside the proxy *(since 0.8.9: the program read the header itself)*:
@@ -980,8 +980,8 @@ route GET /intranet {
   an `etag` is a 304 to a `GET` or `HEAD` whose `If-None-Match` holds it, as files are:
   `` respond(200, v, { etag: `"${version}"` }) ``, and the log and the metrics count it as
   a 304. Header names are written in lower case, and a name or value with a control character (a line break) is
-  a runtime error. `content-length`, `transfer-encoding`, `connection` and `date` are
-  the server's, whatever is given. `trailers` in the map (`respond(200, body, { trailers: { "x-checksum": sum } })`) sends HTTP/2 and HTTP/3 trailing headers after the body (ignored on HTTP/1.1).
+  a runtime error. `content-length`, `transfer-encoding`, `connection` (only `"close"` on HTTP/1.1 is acted on), `keep-alive`, `proxy-connection`, `te`, `upgrade` (outside 101) and `date` are
+  the server's, whatever is given. `trailers` in the map (`respond(200, body, { trailers: { "x-checksum": sum } })`) sends HTTP/2 and HTTP/3 trailing headers after the body (ignored on HTTP/1.1, and on statuses without a body such as 204, 205 or 304). Hop-by-hop, framing, `host`, `content-length` and `content-encoding` headers cannot be sent as trailers and raise a runtime error.
 - A page whose route, group middleware or server fn reads `request.headers`,
   `request.cookies` or `request.ip`, or passes `request` on, is `private`, whatever its
   status, and a translated page varies by `Accept-Language` and `Cookie`. Middleware that
@@ -1015,9 +1015,7 @@ route GET /intranet {
 - Every answer carries `server: Quillo` (unless the route or `site_headers` sets `server`), `date`,
   `x-request-id` and `x-content-type-options: nosniff`. Every HTML page carries
   `x-frame-options: SAMEORIGIN`, unless the route sets one or a
-  `content-security-policy` with `frame-ancestors`. None carries `Strict-Transport-Security`
-  from Quillo, which serves plain HTTP, whatever `X-Forwarded-Proto` says: the proxy in front
-  that serves HTTPS sends it, or the program does, with
+  `content-security-policy` with `frame-ancestors`. Quillo sends no `Strict-Transport-Security` by default (behind a proxy that ends TLS, the proxy sends it); under `--https` or behind TLS, a program can set it with
   `site_headers({ "strict-transport-security": "max-age=31536000" })`. A page made from who the visitor is
   (it called `session()` or `cookie()`, set a cookie, or read a header of the request or its
   `ip`) carries `cache-control: private` and `vary: cookie`, so a shared cache never gives
@@ -1608,7 +1606,7 @@ Each packet adds a line, `hall: 21.5 °C`, to every page open on `/`, without a 
   back to where a packet came from, from the port it came to (as most protocols expect).
   `data` is text, a list of byte values, or any other value as JSON; a packet holds up to
   65,507 bytes. Both return `null`, or an error value when the host has no address or the
-  system refuses the packet; more than 65,507 bytes, `null` data, or a `from` port the
+  system refuses the packet; a port outside `1..65535`, more than 65,507 bytes, `null` data, or a `from` port the
   program does not listen on is a runtime error. A host name with both kinds of address
   is sent to over IPv4. They need the `net` effect.
 - With [`--reload`](#options-of-quillo-run) and [`--watch`](#options-of-quillo-run), a port the program still listens on stays open, and its
@@ -2780,7 +2778,7 @@ server fn refund(account: int, cents: int) for ["shop"] {
   the SPIFFE id whole, as Istio's policies name principals
   (`for ["spiffe://cluster.local/ns/shop/sa/shop"]`) *(since 0.8.7: its last part, so a
   workload called `shop` in any namespace was `shop`)*, else the subject's CN
-  (`for ["shop"]`). Quillo ends no TLS itself, so the header is believed only from an
+  (`for ["shop"]`). Behind a proxy ending mutual TLS, the header is believed only from an
   address the option [`--trust-proxy`](#options-of-quillo-run) names
   (`quillo run billing.qwe --as-service --trust-proxy 10.0.0.2`); from anyone else it is
   a 401. More precisely:

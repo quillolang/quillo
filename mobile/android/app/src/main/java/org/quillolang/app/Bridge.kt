@@ -57,22 +57,57 @@ class Bridge(private val activity: MainActivity, private val web: WebView) {
             if (!isMainFrame) return@addWebMessageListener
             wireReply = reply
             val text = msg.data ?: return@addWebMessageListener
-            Thread { Quillo.bridge(text) }.start()
+            WirePump.send(text)
         }
         WebViewCompat.addDocumentStartJavaScript(web, Quillo.shellJs("quilloWire.postMessage", "bridge") + "\nquilloWire.onmessage = (e) => document.dispatchEvent(new CustomEvent(\"quillo-wire-receive\", { detail: e.data }));", program)
-        Thread {
-            while (!closed) {
-                val m = Quillo.bridgeNext(1000) ?: continue
-                activity.runOnUiThread { wireReply?.postMessage(m) }
-            }
-        }.start()
+        WirePump.bind(deliver)
     }
 
     /** Where the program's messages for the page go: the page that last sent one. */
     @Volatile private var wireReply: JavaScriptReplyProxy? = null
     @Volatile private var closed = false
+    private val deliver: (String) -> Unit = { m ->
+        activity.runOnUiThread {
+            if (!closed) wireReply?.postMessage(m)
+        }
+    }
 
-    fun close() { closed = true }
+    fun close() {
+        closed = true
+        wireReply = null
+        WirePump.unbind(deliver)
+    }
+
+    /** Process-scoped reader/sender for Rust's global OUTBOX across Activity recreations (Q-1423). */
+    private object WirePump {
+        @Volatile private var target: ((String) -> Unit)? = null
+        private var started = false
+        private val sender = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "quillo-wire-send").apply { isDaemon = true }
+        }
+
+        fun send(text: String) {
+            sender.execute { Quillo.bridge(text) }
+        }
+
+        @Synchronized
+        fun bind(deliver: (String) -> Unit) {
+            target = deliver
+            if (started) return
+            started = true
+            Thread({
+                while (true) {
+                    val m = Quillo.bridgeNext(1000) ?: continue
+                    target?.invoke(m)
+                }
+            }, "quillo-wire-pump").apply { isDaemon = true }.start()
+        }
+
+        @Synchronized
+        fun unbind(deliver: (String) -> Unit) {
+            if (target === deliver) target = null
+        }
+    }
 
     private fun onMessage(msg: WebMessageCompat, reply: JavaScriptReplyProxy) {
         val m = try { JSONObject(msg.data ?: "{}") } catch (e: Exception) { return }

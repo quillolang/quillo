@@ -494,7 +494,7 @@ fn a_requests_id_goes_with_the_calls_it_makes() {
     let (pe, pf) = (free_port(), free_port());
     let _e = start(&d.join("echo.qwe"), pe, &[], &[("QUILLO_SERVICE_SECRET", secret)]);
     let url = format!("http://127.0.0.1:{}", pe);
-    let _f = start(&d.join("front.qwe"), pf, &[], &[("QUILLO_SERVICE_SECRET", secret), ("QUILLO_SERVICE_ECHO", &url)]);
+    let _f = start(&d.join("front.qwe"), pf, &["--trust-proxy", "127.0.0.1"], &[("QUILLO_SERVICE_SECRET", secret), ("QUILLO_SERVICE_ECHO", &url)]);
     // Given: the same id here, at the service, and in the answer.
     let (status, head, body) = get_raw(pf, "/rid", &[("X-Request-Id", "trace-42")]);
     assert_eq!((status, body.as_str()), (200, "trace-42 trace-42"));

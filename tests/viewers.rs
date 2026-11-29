@@ -426,10 +426,11 @@ fn every_cookie_line_tells_viewers_apart() {
 // was given `token=ALICE`. A run that read the request is now no one else's at all.
 #[test]
 fn nothing_that_read_the_request_goes_to_anyone_else() {
-    let (_d, s) = one(
+    let d = app(
         "headers-read",
-        "server fn by(name) = request.headers[name]\nserver fn by_id() = request.id\n",
+        &[("main.qwe", "server fn by(name) = request.headers[name]\nserver fn by_id() = request.id\n")],
     );
+    let s = serve_with(&d.join("main.qwe"), &["--metrics", "--trust-proxy", "127.0.0.1"]);
     for (name, alice, bob) in [
         ("referer", "https://x.test/invite?token=ALICE", "https://x.test/invite?token=BOB"),
         ("if-none-match", "\"alice\"", "\"bob\""),

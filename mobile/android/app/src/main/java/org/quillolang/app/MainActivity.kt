@@ -182,14 +182,6 @@ class MainActivity : Activity() {
                 return true
             }
         }
-        if (state != null) web.restoreState(state)
-        val said = Program.start(this)
-        if (said.startsWith("error: ")) {
-            web.loadData("<meta name=viewport content='width=device-width'><body style='font:16px sans-serif;padding:24px'><h2>The program did not start</h2><pre style='white-space:pre-wrap'>${said.removePrefix("error: ")}</pre>", "text/html", "utf-8")
-            return
-        }
-        origin = ORIGIN
-        bridge.attach(if (site.isEmpty()) setOf(origin) else setOf(origin, site))
         // Back goes back in the program's pages first. From Android 13 the system asks
         // for a callback (predictive back, the only way from Android 16); before, the
         // key comes to onBackPressed.
@@ -198,7 +190,18 @@ class MainActivity : Activity() {
                 if (web.canGoBack()) web.goBack() else finish()
             }
         }
-        if (state == null) web.loadUrl(said)
+        Program.startAsync(this) { said ->
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                if (said.startsWith("error: ")) {
+                    web.loadData("<meta name=viewport content='width=device-width'><body style='font:16px sans-serif;padding:24px'><h2>The program did not start</h2><pre style='white-space:pre-wrap'>${said.removePrefix("error: ")}</pre>", "text/html", "utf-8")
+                    return@runOnUiThread
+                }
+                origin = ORIGIN
+                bridge.attach(if (site.isEmpty()) setOf(origin) else setOf(origin, site))
+                if (state != null) web.restoreState(state) else web.loadUrl(said)
+            }
+        }
     }
 
     private fun own(url: String) = origin.isNotEmpty() && (url == origin || url == "$origin/" || url.startsWith("$origin/"))
@@ -265,6 +268,8 @@ class MainActivity : Activity() {
     @Deprecated("The system back button goes back in the program's pages first.")
     override fun onBackPressed() { if (web.canGoBack()) web.goBack() else @Suppress("DEPRECATION") super.onBackPressed() }
 
+    override fun onStart() { super.onStart(); Quillo.resume() }
+
     override fun onStop() { Quillo.suspend(); super.onStop() }
 
     companion object {
@@ -278,33 +283,60 @@ class MainActivity : Activity() {
 
 /** The program, started once per process. */
 object Program {
-    private var said: String? = null
+    @Volatile private var said: String? = null
+    private var starting = false
+    private val waiters = ArrayList<(String) -> Unit>()
 
-    fun start(activity: Activity): String {
-        said?.let { return it }
-        // Assets are not files: the program is unpacked into the app's files first.
-        val bundle = File(activity.filesDir, "bundle")
-        bundle.deleteRecursively()
-        unpack(activity, "program", bundle)
-        val data = File(activity.filesDir, "quillo").apply { mkdirs() }
-        val started = System.currentTimeMillis()
-        // `main` in app.toml (FEEDBACK20.md, Q-169; branch feedback20-fixes).
-        val failed = Quillo.open(bundle.path, data.path, activity.getString(R.string.quillo_main), device(activity))
-        val result = if (failed.isEmpty()) MainActivity.ORIGIN + "/" else "error: $failed"
-        Log.i("quillo", "${if (failed.isNotEmpty()) "did not start: $failed" else "started"} in ${System.currentTimeMillis() - started} ms: data in ${data.path}")
-        said = result
-        return result
+    fun startAsync(activity: Activity, done: (String) -> Unit) {
+        said?.let { done(it); return }
+        val appCtx: android.content.Context
+        val filesDir: File
+        val mainName: String
+        val deviceJson: String
+        synchronized(this) {
+            said?.let { done(it); return }
+            waiters.add(done)
+            if (starting) return
+            starting = true
+            appCtx = activity.applicationContext
+            filesDir = activity.filesDir
+            mainName = activity.getString(R.string.quillo_main)
+            deviceJson = device(activity)
+        }
+        Thread({
+            val result = try {
+                // Assets are not files: the program is unpacked into the app's files first.
+                val bundle = File(filesDir, "bundle")
+                bundle.deleteRecursively()
+                unpack(appCtx, "program", bundle)
+                val data = File(filesDir, "quillo").apply { mkdirs() }
+                val started = System.currentTimeMillis()
+                // `main` in app.toml (FEEDBACK20.md, Q-169; branch feedback20-fixes).
+                val failed = Quillo.open(bundle.path, data.path, mainName, deviceJson)
+                val r = if (failed.isEmpty()) MainActivity.ORIGIN + "/" else "error: $failed"
+                Log.i("quillo", "${if (failed.isNotEmpty()) "did not start: $failed" else "started"} in ${System.currentTimeMillis() - started} ms: data in ${data.path}")
+                r
+            } catch (e: Exception) {
+                "error: ${e.message ?: "the program did not start"}"
+            }
+            val callbacks = synchronized(this) {
+                said = result
+                starting = false
+                ArrayList(waiters).also { waiters.clear() }
+            }
+            for (cb in callbacks) cb(result)
+        }, "quillo-start").start()
     }
 
-    private fun unpack(activity: Activity, from: String, to: File) {
-        val names = activity.assets.list(from) ?: return
+    private fun unpack(ctx: android.content.Context, from: String, to: File) {
+        val names = ctx.assets.list(from) ?: return
         if (names.isEmpty()) {
             to.parentFile?.mkdirs()
-            activity.assets.open(from).use { i -> to.outputStream().use { o -> i.copyTo(o) } }
+            ctx.assets.open(from).use { i -> to.outputStream().use { o -> i.copyTo(o) } }
             return
         }
         to.mkdirs()
-        for (n in names) unpack(activity, "$from/$n", File(to, n))
+        for (n in names) unpack(ctx, "$from/$n", File(to, n))
     }
 
     /** What only the app knows of the device, for the program's platform(). */

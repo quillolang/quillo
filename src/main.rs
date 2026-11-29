@@ -1567,9 +1567,12 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
         return Err(2);
     }
     // The key is not served under any name, nor written over; the certificate is public
-    // (FEEDBACK55.md, Q-701; branch feedback55).
+    // but cannot be overwritten (FEEDBACK55.md, Q-701; FEEDBACK94, F94-1).
     if let Some(key) = quillo::wt::TLS_KEY.get() {
         quillo::builtins::protect_named(key, quillo::builtins::OWN_TLS_KEY);
+    }
+    if let Some(cert) = quillo::wt::TLS_CERT.get() {
+        quillo::builtins::protect_named(cert, quillo::builtins::OWN_TLS_CERT);
     }
     if o.http3 && o.no_http3 {
         eprintln!("quillo: --http3 and --no-http3 cannot both be set");

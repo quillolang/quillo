@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.17 (2026-11-29)
+
+Reliability, event-loop responsiveness, protocol conformance (`HTTP/1.1` over TLS, `HTTP/2`, `HTTP/3`, WebTransport, FastCGI), security hardening, and SQLite compute/tenant isolation improvements (FEEDBACK92–95).
+
+### Fixed
+
+- **Protocols & Event Loops (`Q-1420`, `Q-1421`, `Q-1422`, `Q-1423`, `Q-1424`, `Q-1425`, `src/httpd.rs`, `src/h2srv.rs`, `src/h3srv.rs`, `src/wt.rs`, `src/embed.rs`, `src/interp.rs`, `src/client/runtime.js`, `mobile/`)**:
+  - **`Q-1420` / `F93-1` / `F93-2` / `F93-7`**: Fixed `httpd::flush` TLS buffering truncation past 64 KiB by streaming chunks incrementally interleaved with `write_tls` and draining only bytes consumed; offloaded `h2srv` `relay_detached` to `spawn_blocking` and `unlocked_as` waits via `block_here`; prevented `wt::quic::start` and `close_all` from nesting `rt.block_on` on Tokio worker threads; and let WebTransport automatically choose the next free UDP port when HTTP/3 owns the HTTP port under `--https`/`--http3` so both run together.
+  - **`Q-1421` / `Q-1422` / `Q-1423`**: Moved `embed::Program` detached relays onto `"quillo-embed-relay"` threads with elastic worker scaling (`WORKERS` 4 → `MAX_WORKERS` 64); prevented WebView/mobile startup UI blocking with background program boot (`App.swift` / `MainActivity.kt` / `Bridge.kt`) and non-blocking bounded socket bridge writers with per-page unique socket IDs and clean close handling.
+  - **`Q-1424` / `Q-1425`**: Guarded client runtime `flush()` state cleanup with `try ... finally` and depth counting, prevented stale `slotMount` updates and missed `again` re-patches, wired browser `Chan` reconnect wakeups to `online`/`focus`/`visibilitychange`, and stopped `navScrollBack` on clamped scroll offsets.
+  - **HTTP/2, HTTP/3, HTTP client & FastCGI (`F93-3`–`F93-18`)**: Combined split `cookie` headers on HTTP/2 & HTTP/3; aborted mid-stream failures with `RST_STREAM` / QUIC reset instead of clean EOF; added HTTP/2 idle (60 s), slow-body (30 s / `<1 KiB/s` → `408`), and stalled-writer (`reserve_capacity` + `CANCEL`) timeouts; bound `[::1]` alongside `127.0.0.1` for HTTP/3 and fixed QUIC multi-address `localhost` fallback (`F93-6`); enforced `:authority` vs `host` matching (`400`), 100-header cap (`431`), uppercase method check (`501`), `Date` header, Hop-by-Hop header stripping on HTTP/1.1 (`keep-alive`/`proxy-connection`/`te`/non-101 `upgrade`), and bodyless `204` trailer/content-type removal; translated CA-as-leaf TLS errors with URL context; and propagated FastCGI `SERVER_PROTOCOL`, lowercase method validation, bodyless `GET` `content-length` omission, and truncated `STDIN` checks.
+- **Security Hardening (`FEEDBACK94`)**:
+  - Protected `--tls-cert` (`OWN_TLS_CERT`), `quillo.policy`, and `app.toml` beside the main program from being overwritten even before existing (`F94-1`); added static open-redirect `quillo check` warnings for unguarded `redirect()` / `respond(..., { headers: { location } })` values (`F94-2`); tightened WebSocket `/_quillo/live` framing to close with `1002`/`1007` on unmasked client frames, RSV bits, unknown/fragmented control opcodes, and invalid UTF-8 (`F94-4`); restricted trusting `x-request-id` to trusted proxies (`--trust-proxy`), FastCGI, split apps, and service calls (`F94-5`); and blocked `data:` URLs on navigational/frame attributes (`href`, `action`, `formaction`, `iframe[src]`, `object[data]`, `embed[src]`) on server and client (`F94-6`).
+- **SQLite Compute Limits, Tenant Isolation & Docs (`FEEDBACK95`)**:
+  - Wired `--max-compute` into SQLite via `sqlite3_progress_handler` so runaway SQLite queries abort cleanly (`500`) without stalling the server indefinitely, and added a 5 s slow-query warning (`F95-1`).
+  - Enforced `ATTACH` and `VACUUM INTO` path confinement to the program folder (`--allow-path`) and per-tenant DB isolation (`SQLITE_ATTACH` authorizer + VFS `quillo_open`) even without `quillo.confirmed` (`F95-2`).
+  - Updated `USERGUIDE.md` and `book/` chapters for `--https` TLS termination & HSTS guidance (`F94-7`), `--allowed-hosts` (`F95-4`), SQLite vs pooled DB concurrency (`F95-5`), `new_tenant` name validation example (`F95-3`), rejected trailer headers (`F93-18`), and `udp.send` port range errors (`F93-16`).
+
 ## 0.8.16 (2026-11-29)
 
 Reliability and CI maintenance release on top of 0.8.15.

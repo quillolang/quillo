@@ -6564,8 +6564,20 @@ impl Worker {
             };
             self.program = current;
         }
-        // The request's id: given (another service calling, a proxy), or made.
-        let rid = crate::service::request_id(req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-request-id")).map(|(_, v)| v.as_str()));
+        // The request's id: given only from a trusted proxy (--trust-proxy), web server (fcgi),
+        // split app, or service-to-service call; otherwise generated fresh (F94-5).
+        let trusted_rid = crate::httpd::web_server_scheme()
+            || crate::httpd::takes_app_word()
+            || (crate::httpd::trusts_proxies()
+                && req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(crate::httpd::PROXIED)))
+            || (req.url.starts_with("/_quillo/service/")
+                && req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-quillo-service") || k.eq_ignore_ascii_case("x-quillo-app")));
+        let given_rid = if trusted_rid {
+            req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("x-request-id")).map(|(_, v)| v.as_str())
+        } else {
+            None
+        };
+        let rid = crate::service::request_id(given_rid);
         crate::httpd::request_began(&req.method, &log_url(&req.url), &rid);
         let prefetch = is_prefetch(&req);
         // Its body's text, and what reading it as JSON or a form makes, held to `--max-memory`
@@ -6708,7 +6720,11 @@ impl Worker {
                         !chunked
                     } else {
                         // Unchunked, the end of the answer is the end of the connection.
-                        !matches!(crate::stream::run(it, p, sink, chunked), crate::stream::Ended::Done) || !chunked
+                        let ended = crate::stream::run(it, p, sink, chunked);
+                        if !matches!(ended, crate::stream::Ended::Done) {
+                            sink.abort();
+                        }
+                        !matches!(ended, crate::stream::Ended::Done) || !chunked
                     };
                     streamed = Some(close);
                 }
@@ -7337,14 +7353,12 @@ fn start_h3_if_configured(
         let has_channels = apps
             .first()
             .is_some_and(|a| matches!(&*a.current().1, Loaded::Ready(it) if !it.site.channels.is_empty()));
-        let wt_port = match crate::wt::PORT.load(std::sync::atomic::Ordering::Relaxed) {
-            0 => bound.port(),
-            p => p,
-        };
+        let explicit_wt_port = crate::wt::PORT.load(std::sync::atomic::Ordering::Relaxed);
         if has_channels
             && !crate::wt::DISABLED.load(std::sync::atomic::Ordering::Relaxed)
             && explicit_port.is_none()
-            && udp_port == wt_port
+            && explicit_wt_port != 0
+            && udp_port == explicit_wt_port
         {
             eprintln!("quillo: HTTP/3 skipped on UDP port {} (shared with WebTransport; pass --h3-port N or --wt-port N to run both)", udp_port);
             return Ok(());

@@ -1436,10 +1436,9 @@ program started from elsewhere (`quillo run app/main.qwe`, or a service manager)
 with `unable to open database`. Start the program in its folder (systemd's
 `WorkingDirectory=`), or give an absolute path: `pragma database_list` gives the
 database's, so `db.exec("vacuum into ?", db.one("pragma database_list").file + ".bak")`
-puts the copy beside it from any folder. Under a `quillo.confirmed` *(since 0.8.11)*, a file
-SQL attaches (`attach`, `vacuum into`) is held as `db.open`'s is, to what the file running the
-statement was confirmed to write, counted from that same folder (see [What a program
-reaches](#what-a-program-reaches)).
+puts the copy beside it from any folder. SQLite `attach` and `vacuum into` are confined to the
+program's folder (and [`--allow-path`](#options-of-quillo-run)), cannot attach another tenant's
+database, and are additionally held per file when a `quillo.confirmed` *(since 0.8.11)* is in force (see [What a program reaches](#what-a-program-reaches)).
 
 **PostgreSQL:**
 
@@ -1849,6 +1848,7 @@ route GET /signup =                 // at www.example.com, which needs no databa
     </form>
 
 route POST /signup { form: { name: str } } with db {
+    if !re.test(name, "^[a-z0-9][a-z0-9_-]{0,62}$") { reply 400 "Choose a lowercase name (a-z, 0-9, -, _)" }
     let made = new_tenant(name, () => db.exec("insert into settings (plan) values ('free')"))   // makes acme.db
     if is_err(made) { reply 409 "That name is taken" }
     redirect(`https://${name}.example.com/`)

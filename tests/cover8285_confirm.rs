@@ -1670,11 +1670,11 @@ fn sqlite_attach_and_vacuum_into_are_held_to_the_file_that_runs_them() {
     std::fs::create_dir_all(d.join("data")).unwrap();
     std::fs::create_dir_all(root.join("outside")).unwrap();
     std::os::unix::fs::symlink("../../outside", d.join("data/out")).unwrap();
-    // Nothing held: another app's database made, and attached, as before.
+    // Nothing held: another app's database is opened, while ATTACH outside the program folder is refused (F95-2).
     let maker = root.join("maker");
     write(&maker, "main.qwe", "db.open(\"../outside/other.db\")\nlet _t = db.exec(\"create table secrets (v text)\")\nlet _r = db.exec(\"insert into secrets values ('s3cr3t')\")\nprint(\"attached: \" + str(db.exec(\"attach '../outside/free.db' as f\")))\nprint(\"ext: \" + str(db.query(\"select load_extension('x')\")))\n");
     let out = f1_run(&maker);
-    assert!(out.contains("attached: { changes: 0, last_id: null }\next: err(\"db: not authorized\")"), "{}", out);
+    assert!(out.contains("outside the program's folder") && out.contains("ext: err(\"db: not authorized\")"), "{}", out);
     write(
         &d,
         "kit/k.qwe",
@@ -1709,7 +1709,7 @@ fn sqlite_attach_and_vacuum_into_are_held_to_the_file_that_runs_them() {
     assert!(!out.contains("s3cr3t"), "{}", out);
     assert!(out.contains("\ntmpdir read: [") && !out.contains("tmpdir read: err"), "{}", out);
     assert!(out.contains("quillo: kit/k.qwe: a database attached by a name worked out in the SQL was refused"), "{}", out);
-    assert_eq!(f1_tree(&root.join("outside")), ["free.db", "other.db"].map(String::from).to_vec());
+    assert_eq!(f1_tree(&root.join("outside")), ["other.db"].map(String::from).to_vec());
     assert!(d.join("data/backup.db").is_file() && d.join("data/other.db").is_file() && !d.join("data/kit.db").exists());
     // Started from another folder: SQLite's relative path is that folder's.
     let two = root.join("app2");

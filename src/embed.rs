@@ -21,7 +21,7 @@ use crate::server::{Answer, App, HttpRequest, HttpResponse, Loaded, Worker};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Where an answer goes: its head, then its body (in parts when it is made as it goes), then
@@ -58,11 +58,15 @@ struct Inner {
     stopping: AtomicBool,
     /// Answers kept for `/_quillo/posted/<id>`: a form's answer, shown once.
     posted: Mutex<HashMap<String, HttpResponse>>,
+    idle_workers: AtomicUsize,
+    total_workers: AtomicUsize,
 }
 
-/// How many threads answer requests: Quillo code runs one at a time, and these let one
-/// request wait (on the network, a timer, the database) while another runs.
+/// How many persistent threads answer requests; extra workers spawn on demand up to `MAX_WORKERS`
+/// so long-lived streamed routes (`stream(...)`) cannot starve the WebView (FEEDBACK92.md, Q-1421).
 const WORKERS: usize = 4;
+const MAX_WORKERS: usize = 64;
+const EXTRA_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Program {
     /// Copies the program bundled at `bundle` into `<data>/app` (see `mobile::sync`), loads
@@ -123,10 +127,12 @@ impl Program {
             next: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
             posted: Mutex::new(HashMap::new()),
+            idle_workers: AtomicUsize::new(0),
+            total_workers: AtomicUsize::new(WORKERS),
         });
         for i in 0..WORKERS {
             let inner = inner.clone();
-            let _ = std::thread::Builder::new().name(format!("quillo-embed-{}", i)).stack_size(crate::server::WORKER_STACK).spawn(move || work(inner));
+            let _ = std::thread::Builder::new().name(format!("quillo-embed-{}", i)).stack_size(crate::server::WORKER_STACK).spawn(move || work(inner, false));
         }
         // Jobs, ticks and calls made later, with no connection to the program (Q-468).
         let local = inner.clone();
@@ -148,6 +154,26 @@ impl Program {
         }
         self.inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add_to(&mut req);
         self.inner.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back((req, reply));
+        if self.inner.idle_workers.load(SeqCst) == 0 && !self.inner.stopping.load(SeqCst) {
+            let mut cur = self.inner.total_workers.load(SeqCst);
+            while cur < MAX_WORKERS {
+                match self.inner.total_workers.compare_exchange_weak(cur, cur + 1, SeqCst, SeqCst) {
+                    Ok(_) => {
+                        let inner = self.inner.clone();
+                        if std::thread::Builder::new()
+                            .name("quillo-embed-extra".into())
+                            .stack_size(crate::server::WORKER_STACK)
+                            .spawn(move || work(inner, true))
+                            .is_err()
+                        {
+                            self.inner.total_workers.fetch_sub(1, SeqCst);
+                        }
+                        break;
+                    }
+                    Err(n) => cur = n,
+                }
+            }
+        }
         self.inner.ready.notify_one();
     }
 
@@ -271,26 +297,47 @@ pub fn request_of(method: &str, url: &str, headers: Vec<(String, String)>, body:
 }
 
 /// What the threads do: take a request, answer it, and wait for the next.
-fn work(inner: Arc<Inner>) {
+fn work(inner: Arc<Inner>, temporary: bool) {
+    struct WorkerGuard(Arc<Inner>);
+    impl Drop for WorkerGuard {
+        fn drop(&mut self) {
+            self.0.total_workers.fetch_sub(1, SeqCst);
+        }
+    }
+    let _guard = WorkerGuard(inner.clone());
     let mut worker = Worker::new(&inner.app);
     loop {
         let job = {
             let mut q = inner.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            loop {
+            inner.idle_workers.fetch_add(1, SeqCst);
+            let popped = loop {
                 if inner.stopping.load(SeqCst) {
-                    return;
+                    break None;
                 }
                 if let Some(j) = q.pop_front() {
-                    break j;
+                    break Some(j);
                 }
-                q = inner.ready.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+                if temporary {
+                    let (next_q, timed) = inner.ready.wait_timeout(q, EXTRA_IDLE_TIMEOUT).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q = next_q;
+                    if timed.timed_out() && q.is_empty() {
+                        break None;
+                    }
+                } else {
+                    q = inner.ready.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            inner.idle_workers.fetch_sub(1, SeqCst);
+            match popped {
+                Some(j) => j,
+                None => return,
             }
         };
-        let (req, mut reply) = job;
+        let (req, reply) = job;
         if worker.outdated(&inner.app) {
             worker = Worker::new(&inner.app);
         }
-        answer(&inner, &mut worker, req, &mut *reply);
+        answer(&inner, &mut worker, req, reply);
     }
 }
 
@@ -325,34 +372,38 @@ impl crate::stream::Sink for ReplySink<'_> {
     }
 }
 
-fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, reply: &mut dyn Reply) {
+fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, mut reply: Box<dyn Reply>) {
     inner.app.shared().gil.acquire();
     let asked = req.url.clone();
-    let mut sink = ReplySink { reply, inner, gone: false, asked: &asked };
+    let mut sink = ReplySink { reply: &mut *reply, inner, gone: false, asked: &asked };
     let got = worker.answer(&inner.app, req, Some(&mut sink));
+    drop(sink);
     inner.app.shared().gil.release();
     match got {
         Answer::Respond(resp) => {
             inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_from(&resp, &asked, inner.jar_file.as_deref());
-            send_whole(reply, &resp);
+            send_whole(&mut *reply, &resp);
         }
         // A HEAD of a large file says the length a GET would send (FEEDBACK55.md, Q-725; branch
         // feedback55).
         Answer::Head(mut resp, len) => {
             inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_from(&resp, &asked, inner.jar_file.as_deref());
             resp.headers.push(("content-length".into(), len.to_string()));
-            send_whole(reply, &resp);
+            send_whole(&mut *reply, &resp);
         }
         Answer::Streamed { .. } => reply.end(),
-        // A long poll, a stream of events, a file sent from disk: it writes to a socket as it
-        // would a client's, and what it writes is read back here.
+        // A long poll, a stream of events, a file sent from disk: relay off the request pool on
+        // a dedicated thread so long-lived detached answers never starve the WebView (Q-1421).
         Answer::Detach(f) | Answer::DetachTls { plain: f, .. } => {
             let Ok((ours, theirs)) = pair() else {
-                send_whole(reply, &crate::server::plain_response(500, "no pipe for the answer\n"));
+                send_whole(&mut *reply, &crate::server::plain_response(500, "no pipe for the answer\n"));
                 return;
             };
             f(as_tcp(theirs), Vec::new());
-            relay(ours, reply, inner, &asked);
+            let inner = inner.clone();
+            let _ = std::thread::Builder::new()
+                .name("quillo-embed-relay".into())
+                .spawn(move || relay(ours, &mut *reply, &inner, &asked));
         }
     }
 }
@@ -768,7 +819,14 @@ pub const SHELL_JS: &str = r#"(() => {
   const post = (m) => { __QUILLO_POST__(JSON.stringify(m)); };
   const bodies = "__QUILLO_BODIES__";
   const waiting = new Map(), sockets = new Map();
-  let next = 1;
+  const base = ((typeof crypto !== "undefined" && crypto.getRandomValues ? crypto.getRandomValues(new Uint32Array(1))[0] : Math.floor(Math.random() * 0x100000000)) & 0x7fffffff) * 0x100000;
+  let next = base + 1;
+  window.addEventListener("pagehide", () => {
+    for (const [id, s] of sockets) {
+      if (s.readyState <= 1) { s.readyState = 2; post({ op: "close", id }); }
+    }
+    sockets.clear();
+  });
   const b64 = (buf) => { let s = ""; const u = new Uint8Array(buf); for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
   const unb64 = (t) => Uint8Array.from(atob(t || ""), (c) => c.charCodeAt(0));
   const ours = (u) => { try { return new URL(u, location.href).origin === location.origin; } catch (_) { return false; } };
@@ -892,11 +950,19 @@ pub fn bridge_message(p: &Program, message: &str, to_page: Arc<dyn Fn(String) + 
             let url = m["url"].as_str().unwrap_or("/").to_string();
             let (p, page) = (p.clone(), to_page.clone());
             std::thread::spawn(move || {
+                let tag = BRIDGED_TAG.fetch_add(1, SeqCst);
                 let req = request_of("GET", &url, vec![("origin".into(), origin_of(&url))], Vec::new());
                 let out = page.clone();
                 let connected = p.connect(
                     req,
                     Box::new(move |f| {
+                        let is_close = matches!(f, Frame::Close);
+                        if is_close {
+                            let mut map = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if map.get(&id).is_some_and(|e| e.tag == tag) {
+                                map.remove(&id);
+                            }
+                        }
                         let msg = match f {
                             Frame::Text(t) => serde_json::json!({ "op": "frame", "id": id, "text": t }),
                             Frame::Binary(b) => serde_json::json!({ "op": "frame", "id": id, "bin": crate::crypto_b64(&b) }),
@@ -908,7 +974,27 @@ pub fn bridge_message(p: &Program, message: &str, to_page: Arc<dyn Fn(String) + 
                 );
                 match connected {
                     Ok(conn) => {
-                        BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, conn);
+                        let (wtx, wrx) = std::sync::mpsc::sync_channel::<BridgeWrite>(512);
+                        let p_tx = p.clone();
+                        let _ = std::thread::Builder::new().name("quillo-bridge-tx".into()).spawn(move || {
+                            while let Ok(op) = wrx.recv() {
+                                match op {
+                                    BridgeWrite::Frame(frame) => {
+                                        if !p_tx.send(conn, frame) {
+                                            break;
+                                        }
+                                    }
+                                    BridgeWrite::Close => {
+                                        p_tx.close(conn);
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        let prev = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, BridgedConn { conn, tx: wtx, tag });
+                        if let Some(old) = prev {
+                            close_bridged(&p, old);
+                        }
                         page(serde_json::json!({ "op": "opened", "id": id }).to_string());
                     }
                     Err(e) => page(serde_json::json!({ "op": "failed", "id": id, "error": e }).to_string()),
@@ -916,17 +1002,22 @@ pub fn bridge_message(p: &Program, message: &str, to_page: Arc<dyn Fn(String) + 
             });
         }
         "send" => {
-            let Some(conn) = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id).copied() else { return };
+            let tx = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id).map(|e| e.tx.clone());
+            let Some(tx) = tx else { return };
             let frame = match (m["text"].as_str(), m["bin"].as_str()) {
                 (Some(t), _) => Frame::Text(t.to_string()),
                 (None, Some(b)) => Frame::Binary(b64_decode(b).unwrap_or_default()),
                 _ => return,
             };
-            p.send(conn, frame);
+            if let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(BridgeWrite::Frame(frame)) {
+                if let Some(removed) = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id) {
+                    close_bridged(&p, removed);
+                }
+            }
         }
         "close" => {
-            if let Some(conn) = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id) {
-                p.close(conn);
+            if let Some(removed) = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id) {
+                close_bridged(&p, removed);
             }
         }
         _ => {}
@@ -944,8 +1035,29 @@ fn origin_of(url: &str) -> String {
     }
 }
 
+enum BridgeWrite {
+    Frame(Frame),
+    Close,
+}
+
+struct BridgedConn {
+    conn: u64,
+    tx: std::sync::mpsc::SyncSender<BridgeWrite>,
+    tag: u64,
+}
+
+static BRIDGED_TAG: AtomicU64 = AtomicU64::new(1);
+
+/// Closes a bridged connection without blocking the caller if its writer queue is full.
+fn close_bridged(p: &Program, entry: BridgedConn) {
+    if entry.tx.try_send(BridgeWrite::Close).is_err() {
+        let p = p.clone();
+        std::thread::spawn(move || p.close(entry.conn));
+    }
+}
+
 /// The page's connection numbers, to the program's.
-static BRIDGED: std::sync::LazyLock<Mutex<HashMap<u64, u64>>> = std::sync::LazyLock::new(Default::default);
+static BRIDGED: std::sync::LazyLock<Mutex<HashMap<u64, BridgedConn>>> = std::sync::LazyLock::new(Default::default);
 
 /// Standard base64, padded, as `atob` reads it.
 fn b64_decode(s: &str) -> Option<Vec<u8>> {

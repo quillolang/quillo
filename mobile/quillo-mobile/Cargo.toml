@@ -2,7 +2,7 @@
 # library, Android the shared one. See ../README.md.
 [package]
 name = "quillo-mobile"
-version = "0.8.16"
+version = "0.8.17"
 edition = "2021"
 publish = false
 license = "MIT"
@@ -31,3 +31,6 @@ opt-level = 3
 
 # Its own workspace, so the main one's build is not touched.
 [workspace]
+
+[patch.crates-io]
+tokio-postgres = { path = "../../vendor/tokio-postgres-0.7.18" }

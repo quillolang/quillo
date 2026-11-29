@@ -256,8 +256,9 @@ site_headers("/embed", { "x-frame-options": null })
 - **WebTransport and HTTP/3** both run over UDP, which reverse proxies usually do not pass.
   Open the UDP port, the HTTP port's number unless `--wt-port 4433` or `--h3-port 4433`
   says another, to the server itself: `--tls-cert cert.pem --tls-key key.pem` supplies the
-  certificate (and `--https` enables HTTP/3 on UDP alongside TLS TCP unless `--no-http3` or
-  WebTransport uses the same UDP port without `--h3-port`). Otherwise pages use a
+  certificate (and `--https` enables HTTP/3 on UDP alongside TLS TCP unless `--no-http3`,
+  moving WebTransport to the next free UDP port automatically unless `--wt-port` or
+  `--h3-port` sets them separately). Otherwise pages use a
   WebSocket, which works through the proxy; `quillo run main.qwe --no-wt` turns
   WebTransport off.
 

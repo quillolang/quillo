@@ -34,6 +34,7 @@ pub(crate) enum OutMsg {
     },
     Data(Bytes),
     Trailers(Vec<(String, String)>),
+    Abort,
 }
 
 pub(crate) enum DirectResult<S> {
@@ -49,6 +50,7 @@ struct LazySink<S> {
     buf: Vec<u8>,
     started: bool,
     promoted: bool,
+    aborted: bool,
     trailers: Vec<(String, String)>,
 }
 
@@ -83,6 +85,7 @@ impl<S> LazySink<S> {
             buf: Vec::new(),
             started: false,
             promoted: false,
+            aborted: false,
             trailers: Vec::new(),
         }
     }
@@ -112,6 +115,10 @@ impl<S> LazySink<S> {
     }
 
     fn finish_stream(&mut self) -> Option<DirectResult<S>> {
+        if self.aborted {
+            self.tx.take();
+            return Some(DirectResult::Streamed);
+        }
         if let Some(tx) = self.tx.take() {
             if !self.trailers.is_empty() {
                 let _ = tx.send(OutMsg::Trailers(std::mem::take(&mut self.trailers)));
@@ -138,7 +145,10 @@ impl<S> crate::stream::Sink for LazySink<S> {
     fn start(&mut self, resp: &HttpResponse, _chunked: bool) -> bool {
         let mut resp = resp.clone();
         let trailers = take_trailers(&mut resp);
-        let headers = clean_h2_headers_owned(resp.headers, None);
+        let mut headers = clean_h2_headers_owned(resp.headers, None);
+        if resp.status == 204 {
+            headers.retain(|(k, _)| k != "content-type");
+        }
         self.trailers.extend(trailers);
         self.started = true;
         self.head = Some((resp.status, headers));
@@ -169,6 +179,14 @@ impl<S> crate::stream::Sink for LazySink<S> {
 
     fn trailers(&mut self, t: &[(String, String)]) {
         self.trailers.extend(t.iter().cloned());
+    }
+
+    fn abort(&mut self) {
+        self.aborted = true;
+        self.promote();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(OutMsg::Abort);
+        }
     }
 }
 
@@ -270,8 +288,9 @@ pub(crate) fn clean_h2_headers(headers: &[(String, String)], len: Option<u64>) -
 }
 
 pub(crate) fn clean_h2_headers_owned(headers: Vec<(String, String)>, len: Option<u64>) -> Vec<(String, String)> {
-    let mut out = Vec::with_capacity(headers.len() + 2);
+    let mut out = Vec::with_capacity(headers.len() + 3);
     let mut has_server = false;
+    let mut has_date = false;
     for (k, v) in headers {
         if v == crate::server::DROPPED || k.starts_with(TRAILER_PREFIX) {
             continue;
@@ -288,6 +307,8 @@ pub(crate) fn clean_h2_headers_owned(headers: Vec<(String, String)>, len: Option
         }
         if lower == "server" {
             has_server = true;
+        } else if lower == "date" {
+            has_date = true;
         }
         if len.is_some() && lower == "content-length" {
             continue;
@@ -299,6 +320,9 @@ pub(crate) fn clean_h2_headers_owned(headers: Vec<(String, String)>, len: Option
     }
     if !has_server {
         out.push(("server".into(), "Quillo".into()));
+    }
+    if !has_date {
+        out.push(("date".into(), crate::httpd::current_date_string()));
     }
     out
 }
@@ -383,10 +407,16 @@ pub(crate) async fn run_direct<S: Send>(
     match answer {
         Answer::Respond(mut resp) => {
             let stream = sink.stream.take()?;
-            let trailers = take_trailers(&mut resp);
+            let mut trailers = take_trailers(&mut resp);
             let bodyless = resp.status < 200 || resp.status == 204 || resp.status == 205 || resp.status == 304;
+            if bodyless {
+                trailers.clear();
+            }
             let send_body = !head_req && !bodyless && !resp.body.is_empty();
-            let headers = clean_h2_headers_owned(resp.headers, if bodyless && resp.status != 205 { None } else { Some(resp.body.len() as u64) });
+            let mut headers = clean_h2_headers_owned(resp.headers, if bodyless && resp.status != 205 { None } else { Some(resp.body.len() as u64) });
+            if resp.status == 204 {
+                headers.retain(|(k, _)| k != "content-type");
+            }
             let body = if send_body { Bytes::from(resp.body) } else { Bytes::new() };
             Some(DirectResult::Complete {
                 stream,
@@ -401,7 +431,10 @@ pub(crate) async fn run_direct<S: Send>(
         Answer::Head(mut resp, len) => {
             let stream = sink.stream.take()?;
             let _ = take_trailers(&mut resp);
-            let headers = clean_h2_headers_owned(resp.headers, Some(len));
+            let mut headers = clean_h2_headers_owned(resp.headers, Some(len));
+            if resp.status == 204 {
+                headers.retain(|(k, _)| k != "content-type");
+            }
             Some(DirectResult::Complete {
                 stream,
                 msg: OutMsg::Complete {
@@ -427,7 +460,7 @@ pub(crate) async fn run_direct<S: Send>(
                 return None;
             };
             f(ours_to_tcp(theirs), Vec::new());
-            relay_detached(ours, &tx, head_req);
+            tokio::task::spawn_blocking(move || relay_detached(ours, &tx, head_req));
             None
         }
     }
@@ -812,6 +845,80 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
     }
 }
 
+const H2_IDLE: Duration = Duration::from_secs(60);
+const H2_SLOW: Duration = Duration::from_secs(30);
+
+struct ActiveStreamGuard(Arc<AtomicUsize>);
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Validates and normalizes HTTP/2 and HTTP/3 request method, `:authority`/`host`, header count, and `cookie` fields.
+pub(crate) fn normalize_h2_h3_request(
+    parts: &http::request::Parts,
+) -> Result<(String, String, Vec<(String, String)>, bool), (u16, &'static str)> {
+    if parts.headers.len() > 100 {
+        return Err((431, "request headers too large"));
+    }
+    let method = parts.method.as_str().to_string();
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-' || b == b'_') {
+        return Err((501, "unknown method (methods are written in capitals)"));
+    }
+    let url = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str().to_string())
+        .unwrap_or_else(|| "/".into());
+    let mut hs = Vec::with_capacity(parts.headers.len() + 4);
+    let mut host_val: Option<String> = None;
+    let mut cookies = Vec::new();
+    let mut has_ce = false;
+    for (k, v) in parts.headers.iter() {
+        let ks = k.as_str();
+        let Ok(val) = v.to_str() else { continue };
+        if ks == "host" {
+            if host_val.is_some() {
+                return Err((400, "multiple host headers"));
+            }
+            host_val = Some(val.to_string());
+            hs.push(("host".into(), val.to_string()));
+        } else if ks == "cookie" {
+            cookies.push(val);
+        } else {
+            if ks == "content-encoding" {
+                has_ce = true;
+            }
+            hs.push((ks.to_string(), val.to_string()));
+        }
+    }
+    if !cookies.is_empty() {
+        hs.push(("cookie".into(), cookies.join("; ")));
+    }
+    let auth = parts.uri.authority().map(|a| a.as_str());
+    match (auth, host_val.as_deref()) {
+        (Some(a), Some(h)) => {
+            if a.is_empty() || h.is_empty() || !a.eq_ignore_ascii_case(h) {
+                return Err((400, "mismatched host and :authority"));
+            }
+        }
+        (None, None) => return Err((400, "missing host")),
+        (Some(a), None) => {
+            if a.is_empty() {
+                return Err((400, "missing host"));
+            }
+            hs.push(("host".into(), a.to_string()));
+        }
+        (None, Some(h)) => {
+            if h.is_empty() {
+                return Err((400, "missing host"));
+            }
+        }
+    }
+    Ok((method, url, hs, has_ce))
+}
+
 async fn serve_h2_io<IO>(io: IO, apps: Arc<Vec<Arc<App>>>, turn: Arc<AtomicUsize>, peer_ip: String, is_tls: bool)
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -819,6 +926,7 @@ where
     let Ok(Ok(mut h2)) = tokio::time::timeout(Duration::from_secs(10), configured_h2_server().handshake(io)).await else {
         return;
     };
+    let active_streams = Arc::new(AtomicUsize::new(0));
     let mut shutdown_sent = false;
     let stop = crate::httpd::stop_notice().notified();
     tokio::pin!(stop);
@@ -827,20 +935,41 @@ where
             h2.graceful_shutdown();
             shutdown_sent = true;
         }
-        let next = tokio::select! {
-            _ = &mut stop, if !shutdown_sent => {
-                h2.graceful_shutdown();
-                shutdown_sent = true;
-                continue;
+        let next = if !shutdown_sent && active_streams.load(Ordering::Relaxed) == 0 {
+            tokio::select! {
+                _ = &mut stop => {
+                    h2.graceful_shutdown();
+                    shutdown_sent = true;
+                    continue;
+                }
+                _ = tokio::time::sleep(H2_IDLE) => {
+                    h2.graceful_shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        while let Some(Ok(_)) = h2.accept().await {}
+                    }).await;
+                    break;
+                }
+                item = h2.accept() => item,
             }
-            item = h2.accept() => item,
+        } else {
+            tokio::select! {
+                _ = &mut stop, if !shutdown_sent => {
+                    h2.graceful_shutdown();
+                    shutdown_sent = true;
+                    continue;
+                }
+                item = h2.accept() => item,
+            }
         };
         let Some(res) = next else { break };
         let Ok((request, respond)) = res else { break };
         let apps = apps.clone();
         let start = if apps.len() == 1 { 0 } else { turn.fetch_add(1, Ordering::Relaxed) };
         let peer_ip = peer_ip.clone();
+        active_streams.fetch_add(1, Ordering::Relaxed);
+        let guard = ActiveStreamGuard(active_streams.clone());
         tokio::spawn(async move {
+            let _guard = guard;
             handle_h2_stream(request, respond, apps, start, peer_ip, is_tls).await;
         });
     }
@@ -893,11 +1022,27 @@ async fn handle_h2_stream(
     is_tls: bool,
 ) {
     let (parts, mut recv_body) = request.into_parts();
+    let (method, url, mut hs, has_ce) = match normalize_h2_h3_request(&parts) {
+        Ok(v) => v,
+        Err((status, msg)) => {
+            let _ = send_simple(&mut respond, status, &format!("{}\n", msg));
+            return;
+        }
+    };
     let max_body = apps[start % apps.len()].max_body;
     let mut body = Vec::new();
     if !recv_body.is_end_stream() {
-        while let Some(chunk) = recv_body.data().await {
-            let Ok(chunk) = chunk else {
+        let body_started = std::time::Instant::now();
+        loop {
+            let next = match tokio::time::timeout(H2_SLOW, recv_body.data()).await {
+                Ok(Some(item)) => item,
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = send_simple(&mut respond, 408, "request took too long\n");
+                    return;
+                }
+            };
+            let Ok(chunk) = next else {
                 let _ = send_simple(&mut respond, 400, "bad request stream\n");
                 return;
             };
@@ -910,31 +1055,15 @@ async fn handle_h2_stream(
                 break;
             }
             body.extend_from_slice(&chunk);
+            let elapsed = body_started.elapsed();
+            if elapsed > H2_SLOW && body.len() < (elapsed.as_secs_f64() * 1024.0) as usize {
+                let _ = send_simple(&mut respond, 408, "request took too long\n");
+                return;
+            }
             if recv_body.is_end_stream() {
                 break;
             }
             let _ = recv_body.flow_control().release_capacity(chunk.len());
-        }
-    }
-    let method = parts.method.as_str().to_string();
-    let url = parts.uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| "/".into());
-    let mut hs = Vec::with_capacity(parts.headers.len() + 4);
-    let mut has_host = false;
-    let mut has_ce = false;
-    for (k, v) in parts.headers.iter() {
-        let ks = k.as_str();
-        if ks == "host" {
-            has_host = true;
-        } else if ks == "content-encoding" {
-            has_ce = true;
-        }
-        if let Ok(val) = v.to_str() {
-            hs.push((ks.to_string(), val.to_string()));
-        }
-    }
-    if !has_host {
-        if let Some(auth) = parts.uri.authority() {
-            hs.push(("host".into(), auth.as_str().to_string()));
         }
     }
     let body = if body.is_empty() || !has_ce {
@@ -975,13 +1104,41 @@ async fn handle_h2_stream(
         if end {
             return;
         }
-        if !body.is_empty() && send.send_data(body, trailers.is_empty()).is_err() {
+        if !body.is_empty() && !send_h2_body(&mut send, body, trailers.is_empty()).await {
             return;
         }
         if !trailers.is_empty() {
             let _ = send.send_trailers(to_trailer_map(trailers));
         }
     }
+}
+
+async fn send_h2_body(send: &mut h2::SendStream<Bytes>, mut data: Bytes, end: bool) -> bool {
+    if data.is_empty() {
+        return !end || send.send_data(Bytes::new(), true).is_ok();
+    }
+    while !data.is_empty() {
+        let mut avail = send.capacity();
+        if avail == 0 {
+            send.reserve_capacity(data.len().min(64 * 1024));
+            let got = tokio::time::timeout(H2_SLOW, std::future::poll_fn(|cx| send.poll_capacity(cx))).await;
+            match got {
+                Ok(Some(Ok(n))) if n > 0 => {
+                    avail = n;
+                }
+                _ => {
+                    send.send_reset(h2::Reason::CANCEL);
+                    return false;
+                }
+            }
+        }
+        let take = data.len().min(avail).min(64 * 1024);
+        let piece = data.split_to(take);
+        if send.send_data(piece, end && data.is_empty()).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 async fn pump_h2_stream(
@@ -1000,7 +1157,7 @@ async fn pump_h2_stream(
             if end {
                 return;
             }
-            if !body.is_empty() && send.send_data(body, trailers.is_empty()).is_err() {
+            if !body.is_empty() && !send_h2_body(&mut send, body, trailers.is_empty()).await {
                 return;
             }
             if !trailers.is_empty() {
@@ -1019,9 +1176,14 @@ async fn pump_h2_stream(
             let mut sent_end = false;
             while let Some(msg) = rx.recv().await {
                 match msg {
+                    OutMsg::Abort => {
+                        send.send_reset(h2::Reason::INTERNAL_ERROR);
+                        return;
+                    }
                     OutMsg::Data(bytes) => {
                         let mut buf: Vec<u8> = if bytes.is_empty() { Vec::new() } else { bytes.to_vec() };
                         let mut pending_trailers = None;
+                        let mut aborted = false;
                         let mut disconnected = false;
                         while buf.len() < 64 * 1024 {
                             match rx.try_recv() {
@@ -1034,6 +1196,10 @@ async fn pump_h2_stream(
                                     pending_trailers = Some(ts);
                                     break;
                                 }
+                                Ok(OutMsg::Abort) => {
+                                    aborted = true;
+                                    break;
+                                }
                                 Ok(_) => {}
                                 Err(mpsc::error::TryRecvError::Disconnected) => {
                                     disconnected = true;
@@ -1042,9 +1208,16 @@ async fn pump_h2_stream(
                                 Err(mpsc::error::TryRecvError::Empty) => break,
                             }
                         }
+                        if aborted {
+                            if !buf.is_empty() {
+                                let _ = send_h2_body(&mut send, Bytes::from(buf), false).await;
+                            }
+                            send.send_reset(h2::Reason::INTERNAL_ERROR);
+                            return;
+                        }
                         if !buf.is_empty() {
                             let finish = pending_trailers.is_none() && disconnected;
-                            if send.send_data(Bytes::from(buf), finish).is_err() {
+                            if !send_h2_body(&mut send, Bytes::from(buf), finish).await {
                                 return;
                             }
                             if finish {
@@ -1072,6 +1245,9 @@ async fn pump_h2_stream(
             if !sent_end {
                 let _ = send.send_data(Bytes::new(), true);
             }
+        }
+        Some(OutMsg::Abort) => {
+            respond.send_reset(h2::Reason::INTERNAL_ERROR);
         }
         _ => {
             let _ = send_simple(respond, 500, "internal error\n");

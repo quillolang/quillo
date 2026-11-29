@@ -33,9 +33,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
-        Program.startOnce(screen: scene.screen)
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = ProgramViewController()
+        window.rootViewController = ProgramViewController(screen: scene.screen)
         window.makeKeyAndVisible()
         self.window = window
     }
@@ -66,9 +65,13 @@ enum Started {
 
 /// The program, started once per process.
 enum Program {
-    nonisolated(unsafe) static var result: Started = .failed("not started")
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var started: Started?
+    nonisolated(unsafe) private static var starting = false
+    nonisolated(unsafe) private static var waiters: [@MainActor (Started) -> Void] = []
 
     /// What only the app knows of the device, for the program's `platform()`.
+    @MainActor
     static func device(screen: UIScreen) -> String {
         let d = UIDevice.current
         var sys = utsname()
@@ -108,24 +111,52 @@ enum Program {
         return json.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
 
-    static func startOnce(screen: UIScreen) {
-        if case .url = result { return }
+    @MainActor
+    static func startAsync(screen: UIScreen, completion: @escaping @MainActor (Started) -> Void) {
+        lock.lock()
+        if let done = started {
+            lock.unlock()
+            completion(done)
+            return
+        }
+        waiters.append(completion)
+        if starting {
+            lock.unlock()
+            return
+        }
+        starting = true
+        lock.unlock()
+
         let fm = FileManager.default
         let bundle = Bundle.main.resourceURL!.appendingPathComponent("program").path
         let data = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("quillo")
-        try? fm.createDirectory(at: data, withIntermediateDirectories: true)
         let main = (Bundle.main.object(forInfoDictionaryKey: "QuilloMain") as? String) ?? "main.qwe"
-        var out = [CChar](repeating: 0, count: 4096)
-        let started = Date()
-        let code = quillo_open(bundle, data.path, main, device(screen: screen), &out, out.count)
-        let said = out.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
-        let ms = Int(Date().timeIntervalSince(started) * 1000)
-        if code == 0 {
-            print("quillo-ios: started in \(ms) ms, data in \(data.path)")
-            result = .url(URL(string: "quillo://app/")!)
-        } else {
-            print("quillo-ios: did not start: \(said)")
-            result = .failed(said)
+        let deviceJson = device(screen: screen)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? fm.createDirectory(at: data, withIntermediateDirectories: true)
+            var out = [CChar](repeating: 0, count: 4096)
+            let began = Date()
+            let code = quillo_open(bundle, data.path, main, deviceJson, &out, out.count)
+            let said = out.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            let ms = Int(Date().timeIntervalSince(began) * 1000)
+            let res: Started
+            if code == 0 {
+                print("quillo-ios: started in \(ms) ms, data in \(data.path)")
+                res = .url(URL(string: "quillo://app/")!)
+            } else {
+                print("quillo-ios: did not start: \(said)")
+                res = .failed(said)
+            }
+            lock.lock()
+            started = res
+            starting = false
+            let pending = waiters
+            waiters.removeAll()
+            lock.unlock()
+            DispatchQueue.main.async {
+                for cb in pending { cb(res) }
+            }
         }
     }
 }
@@ -220,11 +251,20 @@ let shellScript: String = {
 }()
 
 final class ProgramViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
+    private let launchScreen: UIScreen
     private let wire = Wire()
     private var web: WKWebView!
     private var origin = ""
     private let site = ownSite
     private var bridge: Bridge!
+
+    init(screen: UIScreen) {
+        self.launchScreen = screen
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     // `--eval <script>`: run in the page when it has loaded, for automation
     // (screenshots, tests). Given more than once, the scripts run in turn, one per page
     // loaded, so one can go to a page and the next act on it. Only launch arguments turn
@@ -262,12 +302,15 @@ final class ProgramViewController: UIViewController, WKNavigationDelegate, WKUID
             web.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             web.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
-        switch Program.result {
-        case .url(let url):
-            origin = "quillo://app"
-            web.load(URLRequest(url: url))
-        case .failed(let why):
-            web.loadHTMLString("<meta name=viewport content='width=device-width'><body style='font:16px -apple-system;padding:24px'><h2>The program did not start</h2><pre style='white-space:pre-wrap'>\(why)</pre></body>", baseURL: nil)
+        Program.startAsync(screen: launchScreen) { [weak self] res in
+            guard let self else { return }
+            switch res {
+            case .url(let url):
+                self.origin = "quillo://app"
+                self.web.load(URLRequest(url: url))
+            case .failed(let why):
+                self.web.loadHTMLString("<meta name=viewport content='width=device-width'><body style='font:16px -apple-system;padding:24px'><h2>The program did not start</h2><pre style='white-space:pre-wrap'>\(why)</pre></body>", baseURL: nil)
+            }
         }
     }
 

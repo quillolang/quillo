@@ -1224,7 +1224,7 @@ each option, rotating keys, and signed answers.
 
 ## Client certificates and Kerberos
 
-Quillo ends no TLS itself, and speaks no Kerberos. Both are done by a proxy in front, which
+With `--https`, Quillo ends TLS itself for HTTPS and HTTP/3; it speaks no Kerberos, so behind a proxy ending mutual TLS or Kerberos, the proxy checks a client
 tells the program who the visitor is in a header. Name that header when the program starts,
 with the proxy, and the routes read it as `request.client_cert` and `request.remote_user`
 *(since 0.8.9: the program read the header itself)*:

@@ -191,8 +191,14 @@ fn pair(name: &str, value: &str) -> Vec<u8> {
 
 /// The HTTP/1.0 request a FastCGI request's parameters and body make, and who it is from.
 pub fn http_request(params: &[(String, String)], body: &[u8]) -> (Vec<u8>, SocketAddr) {
+    build_http_request(params, body, false)
+}
+
+fn build_http_request(params: &[(String, String)], body: &[u8], live: bool) -> (Vec<u8>, SocketAddr) {
     let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let method = get("REQUEST_METHOD").filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_uppercase())).unwrap_or("GET");
+    let method = get("REQUEST_METHOD")
+        .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'_'))
+        .unwrap_or("GET");
     let uri = match get("REQUEST_URI").filter(|u| u.starts_with('/')) {
         Some(u) => u.to_string(),
         None => {
@@ -219,7 +225,7 @@ pub fn http_request(params: &[(String, String)], body: &[u8]) -> (Vec<u8>, Socke
                 // token of this process's own jobs never comes from outside. The scheme is the
                 // web server's to say, below: a client's own `X-Forwarded-Proto` is dropped
                 // (FEEDBACK70.md, Q-987; branch security).
-                Some(h) if matches!(h.as_str(), "CONTENT_LENGTH" | "CONTENT_TYPE" | "CONNECTION" | "TRANSFER_ENCODING" | "PROXY" | "X_QUILLO_JOB" | "X_FORWARDED_PROTO" | "X_QUILLO_SCHEME_FROM") => continue,
+                Some(h) if matches!(h.as_str(), "CONTENT_LENGTH" | "CONTENT_TYPE" | "CONNECTION" | "TRANSFER_ENCODING" | "PROXY" | "X_QUILLO_JOB" | "X_FORWARDED_PROTO" | "X_QUILLO_SCHEME_FROM" | "X_QUILLO_FCGI_PROTO") => continue,
                 None => continue,
                 Some(h) => h.to_ascii_lowercase().replace('_', "-"),
             },
@@ -247,7 +253,18 @@ pub fn http_request(params: &[(String, String)], body: &[u8]) -> (Vec<u8>, Socke
         head.push_str(from);
         head.push_str("\r\n");
     }
-    head.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+    if live {
+        if let Some(proto) = get("SERVER_PROTOCOL").filter(|p| matches!(*p, "HTTP/1.0" | "HTTP/1.1" | "HTTP/2.0" | "HTTP/3.0")) {
+            head.push_str("x-quillo-fcgi-proto: ");
+            head.push_str(proto);
+            head.push_str("\r\n");
+        }
+    }
+    let send_cl = !live || !body.is_empty() || get("CONTENT_LENGTH").is_some() || !matches!(method, "GET" | "HEAD");
+    if send_cl {
+        head.push_str(&format!("content-length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
     let mut req = head.into_bytes();
     req.extend_from_slice(body);
     let ip = get("REMOTE_ADDR").and_then(|a| a.parse::<std::net::IpAddr>().ok()).unwrap_or([127, 0, 0, 1].into());
@@ -297,7 +314,19 @@ pub fn cgi_head(http: &str) -> String {
 
 /// Answers one request: given to the server, its answer written back as it comes.
 fn answer(c: &mut dyn Conn, id: u16, params: &[(String, String)], body: &[u8], hand: &Hand) -> std::io::Result<()> {
-    let (req, peer) = http_request(params, body);
+    let expected_len = params
+        .iter()
+        .find(|(k, _)| k == "CONTENT_LENGTH")
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+    if let Some(want) = expected_len {
+        if body.len() < want {
+            stdout(c, id, b"Status: 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nincomplete request body\n")?;
+            c.write_all(&record(STDOUT, id, &[]))?;
+            c.write_all(&end_request(id, 0, REQUEST_COMPLETE))?;
+            return c.flush();
+        }
+    }
+    let (req, peer) = build_http_request(params, body, true);
     let (mut ours, theirs) = pair_of_sockets()?;
     hand.give(theirs, peer);
     ours.write_all(&req)?;

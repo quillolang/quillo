@@ -3,10 +3,10 @@
 One thread runs an event loop (kqueue on macOS, epoll on Linux) over every connection,
 reads and parses requests, runs the program on them and writes the answers. Each request
 runs as a coroutine with its own stack. A handler runs on its own from start to end,
-except while it waits: a database query, `http.*` or `sleep` pauses it, the waiting is
+except while it waits: a PostgreSQL or MySQL query, `http.*` or `sleep` pauses it, the waiting is
 done elsewhere (on a pool thread, or for PostgreSQL on connections all requests share,
 with queries pipelined, and a `sleep` of 5 ms or more on a timer, holding no thread),
-and the loop answers other requests meanwhile. Code is written
+and the loop answers other requests meanwhile. (A SQLite query runs under the interpreter's lock on the loop's thread, stops at [`--max-compute`](#options-of-quillo-run), and logs a warning past 5 s.) Code is written
 as if it simply waited; there is no `async` or `await`. Updating shared state such as
 `todos = todos | push(t)` is safe without locks, since only one handler runs at a time.
 
@@ -95,7 +95,7 @@ How long a wait may last:
   the pool's are in use (`?pool_max=N` in the URL allows more) `` *(since 0.8.9: it waited
   on a thread with no limit, and took the threads other requests, and the transactions
   holding the connections, needed)*.
-- A query has no limit from Quillo: give the database one (on PostgreSQL,
+- With [`--max-compute`](#options-of-quillo-run), long SQLite statements are interrupted and answered as a 500 too; for PostgreSQL or MySQL, give the database a statement limit (on PostgreSQL,
   `alter role app set statement_timeout = '5s'`).
 - Inside a SQLite transaction a wait holds up every request, since another request's SQL
   would land in the transaction: keep `http.*`, `sleep` and Rust (`.qwer`) calls out of

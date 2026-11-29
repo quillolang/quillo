@@ -1166,14 +1166,12 @@ fn shows_script_url_in_list(v: &Value) -> bool {
     }
 }
 
-/// Whether a value written in a URL attribute would be a `javascript:` URL:
-/// its text is what the attribute says, whatever its type (an `html`
-/// value from `markdown(u, { inline: true })` too).
-fn shows_script_url(v: &Value) -> bool {
+/// Like `shows_script_url`, including `data:` on navigational/frame attributes (`href`, `action`, etc.).
+fn shows_unsafe_attr_url(tag: &str, name: &str, v: &Value) -> bool {
     match v {
-        Value::Str(s) => script_url(s),
+        Value::Str(s) => unsafe_attr_url(tag, name, s),
         Value::Nil | Value::Bool(_) | Value::Int(_) | Value::List(_) | Value::Map(_) => false,
-        other => script_url(&other.display()),
+        other => unsafe_attr_url(tag, name, &other.display()),
     }
 }
 
@@ -1221,10 +1219,28 @@ pub fn script_url(url: &str) -> bool {
     script_scheme(url).is_some()
 }
 
-/// The scheme of a URL that would run code when followed, as `script_url` reads it:
-/// `javascript:` or `vbscript:`, for a refusal to name the one given (`redirect("vbscript:...")`
-/// was told of javascript:; FEEDBACK55.md; branch feedback55).
-pub fn script_scheme(url: &str) -> Option<&'static str> {
+/// Whether `url` uses a `data:` scheme (ignoring leading whitespace and ASCII control chars).
+pub fn data_url(url: &str) -> bool {
+    url_scheme_of(url) == Some("data:")
+}
+
+/// Navigational/active attributes where `data:` URLs are blocked alongside script URLs (`F94-6`).
+pub fn unsafe_attr_url(tag: &str, name: &str, url: &str) -> bool {
+    if script_url(url) {
+        return true;
+    }
+    if data_url(url) {
+        let k = name.to_ascii_lowercase();
+        let t = tag.to_ascii_lowercase();
+        return matches!(k.as_str(), "href" | "action" | "formaction" | "xlink:href")
+            || (k == "src" && matches!(t.as_str(), "iframe" | "embed"))
+            || (k == "data" && t == "object");
+    }
+    false
+}
+
+/// Scans the leading scheme of `url` for `javascript:`, `vbscript:`, or `data:`.
+fn url_scheme_of(url: &str) -> Option<&'static str> {
     // Paths and fragments, the usual case, have no scheme.
     if matches!(url.as_bytes().first(), Some(b'/' | b'#' | b'?')) {
         return None;
@@ -1247,8 +1263,20 @@ pub fn script_scheme(url: &str) -> Option<&'static str> {
         Some("javascript:")
     } else if scheme.starts_with(b"vbscript:") {
         Some("vbscript:")
+    } else if scheme.starts_with(b"data:") {
+        Some("data:")
     } else {
         None
+    }
+}
+
+/// The scheme of a URL that would run code when followed, as `script_url` reads it:
+/// `javascript:` or `vbscript:`, for a refusal to name the one given (`redirect("vbscript:...")`
+/// was told of javascript:; FEEDBACK55.md; branch feedback55).
+pub fn script_scheme(url: &str) -> Option<&'static str> {
+    match url_scheme_of(url) {
+        Some("data:") => None,
+        other => other,
     }
 }
 
@@ -3577,13 +3605,20 @@ impl Interp {
 
     #[inline(always)]
     fn unlocked_as<T: Send>(&mut self, f: impl FnOnce() -> T + Send, tx: bool) -> T {
+        fn block_here<T>(work: impl FnOnce() -> T) -> T {
+            if tokio::runtime::Handle::try_current().is_ok_and(|h| matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread)) {
+                tokio::task::block_in_place(work)
+            } else {
+                work()
+            }
+        }
         // Inside a SQLite transaction, another request would run its SQL in
         // this one's transaction: committed or rolled back with it, and
         // seeing what it has not committed. So the wait holds everyone up.
         // The thread's hold too: a service's code runs on an interpreter of its own, here
         // (FEEDBACK44.md, Q-579; found in review).
         if self.sqlite_tx > 0 || crate::httpd::held() {
-            return f();
+            return block_here(f);
         }
         // A request in the server is a coroutine: it pauses, `f` runs on
         // another thread, and the server answers other requests meanwhile.
@@ -3603,11 +3638,7 @@ impl Interp {
         crate::h2srv::flush_active_sink();
         self.shared.gil.release();
         let _relock = Relock(&self.shared.gil);
-        if tokio::runtime::Handle::try_current().is_ok_and(|h| matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread)) {
-            tokio::task::block_in_place(f)
-        } else {
-            f()
-        }
+        block_here(f)
     }
 
     /// The request being handled, as the `request` map (made now if needed).
@@ -8848,7 +8879,7 @@ impl Interp {
                 self.error_shown(e, el.line);
             }
             let v = match (&v, name) {
-                _ if url_attr(name) && shows_script_url(&v) => Value::str(BLOCKED_URL),
+                _ if url_attr(name) && shows_unsafe_attr_url(&el.tag, name, &v) => Value::str(BLOCKED_URL),
                 _ if anim_value_attr(&el.tag, name) && shows_script_url_in_list(&v) => Value::str(BLOCKED_URL),
                 (Value::Str(s) | Value::Css(s), "href" | "src" | "action" | "formaction" | "poster") if !self.base.is_empty() => {
                     Value::str(self.with_base(s))
@@ -9098,7 +9129,7 @@ impl Interp {
         out.push(' ');
         out.push_str(name);
         out.push_str("=\"");
-        if script_url(url) || (anim_value_attr(tag, name) && script_url_in_list(url)) {
+        if unsafe_attr_url(tag, name, url) || (anim_value_attr(tag, name) && script_url_in_list(url)) {
             out.push_str(BLOCKED_URL);
         } else if !self.base.is_empty() && matches!(name, "href" | "src" | "action" | "formaction" | "poster") {
             escape_into(&self.with_base(url), out);
@@ -9114,7 +9145,7 @@ impl Interp {
     fn write_attr(&self, tag: &str, name: &str, v: Value, out: &mut Held) {
         let v = style_value(name, v, out);
         let v = match (&v, name) {
-            _ if url_attr(name) && shows_script_url(&v) => Value::str(BLOCKED_URL),
+            _ if url_attr(name) && shows_unsafe_attr_url(tag, name, &v) => Value::str(BLOCKED_URL),
             _ if anim_value_attr(tag, name) && shows_script_url_in_list(&v) => Value::str(BLOCKED_URL),
             (Value::Str(s) | Value::Css(s), "href" | "src" | "action" | "formaction" | "poster") if !self.base.is_empty() => {
                 Value::str(self.with_base(s))

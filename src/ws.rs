@@ -377,16 +377,23 @@ impl Conn for Blocking<'_> {
 /// One frame of the page's, and for a text message's first, the rest of the message; what
 /// `heard` says of it, or `None` to read on.
 async fn frame_heard(c: &mut impl Conn, max: usize, f: &mut impl FnMut(&[u8])) -> std::io::Result<Option<Heard>> {
-    let (fin, op, mask, len) = frame_head(c).await?;
+    let (fin, rsv, op, mask, len) = frame_head(c).await?;
+    // RFC 6455 §5.1, §5.2: client frames must be masked, reserved bits must be 0, and opcode must be known.
+    if rsv || mask.is_none() || !matches!(op, 0x1 | 0x2 | 0x8 | 0x9 | 0xA) {
+        c.end_with(Some(1002)).await;
+        return Ok(Some(Heard::Gone));
+    }
     if op & 0x8 != 0 {
+        if !fin {
+            c.end_with(Some(1002)).await;
+            return Ok(Some(Heard::Gone));
+        }
         return control(c, op, mask, len).await.map(|gone| gone.then_some(Heard::Gone));
     }
-    // A message's first frame, text and masked, is read; the rest is passed over.
-    if op != 0x1 || mask.is_none() {
-        skip(c, len).await?;
-        return Ok((op == 0x1).then_some(Heard::Text(false)));
-    }
-    let (mut taken, mut total, mut fin, mut mask, mut len) = (true, 0u64, fin, mask, len);
+    let is_text = op == 0x1;
+    let (taken, mut total, mut fin, mut mask, mut len) = (is_text, 0u64, fin, mask, len);
+    let mut utf8_tail = [0u8; 4];
+    let mut tail_len = 0usize;
     loop {
         total = total.saturating_add(len);
         // Longer than it may be: the connection is failed with 1009 (message too big), unread,
@@ -398,38 +405,47 @@ async fn frame_heard(c: &mut impl Conn, max: usize, f: &mut impl FnMut(&[u8])) -
             return Ok(Some(Heard::Gone));
         }
         match (taken, mask) {
-            (true, Some(m)) => unmasked(c, len, m, f).await?,
+            (true, Some(m)) => {
+                if !unmasked_utf8(c, len, m, &mut utf8_tail, &mut tail_len, f).await? {
+                    c.end_with(Some(1007)).await;
+                    return Ok(Some(Heard::Gone));
+                }
+            }
             _ => skip(c, len).await?,
         }
         if fin {
+            if taken && tail_len > 0 {
+                c.end_with(Some(1007)).await;
+                return Ok(Some(Heard::Gone));
+            }
             return Ok(Some(Heard::Text(taken)));
         }
         // Its next part; control frames may come between the parts.
         loop {
-            let (next_fin, op, next_mask, next_len) = frame_head(c).await?;
+            let (next_fin, next_rsv, op, next_mask, next_len) = frame_head(c).await?;
+            if next_rsv || next_mask.is_none() || (!matches!(op, 0x0 | 0x8 | 0x9 | 0xA)) {
+                c.end_with(Some(1002)).await;
+                return Ok(Some(Heard::Gone));
+            }
             if op & 0x8 != 0 {
+                if !next_fin {
+                    c.end_with(Some(1002)).await;
+                    return Ok(Some(Heard::Gone));
+                }
                 if control(c, op, next_mask, next_len).await? {
                     return Ok(Some(Heard::Gone));
                 }
                 continue;
             }
-            if op != 0x0 {
-                // A new message before this one ended: this one is passed over, and so is that.
-                skip(c, next_len).await?;
-                return Ok(Some(Heard::Text(false)));
-            }
             (fin, mask, len) = (next_fin, next_mask, next_len);
-            if mask.is_none() {
-                taken = false;
-            }
             break;
         }
     }
 }
 
-/// A frame's head: whether it ends its message, its opcode, its mask (none if not masked), and
-/// its length. A frame with reserved bits set counts as not masked: it is passed over.
-async fn frame_head(c: &mut impl Conn) -> std::io::Result<(bool, u8, Option<[u8; 4]>, u64)> {
+/// A frame's head: whether it ends its message, reserved bits set, its opcode, its mask (none if not masked), and
+/// its length.
+async fn frame_head(c: &mut impl Conn) -> std::io::Result<(bool, bool, u8, Option<[u8; 4]>, u64)> {
     let mut head = [0u8; 2];
     c.fill(&mut head).await?;
     let len = match head[1] & 0x7f {
@@ -451,7 +467,7 @@ async fn frame_head(c: &mut impl Conn) -> std::io::Result<(bool, u8, Option<[u8;
         c.fill(&mut m).await?;
         mask = Some(m);
     }
-    Ok((head[0] & 0x80 != 0, head[0] & 0x0f, mask.filter(|_| head[0] & 0x70 == 0), len))
+    Ok((head[0] & 0x80 != 0, head[0] & 0x70 != 0, head[0] & 0x0f, mask, len))
 }
 
 /// A control frame: a ping answered, a pong (or one the page may not send) dropped, a close
@@ -502,6 +518,54 @@ async fn unmasked(c: &mut impl Conn, len: u64, mask: [u8; 4], f: &mut impl FnMut
         at += n;
     }
     Ok(())
+}
+
+/// Streams a masked text frame incrementally, validating UTF-8 boundaries across chunks and fragments (RFC 6455 §8.1).
+async fn unmasked_utf8(
+    c: &mut impl Conn,
+    len: u64,
+    mask: [u8; 4],
+    tail: &mut [u8; 4],
+    tail_len: &mut usize,
+    f: &mut impl FnMut(&[u8]),
+) -> std::io::Result<bool> {
+    let mut buf = [0u8; 4 + 4096];
+    let (mut left, mut at) = (len, 0usize);
+    let mut valid = true;
+    while left > 0 {
+        let n = (left as usize).min(4096);
+        let t = *tail_len;
+        buf[..t].copy_from_slice(&tail[..t]);
+        c.fill(&mut buf[t..t + n]).await?;
+        for (i, b) in buf[t..t + n].iter_mut().enumerate() {
+            *b ^= mask[(at + i) % 4];
+        }
+        if valid {
+            let total = t + n;
+            match std::str::from_utf8(&buf[..total]) {
+                Ok(_) => {
+                    f(&buf[..total]);
+                    *tail_len = 0;
+                }
+                Err(e) if e.error_len().is_none() => {
+                    let up_to = e.valid_up_to();
+                    if up_to > 0 {
+                        f(&buf[..up_to]);
+                    }
+                    let rem = total - up_to;
+                    tail[..rem].copy_from_slice(&buf[up_to..total]);
+                    *tail_len = rem;
+                }
+                Err(_) => {
+                    valid = false;
+                    *tail_len = 0;
+                }
+            }
+        }
+        left -= n as u64;
+        at += n;
+    }
+    Ok(valid)
 }
 
 /// `len` bytes of a frame, read and dropped.
