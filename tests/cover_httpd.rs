@@ -240,7 +240,10 @@ fn a_client_reading_nothing_with_a_head_unfinished_is_closed_without_its_408() {
     let got = all(&mut s);
     assert!(got.starts_with("HTTP/1.1 200"), "{}", &got[..got.len().min(200)]);
     assert!(got.len() < 40_000_000, "the whole answer came: {}", got.len());
-    assert!(!got.contains("408"), "the 408 came after all");
+    // Check body (past the 200 headers' random x-request-id / date) and status lines for 408.
+    let (_, body) = got.split_once("\r\n\r\n").expect("response head end");
+    assert!(!body.contains("408"), "the 408 came after all");
+    assert!(!got.contains("HTTP/1.1 408"), "the 408 came after all");
 }
 
 // ---- out of descriptors ---------------------------------------------------------------

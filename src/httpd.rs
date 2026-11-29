@@ -1699,8 +1699,14 @@ impl Loop {
             if stale {
                 if let Slot::Idle(mut c) = std::mem::replace(&mut self.slots[i], Slot::Free) {
                     // Told why, with a 408, and the log says so when the request was known
-                    // (FEEDBACK36.md, Q-432 and Q-446; branch feedback36-39).
-                    if c.receiving.is_some() && !c.lingering {
+                    // (FEEDBACK36.md, Q-432 and Q-446; branch feedback36-39). Only when no
+                    // earlier answer still waits to be written, so a 408 is never queued
+                    // behind unsent bytes (or buffered into a stalled TLS session).
+                    if c.receiving.is_some()
+                        && !c.lingering
+                        && c.output.is_empty()
+                        && !c.tls.as_ref().is_some_and(|t| t.wants_write())
+                    {
                         if let Some(line) = c.body_of.take() {
                             let why = if too_slow(&c, now) { "the body came at less than 1 KiB/s" } else { "nothing of the body came for 30 s" };
                             log_refused(&line, 408, why);
