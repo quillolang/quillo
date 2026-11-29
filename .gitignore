@@ -7,3 +7,7 @@
 # Libraries built from .qwer files (quillo build)
 .quillo/
 .DS_Store
+app/protocol-lab/certs/
+app/protocol-lab/data/
+__pycache__/
+bench/vs-go/__pycache__/

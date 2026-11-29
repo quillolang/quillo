@@ -25,7 +25,7 @@
 - `quillo app` without a socket run on Windows and Linux (the code is wry's on all three;
   only macOS has run), and a `stream` route's answer sent in parts to an app's web view
 - `quillo build` making a program's `build` declarations ahead of time
-- an HTTP/2 client, for APNs and gRPC
+- built-in gRPC server and client (Protobuf service routing and client calls; use `quillo install grpc` for external gRPC calls or `http.*` with HTTP/2 + `trailers`)
 - notifications in the phone apps through Apple's and Google's push services (APNs and FCM:
   they answer `"unsupported"`), and notifications by topic for people who are not signed in
 - `server fn` calls made offline kept and sent once the network is back

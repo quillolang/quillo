@@ -1450,7 +1450,7 @@ fn casts_for(sql: &str, types: &[Type]) -> Option<String> {
 // ---- connections shared by the server's requests --------------------------
 
 /// Threads for the shared connections' runtime (more with `--instances`).
-pub static RUNTIME_THREADS: AtomicUsize = AtomicUsize::new(1);
+pub static RUNTIME_THREADS: AtomicUsize = AtomicUsize::new(2);
 
 /// The runtime the shared connections run on.
 pub fn runtime() -> &'static tokio::runtime::Runtime {

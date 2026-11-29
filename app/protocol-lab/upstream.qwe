@@ -1,0 +1,38 @@
+// Companion plain-TCP upstream speaking HTTP/1.0, HTTP/1.1, and HTTP/2 cleartext (h2c).
+
+site_headers({
+    "x-content-type-options": "nosniff",
+    "cache-control": "no-store",
+    server: null,
+})
+
+route GET /health = { ok: true, service: "upstream-h2c", protocol: request.protocol }
+
+route GET /echo {
+    let body = json.stringify({
+        service: "upstream-h2c",
+        protocol: request.protocol,
+        scheme: request.scheme,
+        host: request.host,
+        ts: now(),
+    })
+    respond(200, body, {
+        "content-type": "application/json",
+        "x-upstream": "plain-tcp",
+        trailers: {
+            "x-upstream-proto": request.protocol,
+            "x-upstream-scheme": request.scheme,
+            "x-hop": "h2c-prior-knowledge",
+        },
+    })
+}
+
+route GET /stream = stream((send) => {
+    send({ hop: 1, wire: request.protocol, scheme: request.scheme, kind: "h2c-frame-1" })
+    send({ hop: 2, wire: request.protocol, scheme: request.scheme, kind: "h2c-frame-2" }, {
+        trailers: {
+            "x-stream-complete": "true",
+            "x-hop": "h2c-stream",
+        },
+    })
+}, { type: "application/x-ndjson" })

@@ -17,15 +17,15 @@ Each [release](https://github.com/quillolang/quillo/releases) has `quillo` built
 | macOS, Intel | `quillo-<version>-x86_64-apple-darwin.tar.gz` |
 | Windows | `quillo-<version>-x86_64-pc-windows-msvc.zip` |
 
-Unpack it and put `quillo` on your `PATH`. The Linux builds of 0.8.11 are linked against
+Unpack it and put `quillo` on your `PATH`. The Linux builds of 0.8.15 are linked against
 glibc 2.17, and start on CentOS 7, CloudLinux 7 and 8, AlmaLinux 8 and anything newer (see
 [Shared hosting](#shared-hosting)); 0.6.0's needed glibc 2.35 or later. They are built without `quillo app`
 (desktop windows): build from source with `--features app` for that. Beside each
 archive is a `.sha256` that checks the download:
 
 ```sh
-shasum -a 256 -c quillo-v0.8.11-aarch64-apple-darwin.tar.gz.sha256   # macOS
-sha256sum -c quillo-v0.8.11-x86_64-unknown-linux-gnu.tar.gz.sha256    # Linux
+shasum -a 256 -c quillo-v0.8.15-aarch64-apple-darwin.tar.gz.sha256   # macOS
+sha256sum -c quillo-v0.8.15-x86_64-unknown-linux-gnu.tar.gz.sha256    # Linux
 ```
 
 The rest of this chapter is for building it yourself.
@@ -143,11 +143,11 @@ them is installed by hand, and none needs a library from the system:
 
 | | Crates |
 |---|---|
-| HTTP and waiting | `mio`, `httparse`, `tokio`, `ureq` (requests a program makes) |
+| HTTP and waiting | `mio`, `httparse`, `h2`, `tokio`, `ureq` (HTTP/1.1 & HTTP/2 server/client) |
 | Databases | `rusqlite` with SQLite built in, `tokio-postgres` and `postgres`, `mysql_async` |
-| TLS | `rustls` and `webpki-roots`: no OpenSSL |
+| TLS | `rustls`, `tokio-rustls`, `rcgen`, and `webpki-roots`: no OpenSSL |
 | Compiled numbers | `cranelift-*`, the code generator for [compiled numbers](#compiled-numbers) |
-| Real time | `wtransport`, for WebTransport |
+| Real time | `wtransport`, `quinn`, `h3`, `h3-quinn` for WebTransport and HTTP/3 (QUIC) |
 | The rest | `image`, `pulldown-cmark` (Markdown), `argon2` and `sha2` (passwords, hashes), `serde_json`, `flate2`, `libmimalloc-sys` (the allocator) |
 
 Three of them are features, on by default, that a smaller build can leave out:
@@ -156,7 +156,7 @@ Three of them are features, on by default, that a smaller build can leave out:
 |---|---|---|
 | `mysql` | MySQL and MariaDB for `db` | SQLite and PostgreSQL still work |
 | `jit` | compiled numbers (Cranelift) | arithmetic runs in the interpreter, with the same answers |
-| `realtime` | WebTransport for channels and media | pages use a WebSocket |
+| `realtime` | WebTransport and HTTP/3 (QUIC) | pages use a WebSocket, HTTP/3 disabled |
 
 ```sh
 # For example, without MySQL and WebTransport:

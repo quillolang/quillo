@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 /// it in the middle of a call and take it back afterwards.
 pub struct Gil(Baton);
 
+pub struct AsyncWaiter<'a>(&'a Baton);
+impl Drop for AsyncWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.async_waiters.fetch_sub(1, SeqCst);
+    }
+}
+
 impl Gil {
     /// A new lock, already held by the thread that creates it.
     pub fn new_held() -> Self {
@@ -21,6 +28,15 @@ impl Gil {
 
     pub fn acquire(&self) {
         self.0.take();
+    }
+
+    pub fn try_acquire(&self) -> bool {
+        self.0.try_take()
+    }
+
+    pub fn begin_async_wait(&self) -> (AsyncWaiter<'_>, tokio::sync::futures::Notified<'_>) {
+        self.0.async_waiters.fetch_add(1, SeqCst);
+        (AsyncWaiter(&self.0), self.0.async_free.notified())
     }
 
     pub fn release(&self) {
@@ -47,8 +63,10 @@ pub struct Baton {
     taken: AtomicBool,
     spinning: AtomicUsize,
     sleeping: AtomicUsize,
+    async_waiters: AtomicUsize,
     m: Mutex<()>,
     cv: Condvar,
+    async_free: tokio::sync::Notify,
 }
 
 /// How long a thread tries before sleeping.
@@ -64,8 +82,10 @@ impl Baton {
             taken: AtomicBool::new(taken),
             spinning: AtomicUsize::new(0),
             sleeping: AtomicUsize::new(0),
+            async_waiters: AtomicUsize::new(0),
             m: Mutex::new(()),
             cv: Condvar::new(),
+            async_free: tokio::sync::Notify::const_new(),
         }
     }
 
@@ -111,6 +131,9 @@ impl Baton {
         if self.sleeping.load(SeqCst) > 0 {
             let _g = self.m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.cv.notify_one();
+        }
+        if self.async_waiters.load(SeqCst) > 0 {
+            self.async_free.notify_waiters();
         }
     }
 

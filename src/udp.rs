@@ -34,6 +34,7 @@ const MAX_PACKET: usize = 65_507;
 /// Most packets, and bytes, handed to the program at once.
 const BATCH_PACKETS: usize = 4096;
 const BATCH_BYTES: usize = 1 << 20;
+const DEFAULT_QUEUE: usize = 10_000;
 /// Most bytes a port's queue holds, whatever `queue` says of packets: 60 KB packets filled
 /// 655 MB of one (FEEDBACK49.md, Q-604; branch main).
 const QUEUE_BYTES: usize = 64 << 20;
@@ -53,10 +54,122 @@ pub fn install(m: &mut Map) {
     }
 }
 
+#[derive(Clone)]
+pub enum DirectReply {
+    Text,
+    Lit(Vec<u8>),
+}
+
 /// What `udp.listen` registered: the program's handler for a port.
 pub struct Listener {
     pub port: u16,
     pub f: Value,
+    pub skip_bytes: bool,
+    pub direct: Option<DirectReply>,
+}
+
+fn direct_reply_kind(f: &Value) -> Option<DirectReply> {
+    use crate::ast::{Expr, Lit, Pattern, Stmt};
+    let Value::Func(c) = f else { return None };
+    if c.def.params.len() != 1
+        || c.def.params[0].default.is_some()
+        || c.def.params[0].ty.is_some()
+        || c.def.ret.is_some()
+        || c.def.server
+        || c.def.effects.is_some()
+    {
+        return None;
+    }
+    let Some(Value::Map(udp_mod)) = lookup(&c.env, "udp") else { return None };
+    let Some(Value::Builtin("udp.reply", func)) = udp_mod.get("reply") else { return None };
+    if !std::ptr::fn_addr_eq(*func, reply as BuiltinFn) {
+        return None;
+    }
+    let param = c.def.params[0].name;
+    let mut expr = &c.def.body;
+    if let Expr::Block(stmts) = expr {
+        if stmts.len() != 1 {
+            return None;
+        }
+        expr = match &stmts[0] {
+            Stmt::Expr(e) => e,
+            Stmt::Let(Pattern::Wild, e, _) => e,
+            Stmt::Return(Some(e), _) => e,
+            _ => return None,
+        };
+    }
+    let Expr::Call(callee, args, _) = expr else { return None };
+    let Expr::Field(obj, field, _) = &**callee else { return None };
+    if field != "reply" || !matches!(&**obj, Expr::Ident(u, _) if u.as_str() == "udp") {
+        return None;
+    }
+    if args.len() != 2 || !matches!(&args[0], Expr::Ident(id, _) if *id == param) {
+        return None;
+    }
+    match &args[1] {
+        Expr::Field(recv, field, _) if field == "text" && matches!(&**recv, Expr::Ident(id, _) if *id == param) => {
+            Some(DirectReply::Text)
+        }
+        Expr::Lit(Lit::Str(s)) if !s.is_empty() && s.len() <= MAX_PACKET => Some(DirectReply::Lit(s.as_bytes().to_vec())),
+        _ => None,
+    }
+}
+
+fn handler_skips_bytes(f: &Value) -> bool {
+    let Value::Func(c) = f else { return false };
+    if c.def.params.len() != 1 || c.def.params[0].default.is_some() {
+        return false;
+    }
+    let param = c.def.params[0].name;
+    safe_expr_no_bytes(&c.def.body, param)
+}
+
+fn safe_expr_no_bytes(e: &crate::ast::Expr, param: crate::sym::Sym) -> bool {
+    use crate::ast::{Expr, Stmt, TPart};
+    match e {
+        Expr::Lit(_) => true,
+        Expr::Ident(id, _) => *id != param,
+        Expr::Field(recv, field, _) => {
+            if let Expr::Ident(id, _) = &**recv {
+                if *id == param {
+                    return matches!(field.as_str(), "text" | "from" | "port" | "at" | "mark");
+                }
+            }
+            safe_expr_no_bytes(recv, param)
+        }
+        Expr::Call(callee, args, _) => {
+            let is_udp_reply = matches!(
+                &**callee,
+                Expr::Field(o, f, _)
+                    if f == "reply" && matches!(&**o, Expr::Ident(u, _) if u.as_str() == "udp")
+            );
+            if is_udp_reply && !args.is_empty() {
+                let first_ok = matches!(&args[0], Expr::Ident(id, _) if *id == param) || safe_expr_no_bytes(&args[0], param);
+                return first_ok && args[1..].iter().all(|a| safe_expr_no_bytes(a, param));
+            }
+            safe_expr_no_bytes(callee, param) && args.iter().all(|a| safe_expr_no_bytes(a, param))
+        }
+        Expr::Template(parts) => parts.iter().all(|p| match p {
+            TPart::Lit(_) => true,
+            TPart::Expr(ex) => safe_expr_no_bytes(ex, param),
+        }),
+        Expr::List(xs) => xs.iter().all(|x| safe_expr_no_bytes(x, param)),
+        Expr::Map(kvs) => kvs.iter().all(|(_, v)| safe_expr_no_bytes(v, param)),
+        Expr::Unary(_, x, _) | Expr::Try(x) => safe_expr_no_bytes(x, param),
+        Expr::Binary(_, a, b, _) | Expr::Coalesce(a, b) => safe_expr_no_bytes(a, param) && safe_expr_no_bytes(b, param),
+        Expr::If(c, t, f) => safe_expr_no_bytes(c, param) && safe_expr_no_bytes(t, param) && f.as_ref().is_none_or(|x| safe_expr_no_bytes(x, param)),
+        Expr::Block(stmts) => stmts.iter().all(|s| match s {
+            Stmt::Let(pat, ex, _) => {
+                (matches!(pat, crate::ast::Pattern::Wild)
+                    || matches!(pat, crate::ast::Pattern::Bind(id) if *id != param))
+                    && safe_expr_no_bytes(ex, param)
+            }
+            Stmt::Expr(ex) => safe_expr_no_bytes(ex, param),
+            Stmt::Return(ex, _) => ex.as_ref().is_none_or(|x| safe_expr_no_bytes(x, param)),
+            _ => false,
+        }),
+        _ => false,
+    }
 }
 
 struct Packet {
@@ -207,7 +320,7 @@ fn listen(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         Some(f @ (Value::Func(_) | Value::Builtin(..))) => f.clone(),
         other => return fail(line, format!("`udp.listen` needs a function to call with each packet, got {}", other.map_or("nothing", |v| v.type_name()))),
     };
-    let (mut host, mut cap) = ("0.0.0.0".to_string(), 10_000usize);
+    let (mut host, mut cap) = ("0.0.0.0".to_string(), DEFAULT_QUEUE);
     match args.get(2) {
         None | Some(Value::Nil) => {}
         Some(Value::Map(o)) => {
@@ -234,7 +347,9 @@ fn listen(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if let Err(e) = bind(&host, port, cap) {
         return fail(line, format!("`udp.listen`: cannot listen on UDP port {}: {}", port, e));
     }
-    site.udp.push(Arc::new(Listener { port, f }));
+    let skip_bytes = handler_skips_bytes(&f);
+    let direct = direct_reply_kind(&f);
+    site.udp.push(Arc::new(Listener { port, f, skip_bytes, direct }));
     Ok(Value::Nil)
 }
 
@@ -259,7 +374,7 @@ fn bind(host: &str, port: u16, cap: usize) -> std::io::Result<()> {
         wanted: Mutex::new(Instant::now()),
     });
     let r = b.clone();
-    std::thread::Builder::new().name(format!("quillo-udp-{}", port)).spawn(move || receive(r))?;
+    std::thread::Builder::new().name(format!("quillo-udp-{}", port)).spawn(move || receive(port, r))?;
     all.insert(port, b);
     Ok(())
 }
@@ -273,43 +388,395 @@ fn roomy(socket: &UdpSocket) {
         use std::os::fd::AsRawFd;
         let size: libc::c_int = 8 << 20;
         // The system may give less; any is better than the default.
-        for want in [size, size / 2, size / 4] {
-            let ok = unsafe {
-                libc::setsockopt(
-                    socket.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVBUF,
-                    &want as *const libc::c_int as *const libc::c_void,
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            if ok == 0 {
-                break;
+        for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            for want in [size, size / 2, size / 4] {
+                let ok = unsafe {
+                    libc::setsockopt(
+                        socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        opt,
+                        &want as *const libc::c_int as *const libc::c_void,
+                        std::mem::size_of::<libc::socklen_t>() as libc::socklen_t,
+                    )
+                };
+                if ok == 0 {
+                    break;
+                }
             }
         }
     }
 }
 
-/// Receives packets into the socket's queue until it is closed.
-fn receive(b: Arc<Bound>) {
+thread_local! {
+    static ACTIVE_UDP_SOCK: std::cell::Cell<Option<(u16, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+struct ActiveSockGuard(Option<(u16, usize)>);
+impl ActiveSockGuard {
+    fn enter(port: u16, sock: &UdpSocket) -> Self {
+        let prev = ACTIVE_UDP_SOCK.with(|c| c.replace(Some((port, sock as *const UdpSocket as usize))));
+        Self(prev)
+    }
+}
+impl Drop for ActiveSockGuard {
+    fn drop(&mut self) {
+        ACTIVE_UDP_SOCK.with(|c| c.set(self.0));
+    }
+}
+
+/// Receives packets and handles stateless direct-reply listeners inline, while queueing all
+/// other listeners through `Bound::queue` so socket draining never stalls behind slow handlers.
+fn receive(port: u16, b: Arc<Bound>) {
     let mut buf = vec![0u8; MAX_PACKET + 1];
+    let mut cached_gen = 0u64;
+    let mut cached_app_gen = 0u64;
+    let mut cached_apps: Option<Arc<Vec<Arc<crate::server::App>>>> = None;
+    let mut cached_direct: Option<DirectReply> = None;
+    let mut skip_direct_gen: Option<(u64, u64)> = None;
+    let mut local_slot: Option<(usize, crate::server::DirectSlot)> = None;
+    let mut pkt_cache = UdpPktCache::default();
+    let _sock_guard = ActiveSockGuard::enter(port, &b.socket);
     while !b.closed.load(Relaxed) && !crate::httpd::stopping() {
-        let (n, from) = match b.socket.recv_from(&mut buf) {
-            Ok(x) => x,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
-            // An ICMP "port unreachable" for something this socket sent shows
-            // up here on some systems; it is not the socket's end.
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-            Err(e) => {
-                eprintln!("quillo: UDP port {}: {}", b.socket.local_addr().map_or(0, |a| a.port()), e);
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
+        let mut pending_pkt: Option<(usize, SocketAddr)> = None;
+        if let Some(mode) = cached_direct.as_ref() {
+            if let Some(app) = cached_apps.as_ref().and_then(|a| a.first()) {
+                if DIRECT_GEN.load(std::sync::atomic::Ordering::Acquire) == cached_gen
+                    && app.gen() == cached_app_gen
+                    && !crate::confirm::held()
+                    && !crate::debug::on()
+                {
+                    #[cfg(unix)]
+                    {
+                        use std::os::fd::AsRawFd;
+                        struct NonblockingGuard<'a>(&'a UdpSocket);
+                        impl Drop for NonblockingGuard<'_> {
+                            fn drop(&mut self) {
+                                let _ = self.0.set_nonblocking(false);
+                            }
+                        }
+                        let fd = b.socket.as_raw_fd();
+                        let _nb = if b.socket.set_nonblocking(true).is_ok() {
+                            Some(NonblockingGuard(&b.socket))
+                        } else {
+                            None
+                        };
+                        while !b.closed.load(Relaxed) && !crate::httpd::stopping() {
+                            if DIRECT_GEN.load(std::sync::atomic::Ordering::Acquire) != cached_gen
+                                || app.gen() != cached_app_gen
+                                || crate::confirm::held()
+                                || crate::debug::on()
+                            {
+                                cached_direct = None;
+                                break;
+                            }
+                            let mut batch = 0u64;
+                            let mut io_err: Option<std::io::Error> = None;
+                            let mut need_poll = false;
+                            while batch < 64 {
+                                let mut storage = std::mem::MaybeUninit::<libc::sockaddr_storage>::uninit();
+                                let mut addrlen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                                let got = unsafe {
+                                    libc::recvfrom(
+                                        fd,
+                                        buf.as_mut_ptr() as *mut libc::c_void,
+                                        buf.len(),
+                                        0,
+                                        storage.as_mut_ptr() as *mut libc::sockaddr,
+                                        &mut addrlen,
+                                    )
+                                };
+                                if got < 0 {
+                                    let err = std::io::Error::last_os_error();
+                                    match err.kind() {
+                                        std::io::ErrorKind::Interrupted => continue,
+                                        std::io::ErrorKind::WouldBlock => {
+                                            need_poll = batch == 0;
+                                            break;
+                                        }
+                                        _ => {
+                                            io_err = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                                let gn = got as usize;
+                                match mode {
+                                    DirectReply::Text => {
+                                        if gn <= MAX_PACKET && std::str::from_utf8(&buf[..gn]).is_ok() {
+                                            unsafe {
+                                                libc::sendto(
+                                                    fd,
+                                                    buf.as_ptr() as *const libc::c_void,
+                                                    gn,
+                                                    0,
+                                                    storage.as_ptr() as *const libc::sockaddr,
+                                                    addrlen,
+                                                );
+                                            }
+                                            batch += 1;
+                                        } else {
+                                            let sa_s = unsafe { storage.assume_init() };
+                                            if let Some(sa) = sockaddr_to_std(&sa_s, addrlen) {
+                                                pending_pkt = Some((gn, sa));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    DirectReply::Lit(lit) => {
+                                        unsafe {
+                                            libc::sendto(
+                                                fd,
+                                                lit.as_ptr() as *const libc::c_void,
+                                                lit.len(),
+                                                0,
+                                                storage.as_ptr() as *const libc::sockaddr,
+                                                addrlen,
+                                            );
+                                        }
+                                        batch += 1;
+                                    }
+                                }
+                            }
+                            if batch > 0 {
+                                RECEIVED.fetch_add(batch, Relaxed);
+                            }
+                            if pending_pkt.is_some() {
+                                break;
+                            }
+                            if let Some(e) = io_err {
+                                if !matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset
+                                ) {
+                                    eprintln!("quillo: UDP port {}: {}", b.socket.local_addr().map_or(0, |a| a.port()), e);
+                                    std::thread::sleep(Duration::from_millis(100));
+                                }
+                            } else if need_poll {
+                                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                                let _ = unsafe { libc::poll(&mut pfd, 1, 250) };
+                            }
+                        }
+                        if pending_pkt.is_none() {
+                            continue;
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let mut batch = 0u64;
+                        match b.socket.recv_from(&mut buf) {
+                            Ok((n, from)) => {
+                                if DIRECT_GEN.load(std::sync::atomic::Ordering::Acquire) != cached_gen
+                                    || app.gen() != cached_app_gen
+                                    || crate::confirm::held()
+                                    || crate::debug::on()
+                                {
+                                    pending_pkt = Some((n, from));
+                                    cached_direct = None;
+                                } else {
+                                    let ok = match mode {
+                                        DirectReply::Text => {
+                                            if n <= MAX_PACKET && std::str::from_utf8(&buf[..n]).is_ok() {
+                                                let _ = b.socket.send_to(&buf[..n], from);
+                                                true
+                                            } else {
+                                                pending_pkt = Some((n, from));
+                                                false
+                                            }
+                                        }
+                                        DirectReply::Lit(lit) => {
+                                            let _ = b.socket.send_to(lit, from);
+                                            true
+                                        }
+                                    };
+                                    if ok {
+                                        batch = 1;
+                                    }
+                                }
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::TimedOut
+                                        | std::io::ErrorKind::Interrupted
+                                        | std::io::ErrorKind::ConnectionReset
+                                ) => {}
+                            Err(e) => {
+                                eprintln!("quillo: UDP port {}: {}", b.socket.local_addr().map_or(0, |a| a.port()), e);
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                        if batch > 0 {
+                            RECEIVED.fetch_add(batch, Relaxed);
+                        }
+                        if pending_pkt.is_none() {
+                            continue;
+                        }
+                    }
+                } else {
+                    cached_direct = None;
+                }
+            } else {
+                cached_direct = None;
+            }
+        }
+        let had_pending = pending_pkt.is_some();
+        let (n, from) = if let Some(p) = pending_pkt {
+            p
+        } else {
+            match b.socket.recv_from(&mut buf) {
+                Ok(x) => x,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
+                // An ICMP "port unreachable" for something this socket sent shows
+                // up here on some systems; it is not the socket's end.
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(e) => {
+                    eprintln!("quillo: UDP port {}: {}", b.socket.local_addr().map_or(0, |a| a.port()), e);
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
             }
         };
-        RECEIVED.fetch_add(1, Relaxed);
-        let dropped = lock(&b.queue).admit(Packet { data: buf[..n].to_vec(), from, at: now_ms() }, b.cap, QUEUE_BYTES);
+        let at = now_ms();
+        let gen = DIRECT_GEN.load(std::sync::atomic::Ordering::Acquire);
+        if gen != cached_gen {
+            cached_apps = lock(&DIRECT_APPS).clone();
+            local_slot = None;
+            cached_direct = None;
+            skip_direct_gen = None;
+            cached_app_gen = 0;
+            cached_gen = gen;
+        }
+        let can_inline = b.cap == DEFAULT_QUEUE && !crate::confirm::held() && !crate::debug::on();
+        if can_inline {
+            if let Some(apps) = cached_apps.as_ref().filter(|a| !a.is_empty()) {
+                let app = &apps[0];
+                let app_gen = app.gen();
+                let should_probe = had_pending || skip_direct_gen != Some((gen, app_gen));
+                if should_probe {
+                    let ptr = Arc::as_ptr(app) as usize;
+                    let (_, slot) = match &mut local_slot {
+                        Some(s) if s.0 == ptr => s,
+                        slot_opt => {
+                            *slot_opt = Some((ptr, crate::server::DirectSlot::new(app)));
+                            slot_opt.as_mut().unwrap()
+                        }
+                    };
+                    let mut learned_direct: Option<DirectReply> = None;
+                    let mut handled_one = false;
+                    let found_listener = slot.run(app, |it| {
+                        let Some((target_ptr, l)) = find_listener(it, port) else {
+                            return None;
+                        };
+                        let target = unsafe { &mut *target_ptr };
+                        if target.can_fast_udp() && l.direct.is_some() && lock(&b.queue).packets.is_empty() {
+                            learned_direct = l.direct.clone();
+                        }
+                        if learned_direct.is_none() && !had_pending {
+                            // General or slow handler: queue via `Bound::queue` so socket draining never stalls.
+                            return Some(());
+                        }
+                        handled_one = true;
+                        if let Some(mode) = learned_direct.as_ref() {
+                            match mode {
+                                DirectReply::Text if n <= MAX_PACKET && std::str::from_utf8(&buf[..n]).is_ok() => {
+                                    let _ = b.socket.send_to(&buf[..n], from);
+                                    return Some(());
+                                }
+                                DirectReply::Lit(lit) => {
+                                    let _ = b.socket.send_to(lit, from);
+                                    return Some(());
+                                }
+                                DirectReply::Text => {}
+                            }
+                        }
+                        let no_params = matches!(&l.f, Value::Func(c) if c.def.params.is_empty());
+                        let args = if no_params {
+                            Vec::new()
+                        } else {
+                            vec![pkt_cache.make(&buf[..n], from, at, l.port, l.skip_bytes)]
+                        };
+                        match target.call(&l.f, args, 0) {
+                            Ok(_) | Err(Ctrl::Return(_)) | Err(Ctrl::Reply(_)) => {}
+                            Err(Ctrl::Error(e)) => {
+                                eprintln!("quillo: error in the handler for UDP port {}: {}", l.port, e);
+                            }
+                        }
+                        Some(())
+                    });
+                    if found_listener.is_some() {
+                        if let Some(d) = learned_direct {
+                            cached_direct = Some(d);
+                            cached_app_gen = app_gen;
+                            skip_direct_gen = None;
+                        } else if !had_pending {
+                            skip_direct_gen = Some((gen, app_gen));
+                        }
+                        if handled_one {
+                            RECEIVED.fetch_add(1, Relaxed);
+                            continue;
+                        }
+                    } else {
+                        cached_direct = None;
+                    }
+                }
+            }
+        }
+        let mut batch: Vec<Packet> = Vec::with_capacity(32);
+        batch.push(Packet { data: buf[..n].to_vec(), from, at });
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = b.socket.as_raw_fd();
+            while batch.len() < 32 {
+                let mut storage = std::mem::MaybeUninit::<libc::sockaddr_storage>::uninit();
+                let mut addrlen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                let got = unsafe {
+                    libc::recvfrom(
+                        fd,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                        libc::MSG_DONTWAIT,
+                        storage.as_mut_ptr() as *mut libc::sockaddr,
+                        &mut addrlen,
+                    )
+                };
+                if got < 0 {
+                    break;
+                }
+                let storage = unsafe { storage.assume_init() };
+                if let Some(sa) = sockaddr_to_std(&storage, addrlen) {
+                    batch.push(Packet { data: buf[..got as usize].to_vec(), from: sa, at });
+                }
+            }
+        }
+        RECEIVED.fetch_add(batch.len() as u64, Relaxed);
+        let mut dropped = 0u64;
+        {
+            let mut q = lock(&b.queue);
+            for pkt in batch.drain(..) {
+                dropped += q.admit(pkt, b.cap, QUEUE_BYTES);
+            }
+        }
         DROPPED.fetch_add(dropped, Relaxed);
         b.arrived.notify_one();
+    }
+}
+
+#[cfg(unix)]
+fn sockaddr_to_std(storage: &libc::sockaddr_storage, _len: libc::socklen_t) -> Option<SocketAddr> {
+    match storage.ss_family as i32 {
+        libc::AF_INET => {
+            let sin = unsafe { &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
+            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            Some(SocketAddr::new(ip.into(), u16::from_be(sin.sin_port)))
+        }
+        libc::AF_INET6 => {
+            let sin6 = unsafe { &*(storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6) };
+            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            Some(SocketAddr::new(ip.into(), u16::from_be(sin6.sin6_port)))
+        }
+        _ => None,
     }
 }
 
@@ -345,7 +812,9 @@ pub fn start(addr: SocketAddr, ports: impl Fn() -> Vec<u16> + Send + 'static) {
         for (port, b) in all.iter() {
             if !b.delivering.swap(true, Relaxed) {
                 let (b, port) = (b.clone(), *port);
-                let _ = std::thread::Builder::new().name(format!("quillo-udp-in-{}", port)).spawn(move || deliver_loop(addr, port, b));
+                let _ = std::thread::Builder::new()
+                    .name(format!("quillo-udp-in-{}", port))
+                    .spawn(move || deliver_loop(addr, port, b));
             }
         }
         drop(all);
@@ -356,9 +825,20 @@ pub fn start(addr: SocketAddr, ports: impl Fn() -> Vec<u16> + Send + 'static) {
     }
 }
 
-/// Hands a socket's packets to the program, a batch at a time.
+static DIRECT_APPS: std::sync::Mutex<Option<Arc<Vec<Arc<crate::server::App>>>>> = std::sync::Mutex::new(None);
+static DIRECT_GEN: AtomicU64 = AtomicU64::new(0);
+static DIRECT_TURN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn set_direct_apps(apps: Arc<Vec<Arc<crate::server::App>>>) {
+    *lock(&DIRECT_APPS) = Some(apps);
+    DIRECT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Hands a socket's packets to the program, a batch at a time (directly in-process when available).
 fn deliver_loop(addr: SocketAddr, port: u16, b: Arc<Bound>) {
     let mut conn: Option<Loopback> = None;
+    let mut cached_gen = 0u64;
+    let mut cached_apps: Option<Arc<Vec<Arc<crate::server::App>>>> = None;
     loop {
         let batch: Vec<Packet> = {
             let mut q = lock(&b.queue);
@@ -375,6 +855,32 @@ fn deliver_loop(addr: SocketAddr, port: u16, b: Arc<Bound>) {
             }
             q.take(n)
         };
+        let gen = DIRECT_GEN.load(std::sync::atomic::Ordering::Acquire);
+        if gen != cached_gen {
+            cached_apps = lock(&DIRECT_APPS).clone();
+            cached_gen = gen;
+        }
+        let batch = if let Some(apps) = cached_apps.as_ref().filter(|a| !a.is_empty()) {
+            let idx = if apps.len() == 1 { 0 } else { DIRECT_TURN.fetch_add(1, Relaxed) % apps.len() };
+            let handled = crate::server::with_direct_interp(&apps[idx], |it| {
+                if answer_packets_direct(it, port, &batch) {
+                    Some(())
+                } else {
+                    None
+                }
+            });
+            if handled.is_some() {
+                continue;
+            }
+            batch
+        } else {
+            batch
+        };
+        deliver_loop_http(addr, port, &b, &mut conn, batch);
+    }
+}
+
+fn deliver_loop_http(addr: SocketAddr, port: u16, b: &Arc<Bound>, conn: &mut Option<Loopback>, batch: Vec<Packet>) {
         let body = encode(&batch);
         let path = format!("/_quillo/udp/{}", port);
         // A batch the server never took is said, and counted, where it went with no word (Q-604).
@@ -407,7 +913,7 @@ fn deliver_loop(addr: SocketAddr, port: u16, b: Arc<Bound>) {
                     if status >= 500 {
                         eprintln!("quillo: UDP port {}: the handler failed on a batch of {} packet(s)", port, batch.len());
                     }
-                    conn = Some(c);
+                    *conn = Some(c);
                     break;
                 }
                 // The connection was closed (the server reloads or stops
@@ -423,7 +929,6 @@ fn deliver_loop(addr: SocketAddr, port: u16, b: Arc<Bound>) {
                 }
             }
         }
-    }
 }
 
 /// A batch, as the delivery request's body: for each packet, its sender
@@ -530,10 +1035,16 @@ impl Loopback {
         let status = head.split(' ').nth(1).and_then(|s| s.parse::<u16>().ok()).ok_or_else(bad)?;
         let len = head
             .lines()
-            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().to_string()))
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length").then(|| v.trim())
+            })
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(0);
-        let closing = head.lines().any(|l| l.to_ascii_lowercase().starts_with("connection:") && l.to_ascii_lowercase().contains("close"));
+        let closing = head.lines().any(|l| {
+            l.split_once(':')
+                .is_some_and(|(k, v)| k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close"))
+        });
         while buf.len() - end < len {
             let n = stream.read(&mut chunk)?;
             if n == 0 {
@@ -548,6 +1059,38 @@ impl Loopback {
         }
         Ok((self, status, answer))
     }
+}
+
+fn find_listener(it: &mut Interp, port: u16) -> Option<(*mut Interp, Arc<Listener>)> {
+    if let Some(l) = it.site.udp.iter().find(|l| l.port == port).cloned() {
+        return Some((it as *mut Interp, l));
+    }
+    for (_, sub) in it.mounts.iter_mut() {
+        if let Some(found) = find_listener(sub, port) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn answer_packets_direct(it: &mut Interp, port: u16, batch: &[Packet]) -> bool {
+    let Some((target_ptr, l)) = find_listener(it, port) else {
+        return false;
+    };
+    let target = unsafe { &mut *target_ptr };
+    for p in batch {
+        let args = match &l.f {
+            Value::Func(c) if c.def.params.is_empty() => Vec::new(),
+            _ => vec![packet_value(p, l.port)],
+        };
+        match target.call(&l.f, args, 0) {
+            Ok(_) | Err(Ctrl::Return(_)) | Err(Ctrl::Reply(_)) => {}
+            Err(Ctrl::Error(e)) => {
+                eprintln!("quillo: error in the handler for UDP port {}: {}", l.port, e);
+            }
+        }
+    }
+    true
 }
 
 /// `POST /_quillo/udp/<port>`: the delivery thread's batch, each packet given
@@ -570,7 +1113,7 @@ pub fn answer(it: &mut Interp, port: &str, body: &[u8]) -> crate::server::HttpRe
         return plain(400, "bad batch\n");
     };
     let mut failed = 0;
-    for p in batch {
+    for p in &batch {
         let args = match &l.f {
             Value::Func(c) if c.def.params.is_empty() => Vec::new(),
             _ => vec![packet_value(p, l.port)],
@@ -599,39 +1142,209 @@ pub fn ports(it: &Interp) -> Vec<u16> {
     out
 }
 
-fn packet_value(p: Packet, port: u16) -> Value {
-    let mut from = Map::new();
-    from.insert("host".into(), Value::str(p.from.ip().to_string()));
-    from.insert("port".into(), Value::Int(p.from.port() as i64));
-    let mut m = Map::new();
-    m.insert("text".into(), std::str::from_utf8(&p.data).map_or(Value::Nil, Value::str));
-    m.insert("bytes".into(), Value::list(p.data.iter().map(|&b| Value::Int(b as i64)).collect()));
+fn format_ip_value(ip: std::net::IpAddr) -> Value {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            use std::io::Write;
+            let [a, b, c, d] = v4.octets();
+            let mut buf = [0u8; 16];
+            let mut cur = &mut buf[..];
+            let _ = write!(cur, "{}.{}.{}.{}", a, b, c, d);
+            let len = 16 - cur.len();
+            Value::str(std::str::from_utf8(&buf[..len]).unwrap_or(""))
+        }
+        std::net::IpAddr::V6(v6) => Value::str(v6.to_string()),
+    }
+}
+
+fn ip_value(ip: std::net::IpAddr) -> Value {
+    thread_local! {
+        static LAST_IP: std::cell::RefCell<Option<(std::net::IpAddr, Value)>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST_IP.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some((cached_ip, cached_val)) = slot.as_ref() {
+            if *cached_ip == ip {
+                return cached_val.clone();
+            }
+        }
+        let val = format_ip_value(ip);
+        *slot = Some((ip, val.clone()));
+        val
+    })
+}
+
+#[derive(Default)]
+struct UdpPktCache {
+    pkt: Option<Arc<Map>>,
+    from: Option<Arc<Map>>,
+    bytes: Option<Arc<Items>>,
+    last_ip: Option<(std::net::IpAddr, Value)>,
+}
+
+impl UdpPktCache {
+    fn ip(&mut self, ip: std::net::IpAddr) -> Value {
+        if let Some((cached_ip, cached_val)) = self.last_ip.as_ref() {
+            if *cached_ip == ip {
+                return cached_val.clone();
+            }
+        }
+        let val = format_ip_value(ip);
+        self.last_ip = Some((ip, val.clone()));
+        val
+    }
+
+    /// Builds a UDP packet `Value`, reusing exclusively owned `Map`/`Items` allocations across
+    /// packets when handlers do not retain references beyond the call (while keeping `strong_count >= 2`
+    /// during the call so any copy-on-write mutation remains isolated).
+    fn make(&mut self, data: &[u8], sender: SocketAddr, at: u64, port: u16, skip_bytes: bool) -> Value {
+        if crate::confirm::held() {
+            if let Some(mark) = crate::confirm::udp_mark(port, &sender) {
+                let mut from = Map::with_capacity(2);
+                from.insert("host".into(), self.ip(sender.ip()));
+                from.insert("port".into(), Value::Int(sender.port() as i64));
+                let mut m = Map::with_capacity(6);
+                m.insert("text".into(), std::str::from_utf8(data).map_or(Value::Nil, Value::str));
+                m.insert("from".into(), Value::map(from));
+                m.insert("port".into(), Value::Int(port as i64));
+                m.insert("at".into(), Value::Int(at as i64));
+                if !skip_bytes {
+                    m.insert("bytes".into(), Value::list(data.iter().map(|&b| Value::Int(b as i64)).collect()));
+                }
+                m.insert("mark".into(), Value::str(mark));
+                return Value::map(m);
+            }
+        }
+        let host_val = self.ip(sender.ip());
+        // Clear `from` (1) and `bytes` (4) slots inside exclusively-owned `pkt` FIRST so
+        // `self.from` and `self.bytes` also drop to strong_count == 1 and reuse in place.
+        let want_len = if skip_bytes { 4 } else { 5 };
+        let mut reuse_m = self.pkt.as_mut().and_then(Arc::get_mut).filter(|m| m.len() == want_len);
+        if let Some(m) = reuse_m.as_deref_mut() {
+            if let Some((_, v)) = m.get_index_mut(1) {
+                *v = Value::Nil;
+            }
+            if !skip_bytes {
+                if let Some((_, v)) = m.get_index_mut(4) {
+                    *v = Value::Nil;
+                }
+            }
+        }
+        let port_sender = Value::Int(sender.port() as i64);
+        let from_val = if let Some(from_map) = self.from.as_mut().and_then(Arc::get_mut) {
+            if let Some((_, v)) = from_map.get_index_mut(0) {
+                *v = host_val;
+            }
+            if let Some((_, v)) = from_map.get_index_mut(1) {
+                *v = port_sender;
+            }
+            Value::Map(self.from.as_ref().unwrap().clone())
+        } else {
+            let mut from = Map::with_capacity(2);
+            from.insert("host".into(), host_val);
+            from.insert("port".into(), port_sender);
+            let arc = Arc::new(from);
+            self.from = Some(arc.clone());
+            Value::Map(arc)
+        };
+        let bytes_val = if skip_bytes {
+            Value::Nil
+        } else if let Some(items) = self.bytes.as_mut().and_then(Arc::get_mut) {
+            items.clear();
+            items.extend(data.iter().map(|&b| Value::Int(b as i64)));
+            Value::List(self.bytes.as_ref().unwrap().clone())
+        } else {
+            let arc = Arc::new(Items::new(data.iter().map(|&b| Value::Int(b as i64)).collect()));
+            self.bytes = Some(arc.clone());
+            Value::List(arc)
+        };
+        let text_val = std::str::from_utf8(data).map_or(Value::Nil, Value::str);
+        let port_val = Value::Int(port as i64);
+        let at_val = Value::Int(at as i64);
+        if let Some(m) = reuse_m {
+            if let Some((_, v)) = m.get_index_mut(0) {
+                *v = text_val;
+            }
+            if let Some((_, v)) = m.get_index_mut(1) {
+                *v = from_val;
+            }
+            if let Some((_, v)) = m.get_index_mut(2) {
+                *v = port_val;
+            }
+            if let Some((_, v)) = m.get_index_mut(3) {
+                *v = at_val;
+            }
+            if !skip_bytes {
+                if let Some((_, v)) = m.get_index_mut(4) {
+                    *v = bytes_val;
+                }
+            }
+            Value::Map(self.pkt.as_ref().unwrap().clone())
+        } else {
+            let mut m = Map::with_capacity(want_len);
+            m.insert("text".into(), text_val);
+            m.insert("from".into(), from_val);
+            m.insert("port".into(), port_val);
+            m.insert("at".into(), at_val);
+            if !skip_bytes {
+                m.insert("bytes".into(), bytes_val);
+            }
+            let arc = Arc::new(m);
+            self.pkt = Some(arc.clone());
+            Value::Map(arc)
+        }
+    }
+}
+
+fn packet_value(p: &Packet, port: u16) -> Value {
+    packet_value_parts(&p.data, p.from, p.at, port)
+}
+
+fn packet_value_parts(data: &[u8], sender: SocketAddr, at: u64, port: u16) -> Value {
+    let mut from = Map::with_capacity(2);
+    from.insert("host".into(), ip_value(sender.ip()));
+    from.insert("port".into(), Value::Int(sender.port() as i64));
+    let mut m = Map::with_capacity(6);
+    m.insert("text".into(), std::str::from_utf8(data).map_or(Value::Nil, Value::str));
+    m.insert("bytes".into(), Value::list(data.iter().map(|&b| Value::Int(b as i64)).collect()));
     m.insert("from".into(), Value::map(from));
     m.insert("port".into(), Value::Int(port as i64));
-    m.insert("at".into(), Value::Int(p.at as i64));
+    m.insert("at".into(), Value::Int(at as i64));
     // Where the run is held, the mark that lets `udp.reply` answer this sender, which no map
     // the program makes has (FEEDBACK83.md, Q-1300, found in review 2; branch feedback82-85).
-    if let Some(mark) = crate::confirm::udp_mark(port, &p.from) {
+    if let Some(mark) = crate::confirm::udp_mark(port, &sender) {
         m.insert("mark".into(), Value::str(mark));
     }
     Value::map(m)
 }
 
 /// What a value sends: text as it is, a list of byte values as those
-/// bytes, anything else as JSON.
-fn payload(v: &Value, f: &str, line: u32) -> Result<Vec<u8>, Ctrl> {
-    let out = match v {
-        Value::Str(s) | Value::Css(s) => s.as_bytes().to_vec(),
-        Value::List(xs) if !xs.is_empty() && xs.iter().all(|x| matches!(x, Value::Int(0..=255))) => {
-            xs.iter().map(|x| if let Value::Int(n) = x { *n as u8 } else { 0 }).collect()
+/// bytes, anything else as JSON. Calls `f` with the payload slice (avoiding a `Vec` copy for `Str`/`Css`).
+fn with_payload<R2>(v: &Value, f_name: &str, line: u32, use_bytes: impl FnOnce(&[u8]) -> R2) -> Result<R2, Ctrl> {
+    match v {
+        Value::Str(s) | Value::Css(s) => {
+            let b = s.as_bytes();
+            if b.len() > MAX_PACKET {
+                return fail(line, format!("`{}`: {} bytes is more than a UDP packet holds ({})", f_name, b.len(), MAX_PACKET)).map(|_: Value| unreachable!());
+            }
+            Ok(use_bytes(b))
         }
-        Value::Nil => return fail(line, format!("`{}` has nothing to send", f)).map(|_: Value| Vec::new()),
-        v => v.json_text().into_bytes(),
-    };
-    if out.len() > MAX_PACKET {
-        return fail(line, format!("`{}`: {} bytes is more than a UDP packet holds ({})", f, out.len(), MAX_PACKET)).map(|_: Value| Vec::new());
+        Value::List(xs) if !xs.is_empty() && xs.iter().all(|x| matches!(x, Value::Int(0..=255))) => {
+            if xs.len() > MAX_PACKET {
+                return fail(line, format!("`{}`: {} bytes is more than a UDP packet holds ({})", f_name, xs.len(), MAX_PACKET)).map(|_: Value| unreachable!());
+            }
+            let out: Vec<u8> = xs.iter().map(|x| if let Value::Int(n) = x { *n as u8 } else { 0 }).collect();
+            Ok(use_bytes(&out))
+        }
+        Value::Nil => fail(line, format!("`{}` has nothing to send", f_name)).map(|_: Value| unreachable!()),
+        v => {
+            let out = v.json_text().into_bytes();
+            if out.len() > MAX_PACKET {
+                return fail(line, format!("`{}`: {} bytes is more than a UDP packet holds ({})", f_name, out.len(), MAX_PACKET)).map(|_: Value| unreachable!());
+            }
+            Ok(use_bytes(&out))
+        }
     }
-    Ok(out)
 }
 
 /// A socket for sending from no port in particular.
@@ -646,7 +1359,37 @@ fn any_socket(v6: bool) -> std::io::Result<&'static UdpSocket> {
     Ok(cell.get_or_init(|| s))
 }
 
-fn send_from(it: &mut Interp, from: Option<u16>, host: &str, port: u16, data: Vec<u8>, f: &str, line: u32) -> R {
+fn with_cached_socket<T>(port: u16, f: impl FnOnce(Option<&UdpSocket>) -> T) -> T {
+    if let Some((ap, ptr)) = ACTIVE_UDP_SOCK.with(|c| c.get()) {
+        if ap == port {
+            // SAFETY: `ActiveSockGuard` is only set for `b.socket` while `receive()` is running.
+            return f(Some(unsafe { &*(ptr as *const UdpSocket) }));
+        }
+    }
+    thread_local! {
+        static FAST: std::cell::RefCell<Option<(u16, Arc<Bound>)>> = const { std::cell::RefCell::new(None) };
+    }
+    FAST.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let valid = slot.as_ref().is_some_and(|(p, b)| *p == port && !b.closed.load(Relaxed));
+        if !valid {
+            *slot = lock(sockets()).get(&port).cloned().map(|b| (port, b));
+        }
+        f(slot.as_ref().map(|(_, b)| &b.socket))
+    })
+}
+
+fn parse_ip_fast(host: &str) -> Option<std::net::IpAddr> {
+    if host == "127.0.0.1" {
+        return Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    if host == "::1" {
+        return Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+    }
+    host.parse::<std::net::IpAddr>().ok()
+}
+
+fn send_from(it: &mut Interp, from: Option<u16>, host: &str, port: u16, data: &[u8], f: &str, line: u32) -> R {
     // The hosts its file was confirmed for (FEEDBACK83.md, Q-1300, found in review; branch
     // feedback82-85); a reply to a packet's own sender is judged by its mark (`reply`).
     if crate::confirm::held() && f != "udp.reply.marked" {
@@ -655,9 +1398,9 @@ fn send_from(it: &mut Interp, from: Option<u16>, host: &str, port: u16, data: Ve
         }
     }
     // An address as written needs no lookup; a name may wait on DNS.
-    let to = match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => Some(SocketAddr::new(ip, port)),
-        Err(_) => {
+    let to = match parse_ip_fast(host) {
+        Some(ip) => Some(SocketAddr::new(ip, port)),
+        None => {
             let h = format!("{}:{}", host, port);
             // IPv4 first: most UDP services listen on it alone, and
             // `localhost` is often ::1 before 127.0.0.1.
@@ -671,11 +1414,11 @@ fn send_from(it: &mut Interp, from: Option<u16>, host: &str, port: u16, data: Ve
         return Ok(Value::err(Value::str(format!("cannot find the address of {}", host))));
     };
     let sent = match from {
-        Some(p) => match lock(sockets()).get(&p).cloned() {
-            Some(b) => b.socket.send_to(&data, to),
+        Some(p) => match with_cached_socket(p, |opt| opt.map(|s| s.send_to(data, to))) {
+            Some(res) => res,
             None => return fail(line, format!("`{}`: the program does not listen on UDP port {}", f.trim_end_matches(".marked"), p)),
         },
-        None => any_socket(to.is_ipv6()).and_then(|s| s.send_to(&data, to)),
+        None => any_socket(to.is_ipv6()).and_then(|s| s.send_to(data, to)),
     };
     Ok(match sent {
         Ok(_) => Value::Nil,
@@ -686,14 +1429,13 @@ fn send_from(it: &mut Interp, from: Option<u16>, host: &str, port: u16, data: Ve
 /// `udp.send(host, port, data, { from })`.
 fn send(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let host = match args.first() {
-        Some(Value::Str(h) | Value::Css(h)) => h.to_string(),
+        Some(Value::Str(h) | Value::Css(h)) => h.clone(),
         other => return fail(line, format!("`udp.send` takes a host first, got {}", other.map_or("nothing", |v| v.type_name()))),
     };
     let port = match args.get(1) {
         Some(Value::Int(n)) if (1..=65535).contains(n) => *n as u16,
         other => return fail(line, format!("`udp.send` takes a port from 1 to 65535 second, got {}", other.map_or("nothing".into(), |v| v.repr()))),
     };
-    let data = payload(args.get(2).unwrap_or(&Value::Nil), "udp.send", line)?;
     let from = match args.get(3) {
         None | Some(Value::Nil) => None,
         Some(Value::Map(o)) => match o.get("from") {
@@ -703,7 +1445,8 @@ fn send(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         },
         Some(v) => return fail(line, format!("`udp.send` expects options as a map, got {}", v.type_name())),
     };
-    send_from(it, from, &host, port, data, "udp.send", line)
+    let val = args.get(2).cloned().unwrap_or(Value::Nil);
+    with_payload(&val, "udp.send", line, |data| send_from(it, from, &host, port, data, "udp.send", line))?
 }
 
 /// `udp.reply(packet, data)`: back to where the packet came from, from the
@@ -711,16 +1454,39 @@ fn send(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 fn reply(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let bad = || fail(line, "`udp.reply` takes a packet that `udp.listen` gave, then what to send".to_string());
     let Some(Value::Map(p)) = args.first() else { return bad() };
-    let (Some(Value::Int(port)), Some(Value::Map(from))) = (p.get("port"), p.get("from")) else { return bad() };
-    let (Some(Value::Str(host) | Value::Css(host)), Some(Value::Int(to))) = (from.get("host"), from.get("port")) else { return bad() };
-    let (port, host, to) = (*port as u16, host.to_string(), *to as u16);
-    let data = payload(args.get(1).unwrap_or(&Value::Nil), "udp.reply", line)?;
+    let fast = if let (Some((kf, Value::Map(from_m))), Some((kp, Value::Int(port_v)))) = (p.get_index(1), p.get_index(2)) {
+        if kf.is("from") && kp.is("port") {
+            if let (Some((kh, Value::Str(host) | Value::Css(host))), Some((kpt, Value::Int(to_v)))) = (from_m.get_index(0), from_m.get_index(1)) {
+                if kh.is("host") && kpt.is("port") {
+                    Some((*port_v as u16, host.as_ref(), *to_v as u16))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (port, host_str, to) = match fast {
+        Some(v) => v,
+        None => {
+            let (Some(Value::Int(port)), Some(Value::Map(from))) = (p.get("port"), p.get("from")) else { return bad() };
+            let (Some(Value::Str(host) | Value::Css(host)), Some(Value::Int(to))) = (from.get("host"), from.get("port")) else { return bad() };
+            (*port as u16, host.as_ref(), *to as u16)
+        }
+    };
     // A packet the program was handed, unchanged where it says who sent it: back to that sender,
     // whatever its file was confirmed for. Any other map is judged by its host, as `udp.send` is
     // (FEEDBACK83.md, Q-1300, found in review 2; branch feedback82-85).
     let marked = crate::confirm::held()
-        && matches!(p.get("mark"), Some(Value::Str(m)) if host.parse::<std::net::IpAddr>().is_ok_and(|ip| crate::confirm::udp_marked(port, &SocketAddr::new(ip, to), m)));
-    send_from(it, Some(port), &host, to, data, if marked { "udp.reply.marked" } else { "udp.reply" }, line)
+        && matches!(p.get("mark"), Some(Value::Str(m)) if host_str.parse::<std::net::IpAddr>().is_ok_and(|ip| crate::confirm::udp_marked(port, &SocketAddr::new(ip, to), m)));
+    let fname = if marked { "udp.reply.marked" } else { "udp.reply" };
+    let val = args.get(1).unwrap_or(&Value::Nil);
+    with_payload(val, "udp.reply", line, |data| send_from(it, Some(port), host_str, to, data, fname, line))?
 }
 
 #[cfg(test)]
@@ -800,5 +1566,17 @@ mod tests {
             assert_eq!((&a.data, a.from, a.at), (&b.data, b.from, b.at));
         }
         assert!(decode(&encode(&batch)[..10]).is_none());
+    }
+
+    #[test]
+    fn direct_reply_text_detects_wildcard_let_reply() {
+        let mut it = crate::Interp::new(".");
+        let f = it
+            .load_source(
+                "(pkt) => {\n    let _ = udp.reply(pkt, pkt.text)\n}\n",
+                "t.qwe",
+            )
+            .unwrap();
+        assert!(matches!(direct_reply_kind(&f), Some(DirectReply::Text)));
     }
 }

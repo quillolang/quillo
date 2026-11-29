@@ -434,6 +434,9 @@ pub(crate) fn came_over_https(it: &mut Interp) -> bool {
 /// `came_over_https` of the request map, its headers and address read in place: nothing is made
 /// (FEEDBACK70.md, Q-986, review; branch security).
 fn https_by(req: &Map) -> bool {
+    if text_of(req.get("scheme")) == Some("https") {
+        return true;
+    }
     let Some(Value::Map(h)) = req.get("headers") else { return false };
     crate::server::scheme_by(|name| text_of(h.get(name)), text_of(req.get("ip")).unwrap_or("")) == Some("https")
 }
@@ -465,7 +468,9 @@ fn warn_if_dropped(it: &mut Interp, cookie: &str) {
     // the gate reads it: where no proxy `--trust-proxy` names sent it, reading it as
     // `came_over_https` does says once which address to name (FEEDBACK70.md, Q-986; branch
     // security).
-    if crate::server::forwarded_scheme(text_of(h.get("x-forwarded-proto")).unwrap_or("")) == Some("https") {
+    if text_of(req.get("scheme")) == Some("https")
+        || crate::server::forwarded_scheme(text_of(h.get("x-forwarded-proto")).unwrap_or("")) == Some("https")
+    {
         https_by(&req);
         return;
     }

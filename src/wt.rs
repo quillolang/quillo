@@ -59,13 +59,24 @@ pub static TLS_KEY: OnceLock<std::path::PathBuf> = OnceLock::new();
 /// Files that do not read as PEM are left to WebTransport, which is then off and says why.
 pub fn tls_pair_problem(cert: &std::path::Path, key: &std::path::Path) -> Option<String> {
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert).ok()?.collect::<Result<_, _>>().ok()?;
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
+        .ok()?
+        .collect::<Result<_, _>>()
+        .ok()?;
     let private = PrivateKeyDer::from_pem_file(key).ok()?;
     if chain.is_empty() {
         return None;
     }
-    match rustls::sign::CertifiedKey::from_der(chain, private, &rustls::crypto::ring::default_provider()) {
-        Err(rustls::Error::InconsistentKeys(_)) => Some(format!("--tls-cert {} and --tls-key {} are no pair: the key is not the certificate's", cert.display(), key.display())),
+    match rustls::sign::CertifiedKey::from_der(
+        chain,
+        private,
+        &rustls::crypto::ring::default_provider(),
+    ) {
+        Err(rustls::Error::InconsistentKeys(_)) => Some(format!(
+            "--tls-cert {} and --tls-key {} are no pair: the key is not the certificate's",
+            cert.display(),
+            key.display()
+        )),
         _ => None,
     }
 }
@@ -104,7 +115,8 @@ const ALL_WAITING: usize = 256 << 20;
 static WAITING_ALL: AtomicUsize = AtomicUsize::new(0);
 
 /// Each client's counter of what its pages have waiting, found once as a page connects.
-static CLIENT_WAITING: Mutex<Option<HashMap<Arc<str>, std::sync::Weak<AtomicUsize>>>> = Mutex::new(None);
+static CLIENT_WAITING: Mutex<Option<HashMap<Arc<str>, std::sync::Weak<AtomicUsize>>>> =
+    Mutex::new(None);
 
 /// The counter of `client`'s pages, made with its first.
 fn client_counter(client: &str) -> Arc<AtomicUsize> {
@@ -171,8 +183,14 @@ static BEGUN_CLIENTS: Mutex<Option<HashMap<Arc<str>, usize>>> = Mutex::new(None)
 const MESSAGE_RATE: usize = 16 << 10;
 
 /// The hold of every channel connection's unfinished messages (see `ws::Hold`).
-static BEGUN: crate::ws::Hold =
-    crate::ws::Hold { within: MESSAGE_WITHIN, rate: MESSAGE_RATE, held: &BEGUN_BYTES, most: all_begun, clients: &BEGUN_CLIENTS, least_share: MAX_MESSAGE + 64 };
+static BEGUN: crate::ws::Hold = crate::ws::Hold {
+    within: MESSAGE_WITHIN,
+    rate: MESSAGE_RATE,
+    held: &BEGUN_BYTES,
+    most: all_begun,
+    clients: &BEGUN_CLIENTS,
+    least_share: MAX_MESSAGE + 64,
+};
 
 pub fn install(m: &mut Map) {
     let fns: &[(&'static str, BuiltinFn)] = &[
@@ -183,7 +201,10 @@ pub fn install(m: &mut Map) {
         ("channel.open", open),
     ];
     for (name, f) in fns {
-        m.insert(name.trim_start_matches("channel.").into(), Value::Builtin(name, *f));
+        m.insert(
+            name.trim_start_matches("channel.").into(),
+            Value::Builtin(name, *f),
+        );
     }
 }
 
@@ -195,6 +216,8 @@ pub struct Handler {
     pub leave: Option<Value>,
     /// For a stream's channel (`media.on`): who may watch it.
     pub watch: Option<Value>,
+    /// Pure non-blocking channel message handler safe to execute inline without `Inbox` hop.
+    pub inline_safe: bool,
 }
 
 // ---- rooms, by tenant ---------------------------------------------------------------
@@ -212,7 +235,9 @@ pub fn share(name: &str) {
 }
 
 fn shared(ch: &str) -> bool {
-    lock(&SHARED).iter().any(|n| n == ch || n.strip_suffix('*').is_some_and(|p| ch.starts_with(p)))
+    lock(&SHARED)
+        .iter()
+        .any(|n| n == ch || n.strip_suffix('*').is_some_and(|p| ch.starts_with(p)))
 }
 
 /// Whether a page is in the room `key`.
@@ -252,7 +277,11 @@ pub fn reach(it: &mut Interp) -> Option<Option<String>> {
     // the request no longer set (found in review).
     // A call on stdio has a `request` of its own (FEEDBACK63.md, Q-927) and reaches what it
     // reached without one (found in review).
-    let for_someone = it.tenant_named || FOR_PAGE.with(|f| f.get()) || it.answering || (it.current_request.is_some() && !it.stdio_request) || it.pending_request.is_some();
+    let for_someone = it.tenant_named
+        || FOR_PAGE.with(|f| f.get())
+        || it.answering
+        || (it.current_request.is_some() && !it.stdio_request)
+        || it.pending_request.is_some();
     for_someone.then(|| it.tenant().map(|t| t.to_string()))
 }
 
@@ -277,7 +306,10 @@ fn reach_of(op: &serde_json::Value) -> Option<Option<&str>> {
 }
 
 pub fn name_ok(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 64 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+    !n.is_empty()
+        && n.len() <= 64
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -291,7 +323,10 @@ pub enum Out {
     /// `["m", channel, value]` and the like, as JSON: one text for all the pages a message goes
     /// to, where each had a copy, a burst to 256 pages 256 copies of each message (found in review
     /// of FEEDBACK55.md, Q-806; branch feedback55).
-    Text { json: Arc<str>, reliable: bool },
+    Text {
+        json: Arc<str>,
+        reliable: bool,
+    },
     /// A frame of a stream it watches (see `media`), over a WebSocket.
     Media(Arc<crate::media::Frame>),
     Ping,
@@ -304,6 +339,8 @@ pub struct Peer {
     pub id: u64,
     /// The page's session when it connected, as JSON, and its tenant.
     session: String,
+    session_val: Value,
+    pid_str: String,
     tenant: Option<String>,
     tx: tokio::sync::mpsc::Sender<Out>,
     /// Over WebTransport, frames go to a task of their own (streams of
@@ -405,12 +442,19 @@ pub struct Place {
 
 /// A connection from a page: registered with the hub, with the queue of
 /// what goes to it.
-pub fn connect(t: Ticket, media_tx: Option<tokio::sync::mpsc::Sender<Arc<crate::media::Frame>>>) -> (Arc<Peer>, tokio::sync::mpsc::Receiver<Out>) {
+pub fn connect(
+    t: Ticket,
+    media_tx: Option<tokio::sync::mpsc::Sender<Arc<crate::media::Frame>>>,
+) -> (Arc<Peer>, tokio::sync::mpsc::Receiver<Out>) {
     connect_from(t, media_tx, "")
 }
 
 /// `connect`, for a page of `client` (see `Peer::client`).
-pub fn connect_from(t: Ticket, media_tx: Option<tokio::sync::mpsc::Sender<Arc<crate::media::Frame>>>, client: &str) -> (Arc<Peer>, tokio::sync::mpsc::Receiver<Out>) {
+pub fn connect_from(
+    t: Ticket,
+    media_tx: Option<tokio::sync::mpsc::Sender<Arc<crate::media::Frame>>>,
+    client: &str,
+) -> (Arc<Peer>, tokio::sync::mpsc::Receiver<Out>) {
     let (tx, rx) = tokio::sync::mpsc::channel(PEER_QUEUE);
     let id = loop {
         let id = fastrand::u64(1..1 << 48);
@@ -419,9 +463,20 @@ pub fn connect_from(t: Ticket, media_tx: Option<tokio::sync::mpsc::Sender<Arc<cr
         }
     };
     let Place { tenant, base } = t.tenant.unwrap_or_default();
+    let pid_str = format!("{:012x}", id);
+    let parsed = crate::value::json_value(t.session.as_bytes())
+        .map(|j| Value::from_json(&j))
+        .unwrap_or(Value::Nil);
+    let session_val = if matches!(parsed, Value::Map(_)) {
+        parsed
+    } else {
+        Value::map(Map::new())
+    };
     let p = Arc::new(Peer {
         id,
         session: t.session,
+        session_val,
+        pid_str,
         tenant,
         tx,
         media_tx,
@@ -454,7 +509,12 @@ pub fn disconnect(p: &Arc<Peer>) {
         if let Some(members) = lock(&hub().rooms).get_mut(&r) {
             members.remove(&p.id);
         }
-        inbox(key_channel(&r)).push(Event { kind: 'l', peer: p.clone(), value: String::new() });
+        inbox(key_channel(&r)).push(Event {
+            kind: 'l',
+            peer: p.clone(),
+            value: String::new(),
+            parsed: None,
+        });
         crate::media::drop_if_idle(&r);
     }
 }
@@ -539,8 +599,18 @@ fn take_from_page(p: &Arc<Peer>, text: &str, can_wait: bool) -> Option<Pending> 
     let key = room_key(ch, p.tenant.as_deref());
     match kind {
         // Watching a stream is asked of its `media.on`, as joining is (FEEDBACK51.md, Q-642).
-        "v" if inbox_ok(p, &format!("media:{}", ch)) => inbox(&format!("media:{}", ch)).push(Event { kind: 'w', peer: p.clone(), value: String::new() }),
-        "u" => crate::media::unwatch(&room_key(&format!("media:{}", ch), p.tenant.as_deref()), p.id),
+        "v" if inbox_ok(p, &format!("media:{}", ch)) => {
+            inbox(&format!("media:{}", ch)).push(Event {
+                kind: 'w',
+                peer: p.clone(),
+                value: String::new(),
+                parsed: None,
+            })
+        }
+        "u" => crate::media::unwatch(
+            &room_key(&format!("media:{}", ch), p.tenant.as_deref()),
+            p.id,
+        ),
         "j" if !lock(&p.rooms).contains(&key) => {
             // Asked again while its join waits: that join is the answer, and a leave asked
             // meanwhile is taken back (Q-799).
@@ -561,7 +631,12 @@ fn take_from_page(p: &Arc<Peer>, text: &str, can_wait: bool) -> Option<Pending> 
                 }
                 waiting.insert((p.id, key), false);
             }
-            inbox(ch).push(Event { kind: 'j', peer: p.clone(), value: String::new() });
+            inbox(ch).push(Event {
+                kind: 'j',
+                peer: p.clone(),
+                value: String::new(),
+                parsed: None,
+            });
         }
         "l" => {
             // Under the lock `joined` lets a page in with, so that one or the other sees it.
@@ -571,7 +646,12 @@ fn take_from_page(p: &Arc<Peer>, text: &str, can_wait: bool) -> Option<Pending> 
                 if let Some(members) = lock(&hub().rooms).get_mut(&key) {
                     members.remove(&p.id);
                 }
-                inbox(ch).push(Event { kind: 'l', peer: p.clone(), value: String::new() });
+                inbox(ch).push(Event {
+                    kind: 'l',
+                    peer: p.clone(),
+                    value: String::new(),
+                    parsed: None,
+                });
                 crate::media::drop_if_idle(&key);
             } else if let Some(left) = waiting.get_mut(&(p.id, key)) {
                 // Its join has not answered: left once it has (Q-799).
@@ -580,9 +660,24 @@ fn take_from_page(p: &Arc<Peer>, text: &str, can_wait: bool) -> Option<Pending> 
         }
         // Only from a page the channel took.
         "m" if lock(&p.rooms).contains(&key) => {
-            let v = a.get(2).cloned().unwrap_or(serde_json::Value::Null);
+            let raw = a.get(2);
+            if can_wait
+                && text.len() <= 4096
+                && WAITING_ALL.load(Relaxed) == 0
+                && INBOX_QUEUED.load(Relaxed) == 0
+                && try_inline_message(p, ch, raw.unwrap_or(&serde_json::Value::Null))
+            {
+                return None;
+            }
+            let v = raw.cloned().unwrap_or(serde_json::Value::Null);
             let i = inbox(ch);
-            let event = Event { kind: 'm', peer: p.clone(), value: v.to_string() };
+            let value = v.to_string();
+            let event = Event {
+                kind: 'm',
+                peer: p.clone(),
+                value,
+                parsed: Some(v),
+            };
             if !can_wait {
                 i.push(event);
                 return None;
@@ -603,7 +698,11 @@ fn take_from_page(p: &Arc<Peer>, text: &str, can_wait: bool) -> Option<Pending> 
 
 /// A page its stream's `watch` let in starts watching it, its tenant's.
 pub fn let_watch(p: &Arc<Peer>, stream: &str) {
-    crate::media::watch(&room_key(&format!("media:{}", stream), p.tenant.as_deref()), stream, Arc::new(Viewer(p.clone())));
+    crate::media::watch(
+        &room_key(&format!("media:{}", stream), p.tenant.as_deref()),
+        stream,
+        Arc::new(Viewer(p.clone())),
+    );
 }
 
 /// The page took the channel's answer to its asking to join. A page that left the room, or went, while its join ran is not let in, and the channel's `leave`
@@ -613,24 +712,38 @@ pub fn let_watch(p: &Arc<Peer>, stream: &str) {
 /// the page is put in the room, so one of the two always sees the other.
 fn joined(ch: &str, p: &Arc<Peer>, yes: bool) {
     let key = room_key(ch, p.tenant.as_deref());
-    let held = lock(joining()).remove(&(key.clone(), p.id)).unwrap_or_default();
+    let held = lock(joining())
+        .remove(&(key.clone(), p.id))
+        .unwrap_or_default();
     let left = {
         let mut waiting = lock(join_waits());
-        let left = waiting.remove(&(p.id, key.clone())).unwrap_or(false) || !lock(&hub().peers).contains_key(&p.id);
+        let left = waiting.remove(&(p.id, key.clone())).unwrap_or(false)
+            || !lock(&hub().peers).contains_key(&p.id);
         if yes && !left {
             lock(&p.rooms).insert(key.clone());
-            lock(&hub().rooms).entry(key.clone()).or_default().insert(p.id);
+            lock(&hub().rooms)
+                .entry(key.clone())
+                .or_default()
+                .insert(p.id);
         }
         left
     };
     if left {
         if yes {
-            inbox(ch).push(Event { kind: 'l', peer: p.clone(), value: String::new() });
+            inbox(ch).push(Event {
+                kind: 'l',
+                peer: p.clone(),
+                value: String::new(),
+                parsed: None,
+            });
             crate::media::drop_if_idle(&key);
         }
         return;
     }
-    p.put(Out::Text { json: Arc::from(serde_json::json!(["j", ch, yes]).to_string()), reliable: true });
+    p.put(Out::Text {
+        json: Arc::from(serde_json::json!(["j", ch, yes]).to_string()),
+        reliable: true,
+    });
     if yes {
         for out in held {
             p.put(out);
@@ -663,12 +776,21 @@ const HELD: usize = 256;
 
 /// Holds `json` for the pages joining the rooms `room` takes (all of them, or the one `only`);
 /// how many it was held for.
-fn hold(room: &dyn Fn(&str) -> bool, json: &str, reliable: bool, only: Option<u64>, except: Option<u64>) -> i64 {
+fn hold(
+    room: &dyn Fn(&str) -> bool,
+    json: &str,
+    reliable: bool,
+    only: Option<u64>,
+    except: Option<u64>,
+) -> i64 {
     let mut j = lock(joining());
     let mut n = 0;
     for ((c, id), q) in j.iter_mut() {
         if room(c) && only.is_none_or(|o| o == *id) && Some(*id) != except && q.len() < HELD {
-            q.push(Out::Text { json: Arc::from(json), reliable });
+            q.push(Out::Text {
+                json: Arc::from(json),
+                reliable,
+            });
             n += 1;
         }
     }
@@ -679,8 +801,16 @@ fn hold(room: &dyn Fn(&str) -> bool, json: &str, reliable: bool, only: Option<u6
 /// reads one, where its text went to every page in the channel (FEEDBACK55.md, Q-773; branch
 /// feedback55).
 fn message(ch: &str, v: &Value) -> String {
-    let hidden = if crate::value::hiding() { crate::server::hidden(v) } else { None };
-    format!("[\"m\",{},{}]", serde_json::Value::from(ch), hidden.as_ref().unwrap_or(v).json_text())
+    let hidden = if crate::value::hiding() {
+        crate::server::hidden(v)
+    } else {
+        None
+    };
+    format!(
+        "[\"m\",{},{}]",
+        serde_json::Value::from(ch),
+        hidden.as_ref().unwrap_or(v).json_text()
+    )
 }
 
 // ---- what pages send, to the program -----------------------------------------
@@ -691,6 +821,7 @@ struct Event {
     peer: Arc<Peer>,
     /// The message, as JSON.
     value: String,
+    parsed: Option<serde_json::Value>,
 }
 
 struct Inbox {
@@ -725,6 +856,7 @@ impl Inbox {
             match q.iter().position(|e| e.kind == 'm') {
                 Some(i) => {
                     if let Some(old) = q.remove(i) {
+                        INBOX_QUEUED.fetch_sub(1, Relaxed);
                         release(&old, self);
                         room_freed();
                     }
@@ -737,6 +869,9 @@ impl Inbox {
                 None => {}
             }
             DROPPED.fetch_add(1, Relaxed);
+        }
+        if e.kind == 'm' {
+            INBOX_QUEUED.fetch_add(1, Relaxed);
         }
         q.push_back(e);
         drop(q);
@@ -757,6 +892,9 @@ impl Inbox {
         match charge(&e, self) {
             Room::Taken => {}
             no => return Err((e, no)),
+        }
+        if e.kind == 'm' {
+            INBOX_QUEUED.fetch_add(1, Relaxed);
         }
         q.push_back(e);
         drop(q);
@@ -786,7 +924,12 @@ fn charge(e: &Event, i: &Inbox) -> Room {
     if n > page {
         return Room::Never;
     }
-    let counters: [(&AtomicUsize, usize); 4] = [(&e.peer.waiting, page), (&e.peer.client_waiting, client), (&i.waiting, channel), (&WAITING_ALL, all)];
+    let counters: [(&AtomicUsize, usize); 4] = [
+        (&e.peer.waiting, page),
+        (&e.peer.client_waiting, client),
+        (&i.waiting, channel),
+        (&WAITING_ALL, all),
+    ];
     for (k, (c, most)) in counters.iter().enumerate() {
         if c.fetch_add(n, Relaxed) + n > *most {
             for (c, _) in &counters[..=k] {
@@ -805,7 +948,12 @@ fn release(e: &Event, i: &Inbox) {
         return;
     }
     let n = e.value.len();
-    for c in [&e.peer.waiting, &*e.peer.client_waiting, &i.waiting, &WAITING_ALL] {
+    for c in [
+        &e.peer.waiting,
+        &*e.peer.client_waiting,
+        &i.waiting,
+        &WAITING_ALL,
+    ] {
         c.fetch_sub(n, Relaxed);
     }
 }
@@ -865,7 +1013,14 @@ fn inbox(ch: &str) -> Arc<Inbox> {
     if let Some(i) = all.get(ch) {
         return i.clone();
     }
-    let i = Arc::new(Inbox { name: ch.to_string(), queue: Mutex::new(VecDeque::new()), arrived: Condvar::new(), delivering: AtomicBool::new(false), closed: AtomicBool::new(false), waiting: AtomicUsize::new(0) });
+    let i = Arc::new(Inbox {
+        name: ch.to_string(),
+        queue: Mutex::new(VecDeque::new()),
+        arrived: Condvar::new(),
+        delivering: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        waiting: AtomicUsize::new(0),
+    });
     all.insert(ch.to_string(), i.clone());
     if let Some(addr) = ADDR.get() {
         start_inbox(*addr, ch.to_string(), i.clone());
@@ -881,7 +1036,10 @@ pub fn serving(addr: SocketAddr) {
     if ADDR.set(crate::jobs::loopback(addr)).is_err() {
         return;
     }
-    let all: Vec<(String, Arc<Inbox>)> = lock(&hub().inboxes).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let all: Vec<(String, Arc<Inbox>)> = lock(&hub().inboxes)
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     for (ch, i) in all {
         start_inbox(addr, ch, i);
     }
@@ -895,7 +1053,10 @@ static HTTP_PORT: OnceLock<u16> = OnceLock::new();
 fn let_go(ch: &str, i: &Arc<Inbox>) -> bool {
     let mut all = lock(&hub().inboxes);
     let q = lock(&i.queue);
-    let used = !q.is_empty() || lock(&hub().rooms).iter().any(|(k, m)| !m.is_empty() && key_channel(k) == ch);
+    let used = !q.is_empty()
+        || lock(&hub().rooms)
+            .iter()
+            .any(|(k, m)| !m.is_empty() && key_channel(k) == ch);
     if used {
         return false;
     }
@@ -912,14 +1073,167 @@ fn start_inbox(addr: SocketAddr, ch: String, i: Arc<Inbox>) {
         return;
     }
     let addr = crate::jobs::loopback(addr);
-    let _ = std::thread::Builder::new().name(format!("quillo-ch-{}", ch)).spawn(move || deliver_loop(addr, ch, i));
+    let _ = std::thread::Builder::new()
+        .name(format!("quillo-ch-{}", ch))
+        .spawn(move || deliver_loop(addr, ch, i));
 }
 
-/// Hands a channel's messages to the program, a batch at a time, and
-/// carries out its answers to pages asking to join.
+static INBOX_QUEUED: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_APPS: Mutex<Option<Arc<Vec<Arc<crate::server::App>>>>> = Mutex::new(None);
+static DIRECT_GEN: AtomicU64 = AtomicU64::new(0);
+static DIRECT_TURN: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn set_direct_apps(apps: Arc<Vec<Arc<crate::server::App>>>) {
+    *lock(&DIRECT_APPS) = Some(apps);
+    DIRECT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+fn direct_apps_cached() -> Option<Arc<Vec<Arc<crate::server::App>>>> {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<(u64, Option<Arc<Vec<Arc<crate::server::App>>>>)> = const { RefCell::new((0, None)) };
+    }
+    let gen = DIRECT_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if gen == 0 {
+        return None;
+    }
+    CACHE.with(|cell| {
+        let mut c = cell.borrow_mut();
+        if c.0 != gen {
+            c.1 = lock(&DIRECT_APPS).clone();
+            c.0 = gen;
+        }
+        c.1.clone()
+    })
+}
+
+fn expr_inline_safe(e: &crate::ast::Expr) -> bool {
+    use crate::ast::{Expr, Stmt, TPart};
+    match e {
+        Expr::Lit(_) | Expr::Ident(..) => true,
+        Expr::Field(r, ..) | Expr::Try(r) => expr_inline_safe(r),
+        Expr::Index(r, idx, _) | Expr::Coalesce(r, idx) => expr_inline_safe(r) && expr_inline_safe(idx),
+        Expr::List(xs) => xs.iter().all(expr_inline_safe),
+        Expr::Map(entries) => entries.iter().all(|(_, v)| expr_inline_safe(v)),
+        Expr::Unary(_, x, _) => expr_inline_safe(x),
+        Expr::Binary(_, a, b, _) | Expr::Pipe(a, b, _) => expr_inline_safe(a) && expr_inline_safe(b),
+        Expr::Template(parts) => parts.iter().all(|p| match p {
+            TPart::Lit(_) => true,
+            TPart::Expr(x) => expr_inline_safe(x),
+        }),
+        Expr::Block(stmts) => stmts.iter().all(|s| match s {
+            Stmt::Expr(x) | Stmt::Let(_, x, _) | Stmt::Assign(_, _, x, _) => expr_inline_safe(x),
+            Stmt::Return(opt, _) => opt.as_ref().is_none_or(expr_inline_safe),
+            _ => false,
+        }),
+        Expr::If(c, then_b, else_b) => {
+            expr_inline_safe(c) && expr_inline_safe(then_b) && else_b.as_ref().is_none_or(|b| expr_inline_safe(b))
+        }
+        Expr::Call(callee, args, _) => {
+            let ok = match &**callee {
+                Expr::Field(obj, m, _) => match &**obj {
+                    Expr::Ident(ns, _) if ns.as_str() == "channel" => matches!(m.as_str(), "send" | "broadcast" | "peers"),
+                    Expr::Ident(ns, _) if ns.as_str() == "json" => matches!(m.as_str(), "stringify" | "parse"),
+                    Expr::Ident(ns, _) if matches!(ns.as_str(), "str" | "math") => true,
+                    _ => false,
+                },
+                Expr::Ident(n, _) => matches!(
+                    n.as_str(),
+                    "str" | "len" | "int" | "float" | "trim" | "lower" | "upper" | "push" | "set" | "get" | "keys" | "values" | "has" | "contains"
+                ),
+                _ => false,
+            };
+            ok && args.iter().all(expr_inline_safe)
+        }
+        _ => false,
+    }
+}
+
+fn handler_is_inline_safe(f: &Value) -> bool {
+    let Value::Func(c) = f else { return false };
+    if c.def.params.len() > 2 || c.def.server || c.def.effects.is_some() || c.def.params.iter().any(|p| p.default.is_some()) {
+        return false;
+    }
+    expr_inline_safe(&c.def.body)
+}
+
+fn run_inline_message(it: &mut Interp, p: &Arc<Peer>, ch: &str, raw: &serde_json::Value) -> Option<()> {
+    let Some((found, found_sub)) = find(it, ch) else {
+        return if remote_for(it, ch).is_some() { None } else { Some(()) };
+    };
+    let mine = own_handler(it, ch, &p.base);
+    let from_app = crate::service::app_url().is_some();
+    let (h, sub, own) = match mine {
+        Some((h, sub)) => (h, sub, true),
+        None => (found, found_sub, from_app),
+    };
+    if !h.inline_safe {
+        return None;
+    }
+    let it: &mut Interp = match &sub {
+        Some(path) => mounted(&mut *it, path),
+        None => &mut *it,
+    };
+    let session = if own { p.session_val.clone() } else { Value::map(Map::new()) };
+    let mut peer = Map::new();
+    peer.insert("id".into(), Value::str(&p.pid_str));
+    peer.insert("session".into(), session.clone());
+    let peer = Value::map(peer);
+    let saved = (
+        it.session.replace(session),
+        it.tenant.replace(p.tenant.as_deref().map(Arc::from)),
+        it.tenant_named,
+    );
+    it.tenant_named = p.tenant.is_some();
+    let was_for_page = FOR_PAGE.with(|f| f.replace(true));
+    let v = if matches!(raw, serde_json::Value::Null) {
+        Value::Nil
+    } else {
+        Value::from_json(raw)
+    };
+    let res = it.call(&h.f, args_for(&h.f, vec![v, peer]), 0);
+    (it.session, it.tenant, it.tenant_named) = saved;
+    FOR_PAGE.with(|f| f.set(was_for_page));
+    if let Err(Ctrl::Error(err)) = res {
+        eprintln!("quillo: error in channel {}: {}", h.name, err);
+    }
+    Some(())
+}
+
+/// Non-blocking inline dispatch across idle `--instances` strictly for pure non-blocking handlers.
+fn try_inline_message(p: &Arc<Peer>, ch: &str, raw: &serde_json::Value) -> bool {
+    let Some(apps) = direct_apps_cached() else {
+        return false;
+    };
+    let len = apps.len();
+    if len == 0 {
+        return false;
+    }
+    let start = if len == 1 { 0 } else { DIRECT_TURN.fetch_add(1, Relaxed) };
+    for offset in 0..len {
+        let app = &apps[(start + offset) % len];
+        let shared = app.shared();
+        if shared.gil.try_acquire() {
+            struct Guard<'a>(&'a crate::shared::Gil);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) {
+                    self.0.release();
+                }
+            }
+            let _g = Guard(&shared.gil);
+            return crate::server::with_direct_interp_acquired(app, |it| run_inline_message(it, p, ch, raw)).is_some();
+        }
+    }
+    false
+}
+
+/// Hands a channel's messages to the program, a batch at a time (directly in-process when available).
 fn deliver_loop(addr: SocketAddr, ch: String, i: Arc<Inbox>) {
     let path = format!("/_quillo/channel/{}", ch);
     let mut conn: Option<crate::udp::Loopback> = None;
+    let mut cached_gen = 0u64;
+    let mut cached_apps: Option<Arc<Vec<Arc<crate::server::App>>>> = None;
+    let mut cached_slots: Vec<crate::server::DirectSlot> = Vec::new();
     loop {
         let batch: Vec<Event> = {
             let mut q = lock(&i.queue);
@@ -937,73 +1251,168 @@ fn deliver_loop(addr: SocketAddr, ch: String, i: Arc<Inbox>) {
                     q = lock(&i.queue);
                     continue;
                 }
-                q = i.arrived.wait_timeout(q, Duration::from_millis(500)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+                q = i
+                    .arrived
+                    .wait_timeout(q, Duration::from_millis(500))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
             }
             let (mut n, mut bytes) = (0, 0);
             while n < q.len() && n < 1024 && (n == 0 || bytes + q[n].value.len() <= 1 << 20) {
                 bytes += q[n].value.len();
                 n += 1;
             }
+            let msgs = q.iter().take(n).filter(|e| e.kind == 'm').count();
+            if msgs > 0 {
+                INBOX_QUEUED.fetch_sub(msgs, Relaxed);
+            }
             q.drain(..n).collect()
         };
-        // Each line written as it goes, where a JSON value was made of each event and then written:
-        // the batch's handing over cost what the base each line came to say added, and more
-        // (FEEDBACK75.md, Q-1061's review, measured; branch feedback75). The same lines: `k`, `p`,
-        // `s`, `t`, `v`, and `b`, whose page, where it is not the root program's (its session is
-        // that program's; Q-1061).
         let mut batch = batch;
-        let mut body: Vec<u8> = Vec::with_capacity(batch.iter().map(|e| e.value.len() + e.peer.session.len() + 64).sum());
-        // A batch's body within what the server reads of a request's (`--max-memory`, `--max-body`;
-        // none without them): one of 1,024 lines and 1 MiB of values, each line with its page's
-        // session and its value written again as a JSON string, was refused whole past either,
-        // every message in it lost and none counted. The lines past it go back to the front of the
-        // queue, for the next batch; a message whose line alone is past it can never be handed
-        // over, and is dropped and counted, as one past a page's share is (FEEDBACK75.md follow-up
-        // found by 0.8.9's coverage, Q-1172; branch feedback75).
         let most = crate::httpd::most_bytes().min(crate::httpd::body_most());
-        let (mut at, mut dropped) = (0, false);
-        while at < batch.len() {
-            use std::io::Write as _;
-            let (e, start) = (&batch[at], body.len());
-            let _ = write!(body, "{{\"k\":\"{}\",\"p\":\"{:012x}\",\"s\":", e.kind, e.peer.id);
-            let _ = serde_json::to_writer(&mut body, &e.peer.session);
-            body.extend_from_slice(b",\"t\":");
-            let _ = serde_json::to_writer(&mut body, &e.peer.tenant);
-            if !e.peer.base.is_empty() {
-                body.extend_from_slice(b",\"b\":");
-                let _ = serde_json::to_writer(&mut body, &e.peer.base);
-            }
-            body.extend_from_slice(b",\"v\":");
-            let _ = serde_json::to_writer(&mut body, &e.value);
-            body.extend_from_slice(b"}\n");
-            if body.len() > most {
-                if start > 0 {
-                    body.truncate(start);
-                    let rest: Vec<Event> = batch.drain(at..).collect();
-                    let mut q = lock(&i.queue);
-                    for e in rest.into_iter().rev() {
-                        q.push_front(e);
+        let needs_limit_check = batch.iter().fold(0usize, |acc, e| {
+            acc.saturating_add(
+                e.value
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(e.peer.session.len().saturating_mul(2))
+                    .saturating_add(e.peer.base.len().saturating_mul(2))
+                    .saturating_add(256),
+            )
+        }) > most;
+        let mut pre_body: Option<Vec<u8>> = None;
+        if needs_limit_check {
+            let mut body: Vec<u8> = Vec::with_capacity(
+                batch
+                    .iter()
+                    .map(|e| e.value.len() + e.peer.session.len() + 64)
+                    .sum(),
+            );
+            let (mut at, mut dropped) = (0, false);
+            while at < batch.len() {
+                use std::io::Write as _;
+                let (e, start) = (&batch[at], body.len());
+                let _ = write!(
+                    body,
+                    "{{\"k\":\"{}\",\"p\":\"{:012x}\",\"s\":",
+                    e.kind, e.peer.id
+                );
+                let _ = serde_json::to_writer(&mut body, &e.peer.session);
+                body.extend_from_slice(b",\"t\":");
+                let _ = serde_json::to_writer(&mut body, &e.peer.tenant);
+                if !e.peer.base.is_empty() {
+                    body.extend_from_slice(b",\"b\":");
+                    let _ = serde_json::to_writer(&mut body, &e.peer.base);
+                }
+                body.extend_from_slice(b",\"v\":");
+                let _ = serde_json::to_writer(&mut body, &e.value);
+                body.extend_from_slice(b"}\n");
+                if body.len() > most {
+                    if start > 0 {
+                        body.truncate(start);
+                        let rest: Vec<Event> = batch.drain(at..).collect();
+                        let msgs = rest.iter().filter(|e| e.kind == 'm').count();
+                        if msgs > 0 {
+                            INBOX_QUEUED.fetch_add(msgs, Relaxed);
+                        }
+                        let mut q = lock(&i.queue);
+                        for e in rest.into_iter().rev() {
+                            q.push_front(e);
+                        }
+                        break;
                     }
+                    // A join, a leave or a watch alone is handed over as it was: refused, a join is
+                    // answered no.
+                    if e.kind == 'm' {
+                        body.truncate(start);
+                        release(&batch.remove(at), &i);
+                        DROPPED.fetch_add(1, Relaxed);
+                        dropped = true;
+                        continue;
+                    }
+                }
+                at += 1;
+            }
+            if dropped {
+                room_freed();
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            pre_body = Some(body);
+        }
+        let mut direct_verdicts: Option<Vec<bool>> = None;
+        let gen = DIRECT_GEN.load(std::sync::atomic::Ordering::Acquire);
+        if gen != cached_gen {
+            cached_apps = lock(&DIRECT_APPS).clone();
+            cached_slots = cached_apps
+                .as_ref()
+                .map(|a| a.iter().map(crate::server::DirectSlot::new).collect())
+                .unwrap_or_default();
+            cached_gen = gen;
+        }
+        if let Some(apps) = cached_apps.as_ref().filter(|a| !a.is_empty()) {
+            let len = apps.len();
+            let start = if len == 1 { 0 } else { DIRECT_TURN.fetch_add(1, Relaxed) % len };
+            let mut ran = false;
+            for offset in 0..len {
+                let idx = (start + offset) % len;
+                if let Some(res) = cached_slots[idx].try_run(&apps[idx], |it| answer_events_direct(it, &ch, &batch)) {
+                    direct_verdicts = res;
+                    ran = true;
                     break;
                 }
-                // A join, a leave or a watch alone is handed over as it was: refused, a join is
-                // answered no.
-                if e.kind == 'm' {
-                    body.truncate(start);
-                    release(&batch.remove(at), &i);
-                    DROPPED.fetch_add(1, Relaxed);
-                    dropped = true;
-                    continue;
+            }
+            if !ran {
+                direct_verdicts = cached_slots[start].run(&apps[start], |it| answer_events_direct(it, &ch, &batch));
+            }
+        }
+        if let Some(verdicts) = direct_verdicts {
+            let mut v = verdicts.into_iter();
+            for e in batch.iter().filter(|e| matches!(e.kind, 'j' | 'w')) {
+                let yes = v.next().unwrap_or(false);
+                if e.kind == 'j' {
+                    joined(&ch, &e.peer, yes);
+                } else if yes && lock(&hub().peers).contains_key(&e.peer.id) {
+                    let_watch(&e.peer, ch.strip_prefix("media:").unwrap_or(&ch));
                 }
             }
-            at += 1;
-        }
-        if dropped {
+            for e in &batch {
+                release(e, &i);
+            }
             room_freed();
-        }
-        if batch.is_empty() {
             continue;
         }
+        let body: Vec<u8> = match pre_body {
+            Some(b) => b,
+            None => {
+                let mut body: Vec<u8> = Vec::with_capacity(
+                    batch
+                        .iter()
+                        .map(|e| e.value.len() + e.peer.session.len() + 64)
+                        .sum(),
+                );
+                for e in &batch {
+                    use std::io::Write as _;
+                    let _ = write!(
+                        body,
+                        "{{\"k\":\"{}\",\"p\":\"{:012x}\",\"s\":",
+                        e.kind, e.peer.id
+                    );
+                    let _ = serde_json::to_writer(&mut body, &e.peer.session);
+                    body.extend_from_slice(b",\"t\":");
+                    let _ = serde_json::to_writer(&mut body, &e.peer.tenant);
+                    if !e.peer.base.is_empty() {
+                        body.extend_from_slice(b",\"b\":");
+                        let _ = serde_json::to_writer(&mut body, &e.peer.base);
+                    }
+                    body.extend_from_slice(b",\"v\":");
+                    let _ = serde_json::to_writer(&mut body, &e.value);
+                    body.extend_from_slice(b"}\n");
+                }
+                body
+            }
+        };
         let mut answer: Option<Vec<u8>> = None;
         for _ in 0..50 {
             let c = match conn.take() {
@@ -1031,7 +1440,9 @@ fn deliver_loop(addr: SocketAddr, ch: String, i: Arc<Inbox>) {
         }
         // Who was let in: the answer lists, in order, a yes or no for each
         // asking to join. Without an answer, no one was.
-        let verdicts: Vec<bool> = answer.and_then(|a| serde_json::from_slice(&a).ok()).unwrap_or_default();
+        let verdicts: Vec<bool> = answer
+            .and_then(|a| serde_json::from_slice(&a).ok())
+            .unwrap_or_default();
         let mut v = verdicts.into_iter();
         for e in batch.iter().filter(|e| matches!(e.kind, 'j' | 'w')) {
             let yes = v.next().unwrap_or(false);
@@ -1095,15 +1506,23 @@ fn remote_for(it: &mut Interp, name: &str) -> Option<String> {
         if let Some((_, s)) = r.names.iter().find(|(n, _)| matches(n)) {
             return Some(s.clone());
         }
-        if r.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        if r.asked
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
             return None;
         }
     }
-    let asks: Vec<(String, Option<String>)> = services.iter().map(|s| (s.clone(), crate::service::first_url_of(&it.shared, s))).collect();
+    let asks: Vec<(String, Option<String>)> = services
+        .iter()
+        .map(|s| (s.clone(), crate::service::first_url_of(&it.shared, s)))
+        .collect();
     let (found, silent) = it.unlocked(move || {
         let (mut all, mut silent) = (Vec::new(), Vec::new());
         for (s, url) in asks {
-            let answer = url.ok_or(()).and_then(|u| crate::service::signed_post(&u, "/_quillo/service-channels", &s, "_channels", b"[]").map_err(|_| ()));
+            let answer = url.ok_or(()).and_then(|u| {
+                crate::service::signed_post(&u, "/_quillo/service-channels", &s, "_channels", b"[]")
+                    .map_err(|_| ())
+            });
             match answer.and_then(|b| serde_json::from_slice::<Vec<String>>(&b).map_err(|_| ())) {
                 Ok(names) => all.extend(names.into_iter().map(|n| (n, s.clone()))),
                 Err(()) => silent.push(s),
@@ -1114,19 +1533,31 @@ fn remote_for(it: &mut Interp, name: &str) -> Option<String> {
     let mut r = lock(remote_channels());
     // A service that answered says what its channels are now; one that did not keeps those it
     // said before (Q-1065).
-    let kept: Vec<(String, String)> = r.names.iter().filter(|(_, s)| silent.contains(s)).cloned().collect();
+    let kept: Vec<(String, String)> = r
+        .names
+        .iter()
+        .filter(|(_, s)| silent.contains(s))
+        .cloned()
+        .collect();
     r.names = found;
     r.names.extend(kept);
     r.asked = Some(std::time::Instant::now());
     r.missing = !silent.is_empty();
-    r.names.iter().find(|(n, _)| matches(n)).map(|(_, s)| s.clone())
+    r.names
+        .iter()
+        .find(|(n, _)| matches(n))
+        .map(|(_, s)| s.clone())
 }
 
 /// `POST /_quillo/service-channels`, in a service: the channels its
 /// `channel.on` took, for the app to hand it what pages send there.
 pub fn names_here(it: &Interp) -> crate::server::HttpResponse {
     let names: Vec<&str> = it.site.channels.iter().map(|h| h.name.as_str()).collect();
-    crate::server::HttpResponse { status: 200, headers: vec![("content-type".into(), "application/json".into())], body: serde_json::to_vec(&names).unwrap_or_default() }
+    crate::server::HttpResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(&names).unwrap_or_default(),
+    }
 }
 
 /// The app hands a batch for a service's channel to the service's process,
@@ -1140,11 +1571,16 @@ fn forward(it: &mut Interp, service: &str, name: &str, body: &[u8]) -> crate::se
     let mut sent = Vec::with_capacity(body.len());
     let mut messages = 0u64;
     for line in text.lines() {
-        let Ok(mut e) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Ok(mut e) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
         messages += u64::from(e["k"] == "m");
         if e["k"] == "j" {
             joins += 1;
-            if let Some(id) = e["p"].as_str().and_then(|p| u64::from_str_radix(p, 16).ok()) {
+            if let Some(id) = e["p"]
+                .as_str()
+                .and_then(|p| u64::from_str_radix(p, 16).ok())
+            {
                 // The tenant's room, as `joined` takes it out (found in review of FEEDBACK51.md).
                 lock(joining()).insert((room_key(name, e["t"].as_str()), id), Vec::new());
             }
@@ -1163,18 +1599,32 @@ fn forward(it: &mut Interp, service: &str, name: &str, body: &[u8]) -> crate::se
         // As bytes, as the batch came here: as JSON, the service read it whole first and refused
         // it past `--max-memory`; one still refused is counted, its messages dropped
         // (FEEDBACK75.md follow-up found by 0.8.9's review of Q-1172; branch feedback75).
-        Some(u) => crate::service::signed_post_as(&u, &format!("/_quillo/service-channel/{}", ch), &to, &format!("_channel:{}", ch), &sent, "application/octet-stream"),
+        Some(u) => crate::service::signed_post_as(
+            &u,
+            &format!("/_quillo/service-channel/{}", ch),
+            &to,
+            &format!("_channel:{}", ch),
+            &sent,
+            "application/octet-stream",
+        ),
         None => Err(format!("service {} has no address", to)),
     });
     let body = match answer {
         Ok(b) => b,
         Err(e) => {
             DROPPED.fetch_add(messages, Relaxed);
-            eprintln!("quillo: channel {}: service {} did not take what pages sent: {}", name, service, e);
+            eprintln!(
+                "quillo: channel {}: service {} did not take what pages sent: {}",
+                name, service, e
+            );
             serde_json::to_vec(&vec![false; joins]).unwrap_or_default()
         }
     };
-    crate::server::HttpResponse { status: 200, headers: vec![("content-type".into(), "application/json".into())], body }
+    crate::server::HttpResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body,
+    }
 }
 
 /// In a service's process started by `--split`: what it sends on a channel
@@ -1183,7 +1633,9 @@ fn forward(it: &mut Interp, service: &str, name: &str, body: &[u8]) -> crate::se
 fn relay(it: &mut Interp, op: serde_json::Value) -> Option<Result<serde_json::Value, String>> {
     let app = crate::service::app_url()?;
     let body = op.to_string().into_bytes();
-    let out = it.unlocked(move || crate::service::signed_post(app, "/_quillo/channel-relay", "", "_channel-relay", &body));
+    let out = it.unlocked(move || {
+        crate::service::signed_post(app, "/_quillo/channel-relay", "", "_channel-relay", &body)
+    });
     Some(out.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())))
 }
 
@@ -1191,7 +1643,11 @@ fn relay(it: &mut Interp, op: serde_json::Value) -> Option<Result<serde_json::Va
 /// `send` or `peers`, done with the app's pages.
 pub fn relay_here(body: &[u8]) -> crate::server::HttpResponse {
     let Ok(op) = crate::value::json_value(body) else {
-        return crate::server::HttpResponse { status: 400, headers: Vec::new(), body: b"not JSON\n".to_vec() };
+        return crate::server::HttpResponse {
+            status: 400,
+            headers: Vec::new(),
+            body: b"not JSON\n".to_vec(),
+        };
     };
     let ch = op["ch"].as_str().unwrap_or("");
     // Whose rooms the service's code reaches (FEEDBACK51.md, Q-644).
@@ -1204,16 +1660,127 @@ pub fn relay_here(body: &[u8]) -> crate::server::HttpResponse {
     } else {
         match op["op"].as_str().unwrap_or("") {
             "b" => serde_json::json!(broadcast_here(ch, reach, json, reliable, peer("except"))),
-            "s" => serde_json::json!(peer("to").is_some_and(|id| send_here(ch, reach, id, json, reliable))),
+            "s" => serde_json::json!(
+                peer("to").is_some_and(|id| send_here(ch, reach, id, json, reliable))
+            ),
             "p" => serde_json::json!(peers_here(ch, reach)),
             _ => serde_json::Value::Null,
         }
     };
-    crate::server::HttpResponse { status: 200, headers: vec![("content-type".into(), "application/json".into())], body: out.to_string().into_bytes() }
+    crate::server::HttpResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: out.to_string().into_bytes(),
+    }
 }
 
 /// `POST /_quillo/channel/<name>`: a batch of what pages did, each given to
 /// the channel's functions in turn. The answer is the joins' verdicts.
+fn answer_events_direct(it: &mut Interp, name: &str, batch: &[Event]) -> Option<Vec<bool>> {
+    let handler = find(it, name);
+    if handler.is_none() && remote_for(it, name).is_some() {
+        return None;
+    }
+    let unclaimed_ok = handler.is_some() || !remote_missing();
+    let from_app = crate::service::app_url().is_some();
+    let asked = Value::str(name.strip_prefix("media:").unwrap_or(name));
+    let mut verdicts: Vec<bool> = Vec::new();
+    let mut owners: Vec<(String, Option<(Arc<Handler>, Option<Vec<usize>>)>)> = Vec::new();
+    for e in batch {
+        let Some((found, found_sub)) = handler.as_ref() else {
+            match e.kind {
+                'j' => verdicts.push(!name.starts_with("media:") && unclaimed_ok),
+                'w' => verdicts.push(false),
+                _ => {}
+            }
+            continue;
+        };
+        let base = &e.peer.base;
+        let mine = match owners.iter().find(|(b, _)| b == base) {
+            Some((_, o)) => o.clone(),
+            None => {
+                let o = own_handler(it, name, base);
+                owners.push((base.to_string(), o.clone()));
+                o
+            }
+        };
+        let (h, sub, own) = match mine {
+            Some((h, sub)) => (h, sub, true),
+            None => (found.clone(), found_sub.clone(), from_app),
+        };
+        let it: &mut Interp = match &sub {
+            Some(path) => mounted(&mut *it, path),
+            None => &mut *it,
+        };
+        let session = if own {
+            e.peer.session_val.clone()
+        } else {
+            Value::map(Map::new())
+        };
+        let mut peer = Map::new();
+        peer.insert("id".into(), Value::str(&e.peer.pid_str));
+        peer.insert("session".into(), session.clone());
+        let peer = Value::map(peer);
+        let saved = (
+            it.session.replace(session),
+            it.tenant.replace(e.peer.tenant.as_deref().map(Arc::from)),
+            it.tenant_named,
+        );
+        it.tenant_named = e.peer.tenant.is_some();
+        let was_for_page = FOR_PAGE.with(|f| f.replace(true));
+        let res = match e.kind {
+            'j' => match &h.join {
+                Some(f) => {
+                    lock(joining()).insert(
+                        (room_key(name, e.peer.tenant.as_deref()), e.peer.id),
+                        Vec::new(),
+                    );
+                    let r = it.call(f, args_for(f, vec![peer, asked.clone()]), 0);
+                    let yes = matches!(&r, Ok(v) | Err(Ctrl::Return(v)) if v.truthy());
+                    verdicts.push(yes);
+                    r.map(|_| Value::Nil)
+                }
+                None => {
+                    verdicts.push(true);
+                    Ok(Value::Nil)
+                }
+            },
+            'w' => match &h.watch {
+                Some(f) => {
+                    let r = it.call(f, args_for(f, vec![peer, asked.clone()]), 0);
+                    verdicts.push(matches!(&r, Ok(v) | Err(Ctrl::Return(v)) if v.truthy()));
+                    r.map(|_| Value::Nil)
+                }
+                None => {
+                    verdicts.push(false);
+                    Ok(Value::Nil)
+                }
+            },
+            'l' => match &h.leave {
+                Some(f) => it.call(f, args_for(f, vec![peer]), 0),
+                None => Ok(Value::Nil),
+            },
+            'm' => {
+                let v = match e.parsed.as_ref() {
+                    Some(j) => Value::from_json(j),
+                    None if e.value.is_empty() => Value::Nil,
+                    None => crate::value::json_value(e.value.as_bytes())
+                        .map(|j| Value::from_json(&j))
+                        .unwrap_or(Value::Nil),
+                };
+                it.call(&h.f, args_for(&h.f, vec![v, peer]), 0)
+            }
+            _ => Ok(Value::Nil),
+        };
+        (it.session, it.tenant, it.tenant_named) = saved;
+        FOR_PAGE.with(|f| f.set(was_for_page));
+        if let Err(Ctrl::Error(err)) = res {
+            eprintln!("quillo: error in channel {}: {}", h.name, err);
+        }
+    }
+    Some(verdicts)
+}
+
 pub fn answer(it: &mut Interp, name: &str, body: &[u8]) -> crate::server::HttpResponse {
     let handler = find(it, name);
     // A service's channel, the service in a process of its own (Q-087).
@@ -1238,7 +1805,9 @@ pub fn answer(it: &mut Interp, name: &str, body: &[u8]) -> crate::server::HttpRe
     let mut owners: Vec<(String, Option<(Arc<Handler>, Option<Vec<usize>>)>)> = Vec::new();
     let text = String::from_utf8_lossy(body);
     for line in text.lines() {
-        let Ok(e) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Ok(e) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
         let kind = e["k"].as_str().unwrap_or("");
         let Some((found, found_sub)) = handler.as_ref() else {
             // A channel no `channel.on` names: pages may join it (to hear
@@ -1274,20 +1843,37 @@ pub fn answer(it: &mut Interp, name: &str, body: &[u8]) -> crate::server::HttpRe
             Some(path) => mounted(&mut *it, path),
             None => &mut *it,
         };
-        let session = if own { crate::value::json_value(e["s"].as_str().unwrap_or("{}").as_bytes()).map(|j| Value::from_json(&j)).unwrap_or(Value::Nil) } else { Value::Nil };
-        let session = if matches!(session, Value::Map(_)) { session } else { Value::map(Map::new()) };
+        let session = if own {
+            crate::value::json_value(e["s"].as_str().unwrap_or("{}").as_bytes())
+                .map(|j| Value::from_json(&j))
+                .unwrap_or(Value::Nil)
+        } else {
+            Value::Nil
+        };
+        let session = if matches!(session, Value::Map(_)) {
+            session
+        } else {
+            Value::map(Map::new())
+        };
         let mut peer = Map::new();
         peer.insert("id".into(), Value::str(e["p"].as_str().unwrap_or("")));
         peer.insert("session".into(), session.clone());
         let peer = Value::map(peer);
         // As if the page asked: its session and tenant.
-        let saved = (it.session.replace(session), it.tenant.replace(e["t"].as_str().map(Arc::from)), it.tenant_named);
+        let saved = (
+            it.session.replace(session),
+            it.tenant.replace(e["t"].as_str().map(Arc::from)),
+            it.tenant_named,
+        );
         it.tenant_named = e["t"].is_string();
         let was_for_page = FOR_PAGE.with(|f| f.replace(true));
         let res = match kind {
             "j" => match &h.join {
                 Some(f) => {
-                    if let Some(id) = e["p"].as_str().and_then(|p| u64::from_str_radix(p, 16).ok()) {
+                    if let Some(id) = e["p"]
+                        .as_str()
+                        .and_then(|p| u64::from_str_radix(p, 16).ok())
+                    {
                         lock(joining()).insert((room_key(name, e["t"].as_str()), id), Vec::new());
                     }
                     let r = it.call(f, args_for(f, vec![peer, asked.clone()]), 0);
@@ -1318,7 +1904,9 @@ pub fn answer(it: &mut Interp, name: &str, body: &[u8]) -> crate::server::HttpRe
                 None => Ok(Value::Nil),
             },
             "m" => {
-                let v = crate::value::json_value(e["v"].as_str().unwrap_or("null").as_bytes()).map(|j| Value::from_json(&j)).unwrap_or(Value::Nil);
+                let v = crate::value::json_value(e["v"].as_str().unwrap_or("null").as_bytes())
+                    .map(|j| Value::from_json(&j))
+                    .unwrap_or(Value::Nil);
                 it.call(&h.f, args_for(&h.f, vec![v, peer]), 0)
             }
             _ => Ok(Value::Nil),
@@ -1349,7 +1937,12 @@ fn args_for(f: &Value, mut args: Vec<Value>) -> Vec<Value> {
 fn find(it: &Interp, name: &str) -> Option<(Arc<Handler>, Option<Vec<usize>>)> {
     // `media.on("call:*")` handles every `media:call:...` (a channel's own
     // name cannot hold a `*`).
-    let matches = |h: &Handler| h.name == name || h.name.strip_suffix('*').is_some_and(|p| name.starts_with(p));
+    let matches = |h: &Handler| {
+        h.name == name
+            || h.name
+                .strip_suffix('*')
+                .is_some_and(|p| name.starts_with(p))
+    };
     if let Some(h) = it.site.channels.iter().find(|h| matches(h)) {
         return Some((h.clone(), None));
     }
@@ -1371,12 +1964,25 @@ fn own_handler(it: &Interp, name: &str, base: &str) -> Option<(Arc<Handler>, Opt
     let mut path = Vec::new();
     let mut at = it;
     while at.base != base {
-        let under = |m: &Interp| base.strip_prefix(m.base.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-        let (i, sub) = at.mounts.iter().enumerate().find(|(_, (_, m))| !m.base.is_empty() && under(m)).map(|(i, (_, m))| (i, m))?;
+        let under = |m: &Interp| {
+            base.strip_prefix(m.base.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let (i, sub) = at
+            .mounts
+            .iter()
+            .enumerate()
+            .find(|(_, (_, m))| !m.base.is_empty() && under(m))
+            .map(|(i, (_, m))| (i, m))?;
         path.push(i);
         at = sub;
     }
-    let matches = |h: &Handler| h.name == name || h.name.strip_suffix('*').is_some_and(|p| name.starts_with(p));
+    let matches = |h: &Handler| {
+        h.name == name
+            || h.name
+                .strip_suffix('*')
+                .is_some_and(|p| name.starts_with(p))
+    };
     if let Some(h) = at.site.channels.iter().find(|h| matches(h)) {
         return Some((h.clone(), (!path.is_empty()).then_some(path)));
     }
@@ -1418,7 +2024,15 @@ fn on(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let name = name_arg(&args, "channel.on", line)?;
     let f = match args.get(1) {
         Some(f @ (Value::Func(_) | Value::Builtin(..))) => f.clone(),
-        other => return fail(line, format!("`channel.on` needs a function to call with each message, got {}", other.map_or("nothing", |v| v.type_name()))),
+        other => {
+            return fail(
+                line,
+                format!(
+                    "`channel.on` needs a function to call with each message, got {}",
+                    other.map_or("nothing", |v| v.type_name())
+                ),
+            )
+        }
     };
     let (mut join, mut leave, mut everyone) = (None, None, false);
     match args.get(2) {
@@ -1428,13 +2042,34 @@ fn on(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                 match (k.as_str(), v) {
                     ("join", f @ (Value::Func(_) | Value::Builtin(..))) => join = Some(f.clone()),
                     ("leave", f @ (Value::Func(_) | Value::Builtin(..))) => leave = Some(f.clone()),
-                    ("join" | "leave", _) => return fail(line, format!("`channel.on`: `{}` is a function of the page", k.as_str())),
+                    ("join" | "leave", _) => {
+                        return fail(
+                            line,
+                            format!("`channel.on`: `{}` is a function of the page", k.as_str()),
+                        )
+                    }
                     ("tenants", v) => everyone = shared_opt(v, "channel.on", line)?,
-                    _ => return fail(line, format!("`channel.on` has no option `{}` (it takes join, leave and tenants)", k.as_str())),
+                    _ => {
+                        return fail(
+                            line,
+                            format!(
+                            "`channel.on` has no option `{}` (it takes join, leave and tenants)",
+                            k.as_str()
+                        ),
+                        )
+                    }
                 }
             }
         }
-        Some(v) => return fail(line, format!("`channel.on` expects options as a map, got {}", v.type_name())),
+        Some(v) => {
+            return fail(
+                line,
+                format!(
+                    "`channel.on` expects options as a map, got {}",
+                    v.type_name()
+                ),
+            )
+        }
     }
     // What pages may send to the server: a taken file's channel, only where it was confirmed
     // (FEEDBACK83.md, Q-1301, found by the review of 4bc1ac9; branch feedback82-85).
@@ -1443,12 +2078,26 @@ fn on(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     }
     let site = Arc::make_mut(&mut it.site);
     if site.channels.iter().any(|h| h.name == name) {
-        return fail(line, format!("`channel.on`: the program already handles channel {:?}", name));
+        return fail(
+            line,
+            format!(
+                "`channel.on`: the program already handles channel {:?}",
+                name
+            ),
+        );
     }
     if everyone {
         share(&name);
     }
-    site.channels.push(Arc::new(Handler { name, f, join, leave, watch: None }));
+    let inline_safe = handler_is_inline_safe(&f);
+    site.channels.push(Arc::new(Handler {
+        name,
+        f,
+        join,
+        leave,
+        watch: None,
+        inline_safe,
+    }));
     Ok(Value::Nil)
 }
 
@@ -1457,7 +2106,15 @@ pub fn shared_opt(v: &Value, f: &str, line: u32) -> Result<bool, Ctrl> {
     match v {
         Value::Str(s) | Value::Css(s) if &**s == "shared" => Ok(true),
         Value::Str(s) | Value::Css(s) if &**s == "own" => Ok(false),
-        other => fail(line, format!("`{}`: `tenants` is \"shared\" (one room for every tenant) or \"own\", got {}", f, other.repr())).map(|_: Value| false),
+        other => fail(
+            line,
+            format!(
+                "`{}`: `tenants` is \"shared\" (one room for every tenant) or \"own\", got {}",
+                f,
+                other.repr()
+            ),
+        )
+        .map(|_: Value| false),
     }
 }
 
@@ -1483,18 +2140,36 @@ fn reliable_opt(o: Option<&Value>, f: &str, line: u32) -> Result<(bool, Option<u
                 match k.as_str() {
                     "reliable" => out.0 = v.truthy(),
                     "except" if f == "channel.broadcast" => out.1 = peer_of(Some(v)),
-                    _ => return fail(line, format!("`{}` has no option `{}`", f, k.as_str())).map(|_: Value| out),
+                    _ => {
+                        return fail(line, format!("`{}` has no option `{}`", f, k.as_str()))
+                            .map(|_: Value| out)
+                    }
                 }
             }
         }
-        Some(v) => return fail(line, format!("`{}` expects options as a map, got {}", f, v.type_name())).map(|_: Value| out),
+        Some(v) => {
+            return fail(
+                line,
+                format!("`{}` expects options as a map, got {}", f, v.type_name()),
+            )
+            .map(|_: Value| out)
+        }
     }
     Ok(out)
 }
 
 fn too_big(json: &str, f: &str, line: u32) -> Result<(), Ctrl> {
     if json.len() > MAX_MESSAGE {
-        return fail(line, format!("`{}`: the message is {} bytes as JSON; at most {} go to a page", f, json.len(), MAX_MESSAGE)).map(|_: Value| ());
+        return fail(
+            line,
+            format!(
+                "`{}`: the message is {} bytes as JSON; at most {} go to a page",
+                f,
+                json.len(),
+                MAX_MESSAGE
+            ),
+        )
+        .map(|_: Value| ());
     }
     Ok(())
 }
@@ -1505,7 +2180,11 @@ fn send(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let _ = it;
     let name = name_arg(&args, "channel.send", line)?;
     let Some(id) = peer_of(args.get(1)) else {
-        return fail(line, "`channel.send` takes a peer (as the channel's function gets it, or its id) second".to_string());
+        return fail(
+            line,
+            "`channel.send` takes a peer (as the channel's function gets it, or its id) second"
+                .to_string(),
+        );
     };
     let v = args.get(2).cloned().unwrap_or(Value::Nil);
     let (reliable, _) = reliable_opt(args.get(3), "channel.send", line)?;
@@ -1513,11 +2192,21 @@ fn send(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     too_big(&json, "channel.send", line)?;
     // From a service apart, through the app's pages (Q-087).
     let reach = reach(it);
-    let op = serde_json::json!({ "op": "s", "ch": name, "json": json, "reliable": reliable, "to": format!("{:x}", id), "t": reach.clone().flatten(), "all": reach.is_none() });
-    if let Some(r) = relay(it, op) {
-        return Ok(Value::Bool(r.map_or(false, |v| v.as_bool().unwrap_or(false))));
+    if crate::service::app_url().is_some() {
+        let op = serde_json::json!({ "op": "s", "ch": name, "json": json, "reliable": reliable, "to": format!("{:x}", id), "t": reach.clone().flatten(), "all": reach.is_none() });
+        if let Some(r) = relay(it, op) {
+            return Ok(Value::Bool(
+                r.map_or(false, |v| v.as_bool().unwrap_or(false)),
+            ));
+        }
     }
-    Ok(Value::Bool(send_here(&name, reach.as_ref().map(|t| t.as_deref()), id, &json, reliable)))
+    Ok(Value::Bool(send_here(
+        &name,
+        reach.as_ref().map(|t| t.as_deref()),
+        id,
+        &json,
+        reliable,
+    )))
 }
 
 /// To one page in its tenant's room of `name`, if the code sending reaches that room: one
@@ -1526,12 +2215,22 @@ fn send(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 fn send_here(name: &str, reach: Option<Option<&str>>, id: u64, json: &str, reliable: bool) -> bool {
     let p = lock(&hub().peers).get(&id).cloned();
     let Some(p) = p else { return false };
-    let key = room_key(name, p.tenant.as_deref());
-    if !reaches(name, reach)(&key) {
+    let key_owned;
+    let key: &str = match p.tenant.as_deref() {
+        None => name,
+        Some(_) => {
+            key_owned = room_key(name, p.tenant.as_deref());
+            &key_owned
+        }
+    };
+    if !reaches(name, reach)(key) {
         return false;
     }
-    if lock(&p.rooms).contains(&key) {
-        return p.put(Out::Text { json: Arc::from(json), reliable });
+    if lock(&p.rooms).contains(key) {
+        return p.put(Out::Text {
+            json: Arc::from(json),
+            reliable,
+        });
     }
     // Being let in: it gets it after the yes (Q-086).
     hold(&|k: &str| k == key, json, reliable, Some(id), None) > 0
@@ -1547,25 +2246,49 @@ fn broadcast(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     too_big(&json, "channel.broadcast", line)?;
     // From a service apart, to the app's pages (Q-087).
     let reach = reach(it);
-    let op = serde_json::json!({ "op": "b", "ch": name, "json": json, "reliable": reliable, "except": except.map(|e| format!("{:x}", e)), "t": reach.clone().flatten(), "all": reach.is_none() });
-    if let Some(r) = relay(it, op) {
-        return Ok(Value::Int(r.map_or(0, |v| v.as_i64().unwrap_or(0))));
+    if crate::service::app_url().is_some() {
+        let op = serde_json::json!({ "op": "b", "ch": name, "json": json, "reliable": reliable, "except": except.map(|e| format!("{:x}", e)), "t": reach.clone().flatten(), "all": reach.is_none() });
+        if let Some(r) = relay(it, op) {
+            return Ok(Value::Int(r.map_or(0, |v| v.as_i64().unwrap_or(0))));
+        }
     }
-    Ok(Value::Int(broadcast_here(&name, reach.as_ref().map(|t| t.as_deref()), &json, reliable, except)))
+    Ok(Value::Int(broadcast_here(
+        &name,
+        reach.as_ref().map(|t| t.as_deref()),
+        &json,
+        reliable,
+        except,
+    )))
 }
 
 /// To the pages in the rooms of `name` that code reaching `reach` reaches (see `reach`).
-fn broadcast_here(name: &str, reach: Option<Option<&str>>, json: &str, reliable: bool, except: Option<u64>) -> i64 {
+fn broadcast_here(
+    name: &str,
+    reach: Option<Option<&str>>,
+    json: &str,
+    reliable: bool,
+    except: Option<u64>,
+) -> i64 {
     let json: Arc<str> = Arc::from(json);
     let room = reaches(name, reach);
-    let ids: Vec<u64> = lock(&hub().rooms).iter().filter(|(k, _)| room(k)).flat_map(|(_, m)| m.iter().copied()).collect();
+    let ids: Vec<u64> = lock(&hub().rooms)
+        .iter()
+        .filter(|(k, _)| room(k))
+        .flat_map(|(_, m)| m.iter().copied())
+        .collect();
     let peers: Vec<Arc<Peer>> = {
         let all = lock(&hub().peers);
-        ids.iter().filter(|id| Some(**id) != except).filter_map(|id| all.get(id).cloned()).collect()
+        ids.iter()
+            .filter(|id| Some(**id) != except)
+            .filter_map(|id| all.get(id).cloned())
+            .collect()
     };
     let mut n = hold(&room, &json, reliable, None, except);
     for p in peers {
-        if p.put(Out::Text { json: json.clone(), reliable }) {
+        if p.put(Out::Text {
+            json: json.clone(),
+            reliable,
+        }) {
             n += 1;
         }
     }
@@ -1577,16 +2300,36 @@ fn peers(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let name = name_arg(&args, "channel.peers", line)?;
     // A service apart asks the app, whose pages they are (Q-087).
     let reach = reach(it);
-    if let Some(r) = relay(it, serde_json::json!({ "op": "p", "ch": name, "t": reach.clone().flatten(), "all": reach.is_none() })) {
-        let ids = r.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-        return Ok(Value::list(ids.iter().filter_map(|v| v.as_str()).map(Value::str).collect()));
+    if let Some(r) = relay(
+        it,
+        serde_json::json!({ "op": "p", "ch": name, "t": reach.clone().flatten(), "all": reach.is_none() }),
+    ) {
+        let ids = r
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        return Ok(Value::list(
+            ids.iter()
+                .filter_map(|v| v.as_str())
+                .map(Value::str)
+                .collect(),
+        ));
     }
-    Ok(Value::list(peers_here(&name, reach.as_ref().map(|t| t.as_deref())).into_iter().map(Value::str).collect()))
+    Ok(Value::list(
+        peers_here(&name, reach.as_ref().map(|t| t.as_deref()))
+            .into_iter()
+            .map(Value::str)
+            .collect(),
+    ))
 }
 
 fn peers_here(name: &str, reach: Option<Option<&str>>) -> Vec<String> {
     let room = reaches(name, reach);
-    let mut ids: Vec<u64> = lock(&hub().rooms).iter().filter(|(k, _)| room(k)).flat_map(|(_, m)| m.iter().copied()).collect();
+    let mut ids: Vec<u64> = lock(&hub().rooms)
+        .iter()
+        .filter(|(k, _)| room(k))
+        .flat_map(|(_, m)| m.iter().copied())
+        .collect();
     ids.sort();
     ids.into_iter().map(|id| format!("{:012x}", id)).collect()
 }
@@ -1606,7 +2349,9 @@ fn open(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
 // ---- tickets ------------------------------------------------------------------
 
 fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// `POST /_quillo/wt-ticket`, from the program's own page: what it needs to
@@ -1625,7 +2370,8 @@ pub fn ticket(it: &mut Interp) -> crate::server::HttpResponse {
     // Q-1061; branch feedback75).
     let sealed = crate::session::seal(
         "quillo channel ticket",
-        &serde_json::json!({ "s": session, "t": tenant, "b": it.base, "e": now() + TICKET_SECS }).to_string(),
+        &serde_json::json!({ "s": session, "t": tenant, "b": it.base, "e": now() + TICKET_SECS })
+            .to_string(),
     );
     let mut out = serde_json::json!({ "ticket": sealed });
     if let Some((port, hash)) = endpoint() {
@@ -1652,12 +2398,20 @@ pub fn ticket(it: &mut Interp) -> crate::server::HttpResponse {
 /// what is not a Quillo file (a plugin, a script for the page). Worked out once for each program
 /// loaded, from its statements and those of the files it uses.
 fn uses_channels(it: &Interp) -> bool {
-    if !it.site.channels.is_empty() || !it.base.is_empty() || !it.mounts.is_empty() || !it.remote_mounts.is_empty() || SPLIT.get().is_some_and(|s| !s.is_empty()) {
+    if !it.site.channels.is_empty()
+        || !it.base.is_empty()
+        || !it.mounts.is_empty()
+        || !it.remote_mounts.is_empty()
+        || SPLIT.get().is_some_and(|s| !s.is_empty())
+    {
         return true;
     }
     type Program = Arc<Vec<Arc<Vec<crate::ast::Stmt>>>>;
     static SEEN: Mutex<Vec<(Program, bool)>> = Mutex::new(Vec::new());
-    if let Some((_, uses)) = lock(&SEEN).iter().find(|(p, _)| Arc::ptr_eq(p, &it.program)) {
+    if let Some((_, uses)) = lock(&SEEN)
+        .iter()
+        .find(|(p, _)| Arc::ptr_eq(p, &it.program))
+    {
         return *uses;
     }
     let uses = may_name_channels(&it.program);
@@ -1683,7 +2437,10 @@ fn may_name_channels(program: &[Arc<Vec<crate::ast::Stmt>>]) -> bool {
     impl std::fmt::Write for Search {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
             self.tail.extend_from_slice(s.as_bytes());
-            if NAMES.iter().any(|n| memchr::memmem::find(&self.tail, n).is_some()) {
+            if NAMES
+                .iter()
+                .any(|n| memchr::memmem::find(&self.tail, n).is_some())
+            {
                 self.found = true;
                 return Err(std::fmt::Error);
             }
@@ -1692,9 +2449,15 @@ fn may_name_channels(program: &[Arc<Vec<crate::ast::Stmt>>]) -> bool {
             Ok(())
         }
     }
-    let mut search = Search { tail: Vec::new(), found: false };
+    let mut search = Search {
+        tail: Vec::new(),
+        found: false,
+    };
     for stmts in program {
-        if stmts.iter().any(|s| matches!(s, Stmt::Use(path, ..) if !path.ends_with(".qwe")) || matches!(s, Stmt::Mount(..) | Stmt::Service(..))) {
+        if stmts.iter().any(|s| {
+            matches!(s, Stmt::Use(path, ..) if !path.ends_with(".qwe"))
+                || matches!(s, Stmt::Mount(..) | Stmt::Service(..))
+        }) {
             return true;
         }
         // Formatting stops only where the search stops it: any other error, and it says yes.
@@ -1711,12 +2474,19 @@ fn may_name_channels(program: &[Arc<Vec<crate::ast::Stmt>>]) -> bool {
 pub fn ticket_of(query: &str) -> Option<Ticket> {
     let t = query.split('&').find_map(|kv| kv.strip_prefix("t="))?;
     let t = crate::server::percent_decode(t, false);
-    let j: serde_json::Value = serde_json::from_str(&crate::session::unseal("quillo channel ticket", &t)?).ok()?;
+    let j: serde_json::Value =
+        serde_json::from_str(&crate::session::unseal("quillo channel ticket", &t)?).ok()?;
     if j["e"].as_u64()? < now() {
         return None;
     }
-    let place = Place { tenant: j["t"].as_str().map(str::to_string), base: j["b"].as_str().unwrap_or("").to_string() };
-    Some(Ticket { session: j["s"].as_str()?.to_string(), tenant: (place.tenant.is_some() || !place.base.is_empty()).then_some(place) })
+    let place = Place {
+        tenant: j["t"].as_str().map(str::to_string),
+        base: j["b"].as_str().unwrap_or("").to_string(),
+    };
+    Some(Ticket {
+        session: j["s"].as_str()?.to_string(),
+        tenant: (place.tenant.is_some() || !place.base.is_empty()).then_some(place),
+    })
 }
 
 // ---- WebTransport ----------------------------------------------------------------
@@ -1768,12 +2538,24 @@ mod quic {
                 None
             }
         });
-        r.as_ref().map(|r| (r.port, r.hash.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()))
+        r.as_ref().map(|r| {
+            (
+                r.port,
+                r.hash
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            )
+        })
     }
 
     fn hex_hash(id: &Identity) -> Option<String> {
         let cert = id.certificate_chain().as_slice().first()?;
-        Some(cert.hash().fmt(wtransport::tls::Sha256DigestFmt::DottedHex).replace(':', ""))
+        Some(
+            cert.hash()
+                .fmt(wtransport::tls::Sha256DigestFmt::DottedHex)
+                .replace(':', ""),
+        )
     }
 
     /// Ours, for browsers to take by its hash: such a certificate may be
@@ -1824,17 +2606,29 @@ mod quic {
             0 => http,
             p => p,
         };
-        let ip = ADDR.get().map(|a| a.ip()).unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
+        let ip = ADDR
+            .get()
+            .map(|a| a.ip())
+            .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
         // Listening on every address: on every IPv6 one too (with IPv4).
-        let ip = if ip.is_loopback() { ip } else { std::net::IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED) };
+        let ip = if ip.is_loopback() {
+            ip
+        } else {
+            std::net::IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED)
+        };
         let addr = SocketAddr::new(ip, port);
         let (id, own) = match TLS_CERT.get().zip(TLS_KEY.get()) {
             Some((cert, key)) => {
-                let id = rt.block_on(Identity::load_pemfiles(cert, key)).map_err(|e| format!("cannot read the certificate: {}", e))?;
+                let id = rt
+                    .block_on(Identity::load_pemfiles(cert, key))
+                    .map_err(|e| format!("cannot read the certificate: {}", e))?;
                 // A file with no certificate in it reads, and wtransport then panics on it: said
                 // here instead (FEEDBACK31.md, Q-381; branch feedback27-35-fixes).
                 if id.certificate_chain().as_slice().is_empty() {
-                    return Err(format!("cannot read the certificate: {} holds none", cert.display()));
+                    return Err(format!(
+                        "cannot read the certificate: {} holds none",
+                        cert.display()
+                    ));
                 }
                 (id, false)
             }
@@ -1857,7 +2651,9 @@ mod quic {
         for (i, at) in addrs.into_iter().enumerate() {
             let server = match Endpoint::server(config(at, id.clone_identity())) {
                 Ok(s) => Arc::new(s),
-                Err(e) if i == 0 => return Err(format!("cannot listen on UDP port {}: {}", port, e)),
+                Err(e) if i == 0 => {
+                    return Err(format!("cannot listen on UDP port {}: {}", port, e))
+                }
                 Err(_) => continue,
             };
             rt.spawn({
@@ -1880,16 +2676,26 @@ mod quic {
                     tokio::time::sleep(Duration::from_secs(11 * 86400)).await;
                     let Ok(id) = own_identity() else { continue };
                     let hash = hex_hash(&id);
-                    if servers.iter().all(|(at, server)| server.reload_config(config(*at, id.clone_identity()), false).is_ok()) {
+                    if servers.iter().all(|(at, server)| {
+                        server
+                            .reload_config(config(*at, id.clone_identity()), false)
+                            .is_ok()
+                    }) {
                         if let Some(Some(r)) = RUNNING.get() {
-                            *r.hash.write().unwrap_or_else(std::sync::PoisonError::into_inner) = hash;
+                            *r.hash
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = hash;
                         }
                     }
                 }
             });
         }
         eprintln!("quillo: WebTransport on UDP port {}", port);
-        Ok(Running { port, hash: RwLock::new(hash), servers: servers.into_iter().map(|(_, s)| s).collect() })
+        Ok(Running {
+            port,
+            hash: RwLock::new(hash),
+            servers: servers.into_iter().map(|(_, s)| s).collect(),
+        })
     }
 
     /// On a clean stop: every session closed with HTTP/3's "no error" and a reason that says the
@@ -1921,7 +2727,10 @@ mod quic {
     async fn session(incoming: wtransport::endpoint::IncomingSession) {
         let Ok(req) = incoming.await else { return };
         let path = req.path().to_string();
-        let ticket = path.split_once('?').filter(|(p, _)| p.ends_with("/_quillo/wt")).and_then(|(_, q)| ticket_of(q));
+        let ticket = path
+            .split_once('?')
+            .filter(|(p, _)| p.ends_with("/_quillo/wt"))
+            .and_then(|(_, q)| ticket_of(q));
         let Some(ticket) = ticket else {
             req.forbidden().await;
             return;
@@ -1937,7 +2746,10 @@ mod quic {
         let Ok(conn) = req.accept().await else { return };
         // The page's first stream carries what must arrive (joining, and
         // large or reliable messages), both ways.
-        let Ok(Ok(opening)) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await else { return };
+        let Ok(Ok(opening)) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi()).await
+        else {
+            return;
+        };
         let (mut out, mut inn) = opening;
         let (media_tx, media_rx) = tokio::sync::mpsc::channel(240);
         let client = crate::statics::client_of(&ip);
@@ -2057,7 +2869,10 @@ mod quic {
         while buf.len() < n {
             let want = (n - buf.len()).min(crate::ws::PIECE);
             let by = tokio::time::Instant::from_std(BEGUN.by(since, buf.len()));
-            let got = tokio::time::timeout_at(by, inn.read(&mut piece[..want])).await.ok()?.ok()??;
+            let got = tokio::time::timeout_at(by, inn.read(&mut piece[..want]))
+                .await
+                .ok()?
+                .ok()??;
             if buf.len() + got > buf.capacity() {
                 let to = (buf.capacity() * 2).max(buf.len() + got).min(n);
                 if !BEGUN.take(to - buf.capacity(), client) {
@@ -2073,17 +2888,24 @@ mod quic {
 
     /// A page's frames: each track on a stream of its own (opened with its
     /// first frame), each frame after its length.
-    async fn send_frames(conn: wtransport::Connection, mut rx: tokio::sync::mpsc::Receiver<Arc<crate::media::Frame>>) {
+    async fn send_frames(
+        conn: wtransport::Connection,
+        mut rx: tokio::sync::mpsc::Receiver<Arc<crate::media::Frame>>,
+    ) {
         let mut streams: HashMap<Vec<u8>, wtransport::SendStream> = HashMap::new();
         while let Some(f) = rx.recv().await {
             // The stream's name and the frame's kind say which track.
             let key = f.wire[..f.wire[0] as usize + 2].to_vec();
             if !streams.contains_key(&key) {
-                let Ok(opening) = conn.open_uni().await else { return };
+                let Ok(opening) = conn.open_uni().await else {
+                    return;
+                };
                 let Ok(s) = opening.await else { return };
                 streams.insert(key.clone(), s);
             }
-            let Some(s) = streams.get_mut(&key) else { return };
+            let Some(s) = streams.get_mut(&key) else {
+                return;
+            };
             let mut head = (f.wire.len() as u32).to_be_bytes().to_vec();
             head.extend_from_slice(&f.wire);
             if s.write_all(&head).await.is_err() {
@@ -2116,9 +2938,15 @@ pub fn pages() -> Option<&'static tokio::runtime::Handle> {
     if let Some(rt) = RT.get() {
         return Some(rt);
     }
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
     let handle = rt.handle().clone();
-    std::thread::Builder::new().name("quillo-pages".into()).spawn(move || rt.block_on(std::future::pending::<()>())).ok()?;
+    std::thread::Builder::new()
+        .name("quillo-pages".into())
+        .spawn(move || rt.block_on(std::future::pending::<()>()))
+        .ok()?;
     Some(RT.get_or_init(|| handle))
 }
 
@@ -2135,7 +2963,14 @@ const PING_EVERY: Duration = Duration::from_secs(20);
 /// the runtime, round and round) cost more than it saved, 4% more for a burst to three pages and
 /// 1.5% less without it than with threads (FEEDBACK66.md, Q-954; branch q954).
 pub async fn over_websocket(stream: tokio::net::TcpStream, ticket: Ticket, client: &str) {
-    let (r, mut w) = stream.into_split();
+    over_websocket_io(stream, ticket, client).await;
+}
+
+pub async fn over_websocket_io<S>(stream: S, ticket: Ticket, client: &str)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (r, mut w) = tokio::io::split(stream);
     let (peer, mut rx) = connect_from(ticket, None, client);
     let reading = tokio::spawn(read_page(peer.clone(), r));
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
@@ -2154,8 +2989,25 @@ pub async fn over_websocket(stream: tokio::net::TcpStream, ticket: Ticket, clien
             }
             // A page that does not read is let go, not waited on for good (FEEDBACK49.md, Q-594).
             let Ok(second) = rx.try_recv() else {
-                // A message alone, as most are, written with nothing made for it.
-                if !matches!(tokio::time::timeout(WRITE_WAIT, crate::ws::send_all_async::<1, _>(&mut w, &[frame(&o)])).await, Ok(true)) {
+                let (op, pay) = frame(&o);
+                if pay.len() <= 2048 {
+                    let mut pkt = [0u8; 2060];
+                    let n = frame_into_slice(&mut pkt, op, pay);
+                    if !matches!(
+                        tokio::time::timeout(WRITE_WAIT, write_flushed(&mut w, &pkt[..n])).await,
+                        Ok(Ok(()))
+                    ) {
+                        clean = false;
+                        break 'page;
+                    }
+                } else if !matches!(
+                    tokio::time::timeout(
+                        WRITE_WAIT,
+                        crate::ws::send_all_async::<1, _>(&mut w, &[(op, pay)])
+                    )
+                    .await,
+                    Ok(true)
+                ) {
                     clean = false;
                     break 'page;
                 }
@@ -2176,7 +3028,10 @@ pub async fn over_websocket(stream: tokio::net::TcpStream, ticket: Ticket, clien
                     next = rx.try_recv().ok();
                 }
             }
-            if !matches!(tokio::time::timeout(WRITE_WAIT, Box::pin(send_batch(&mut w, batch))).await, Ok(true)) {
+            if !matches!(
+                tokio::time::timeout(WRITE_WAIT, Box::pin(send_batch(&mut w, batch))).await,
+                Ok(true)
+            ) {
                 clean = false;
                 break 'page;
             }
@@ -2194,17 +3049,37 @@ pub async fn over_websocket(stream: tokio::net::TcpStream, ticket: Ticket, clien
     // A close frame when the last write went through (not in the middle of one that did not),
     // then the connection shut, both ways once the reader has let its half go.
     if clean {
-        let mut f = Vec::with_capacity(2);
-        crate::ws::frame_into(&mut f, 0x8, &[]);
-        let _ = tokio::time::timeout(Duration::from_secs(2), tokio::io::AsyncWriteExt::write_all(&mut w, &f)).await;
+        let mut f = [0u8; 10];
+        let n = crate::ws::head_into(&mut f, 0x8, 0);
+        let _ = tokio::time::timeout(Duration::from_secs(2), write_flushed(&mut w, &f[..n])).await;
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), tokio::io::AsyncWriteExt::shutdown(&mut w)).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncWriteExt::shutdown(&mut w),
+    )
+    .await;
+}
+
+fn frame_into_slice(out: &mut [u8; 2060], opcode: u8, payload: &[u8]) -> usize {
+    let mut head = [0u8; 10];
+    let n = crate::ws::head_into(&mut head, opcode, payload.len());
+    out[..n].copy_from_slice(&head[..n]);
+    out[n..n + payload.len()].copy_from_slice(payload);
+    n + payload.len()
+}
+
+async fn write_flushed<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    data: &[u8],
+) -> std::io::Result<()> {
+    tokio::io::AsyncWriteExt::write_all(w, data).await?;
+    tokio::io::AsyncWriteExt::flush(w).await
 }
 
 /// What a page sends on its WebSocket, read as it comes, till it closes, hangs up or sends what a
 /// page may not. However the reading ends, a panic too, the page is let go, where one left it
 /// counted and ignored (FEEDBACK49.md, Q-593; branch main).
-async fn read_page(peer: Arc<Peer>, r: tokio::net::tcp::OwnedReadHalf) {
+async fn read_page<R: tokio::io::AsyncRead + Unpin>(peer: Arc<Peer>, r: R) {
     struct Ends(Arc<Peer>);
     impl Drop for Ends {
         fn drop(&mut self) {
@@ -2214,7 +3089,12 @@ async fn read_page(peer: Arc<Peer>, r: tokio::net::tcp::OwnedReadHalf) {
     let _ends = Ends(peer.clone());
     // A message begun comes whole within `MESSAGE_WITHIN`, and what all those begun hold is held
     // to `BEGUN` (FEEDBACK75.md, Q-1073; branch feedback75).
-    let mut reader = crate::ws::Reader::holding(tokio::io::BufReader::with_capacity(READ_AHEAD, r), MAX_MESSAGE + 64, &BEGUN, &peer.client);
+    let mut reader = crate::ws::Reader::holding(
+        tokio::io::BufReader::with_capacity(READ_AHEAD, r),
+        MAX_MESSAGE + 64,
+        &BEGUN,
+        &peer.client,
+    );
     loop {
         // A message a hold counts is read by a future of its own, apart from every message's
         // (FEEDBACK75.md, Q-1073; branch feedback75).
@@ -2243,8 +3123,9 @@ async fn read_page(peer: Arc<Peer>, r: tokio::net::tcp::OwnedReadHalf) {
 const READ_AHEAD: usize = 1024;
 
 /// Writes the messages in `batch` at once: whether the page is still there.
-async fn send_batch(w: &mut tokio::net::tcp::OwnedWriteHalf, batch: Vec<Out>) -> bool {
-    let frames: [(u8, &[u8]); BATCH] = std::array::from_fn(|i| batch.get(i).map_or((0, &[][..]), frame));
+async fn send_batch<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, batch: Vec<Out>) -> bool {
+    let frames: [(u8, &[u8]); BATCH] =
+        std::array::from_fn(|i| batch.get(i).map_or((0, &[][..]), frame));
     crate::ws::send_all_async::<BATCH, _>(w, &frames[..batch.len()]).await
 }
 
@@ -2267,7 +3148,9 @@ const BATCH: usize = crate::ws::MOST_FRAMES;
 /// from a page that joined the stream's channel, `media:<name>` (FEEDBACK6.md,
 /// Q-060; branch feedback6-fixes).
 pub fn frame_from_page(p: &Arc<Peer>, wire: Vec<u8>) {
-    let Some(name) = crate::media::frame_stream(&wire) else { return };
+    let Some(name) = crate::media::frame_stream(&wire) else {
+        return;
+    };
     // The tenant's own stream, as its room is (FEEDBACK51.md, Q-642; branch feedback51-fixes).
     let key = room_key(&format!("media:{}", name), p.tenant.as_deref());
     if !lock(&p.rooms).contains(&key) {
@@ -2279,12 +3162,18 @@ pub fn frame_from_page(p: &Arc<Peer>, wire: Vec<u8>) {
 /// Every page leaves the room `key`, as if it had not joined: what `media.close` does to the
 /// pages sending a stream.
 pub fn leave_all(key: &str) {
-    let members: Vec<u64> = lock(&hub().rooms).remove(key).map(|m| m.into_iter().collect()).unwrap_or_default();
+    let members: Vec<u64> = lock(&hub().rooms)
+        .remove(key)
+        .map(|m| m.into_iter().collect())
+        .unwrap_or_default();
     let peers = lock(&hub().peers);
     for id in members {
         if let Some(p) = peers.get(&id) {
             lock(&p.rooms).remove(key);
-            p.put(Out::Text { json: Arc::from(serde_json::json!(["j", key_channel(key), false]).to_string()), reliable: true });
+            p.put(Out::Text {
+                json: Arc::from(serde_json::json!(["j", key_channel(key), false]).to_string()),
+                reliable: true,
+            });
         }
     }
 }
@@ -2302,17 +3191,42 @@ mod tests {
     // (found in review of FEEDBACK51.md).
     #[test]
     fn what_comes_to_an_inbox_let_go_goes_to_the_new_one() {
-        let (p, _rx) = connect(Ticket { session: "{}".into(), tenant: None }, None);
+        let (p, _rx) = connect(
+            Ticket {
+                session: "{}".into(),
+                tenant: None,
+            },
+            None,
+        );
         // Each with its count of what waits in it (changed with FEEDBACK75.md, Q-1056's review:
         // an inbox holds its channel's count; branch feedback75).
-        let gone = Arc::new(Inbox { name: "unit-let-go".into(), queue: Mutex::new(VecDeque::new()), arrived: Condvar::new(), delivering: AtomicBool::new(false), closed: AtomicBool::new(true), waiting: AtomicUsize::new(0) });
+        let gone = Arc::new(Inbox {
+            name: "unit-let-go".into(),
+            queue: Mutex::new(VecDeque::new()),
+            arrived: Condvar::new(),
+            delivering: AtomicBool::new(false),
+            closed: AtomicBool::new(true),
+            waiting: AtomicUsize::new(0),
+        });
         // The one made in its place, as `inbox` makes it, with no thread taking what comes to it:
         // another test of this process serving a program (src/mobile.rs) gave each new inbox a
         // thread, which took the message before it was looked for (CI, found in the second review
         // of FEEDBACK55.md's slice 7; branch feedback55).
-        let new = Arc::new(Inbox { name: "unit-let-go".into(), queue: Mutex::new(VecDeque::new()), arrived: Condvar::new(), delivering: AtomicBool::new(true), closed: AtomicBool::new(false), waiting: AtomicUsize::new(0) });
+        let new = Arc::new(Inbox {
+            name: "unit-let-go".into(),
+            queue: Mutex::new(VecDeque::new()),
+            arrived: Condvar::new(),
+            delivering: AtomicBool::new(true),
+            closed: AtomicBool::new(false),
+            waiting: AtomicUsize::new(0),
+        });
         lock(&hub().inboxes).insert("unit-let-go".into(), new.clone());
-        gone.push(Event { kind: 'm', peer: p.clone(), value: "1".into() });
+        gone.push(Event {
+            kind: 'm',
+            peer: p.clone(),
+            value: "1".into(),
+            parsed: None,
+        });
         assert!(lock(&gone.queue).is_empty());
         assert!(Arc::ptr_eq(&inbox("unit-let-go"), &new));
         assert_eq!(lock(&new.queue).len(), 1);

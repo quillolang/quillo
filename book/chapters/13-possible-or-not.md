@@ -48,7 +48,7 @@ does not do it today; the way around it follows.
 
 | Can I... | |
 |---|---|
-| serve HTTPS or HTTP/2 from Quillo itself? | No: HTTP/1.1 on plain TCP; a proxy in front (limer, Caddy, nginx) does TLS. See [What a route cannot do](#what-a-route-cannot-do) |
+| serve HTTPS, HTTP/2 or HTTP/3 from Quillo itself? | Yes: plain TCP speaks HTTP/1.1 and HTTP/2 prior knowledge (`h2c`); `--https` adds TLS 1.2/1.3, HTTP/2 (`h2` ALPN), HTTP/1.1, and HTTP/3 over QUIC (`--http3`, `--h3-port`, `--no-http3`) using `--tls-cert` and `--tls-key` (or a self-signed dev cert under `--watch`). A proxy in front (`limer`, Caddy, nginx) is optional. See [What a route cannot do](#what-a-route-cannot-do) |
 | write middleware? | Yes, as a pipeline stage that `reply`s, or for many routes at once in a `routes` group (prefix, middleware, request pattern, nested; see [Route groups](#routes-route-groups)); there is no global hook, and no custom 500 page |
 | answer CORS preflights? | Not by itself: declare `route OPTIONS` and set the headers with `respond` (with no such route, `OPTIONS` gets 204 and `Allow`, no CORS headers) |
 | serve a folder of HTML and other files as they are? | Yes: `quillo serve site`, or `files("site", path)` in a route, with `index.html`, clean URLs and `404.html`. See [Static files](#static-files) |
@@ -101,7 +101,7 @@ does not do it today; the way around it follows.
 | write a service in another language? | Yes, if it answers Quillo's signed calls; the caller keeps a `.qwe` file of its signatures, or the service answers `_contracts`. See [Services](#services) |
 | deploy an app without its services' code? | Yes: with an address and no file, the app asks the running service for its functions. See [Services](#services) |
 | authenticate services with keys of their own, OAuth 2.0 tokens, JWTs or mutual TLS? | Yes: `auth` where a service is declared, `accept_calls` in it, `for [...]` on a `server fn`. See [Authentication between services](#authentication-between-services) |
-| call an API that speaks only HTTP/2, as Apple's push service (APNs) or gRPC? | No: `http.*` speaks HTTP/1.1 only. Use another program for those calls, or an API that takes HTTP/1.1 (Firebase Cloud Messaging's v1 API does) |
+| call an API that speaks HTTP/2 or HTTP/3 (such as APNs)? | Yes: `http.*` and `http.stream` automatically negotiate HTTP/2 over HTTPS (`h2` ALPN) and take `{ http: "auto" \| "1" \| "2" \| "h2c" \| "3" }` plus response `trailers`. Built-in gRPC is not in core yet (`quillo install grpc` handles external gRPC calls) |
 | call out through a company's proxy, trust an internal CA, or present a client certificate? | Yes: `HTTPS_PROXY` and `NO_PROXY` are read, and `http.*` takes `ca`, `cert` and `key`. See [HTTP client](#http-client) |
 | use every core? | Yes: [`--instances N`](#options-of-quillo-run), each with its own variables. See [Concurrency](#concurrency-and-reloading) |
 | run several servers? | Yes, behind limer, sharing a database; live data follows. See [Several servers](#several-servers) |

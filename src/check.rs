@@ -554,6 +554,8 @@ fn request_t() -> T {
         // As routes read it, and the host as it names one (FEEDBACK47.md, Q-537 and Q-545).
         (Arc::from("route_path"), text),
         (Arc::from("host"), text),
+        (Arc::from("protocol"), text),
+        (Arc::from("scheme"), text),
         (Arc::from("query"), any_map),
         (Arc::from("query_string"), text),
         (Arc::from("params"), any_map),

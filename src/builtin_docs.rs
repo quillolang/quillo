@@ -100,7 +100,7 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("file", "path, options", "An answer serving the file, or a 404; `{ cache: \"1y\" }` lets browsers keep it that long."),
     ("redirect", "url, status", "An answer sending the browser to `url`, with status 303 unless given."),
     ("local_path", "next", "`next` if it is an address on this site as a browser reads it, else null: `redirect(local_path(next) ?? \"/\")`."),
-    ("respond", "status, body, headers", "An answer with this status and, if given, body and headers."),
+    ("respond", "status, body, headers", "An answer with this status and, if given, body and headers (including `trailers` for HTTP/2 and HTTP/3)."),
     // The program and its files
     ("env", "name, default", "The environment variable `name` (a `.env` file counts), else `default` (null unless given)."),
     ("platform", "", "A map of where the program runs: `os`, `device`, `arch`, `runtime` and more. On the server only."),
@@ -166,7 +166,7 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("watch", "topics", "Inside a `live` loader, runs it again when these topics are published."),
     ("unwatched", "f", "Calls `f`; what it reads does not make the running `live` loader run again."),
     // Streaming
-    ("stream", "f, options", "An answer sent as it is made: `f` gets `send`; text goes as it is, other values as lines of JSON."),
+    ("stream", "f, options", "An answer sent as it is made: `f` gets `send`; text as it is, other values as lines of JSON (`type`, `status`, `headers`, `trailers`)."),
     ("events", "f, options", "An answer of Server-Sent Events: `f` gets `send(value, name)`; `send(null)` keeps it open."),
     ("listen", "url, f", "In a component's code, `f` gets what the stream at `url` sends; it opens again if the connection drops."),
     ("receive", "url, f, options", "In a handler, sends the request and calls `f` with what the answer streams, until it ends."),
@@ -204,13 +204,13 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("db.tenant_exists", "name", "Whether tenant `name` has a database, without making one; it needs a database per tenant."),
     ("idempotent", "options, f", "Runs `f` once per `Idempotency-Key`: the key again gets the first answer. `options` may be left out."),
     // HTTP client
-    ("http.get", "url, headers, options", "`{ status, ok, headers, body, json }` for any status; failing to connect is an error value."),
+    ("http.get", "url, headers, options", "`{ status, ok, headers, trailers, cookies, body, json }` for any status; failing to connect is an error value."),
     ("http.delete", "url, headers, options", "Sends a DELETE; the answer is as `http.get` gives it."),
     ("http.post", "url, body, headers, options", "Sends `body`: text as it is, maps and lists as JSON. The answer is as `http.get` gives it."),
     ("http.put", "url, body, headers, options", "Sends a PUT, its `body` as `http.post` does; the answer is as `http.get` gives it."),
     ("http.patch", "url, body, headers, options", "Sends a PATCH, its `body` as `http.post` does; the answer is as `http.get` gives it."),
     ("http.request", "method, url, body, headers, options", "Sends a request of any method, its `body` as `http.post` does."),
-    ("http.stream", "url, f, options", "Reads an answer as it arrives: `f` gets each event, line or piece, and stops it by returning `false`."),
+    ("http.stream", "url, f, options", "Reads an answer as it arrives: `f` gets each event, line or piece (`false` stops); takes `http` version and returns `trailers`."),
     ("notification.ask", "options", "In a handler: asks to send this device notifications; \"granted\", \"denied\", \"default\" or \"unsupported\"."),
     ("notification.state", "", "Whether this device gets notifications, without asking: \"granted\", \"denied\", \"default\" or \"unsupported\"."),
     ("notification.stop", "", "In a handler: this device gets no more notifications; its state after."),

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.8.15 (2026-11-29)
+
+Native HTTPS, HTTP/2 (`h2` ALPN & `h2c`), and HTTP/3 over QUIC (`--https`, `--http3`, trailers, `request.protocol`/`scheme`, and `http.*` `{ http, trailers }`), protocol throughput optimizations (11/11 faster than Go in `bench/vs-go`), and full protocol docs & runnable showcase (`app/protocol-lab`).
+
+### Protocols & Transport
+
+- **Native HTTPS/TLS, HTTP/2, and HTTP/3 server (`src/h2srv.rs`, `src/h3srv.rs`, `src/httpd.rs`)**:
+  - Plain TCP listeners now accept HTTP/2 prior knowledge (`h2c`) automatically alongside HTTP/1.1 and HTTP/1.0.
+  - Added `--https` (`TLS 1.2/1.3` via `rustls` with `--tls-cert`/`--tls-key`, or an auto-generated local dev certificate under `--watch`), negotiating `h2` and `http/1.1` over ALPN and starting HTTP/3 over QUIC on UDP alongside `Alt-Svc` headers (`--http3`, `--h3-port N`, `--no-http3` control HTTP/3 explicitly).
+  - Populated `request.protocol` (`"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2.0"`, `"HTTP/3.0"`) and `request.scheme` (`"http"` or `"https"`), and added HTTP/2 and HTTP/3 response/stream trailers via `respond(..., { trailers: ... })`, `stream(..., { trailers: ... })`, `events(..., { trailers: ... })`, and `send(..., { trailers: ... })`.
+- **Native HTTP/2 & HTTP/3 `http.*` client (`src/fetch.rs`)**:
+  - `http.*` and `http.stream` negotiate HTTP/2 (`h2` ALPN) over HTTPS by default (`http: "auto"`), support `{ http: "auto" | "1" | "2" | "h2c" | "3" }`, and return response `trailers`.
+
+### Performance
+
+- **11-protocol Go comparison benchmark (`bench/vs-go`)**:
+  - Added direct in-process HTTP/2 & HTTP/3 dispatch (`acquire_any_app` / `LazySink` coalescing + QUIC corking including `finish`), `wss://` in-process TLS WebSocket detach (`DetachTls`) + non-blocking inline channel fast path (`Handler.inline_safe`), and non-blocking raw `recvfrom`/`sendto` UDP `DirectReply` loop.
+  - Beats Go (`net/http`, `quic-go/http3`, `gorilla/websocket`, UDP) across all 11 benchmarked protocols with zero errors.
+
+### Documentation & Examples
+
+- **Protocol documentation and Multi-Protocol Lab (`app/protocol-lab`)**:
+  - Documented HTTP/1.0, HTTP/1.1, HTTPS/TLS, HTTP/2 (`h2` & `h2c`), HTTP/3, response & stream trailers, gRPC-over-HTTP/2 with trailers, SSE, WebTransport/WebSocket channels, UDP, and FastCGI with runnable examples across `USERGUIDE.md`, `book/`, and `reference/`.
+
 ## 0.8.14 (2026-11-29)
 
 Lean browser client: smaller shaken runtimes, lazy-loaded chunks and DevTools, direct slot-diff components, and compiled keyed row templates (`app/lean-demo/main.qwe`).

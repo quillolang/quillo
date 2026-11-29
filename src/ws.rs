@@ -814,7 +814,7 @@ pub async fn send_all_async<const N: usize, W: tokio::io::AsyncWrite + Unpin>(w:
     loop {
         // What is written is dropped by `advance_slices`, with the empty payloads after it (a ping's).
         if rest.iter().all(|s| s.is_empty()) {
-            return true;
+            return tokio::io::AsyncWriteExt::flush(w).await.is_ok();
         }
         match tokio::io::AsyncWriteExt::write_vectored(w, rest).await {
             Ok(0) => return false,
@@ -835,7 +835,7 @@ pub fn frame_into(f: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
 }
 
 /// A frame's head, for a payload of `len` bytes, in `h`; how many bytes it takes.
-fn head_into(h: &mut [u8; 10], opcode: u8, len: usize) -> usize {
+pub(crate) fn head_into(h: &mut [u8; 10], opcode: u8, len: usize) -> usize {
     h[0] = 0x80 | opcode;
     match len {
         n if n < 126 => {

@@ -1,0 +1,46 @@
+// Quillo benchmark target covering HTTP/1.1, HTTPS, HTTP/2 (ALPN & h2c),
+// HTTP/3 (QUIC), trailers, NDJSON streaming, SSE, raw UDP, and WebSocket channels.
+
+let UDP_PORT = int(env("BENCH_UDP_PORT", "0")) ?? 0
+if UDP_PORT > 0 {
+    udp.listen(UDP_PORT, (pkt) => {
+        let _ = udp.reply(pkt, pkt.text)
+    })
+}
+
+channel.on("bench", (msg, peer) => {
+    channel.send("bench", peer, msg)
+})
+
+route GET /health = { ok: true }
+
+route GET /json = { ok: true, proto: request.protocol, msg: "hello" }
+
+route POST /echo {
+    let n = str(len(request.body))
+    respond(200, json.stringify({ proto: request.protocol, n }), {
+        "content-type": "application/json",
+        trailers: {
+            "x-proto": request.protocol,
+            "x-len": n,
+        },
+    })
+}
+
+route GET /stream = stream((send) => {
+    for i in range(1, 10) {
+        send({ chunk: i, ok: true })
+    }
+    send({ chunk: 10, ok: true }, {
+        trailers: {
+            "x-stream-done": "true",
+            "x-chunks": "10",
+        },
+    })
+}, { type: "application/x-ndjson" })
+
+route GET /sse = events((send) => {
+    for i in range(1, 11) {
+        send({ seq: i }, { event: "tick" })
+    }
+})

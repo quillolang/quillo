@@ -429,7 +429,22 @@ pub(crate) fn known_scheme(req: &HttpRequest) -> Option<&'static str> {
 /// visitor must decide nothing there (recheck).
 /// A request whose address the app's word gave (`httpd::from_app`) came from a peer on this machine
 /// all the same, as its mark says (FEEDBACK75.md, Q-1064, review; branch feedback75).
-pub(crate) fn scheme_by<S: AsRef<str>>(mut last: impl FnMut(&str) -> Option<S>, peer: &str) -> Option<&'static str> {
+pub(crate) const PROTO_MARK: &str = "x-quillo-proto";
+pub(crate) const SCHEME_MARK: &str = "x-quillo-scheme";
+pub(crate) const TRAILER_PREFIX: &str = "x-quillo-trailer-";
+
+pub(crate) fn scheme_by_quiet<S: AsRef<str>>(last: impl FnMut(&str) -> Option<S>, peer: &str) -> Option<&'static str> {
+    scheme_lookup(last, peer, false)
+}
+
+pub(crate) fn scheme_by<S: AsRef<str>>(last: impl FnMut(&str) -> Option<S>, peer: &str) -> Option<&'static str> {
+    scheme_lookup(last, peer, true)
+}
+
+fn scheme_lookup<S: AsRef<str>>(mut last: impl FnMut(&str) -> Option<S>, peer: &str, warn_untrusted: bool) -> Option<&'static str> {
+    if last(SCHEME_MARK).is_some_and(|w| w.as_ref() == "https") {
+        return Some("https");
+    }
     let fcgi = crate::httpd::web_server_scheme();
     if crate::httpd::takes_app_word() && (local_peer(peer) || last(FROM_APP).is_some()) {
         if let Some(scheme) = last(crate::service::SCHEME_WORD).and_then(|w| crate::service::scheme_of_word(w.as_ref())) {
@@ -438,7 +453,7 @@ pub(crate) fn scheme_by<S: AsRef<str>>(mut last: impl FnMut(&str) -> Option<S>, 
     }
     let believed = fcgi || (crate::httpd::trusts_proxies() && last(crate::httpd::PROXIED).is_some());
     if !believed {
-        if !crate::httpd::proto_said() && last("x-forwarded-proto").is_some() {
+        if warn_untrusted && !crate::httpd::proto_said() && last("x-forwarded-proto").is_some() {
             crate::httpd::forwarded_proto_not_believed(peer);
         }
         return None;
@@ -698,17 +713,31 @@ pub(crate) fn build_request(req: &HttpRequest, path: &str, query: &Value) -> Map
         None => body_parts(req, &ctype, false).map(|(p, _)| p).unwrap_or((Value::str(""), Value::Nil, Value::map(Map::new()), Value::map(Map::new()))),
     };
 
+    let proto = match header(PROTO_MARK) {
+        "" => "HTTP/1.1",
+        p => p,
+    };
+    let scheme = scheme_by_quiet(
+        |name| req.headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()),
+        &req.remote,
+    )
+    .unwrap_or("http");
     let mut headers = Map::with_capacity(req.headers.len());
     for (k, v) in &req.headers {
         let k = k.to_ascii_lowercase();
+        if k == PROTO_MARK || k == SCHEME_MARK {
+            continue;
+        }
         let v = if k == "host" { host_name(v) } else { v.clone() };
         headers.insert(k.into(), Value::str(v));
     }
-    let mut m = Map::with_capacity(12);
+    let mut m = Map::with_capacity(14);
     m.insert("method".into(), Value::str(&req.method));
     m.insert("path".into(), Value::str(path));
     m.insert("route_path".into(), Value::str(route_path(path)));
     m.insert("host".into(), Value::str(host_name(header("host"))));
+    m.insert("protocol".into(), Value::str(proto));
+    m.insert("scheme".into(), Value::str(scheme));
     m.insert("query".into(), query.clone());
     // As it came: what a repeated name's others were, and what a signed URL signed.
     m.insert("query_string".into(), Value::str(req.url.split_once('?').map_or("", |(_, q)| q)));
@@ -3840,6 +3869,11 @@ pub(crate) enum Answer {
     /// The connection goes to a thread of its own (pages waiting for live
     /// data or reloads, large files), which answers on it directly.
     Detach(crate::httpd::Detached),
+    /// TLS-capable detached connection (used for `wss://` WebSocket/channel upgrades without a pipe bridge).
+    DetachTls {
+        plain: crate::httpd::Detached,
+        tls: crate::httpd::TlsDetached,
+    },
     /// Sent already, as it was made (`stream`, `events`); `close` when the
     /// connection cannot carry another answer.
     Streamed { close: bool },
@@ -4142,34 +4176,64 @@ fn serve_channels(req: HttpRequest) -> Answer {
     // A task on the pages' runtime, not a thread (FEEDBACK66.md, Q-954; branch q954): the
     // handshake's answer is made here, so that the task holds none of the request.
     let answer = crate::ws::handshake(&req);
-    let place = match waiting_place(&req.remote) {
+    let place = std::sync::Arc::new(match waiting_place(&req.remote) {
         Ok(p) => p,
         Err(refused) => return refused,
-    };
+    });
     // Whose share of what pages' messages hold its own count in (FEEDBACK75.md, Q-1073 and
     // Q-1056's review; branch feedback75).
     let client = crate::statics::client_of(&req.remote);
-    Answer::Detach(Box::new(move |stream, mut before| {
-        // With no runtime (none could be made), or a connection the runtime cannot take, the page
-        // is hung up on, and connects again.
-        let Some(rt) = crate::wt::pages() else { return };
-        if stream.set_nonblocking(true).is_err() {
-            return;
-        }
-        rt.spawn(async move {
-            let _place = place;
-            let Ok(mut stream) = tokio::net::TcpStream::from_std(stream) else { return };
-            // Earlier answers on this connection, then the handshake's, or its refusal.
-            let upgraded = answer.is_ok();
-            before.extend_from_slice(answer.as_ref().map_or_else(|r| r.as_bytes(), |a| a.as_bytes()));
-            let wrote = tokio::time::timeout(Duration::from_secs(30), tokio::io::AsyncWriteExt::write_all(&mut stream, &before)).await;
-            if !upgraded || !matches!(wrote, Ok(Ok(()))) {
+    let ticket_tls = ticket.clone();
+    let answer_tls = answer.clone();
+    let place_tls = place.clone();
+    let client_tls = client.clone();
+    Answer::DetachTls {
+        plain: Box::new(move |stream, mut before| {
+            let Some(rt) = crate::wt::pages() else { return };
+            if stream.set_nonblocking(true).is_err() {
                 return;
             }
-            drop(before);
-            crate::wt::over_websocket(stream, ticket, &client).await;
-        });
-    }))
+            rt.spawn(async move {
+                let _place = place;
+                let Ok(mut stream) = tokio::net::TcpStream::from_std(stream) else { return };
+                let upgraded = answer.is_ok();
+                before.extend_from_slice(answer.as_ref().map_or_else(|r| r.as_bytes(), |a| a.as_bytes()));
+                let wrote = tokio::time::timeout(Duration::from_secs(30), async {
+                    tokio::io::AsyncWriteExt::write_all(&mut stream, &before).await?;
+                    tokio::io::AsyncWriteExt::flush(&mut stream).await
+                })
+                .await;
+                if !upgraded || !matches!(wrote, Ok(Ok(()))) {
+                    return;
+                }
+                drop(before);
+                crate::wt::over_websocket_io(stream, ticket, &client).await;
+            });
+        }),
+        tls: Box::new(move |stream, tls, mut before| {
+            let Some(rt) = crate::wt::pages() else { return };
+            if stream.set_nonblocking(true).is_err() {
+                return;
+            }
+            rt.spawn(async move {
+                let _place = place_tls;
+                let Ok(tcp) = tokio::net::TcpStream::from_std(stream) else { return };
+                let mut stream = crate::h2srv::TokioTlsAdapter { tcp, tls };
+                let upgraded = answer_tls.is_ok();
+                before.extend_from_slice(answer_tls.as_ref().map_or_else(|r| r.as_bytes(), |a| a.as_bytes()));
+                let wrote = tokio::time::timeout(Duration::from_secs(30), async {
+                    tokio::io::AsyncWriteExt::write_all(&mut stream, &before).await?;
+                    tokio::io::AsyncWriteExt::flush(&mut stream).await
+                })
+                .await;
+                if !upgraded || !matches!(wrote, Ok(Ok(()))) {
+                    return;
+                }
+                drop(before);
+                crate::wt::over_websocket_io(stream, ticket_tls, &client_tls).await;
+            });
+        }),
+    }
 }
 
 /// The arguments a browser (or another service) calls a `server fn` with,
@@ -4980,6 +5044,7 @@ impl Loaded {
 /// The running program, which `--watch` swaps out when its files change.
 pub struct App {
     slot: Mutex<(u64, Arc<Loaded>)>,
+    gen_atomic: std::sync::atomic::AtomicU64,
     /// Signalled when `slot` changes, for `/_quillo/events`.
     changed: Condvar,
     shared: Arc<Shared>,
@@ -5041,6 +5106,7 @@ impl App {
                 warm_client(&loaded);
                 loaded
             })),
+            gen_atomic: std::sync::atomic::AtomicU64::new(1),
             changed: Condvar::new(),
             shared,
             main_file: main_file.to_path_buf(),
@@ -5082,7 +5148,9 @@ impl App {
     fn refresh_pages(&self, paths: Vec<String>) {
         eprintln!("quillo: {} changed: refreshing open pages", paths.join(", "));
         let mut slot = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = (slot.0 + 1, slot.1.clone());
+        let next = slot.0 + 1;
+        *slot = (next, slot.1.clone());
+        self.gen_atomic.store(next, std::sync::atomic::Ordering::Release);
         self.changed.notify_all();
     }
 
@@ -5106,6 +5174,11 @@ impl App {
 
     pub(crate) fn shared_ref(&self) -> &Shared {
         &self.shared
+    }
+
+    #[inline(always)]
+    pub(crate) fn gen(&self) -> u64 {
+        self.gen_atomic.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn current(&self) -> (u64, Arc<Loaded>) {
@@ -5223,7 +5296,9 @@ impl App {
                 crate::mcp::open_door(&mut it, &self.main_file, tools);
                 let loaded = Arc::new(Loaded::Ready(it));
                 warm_client(&loaded);
-                *slot = (slot.0 + 1, loaded);
+                let next = slot.0 + 1;
+                *slot = (next, loaded);
+                self.gen_atomic.store(next, std::sync::atomic::Ordering::Release);
                 let mut f = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if f.1.take().is_some() {
                     f.0 += 1;
@@ -5234,7 +5309,9 @@ impl App {
                     eprintln!("quillo: {}", e);
                 }
                 if matches!(*slot.1, Loaded::Failed(_)) {
-                    *slot = (slot.0 + 1, Arc::new(Loaded::Failed(e.to_string())));
+                    let next = slot.0 + 1;
+                    *slot = (next, Arc::new(Loaded::Failed(e.to_string())));
+                    self.gen_atomic.store(next, std::sync::atomic::Ordering::Release);
                 } else {
                     eprintln!("quillo: still serving the previous version");
                     // The open pages say so, and keep what they hold (FEEDBACK54.md, Q-686;
@@ -6388,7 +6465,7 @@ impl Worker {
     /// Whether it holds a version of the program no longer current (and,
     /// idle, should go, so that the old version's database connections close).
     pub(crate) fn outdated(&self, app: &App) -> bool {
-        !Arc::ptr_eq(&self.program, &app.current().1)
+        self.generation != app.gen()
     }
 
     /// Answers a request, a streamed answer on `sink` (the connection) as it
@@ -6478,8 +6555,8 @@ impl Worker {
         // Timed for the metrics and the log, when either is on (2026-11-09, the server benchmark).
         let start = (crate::metrics::ENABLED.load(std::sync::atomic::Ordering::Relaxed) || crate::metrics::LOG.load(std::sync::atomic::Ordering::Relaxed) != crate::metrics::OFF).then(Instant::now);
         let _busy = crate::metrics::ENABLED.load(std::sync::atomic::Ordering::Relaxed).then(crate::metrics::InProgress::new);
-        let (g, current) = app.current();
-        if g != self.generation {
+        if app.gen() != self.generation {
+            let (g, current) = app.current();
             self.generation = g;
             self.local = match &*current {
                 Loaded::Ready(it) => Some(it.fork()),
@@ -6836,8 +6913,31 @@ fn take_descriptors() {}
 #[cfg(not(unix))]
 fn threads_allowed(_: usize) {}
 
+pub struct ServeTls {
+    pub tcp: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+    pub h3: Option<(Arc<tokio_rustls::rustls::sign::CertifiedKey>, Option<u16>)>,
+}
+
+static SERVING_HTTPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn serving_https() -> bool {
+    SERVING_HTTPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), String> {
     serve_with(app, addr, workers, |_| {})
+}
+
+/// `serve`, over HTTPS (TLS + HTTP/2 ALPN + HTTP/1.1 fallback).
+pub fn serve_https(app: App, addr: &str, workers: usize, tls: Arc<tokio_rustls::rustls::ServerConfig>) -> Result<(), String> {
+    serve_https_with(app, addr, workers, tls, |_| {})
+}
+
+/// `serve` with full TLS + HTTP/3 options.
+pub fn serve_tls(app: App, addr: &str, workers: usize, tls: ServeTls) -> Result<(), String> {
+    take_descriptors();
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("cannot listen on {}: {}", addr, e))?;
+    serve_listener(app, listener, addr, workers, Some(tls), |_| {})
 }
 
 /// `serve`, calling `listening` with the address once it is bound (with
@@ -6845,7 +6945,20 @@ pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), String> {
 pub fn serve_with(app: App, addr: &str, workers: usize, listening: impl FnOnce(std::net::SocketAddr)) -> Result<(), String> {
     take_descriptors();
     let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("cannot listen on {}: {}", addr, e))?;
-    serve_listener(app, listener, addr, workers, listening)
+    serve_listener(app, listener, addr, workers, None, listening)
+}
+
+/// `serve_with`, over HTTPS (`--https`).
+pub fn serve_https_with(
+    app: App,
+    addr: &str,
+    workers: usize,
+    tls: Arc<tokio_rustls::rustls::ServerConfig>,
+    listening: impl FnOnce(std::net::SocketAddr),
+) -> Result<(), String> {
+    take_descriptors();
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("cannot listen on {}: {}", addr, e))?;
+    serve_listener(app, listener, addr, workers, Some(ServeTls { tcp: Some(tls), h3: None }), listening)
 }
 
 /// `serve` on a port bound already: `--split` binds the app's before it starts its services, to
@@ -6853,16 +6966,41 @@ pub fn serve_with(app: App, addr: &str, workers: usize, listening: impl FnOnce(s
 pub fn serve_bound(app: App, listener: std::net::TcpListener, workers: usize) -> Result<(), String> {
     take_descriptors();
     let addr = listener.local_addr().map_or_else(|_| "?".to_string(), |a| a.to_string());
-    serve_listener(app, listener, &addr, workers, |_| {})
+    serve_listener(app, listener, &addr, workers, None, |_| {})
 }
 
-fn serve_listener(app: App, listener: std::net::TcpListener, addr: &str, workers: usize, listening: impl FnOnce(std::net::SocketAddr)) -> Result<(), String> {
+/// `serve_bound`, over HTTPS (`--https`).
+pub fn serve_https_bound(
+    app: App,
+    listener: std::net::TcpListener,
+    workers: usize,
+    tls: Arc<tokio_rustls::rustls::ServerConfig>,
+) -> Result<(), String> {
+    serve_tls_bound(app, listener, workers, ServeTls { tcp: Some(tls), h3: None })
+}
+
+/// `serve_bound` with full TLS + HTTP/3 options.
+pub fn serve_tls_bound(app: App, listener: std::net::TcpListener, workers: usize, tls: ServeTls) -> Result<(), String> {
+    take_descriptors();
+    let addr = listener.local_addr().map_or_else(|_| "?".to_string(), |a| a.to_string());
+    serve_listener(app, listener, &addr, workers, Some(tls), |_| {})
+}
+
+fn serve_listener(
+    app: App,
+    listener: std::net::TcpListener,
+    addr: &str,
+    workers: usize,
+    tls: Option<ServeTls>,
+    listening: impl FnOnce(std::net::SocketAddr),
+) -> Result<(), String> {
     let bound = listener.local_addr().ok();
     if let Some(b) = bound {
         crate::platform::set_listening(&b.ip().to_string(), b.port());
     }
-    let shown = format!("http://{}", bound.map_or_else(|| addr.to_string(), |a| a.to_string()));
-    serve_from(app, crate::httpd::Listener::Tcp(listener), bound, &shown, workers, listening)
+    let scheme = if tls.as_ref().is_some_and(|t| t.tcp.is_some()) { "https" } else { "http" };
+    let shown = format!("{}://{}", scheme, bound.map_or_else(|| addr.to_string(), |a| a.to_string()));
+    serve_from_with_tls(app, crate::httpd::Listener::Tcp(listener), bound, &shown, workers, tls, listening)
 }
 
 /// `serve` on a Unix socket at `path`, made for this process's user alone (`mode`, 0600 unless
@@ -6907,43 +7045,82 @@ fn remove_if_mine(path: &Path, mine: Option<(u64, u64)>) {
 /// long for a socket's (found in review: a `$TMPDIR` of 63 bytes or more stopped the program); else
 /// (or on a system without Unix sockets) a port on 127.0.0.1 the system picks. Nothing is said of
 /// where.
+#[cfg(unix)]
+fn private_self_socket(prefix: &str) -> Option<(std::os::unix::net::UnixListener, std::net::SocketAddr)> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let name = format!("{}-{}", prefix, crate::service::new_id(16));
+    let mine = [std::env::temp_dir(), std::path::PathBuf::from("/tmp")].into_iter().find_map(|base| {
+        let dir = base.join(&name);
+        let own = dir.join("self.sock");
+        if own.as_os_str().len() > 100 || std::fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
+            return None;
+        }
+        // Its owner's alone whatever the umask, which took from the mode it was made with: under
+        // `umask 777` a folder of mode 000 its socket could not be made in, nor the folder
+        // removed, was left in the temporary folder at each start (FEEDBACK72.md, Q-1011, found
+        // by the coverage tests of feedback72-81; branch feedback72-81). Set on the folder this
+        // call made, under a name no one can guess.
+        if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+            let _ = std::fs::remove_dir(&dir);
+            return None;
+        }
+        match unix_listener(&own, 0o600) {
+            Ok(l) => Some((dir, own, l)),
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                None
+            }
+        }
+    });
+    mine.map(|(dir, own, listener)| {
+        crate::jobs::listening_at(&own);
+        *PRIVATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir);
+        let stand_in: std::net::SocketAddr = ([127, 0, 0, 1], 0).into();
+        (listener, stand_in)
+    })
+}
+
+fn https_listener_with_self(
+    listener: std::net::TcpListener,
+    tls: Arc<tokio_rustls::rustls::ServerConfig>,
+    apps: Vec<Arc<App>>,
+) -> (crate::httpd::Listener, Option<std::net::SocketAddr>) {
+    let https_take = crate::h2srv::https_connections(listener, tls, apps);
+    #[cfg(unix)]
+    if let Some((own_listener, stand_in)) = private_self_socket("quillo-https") {
+        let selfs = crate::httpd::unix_connections(own_listener);
+        let both: Box<dyn FnOnce(crate::httpd::Hand) + Send> = Box::new(move |hand: crate::httpd::Hand| {
+            let h = hand.clone();
+            let _ = std::thread::Builder::new().name("quillo-accept-self".into()).spawn(move || selfs(h));
+            https_take(hand);
+        });
+        return (crate::httpd::Listener::Other(both), Some(stand_in));
+    }
+    if let Ok(own_tcp) = std::net::TcpListener::bind("127.0.0.1:0") {
+        let local_addr = own_tcp.local_addr().ok();
+        let both: Box<dyn FnOnce(crate::httpd::Hand) + Send> = Box::new(move |hand: crate::httpd::Hand| {
+            let h = hand.clone();
+            let _ = std::thread::Builder::new().name("quillo-accept-self".into()).spawn(move || {
+                for incoming in own_tcp.incoming().flatten() {
+                    if let Ok(peer) = incoming.peer_addr() {
+                        h.give(incoming, peer);
+                    }
+                }
+            });
+            https_take(hand);
+        });
+        return (crate::httpd::Listener::Other(both), local_addr);
+    }
+    (crate::httpd::Listener::Other(https_take), None)
+}
+
 pub fn serve_portless(app: App, workers: usize) -> Result<(), String> {
     take_descriptors();
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let name = format!("quillo-self-{}", crate::service::new_id(16));
-        let mine = [std::env::temp_dir(), std::path::PathBuf::from("/tmp")].into_iter().find_map(|base| {
-            let dir = base.join(&name);
-            let own = dir.join("self.sock");
-            if own.as_os_str().len() > 100 || std::fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
-                return None;
-            }
-            // Its owner's alone whatever the umask, which took from the mode it was made with: under
-            // `umask 777` a folder of mode 000 its socket could not be made in, nor the folder
-            // removed, was left in the temporary folder at each start (FEEDBACK72.md, Q-1011, found
-            // by the coverage tests of feedback72-81; branch feedback72-81). Set on the folder this
-            // call made, under a name no one can guess.
-            if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
-                let _ = std::fs::remove_dir(&dir);
-                return None;
-            }
-            match unix_listener(&own, 0o600) {
-                Ok(l) => Some((dir, own, l)),
-                Err(_) => {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    None
-                }
-            }
-        });
-        if let Some((dir, own, listener)) = mine {
-            crate::jobs::listening_at(&own);
-            *PRIVATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir.clone());
-            let stand_in: std::net::SocketAddr = ([127, 0, 0, 1], 0).into();
-            let r = serve_from(app, crate::httpd::Listener::Other(crate::httpd::unix_connections(listener)), Some(stand_in), "", workers, |_| {});
-            leave_private();
-            return r;
-        }
+    if let Some((listener, stand_in)) = private_self_socket("quillo-self") {
+        let r = serve_from(app, crate::httpd::Listener::Other(crate::httpd::unix_connections(listener)), Some(stand_in), "", workers, |_| {});
+        leave_private();
+        return r;
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("cannot listen on 127.0.0.1: {}", e))?;
     let bound = listener.local_addr().ok();
@@ -7040,6 +7217,18 @@ fn serve_from(
     workers: usize,
     listening: impl FnOnce(std::net::SocketAddr),
 ) -> Result<(), String> {
+    serve_from_with_tls(app, listener, bound, shown, workers, None, listening)
+}
+
+fn serve_from_with_tls(
+    app: App,
+    listener: crate::httpd::Listener,
+    bound: Option<std::net::SocketAddr>,
+    shown: &str,
+    workers: usize,
+    tls: Option<ServeTls>,
+    listening: impl FnOnce(std::net::SocketAddr),
+) -> Result<(), String> {
     threads_allowed(workers);
     let app = Arc::new(app);
     if let Loaded::Ready(it) = &*app.current().1 {
@@ -7091,7 +7280,8 @@ fn serve_from(
         // Where this server answers, also when the first load failed (found in review).
         if let Some(a) = bound.filter(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST && a.port() != 0) {
             let current = app.current().1;
-            crate::mcp::dev_door(format!("http://127.0.0.1:{}", a.port()), match &*current {
+            let scheme = if tls.as_ref().is_some_and(|t| t.tcp.is_some()) { "https" } else { "http" };
+            crate::mcp::dev_door(format!("{}://127.0.0.1:{}", scheme, a.port()), match &*current {
                 Loaded::Ready(it) => Some(it),
                 Loaded::Failed(_) => None,
             });
@@ -7114,12 +7304,57 @@ fn serve_from(
             .spawn(watcher(app.clone()))
             .map_err(|e| format!("cannot start file watcher: {}", e))?;
     }
+    let has_tcp_tls = tls.as_ref().is_some_and(|t| t.tcp.is_some());
+    SERVING_HTTPS.store(has_tcp_tls, std::sync::atomic::Ordering::Relaxed);
+    let h3_cfg = tls.as_ref().and_then(|t| t.h3.clone());
+    let (listener, self_bound) = match (listener, tls.and_then(|t| t.tcp)) {
+        (crate::httpd::Listener::Tcp(tcp), Some(cfg)) => https_listener_with_self(tcp, cfg, vec![app.clone()]),
+        (other, _) => (other, None),
+    };
     if let Some(a) = bound {
-        start_jobs(&app, a);
-        start_builds(&app, a);
+        start_h3_if_configured(std::slice::from_ref(&app), a, h3_cfg)?;
+        let internal = if cfg!(unix) { a } else { self_bound.unwrap_or(a) };
+        register_direct_apps(std::slice::from_ref(&app));
+        start_jobs(&app, internal);
+        start_builds(&app, internal);
         listening(a);
     }
-    crate::httpd::serve_on(vec![app], listener, workers + 1)
+    let r = crate::httpd::serve_on(vec![app], listener, workers + 1);
+    if has_tcp_tls {
+        leave_private();
+    }
+    r
+}
+
+fn start_h3_if_configured(
+    apps: &[Arc<App>],
+    bound: std::net::SocketAddr,
+    h3: Option<(Arc<tokio_rustls::rustls::sign::CertifiedKey>, Option<u16>)>,
+) -> Result<(), String> {
+    #[cfg(feature = "realtime")]
+    if let Some((ck, explicit_port)) = h3 {
+        let udp_port = explicit_port.unwrap_or_else(|| bound.port());
+        let has_channels = apps
+            .first()
+            .is_some_and(|a| matches!(&*a.current().1, Loaded::Ready(it) if !it.site.channels.is_empty()));
+        let wt_port = match crate::wt::PORT.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => bound.port(),
+            p => p,
+        };
+        if has_channels
+            && !crate::wt::DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+            && explicit_port.is_none()
+            && udp_port == wt_port
+        {
+            eprintln!("quillo: HTTP/3 skipped on UDP port {} (shared with WebTransport; pass --h3-port N or --wt-port N to run both)", udp_port);
+            return Ok(());
+        }
+        let h3_addr = std::net::SocketAddr::new(bound.ip(), udp_port);
+        crate::h3srv::start(h3_addr, &ck, apps.to_vec())?;
+    }
+    #[cfg(not(feature = "realtime"))]
+    let _ = (apps, bound, h3);
+    Ok(())
 }
 
 /// The paths of the program's `build` declarations (routes whose body is `__built`).
@@ -7160,6 +7395,25 @@ fn start_builds(app: &Arc<App>, addr: std::net::SocketAddr) {
 /// from the same socket. The calling thread must hold the instances'
 /// interpreter locks; it gives them up here.
 pub fn serve_many(apps: Vec<App>, addr: &str, workers: usize) -> Result<(), String> {
+    serve_many_with_tls(apps, addr, workers, None)
+}
+
+/// `serve_many`, over HTTPS (`--https --instances N`).
+pub fn serve_many_https(apps: Vec<App>, addr: &str, workers: usize, tls: Arc<tokio_rustls::rustls::ServerConfig>) -> Result<(), String> {
+    serve_many_with_tls(apps, addr, workers, Some(ServeTls { tcp: Some(tls), h3: None }))
+}
+
+/// `serve_many` with full TLS + HTTP/3 options.
+pub fn serve_many_tls(apps: Vec<App>, addr: &str, workers: usize, tls: ServeTls) -> Result<(), String> {
+    serve_many_with_tls(apps, addr, workers, Some(tls))
+}
+
+fn serve_many_with_tls(
+    apps: Vec<App>,
+    addr: &str,
+    workers: usize,
+    tls: Option<ServeTls>,
+) -> Result<(), String> {
     take_descriptors();
     crate::value::HIDING.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::value::SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -7169,12 +7423,16 @@ pub fn serve_many(apps: Vec<App>, addr: &str, workers: usize) -> Result<(), Stri
     }
     let shown = listener.local_addr().map_or_else(|_| addr.to_string(), |a| a.to_string());
     let apps: Vec<Arc<App>> = apps.into_iter().map(Arc::new).collect();
+    let has_tcp_tls = tls.as_ref().is_some_and(|t| t.tcp.is_some());
+    SERVING_HTTPS.store(has_tcp_tls, std::sync::atomic::Ordering::Relaxed);
     if let Some(Loaded::Ready(it)) = apps.first().map(|a| a.current().1).as_deref() {
         let n = it.routes.iter().filter(|r| r.method != crate::ast::GUARD_METHOD).count();
+        let scheme = if has_tcp_tls { "https" } else { "http" };
         eprintln!(
-            "quillo: {} route{} listening on http://{} ({} instances)",
+            "quillo: {} route{} listening on {}://{} ({} instances)",
             n,
             if n == 1 { "" } else { "s" },
+            scheme,
             shown,
             apps.len()
         );
@@ -7185,7 +7443,31 @@ pub fn serve_many(apps: Vec<App>, addr: &str, workers: usize) -> Result<(), Stri
     if apps.is_empty() {
         return Err("no instances".into());
     }
-    if let Ok(a) = listener.local_addr() {
+    let bound = listener.local_addr().ok();
+    let h3_cfg = tls.as_ref().and_then(|t| t.h3.clone());
+    if let Some(a) = bound {
+        start_h3_if_configured(&apps, a, h3_cfg)?;
+    }
+    if let Some(cfg) = tls.and_then(|t| t.tcp) {
+        let (other, self_bound) = https_listener_with_self(listener, cfg, apps.clone());
+        register_direct_apps(&apps);
+        if let Some(a) = bound {
+            let internal = if cfg!(unix) { a } else { self_bound.unwrap_or(a) };
+            start_jobs(&apps[0], internal);
+        }
+        if apps[0].reload {
+            std::thread::Builder::new()
+                .name("quillo-watch".into())
+                .stack_size(WORKER_STACK)
+                .spawn(watcher_of(apps[0].clone(), apps[1..].to_vec()))
+                .map_err(|e| format!("cannot start file watcher: {}", e))?;
+        }
+        let r = crate::httpd::serve_on(apps, other, workers + 1);
+        leave_private();
+        return r;
+    }
+    register_direct_apps(&apps);
+    if let Some(a) = bound {
         start_jobs(&apps[0], a);
     }
     // `--reload`: each instance loads the program again, the first checking it and saying so
@@ -7392,6 +7674,169 @@ fn start_background(it: &Interp, addr: std::net::SocketAddr) {
 }
 
 /// Starts handing UDP packets to the program `app` runs (see `udp`).
+fn register_direct_apps(apps: &[Arc<App>]) {
+    let shared: Arc<Vec<Arc<App>>> = Arc::new(apps.to_vec());
+    crate::udp::set_direct_apps(shared.clone());
+    crate::wt::set_direct_apps(shared);
+}
+
+/// Runs `f` directly against a thread-local warm `Worker` for `app` (avoiding TCP loopback HTTP overhead).
+pub(crate) fn with_direct_interp<R>(app: &Arc<App>, f: impl FnOnce(&mut Interp) -> Option<R>) -> Option<R> {
+    with_direct_interp_mode(app, false, f)
+}
+
+/// Cooperatively acquires the GIL of an idle `App` instance in `apps`, yielding via `Notify`
+/// if all instances are busy (avoiding `block_in_place` OS thread creation and spin-waiting).
+pub(crate) async fn acquire_any_app(apps: &[Arc<App>], start: usize) -> (&Arc<App>, Arc<crate::shared::Shared>) {
+    let len = apps.len();
+    loop {
+        for offset in 0..len {
+            let cand = &apps[(start + offset) % len];
+            let sh = cand.shared();
+            if sh.gil.try_acquire() {
+                return (cand, sh);
+            }
+        }
+        let target = &apps[start % len];
+        let sh = target.shared();
+        let (_waiter, notified) = sh.gil.begin_async_wait();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let mut acquired = None;
+        for offset in 0..len {
+            let cand = &apps[(start + offset) % len];
+            let sh2 = cand.shared();
+            if sh2.gil.try_acquire() {
+                acquired = Some((cand, sh2));
+                break;
+            }
+        }
+        if let Some(got) = acquired {
+            return got;
+        }
+        notified.await;
+    }
+}
+
+fn with_direct_interp_mode<R>(app: &Arc<App>, tokio_safe: bool, f: impl FnOnce(&mut Interp) -> Option<R>) -> Option<R> {
+    let shared = app.shared();
+    if !shared.gil.try_acquire() {
+        if tokio_safe && tokio::runtime::Handle::try_current().is_ok_and(|h| matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread)) {
+            tokio::task::block_in_place(|| shared.gil.acquire());
+        } else {
+            shared.gil.acquire();
+        }
+    }
+    run_direct_with_acquired(app, shared, f)
+}
+
+/// Reusable warm interpreter slot for a single dedicated thread (zero thread-local HashMap lookups).
+pub(crate) struct DirectSlot(Worker);
+
+impl DirectSlot {
+    pub(crate) fn new(app: &Arc<App>) -> Self {
+        Self(Worker::new(app))
+    }
+
+    pub(crate) fn run<R>(&mut self, app: &Arc<App>, f: impl FnOnce(&mut Interp) -> Option<R>) -> Option<R> {
+        let shared = app.shared();
+        if !shared.gil.try_acquire() {
+            shared.gil.acquire();
+        }
+        self.run_acquired(app, shared, f)
+    }
+
+    pub(crate) fn try_run<R>(&mut self, app: &Arc<App>, f: impl FnOnce(&mut Interp) -> Option<R>) -> Option<Option<R>> {
+        let shared = app.shared();
+        if !shared.gil.try_acquire() {
+            return None;
+        }
+        Some(self.run_acquired(app, shared, f))
+    }
+
+    fn run_acquired<R>(&mut self, app: &Arc<App>, shared: Arc<crate::shared::Shared>, f: impl FnOnce(&mut Interp) -> Option<R>) -> Option<R> {
+        struct Guard<'a>(&'a crate::shared::Gil);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _g = Guard(&shared.gil);
+        if app.gen() != self.0.generation {
+            let (g, current) = app.current();
+            self.0.generation = g;
+            self.0.local = match &*current {
+                Loaded::Ready(it) => Some(it.fork()),
+                Loaded::Failed(_) => None,
+            };
+            self.0.program = current;
+        }
+        self.0.local.as_mut().and_then(f)
+    }
+}
+
+/// Runs `f` assuming caller ALREADY holds `app.shared().gil`.
+pub(crate) fn with_direct_interp_acquired<R>(app: &Arc<App>, f: impl FnOnce(&mut Interp) -> Option<R>) -> Option<R> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static DIRECT_LAST: RefCell<Option<(usize, Worker)>> = const { RefCell::new(None) };
+        static DIRECT_WORKERS: RefCell<HashMap<usize, Worker>> = RefCell::new(HashMap::new());
+    }
+    let key = Arc::as_ptr(app) as usize;
+    let mut worker = DIRECT_LAST
+        .with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_some_and(|(k, _)| *k == key) {
+                slot.take().map(|(_, w)| w)
+            } else {
+                None
+            }
+        })
+        .or_else(|| DIRECT_WORKERS.with(|cell| cell.borrow_mut().remove(&key)))
+        .unwrap_or_else(|| Worker::new(app));
+    if app.gen() != worker.generation {
+        let (g, current) = app.current();
+        worker.generation = g;
+        worker.local = match &*current {
+            Loaded::Ready(it) => Some(it.fork()),
+            Loaded::Failed(_) => None,
+        };
+        worker.program = current;
+    }
+    let out = worker.local.as_mut().and_then(f);
+    if !worker.outdated(app) {
+        let prev = DIRECT_LAST.with(|cell| cell.borrow_mut().replace((key, worker)));
+        if let Some((pk, pw)) = prev {
+            if pk != key {
+                DIRECT_WORKERS.with(|cell| {
+                    let mut m = cell.borrow_mut();
+                    if m.len() >= 32 {
+                        m.clear();
+                    }
+                    m.insert(pk, pw);
+                });
+            }
+        }
+    }
+    out
+}
+
+fn run_direct_with_acquired<R>(
+    app: &Arc<App>,
+    shared: Arc<crate::shared::Shared>,
+    f: impl FnOnce(&mut Interp) -> Option<R>,
+) -> Option<R> {
+    struct Guard<'a>(&'a crate::shared::Gil);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _g = Guard(&shared.gil);
+    with_direct_interp_acquired(app, f)
+}
+
 fn start_udp(app: &Arc<App>, addr: std::net::SocketAddr) {
     let app = app.clone();
     crate::udp::start(addr, move || match &*app.current().1 {
@@ -7415,7 +7860,7 @@ fn start_jobs(app: &Arc<App>, addr: std::net::SocketAddr) {
     start_udp(app, addr);
     // On a Unix socket, no WebTransport: pages could not reach its port. A program inside an app,
     // with no port either, has channels over the bridge, which need it.
-    if !crate::jobs::on_unix_socket() {
+    if !crate::jobs::on_unix_socket() || serving_https() {
         crate::wt::serving(addr);
     }
     // The program's jobs and ticks, and those of the services it runs in its

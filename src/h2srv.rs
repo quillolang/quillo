@@ -1,0 +1,1126 @@
+//! Native HTTPS/TLS and HTTP/2 (`h2` over ALPN and plain `h2c` prior knowledge) server.
+
+use crate::server::{App, Answer, HttpRequest, HttpResponse, Worker, TRAILER_PREFIX};
+use bytes::Bytes;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_rustls::rustls;
+use tokio_rustls::TlsAcceptor;
+
+pub(crate) const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Messages streamed from a Quillo worker coroutine back to an HTTP/2 or HTTP/3 responder task.
+pub(crate) enum OutMsg {
+    Complete {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+        trailers: Vec<(String, String)>,
+    },
+    Head {
+        status: u16,
+        headers: Vec<(String, String)>,
+        end: bool,
+    },
+    Data(Bytes),
+    Trailers(Vec<(String, String)>),
+}
+
+pub(crate) enum DirectResult<S> {
+    Complete { stream: S, msg: OutMsg },
+    Streamed,
+}
+
+struct LazySink<S> {
+    tx: Option<mpsc::UnboundedSender<OutMsg>>,
+    stream: Option<S>,
+    starter: fn(S, mpsc::UnboundedReceiver<OutMsg>),
+    head: Option<(u16, Vec<(String, String)>)>,
+    buf: Vec<u8>,
+    started: bool,
+    promoted: bool,
+    trailers: Vec<(String, String)>,
+}
+
+thread_local! {
+    static ACTIVE_SINK: RefCell<Option<(*mut (), fn(*mut ()))>> = const { RefCell::new(None) };
+}
+
+struct ActiveSinkGuard;
+impl Drop for ActiveSinkGuard {
+    fn drop(&mut self) {
+        ACTIVE_SINK.with(|s| {
+            *s.borrow_mut() = None;
+        });
+    }
+}
+
+/// Promotes any buffered synchronous stream to a live channel right before `Interp` unlocks for `sleep`/`db`/`http`.
+pub(crate) fn flush_active_sink() {
+    let active = ACTIVE_SINK.with(|s| *s.borrow());
+    if let Some((ptr, promote)) = active {
+        promote(ptr);
+    }
+}
+
+impl<S> LazySink<S> {
+    fn new(stream: S, starter: fn(S, mpsc::UnboundedReceiver<OutMsg>)) -> Self {
+        Self {
+            tx: None,
+            stream: Some(stream),
+            starter,
+            head: None,
+            buf: Vec::new(),
+            started: false,
+            promoted: false,
+            trailers: Vec::new(),
+        }
+    }
+
+    fn promote_erased(ptr: *mut ()) {
+        // SAFETY: `ACTIVE_SINK` is only set for the stack lifetime of `LazySink` inside `run_direct` on this thread.
+        unsafe { &mut *(ptr as *mut Self) }.promote();
+    }
+
+    fn promote(&mut self) {
+        if self.promoted || !self.started {
+            return;
+        }
+        self.promoted = true;
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Some(stream) = self.stream.take() {
+            (self.starter)(stream, rx);
+        }
+        if let Some((status, headers)) = self.head.take() {
+            let _ = tx.send(OutMsg::Head { status, headers, end: false });
+        }
+        if !self.buf.is_empty() {
+            let data = std::mem::take(&mut self.buf);
+            let _ = tx.send(OutMsg::Data(Bytes::from(data)));
+        }
+        self.tx = Some(tx);
+    }
+
+    fn finish_stream(&mut self) -> Option<DirectResult<S>> {
+        if let Some(tx) = self.tx.take() {
+            if !self.trailers.is_empty() {
+                let _ = tx.send(OutMsg::Trailers(std::mem::take(&mut self.trailers)));
+            }
+            return Some(DirectResult::Streamed);
+        }
+        let stream = self.stream.take()?;
+        let (status, headers) = self.head.take()?;
+        let body = Bytes::from(std::mem::take(&mut self.buf));
+        let trailers = std::mem::take(&mut self.trailers);
+        Some(DirectResult::Complete {
+            stream,
+            msg: OutMsg::Complete {
+                status,
+                headers,
+                body,
+                trailers,
+            },
+        })
+    }
+}
+
+impl<S> crate::stream::Sink for LazySink<S> {
+    fn start(&mut self, resp: &HttpResponse, _chunked: bool) -> bool {
+        let mut resp = resp.clone();
+        let trailers = take_trailers(&mut resp);
+        let headers = clean_h2_headers_owned(resp.headers, None);
+        self.trailers.extend(trailers);
+        self.started = true;
+        self.head = Some((resp.status, headers));
+        let ptr = (self as *mut Self) as *mut ();
+        ACTIVE_SINK.with(|s| {
+            *s.borrow_mut() = Some((ptr, Self::promote_erased));
+        });
+        true
+    }
+
+    fn write(&mut self, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        if let Some(ref tx) = self.tx {
+            return tx.send(OutMsg::Data(Bytes::copy_from_slice(data))).is_ok();
+        }
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= 16 * 1024 {
+            self.promote();
+        }
+        true
+    }
+
+    fn chunked(&self) -> bool {
+        false
+    }
+
+    fn trailers(&mut self, t: &[(String, String)]) {
+        self.trailers.extend(t.iter().cloned());
+    }
+}
+
+#[derive(Debug)]
+struct StaticCert(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for StaticCert {
+    fn resolve(&self, _client_hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// Loads `--tls-cert` and `--tls-key` (or generates a local self-signed certificate under `--watch`).
+pub fn load_certified_key(cert: Option<&Path>, key: Option<&Path>, dev_self_signed: bool) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let (chain, private): (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) = match (cert, key) {
+        (Some(c), Some(k)) => {
+            let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(c)
+                .map_err(|e| format!("cannot read --tls-cert {}: {}", c.display(), e))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("cannot read --tls-cert {}: {}", c.display(), e))?;
+            if chain.is_empty() {
+                return Err(format!("--tls-cert {} holds no certificate", c.display()));
+            }
+            let private = PrivateKeyDer::from_pem_file(k).map_err(|e| format!("cannot read --tls-key {}: {}", k.display(), e))?;
+            (chain, private)
+        }
+        (None, None) if dev_self_signed => {
+            let gen = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into(), "::1".into()])
+                .map_err(|e| format!("cannot make a local certificate: {}", e))?;
+            let cert_der = CertificateDer::from(gen.cert.der().to_vec());
+            let key_der = PrivateKeyDer::Pkcs8(gen.signing_key.serialize_der().into());
+            (vec![cert_der], key_der)
+        }
+        _ => return Err("--https needs --tls-cert and --tls-key (or --watch for a local certificate)".into()),
+    };
+    let provider = rustls::crypto::ring::default_provider();
+    let ck = rustls::sign::CertifiedKey::from_der(chain, private, &provider).map_err(|e| format!("TLS certificate and key failed: {}", e))?;
+    Ok(Arc::new(ck))
+}
+
+/// Builds a `rustls::ServerConfig` for `cert_key` advertising `alpn`, with TLS session
+/// resumption enabled for fast repeat handshakes while keeping TLS 1.2/1.3 safe defaults.
+pub fn server_config_with_alpn(cert_key: &Arc<rustls::sign::CertifiedKey>, alpn: &[&[u8]]) -> Result<Arc<rustls::ServerConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS setup failed: {}", e))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(StaticCert(cert_key.clone())));
+    cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(1024);
+    if let Ok(ticketer) = rustls::crypto::ring::Ticketer::new() {
+        cfg.ticketer = ticketer;
+    }
+    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    Ok(Arc::new(cfg))
+}
+
+fn configured_h2_server() -> h2::server::Builder {
+    let mut b = h2::server::Builder::new();
+    // Security bounds (HPACK size, concurrent streams, CVE-2023-44487 rapid-reset cap)
+    // paired with wider flow-control windows and 32 KiB frames for high throughput.
+    b.max_concurrent_streams(256)
+        .max_header_list_size(64 * 1024)
+        .max_concurrent_reset_streams(64)
+        .initial_window_size(256 * 1024)
+        .initial_connection_window_size(1024 * 1024)
+        .max_frame_size(32 * 1024)
+        .max_send_buffer_size(512 * 1024);
+    b
+}
+
+/// Loads `--tls-cert` and `--tls-key` (or generates a local self-signed certificate under `--watch`)
+/// into a `rustls::ServerConfig` advertising `h2` and `http/1.1` ALPN.
+pub fn load_tls_config(cert: Option<&Path>, key: Option<&Path>, dev_self_signed: bool) -> Result<Arc<rustls::ServerConfig>, String> {
+    let ck = load_certified_key(cert, key, dev_self_signed)?;
+    server_config_with_alpn(&ck, &[b"h2", b"http/1.1"])
+}
+
+/// Extracts `TRAILER_PREFIX` markers from `resp.headers`, leaving ordinary headers intact.
+pub(crate) fn take_trailers(resp: &mut HttpResponse) -> Vec<(String, String)> {
+    let mut trailers = Vec::new();
+    resp.headers.retain(|(k, v)| {
+        if let Some(name) = k.strip_prefix(TRAILER_PREFIX) {
+            if !name.is_empty() && crate::server::valid_header(name, v) && v != crate::server::DROPPED {
+                trailers.push((name.to_ascii_lowercase(), v.clone()));
+            }
+            false
+        } else {
+            true
+        }
+    });
+    trailers
+}
+
+/// Filters hop-by-hop headers forbidden by HTTP/2 and HTTP/3 (RFC 9113 §8.2.2) and internal markers.
+pub(crate) fn clean_h2_headers(headers: &[(String, String)], len: Option<u64>) -> Vec<(String, String)> {
+    clean_h2_headers_owned(headers.to_vec(), len)
+}
+
+pub(crate) fn clean_h2_headers_owned(headers: Vec<(String, String)>, len: Option<u64>) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(headers.len() + 2);
+    let mut has_server = false;
+    for (k, v) in headers {
+        if v == crate::server::DROPPED || k.starts_with(TRAILER_PREFIX) {
+            continue;
+        }
+        let lower = if k.bytes().all(|b| !b.is_ascii_uppercase()) { k } else { k.to_ascii_lowercase() };
+        if matches!(
+            lower.as_str(),
+            "connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "proxy-connection" | "te"
+        ) {
+            continue;
+        }
+        if !crate::server::valid_header(&lower, &v) {
+            continue;
+        }
+        if lower == "server" {
+            has_server = true;
+        }
+        if len.is_some() && lower == "content-length" {
+            continue;
+        }
+        out.push((lower, v));
+    }
+    if let Some(len) = len {
+        out.push(("content-length".into(), len.to_string()));
+    }
+    if !has_server {
+        out.push(("server".into(), "Quillo".into()));
+    }
+    out
+}
+
+struct GilGuard<'a>(&'a crate::shared::Shared);
+impl Drop for GilGuard<'_> {
+    fn drop(&mut self) {
+        self.0.gil.release();
+    }
+}
+
+thread_local! {
+    static TL_LAST_WORKER: RefCell<Option<(usize, Worker)>> = const { RefCell::new(None) };
+    static TL_WORKERS: RefCell<HashMap<usize, Worker>> = RefCell::new(HashMap::new());
+}
+
+fn take_tl_worker(app: &Arc<App>) -> Worker {
+    let key = Arc::as_ptr(app) as usize;
+    if let Some(w) = TL_LAST_WORKER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_some_and(|(k, _)| *k == key) {
+            slot.take().map(|(_, w)| w)
+        } else {
+            None
+        }
+    }) {
+        if !w.outdated(app) {
+            return w;
+        }
+    }
+    TL_WORKERS.with(|cell| {
+        if let Some(w) = cell.borrow_mut().remove(&key) {
+            if !w.outdated(app) {
+                return w;
+            }
+        }
+        Worker::new(app)
+    })
+}
+
+fn put_tl_worker(app: &Arc<App>, w: Worker) {
+    if w.outdated(app) {
+        return;
+    }
+    let key = Arc::as_ptr(app) as usize;
+    let prev = TL_LAST_WORKER.with(|cell| cell.borrow_mut().replace((key, w)));
+    if let Some((pk, pw)) = prev {
+        if pk != key && !pw.outdated(app) {
+            TL_WORKERS.with(|cell| {
+                let mut map = cell.borrow_mut();
+                if map.len() >= 32 {
+                    map.clear();
+                }
+                map.insert(pk, pw);
+            });
+        }
+    }
+}
+
+/// Runs a request with thread-local warm `Worker`, acquiring an idle `App` instance cooperatively
+/// across `apps` via `acquire_any_app` (never calling `block_in_place`) and avoiding `Arc`/`Mutex`/`mpsc`/`spawn`.
+pub(crate) async fn run_direct<S: Send>(
+    apps: &[Arc<App>],
+    start: usize,
+    req: HttpRequest,
+    stream: S,
+    starter: fn(S, mpsc::UnboundedReceiver<OutMsg>),
+) -> Option<DirectResult<S>> {
+    if apps.is_empty() {
+        return None;
+    }
+    let (app, shared) = crate::server::acquire_any_app(apps, start).await;
+    let head_req = req.method == "HEAD";
+    let mut sink = LazySink::new(stream, starter);
+    let _active_guard = ActiveSinkGuard;
+    let mut worker = take_tl_worker(app);
+    let guard = GilGuard(&shared);
+    let answer = worker.answer(app, req, Some(&mut sink));
+    drop(guard);
+    put_tl_worker(app, worker);
+
+    match answer {
+        Answer::Respond(mut resp) => {
+            let stream = sink.stream.take()?;
+            let trailers = take_trailers(&mut resp);
+            let bodyless = resp.status < 200 || resp.status == 204 || resp.status == 205 || resp.status == 304;
+            let send_body = !head_req && !bodyless && !resp.body.is_empty();
+            let headers = clean_h2_headers_owned(resp.headers, if bodyless && resp.status != 205 { None } else { Some(resp.body.len() as u64) });
+            let body = if send_body { Bytes::from(resp.body) } else { Bytes::new() };
+            Some(DirectResult::Complete {
+                stream,
+                msg: OutMsg::Complete {
+                    status: resp.status,
+                    headers,
+                    body,
+                    trailers,
+                },
+            })
+        }
+        Answer::Head(mut resp, len) => {
+            let stream = sink.stream.take()?;
+            let _ = take_trailers(&mut resp);
+            let headers = clean_h2_headers_owned(resp.headers, Some(len));
+            Some(DirectResult::Complete {
+                stream,
+                msg: OutMsg::Complete {
+                    status: resp.status,
+                    headers,
+                    body: Bytes::new(),
+                    trailers: Vec::new(),
+                },
+            })
+        }
+        Answer::Streamed { .. } => sink.finish_stream(),
+        Answer::Detach(f) | Answer::DetachTls { plain: f, .. } => {
+            let stream = sink.stream.take()?;
+            let (tx, rx) = mpsc::unbounded_channel();
+            (sink.starter)(stream, rx);
+            let Ok((ours, theirs)) = local_pair() else {
+                let _ = tx.send(OutMsg::Head {
+                    status: 500,
+                    headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
+                    end: false,
+                });
+                let _ = tx.send(OutMsg::Data(Bytes::from_static(b"no pipe for the answer\n")));
+                return None;
+            };
+            f(ours_to_tcp(theirs), Vec::new());
+            relay_detached(ours, &tx, head_req);
+            None
+        }
+    }
+}
+
+fn relay_detached(mut pipe: Pipe, tx: &mpsc::UnboundedSender<OutMsg>, head_req: bool) {
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 8192];
+    let head_end;
+    loop {
+        match pipe.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    head_end = pos + 4;
+                    break;
+                }
+                if buf.len() > 64 << 10 {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+    let mut parsed_headers = [httparse::EMPTY_HEADER; 100];
+    let mut resp = httparse::Response::new(&mut parsed_headers);
+    let Ok(httparse::Status::Complete(_)) = resp.parse(&buf[..head_end]) else {
+        return;
+    };
+    let status = resp.code.unwrap_or(200);
+    let mut raw_headers = Vec::new();
+    let mut chunked = false;
+    for h in resp.headers.iter() {
+        let name = h.name.to_ascii_lowercase();
+        let val = String::from_utf8_lossy(h.value).into_owned();
+        if name == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        }
+        raw_headers.push((name, val));
+    }
+    let headers = clean_h2_headers(&raw_headers, None);
+    let bodyless = head_req || status < 200 || status == 204 || status == 205 || status == 304;
+    if tx.send(OutMsg::Head { status, headers, end: bodyless }).is_err() || bodyless {
+        return;
+    }
+    let rest = &buf[head_end..];
+    if chunked {
+        relay_chunked(rest, pipe, tx);
+    } else {
+        if !rest.is_empty() && tx.send(OutMsg::Data(Bytes::copy_from_slice(rest))).is_err() {
+            return;
+        }
+        loop {
+            match pipe.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(OutMsg::Data(Bytes::copy_from_slice(&tmp[..n]))).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn relay_chunked(initial: &[u8], mut pipe: Pipe, tx: &mpsc::UnboundedSender<OutMsg>) {
+    let mut buf = initial.to_vec();
+    let mut tmp = [0u8; 8192];
+    loop {
+        loop {
+            let Some(nl) = buf.windows(2).position(|w| w == b"\r\n") else { break };
+            let line = String::from_utf8_lossy(&buf[..nl]);
+            let size_hex = line.split(';').next().unwrap_or("").trim();
+            let Ok(size) = usize::from_str_radix(size_hex, 16) else { return };
+            if size == 0 {
+                return;
+            }
+            let need = nl + 2 + size + 2;
+            if buf.len() < need {
+                break;
+            }
+            let data = Bytes::copy_from_slice(&buf[nl + 2..nl + 2 + size]);
+            buf.drain(..need);
+            if tx.send(OutMsg::Data(data)).is_err() {
+                return;
+            }
+        }
+        match pipe.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+/// Serves an HTTPS listener: TLS handshake + ALPN dispatch (`h2` natively, `http/1.1` handed directly to `httpd`).
+pub(crate) fn https_connections(
+    listener: std::net::TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    apps: Vec<Arc<App>>,
+) -> Box<dyn FnOnce(crate::httpd::Hand) + Send> {
+    Box::new(move |hand: crate::httpd::Hand| {
+        if apps.is_empty() {
+            return;
+        }
+        let rt = crate::pg::runtime();
+        let _ = listener.set_nonblocking(true);
+        let acceptor = TlsAcceptor::from(tls);
+        let apps = Arc::new(apps);
+        let turn = Arc::new(AtomicUsize::new(0));
+        rt.block_on(async move {
+            let listener = match TcpListener::from_std(listener) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("quillo: cannot listen for TLS: {}", e);
+                    return;
+                }
+            };
+            loop {
+                tokio::select! {
+                    _ = crate::httpd::stop_notice().notified() => break,
+                    res = listener.accept() => {
+                        let (tcp, peer) = match res {
+                            Ok(x) => x,
+                            Err(_) if crate::httpd::stopping() => break,
+                            Err(e) => {
+                                eprintln!("quillo: cannot accept a TLS connection: {}", e);
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                        };
+                        let _ = tcp.set_nodelay(true);
+                        let acceptor = acceptor.clone();
+                        let apps = apps.clone();
+                        let turn = turn.clone();
+                        let hand = hand.clone();
+                        tokio::spawn(async move {
+                            let Ok(Ok(tls_stream)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await else {
+                                return;
+                            };
+                            let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                            if is_h2 {
+                                serve_h2_io(tls_stream, apps, turn, peer.ip().to_string(), true).await;
+                            } else {
+                                let (tokio_tcp, tls_conn) = tls_stream.into_inner();
+                                if let Ok(std_tcp) = tokio_tcp.into_std() {
+                                    hand.give_tls(std_tcp, tls_conn, peer);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+    })
+}
+
+pub(crate) struct TokioTlsAdapter {
+    pub(crate) tcp: tokio::net::TcpStream,
+    pub(crate) tls: rustls::ServerConnection,
+}
+
+impl TokioTlsAdapter {
+    fn drain_plain(&mut self, buf: &mut ReadBuf<'_>) -> std::io::Result<usize> {
+        let mut tmp = [0u8; 8192];
+        let want = buf.remaining().min(tmp.len());
+        match self.tls.reader().read(&mut tmp[..want]) {
+            Ok(n) => {
+                buf.put_slice(&tmp[..n]);
+                Ok(n)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+struct TokioReadSync<'a, 'b>(&'a mut tokio::net::TcpStream, &'a mut Context<'b>, bool);
+
+impl<'a, 'b> Read for TokioReadSync<'a, 'b> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut rb = ReadBuf::new(buf);
+        match Pin::new(&mut *self.0).poll_read(self.1, &mut rb) {
+            Poll::Ready(Ok(())) => Ok(rb.filled().len()),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Pending => {
+                self.2 = true;
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+}
+
+struct TokioWriteSync<'a, 'b>(&'a mut tokio::net::TcpStream, &'a mut Context<'b>, bool);
+
+impl<'a, 'b> std::io::Write for TokioWriteSync<'a, 'b> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match Pin::new(&mut *self.0).poll_write(self.1, buf) {
+            Poll::Ready(res) => res,
+            Poll::Pending => {
+                self.2 = true;
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match Pin::new(&mut *self.0).poll_flush(self.1) {
+            Poll::Ready(res) => res,
+            Poll::Pending => {
+                self.2 = true;
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+}
+
+impl AsyncRead for TokioTlsAdapter {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            match this.drain_plain(buf) {
+                Ok(0) => {}
+                Ok(_) => return Poll::Ready(Ok(())),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+            let mut r = TokioReadSync(&mut this.tcp, cx, false);
+            match this.tls.read_tls(&mut r) {
+                Ok(0) => return Poll::Ready(Ok(())),
+                Ok(_) => {
+                    let state = match this.tls.process_new_packets() {
+                        Ok(s) => s,
+                        Err(e) => return Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e))),
+                    };
+                    if state.tls_bytes_to_write() > 0 {
+                        let mut w = TokioWriteSync(&mut this.tcp, cx, false);
+                        while this.tls.wants_write() {
+                            if this.tls.write_tls(&mut w).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    if let Ok(n) = this.drain_plain(buf) {
+                        if n > 0 {
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                    if state.peer_has_closed() {
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if r.2 {
+                        return Poll::Pending;
+                    }
+                    return Poll::Pending;
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for TokioTlsAdapter {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        use std::io::Write;
+        let this = &mut *self;
+        let n = this.tls.writer().write(buf)?;
+        while this.tls.wants_write() {
+            let mut w = TokioWriteSync(&mut this.tcp, cx, false);
+            match this.tls.write_tls(&mut w) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        while this.tls.wants_write() {
+            let mut w = TokioWriteSync(&mut this.tcp, cx, false);
+            match this.tls.write_tls(&mut w) {
+                Ok(0) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Poll::Pending,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+        Pin::new(&mut this.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        this.tls.send_close_notify();
+        while this.tls.wants_write() {
+            let mut w = TokioWriteSync(&mut this.tcp, cx, false);
+            match this.tls.write_tls(&mut w) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        Pin::new(&mut this.tcp).poll_shutdown(cx)
+    }
+}
+
+/// Bridges a detached TLS HTTP/1.1 connection (for WebSocket/channel upgrades) cleanly.
+pub(crate) fn bridge_detached_tls(
+    stream: std::net::TcpStream,
+    tls: rustls::ServerConnection,
+    f: crate::httpd::Detached,
+    before: Vec<u8>,
+) {
+    let Ok((ours, theirs)) = local_pair() else { return };
+    let rt = crate::pg::runtime();
+    let _ = stream.set_nonblocking(true);
+    let _ = ours.set_nonblocking(true);
+    if theirs.set_nonblocking(false).is_err() {
+        return;
+    }
+    f(ours_to_tcp(theirs), before);
+    rt.spawn(async move {
+        let Ok(tcp) = tokio::net::TcpStream::from_std(stream) else { return };
+        let mut tls_io = TokioTlsAdapter { tcp, tls };
+        #[cfg(unix)]
+        let Ok(mut async_ours) = tokio::net::UnixStream::from_std(ours) else { return };
+        #[cfg(not(unix))]
+        let Ok(mut async_ours) = tokio::net::TcpStream::from_std(ours) else { return };
+        let _ = tokio::io::copy_bidirectional(&mut tls_io, &mut async_ours).await;
+    });
+}
+
+/// Spawns a plain-TCP `h2c` prior-knowledge connection detached from `httpd::Loop`.
+pub(crate) fn spawn_plain(stream: std::net::TcpStream, prefix: Vec<u8>, apps: Arc<Vec<Arc<App>>>, turn: Arc<AtomicUsize>, peer: String, https: bool) {
+    let rt = crate::pg::runtime();
+    let _ = stream.set_nonblocking(true);
+    rt.spawn(async move {
+        let Ok(tcp) = tokio::net::TcpStream::from_std(stream) else { return };
+        let _ = tcp.set_nodelay(true);
+        let io = PrefixedIo { prefix, pos: 0, inner: tcp };
+        serve_h2_io(io, apps, turn, peer, https).await;
+    });
+}
+
+struct PrefixedIo<T> {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: T,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for PrefixedIo<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let n = buf.remaining().min(self.prefix.len() - self.pos);
+            buf.put_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            if self.pos == self.prefix.len() {
+                self.prefix = Vec::new();
+                self.pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn serve_h2_io<IO>(io: IO, apps: Arc<Vec<Arc<App>>>, turn: Arc<AtomicUsize>, peer_ip: String, is_tls: bool)
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(Ok(mut h2)) = tokio::time::timeout(Duration::from_secs(10), configured_h2_server().handshake(io)).await else {
+        return;
+    };
+    let mut shutdown_sent = false;
+    let stop = crate::httpd::stop_notice().notified();
+    tokio::pin!(stop);
+    loop {
+        if crate::httpd::stopping() && !shutdown_sent {
+            h2.graceful_shutdown();
+            shutdown_sent = true;
+        }
+        let next = tokio::select! {
+            _ = &mut stop, if !shutdown_sent => {
+                h2.graceful_shutdown();
+                shutdown_sent = true;
+                continue;
+            }
+            item = h2.accept() => item,
+        };
+        let Some(res) = next else { break };
+        let Ok((request, respond)) = res else { break };
+        let apps = apps.clone();
+        let start = if apps.len() == 1 { 0 } else { turn.fetch_add(1, Ordering::Relaxed) };
+        let peer_ip = peer_ip.clone();
+        tokio::spawn(async move {
+            handle_h2_stream(request, respond, apps, start, peer_ip, is_tls).await;
+        });
+    }
+}
+
+fn cached_alt_svc(port: u16) -> &'static str {
+    static VAL: std::sync::OnceLock<(u16, String)> = std::sync::OnceLock::new();
+    let v = VAL.get_or_init(|| (port, format!("h3=\":{}\"; ma=86400", port)));
+    if v.0 == port {
+        &v.1
+    } else {
+        Box::leak(format!("h3=\":{}\"; ma=86400", port).into_boxed_str())
+    }
+}
+
+fn build_h2_response(status: u16, headers: Vec<(String, String)>, is_tls: bool) -> Option<http::Response<()>> {
+    let mut builder = http::Response::builder().status(status);
+    let mut has_alt_svc = false;
+    for (k, v) in &headers {
+        if k.eq_ignore_ascii_case("alt-svc") {
+            has_alt_svc = true;
+        }
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    if is_tls && !has_alt_svc {
+        let h3p = crate::h3srv::port();
+        if h3p != 0 {
+            builder = builder.header("alt-svc", cached_alt_svc(h3p));
+        }
+    }
+    builder.body(()).ok()
+}
+
+pub(crate) fn to_trailer_map(ts: Vec<(String, String)>) -> http::HeaderMap {
+    let mut map = http::HeaderMap::new();
+    for (k, v) in ts {
+        if let (Ok(hn), Ok(hv)) = (http::header::HeaderName::from_bytes(k.as_bytes()), http::header::HeaderValue::from_str(&v)) {
+            map.append(hn, hv);
+        }
+    }
+    map
+}
+
+async fn handle_h2_stream(
+    request: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    apps: Arc<Vec<Arc<App>>>,
+    start: usize,
+    peer_ip: String,
+    is_tls: bool,
+) {
+    let (parts, mut recv_body) = request.into_parts();
+    let max_body = apps[start % apps.len()].max_body;
+    let mut body = Vec::new();
+    if !recv_body.is_end_stream() {
+        while let Some(chunk) = recv_body.data().await {
+            let Ok(chunk) = chunk else {
+                let _ = send_simple(&mut respond, 400, "bad request stream\n");
+                return;
+            };
+            if body.len().saturating_add(chunk.len()) > max_body {
+                let _ = send_simple(&mut respond, 413, "request body too large\n");
+                return;
+            }
+            if body.is_empty() && recv_body.is_end_stream() {
+                body = chunk.to_vec();
+                break;
+            }
+            body.extend_from_slice(&chunk);
+            if recv_body.is_end_stream() {
+                break;
+            }
+            let _ = recv_body.flow_control().release_capacity(chunk.len());
+        }
+    }
+    let method = parts.method.as_str().to_string();
+    let url = parts.uri.path_and_query().map(|pq| pq.as_str().to_string()).unwrap_or_else(|| "/".into());
+    let mut hs = Vec::with_capacity(parts.headers.len() + 4);
+    let mut has_host = false;
+    let mut has_ce = false;
+    for (k, v) in parts.headers.iter() {
+        let ks = k.as_str();
+        if ks == "host" {
+            has_host = true;
+        } else if ks == "content-encoding" {
+            has_ce = true;
+        }
+        if let Ok(val) = v.to_str() {
+            hs.push((ks.to_string(), val.to_string()));
+        }
+    }
+    if !has_host {
+        if let Some(auth) = parts.uri.authority() {
+            hs.push(("host".into(), auth.as_str().to_string()));
+        }
+    }
+    let body = if body.is_empty() || !has_ce {
+        body
+    } else {
+        match crate::httpd::decode_gzip_body(&mut hs, body, max_body) {
+            Ok(b) => b,
+            Err((status, msg)) => {
+                let _ = send_simple(&mut respond, status, &format!("{}\n", msg));
+                return;
+            }
+        }
+    };
+    let req = crate::httpd::finish_request(method, url, hs, body, &peer_ip, "HTTP/2.0", is_tls);
+    let direct = run_direct(
+        &apps,
+        start,
+        req,
+        (respond, is_tls),
+        |(mut respond, is_tls), rx| {
+            tokio::spawn(async move {
+                pump_h2_stream(&mut respond, rx, is_tls).await;
+            });
+        },
+    )
+    .await;
+    if let Some(DirectResult::Complete {
+        stream: (mut respond, is_tls),
+        msg: OutMsg::Complete { status, headers, body, trailers },
+    }) = direct
+    {
+        let Some(h2_resp) = build_h2_response(status, headers, is_tls) else {
+            let _ = send_simple(&mut respond, 500, "invalid headers\n");
+            return;
+        };
+        let end = body.is_empty() && trailers.is_empty();
+        let Ok(mut send) = respond.send_response(h2_resp, end) else { return };
+        if end {
+            return;
+        }
+        if !body.is_empty() && send.send_data(body, trailers.is_empty()).is_err() {
+            return;
+        }
+        if !trailers.is_empty() {
+            let _ = send.send_trailers(to_trailer_map(trailers));
+        }
+    }
+}
+
+async fn pump_h2_stream(
+    respond: &mut h2::server::SendResponse<Bytes>,
+    mut rx: mpsc::UnboundedReceiver<OutMsg>,
+    is_tls: bool,
+) {
+    match rx.recv().await {
+        Some(OutMsg::Complete { status, headers, body, trailers }) => {
+            let Some(h2_resp) = build_h2_response(status, headers, is_tls) else {
+                let _ = send_simple(respond, 500, "invalid headers\n");
+                return;
+            };
+            let end = body.is_empty() && trailers.is_empty();
+            let Ok(mut send) = respond.send_response(h2_resp, end) else { return };
+            if end {
+                return;
+            }
+            if !body.is_empty() && send.send_data(body, trailers.is_empty()).is_err() {
+                return;
+            }
+            if !trailers.is_empty() {
+                let _ = send.send_trailers(to_trailer_map(trailers));
+            }
+        }
+        Some(OutMsg::Head { status, headers, end }) => {
+            let Some(h2_resp) = build_h2_response(status, headers, is_tls) else {
+                let _ = send_simple(respond, 500, "invalid headers\n");
+                return;
+            };
+            let Ok(mut send) = respond.send_response(h2_resp, end) else { return };
+            if end {
+                return;
+            }
+            let mut sent_end = false;
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    OutMsg::Data(bytes) => {
+                        let mut buf: Vec<u8> = if bytes.is_empty() { Vec::new() } else { bytes.to_vec() };
+                        let mut pending_trailers = None;
+                        let mut disconnected = false;
+                        while buf.len() < 64 * 1024 {
+                            match rx.try_recv() {
+                                Ok(OutMsg::Data(more)) => {
+                                    if !more.is_empty() {
+                                        buf.extend_from_slice(&more);
+                                    }
+                                }
+                                Ok(OutMsg::Trailers(ts)) => {
+                                    pending_trailers = Some(ts);
+                                    break;
+                                }
+                                Ok(_) => {}
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                            }
+                        }
+                        if !buf.is_empty() {
+                            let finish = pending_trailers.is_none() && disconnected;
+                            if send.send_data(Bytes::from(buf), finish).is_err() {
+                                return;
+                            }
+                            if finish {
+                                sent_end = true;
+                                break;
+                            }
+                        }
+                        if let Some(ts) = pending_trailers {
+                            let _ = send.send_trailers(to_trailer_map(ts));
+                            sent_end = true;
+                            break;
+                        }
+                        if disconnected {
+                            break;
+                        }
+                    }
+                    OutMsg::Trailers(ts) => {
+                        let _ = send.send_trailers(to_trailer_map(ts));
+                        sent_end = true;
+                        break;
+                    }
+                    OutMsg::Head { .. } | OutMsg::Complete { .. } => {}
+                }
+            }
+            if !sent_end {
+                let _ = send.send_data(Bytes::new(), true);
+            }
+        }
+        _ => {
+            let _ = send_simple(respond, 500, "internal error\n");
+        }
+    }
+}
+
+fn send_simple(respond: &mut h2::server::SendResponse<Bytes>, status: u16, body: &str) -> Result<(), h2::Error> {
+    let resp = http::Response::builder()
+        .status(status)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("content-length", body.len().to_string())
+        .body(())
+        .unwrap();
+    let mut send = respond.send_response(resp, body.is_empty())?;
+    if !body.is_empty() {
+        send.send_data(Bytes::copy_from_slice(body.as_bytes()), true)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+type Pipe = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type Pipe = std::net::TcpStream;
+
+#[cfg(unix)]
+fn local_pair() -> std::io::Result<(Pipe, Pipe)> {
+    std::os::unix::net::UnixStream::pair()
+}
+
+#[cfg(not(unix))]
+fn local_pair() -> std::io::Result<(Pipe, Pipe)> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let ours = std::net::TcpStream::connect(l.local_addr()?)?;
+    loop {
+        let (theirs, from) = l.accept()?;
+        if from == ours.local_addr()? {
+            return Ok((ours, theirs));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ours_to_tcp(s: Pipe) -> std::net::TcpStream {
+    crate::httpd::local_as_tcp(s)
+}
+
+#[cfg(not(unix))]
+fn ours_to_tcp(s: Pipe) -> std::net::TcpStream {
+    s
+}

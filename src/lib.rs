@@ -48,6 +48,8 @@ pub mod modules;
 pub mod svcauth;
 pub mod embed;
 pub mod fcgi;
+pub mod h2srv;
+pub mod h3srv;
 pub mod policy;
 // What a program's files reach, and what was confirmed of it (FEEDBACK83.md, Q-1300; branch
 // feedback82-85).

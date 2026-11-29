@@ -41,6 +41,10 @@ options](#running-quillo) lists every one, `--watch` and `--split` included.
 | `--max-connections N` | connections open at once (default: what the file descriptors allow, less 4,608); past it one more is closed as it comes *(since 0.7)* |
 | `--connections-per-client N` | connections one client (an address, or an IPv6 /64) may hold open (default 512); this machine and `--trust-proxy`'s proxies are not held to it *(since 0.7)* |
 | `--base /shop` | when the program is served under a path rather than at the root: its links, redirects, scripts and cookies carry the prefix, and the proxy strips it from requests (Quillo routes the path it is given) |
+| `--https` | serve HTTPS directly (TLS 1.2/1.3, HTTP/2 ALPN, HTTP/1.1, and HTTP/3 over QUIC with `Alt-Svc`) with `--tls-cert cert.pem --tls-key key.pem` (`--http3`, `--h3-port N`, `--no-http3` configure HTTP/3) |
+| `--http3` | also serve HTTP/3 over QUIC on UDP (same port as `--port`, or `--h3-port N`) alongside TLS |
+| `--h3-port N` | bind HTTP/3 QUIC to a separate UDP port (useful when WebTransport uses `--port` / `--wt-port`) |
+| `--no-http3` | with `--https`, disable the HTTP/3 QUIC UDP listener |
 | `--metrics` | answer `/_quillo/metrics` (keep it private: see below) |
 
 A program learns where it listens from `platform().server`: `{ host, port, url, base }`,
@@ -110,13 +114,52 @@ db.migrate("migrations")
 - **Migrations** run when the program starts, each once, in order.
 - `:memory:` is one database per instance: with `--instances`, use a file or PostgreSQL.
 
-## HTTPS: a proxy in front
+## HTTPS: built in, or a proxy in front
 
-Quillo answers plain HTTP/1.1: it has no HTTPS or HTTP/2 of its own. A proxy in front
-gets the certificate, answers HTTPS, and passes requests on. Session cookies are
-`Secure` and named `__Host-quillo_session` (unless `--watch`), so the site must be served
-over HTTPS: a browser sends them to `http://localhost`, but `curl` and other cookie jars
-do not, so test those under `--watch` or through the proxy.
+Quillo can serve HTTPS directly with `--https` (TLS 1.2/1.3 via `rustls`, HTTP/2 via `h2` ALPN, HTTP/1.1 fallback, and HTTP/3 over QUIC on UDP with `Alt-Svc`):
+
+```sh
+# Production HTTPS + HTTP/2 (ALPN) + HTTP/3 over QUIC
+quillo run main.qwe --host 0.0.0.0 --port 443 \
+  --https --tls-cert /etc/letsencrypt/live/example.com/fullchain.pem \
+  --tls-key /etc/letsencrypt/live/example.com/privkey.pem
+
+# Local HTTPS + HTTP/3 with an auto-generated dev certificate
+quillo run main.qwe --watch --https
+
+# Dedicated HTTP/3 UDP port alongside WebTransport on 443
+quillo run main.qwe --https --tls-cert cert.pem --tls-key key.pem --h3-port 8443
+```
+
+Plain TCP also accepts HTTP/2 prior knowledge (`h2c`) alongside HTTP/1.1 and HTTP/1.0 (for legacy clients). Routes see the negotiated wire version in `request.protocol` (`"HTTP/1.1"`, `"HTTP/2.0"`, `"HTTP/3.0"`) and scheme in `request.scheme` (`"http"` or `"https"`), and can attach HTTP/2 & HTTP/3 trailers or speak explicit protocols with `http.*`:
+
+```quillo noexec
+route GET /proto = { protocol: request.protocol, scheme: request.scheme }
+
+route GET /digest = respond(200, "payload\n", {
+    "content-type": "text/plain; charset=utf-8",
+    trailers: { "x-checksum": "abc123", "x-done": "yes" },
+})
+
+route GET /stream-digest = stream((send) => {
+    send("part-1\n")
+    send("part-2\n", { trailers: { "x-stream-end": "ok" } })
+})
+
+// Outbound HTTP/1.1, HTTP/2 (ALPN or h2c), HTTP/3, gRPC-over-H2, and trailers:
+fn check_upstreams() with http {
+    let h1  = http.get("https://api.example.com/v1", {}, { http: "1" })
+    let h2  = http.get("https://api.example.com/v1", {}, { http: "2", ca: "ca.pem" })
+    let h3  = http.get("https://api.example.com/v1", {}, { http: "3", ca: "ca.pem" })
+    let h2c = http.post("http://127.0.0.1:50051/pkg.Svc/Call", frame_bytes, {
+        "content-type": "application/grpc",
+        te: "trailers",
+    }, { http: "h2c" })
+    { h1: h1.status, h2_tr: h2.trailers, h3_tr: h3.trailers, grpc_status: h2c.trailers["grpc-status"] }
+}
+```
+
+When running behind a reverse proxy instead, the proxy gets the certificate, answers HTTPS, and passes requests on. Session cookies are `Secure` and named `__Host-quillo_session` (unless `--watch`), so the site must be served over HTTPS (directly with `--https` or behind a proxy): a browser sends them to `http://localhost`, but `curl` and other cookie jars do not, so test those under `--watch`, `--https`, or through the proxy.
 
 With [Caddy](https://caddyserver.com), which gets and renews the certificate itself and
 passes WebSockets as they are:
@@ -210,13 +253,13 @@ site_headers("/embed", { "x-frame-options": null })
   `content-length`, `transfer-encoding`, `connection`, `set-cookie` and `content-type`
   are refused, and so is a `location` that is a `javascript:`, `vbscript:` or `data:`
   URL.
-- **WebTransport** (channels over HTTP/3) goes over UDP, which these proxies do not pass.
-  Open the UDP port, the HTTP port's number unless `quillo run main.qwe --wt-port 4433`
-  says another, to the
-  server itself: Quillo presents a certificate of its own, which pages take by its hash,
-  or yours with `--tls-cert cert.pem --tls-key key.pem` (the two go together, and must
-  be a pair: a key that is not the certificate's is refused). Otherwise pages use a WebSocket, which
-  works through the proxy; `quillo run main.qwe --no-wt` turns WebTransport off.
+- **WebTransport and HTTP/3** both run over UDP, which reverse proxies usually do not pass.
+  Open the UDP port, the HTTP port's number unless `--wt-port 4433` or `--h3-port 4433`
+  says another, to the server itself: `--tls-cert cert.pem --tls-key key.pem` supplies the
+  certificate (and `--https` enables HTTP/3 on UDP alongside TLS TCP unless `--no-http3` or
+  WebTransport uses the same UDP port without `--h3-port`). Otherwise pages use a
+  WebSocket, which works through the proxy; `quillo run main.qwe --no-wt` turns
+  WebTransport off.
 
 ## Keeping it running
 

@@ -3028,6 +3028,31 @@ fn respond(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     })))
 }
 
+pub(crate) fn trailer_headers(m: &Map, f: &str, line: u32) -> Result<Vec<(String, String)>, Ctrl> {
+    let mut out = Vec::with_capacity(m.len());
+    for (tk, tv) in m.iter() {
+        let tk = tk.to_ascii_lowercase();
+        let val = match tv {
+            Value::Nil => continue,
+            Value::List(_) | Value::Map(_) => {
+                return fail(line, format!("`{}` trailer `{}` is a str, got {}", f, tk.escape_debug(), tv.type_name()));
+            }
+            v => v.display_held().map_err(|o| o.at(line))?,
+        };
+        if tk.is_empty()
+            || matches!(
+                tk.as_str(),
+                "host" | "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "upgrade" | "te" | "trailer" | "set-cookie" | "content-type"
+            )
+            || !crate::server::valid_header(&tk, &val)
+        {
+            return fail(line, format!("`{}` trailer `{}` cannot be sent as a trailer", f, tk.escape_debug()));
+        }
+        out.push((tk, val));
+    }
+    Ok(out)
+}
+
 /// The headers a program gives its answer (`respond`'s, `stream`'s and `events`'), names in lower
 /// case. `null` is no such header, Quillo's own for it neither, as in `site_headers` (it holds
 /// its place as `server::DROPPED`); a list is one header an item for `set-cookie`, and an error
@@ -3046,6 +3071,18 @@ pub(crate) fn answer_headers(h: &Map, f: &str, line: u32) -> Result<Vec<(String,
         // never on a program's answer, left out, so that one passing on another server fn's
         // answer and its headers works as before (FEEDBACK79.md, Q-1250, found in the second review of the trusted CSS; branch feedback72-81).
         if k == crate::server::MARKED {
+            continue;
+        }
+        if k == "trailers" {
+            match v {
+                Value::Nil => {}
+                Value::Map(tm) => {
+                    for (tk, tv) in trailer_headers(tm, f, line)? {
+                        out.push((format!("{}{}", crate::server::TRAILER_PREFIX, tk), tv));
+                    }
+                }
+                other => return fail(line, format!("`{}` `trailers` is a map, got {}", f, other.type_name())),
+            }
             continue;
         }
         match v {

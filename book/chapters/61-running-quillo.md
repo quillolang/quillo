@@ -14,8 +14,8 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.14, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
-Features marked *(since 0.8.14)* are built and not released yet: they come in the next
+This guide is for Quillo 0.8.15, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+Features marked *(since 0.8.15)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
 https://github.com/quillolang/quillo/blob/v0.6.0/USERGUIDE.md.
@@ -86,7 +86,11 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--no-join`, `--allow-join A,B` *(since 0.7)* | on the app, to take no copies that join, or only copies of these services |
 | `--register URL`, `--service S` | to run several servers behind limer: join its pool at its admin address (the pool named `S`, else the file's name), and share live updates with its other servers; needs `LIMER_ADMIN_SECRET` (see [Several servers](#several-servers)) |
 | `--wt-port N` | when the UDP port of the HTTP port's number is taken or not open: the UDP port pages connect to over WebTransport (see [Channels](#channels)) |
-| `--tls-cert F`, `--tls-key F` | when WebTransport should present a real certificate, instead of one of its own; the files must exist, go together and be a pair (`--tls-cert b.pem and --tls-key a.key are no pair: the key is not the certificate's`); given twice, the last wins |
+| `--https` | serve HTTPS directly (TLS 1.2/1.3, HTTP/2 ALPN, HTTP/1.1, and HTTP/3 over QUIC with `Alt-Svc`) using `--tls-cert` and `--tls-key`, or an auto-generated local dev certificate under `--watch` |
+| `--http3` | also listen for HTTP/3 over QUIC on UDP (`--h3-port` or `--port`, with `--tls-cert`/`--tls-key` or `--watch` dev cert) |
+| `--h3-port N` | the UDP port HTTP/3 listens on (default: the HTTP port) |
+| `--no-http3` | with `--https`, disable the HTTP/3 QUIC UDP listener |
+| `--tls-cert F`, `--tls-key F` | the certificate and private key (PEM) for `--https`, `--http3`, and WebTransport; the files must exist, go together and be a pair (`--tls-cert b.pem and --tls-key a.key are no pair: the key is not the certificate's`); given twice, the last wins |
 | `--no-wt` | when UDP is blocked between pages and the server: no WebTransport, so pages' channels and streams use a WebSocket at once |
 
 ## Other commands

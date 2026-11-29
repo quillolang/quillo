@@ -1,0 +1,36 @@
+# Hardened high-speed Limerfile for fronting Quillo Protocol Lab over HTTPS, HTTP/2 & HTTP/3.
+# Start with: LAB_LIMER=1 ./app/protocol-lab/run.sh
+{
+    workers auto
+    auto_https off
+    http3
+    server_header off
+    max_connections auto
+    log_level warn
+    ip_guard {
+        max_conns_per_ip 128
+        conn_rate 100r/s
+        conn_burst 200
+        ban_threshold 15
+    }
+}
+
+localhost:{$LAB_LIMER_EDGE_PORT:9443} {
+    tls {$LAB_TLS_CERT:certs/dev.crt} {$LAB_TLS_KEY:certs/dev.key}
+    encode zstd br gzip
+    header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    header X-Frame-Options DENY
+    header X-Content-Type-Options nosniff
+    header Referrer-Policy no-referrer
+    header -Server
+
+    rate_limit lab {
+        key {remote_ip}
+        rate 60r/s
+        burst 120
+    }
+
+    reverse_proxy 127.0.0.1:{$LAB_LIMER_UPSTREAM:8081} {
+        health_uri /health
+    }
+}

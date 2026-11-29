@@ -5,8 +5,8 @@
 > built-in SQLite. There is no package file, no build step and no JavaScript to write.
 > `quillo run` serves the program; `quillo check` checks it without running it.
 
-This is for Quillo 0.8.14. Features marked *(since 0.7)* came in 0.7.0. On an older release,
-read its own: https://quillolang.org/v0.8.13/llms.txt, https://quillolang.org/v0.8.12/llms.txt, https://quillolang.org/v0.8.11/llms.txt, https://quillolang.org/v0.8.10/llms.txt, https://quillolang.org/v0.8.9/llms.txt, https://quillolang.org/v0.8.8/llms.txt, https://quillolang.org/v0.8.7/llms.txt, https://quillolang.org/v0.8.6/llms.txt, https://quillolang.org/v0.8.5/llms.txt, https://quillolang.org/v0.8.4/llms.txt, https://quillolang.org/v0.8.3/llms.txt,
+This is for Quillo 0.8.15. Features marked *(since 0.7)* came in 0.7.0. On an older release,
+read its own: https://quillolang.org/v0.8.14/llms.txt, https://quillolang.org/v0.8.13/llms.txt, https://quillolang.org/v0.8.12/llms.txt, https://quillolang.org/v0.8.11/llms.txt, https://quillolang.org/v0.8.10/llms.txt, https://quillolang.org/v0.8.9/llms.txt, https://quillolang.org/v0.8.8/llms.txt, https://quillolang.org/v0.8.7/llms.txt, https://quillolang.org/v0.8.6/llms.txt, https://quillolang.org/v0.8.5/llms.txt, https://quillolang.org/v0.8.4/llms.txt, https://quillolang.org/v0.8.3/llms.txt,
 https://quillolang.org/v0.8.2/llms.txt, https://quillolang.org/v0.8.1/llms.txt,
 https://quillolang.org/v0.8.0/llms.txt, https://quillolang.org/v0.7.0/llms.txt or
 https://quillolang.org/v0.6.0/llms.txt.
@@ -212,12 +212,38 @@ route GET /assets/*path = files("public", path)
 - A route gives: HTML (200 html), a string (200 text), a map, list, number or bool
   (200 JSON), `null` (204), `respond(status, body, headers)`, `redirect(url)`,
   `file(path)`, `stream(...)` or `events(...)`.
+- `respond(status, body, headers)` takes optional `trailers: { "x-name": val }` for HTTP/2 and
+  HTTP/3; `stream(f, { type, status, headers, trailers })` and `send(v, { trailers })` send
+  trailing headers after streamed chunks.
 - `http.get(url, {}, { save: "downloads/a.pdf" })` *(since 0.8.11)* writes a 2xx body to a
-  file and gives `{ status, ok, headers, file, bytes }` (needs `fs` as well as `http`);
-  without `save` a body is text. Not with `cache`, and not on `http.stream` (`save` and
-  `max_bytes` are errors there).
-- `request` has `path`, `query`, `form`, `json`, `body`, `headers`, `cookies`, `files`,
-  `ip`. Prefer patterns in the route line to reading `request` by hand: a route whose
+  file and gives `{ status, ok, headers, trailers, file, bytes }` (needs `fs` as well as
+  `http`); without `save`, `http.*` returns `{ status, ok, headers, trailers, cookies, body,
+  json }`. Pass `{ http: "auto" | "1" | "2" | "h2c" | "3" }` (and `ca`, `cert`, `key`) to
+  select HTTP/1.1, HTTP/2 ALPN/`h2c`, or HTTP/3 over QUIC.
+- Server flags include `--https` (direct TLS 1.2/1.3 + `h2` ALPN + HTTP/3 over QUIC with
+  `Alt-Svc` using `--tls-cert`/`--tls-key` or `--watch` dev cert), `--http3`, `--h3-port N`,
+  and `--no-http3`; plain TCP also accepts HTTP/2 prior knowledge (`h2c`).
+
+```quillo
+route GET /proto-digest = respond(200, { protocol: request.protocol, scheme: request.scheme }, {
+    trailers: { "x-checksum": "sha256:9f86d0" },
+})
+
+route GET /proto-stream = stream((send) => {
+    send("chunk-1\n")
+    send("chunk-2\n", { trailers: { "x-stream-end": "ok" } })
+})
+
+fn call_protocols(ca_file: str) with http {
+    let h2  = http.get("https://localhost:8443/proto-digest", {}, { http: "2", ca: ca_file })
+    let h3  = http.get("https://localhost:8443/proto-digest", {}, { http: "3", ca: ca_file })
+    let h2c = http.get("http://127.0.0.1:8080/proto-digest", {}, { http: "h2c" })
+    { h2: h2.trailers, h3: h3.trailers, h2c: h2c.status }
+}
+```
+- `request` has `method`, `path`, `route_path`, `host`, `protocol`, `scheme`, `query`,
+  `query_string`, `params`, `headers`, `cookies`, `body`, `json`, `form`, `files`, `ip`, `id`.
+  Prefer patterns in the route line to reading `request` by hand: a route whose
   pattern does not match lets the next route try.
 - `reply 401 "Log in"` ends the request from anywhere, a helper too.
 - Sessions: `set_session({ user })`, `session().user`, `end_session()`. Cookies:

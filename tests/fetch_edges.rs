@@ -87,8 +87,8 @@ fn options_are_checked() {
     assert!(opt("{ timeout: 0 }").contains("`timeout` is seconds, more than 0 and up to 300, got 0"));
     assert!(opt("{ timeout: 301.5 }").contains("got 301.5"));
     // `save` and `max_bytes` since FEEDBACK85.md, Q-1342 (branch feedback82-85); not http.stream's.
-    assert!(opt("{ retries: 1 }").contains("unknown option `retries` (the options are redirects, public_only, cache, timeout, ca, cert, key, save, max_bytes)"));
-    assert!(fails(&format!("http.stream({}, (x) => x, {{ retries: 1 }})", u)).contains("(the options are method, body, headers, redirects, public_only, cache, timeout, ca, cert, key)"));
+    assert!(opt("{ retries: 1 }").contains("unknown option `retries` (the options are redirects, public_only, cache, timeout, ca, cert, key, save, max_bytes, http)"));
+    assert!(fails(&format!("http.stream({}, (x) => x, {{ retries: 1 }})", u)).contains("(the options are method, body, headers, redirects, public_only, cache, timeout, ca, cert, key, http)"));
     assert!(fails(&format!("http.post({}, null, {{}}, {{ cache: 5 }})", u)).contains("`cache` keeps the answers of GET requests, not POST"));
     assert!(fails("http.get(5)").contains("`http.get` expects a URL string, got int"));
     assert!(fails(&format!("http.get({}, 5)", u)).contains("expects headers as a map, got int"));

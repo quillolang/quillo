@@ -1,6 +1,6 @@
 [package]
 name = "quillo"
-version = "0.8.14"
+version = "0.8.15"
 edition = "2021"
 # The oldest Rust the locked dependencies build with (Cranelift's); scripts/doctor.sh checks it.
 rust-version = "1.94"
@@ -62,6 +62,10 @@ pulldown-cmark = { version = "0.13", default-features = false, features = ["html
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
 tokio-postgres-rustls = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+h2 = "0.4"
+http = "1"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 webpki-roots = "0.26"
 # `sslrootcert=system` for PostgreSQL: the operating system's CAs (src/pg.rs).
 rustls-native-certs = "0.8"
@@ -80,13 +84,14 @@ cranelift-module = { version = "=0.134.4", optional = true }
 cranelift-native = { version = "=0.134.4", optional = true }
 # Channels and media to pages over WebTransport (HTTP/3 datagrams and streams; see src/wt.rs).
 wtransport = { version = "0.7", optional = true, default-features = false, features = ["ring", "self-signed", "quinn"] }
+quinn = { version = "0.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
 # `quillo app`: the program in a native window (see src/desktop.rs).
 wry = { version = "0.57", optional = true, features = ["devtools"] }
 tao = { version = "0.37", optional = true }
 
 [dev-dependencies]
-# Certificates for the tests of TLS to databases (tests/postgres.rs, tests/mysql.rs).
-rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 
 # The macOS menu bar, without which copy and paste do not work in the window.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -100,7 +105,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(coverage)"
 [features]
 default = ["mysql", "jit", "realtime"]
 # Channels and media over WebTransport (src/wt.rs); without it pages use a WebSocket.
-realtime = ["dep:wtransport"]
+realtime = ["dep:wtransport", "dep:quinn", "dep:h3", "dep:h3-quinn"]
 # Numeric functions compiled to machine code (src/jit.rs).
 jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
 app = ["dep:wry", "dep:tao", "dep:muda"]

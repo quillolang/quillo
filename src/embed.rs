@@ -346,7 +346,7 @@ fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, reply: &mut
         Answer::Streamed { .. } => reply.end(),
         // A long poll, a stream of events, a file sent from disk: it writes to a socket as it
         // would a client's, and what it writes is read back here.
-        Answer::Detach(f) => {
+        Answer::Detach(f) | Answer::DetachTls { plain: f, .. } => {
             let Ok((ours, theirs)) = pair() else {
                 send_whole(reply, &crate::server::plain_response(500, "no pipe for the answer\n"));
                 return;
@@ -368,7 +368,7 @@ fn answer_now_with(inner: &Arc<Inner>, req: HttpRequest, stream: Option<Pipe>) -
     match got {
         Answer::Respond(resp) | Answer::Head(resp, _) => resp,
         Answer::Streamed { .. } => crate::server::plain_response(200, ""),
-        Answer::Detach(f) => match stream {
+        Answer::Detach(f) | Answer::DetachTls { plain: f, .. } => match stream {
             Some(s) => {
                 f(as_tcp(s), Vec::new());
                 HttpResponse { status: 101, headers: Vec::new(), body: Vec::new() }

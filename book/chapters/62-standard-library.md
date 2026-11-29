@@ -1923,7 +1923,7 @@ Sent `acme`, the form makes `data/acme.db` (with `migrations/`'s tables) and goe
 ## HTTP client
 
 ```quillo
-let r = http.get("https://api.example.com/users/1")        // { status, ok, headers, body, json }
+let r = http.get("https://api.example.com/users/1")        // { status, ok, headers, trailers, cookies, body, json }
 http.post(url, { name: "Ada" })                            // maps and lists are sent as JSON
 http.request("PUT", url, body, { authorization: `Bearer ${token}` })
 ```
@@ -1936,10 +1936,11 @@ options)`. A method is an HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), 
 upper case; another (a space, a line break, an empty one) is an error value before anything
 is sent, `http.stream`'s `method` too (`http: not an HTTP method: "GET\r\nX: y"`)
 *(since 0.8.7: a line break in it rewrote the request)*. The
-answer is `{ status, ok, headers, body, json, cookies }`: `ok` for a 2xx,
+answer is `{ status, ok, headers, trailers, cookies, body, json }`: `ok` for a 2xx,
 header names in lower case, a header sent more than once joined with `, ` (two `Link`s are
 one `</x>; rel=a, </y>; rel=b`), `set-cookie`'s lines joined by a line break, as they
-cannot be by a comma, and also given one by one in `cookies`, a list; `body` as text
+cannot be by a comma, and also given one by one in `cookies`, a list; `trailers` holds
+any HTTP/2 or HTTP/3 trailing headers (an empty map on HTTP/1.1); `body` as text
 (bytes that are not UTF-8 replaced), `json` the body parsed, or `null`. A body longer than
 64 MiB is an error value that says to read it with `http.stream` (or write it to a file
 with `save:`, below) *(since 0.7: it was cut
@@ -1998,7 +1999,7 @@ http.get(url, {}, { timeout: 5 })                   // an error value after 5 se
   among the hosts quillo.policy allows: api.stripe.com, *.mapbox.com`.
 - `cache: seconds` (a GET's, up to a day) keeps a successful answer and gives it again to
   the same call, the same method, URL, headers, body and every option (`ca`, `cert`, `key`,
-  `timeout`, `redirects`, `public_only`, `cache`), from any request, until then: a call with
+  `timeout`, `redirects`, `public_only`, `cache`, `http`), from any request, until then: a call with
   another client certificate, or none, is asked again *(since 0.8.7: one certificate's answer
   went to calls with another)*. Calls
   to a site that limits how often it is asked, or that charges for each, then go out once
@@ -2021,6 +2022,32 @@ http.get(url, {}, { timeout: 5 })                   // an error value after 5 se
 ```quillo
 http.get("https://ledger.internal/balance", {}, { ca: "certs/internal-ca.pem" })
 http.post("https://api.bank.example/payments", order, {}, { cert: "certs/client.pem", key: "certs/client.key" })
+http.get("https://api.example.com/status", {}, { http: "3" })   // HTTP/3 over QUIC
+```
+
+- `http`: selects the HTTP version (`"auto"`, `"1"`, `"2"`, `"h2c"` or `"3"`). By default (`"auto"`), `https://` calls negotiate HTTP/2 (`h2` ALPN) and fall back to HTTP/1.1 cleanly, while `http://` calls use HTTP/1.1 unless `"2"` or `"h2c"` (HTTP/2 prior knowledge) is passed. `"3"` / `"h3"` connects over HTTP/3 (QUIC/UDP).
+
+```quillo
+// Pick a wire protocol explicitly and read trailing headers from HTTP/2 or HTTP/3:
+fn fetch_all_protocols(ca_file: str, grpc_frame: str) with http {
+    let h1  = http.get("https://localhost:8443/digest", {}, { http: "1", ca: ca_file })
+    let h2  = http.get("https://localhost:8443/digest", {}, { http: "2", ca: ca_file })
+    let h3  = http.get("https://localhost:8443/digest", {}, { http: "3", ca: ca_file })
+    let h2c = http.get("http://127.0.0.1:8080/digest", {}, { http: "h2c" })
+
+    let chunks = []
+    let h3_s = http.stream("https://localhost:8443/stream-digest", (line) => {
+        chunks = chunks + [line]
+    }, { http: "3", ca: ca_file })
+
+    // gRPC over HTTP/2 cleartext (h2c) with trailing grpc-status:
+    let grpc = http.post("http://127.0.0.1:50051/pkg.Service/Method", grpc_frame, {
+        "content-type": "application/grpc",
+        te: "trailers",
+    }, { http: "h2c" })
+
+    { h1: h1.status, h2_tr: h2.trailers, h3_tr: h3.trailers, h2c_ok: h2c.ok, stream_end: h3_s.trailers["x-stream-end"], chunks, grpc_status: grpc.trailers["grpc-status"] }
+}
 ```
 
 - `save: path` *(since 0.8.11)* writes the answer's body to a file as it arrives, for a

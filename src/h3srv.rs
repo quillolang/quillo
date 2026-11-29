@@ -1,0 +1,883 @@
+//! Native HTTP/3 server (QUIC + QPACK via `quinn`, `h3`, `h3-quinn`).
+
+#[cfg(feature = "realtime")]
+mod imp {
+    use crate::h2srv::{run_direct, server_config_with_alpn, to_trailer_map, DirectResult, OutMsg};
+    use crate::server::App;
+    use bytes::{Buf, Bytes};
+    use h3::error::Code;
+    use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::Arc;
+    use std::task::{ready, Context, Poll};
+    use tokio_rustls::rustls;
+
+    thread_local! {
+        static H3_CORK: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct H3CorkGuard(bool);
+    impl H3CorkGuard {
+        fn enter() -> Self {
+            let prev = H3_CORK.with(|c| c.replace(true));
+            Self(prev)
+        }
+    }
+    impl Drop for H3CorkGuard {
+        fn drop(&mut self) {
+            H3_CORK.with(|c| c.set(self.0));
+        }
+    }
+
+    type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+    /// Lightweight `h3::quic::Connection` over `quinn::Connection` that avoids `ReusableBoxFuture`
+    /// allocations per stream and coalesces `HEADERS + DATA + FIN` into a single `quinn` write.
+    struct FastH3Conn {
+        conn: quinn::Connection,
+        accept_bi: Option<BoxFut<Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError>>>,
+        accept_uni: Option<BoxFut<Result<quinn::RecvStream, quinn::ConnectionError>>>,
+        open_bi: Option<BoxFut<Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError>>>,
+        open_uni: Option<BoxFut<Result<quinn::SendStream, quinn::ConnectionError>>>,
+    }
+
+    impl FastH3Conn {
+        fn new(conn: quinn::Connection) -> Self {
+            Self {
+                conn,
+                accept_bi: None,
+                accept_uni: None,
+                open_bi: None,
+                open_uni: None,
+            }
+        }
+    }
+
+    struct FastOpenStreams {
+        conn: quinn::Connection,
+        open_bi: Option<BoxFut<Result<(quinn::SendStream, quinn::RecvStream), quinn::ConnectionError>>>,
+        open_uni: Option<BoxFut<Result<quinn::SendStream, quinn::ConnectionError>>>,
+    }
+
+    impl Clone for FastOpenStreams {
+        fn clone(&self) -> Self {
+            Self {
+                conn: self.conn.clone(),
+                open_bi: None,
+                open_uni: None,
+            }
+        }
+    }
+
+    struct FastRecvStream {
+        stream: quinn::RecvStream,
+    }
+
+    struct FastSendStream<B: Buf> {
+        stream: quinn::SendStream,
+        writing: Option<WriteBuf<B>>,
+        small: [u8; 512],
+        small_len: usize,
+        buf: Vec<u8>,
+        pos: usize,
+    }
+
+    impl<B: Buf> FastSendStream<B> {
+        fn new(stream: quinn::SendStream) -> Self {
+            Self {
+                stream,
+                writing: None,
+                small: [0u8; 512],
+                small_len: 0,
+                buf: Vec::new(),
+                pos: 0,
+            }
+        }
+
+        fn push_slice(&mut self, s: &[u8]) {
+            if self.buf.is_empty() && self.small_len + s.len() <= self.small.len() {
+                self.small[self.small_len..self.small_len + s.len()].copy_from_slice(s);
+                self.small_len += s.len();
+                return;
+            }
+            if self.small_len > 0 {
+                self.buf.reserve(self.small_len + s.len());
+                self.buf.extend_from_slice(&self.small[..self.small_len]);
+                self.small_len = 0;
+            }
+            self.buf.extend_from_slice(s);
+        }
+
+        fn drain_writing(&mut self) {
+            if let Some(mut wb) = self.writing.take() {
+                while wb.has_remaining() {
+                    let s = wb.chunk();
+                    let n = s.len();
+                    self.push_slice(s);
+                    wb.advance(n);
+                }
+            }
+        }
+
+        fn poll_flush_buf(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            if self.buf.is_empty() && self.small_len > 0 {
+                while self.pos < self.small_len {
+                    let n = ready!(Pin::new(&mut self.stream).poll_write(cx, &self.small[self.pos..self.small_len]))
+                        .map_err(conv_write_err)?;
+                    self.pos += n;
+                }
+                self.small_len = 0;
+                self.pos = 0;
+                return Poll::Ready(Ok(()));
+            }
+            while self.pos < self.buf.len() {
+                let n = ready!(Pin::new(&mut self.stream).poll_write(cx, &self.buf[self.pos..]))
+                    .map_err(conv_write_err)?;
+                self.pos += n;
+            }
+            if !self.buf.is_empty() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct FastBidiStream<B: Buf> {
+        send: FastSendStream<B>,
+        recv: FastRecvStream,
+    }
+
+    fn conv_conn_err(e: quinn::ConnectionError) -> ConnectionErrorIncoming {
+        match e {
+            quinn::ConnectionError::ApplicationClosed(c) => ConnectionErrorIncoming::ApplicationClose {
+                error_code: c.error_code.into(),
+            },
+            quinn::ConnectionError::TimedOut => ConnectionErrorIncoming::Timeout,
+            other => ConnectionErrorIncoming::Undefined(Arc::new(other)),
+        }
+    }
+
+    fn conv_read_err(e: quinn::ReadError) -> StreamErrorIncoming {
+        match e {
+            quinn::ReadError::Reset(v) => StreamErrorIncoming::StreamTerminated {
+                error_code: v.into_inner(),
+            },
+            quinn::ReadError::ConnectionLost(c) => StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: conv_conn_err(c),
+            },
+            other => StreamErrorIncoming::Unknown(Box::new(other)),
+        }
+    }
+
+    fn conv_write_err(e: quinn::WriteError) -> StreamErrorIncoming {
+        match e {
+            quinn::WriteError::Stopped(v) => StreamErrorIncoming::StreamTerminated {
+                error_code: v.into_inner(),
+            },
+            quinn::WriteError::ConnectionLost(c) => StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: conv_conn_err(c),
+            },
+            other => StreamErrorIncoming::Unknown(Box::new(other)),
+        }
+    }
+
+    impl<B: Buf> quic::OpenStreams<B> for FastH3Conn {
+        type BidiStream = FastBidiStream<B>;
+        type SendStream = FastSendStream<B>;
+
+        fn poll_open_bidi(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+            let fut = self.open_bi.get_or_insert_with(|| {
+                let c = self.conn.clone();
+                Box::pin(async move { c.open_bi().await })
+            });
+            let res = ready!(fut.as_mut().poll(cx));
+            self.open_bi = None;
+            let (send, recv) = res.map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: conv_conn_err(e),
+            })?;
+            Poll::Ready(Ok(FastBidiStream {
+                send: FastSendStream::new(send),
+                recv: FastRecvStream { stream: recv },
+            }))
+        }
+
+        fn poll_open_send(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
+            let fut = self.open_uni.get_or_insert_with(|| {
+                let c = self.conn.clone();
+                Box::pin(async move { c.open_uni().await })
+            });
+            let res = ready!(fut.as_mut().poll(cx));
+            self.open_uni = None;
+            let send = res.map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: conv_conn_err(e),
+            })?;
+            Poll::Ready(Ok(FastSendStream::new(send)))
+        }
+
+        fn close(&mut self, code: Code, reason: &[u8]) {
+            self.conn.close(quinn::VarInt::from_u64(code.value()).unwrap_or(quinn::VarInt::MAX), reason);
+        }
+    }
+
+    impl<B: Buf> quic::OpenStreams<B> for FastOpenStreams {
+        type BidiStream = FastBidiStream<B>;
+        type SendStream = FastSendStream<B>;
+
+        fn poll_open_bidi(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+            let fut = self.open_bi.get_or_insert_with(|| {
+                let c = self.conn.clone();
+                Box::pin(async move { c.open_bi().await })
+            });
+            let res = ready!(fut.as_mut().poll(cx));
+            self.open_bi = None;
+            let (send, recv) = res.map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: conv_conn_err(e),
+            })?;
+            Poll::Ready(Ok(FastBidiStream {
+                send: FastSendStream::new(send),
+                recv: FastRecvStream { stream: recv },
+            }))
+        }
+
+        fn poll_open_send(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
+            let fut = self.open_uni.get_or_insert_with(|| {
+                let c = self.conn.clone();
+                Box::pin(async move { c.open_uni().await })
+            });
+            let res = ready!(fut.as_mut().poll(cx));
+            self.open_uni = None;
+            let send = res.map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: conv_conn_err(e),
+            })?;
+            Poll::Ready(Ok(FastSendStream::new(send)))
+        }
+
+        fn close(&mut self, code: Code, reason: &[u8]) {
+            self.conn.close(quinn::VarInt::from_u64(code.value()).unwrap_or(quinn::VarInt::MAX), reason);
+        }
+    }
+
+    impl<B: Buf> quic::Connection<B> for FastH3Conn {
+        type RecvStream = FastRecvStream;
+        type OpenStreams = FastOpenStreams;
+
+        fn poll_accept_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
+            let fut = self.accept_uni.get_or_insert_with(|| {
+                let c = self.conn.clone();
+                Box::pin(async move { c.accept_uni().await })
+            });
+            let res = ready!(fut.as_mut().poll(cx));
+            self.accept_uni = None;
+            let recv = res.map_err(conv_conn_err)?;
+            Poll::Ready(Ok(FastRecvStream { stream: recv }))
+        }
+
+        fn poll_accept_bidi(&mut self, cx: &mut Context<'_>) -> Poll<Result<Self::BidiStream, ConnectionErrorIncoming>> {
+            let fut = self.accept_bi.get_or_insert_with(|| {
+                let c = self.conn.clone();
+                Box::pin(async move { c.accept_bi().await })
+            });
+            let res = ready!(fut.as_mut().poll(cx));
+            self.accept_bi = None;
+            let (send, recv) = res.map_err(conv_conn_err)?;
+            Poll::Ready(Ok(FastBidiStream {
+                send: FastSendStream::new(send),
+                recv: FastRecvStream { stream: recv },
+            }))
+        }
+
+        fn opener(&self) -> Self::OpenStreams {
+            FastOpenStreams {
+                conn: self.conn.clone(),
+                open_bi: None,
+                open_uni: None,
+            }
+        }
+    }
+
+    impl quic::RecvStream for FastRecvStream {
+        type Buf = Bytes;
+
+        fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+            let mut scratch = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+            let mut rb = tokio::io::ReadBuf::uninit(&mut scratch);
+            ready!(self.stream.poll_read_buf(cx, &mut rb)).map_err(conv_read_err)?;
+            let n = rb.filled().len();
+            if n == 0 {
+                Poll::Ready(Ok(None))
+            } else {
+                Poll::Ready(Ok(Some(Bytes::copy_from_slice(rb.filled()))))
+            }
+        }
+
+        fn stop_sending(&mut self, error_code: u64) {
+            let _ = self.stream.stop(quinn::VarInt::from_u64(error_code).unwrap_or(quinn::VarInt::MAX));
+        }
+
+        fn recv_id(&self) -> StreamId {
+            let num: u64 = self.stream.id().into();
+            num.try_into().expect("invalid stream id")
+        }
+    }
+
+    impl<B: Buf> quic::SendStream<B> for FastSendStream<B> {
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            self.drain_writing();
+            if H3_CORK.with(|c| c.get()) && self.buf.len() < 32 * 1024 {
+                return Poll::Ready(Ok(()));
+            }
+            self.poll_flush_buf(cx)
+        }
+
+        fn send_data<T: Into<WriteBuf<B>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
+            if self.writing.is_some() {
+                return Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                    connection_error: quic::ConnectionErrorIncoming::Undefined(Arc::new(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "send_data called before ready",
+                    ))),
+                });
+            }
+            self.writing = Some(data.into());
+            Ok(())
+        }
+
+        fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            self.drain_writing();
+            ready!(self.poll_flush_buf(cx))?;
+            Poll::Ready(
+                self.stream
+                    .finish()
+                    .map_err(|e| StreamErrorIncoming::Unknown(Box::new(e))),
+            )
+        }
+
+        fn reset(&mut self, reset_code: u64) {
+            let _ = self.stream.reset(quinn::VarInt::from_u64(reset_code).unwrap_or(quinn::VarInt::MAX));
+        }
+
+        fn send_id(&self) -> StreamId {
+            let num: u64 = self.stream.id().into();
+            num.try_into().expect("invalid stream id")
+        }
+    }
+
+    impl<B: Buf> quic::SendStreamUnframed<B> for FastSendStream<B> {
+        fn poll_send<D: Buf>(&mut self, cx: &mut Context<'_>, buf: &mut D) -> Poll<Result<usize, StreamErrorIncoming>> {
+            let n = ready!(Pin::new(&mut self.stream).poll_write(cx, buf.chunk())).map_err(conv_write_err)?;
+            buf.advance(n);
+            Poll::Ready(Ok(n))
+        }
+    }
+
+    impl<B: Buf> quic::BidiStream<B> for FastBidiStream<B> {
+        type SendStream = FastSendStream<B>;
+        type RecvStream = FastRecvStream;
+
+        fn split(self) -> (Self::SendStream, Self::RecvStream) {
+            (self.send, self.recv)
+        }
+    }
+
+    impl<B: Buf> quic::RecvStream for FastBidiStream<B> {
+        type Buf = Bytes;
+
+        fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+            self.recv.poll_data(cx)
+        }
+
+        fn stop_sending(&mut self, error_code: u64) {
+            self.recv.stop_sending(error_code);
+        }
+
+        fn recv_id(&self) -> StreamId {
+            self.recv.recv_id()
+        }
+    }
+
+    impl<B: Buf> quic::SendStream<B> for FastBidiStream<B> {
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            self.send.poll_ready(cx)
+        }
+
+        fn send_data<T: Into<WriteBuf<B>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
+            self.send.send_data(data)
+        }
+
+        fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            self.send.poll_finish(cx)
+        }
+
+        fn reset(&mut self, reset_code: u64) {
+            self.send.reset(reset_code);
+        }
+
+        fn send_id(&self) -> StreamId {
+            self.send.send_id()
+        }
+    }
+
+    impl<B: Buf> quic::SendStreamUnframed<B> for FastBidiStream<B> {
+        fn poll_send<D: Buf>(&mut self, cx: &mut Context<'_>, buf: &mut D) -> Poll<Result<usize, StreamErrorIncoming>> {
+            self.send.poll_send(cx, buf)
+        }
+    }
+
+    static H3_PORT: AtomicU16 = AtomicU16::new(0);
+
+    pub(crate) fn port() -> u16 {
+        H3_PORT.load(Ordering::Relaxed)
+    }
+
+    /// Starts the HTTP/3 QUIC listener on `addr` using `cert_key` (ALPN `h3`).
+    pub(crate) fn start(
+        addr: SocketAddr,
+        cert_key: &Arc<rustls::sign::CertifiedKey>,
+        apps: Vec<Arc<App>>,
+    ) -> Result<u16, String> {
+        if apps.is_empty() {
+            return Err("HTTP/3: no app instances".into());
+        }
+        let tls = server_config_with_alpn(cert_key, &[b"h3"])?;
+        let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+            .map_err(|e| format!("HTTP/3 TLS setup failed: {}", e))?;
+        let mut srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+        let mut transport = quinn::TransportConfig::default();
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+        transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into().unwrap()));
+        transport.max_concurrent_bidi_streams(1024u32.into());
+        transport.max_concurrent_uni_streams(64u32.into());
+        transport.stream_receive_window((512 * 1024u32).into());
+        transport.receive_window((4 * 1024 * 1024u32).into());
+        transport.send_window(4 * 1024 * 1024);
+        transport.initial_rtt(std::time::Duration::from_millis(2));
+        transport.mtu_discovery_config(None);
+        transport.send_fairness(false);
+        let mut cc = quinn::congestion::CubicConfig::default();
+        cc.initial_window(256 * 1024);
+        transport.congestion_controller_factory(Arc::new(cc));
+        srv_cfg.transport_config(Arc::new(transport));
+
+        let apps = Arc::new(apps);
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<u16, String>>(1);
+        std::thread::Builder::new()
+            .name("quillo-h3-io".into())
+            .spawn(move || {
+                let h3_rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("quillo-h3-w")
+                    .enable_all()
+                    .build()
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(format!("HTTP/3 runtime failed: {}", e)));
+                        return;
+                    }
+                };
+                h3_rt.block_on(async move {
+                    let udp_sock = match std::net::UdpSocket::bind(addr) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(format!("cannot listen for HTTP/3 on UDP {}: {}", addr, e)));
+                            return;
+                        }
+                    };
+                    #[cfg(unix)]
+                    {
+                        use std::os::fd::AsRawFd;
+                        let size: libc::c_int = 4 << 20;
+                        for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+                            for want in [size, size / 2, size / 4] {
+                                let ok = unsafe {
+                                    libc::setsockopt(
+                                        udp_sock.as_raw_fd(),
+                                        libc::SOL_SOCKET,
+                                        opt,
+                                        &want as *const libc::c_int as *const libc::c_void,
+                                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                                    )
+                                };
+                                if ok == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let Some(runtime) = quinn::default_runtime() else {
+                        let _ = init_tx.send(Err("HTTP/3: no async runtime".to_string()));
+                        return;
+                    };
+                    let endpoint = match quinn::Endpoint::new(Default::default(), Some(srv_cfg), udp_sock, runtime) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(format!("cannot listen for HTTP/3 on UDP {}: {}", addr, e)));
+                            return;
+                        }
+                    };
+                    let bound_port = endpoint.local_addr().map_or(addr.port(), |a| a.port());
+                    H3_PORT.store(bound_port, Ordering::Relaxed);
+                    eprintln!("quillo: HTTP/3 (QUIC) on UDP port {}", bound_port);
+                    let _ = init_tx.send(Ok(bound_port));
+
+                    let stop = crate::httpd::stop_notice().notified();
+                    tokio::pin!(stop);
+                    loop {
+                        let incoming = tokio::select! {
+                            biased;
+                            _ = &mut stop => {
+                                endpoint.close(0u32.into(), b"shutting down");
+                                H3_PORT.store(0, Ordering::Relaxed);
+                                break;
+                            }
+                            inc = endpoint.accept() => inc,
+                        };
+                        let Some(incoming) = incoming else { break };
+                        let apps = apps.clone();
+                        tokio::spawn(async move {
+                            let Ok(Ok(conn)) = tokio::time::timeout(std::time::Duration::from_secs(10), incoming).await else { return };
+                            let peer_ip: Arc<str> = Arc::from(conn.remote_address().ip().to_string());
+                            let h3_conn = FastH3Conn::new(conn);
+                            let mut builder = h3::server::builder();
+                            builder.max_field_section_size(64 * 1024).send_grease(false);
+                            let Ok(mut server_conn) = builder.build(h3_conn).await else { return };
+                            let stop_conn = crate::httpd::stop_notice().notified();
+                            tokio::pin!(stop_conn);
+                            loop {
+                                let accepted = tokio::select! {
+                                    biased;
+                                    _ = &mut stop_conn => {
+                                        let _ = server_conn.shutdown(0).await;
+                                        break;
+                                    }
+                                    res = server_conn.accept() => res,
+                                };
+                                match accepted {
+                                    Ok(Some(resolver)) => {
+                                        let apps = apps.clone();
+                                        let peer_ip = peer_ip.clone();
+                                        tokio::spawn(async move {
+                                            let Ok((req, stream)) = resolver.resolve_request().await else { return };
+                                            handle_h3_stream(req, stream, apps, 0, peer_ip).await;
+                                        });
+                                    }
+                                    Ok(None) | Err(_) => break,
+                                }
+                            }
+                        });
+                    }
+                });
+            })
+            .map_err(|e| format!("cannot start HTTP/3 thread: {}", e))?;
+        init_rx.recv().unwrap_or_else(|_| Err("HTTP/3 listener failed to start".into()))
+    }
+
+    async fn handle_h3_stream<T>(
+        request: http::Request<()>,
+        mut stream: h3::server::RequestStream<T, Bytes>,
+        apps: Arc<Vec<Arc<App>>>,
+        start: usize,
+        peer_ip: Arc<str>,
+    ) where
+        T: h3::quic::BidiStream<Bytes> + Send + 'static,
+        T::RecvStream: Send,
+        T::SendStream: Send,
+    {
+        let (parts, _) = request.into_parts();
+        let max_body = apps[start % apps.len()].max_body;
+        let mut body = Vec::new();
+        let may_have_body = !matches!(parts.method, http::Method::GET | http::Method::HEAD)
+            || parts.headers.contains_key(http::header::CONTENT_LENGTH);
+        if may_have_body {
+            while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                let n = chunk.remaining();
+                if body.len().saturating_add(n) > max_body {
+                    let _ = send_simple(&mut stream, 413, "request body too large\n").await;
+                    return;
+                }
+                while chunk.has_remaining() {
+                    let slice = chunk.chunk();
+                    body.extend_from_slice(slice);
+                    let len = slice.len();
+                    chunk.advance(len);
+                }
+            }
+        }
+        let method = parts.method.as_str().to_string();
+        let url = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".into());
+        let mut hs = Vec::with_capacity(parts.headers.len() + 4);
+        let mut has_host = false;
+        for (k, v) in parts.headers.iter() {
+            let name = k.as_str().to_string();
+            if name == "host" {
+                has_host = true;
+            }
+            if let Ok(val) = v.to_str() {
+                hs.push((name, val.to_string()));
+            }
+        }
+        if !has_host {
+            if let Some(auth) = parts.uri.authority() {
+                hs.push(("host".into(), auth.as_str().to_string()));
+            }
+        }
+        let body = if body.is_empty() {
+            body
+        } else {
+            match crate::httpd::decode_gzip_body(&mut hs, body, max_body) {
+                Ok(b) => b,
+                Err((status, msg)) => {
+                    let _ = send_simple(&mut stream, status, &format!("{}\n", msg)).await;
+                    return;
+                }
+            }
+        };
+        let req = crate::httpd::finish_request(method, url, hs, body, &peer_ip, "HTTP/3.0", true);
+        let direct = run_direct(
+            &apps,
+            start,
+            req,
+            stream,
+            |mut stream, rx| {
+                tokio::spawn(async move {
+                    pump_h3_stream(&mut stream, rx).await;
+                });
+            },
+        )
+        .await;
+        if let Some(DirectResult::Complete {
+            mut stream,
+            msg: OutMsg::Complete { status, headers, body, trailers },
+        }) = direct
+        {
+            let Some(h3_resp) = build_h3_response(status, headers) else {
+                let _ = send_simple(&mut stream, 500, "invalid headers\n").await;
+                return;
+            };
+            let use_cork = body.len() < 16 * 1024;
+            if use_cork {
+                let _ = tokio::task::unconstrained(async {
+                    let _cork = H3CorkGuard::enter();
+                    if stream.send_response(h3_resp).await.is_err() {
+                        return;
+                    }
+                    if !body.is_empty() && stream.send_data(body).await.is_err() {
+                        return;
+                    }
+                    if !trailers.is_empty() && stream.send_trailers(to_trailer_map(trailers)).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.finish().await;
+                })
+                .await;
+            } else {
+                if stream.send_response(h3_resp).await.is_err() {
+                    return;
+                }
+                if !body.is_empty() && stream.send_data(body).await.is_err() {
+                    return;
+                }
+                if !trailers.is_empty() && stream.send_trailers(to_trailer_map(trailers)).await.is_err() {
+                    return;
+                }
+                let _ = stream.finish().await;
+            }
+        }
+    }
+
+    fn build_h3_response(status: u16, headers: Vec<(String, String)>) -> Option<http::Response<()>> {
+        let code = http::StatusCode::from_u16(status).ok()?;
+        let mut resp = http::Response::new(());
+        *resp.status_mut() = code;
+        let map = resp.headers_mut();
+        map.reserve(headers.len());
+        for (k, v) in headers {
+            let name = http::HeaderName::from_lowercase(k.as_bytes()).ok()?;
+            let val = http::HeaderValue::from_maybe_shared(Bytes::from(v)).ok()?;
+            map.insert(name, val);
+        }
+        Some(resp)
+    }
+
+    async fn pump_h3_stream<T>(
+        stream: &mut h3::server::RequestStream<T, Bytes>,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<OutMsg>,
+    ) where
+        T: h3::quic::BidiStream<Bytes> + Send + 'static,
+        T::RecvStream: Send,
+        T::SendStream: Send,
+    {
+        match rx.recv().await {
+            Some(OutMsg::Complete { status, headers, body, trailers }) => {
+                let Some(h3_resp) = build_h3_response(status, headers) else {
+                    let _ = send_simple(stream, 500, "invalid headers\n").await;
+                    return;
+                };
+                if stream.send_response(h3_resp).await.is_err() {
+                    return;
+                }
+                if !body.is_empty() && stream.send_data(body).await.is_err() {
+                    return;
+                }
+                if !trailers.is_empty() {
+                    let _ = stream.send_trailers(to_trailer_map(trailers)).await;
+                }
+                let _ = stream.finish().await;
+            }
+            Some(OutMsg::Head { status, headers, end }) => {
+                let Some(h3_resp) = build_h3_response(status, headers) else {
+                    let _ = send_simple(stream, 500, "invalid headers\n").await;
+                    return;
+                };
+                if end {
+                    let _ = tokio::task::unconstrained(async move {
+                        if stream.send_response(h3_resp).await.is_ok() {
+                            let _ = stream.finish().await;
+                        }
+                    })
+                    .await;
+                    return;
+                }
+                let mut queued_buf: Vec<u8> = Vec::new();
+                let mut queued_trailers: Option<Vec<(String, String)>> = None;
+                let mut queued_done = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(OutMsg::Data(more)) => {
+                            if !more.is_empty() {
+                                queued_buf.extend_from_slice(&more);
+                            }
+                        }
+                        Ok(OutMsg::Trailers(ts)) => {
+                            queued_trailers = Some(ts);
+                            queued_done = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                            queued_done = true;
+                            break;
+                        }
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    }
+                }
+                if queued_done {
+                    let _ = tokio::task::unconstrained(async move {
+                        let _cork = H3CorkGuard::enter();
+                        if stream.send_response(h3_resp).await.is_err() {
+                            return;
+                        }
+                        if !queued_buf.is_empty() && stream.send_data(Bytes::from(queued_buf)).await.is_err() {
+                            return;
+                        }
+                        if let Some(ts) = queued_trailers {
+                            let _ = stream.send_trailers(to_trailer_map(ts)).await;
+                        }
+                        let _ = stream.finish().await;
+                    })
+                    .await;
+                    return;
+                }
+                if tokio::task::unconstrained(stream.send_response(h3_resp)).await.is_err() {
+                    return;
+                }
+                if !queued_buf.is_empty() && tokio::task::unconstrained(stream.send_data(Bytes::from(queued_buf))).await.is_err() {
+                    return;
+                }
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        OutMsg::Data(bytes) => {
+                            let mut buf: Vec<u8> = if bytes.is_empty() { Vec::new() } else { bytes.to_vec() };
+                            let mut pending_trailers = None;
+                            let mut disconnected = false;
+                            while buf.len() < 64 * 1024 {
+                                match rx.try_recv() {
+                                    Ok(OutMsg::Data(more)) => {
+                                        if !more.is_empty() {
+                                            buf.extend_from_slice(&more);
+                                        }
+                                    }
+                                    Ok(OutMsg::Trailers(ts)) => {
+                                        pending_trailers = Some(ts);
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                                }
+                            }
+                            if !buf.is_empty() && tokio::task::unconstrained(stream.send_data(Bytes::from(buf))).await.is_err() {
+                                return;
+                            }
+                            if let Some(ts) = pending_trailers {
+                                let _ = tokio::task::unconstrained(async {
+                                    let _ = stream.send_trailers(to_trailer_map(ts)).await;
+                                    let _ = stream.finish().await;
+                                })
+                                .await;
+                                return;
+                            }
+                            if disconnected {
+                                break;
+                            }
+                        }
+                        OutMsg::Trailers(ts) => {
+                            let _ = tokio::task::unconstrained(async {
+                                let _ = stream.send_trailers(to_trailer_map(ts)).await;
+                                let _ = stream.finish().await;
+                            })
+                            .await;
+                            return;
+                        }
+                        OutMsg::Head { .. } | OutMsg::Complete { .. } => {}
+                    }
+                }
+                let _ = tokio::task::unconstrained(stream.finish()).await;
+            }
+            _ => {
+                let _ = send_simple(stream, 500, "internal error\n").await;
+            }
+        }
+    }
+
+    async fn send_simple<T>(
+        stream: &mut h3::server::RequestStream<T, Bytes>,
+        status: u16,
+        body: &str,
+    ) -> Result<(), h3::error::StreamError>
+    where
+        T: h3::quic::BidiStream<Bytes>,
+    {
+        let resp = http::Response::builder()
+            .status(status)
+            .header("content-type", "text/plain; charset=utf-8")
+            .header("content-length", body.len().to_string())
+            .body(())
+            .unwrap();
+        stream.send_response(resp).await?;
+        if !body.is_empty() {
+            stream.send_data(Bytes::copy_from_slice(body.as_bytes())).await?;
+        }
+        stream.finish().await
+    }
+}
+
+#[cfg(feature = "realtime")]
+pub(crate) use imp::{port, start};
+
+#[cfg(not(feature = "realtime"))]
+pub(crate) fn port() -> u16 {
+    0
+}

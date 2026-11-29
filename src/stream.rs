@@ -51,6 +51,9 @@ pub trait Sink {
         crate::httpd::write_stream_head(&mut head, resp, chunked);
         self.write(&head)
     }
+
+    /// Queues or writes HTTP/2 / HTTP/3 trailers at the end of a stream.
+    fn trailers(&mut self, _t: &[(String, String)]) {}
 }
 
 /// The stream a function is sending on.
@@ -156,6 +159,15 @@ fn response(args: &[Value], name: &str, events: bool, line: u32) -> R {
         }
         None | Some(Value::Nil) => {}
         Some(other) => return fail(line, format!("`{}`'s headers are a map, got {}", name, other.type_name())),
+    }
+    match opts.get("trailers") {
+        Some(Value::Map(tm)) => {
+            for (tk, tv) in crate::builtins::trailer_headers(tm, name, line)? {
+                headers.push((format!("{}{}", crate::server::TRAILER_PREFIX, tk), tv));
+            }
+        }
+        None | Some(Value::Nil) => {}
+        Some(other) => return fail(line, format!("`{}`'s trailers are a map, got {}", name, other.type_name())),
     }
     Ok(Value::Response(Arc::new(Response { status, headers, body: Body::Stream { f, events } })))
 }
@@ -270,11 +282,24 @@ fn send(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         return fail(line, "`send` works while a `stream` or `events` answer is being sent");
     };
     if let Some(Value::Map(m)) = args.get(1) {
-        if let Some(k) = m.keys().find(|k| !["event", "id", "retry"].contains(&&***k)) {
-            return fail(line, format!("`send`: unknown option `{}` (an event takes event, id and retry)", k));
+        if let Some(k) = m.keys().find(|k| !["event", "id", "retry", "trailers"].contains(&&***k)) {
+            return fail(line, format!("`send`: unknown option `{}` (an event takes event, id, retry and trailers)", k));
         }
         if let Some(r) = m.get("retry").filter(|r| !matches!(r, Value::Nil | Value::Int(0..))) {
             return fail(line, format!("`send`: retry is milliseconds, a whole number, got {}", r.repr()));
+        }
+        if let Some(tv) = m.get("trailers") {
+            match tv {
+                Value::Nil => {}
+                Value::Map(tm) => {
+                    let ts = crate::builtins::trailer_headers(tm, "send", line)?;
+                    if !ts.is_empty() {
+                        // SAFETY: as below, `out.sink` outlives `send` while streaming.
+                        unsafe { (*out.sink.0).trailers(&ts) };
+                    }
+                }
+                other => return fail(line, format!("`send` trailers are a map, got {}", other.type_name())),
+            }
         }
     }
     if out.gone {

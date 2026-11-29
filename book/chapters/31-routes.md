@@ -125,7 +125,7 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   curl "localhost:8080/filter?tag=a&tag=b"       # a, b
   ```
 - **Request pattern:** matched against the `request` map. Its fields, and all of them:
-  `method`, `path`, `query`, `query_string` (the query as it came), `params`, `headers`,
+  `method`, `path`, `route_path`, `host`, `protocol` (`"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2.0"` or `"HTTP/3.0"`), `scheme` (`"http"` or `"https"`), `query`, `query_string` (the query as it came), `params`, `headers`,
   `cookies`, `body`, `json`, `form`, `files`, `ip`, `id`, and `client_cert` and `remote_user`
   where `--client-cert-header` or `--user-header` names a header (see [Who a proxy says the
   visitor is](#who-a-proxy-says-the-visitor-is)) *(since 0.8.9)*. The host is `request.headers.host`; the tenant and the locale
@@ -981,7 +981,7 @@ route GET /intranet {
   `` respond(200, v, { etag: `"${version}"` }) ``, and the log and the metrics count it as
   a 304. Header names are written in lower case, and a name or value with a control character (a line break) is
   a runtime error. `content-length`, `transfer-encoding`, `connection` and `date` are
-  the server's, whatever is given.
+  the server's, whatever is given. `trailers` in the map (`respond(200, body, { trailers: { "x-checksum": sum } })`) sends HTTP/2 and HTTP/3 trailing headers after the body (ignored on HTTP/1.1).
 - A page whose route, group middleware or server fn reads `request.headers`,
   `request.cookies` or `request.ip`, or passes `request` on, is `private`, whatever its
   status, and a translated page varies by `Accept-Language` and `Cookie`. Middleware that
@@ -1120,9 +1120,7 @@ server's code:
   function they call gets it as an argument. `session()`, `cookie(name)`, `tenant()`
   and `locale()` work in any function the request runs.
 - **A response header from a helper:** no; see [What a route returns](#what-a-route-returns).
-- **HTTPS, HTTP/2, HTTP/3 for pages:** the server speaks HTTP/1.1 over plain TCP
-  (keep-alive, pipelining, chunked bodies and `Expect: 100-continue` included), and
-  HTTP/1.0 as 1.0 frames it; a proxy in front terminates TLS. The option [`--tls-cert`](#options-of-quillo-run) is for WebTransport only (see [Channels](#channels)).
+- **HTTPS, HTTP/2, HTTP/3 for pages:** plain TCP speaks HTTP/1.1 (keep-alive, pipelining, chunked bodies, `Expect: 100-continue`), HTTP/1.0 as 1.0 frames it, and HTTP/2 prior knowledge (`h2c`). With [`--https`](#options-of-quillo-run) (and `--tls-cert` + `--tls-key`, or an auto-generated local cert under `--watch`), Quillo terminates TLS 1.2/1.3 directly, negotiates `h2` or `http/1.1` over ALPN, and starts an HTTP/3 QUIC listener on the same UDP port with `Alt-Svc` (unless `--no-http3` or WebTransport uses that UDP port; use `--http3` / `--h3-port` to run HTTP/3 on its own UDP port). You can also run Quillo behind a proxy (`limer`, Caddy, nginx).
 - **A WebSocket route of your own:** no. Upgrades are taken only on Quillo's own paths
   (live data, channels, [`--watch`](#options-of-quillo-run)); a route gets a plain request. Pages hear from the
   server through `live`, `events`/`listen`, or channels.
@@ -1491,10 +1489,32 @@ route POST /ask with http, env = events((send) => http.stream("https://api.examp
   id and its `retry`: `(data, name, id, retry)`, the id being the last one the stream
   gave, as a browser keeps it), each line of newline-delimited JSON, or each piece of
   text, and may stop it by returning `false`. Given `send`, what arrives goes straight
-  on. It gives `{ status, ok, headers, cookies }` once the answer has ended (with the
+  on. It gives `{ status, ok, headers, trailers, cookies }` once the answer has ended (with the
   `body` when it is not a success), or an error value when it could not be had (also
   when one event or line goes past 16 MiB without ending). The map also takes
-  `redirects`, `public_only`, `ca`, `cert` and `key` (see [HTTP client](#http-client)).
+  `redirects`, `public_only`, `ca`, `cert`, `key` and `http` (`"auto"`, `"1"`, `"2"`, `"h2c"` or `"3"`) (see [HTTP client](#http-client)).
+  In `stream(f, options)` and `events(f, options)`, you can pass `trailers` in `options` or inside `headers`, or pass `send(data, { trailers: { ... } })` during a `stream` to send HTTP/2 or HTTP/3 trailers at the end.
+
+```quillo
+// Serve HTTPS + HTTP/2 (ALPN) + HTTP/3 over QUIC (--https --tls-cert cert.pem --tls-key key.pem)
+// Plain TCP accepts HTTP/1.0, HTTP/1.1, and HTTP/2 prior knowledge (h2c).
+route GET /proto = { protocol: request.protocol, scheme: request.scheme }
+
+route GET /digest = respond(200, "payload\n", {
+    "content-type": "text/plain; charset=utf-8",
+    trailers: { "x-checksum": "sha256:9f86d0", "x-done": "yes" },
+})
+
+route GET /stream-digest = stream((send) => {
+    send("part 1\n")
+    send("part 2\n", { trailers: { "x-stream-end": "ok" } })
+})
+
+route GET /events-digest = events((send) => {
+    send({ step: 1 }, { event: "progress", id: "1" })
+    send({ step: 2 }, { event: "done", id: "2", trailers: { "x-stream-end": "ok" } })
+})
+```
 - In a page, `receive(url, f, { method, body, headers })` in a handler sends the
   request (a file from an input as `body` goes as it is) and calls `f` with what the
   answer streams, until it ends; `listen(url,

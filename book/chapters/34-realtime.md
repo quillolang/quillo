@@ -393,10 +393,15 @@ page at `localhost` took the WebSocket for good)*.
 ## In production
 
 - **Open the UDP port.** WebTransport uses the HTTP port's number over UDP (443 for 443),
-  or the one `quillo run main.qwe --wt-port 4433` gives. Firewalls and cloud security groups often open only TCP.
-- **A certificate.** The server makes one of its own, which browsers accept by its hash,
-  and a new one before each ends (browsers take such certificates for two weeks at
-  most). `quillo run main.qwe --tls-cert cert.pem --tls-key key.pem` gives it a real one.
+  or the one `quillo run main.qwe --wt-port 4433` gives. When serving `--https`, Quillo
+  also listens for HTTP/3 requests on UDP unless channels share that same port — pass
+  `--h3-port` (or `--wt-port`) to give HTTP/3 and WebTransport separate UDP ports, or
+  `--no-http3` to disable the HTTP/3 UDP listener. Firewalls and cloud security groups
+  often open only TCP.
+- **A certificate.** For WebTransport alone, the server makes one of its own, which browsers
+  accept by its hash, and a new one before each ends (browsers take such certificates for
+  two weeks at most). `quillo run main.qwe --tls-cert cert.pem --tls-key key.pem` gives
+  WebTransport, `--https`, and `--http3` a real one.
 - **Behind a proxy or a CDN** that passes HTTP only, open the UDP port to the server
   itself, or pages use the WebSocket through the proxy.
 - **One server's pages.** Broadcasts reach the pages connected to this server. Started with

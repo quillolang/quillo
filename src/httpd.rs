@@ -546,7 +546,7 @@ fn take_connections(listener: std::net::TcpListener, inboxes: Vec<Arc<Inbox>>, b
                 let n = inboxes.len();
                 let to = (0..n).map(|k| (turn + k) % n).find(|i| free(&busy[*i])).unwrap_or(turn % n);
                 turn = to + 1;
-                lock(&inboxes[to].conns).push((TcpStream::from_std(stream), peer));
+                lock(&inboxes[to].conns).push((TcpStream::from_std(stream), peer, false, None));
                 let _ = inboxes[to].waker.wake();
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
@@ -579,6 +579,20 @@ impl Hand {
     /// A connection, as a `TcpStream` (a local socket's descriptor is one too: reads, writes and
     /// shutting down are the same calls), and who it is from.
     pub fn give(&self, stream: std::net::TcpStream, peer: SocketAddr) {
+        self.give_conn(stream, peer, false, None);
+    }
+
+    /// Gives an HTTP/1.1 connection bridged from a TLS listener (`--https`).
+    pub fn give_https(&self, stream: std::net::TcpStream, peer: SocketAddr) {
+        self.give_conn(stream, peer, true, None);
+    }
+
+    /// Gives an HTTP/1.1 connection with its completed `rustls::ServerConnection` directly to `httpd`.
+    pub(crate) fn give_tls(&self, stream: std::net::TcpStream, tls: tokio_rustls::rustls::ServerConnection, peer: SocketAddr) {
+        self.give_conn(stream, peer, true, Some(tls));
+    }
+
+    fn give_conn(&self, stream: std::net::TcpStream, peer: SocketAddr, https: bool, tls: Option<tokio_rustls::rustls::ServerConnection>) {
         let _ = stream.set_nonblocking(true);
         let n = self.inboxes.len();
         let free = |b: &Busy| {
@@ -588,7 +602,7 @@ impl Hand {
         let turn = self.turn.load(SeqCst);
         let to = (0..n).map(|k| (turn + k) % n).find(|i| free(&self.busy[*i])).unwrap_or(turn % n);
         self.turn.store(to + 1, SeqCst);
-        lock(&self.inboxes[to].conns).push((TcpStream::from_std(stream), peer));
+        lock(&self.inboxes[to].conns).push((TcpStream::from_std(stream), peer, https, tls));
         let _ = self.inboxes[to].waker.wake();
     }
 
@@ -820,6 +834,12 @@ struct Conn {
     full: bool,
     /// A chunked body being received: what is decoded so far (see `dechunk`).
     chunked: Option<Dechunk>,
+    /// Bridged from a TLS listener (`--https`).
+    https: bool,
+    /// In-process TLS session when handled directly inside `httpd::Loop` (no Unix socketpair hop).
+    tls: Option<tokio_rustls::rustls::ServerConnection>,
+    /// Whether the connection's first bytes have been checked for HTTP/2 prior-knowledge preface.
+    h2_checked: bool,
 }
 
 /// Room in a connection's input past the head and the body, for chunk
@@ -839,10 +859,12 @@ const OUTPUT_HIGH: usize = 256 << 10;
 /// A connection given to a thread of its own, with the answers to write on
 /// it before anything else (written there, never on the event loop).
 pub(crate) type Detached = Box<dyn FnOnce(std::net::TcpStream, Vec<u8>) + Send>;
+pub(crate) type TlsDetached = Box<dyn FnOnce(std::net::TcpStream, tokio_rustls::rustls::ServerConnection, Vec<u8>) + Send>;
 
 enum Fate {
     Keep,
     Detach(Detached),
+    DetachTls(TlsDetached),
 }
 
 /// A complete request, or one that cannot be answered.
@@ -1216,7 +1238,7 @@ impl Pool {
 /// Connections handed to an instance by the one that accepts them
 /// (`--instances`), so each instance gets its share.
 struct Inbox {
-    conns: Mutex<Vec<(TcpStream, SocketAddr)>>,
+    conns: Mutex<Vec<(TcpStream, SocketAddr, bool, Option<tokio_rustls::rustls::ServerConnection>)>>,
     waker: Arc<Waker>,
 }
 
@@ -1254,6 +1276,8 @@ pub fn serve_on(apps: Vec<Arc<App>>, listener: Listener, max_waiting: usize) -> 
         inboxes.push(Arc::new(Inbox { conns: Mutex::new(Vec::new()), waker }));
         polls.push(poll);
     }
+    let all_apps = Arc::new(apps.clone());
+    let h2_turn = Arc::new(AtomicUsize::new(0));
     let mut apps = apps.into_iter().zip(polls).enumerate();
     let (_, (first_app, first_poll)) = apps.next().ok_or("no instances")?;
     let busy: Vec<Arc<Busy>> = inboxes.iter().map(|_| Arc::new(Busy::default())).collect();
@@ -1262,6 +1286,8 @@ pub fn serve_on(apps: Vec<Arc<App>>, listener: Listener, max_waiting: usize) -> 
     let mut others = Vec::new();
     for (i, (app, poll)) in apps {
         let inbox = inboxes[i].clone();
+        let all_apps = all_apps.clone();
+        let h2_turn = h2_turn.clone();
         others.push(
             std::thread::Builder::new()
                 .name("quillo-instance".into())
@@ -1269,7 +1295,7 @@ pub fn serve_on(apps: Vec<Arc<App>>, listener: Listener, max_waiting: usize) -> 
                 .spawn({
                     let busy = busy[i].clone();
                     move || {
-                        if let Err(e) = run_loop(app, poll, None, inbox, busy, max_waiting) {
+                        if let Err(e) = run_loop(app, all_apps, h2_turn, poll, None, inbox, busy, max_waiting) {
                             eprintln!("quillo: {}", e);
                         }
                     }
@@ -1298,7 +1324,7 @@ pub fn serve_on(apps: Vec<Arc<App>>, listener: Listener, max_waiting: usize) -> 
             None
         }
     };
-    let r = run_loop(first_app, first_poll, listener, own, first_busy, max_waiting);
+    let r = run_loop(first_app, all_apps, h2_turn, first_poll, listener, own, first_busy, max_waiting);
     // Stopping: the other instances finish their requests too.
     for t in others {
         let _ = t.join();
@@ -1322,6 +1348,8 @@ pub fn serve_on(apps: Vec<Arc<App>>, listener: Listener, max_waiting: usize) -> 
 
 fn run_loop(
     app: Arc<App>,
+    all_apps: Arc<Vec<Arc<App>>>,
+    h2_turn: Arc<AtomicUsize>,
     poll: Poll,
     listener: Option<TcpListener>,
     inbox: Arc<Inbox>,
@@ -1345,6 +1373,8 @@ fn run_loop(
     let listed = Listed::of(&listener);
     let mut l = Loop {
         app,
+        all_apps,
+        h2_turn,
         poll,
         listener,
         inbox,
@@ -1372,6 +1402,8 @@ fn run_loop(
 
 struct Loop {
     app: Arc<App>,
+    all_apps: Arc<Vec<Arc<App>>>,
+    h2_turn: Arc<AtomicUsize>,
     poll: Poll,
     /// Only the first instance listens.
     listener: Option<TcpListener>,
@@ -1415,8 +1447,8 @@ impl Loop {
         crate::value::defer_drops();
         loop {
             let handed = std::mem::take(&mut *lock(&self.inbox.conns));
-            for (stream, peer) in handed {
-                self.adopt(stream, peer);
+            for (stream, peer, https, tls) in handed {
+                self.adopt(stream, peer, https, tls);
             }
             let done = std::mem::take(&mut *lock(&self.pool.done));
             for id in done {
@@ -1568,7 +1600,7 @@ impl Loop {
         loop {
             let Some(listener) = &self.listener else { return };
             match listener.accept() {
-                Ok((stream, peer)) => self.adopt(stream, peer),
+                Ok((stream, peer)) => self.adopt(stream, peer, false, None),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 // The stand-in `stop` put there listens on nothing.
@@ -1584,7 +1616,7 @@ impl Loop {
     }
 
     /// Takes a new connection into this loop.
-    fn adopt(&mut self, mut stream: TcpStream, peer: SocketAddr) {
+    fn adopt(&mut self, mut stream: TcpStream, peer: SocketAddr, https: bool, tls: Option<tokio_rustls::rustls::ServerConnection>) {
         let Some(place) = place_for(&peer) else { return };
         let _ = stream.set_nodelay(true);
         let i = self.free.pop().unwrap_or_else(|| {
@@ -1617,6 +1649,9 @@ impl Loop {
             stalled: None,
             full: false,
             chunked: None,
+            https,
+            tls,
+            h2_checked: https,
         }));
         crate::metrics::CONNECTIONS.fetch_add(1, SeqCst);
         // Its first request has often arrived with it.
@@ -1696,6 +1731,15 @@ impl Loop {
     /// answer; so it is shut for writing and kept until the client closes
     /// too, throwing away what arrives, for `LINGER` at most.
     fn linger(&mut self, i: usize, mut c: Box<Conn>) {
+        if let Some(ref mut tls) = c.tls {
+            tls.send_close_notify();
+            while tls.wants_write() {
+                match tls.write_tls(&mut c.stream) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        }
         if c.stream.shutdown(std::net::Shutdown::Write).is_err() {
             return self.close(i, c);
         }
@@ -1734,7 +1778,7 @@ impl Loop {
         };
         if c.lingering {
             loop {
-                match c.stream.read(&mut self.chunk) {
+                match read_conn(&mut c, &mut self.chunk) {
                     Ok(0) => return self.close(i, c),
                     Ok(_) => {}
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -1746,7 +1790,7 @@ impl Loop {
             return;
         }
         c.active = self.now;
-        if !c.output.is_empty() {
+        if !c.output.is_empty() || c.tls.as_ref().is_some_and(|t| t.wants_write()) {
             match flush(&mut c) {
                 Err(_) => return self.close(i, c),
                 // The client is not reading: read no more from it either.
@@ -1767,6 +1811,7 @@ impl Loop {
         let told_end = self.ended.remove(&i);
         let chunk = &mut self.chunk;
         let cap = input_cap(self.app.max_body);
+        let is_tls = c.tls.is_some();
         c.full = false;
         loop {
             // No more than a request can take: the rest waits in the socket
@@ -1775,7 +1820,7 @@ impl Loop {
                 c.full = true;
                 break;
             }
-            match c.stream.read(chunk) {
+            match read_conn(&mut c, chunk) {
                 Ok(0) => {
                     ended = true;
                     break;
@@ -1787,7 +1832,7 @@ impl Loop {
                     // arrives later raises a new event, so there is no need
                     // for another read just to be told so, unless the client
                     // has said it sends no more, which raises none: Q-600.)
-                    if n < chunk.len() && !told_end {
+                    if !is_tls && n < chunk.len() && !told_end {
                         break;
                     }
                 }
@@ -1800,6 +1845,32 @@ impl Loop {
         // event will say it again (Q-600; found in review).
         if told_end && c.full && !ended {
             self.ended.insert(i);
+        }
+        // Detect HTTP/2 prior-knowledge preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`) on plain TCP.
+        if !c.h2_checked && !c.input.is_empty() {
+            let preface = crate::h2srv::H2_PREFACE;
+            let n = c.input.len().min(preface.len());
+            if c.input[..n] == preface[..n] {
+                if c.input.len() < preface.len() {
+                    if ended {
+                        return self.close(i, c);
+                    }
+                    c.receiving.get_or_insert(self.now);
+                    return self.finish(i, c, Fate::Keep);
+                }
+                let _ = self.poll.registry().deregister(&mut c.stream);
+                self.slots[i] = Slot::Free;
+                self.free.push(i);
+                crate::metrics::CONNECTIONS.fetch_sub(1, SeqCst);
+                let prefix = std::mem::take(&mut c.input);
+                let peer = std::mem::take(&mut c.peer);
+                let https = c.https;
+                if let Some(stream) = into_std(c.stream) {
+                    crate::h2srv::spawn_plain(stream, prefix, self.all_apps.clone(), self.h2_turn.clone(), peer, https);
+                }
+                return;
+            }
+            c.h2_checked = true;
         }
         // A bug in parsing costs this connection, not the server.
         let (max_body, now) = (self.app.max_body, self.now);
@@ -1995,14 +2066,31 @@ impl Loop {
 
     /// After answering: write, and wait for what comes next.
     fn finish(&mut self, i: usize, mut c: Box<Conn>, fate: Fate) {
+        if let Fate::DetachTls(f_tls) = fate {
+            let _ = self.poll.registry().deregister(&mut c.stream);
+            self.slots[i] = Slot::Free;
+            self.free.push(i);
+            crate::metrics::CONNECTIONS.fetch_sub(1, SeqCst);
+            let before = std::mem::take(&mut c.output);
+            let tls = c.tls.take();
+            if let Some(stream) = into_std(c.stream) {
+                if let Some(tls) = tls {
+                    f_tls(stream, tls, before);
+                }
+            }
+            return;
+        }
         if let Fate::Detach(f) = fate {
             let _ = self.poll.registry().deregister(&mut c.stream);
             self.slots[i] = Slot::Free;
             self.free.push(i);
             crate::metrics::CONNECTIONS.fetch_sub(1, SeqCst);
             let before = std::mem::take(&mut c.output);
+            let tls = c.tls.take();
             if let Some(stream) = into_std(c.stream) {
-                if stream.set_nonblocking(false).is_ok() {
+                if let Some(tls) = tls {
+                    crate::h2srv::bridge_detached_tls(stream, tls, f, before);
+                } else if stream.set_nonblocking(false).is_ok() {
                     // Earlier answers on this connection go first.
                     f(stream, before);
                 }
@@ -2058,7 +2146,7 @@ fn too_slow(c: &Conn, now: Instant) -> bool {
 fn take_requests(c: &mut Conn, max_body: usize, now: Instant) -> Vec<Item> {
     let mut items = Vec::new();
     while !c.input.is_empty() {
-        match take_one(&mut c.input, &mut c.chunked, &c.peer, max_body) {
+        match take_one_with(&mut c.input, &mut c.chunked, &c.peer, max_body, c.https) {
             Taken::Need { expects_continue, body } => {
                 c.receiving.get_or_insert(now);
                 if body && c.body_of.is_none() {
@@ -2128,8 +2216,13 @@ fn log_refused(line: &str, status: u16, why: &str) {
 /// The next request in `input`, taken out of it; or what is still needed,
 /// with what is decoded so far of a chunked body kept in `chunked`; or why
 /// the input is refused (then it is all dropped).
+#[cfg_attr(not(fuzzing), allow(dead_code))]
 fn take_one(input: &mut Vec<u8>, chunked: &mut Option<Dechunk>, peer: &str, max_body: usize) -> Taken {
-    match parse(input, peer, max_body, chunked) {
+    take_one_with(input, chunked, peer, max_body, false)
+}
+
+fn take_one_with(input: &mut Vec<u8>, chunked: &mut Option<Dechunk>, peer: &str, max_body: usize, https: bool) -> Taken {
+    match parse(input, peer, max_body, chunked, https) {
         Parsed::Need { expects_continue, body } => {
             // A chunked body's bytes already decoded are not kept twice,
             // nor read again.
@@ -2257,6 +2350,12 @@ fn answer(app: &Arc<App>, worker: &mut Worker, c: &mut Conn, items: Vec<Item>) -
                         }
                     }
                     Answer::Detach(f) => return Fate::Detach(f),
+                    Answer::DetachTls { plain, tls } => {
+                        if c.tls.is_some() {
+                            return Fate::DetachTls(tls);
+                        }
+                        return Fate::Detach(plain);
+                    }
                 }
             }
         }
@@ -2391,8 +2490,69 @@ fn writable(s: &TcpStream) -> bool {
     }
 }
 
-/// Writes as much of `output` as the socket takes; `true` when all of it.
+/// Reads decrypted bytes from `Conn`, driving `rustls::ServerConnection` directly in-process when active.
+fn read_conn(c: &mut Conn, buf: &mut [u8]) -> std::io::Result<usize> {
+    let Some(ref mut tls) = c.tls else {
+        return c.stream.read(buf);
+    };
+    loop {
+        match tls.reader().read(buf) {
+            Ok(n) if n > 0 => return Ok(n),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        match tls.read_tls(&mut c.stream) {
+            Ok(0) => return Ok(0),
+            Ok(_) => {
+                let state = tls.process_new_packets().map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+                if state.tls_bytes_to_write() > 0 {
+                    while tls.wants_write() {
+                        match tls.write_tls(&mut c.stream) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                }
+                match tls.reader().read(buf) {
+                    Ok(n) if n > 0 => return Ok(n),
+                    Ok(_) | Err(_) if state.peer_has_closed() => return Ok(0),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                    Ok(_) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Err(ErrorKind::WouldBlock.into()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Writes as much of `output` as the socket (and TLS session, if any) takes; `true` when all of it.
 fn flush(c: &mut Conn) -> std::io::Result<bool> {
+    if let Some(ref mut tls) = c.tls {
+        if !c.output.is_empty() {
+            let _ = tls.writer().write_all(&c.output);
+            c.output.clear();
+        }
+        while tls.wants_write() {
+            match tls.write_tls(&mut c.stream) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let empty = !tls.wants_write();
+        c.stalled = match c.stalled {
+            _ if empty => None,
+            Some(since) => Some(since),
+            None => Some(Instant::now()),
+        };
+        return Ok(empty);
+    }
     let mut done = 0;
     while done < c.output.len() {
         match c.stream.write(&c.output[done..]) {
@@ -2650,7 +2810,7 @@ fn trusted(ip: std::net::IpAddr, nets: &[(std::net::IpAddr, u32)]) -> bool {
 
 /// Who sent a request: the nearest address in `X-Forwarded-For` that is not one of
 /// the proxies, as those to its left are whatever the client wrote.
-fn client_of(peer: &str, headers: &[(String, String)]) -> String {
+pub(crate) fn client_of(peer: &str, headers: &[(String, String)]) -> String {
     let Some(nets) = TRUSTED.get() else { return peer.to_string() };
     if !peer.parse().is_ok_and(|ip| trusted(ip, nets)) {
         return peer.to_string();
@@ -2724,7 +2884,7 @@ enum Parsed {
 
 /// `chunked_so_far` is what is decoded of a chunked body arriving in `buf`
 /// (made here when it starts).
-fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<Dechunk>) -> Parsed {
+fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<Dechunk>, https: bool) -> Parsed {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut r = httparse::Request::new(&mut headers);
     let head = match r.parse(buf) {
@@ -2861,7 +3021,22 @@ fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<De
     // it decodes to, so that a small body cannot grow without end), any other coding refused, as
     // RFC 9110 §8.4 asks, where the route ran on the compressed bytes (FEEDBACK36.md, Q-438;
     // branch feedback36-39).
-    let mut body = body;
+    let body = match decode_gzip_body(&mut hs, body, max_body) {
+        Ok(b) => b,
+        Err((status, msg)) => return Parsed::Bad(status, msg),
+    };
+    let proto = if version == 0 { "HTTP/1.0" } else { "HTTP/1.1" };
+    let req = finish_request(method.to_string(), url, hs, body, peer, proto, https);
+    Parsed::Done {
+        req,
+        len,
+        keep_alive,
+        http10: version == 0,
+    }
+}
+
+/// Decodes a `content-encoding: gzip` / `x-gzip` request body up to `max_body` and `GZIP_RATIO`.
+pub(crate) fn decode_gzip_body(hs: &mut Vec<(String, String)>, mut body: Vec<u8>, max_body: usize) -> Result<Vec<u8>, (u16, &'static str)> {
     if let Some(i) = hs.iter().position(|(k, _)| k.eq_ignore_ascii_case("content-encoding")) {
         let coding = hs[i].1.trim().to_ascii_lowercase();
         match coding.as_str() {
@@ -2877,13 +3052,13 @@ fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<De
                 let mut out = Vec::new();
                 let read = flate2::read::MultiGzDecoder::new(&body[..]).take(most as u64 + 1).read_to_end(&mut out);
                 match read {
-                    Err(_) => return Parsed::Bad(400, "the body is not gzip, as its content-encoding says"),
-                    Ok(_) if out.len() > max_body => return Parsed::Bad(413, "request body too large (once decompressed)"),
-                    Ok(_) if out.len() > most => return Parsed::Bad(413, "request body too large for what was sent (once decompressed, more than 100 times its size)"),
+                    Err(_) => return Err((400, "the body is not gzip, as its content-encoding says")),
+                    Ok(_) if out.len() > max_body => return Err((413, "request body too large (once decompressed)")),
+                    Ok(_) if out.len() > most => return Err((413, "request body too large for what was sent (once decompressed, more than 100 times its size)")),
                     Ok(_) => body = out,
                 }
             }
-            _ => return Parsed::Bad(415, "a body in a coding this server cannot read (it takes gzip)"),
+            _ => return Err((415, "a body in a coding this server cannot read (it takes gzip)")),
         }
         hs.remove(i);
         let n = body.len().to_string();
@@ -2892,10 +3067,27 @@ fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<De
             None => hs.push(("content-length".into(), n)),
         }
     }
+    Ok(body)
+}
+
+/// Applies trusted-proxy/app-word attribution and records internal protocol/scheme marks.
+pub(crate) fn finish_request(
+    method: String,
+    url: String,
+    mut hs: Vec<(String, String)>,
+    body: Vec<u8>,
+    peer: &str,
+    proto: &'static str,
+    tls: bool,
+) -> HttpRequest {
     // Whether it came through a proxy `--trust-proxy` names: what such a proxy says of the client
     // (the certificate it checked) is believed then only. A client's own such header is dropped
     // (FEEDBACK38.md, Q-462; branch feedback36-39).
-    hs.retain(|(k, _)| !k.eq_ignore_ascii_case(PROXIED));
+    hs.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case(PROXIED)
+            && !k.eq_ignore_ascii_case(crate::server::PROTO_MARK)
+            && !k.eq_ignore_ascii_case(crate::server::SCHEME_MARK)
+    });
     if TRUSTED.get().is_some_and(|nets| peer.parse().is_ok_and(|ip| trusted(ip, nets))) {
         hs.push((PROXIED.into(), "1".into()));
     }
@@ -2905,17 +3097,16 @@ fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<De
             remote = visitor;
         }
     }
-    Parsed::Done {
-        req: HttpRequest {
-            method: method.to_string(),
-            url,
-            headers: hs,
-            body,
-            remote,
-        },
-        len,
-        keep_alive,
-        http10: version == 0,
+    hs.push((crate::server::PROTO_MARK.into(), proto.into()));
+    if tls {
+        hs.push((crate::server::SCHEME_MARK.into(), "https".into()));
+    }
+    HttpRequest {
+        method,
+        url,
+        headers: hs,
+        body,
+        remote,
     }
 }
 
@@ -3099,11 +3290,14 @@ fn write_head_as(out: &mut Vec<u8>, resp: &HttpResponse, len: Option<u64>, close
     out.extend_from_slice(reason(resp.status).as_bytes());
     out.extend_from_slice(b"\r\n");
     let mut server = false;
+    let mut has_alt_svc = false;
     for (k, v) in &resp.headers {
-        let skip = ["content-length", "transfer-encoding", "connection", "date"].iter().any(|h| k.eq_ignore_ascii_case(h));
+        let skip = ["content-length", "transfer-encoding", "connection", "date"].iter().any(|h| k.eq_ignore_ascii_case(h))
+            || k.starts_with(crate::server::TRAILER_PREFIX);
         // Nor one the program named `null`, `server: null` taking Quillo's away too (FEEDBACK55.md,
         // Q-710; branch feedback55).
         server |= k.eq_ignore_ascii_case("server");
+        has_alt_svc |= k.eq_ignore_ascii_case("alt-svc");
         if skip || v == crate::server::DROPPED {
             continue;
         }
@@ -3135,6 +3329,14 @@ fn write_head_as(out: &mut Vec<u8>, resp: &HttpResponse, len: Option<u64>, close
     }
     if !server {
         out.extend_from_slice(b"server: Quillo\r\n");
+    }
+    if !has_alt_svc && crate::server::serving_https() {
+        let h3p = crate::h3srv::port();
+        if h3p != 0 {
+            out.extend_from_slice(b"alt-svc: h3=\":");
+            push_num(out, h3p as u64);
+            out.extend_from_slice(b"\"; ma=86400\r\n");
+        }
     }
     out.extend_from_slice(b"date: ");
     DATE.with(|d| {

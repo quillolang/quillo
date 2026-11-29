@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.8.14-informational.svg" alt="Version 0.8.14">
+  <img src="https://img.shields.io/badge/version-0.8.15-informational.svg" alt="Version 0.8.15">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -295,7 +295,7 @@ has all of it: [the language](USERGUIDE.md#language-tour),
 [checking](USERGUIDE.md#checking), and
 [running in production](USERGUIDE.md#concurrency-and-reloading). The site also has
 [Installing](https://quillolang.org/docs/install/) and
-[Hosting](https://quillolang.org/docs/hosting/): a proxy for HTTPS, systemd, Docker,
+[Hosting](https://quillolang.org/docs/hosting/): built-in HTTPS/HTTP/2/HTTP/3 or a proxy in front, systemd, Docker,
 the database, and a checklist before going live.
 
 ## Community

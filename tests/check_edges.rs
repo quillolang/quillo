@@ -314,11 +314,11 @@ fn http_options_are_checked_where_they_are_written() {
     // `save` and `max_bytes` are options since FEEDBACK85.md, Q-1342 (decided 2026-11-22; branch
     // feedback82-85).
     says("fn f(u) = http.get(u, {}, { nope: 1 })", &[
-        "1 `http.get`: unknown option `nope` (the options are redirects, public_only, cache, timeout, ca, cert, key, save, max_bytes)",
+        "1 `http.get`: unknown option `nope` (the options are redirects, public_only, cache, timeout, ca, cert, key, save, max_bytes, http)",
         &host(1, "get"),
     ]);
     says("fn f(u) = http.post(u, {}, {}, { retries: 2 })", &[
-        "1 `http.post`: unknown option `retries` (the options are redirects, public_only, cache, timeout, ca, cert, key, save, max_bytes)",
+        "1 `http.post`: unknown option `retries` (the options are redirects, public_only, cache, timeout, ca, cert, key, save, max_bytes, http)",
         &host(1, "post"),
     ]);
     // Options made elsewhere may say it; a piped URL is not checked here.

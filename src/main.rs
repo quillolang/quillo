@@ -166,6 +166,12 @@ options for `run`:
   --max-body N   largest request body to accept, in bytes (default 10 MiB)
   --wt-port N    the UDP port pages connect to for channels over WebTransport
                  (default: the HTTP port's number)
+  --https        serve HTTPS directly (TLS 1.2/1.3, HTTP/2 ALPN, HTTP/1.1,
+                 and HTTP/3 over QUIC) using --tls-cert and --tls-key, or a
+                 local dev certificate under --watch
+  --http3        also serve HTTP/3 (QUIC) on UDP (--h3-port or --port)
+  --h3-port N    the UDP port HTTP/3 listens on (default: the HTTP port)
+  --no-http3     serve HTTPS without an HTTP/3 UDP listener
   --tls-cert F, --tls-key F
                  the certificate and key (PEM) WebTransport presents; without
                  them it makes its own, which pages take by its hash
@@ -250,14 +256,14 @@ fn main() {
 /// value, not the program.
 const VALUE_OPTIONS: &[&str] = &[
     "--host", "--port", "--listen", "--socket-mode", "--policy", "--workers", "--register", "--service", "--service-url", "--service-name", "--base",
-    "--max-body", "--max-compute", "--max-memory", "--drain", "--max-tool-calls", "--allow-path", "--trust-proxy", "--live-per-client", "--max-connections", "--connections-per-client", "--allowed-hosts", "--instances", "--wt-port", "--tls-cert", "--tls-key", "--log", "--open", "--env-file",
+    "--max-body", "--max-compute", "--max-memory", "--drain", "--max-tool-calls", "--allow-path", "--trust-proxy", "--live-per-client", "--max-connections", "--connections-per-client", "--allowed-hosts", "--instances", "--wt-port", "--h3-port", "--tls-cert", "--tls-key", "--log", "--open", "--env-file",
     "--scale", "--join", "--with", "--allow-join", "--join-as", "--client-cert-header", "--user-header", "--program-root",
 ];
 
 /// Options of `run`, `app` and `check` that take no value.
 const FLAG_OPTIONS: &[&str] = &[
     "--watch", "--watch=reload", "--reload", "--no-check", "--split", "--as-service", "--no-wt", "--no-prefetch", "--no-view-cache",
-    "--no-jobs", "--plain-http", "--metrics", "--query-stats", "--strict-null", "--describe", "--no-join", "--checked", "--no-build", "--client-cert-subject",
+    "--no-jobs", "--plain-http", "--https", "--http3", "--no-http3", "--metrics", "--query-stats", "--strict-null", "--describe", "--no-join", "--checked", "--no-build", "--client-cert-subject",
 ];
 
 /// What an unknown option was probably meant to be: the nearest known one
@@ -1038,6 +1044,10 @@ struct RunOptions {
     socket_mode: u32,
     workers: usize,
     watch: bool,
+    https: bool,
+    http3: bool,
+    no_http3: bool,
+    h3_port: Option<u16>,
     reload: bool,
     static_check: bool,
     /// The whole program, services and all, was checked before `--split` started them: the
@@ -1094,6 +1104,10 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
         policies: Vec::new(),
         workers: 64,
         watch: false,
+        https: false,
+        http3: false,
+        no_http3: false,
+        h3_port: None,
         reload: false,
         static_check: true,
         checked: false,
@@ -1218,6 +1232,13 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
                     return Err(2);
                 }
             },
+            ("--h3-port", Some(v)) => match v.parse::<u16>() {
+                Ok(p) => o.h3_port = Some(p),
+                Err(_) => {
+                    eprintln!("quillo: --h3-port needs a port number");
+                    return Err(2);
+                }
+            },
             // The last given, as for every option, and the one checked (FEEDBACK55.md, Q-852;
             // branch feedback55).
             ("--tls-cert", Some(v)) => tls.0 = Some(PathBuf::from(v)),
@@ -1230,6 +1251,21 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             // FEEDBACK13.md, Q-089; branch feedback13-fixes.
             ("--plain-http", _) => {
                 quillo::session::PLAIN_HTTP_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+                i += 1;
+                continue;
+            }
+            ("--https", _) => {
+                o.https = true;
+                i += 1;
+                continue;
+            }
+            ("--http3", _) => {
+                o.http3 = true;
+                i += 1;
+                continue;
+            }
+            ("--no-http3", _) => {
+                o.no_http3 = true;
                 i += 1;
                 continue;
             }
@@ -1534,6 +1570,19 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
     // (FEEDBACK55.md, Q-701; branch feedback55).
     if let Some(key) = quillo::wt::TLS_KEY.get() {
         quillo::builtins::protect_named(key, quillo::builtins::OWN_TLS_KEY);
+    }
+    if o.http3 && o.no_http3 {
+        eprintln!("quillo: --http3 and --no-http3 cannot both be set");
+        return Err(2);
+    }
+    if (o.http3 || o.h3_port.is_some()) && cfg!(not(feature = "realtime")) {
+        eprintln!("quillo: HTTP/3 is not built into this binary (`realtime` feature is disabled)");
+        return Err(2);
+    }
+    if o.https || o.http3 {
+        if let Err(why) = serve_tls_for(&o) {
+            return Err(why);
+        }
     }
     // Query stats: on in development, else when asked (branch query-stats).
     if o.watch || std::env::var("QUILLO_QUERY_STATS").is_ok_and(|v| v == "1" || v == "true") {
@@ -1910,13 +1959,53 @@ fn stop_on_signal_with(member: Option<quillo::cluster::Membership>, joining: Opt
     stop.joining = joining;
 }
 
+fn serve_tls_for(o: &RunOptions) -> Result<Option<quillo::server::ServeTls>, i32> {
+    if !(o.https || o.http3) {
+        return Ok(None);
+    }
+    let ck = match quillo::h2srv::load_certified_key(
+        quillo::wt::TLS_CERT.get().map(PathBuf::as_path),
+        quillo::wt::TLS_KEY.get().map(PathBuf::as_path),
+        o.watch,
+    ) {
+        Ok(ck) => ck,
+        Err(e) => {
+            let msg = if !o.https && o.http3 {
+                e.replace("--https", "--http3")
+            } else {
+                e
+            };
+            eprintln!("quillo: {}", msg);
+            return Err(2);
+        }
+    };
+    let tcp = if o.https {
+        match quillo::h2srv::server_config_with_alpn(&ck, &[b"h2", b"http/1.1"]) {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                eprintln!("quillo: {}", e);
+                return Err(2);
+            }
+        }
+    } else {
+        None
+    };
+    let want_h3 = (o.http3 || (o.https && !o.no_http3)) && cfg!(feature = "realtime");
+    let h3 = want_h3.then_some((ck, o.h3_port));
+    Ok(Some(quillo::server::ServeTls { tcp, h3 }))
+}
+
 fn run_instances(path: &Path, mut o: RunOptions, addr: &str) -> i32 {
     if o.watch || o.register.is_some() {
         eprintln!("quillo: --instances does not go with --watch or --register");
         return 2;
     }
+    let tls = match serve_tls_for(&o) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
     let n = o.instances;
-    quillo::pg::RUNTIME_THREADS.store((n / 2).max(2), std::sync::atomic::Ordering::Relaxed);
+    quillo::pg::RUNTIME_THREADS.store(n.max(2), std::sync::atomic::Ordering::Relaxed);
     let mut apps = Vec::with_capacity(n);
     for i in 0..n {
         match load(path, &o) {
@@ -1932,7 +2021,11 @@ fn run_instances(path: &Path, mut o: RunOptions, addr: &str) -> i32 {
     let shared: Vec<_> = apps.iter().map(|a| a.shared()).collect();
     quillo::shared::Shared::link(&shared);
     stop_on_signal(None);
-    match quillo::server::serve_many(apps, addr, o.workers) {
+    let served = match tls {
+        Some(t) => quillo::server::serve_many_tls(apps, addr, o.workers, t),
+        None => quillo::server::serve_many(apps, addr, o.workers),
+    };
+    match served {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("quillo: {}", e);
@@ -2229,6 +2322,10 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
     if quillo::policy::get().run_forced("listen").is_some() {
         quillo::wt::DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    if (listen.is_some() || fcgi) && (o.https || o.http3) {
+        eprintln!("quillo: --https / --http3 listens on a network port, not a Unix socket or FastCGI");
+        return 2;
+    }
     // Nor one that tells others its port, which it does not listen on (`--join`).
     if (listen.is_some() || fcgi) && (o.split || o.instances > 1 || o.register.is_some() || o.join.is_some() || cfg!(not(unix))) {
         eprintln!("quillo: {} is for one process (not with --split, --instances, --register or --join), on Unix", if fcgi { "quillo fcgi" } else { "--listen unix:" });
@@ -2308,6 +2405,10 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
     if o.instances > 1 {
         return run_instances(path, o, &format!("{}:{}", host, port));
     }
+    let tls = match serve_tls_for(&o) {
+        Ok(t) => t,
+        Err(code) => return code,
+    };
     // A port asked for: `--port`, `--host`, `--listen`, `$PORT` (a platform that sets it, as Cloud
     // Run, Heroku and Render do, probes there), a flag or setting that answers over HTTP
     // (`--metrics`, `--describe`, `--query-stats`, `QUILLO_QUERY_STATS`), `--reload` (a program it
@@ -2316,7 +2417,7 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
     // taken, it is an error, as it was (FEEDBACK72.md, Q-1011; branch feedback72-81).
     let port_env = std::env::var_os("PORT").is_some_and(|p| !p.is_empty());
     let stats_env = std::env::var("QUILLO_QUERY_STATS").is_ok_and(|v| v == "1" || v == "true");
-    let asked = o.port.is_some() || o.host.is_some() || o.listen.is_some() || port_env || stats_env || o.asks_port || o.reload || o.watch || o.split || o.register.is_some() || o.join.is_some() || o.as_service || fcgi;
+    let asked = o.port.is_some() || o.host.is_some() || o.listen.is_some() || port_env || stats_env || o.asks_port || o.reload || o.watch || o.https || o.http3 || o.split || o.register.is_some() || o.join.is_some() || o.as_service || fcgi;
     let mut app = match load(path, &o) {
         Ok(Some(app)) => app,
         Ok(None) => return 0,
@@ -2402,9 +2503,11 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
             }
         };
     }
-    let served = match bound {
-        Some(listener) => quillo::server::serve_bound(app, listener, o.workers),
-        None => quillo::server::serve(app, &format!("{}:{}", host, port), o.workers),
+    let served = match (bound, tls) {
+        (Some(listener), Some(t)) => quillo::server::serve_tls_bound(app, listener, o.workers, t),
+        (None, Some(t)) => quillo::server::serve_tls(app, &format!("{}:{}", host, port), o.workers, t),
+        (Some(listener), None) => quillo::server::serve_bound(app, listener, o.workers),
+        (None, None) => quillo::server::serve(app, &format!("{}:{}", host, port), o.workers),
     };
     match served {
         Ok(()) => 0,

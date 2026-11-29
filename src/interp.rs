@@ -3600,9 +3600,14 @@ impl Interp {
                 self.0.acquire();
             }
         }
+        crate::h2srv::flush_active_sink();
         self.shared.gil.release();
         let _relock = Relock(&self.shared.gil);
-        f()
+        if tokio::runtime::Handle::try_current().is_ok_and(|h| matches!(h.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread)) {
+            tokio::task::block_in_place(f)
+        } else {
+            f()
+        }
     }
 
     /// The request being handled, as the `request` map (made now if needed).
@@ -3642,6 +3647,20 @@ impl Interp {
     #[inline]
     pub(crate) fn writes_noted(&self) -> bool {
         self.prefetching.is_some() || self.changed.is_some()
+    }
+
+    /// Whether direct UDP dispatch can execute without tracking, fuel, debugging, or effect restrictions.
+    #[inline]
+    pub(crate) fn can_fast_udp(&self) -> bool {
+        self.fuel == u64::MAX
+            && self.allowed == ALL_EFFECTS
+            && self.stop.is_none()
+            && !self.in_run
+            && self.tracks.is_empty()
+            && self.asking.is_none()
+            && self.chain.is_none()
+            && self.exact_div.is_none()
+            && !self.writes_noted()
     }
 
     /// `parallel(f, g, ...)`: calls the functions at once and gives back
@@ -4938,9 +4957,9 @@ impl Interp {
                 s => self.run_stmt(s, env),
             };
         }
-        // A block that declares nothing runs in the scope around it: the
+        // A block that declares nothing (including `let _ = ...`) runs in the scope around it: the
         // same names mean the same, with no scope to make (a loop's body).
-        if stmts.iter().all(|s| matches!(s, Stmt::Expr(_) | Stmt::Assign(..) | Stmt::Return(..))) {
+        if stmts.iter().all(|s| matches!(s, Stmt::Expr(_) | Stmt::Assign(..) | Stmt::Return(..) | Stmt::Let(crate::ast::Pattern::Wild, _, _))) {
             return self.block_in(stmts, env, keep);
         }
         let scope = Scope::child(env);

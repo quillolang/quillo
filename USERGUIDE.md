@@ -19,8 +19,8 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.14, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
-Features marked *(since 0.8.14)* are built and not released yet: they come in the next
+This guide is for Quillo 0.8.15, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+Features marked *(since 0.8.15)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
 https://github.com/quillolang/quillo/blob/v0.6.0/USERGUIDE.md.
@@ -91,7 +91,11 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--no-join`, `--allow-join A,B` *(since 0.7)* | on the app, to take no copies that join, or only copies of these services |
 | `--register URL`, `--service S` | to run several servers behind limer: join its pool at its admin address (the pool named `S`, else the file's name), and share live updates with its other servers; needs `LIMER_ADMIN_SECRET` (see [Several servers](#several-servers)) |
 | `--wt-port N` | when the UDP port of the HTTP port's number is taken or not open: the UDP port pages connect to over WebTransport (see [Channels](#channels)) |
-| `--tls-cert F`, `--tls-key F` | when WebTransport should present a real certificate, instead of one of its own; the files must exist, go together and be a pair (`--tls-cert b.pem and --tls-key a.key are no pair: the key is not the certificate's`); given twice, the last wins |
+| `--https` | serve HTTPS directly (TLS 1.2/1.3, HTTP/2 ALPN, HTTP/1.1, and HTTP/3 over QUIC with `Alt-Svc`) using `--tls-cert` and `--tls-key`, or an auto-generated local dev certificate under `--watch` |
+| `--http3` | also listen for HTTP/3 over QUIC on UDP (`--h3-port` or `--port`, with `--tls-cert`/`--tls-key` or `--watch` dev cert) |
+| `--h3-port N` | the UDP port HTTP/3 listens on (default: the HTTP port) |
+| `--no-http3` | with `--https`, disable the HTTP/3 QUIC UDP listener |
+| `--tls-cert F`, `--tls-key F` | the certificate and private key (PEM) for `--https`, `--http3`, and WebTransport; the files must exist, go together and be a pair (`--tls-cert b.pem and --tls-key a.key are no pair: the key is not the certificate's`); given twice, the last wins |
 | `--no-wt` | when UDP is blocked between pages and the server: no WebTransport, so pages' channels and streams use a WebSocket at once |
 
 ### Other commands
@@ -4653,7 +4657,7 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   curl "localhost:8080/filter?tag=a&tag=b"       # a, b
   ```
 - **Request pattern:** matched against the `request` map. Its fields, and all of them:
-  `method`, `path`, `query`, `query_string` (the query as it came), `params`, `headers`,
+  `method`, `path`, `route_path`, `host`, `protocol` (`"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2.0"` or `"HTTP/3.0"`), `scheme` (`"http"` or `"https"`), `query`, `query_string` (the query as it came), `params`, `headers`,
   `cookies`, `body`, `json`, `form`, `files`, `ip`, `id`, and `client_cert` and `remote_user`
   where `--client-cert-header` or `--user-header` names a header (see [Who a proxy says the
   visitor is](#who-a-proxy-says-the-visitor-is)) *(since 0.8.9)*. The host is `request.headers.host`; the tenant and the locale
@@ -5509,7 +5513,7 @@ route GET /intranet {
   `` respond(200, v, { etag: `"${version}"` }) ``, and the log and the metrics count it as
   a 304. Header names are written in lower case, and a name or value with a control character (a line break) is
   a runtime error. `content-length`, `transfer-encoding`, `connection` and `date` are
-  the server's, whatever is given.
+  the server's, whatever is given. `trailers` in the map (`respond(200, body, { trailers: { "x-checksum": sum } })`) sends HTTP/2 and HTTP/3 trailing headers after the body (ignored on HTTP/1.1).
 - A page whose route, group middleware or server fn reads `request.headers`,
   `request.cookies` or `request.ip`, or passes `request` on, is `private`, whatever its
   status, and a translated page varies by `Accept-Language` and `Cookie`. Middleware that
@@ -5648,9 +5652,7 @@ server's code:
   function they call gets it as an argument. `session()`, `cookie(name)`, `tenant()`
   and `locale()` work in any function the request runs.
 - **A response header from a helper:** no; see [What a route returns](#what-a-route-returns).
-- **HTTPS, HTTP/2, HTTP/3 for pages:** the server speaks HTTP/1.1 over plain TCP
-  (keep-alive, pipelining, chunked bodies and `Expect: 100-continue` included), and
-  HTTP/1.0 as 1.0 frames it; a proxy in front terminates TLS. The option [`--tls-cert`](#options-of-quillo-run) is for WebTransport only (see [Channels](#channels)).
+- **HTTPS, HTTP/2, HTTP/3 for pages:** plain TCP speaks HTTP/1.1 (keep-alive, pipelining, chunked bodies, `Expect: 100-continue`), HTTP/1.0 as 1.0 frames it, and HTTP/2 prior knowledge (`h2c`). With [`--https`](#options-of-quillo-run) (and `--tls-cert` + `--tls-key`, or an auto-generated local cert under `--watch`), Quillo terminates TLS 1.2/1.3 directly, negotiates `h2` or `http/1.1` over ALPN, and starts an HTTP/3 QUIC listener on the same UDP port with `Alt-Svc` (unless `--no-http3` or WebTransport uses that UDP port; use `--http3` / `--h3-port` to run HTTP/3 on its own UDP port). You can also run Quillo behind a proxy (`limer`, Caddy, nginx).
 - **A WebSocket route of your own:** no. Upgrades are taken only on Quillo's own paths
   (live data, channels, [`--watch`](#options-of-quillo-run)); a route gets a plain request. Pages hear from the
   server through `live`, `events`/`listen`, or channels.
@@ -6019,10 +6021,32 @@ route POST /ask with http, env = events((send) => http.stream("https://api.examp
   id and its `retry`: `(data, name, id, retry)`, the id being the last one the stream
   gave, as a browser keeps it), each line of newline-delimited JSON, or each piece of
   text, and may stop it by returning `false`. Given `send`, what arrives goes straight
-  on. It gives `{ status, ok, headers, cookies }` once the answer has ended (with the
+  on. It gives `{ status, ok, headers, trailers, cookies }` once the answer has ended (with the
   `body` when it is not a success), or an error value when it could not be had (also
   when one event or line goes past 16 MiB without ending). The map also takes
-  `redirects`, `public_only`, `ca`, `cert` and `key` (see [HTTP client](#http-client)).
+  `redirects`, `public_only`, `ca`, `cert`, `key` and `http` (`"auto"`, `"1"`, `"2"`, `"h2c"` or `"3"`) (see [HTTP client](#http-client)).
+  In `stream(f, options)` and `events(f, options)`, you can pass `trailers` in `options` or inside `headers`, or pass `send(data, { trailers: { ... } })` during a `stream` to send HTTP/2 or HTTP/3 trailers at the end.
+
+```quillo
+// Serve HTTPS + HTTP/2 (ALPN) + HTTP/3 over QUIC (--https --tls-cert cert.pem --tls-key key.pem)
+// Plain TCP accepts HTTP/1.0, HTTP/1.1, and HTTP/2 prior knowledge (h2c).
+route GET /proto = { protocol: request.protocol, scheme: request.scheme }
+
+route GET /digest = respond(200, "payload\n", {
+    "content-type": "text/plain; charset=utf-8",
+    trailers: { "x-checksum": "sha256:9f86d0", "x-done": "yes" },
+})
+
+route GET /stream-digest = stream((send) => {
+    send("part 1\n")
+    send("part 2\n", { trailers: { "x-stream-end": "ok" } })
+})
+
+route GET /events-digest = events((send) => {
+    send({ step: 1 }, { event: "progress", id: "1" })
+    send({ step: 2 }, { event: "done", id: "2", trailers: { "x-stream-end": "ok" } })
+})
+```
 - In a page, `receive(url, f, { method, body, headers })` in a handler sends the
   request (a file from an input as `body` goes as it is) and calls `f` with what the
   answer streams, until it ends; `listen(url,
@@ -9632,7 +9656,7 @@ Sent `acme`, the form makes `data/acme.db` (with `migrations/`'s tables) and goe
 ### HTTP client
 
 ```quillo
-let r = http.get("https://api.example.com/users/1")        // { status, ok, headers, body, json }
+let r = http.get("https://api.example.com/users/1")        // { status, ok, headers, trailers, cookies, body, json }
 http.post(url, { name: "Ada" })                            // maps and lists are sent as JSON
 http.request("PUT", url, body, { authorization: `Bearer ${token}` })
 ```
@@ -9645,10 +9669,11 @@ options)`. A method is an HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), 
 upper case; another (a space, a line break, an empty one) is an error value before anything
 is sent, `http.stream`'s `method` too (`http: not an HTTP method: "GET\r\nX: y"`)
 *(since 0.8.7: a line break in it rewrote the request)*. The
-answer is `{ status, ok, headers, body, json, cookies }`: `ok` for a 2xx,
+answer is `{ status, ok, headers, trailers, cookies, body, json }`: `ok` for a 2xx,
 header names in lower case, a header sent more than once joined with `, ` (two `Link`s are
 one `</x>; rel=a, </y>; rel=b`), `set-cookie`'s lines joined by a line break, as they
-cannot be by a comma, and also given one by one in `cookies`, a list; `body` as text
+cannot be by a comma, and also given one by one in `cookies`, a list; `trailers` holds
+any HTTP/2 or HTTP/3 trailing headers (an empty map on HTTP/1.1); `body` as text
 (bytes that are not UTF-8 replaced), `json` the body parsed, or `null`. A body longer than
 64 MiB is an error value that says to read it with `http.stream` (or write it to a file
 with `save:`, below) *(since 0.7: it was cut
@@ -9707,7 +9732,7 @@ http.get(url, {}, { timeout: 5 })                   // an error value after 5 se
   among the hosts quillo.policy allows: api.stripe.com, *.mapbox.com`.
 - `cache: seconds` (a GET's, up to a day) keeps a successful answer and gives it again to
   the same call, the same method, URL, headers, body and every option (`ca`, `cert`, `key`,
-  `timeout`, `redirects`, `public_only`, `cache`), from any request, until then: a call with
+  `timeout`, `redirects`, `public_only`, `cache`, `http`), from any request, until then: a call with
   another client certificate, or none, is asked again *(since 0.8.7: one certificate's answer
   went to calls with another)*. Calls
   to a site that limits how often it is asked, or that charges for each, then go out once
@@ -9730,6 +9755,32 @@ http.get(url, {}, { timeout: 5 })                   // an error value after 5 se
 ```quillo
 http.get("https://ledger.internal/balance", {}, { ca: "certs/internal-ca.pem" })
 http.post("https://api.bank.example/payments", order, {}, { cert: "certs/client.pem", key: "certs/client.key" })
+http.get("https://api.example.com/status", {}, { http: "3" })   // HTTP/3 over QUIC
+```
+
+- `http`: selects the HTTP version (`"auto"`, `"1"`, `"2"`, `"h2c"` or `"3"`). By default (`"auto"`), `https://` calls negotiate HTTP/2 (`h2` ALPN) and fall back to HTTP/1.1 cleanly, while `http://` calls use HTTP/1.1 unless `"2"` or `"h2c"` (HTTP/2 prior knowledge) is passed. `"3"` / `"h3"` connects over HTTP/3 (QUIC/UDP).
+
+```quillo
+// Pick a wire protocol explicitly and read trailing headers from HTTP/2 or HTTP/3:
+fn fetch_all_protocols(ca_file: str, grpc_frame: str) with http {
+    let h1  = http.get("https://localhost:8443/digest", {}, { http: "1", ca: ca_file })
+    let h2  = http.get("https://localhost:8443/digest", {}, { http: "2", ca: ca_file })
+    let h3  = http.get("https://localhost:8443/digest", {}, { http: "3", ca: ca_file })
+    let h2c = http.get("http://127.0.0.1:8080/digest", {}, { http: "h2c" })
+
+    let chunks = []
+    let h3_s = http.stream("https://localhost:8443/stream-digest", (line) => {
+        chunks = chunks + [line]
+    }, { http: "3", ca: ca_file })
+
+    // gRPC over HTTP/2 cleartext (h2c) with trailing grpc-status:
+    let grpc = http.post("http://127.0.0.1:50051/pkg.Service/Method", grpc_frame, {
+        "content-type": "application/grpc",
+        te: "trailers",
+    }, { http: "h2c" })
+
+    { h1: h1.status, h2_tr: h2.trailers, h3_tr: h3.trailers, h2c_ok: h2c.ok, stream_end: h3_s.trailers["x-stream-end"], chunks, grpc_status: grpc.trailers["grpc-status"] }
+}
 ```
 
 - `save: path` *(since 0.8.11)* writes the answer's body to a file as it arrives, for a
@@ -11834,7 +11885,7 @@ does not do it today; the way around it follows.
 
 | Can I... | |
 |---|---|
-| serve HTTPS or HTTP/2 from Quillo itself? | No: HTTP/1.1 on plain TCP; a proxy in front (limer, Caddy, nginx) does TLS. See [What a route cannot do](#what-a-route-cannot-do) |
+| serve HTTPS, HTTP/2 or HTTP/3 from Quillo itself? | Yes: plain TCP speaks HTTP/1.1 and HTTP/2 prior knowledge (`h2c`); `--https` adds TLS 1.2/1.3, HTTP/2 (`h2` ALPN), HTTP/1.1, and HTTP/3 over QUIC (`--http3`, `--h3-port`, `--no-http3`) using `--tls-cert` and `--tls-key` (or a self-signed dev cert under `--watch`). A proxy in front (`limer`, Caddy, nginx) is optional. See [What a route cannot do](#what-a-route-cannot-do) |
 | write middleware? | Yes, as a pipeline stage that `reply`s, or for many routes at once in a `routes` group (prefix, middleware, request pattern, nested; see [Route groups](#route-groups)); there is no global hook, and no custom 500 page |
 | answer CORS preflights? | Not by itself: declare `route OPTIONS` and set the headers with `respond` (with no such route, `OPTIONS` gets 204 and `Allow`, no CORS headers) |
 | serve a folder of HTML and other files as they are? | Yes: `quillo serve site`, or `files("site", path)` in a route, with `index.html`, clean URLs and `404.html`. See [Static files](#static-files) |
@@ -11887,7 +11938,7 @@ does not do it today; the way around it follows.
 | write a service in another language? | Yes, if it answers Quillo's signed calls; the caller keeps a `.qwe` file of its signatures, or the service answers `_contracts`. See [Services](#services) |
 | deploy an app without its services' code? | Yes: with an address and no file, the app asks the running service for its functions. See [Services](#services) |
 | authenticate services with keys of their own, OAuth 2.0 tokens, JWTs or mutual TLS? | Yes: `auth` where a service is declared, `accept_calls` in it, `for [...]` on a `server fn`. See [Authentication between services](#authentication-between-services) |
-| call an API that speaks only HTTP/2, as Apple's push service (APNs) or gRPC? | No: `http.*` speaks HTTP/1.1 only. Use another program for those calls, or an API that takes HTTP/1.1 (Firebase Cloud Messaging's v1 API does) |
+| call an API that speaks HTTP/2 or HTTP/3 (such as APNs)? | Yes: `http.*` and `http.stream` automatically negotiate HTTP/2 over HTTPS (`h2` ALPN) and take `{ http: "auto" \| "1" \| "2" \| "h2c" \| "3" }` plus response `trailers`. Built-in gRPC is not in core yet (`quillo install grpc` handles external gRPC calls) |
 | call out through a company's proxy, trust an internal CA, or present a client certificate? | Yes: `HTTPS_PROXY` and `NO_PROXY` are read, and `http.*` takes `ca`, `cert` and `key`. See [HTTP client](#http-client) |
 | use every core? | Yes: [`--instances N`](#options-of-quillo-run), each with its own variables. See [Concurrency](#concurrency-and-reloading) |
 | run several servers? | Yes, behind limer, sharing a database; live data follows. See [Several servers](#several-servers) |
@@ -11940,7 +11991,7 @@ does not do it today; the way around it follows.
 - `quillo app` without a socket run on Windows and Linux (the code is wry's on all three;
   only macOS has run), and a `stream` route's answer sent in parts to an app's web view
 - `quillo build` making a program's `build` declarations ahead of time
-- an HTTP/2 client, for APNs and gRPC
+- built-in gRPC server and client (Protobuf service routing and client calls; use `quillo install grpc` for external gRPC calls or `http.*` with HTTP/2 + `trailers`)
 - notifications in the phone apps through Apple's and Google's push services (APNs and FCM:
   they answer `"unsupported"`), and notifications by topic for people who are not signed in
 - `server fn` calls made offline kept and sent once the network is back

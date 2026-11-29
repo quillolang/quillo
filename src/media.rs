@@ -835,7 +835,7 @@ fn on(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         crate::wt::share(&channel);
     }
     let join = Some(publish.unwrap_or(Value::Builtin("media.on.nobody", nobody)));
-    site.channels.push(Arc::new(crate::wt::Handler { name: channel, f: Value::Builtin("media.on.frames", nothing), join, leave: None, watch }));
+    site.channels.push(Arc::new(crate::wt::Handler { name: channel, f: Value::Builtin("media.on.frames", nothing), join, leave: None, watch, inline_safe: false }));
     Ok(Value::Nil)
 }
 

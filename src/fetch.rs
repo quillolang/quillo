@@ -69,6 +69,27 @@ pub fn install(m: &mut Map) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum HttpProto {
+    Auto,
+    H1,
+    H2,
+    H2c,
+    H3,
+}
+
+impl HttpProto {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::H1 => 1,
+            Self::H2 => 2,
+            Self::H2c => 3,
+            Self::H3 => 4,
+        }
+    }
+}
+
 /// A call's options (see the top of this file).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Opts {
@@ -88,14 +109,16 @@ struct Opts {
     /// held), each address and redirect held to them (FEEDBACK83.md, Q-1300, D.4; branch
     /// feedback82-85).
     held: u32,
+    /// Preferred HTTP version (`"auto"`, `"1"`, `"2"`, `"h2c"`).
+    http: HttpProto,
 }
 
-const DEFAULT_OPTS: Opts = Opts { redirects: 5, public_only: false, cache: 0, timeout_ms: 0, tls: 0, same_origin: false, held: 0 };
+const DEFAULT_OPTS: Opts = Opts { redirects: 5, public_only: false, cache: 0, timeout_ms: 0, tls: 0, same_origin: false, held: 0, http: HttpProto::Auto };
 
 /// The options there are; `http.stream`'s map also has its request's. `save`, a file to write the
 /// answer's body to, with `max_bytes`, the most it writes: the others' alone, as `http.stream`
 /// hands its answer over as it arrives (FEEDBACK85.md, Q-1342; branch feedback82-85).
-pub(crate) const OPTION_NAMES: &[&str] = &["redirects", "public_only", "cache", "timeout", "ca", "cert", "key", "save", "max_bytes"];
+pub(crate) const OPTION_NAMES: &[&str] = &["redirects", "public_only", "cache", "timeout", "ca", "cert", "key", "save", "max_bytes", "http"];
 
 /// Where a call's options are among its arguments, by its name.
 fn options_at(name: &str) -> Option<usize> {
@@ -144,7 +167,57 @@ fn tls_number(ca: Option<String>, cert: Option<String>, key: Option<String>) -> 
 /// A client's TLS settings: the CAs in `ca` (a PEM file, or "system" for the machine's), or the
 /// usual public ones; and `cert` with its `key` presented to the server.
 pub(crate) fn client_tls(ca: Option<&str>, cert: Option<&str>, key: Option<&str>) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    client_tls_alpn(ca, cert, key, Vec::new())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ClientTlsCacheKey {
+    ca: Option<String>,
+    cert: Option<String>,
+    key: Option<String>,
+    alpn: Vec<Vec<u8>>,
+    ca_mtime: Option<std::time::SystemTime>,
+    cert_mtime: Option<std::time::SystemTime>,
+    key_mtime: Option<std::time::SystemTime>,
+}
+
+fn client_tls_alpn(
+    ca: Option<&str>,
+    cert: Option<&str>,
+    key: Option<&str>,
+    alpn: Vec<Vec<u8>>,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<Vec<(ClientTlsCacheKey, std::sync::Arc<rustls::ClientConfig>)>>> = OnceLock::new();
+    let file_mtime = |p: Option<&str>| {
+        p.filter(|s| *s != "system")
+            .and_then(|s| std::fs::metadata(s).and_then(|m| m.modified()).ok())
+    };
+    let can_cache = ca != Some("system");
+    let cache_key = if can_cache {
+        Some(ClientTlsCacheKey {
+            ca: ca.map(str::to_string),
+            cert: cert.map(str::to_string),
+            key: key.map(str::to_string),
+            alpn: alpn.clone(),
+            ca_mtime: file_mtime(ca),
+            cert_mtime: file_mtime(cert),
+            key_mtime: file_mtime(key),
+        })
+    } else {
+        None
+    };
+    if let Some(ref k) = cache_key {
+        let lock = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(guard) = lock.lock() {
+            if let Some((_, cfg)) = guard.iter().find(|(entry, _)| entry == k) {
+                return Ok(std::sync::Arc::clone(cfg));
+            }
+        }
+    }
+
     let mut roots = rustls::RootCertStore::empty();
     match ca {
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
@@ -170,7 +243,7 @@ pub(crate) fn client_tls(ca: Option<&str>, cert: Option<&str>, key: Option<&str>
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_root_certificates(roots);
-    let config = match (cert, key) {
+    let mut config = match (cert, key) {
         (None, None) => builder.with_no_client_auth(),
         (Some(cert), Some(key)) => {
             let chain = CertificateDer::pem_file_iter(cert).and_then(|c| c.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("cert {}: {}", cert, e))?;
@@ -182,7 +255,21 @@ pub(crate) fn client_tls(ca: Option<&str>, cert: Option<&str>, key: Option<&str>
         }
         _ => return Err("cert and key go together: a certificate, and its key".into()),
     };
-    Ok(std::sync::Arc::new(config))
+    config.resumption = rustls::client::Resumption::in_memory_sessions(256);
+    if !alpn.is_empty() {
+        config.alpn_protocols = alpn;
+    }
+    let arc = std::sync::Arc::new(config);
+    if let Some(k) = cache_key {
+        let lock = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut guard) = lock.lock() {
+            if guard.len() >= 32 {
+                guard.remove(0);
+            }
+            guard.push((k, std::sync::Arc::clone(&arc)));
+        }
+    }
+    Ok(arc)
 }
 
 /// The proxy for `url` from `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY` (either case), unless
@@ -296,7 +383,19 @@ fn opts_of(v: Option<&Value>, fname: &str, line: u32, base: &std::path::Path, sa
     if cert.is_some() != key.is_some() {
         return fail(line, format!("`{}`: `cert` and `key` go together: a certificate, and its key", fname));
     }
-    Ok(Opts { redirects, public_only, cache, timeout_ms, tls: tls_number(ca, cert, key), same_origin: false, held: 0 })
+    let http = match m.get("http") {
+        None | Some(Value::Nil) => HttpProto::Auto,
+        Some(Value::Str(s) | Value::Css(s)) => match s.to_ascii_lowercase().as_str() {
+            "auto" => HttpProto::Auto,
+            "1" | "1.1" | "http/1.1" => HttpProto::H1,
+            "2" | "2.0" | "h2" | "http/2" | "http/2.0" => HttpProto::H2,
+            "h2c" => HttpProto::H2c,
+            "3" | "3.0" | "h3" | "http/3" | "http/3.0" => HttpProto::H3,
+            other => return fail(line, format!("`{}`: `http` is \"auto\", \"1\", \"2\", \"h2c\" or \"3\", got {:?}", fname, other)),
+        },
+        Some(other) => return fail(line, format!("`{}`: `http` is \"auto\", \"1\", \"2\", \"h2c\" or \"3\", got {}", fname, other.repr())),
+    };
+    Ok(Opts { redirects, public_only, cache, timeout_ms, tls: tls_number(ca, cert, key), same_origin: false, held: 0, http })
 }
 
 /// The server's own network is not where a component's calls go (see the
@@ -441,11 +540,98 @@ struct Reply {
     /// Every `Set-Cookie`, which cannot be joined into one header as others are.
     cookies: Vec<String>,
     body: String,
+    trailers: Vec<(String, String)>,
+}
+
+type TrailerSlot = std::sync::Arc<Mutex<Option<Vec<(String, String)>>>>;
+
+fn take_trailers(slot: &TrailerSlot) -> Vec<(String, String)> {
+    slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default()
+}
+
+struct H2Resp {
+    status: u16,
+    headers: Vec<(String, String)>,
+    cookies: Vec<String>,
+    recv: h2::RecvStream,
+    stream: bool,
+    deadline: Option<Instant>,
+    url: String,
+    timeout_ms: u32,
+}
+
+#[cfg(feature = "realtime")]
+struct H3Resp {
+    status: u16,
+    headers: Vec<(String, String)>,
+    cookies: Vec<String>,
+    stream_rx: h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>,
+    _send_req: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    is_stream: bool,
+    deadline: Option<Instant>,
+    url: String,
+    timeout_ms: u32,
+}
+
+enum TransportResponse {
+    H1(ureq::Response),
+    H2(H2Resp),
+    #[cfg(feature = "realtime")]
+    H3(H3Resp),
+}
+
+impl TransportResponse {
+    fn status(&self) -> u16 {
+        match self {
+            Self::H1(r) => r.status(),
+            Self::H2(r) => r.status,
+            #[cfg(feature = "realtime")]
+            Self::H3(r) => r.status,
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::H1(r) => r.header(name),
+            Self::H2(r) => r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()),
+            #[cfg(feature = "realtime")]
+            Self::H3(r) => r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()),
+        }
+    }
+
+    fn cookies(&self) -> Vec<String> {
+        match self {
+            Self::H1(r) => r.all("set-cookie").into_iter().map(str::to_string).collect(),
+            Self::H2(r) => r.cookies.clone(),
+            #[cfg(feature = "realtime")]
+            Self::H3(r) => r.cookies.clone(),
+        }
+    }
 }
 
 /// One call: its answer, the head read, the body not yet. `left`: what is left of the whole
 /// call's `timeout`.
-fn call(o: Opts, stream: bool, method: &str, url: &str, headers: &[(String, String)], body: Option<&(String, Vec<u8>)>, left: Option<Duration>) -> Result<ureq::Response, String> {
+fn call(o: Opts, stream: bool, method: &str, url: &str, headers: &[(String, String)], body: Option<&(String, Vec<u8>)>, left: Option<Duration>) -> Result<TransportResponse, String> {
+    if o.http == HttpProto::H2c && url.starts_with("https://") {
+        return Err(format!("{}: h2c is for plain http:// URLs, not https://", url));
+    }
+    if o.http == HttpProto::H3 {
+        if !url.starts_with("https://") {
+            return Err(format!("{}: HTTP/3 requires an https:// URL", url));
+        }
+        return dispatch_h3(o, stream, method, url, headers, body, left);
+    }
+    let try_h2 = match o.http {
+        HttpProto::H1 => false,
+        HttpProto::H2 | HttpProto::H2c => true,
+        HttpProto::Auto => url.starts_with("https://") && proxy_for(url).is_none(),
+        HttpProto::H3 => false,
+    };
+    if try_h2 {
+        if let Some(h2r) = h2_call(o, stream, method, url, headers, body, left)? {
+            return Ok(TransportResponse::H2(h2r));
+        }
+    }
     if o.public_only && proxy_for(url).is_some() {
         // The host and port the client will ask the proxy for.
         let u = url::Url::parse(url).map_err(|e| format!("{}: {}", url, e))?;
@@ -480,8 +666,573 @@ fn call(o: Opts, stream: bool, method: &str, url: &str, headers: &[(String, Stri
     }))
     .map_err(|_| format!("{}: the HTTP client could not make the call", url))?;
     match res {
-        Ok(r) | Err(ureq::Error::Status(_, r)) => Ok(r),
+        Ok(r) | Err(ureq::Error::Status(_, r)) => Ok(TransportResponse::H1(r)),
         Err(e) => Err(timed_out(o, url, e.to_string())),
+    }
+}
+
+struct PreparedCall {
+    is_https: bool,
+    host_bare: String,
+    addrs: Vec<SocketAddr>,
+    connect_limit: Duration,
+    deadline: Option<Instant>,
+    tls_cfg: Option<std::sync::Arc<rustls::ClientConfig>>,
+    req: http::Request<()>,
+    payload: Option<bytes::Bytes>,
+}
+
+fn prepare_async_call(
+    o: Opts,
+    stream: bool,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&(String, Vec<u8>)>,
+    left: Option<Duration>,
+    alpn: Vec<Vec<u8>>,
+) -> Result<PreparedCall, String> {
+    let parsed = url::Url::parse(url).map_err(|e| format!("{}: {}", url, e))?;
+    let is_https = match parsed.scheme() {
+        "https" => true,
+        "http" => false,
+        other => return Err(format!("{}: unsupported scheme {}", url, other)),
+    };
+    let host_raw = parsed.host_str().unwrap_or("");
+    let host_bare = host_raw.trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = parsed.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 });
+    let netloc = if host_bare.contains(':') { format!("[{}]:{}", host_bare, port) } else { format!("{}:{}", host_bare, port) };
+    let addrs = if o.public_only || !crate::policy::get().private {
+        resolve_public(&netloc).map_err(|e| timed_out(o, url, e.to_string()))?
+    } else {
+        netloc.to_socket_addrs().map_err(|e| timed_out(o, url, e.to_string()))?.collect()
+    };
+    let connect_limit = match left {
+        Some(l) => Duration::from_secs(10).min(l),
+        None => Duration::from_secs(10),
+    };
+    let deadline = match left {
+        Some(l) => Some(Instant::now() + l),
+        None if !stream => Some(Instant::now() + Duration::from_secs(60)),
+        None => None,
+    };
+    let tls_cfg = if is_https {
+        let (ca, cert, key) = if o.tls > 0 {
+            let entry = TLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[o.tls as usize - 1].clone();
+            (entry.0, entry.1, entry.2)
+        } else {
+            (None, None, None)
+        };
+        Some(client_tls_alpn(ca.as_deref(), cert.as_deref(), key.as_deref(), alpn)?)
+    } else {
+        None
+    };
+
+    let custom_host = headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.as_str());
+    let path_q = match parsed.query() {
+        Some(q) => format!("{}?{}", parsed.path(), q),
+        None => parsed.path().to_string(),
+    };
+    let auth = custom_host.map(str::to_string).unwrap_or_else(|| {
+        if let Some(p) = parsed.port() {
+            format!("{}:{}", host_raw, p)
+        } else {
+            host_raw.to_string()
+        }
+    });
+    let uri = format!("{}://{}{}", parsed.scheme(), auth, path_q);
+    let mut builder = http::Request::builder().method(method).uri(uri.as_str());
+    let mut has_ua = false;
+    let mut has_ctype = false;
+    for (k, v) in headers.iter().filter(|(k, _)| !framing_header(k) && !k.eq_ignore_ascii_case("host")) {
+        let lower = k.to_ascii_lowercase();
+        if lower == "user-agent" {
+            has_ua = true;
+        } else if lower == "content-type" {
+            has_ctype = true;
+        }
+        builder = builder.header(lower.as_str(), v.as_str());
+    }
+    if !has_ua {
+        builder = builder.header("user-agent", concat!("quillo/", env!("CARGO_PKG_VERSION")));
+    }
+    if let Some((ctype, _)) = body {
+        if !has_ctype {
+            builder = builder.header("content-type", ctype.as_str());
+        }
+    }
+    let req = builder.body(()).map_err(|e| format!("{}: {}", url, e))?;
+    let payload = body.map(|(_, b)| bytes::Bytes::from(b.clone()));
+    Ok(PreparedCall {
+        is_https,
+        host_bare,
+        addrs,
+        connect_limit,
+        deadline,
+        tls_cfg,
+        req,
+        payload,
+    })
+}
+
+fn dispatch_h3(
+    o: Opts,
+    stream: bool,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&(String, Vec<u8>)>,
+    left: Option<Duration>,
+) -> Result<TransportResponse, String> {
+    #[cfg(feature = "realtime")]
+    {
+        h3_call(o, stream, method, url, headers, body, left).map(TransportResponse::H3)
+    }
+    #[cfg(not(feature = "realtime"))]
+    {
+        let _ = (o, stream, method, url, headers, body, left);
+        Err("HTTP/3 is not built into this binary (`realtime` feature is disabled)".into())
+    }
+}
+
+#[cfg(feature = "realtime")]
+fn h3_call(
+    o: Opts,
+    is_stream: bool,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&(String, Vec<u8>)>,
+    left: Option<Duration>,
+) -> Result<H3Resp, String> {
+    let prep = prepare_async_call(o, is_stream, method, url, headers, body, left, vec![b"h3".to_vec()])?;
+    let tls_cfg = prep.tls_cfg.ok_or_else(|| format!("{}: HTTP/3 requires HTTPS TLS configuration", url))?;
+    let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
+        .map_err(|e| format!("{}: HTTP/3 TLS setup failed: {}", url, e))?;
+    let mut quinn_cfg = quinn::ClientConfig::new(std::sync::Arc::new(quic_tls));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+    transport.stream_receive_window((256 * 1024u32).into());
+    transport.receive_window((2 * 1024 * 1024u32).into());
+    transport.send_window(2 * 1024 * 1024);
+    transport.initial_rtt(Duration::from_millis(20));
+    quinn_cfg.transport_config(std::sync::Arc::new(transport));
+    let deadline = prep.deadline;
+    let connect_limit = prep.connect_limit;
+    let host_bare = prep.host_bare;
+    let h3_req = prep.req;
+    let payload = prep.payload;
+    let op_timeout = move || -> Duration {
+        match deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()),
+            None => Duration::from_secs(300),
+        }
+    };
+    let rt = crate::pg::runtime();
+    let res: Result<H3Resp, String> = rt.block_on(async move {
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in prep.addrs {
+            let bind_addr: SocketAddr = if addr.is_ipv6() {
+                ([0u16; 8], 0).into()
+            } else {
+                ([0u8, 0, 0, 0], 0).into()
+            };
+            let mut endpoint = match quinn::Endpoint::client(bind_addr) {
+                Ok(e) => e,
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+            };
+            endpoint.set_default_client_config(quinn_cfg.clone());
+            let connecting = match endpoint.connect(addr, &host_bare) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+            };
+            let wait = connect_limit.min(op_timeout());
+            if wait.is_zero() {
+                return Err("timed out".into());
+            }
+            match tokio::time::timeout(wait, connecting).await {
+                Ok(Ok(conn)) => {
+                    connected = Some(conn);
+                    break;
+                }
+                Ok(Err(e)) => last_err = Some(e.to_string()),
+                Err(_) => return Err("timed out".into()),
+            }
+        }
+        let conn = connected.ok_or_else(|| last_err.unwrap_or_else(|| "cannot connect over HTTP/3".into()))?;
+        let h3_conn = h3_quinn::Connection::new(conn);
+        let (mut driver, mut send_req) = h3::client::new(h3_conn).await.map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let mut req_stream = send_req.send_request(h3_req).await.map_err(|e| e.to_string())?;
+        if let Some(bytes) = payload {
+            req_stream.send_data(bytes).await.map_err(|e| e.to_string())?;
+        }
+        req_stream.finish().await.map_err(|e| e.to_string())?;
+        let wait = op_timeout();
+        if wait.is_zero() {
+            return Err("timed out".into());
+        }
+        let resp = match tokio::time::timeout(wait, req_stream.recv_response()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => return Err("timed out".into()),
+        };
+        let (headers, cookies) = collect_h2_headers(resp.headers());
+        Ok(H3Resp {
+            status: resp.status().as_u16(),
+            headers,
+            cookies,
+            stream_rx: req_stream,
+            _send_req: send_req,
+            is_stream: is_stream,
+            deadline,
+            url: url.to_string(),
+            timeout_ms: o.timeout_ms,
+        })
+    });
+    res.map_err(|e| timed_out(o, url, e))
+}
+
+fn h2_call(
+    o: Opts,
+    stream: bool,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&(String, Vec<u8>)>,
+    left: Option<Duration>,
+) -> Result<Option<H2Resp>, String> {
+    let alpn = if o.http == HttpProto::H2 {
+        vec![b"h2".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    let prep = prepare_async_call(o, stream, method, url, headers, body, left, alpn)?;
+    let _is_https = prep.is_https;
+    let host_bare = prep.host_bare;
+    let connect_limit = prep.connect_limit;
+    let deadline = prep.deadline;
+    let tls_cfg = prep.tls_cfg;
+    let h2_req = prep.req;
+    let payload = prep.payload;
+    let mut last_err = None;
+    let mut tcp = None;
+    for addr in prep.addrs {
+        match std::net::TcpStream::connect_timeout(&addr, connect_limit) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| timed_out(o, url, last_err.map_or_else(|| format!("cannot connect to {}", url), |e| e.to_string())))?;
+    let _ = tcp.set_nonblocking(true);
+    let _ = tcp.set_nodelay(true);
+    let op_timeout = move || -> Duration {
+        match deadline {
+            Some(d) => d.saturating_duration_since(Instant::now()),
+            None => Duration::from_secs(300),
+        }
+    };
+
+    let rt = crate::pg::runtime();
+    let res: Result<Option<H2Resp>, String> = rt.block_on(async move {
+        let tokio_tcp = tokio::net::TcpStream::from_std(tcp).map_err(|e| e.to_string())?;
+        let mut h2_builder = h2::client::Builder::new();
+        h2_builder
+            .initial_window_size(256 * 1024)
+            .initial_connection_window_size(1024 * 1024)
+            .max_frame_size(32 * 1024)
+            .max_header_list_size(64 * 1024)
+            .max_concurrent_streams(256);
+        let (mut send_req, conn_task): (h2::client::SendRequest<bytes::Bytes>, tokio::task::JoinHandle<()>) = if let Some(cfg) = tls_cfg {
+            let sni = rustls::pki_types::ServerName::try_from(host_bare.to_string()).map_err(|_| format!("{}: invalid TLS server name {}", url, host_bare))?;
+            let connector = tokio_rustls::TlsConnector::from(cfg);
+            let wait = op_timeout();
+            if wait.is_zero() {
+                return Err("timed out".into());
+            }
+            let tls = match tokio::time::timeout(wait, connector.connect(sni, tokio_tcp)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    if o.http == HttpProto::Auto {
+                        return Ok(None);
+                    }
+                    return Err(e.to_string());
+                }
+                Err(_) => return Err("timed out".into()),
+            };
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                if o.http == HttpProto::Auto {
+                    return Ok(None);
+                }
+                return Err(format!("{}: server did not negotiate HTTP/2 (h2)", url));
+            }
+            let wait = op_timeout();
+            if wait.is_zero() {
+                return Err("timed out".into());
+            }
+            let (sr, conn) = tokio::time::timeout(wait, h2_builder.handshake(tls))
+                .await
+                .map_err(|_| "timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+            (sr, tokio::spawn(async move { let _ = conn.await; }))
+        } else {
+            let wait = op_timeout();
+            if wait.is_zero() {
+                return Err("timed out".into());
+            }
+            let (sr, conn) = tokio::time::timeout(wait, h2_builder.handshake(tokio_tcp))
+                .await
+                .map_err(|_| "timed out".to_string())?
+                .map_err(|e| e.to_string())?;
+            (sr, tokio::spawn(async move { let _ = conn.await; }))
+        };
+
+        let end_stream = payload.is_none();
+        let (resp_fut, mut send_stream) = send_req.send_request(h2_req, end_stream).map_err(|e| e.to_string())?;
+        if let Some(bytes) = payload {
+            send_stream.send_data(bytes, true).map_err(|e| e.to_string())?;
+        }
+        let wait = op_timeout();
+        if wait.is_zero() {
+            conn_task.abort();
+            return Err("timed out".into());
+        }
+        let resp = match tokio::time::timeout(wait, resp_fut).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                conn_task.abort();
+                return Err(e.to_string());
+            }
+            Err(_) => {
+                conn_task.abort();
+                return Err("timed out".into());
+            }
+        };
+        let (parts, recv) = resp.into_parts();
+        let (headers, cookies) = collect_h2_headers(&parts.headers);
+        Ok(Some(H2Resp {
+            status: parts.status.as_u16(),
+            headers,
+            cookies,
+            recv,
+            stream,
+            deadline,
+            url: url.to_string(),
+            timeout_ms: o.timeout_ms,
+        }))
+    });
+    res.map_err(|e| timed_out(o, url, e))
+}
+
+fn collect_h2_headers(map: &http::HeaderMap) -> (Vec<(String, String)>, Vec<String>) {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut cookies = Vec::new();
+    for k in map.keys() {
+        let lower = k.as_str().to_ascii_lowercase();
+        let vals: Vec<String> = map.get_all(k).iter().filter_map(|v| v.to_str().ok()).map(str::to_string).collect();
+        if vals.is_empty() {
+            continue;
+        }
+        if lower == "set-cookie" {
+            cookies.extend(vals.iter().cloned());
+        }
+        let joined = vals.join(if lower == "set-cookie" { "\n" } else { ", " });
+        headers.push((lower, joined));
+    }
+    (headers, cookies)
+}
+
+#[cfg(feature = "realtime")]
+struct H3BodyReader {
+    stream_rx: Option<h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>>,
+    _send_req: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    buf: Vec<u8>,
+    pos: usize,
+    trailers: TrailerSlot,
+    is_stream: bool,
+    deadline: Option<Instant>,
+    url: String,
+    timeout_ms: u32,
+}
+
+#[cfg(feature = "realtime")]
+impl Read for H3BodyReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use bytes::Buf;
+        if self.pos < self.buf.len() {
+            let n = out.len().min(self.buf.len() - self.pos);
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            if self.pos == self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+            return Ok(n);
+        }
+        let Some(mut rx) = self.stream_rx.take() else { return Ok(0) };
+        let rt = crate::pg::runtime();
+        let deadline = self.deadline;
+        let is_stream = self.is_stream;
+        let url = &self.url;
+        let timeout_ms = self.timeout_ms;
+        let next = rt.block_on(async {
+            loop {
+                let wait = match deadline {
+                    Some(d) => d.saturating_duration_since(Instant::now()),
+                    None if is_stream => Duration::from_secs(300),
+                    None => Duration::from_secs(60),
+                };
+                if wait.is_zero() {
+                    return Err("timed out".to_string());
+                }
+                match tokio::time::timeout(wait, rx.recv_data()).await {
+                    Ok(Ok(Some(mut chunk))) => {
+                        let mut data = Vec::with_capacity(chunk.remaining());
+                        while chunk.has_remaining() {
+                            let s = chunk.chunk();
+                            data.extend_from_slice(s);
+                            let len = s.len();
+                            chunk.advance(len);
+                        }
+                        if !data.is_empty() {
+                            return Ok(Some((rx, data)));
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        let wait_tr = match deadline {
+                            Some(d) => d.saturating_duration_since(Instant::now()).max(Duration::from_millis(50)),
+                            None => Duration::from_secs(5),
+                        };
+                        if let Ok(Ok(Some(map))) = tokio::time::timeout(wait_tr, rx.recv_trailers()).await {
+                            let (ts, _) = collect_h2_headers(&map);
+                            *self.trailers.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ts);
+                        }
+                        return Ok(None);
+                    }
+                    Ok(Err(e)) => return Err(e.to_string()),
+                    Err(_) => return Err("timed out".into()),
+                }
+            }
+        });
+        match next {
+            Ok(Some((rx, data))) => {
+                self.stream_rx = Some(rx);
+                let n = out.len().min(data.len());
+                out[..n].copy_from_slice(&data[..n]);
+                if n < data.len() {
+                    self.buf = data;
+                    self.pos = n;
+                }
+                Ok(n)
+            }
+            Ok(None) => Ok(0),
+            Err(e) => {
+                let msg = if timeout_ms > 0 && e.contains("timed out") {
+                    format!("{}: took more than {} s (its timeout)", url, timeout_ms as f64 / 1000.0)
+                } else {
+                    e
+                };
+                Err(std::io::Error::other(msg))
+            }
+        }
+    }
+}
+
+struct H2BodyReader {
+    recv: Option<h2::RecvStream>,
+    buf: bytes::Bytes,
+    pos: usize,
+    trailers: TrailerSlot,
+    stream: bool,
+    deadline: Option<Instant>,
+    url: String,
+    timeout_ms: u32,
+}
+
+impl Read for H2BodyReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.buf.len() {
+            let n = out.len().min(self.buf.len() - self.pos);
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            if self.pos == self.buf.len() {
+                self.buf = bytes::Bytes::new();
+                self.pos = 0;
+            }
+            return Ok(n);
+        }
+        let Some(mut recv) = self.recv.take() else { return Ok(0) };
+        let rt = crate::pg::runtime();
+        let deadline = self.deadline;
+        let stream = self.stream;
+        let url = &self.url;
+        let timeout_ms = self.timeout_ms;
+        let next = rt.block_on(async {
+            loop {
+                let wait = match deadline {
+                    Some(d) => d.saturating_duration_since(Instant::now()),
+                    None if stream => Duration::from_secs(300),
+                    None => Duration::from_secs(60),
+                };
+                if wait.is_zero() {
+                    return Err("timed out".to_string());
+                }
+                match tokio::time::timeout(wait, recv.data()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                        if !chunk.is_empty() {
+                            return Ok(Some((recv, chunk)));
+                        }
+                    }
+                    Ok(Some(Err(e))) => return Err(e.to_string()),
+                    Ok(None) => {
+                        let wait_tr = match deadline {
+                            Some(d) => d.saturating_duration_since(Instant::now()).max(Duration::from_millis(50)),
+                            None => Duration::from_secs(5),
+                        };
+                        if let Ok(Ok(Some(map))) = tokio::time::timeout(wait_tr, recv.trailers()).await {
+                            let (ts, _) = collect_h2_headers(&map);
+                            *self.trailers.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ts);
+                        }
+                        return Ok(None);
+                    }
+                    Err(_) => return Err("timed out".to_string()),
+                }
+            }
+        });
+        match next {
+            Ok(Some((recv, chunk))) => {
+                self.recv = Some(recv);
+                let n = out.len().min(chunk.len());
+                out[..n].copy_from_slice(&chunk[..n]);
+                if n < chunk.len() {
+                    self.buf = chunk;
+                    self.pos = n;
+                }
+                Ok(n)
+            }
+            Ok(None) => Ok(0),
+            Err(e) => {
+                let msg = if timeout_ms > 0 && e.contains("timed out") {
+                    format!("{}: took more than {} s (its timeout)", url, timeout_ms as f64 / 1000.0)
+                } else {
+                    e
+                };
+                Err(std::io::Error::other(msg))
+            }
+        }
     }
 }
 
@@ -501,7 +1252,7 @@ fn framing_header(name: &str) -> bool {
 /// program's headers stay behind but for those that say what it takes (`accept`, `user-agent`,
 /// ...): `x-api-key` went on to another port (FEEDBACK51.md, Q-649; branch feedback51-fixes).
 /// A site's call (`same_origin`) puts the `Set-Cookie`s of each answer it went past in `passed`.
-fn follow(o: Opts, stream: bool, method: &str, url: &str, headers: &[(String, String)], body: Option<(String, Vec<u8>)>, passed: &mut Vec<String>) -> Result<(String, ureq::Response), String> {
+fn follow(o: Opts, stream: bool, method: &str, url: &str, headers: &[(String, String)], body: Option<(String, Vec<u8>)>, passed: &mut Vec<String>) -> Result<(String, TransportResponse), String> {
     let mut url = url.to_string();
     let mut headers = headers.to_vec();
     let mut hops = 0;
@@ -538,7 +1289,7 @@ fn follow(o: Opts, stream: bool, method: &str, url: &str, headers: &[(String, St
         let Some(next) = next else { return Ok((url, resp)) };
         // A site's own cookies, set on the way: every answer here is from its origin (Q-973).
         if o.same_origin {
-            passed.extend(resp.all("set-cookie").into_iter().map(str::to_string));
+            passed.extend(resp.cookies());
         }
         hops += 1;
         if hops > o.redirects {
@@ -726,12 +1477,12 @@ fn too_busy(url: &str) -> String {
 fn send(o: Opts, method: &str, url: &str, headers: &[(String, String)], body: Option<(String, Vec<u8>)>, most: u64) -> Result<Reply, Unsent> {
     let mut passed = Vec::new();
     let (url, resp) = follow(o, false, method, url, headers, body, &mut passed)?;
-    let (status, headers, last, reader) = head_of(o, &url, method, resp)?;
+    let (status, headers, last, reader, trailers) = head_of(o, &url, method, resp)?;
     // Those set on the way first, so that the last answer's have the last word.
     passed.extend(last);
     let cookies = passed;
     let body = read_text(o, &url, reader, most)?;
-    Ok(Reply { status, headers, cookies, body })
+    Ok(Reply { status, headers, cookies, body, trailers: take_trailers(&trailers) })
 }
 
 /// An answer's body read whole, as its text, held to `most` (`send`'s, and `save`'s for an answer
@@ -817,14 +1568,14 @@ fn save_to(it: &Interp, fname: &str, opts: Option<&Value>, o: Opts, line: u32) -
 fn send_saved(o: Opts, method: &str, url: &str, headers: &[(String, String)], body: Option<(String, Vec<u8>)>, most: u64, to: &SaveTo) -> Result<(Reply, Option<u64>), Unsent> {
     let mut passed = Vec::new();
     let (url, resp) = follow(o, false, method, url, headers, body, &mut passed)?;
-    let (status, headers, last, reader) = head_of(o, &url, method, resp)?;
+    let (status, headers, last, reader, trailers) = head_of(o, &url, method, resp)?;
     passed.extend(last);
     if !(200..300).contains(&status) {
         let body = read_text(o, &url, reader, most)?;
-        return Ok((Reply { status, headers, cookies: passed, body }, None));
+        return Ok((Reply { status, headers, cookies: passed, body, trailers: take_trailers(&trailers) }, None));
     }
     let n = write_answer(o, &url, reader, to).map_err(Unsent::Said)?;
-    Ok((Reply { status, headers, cookies: passed, body: String::new() }, Some(n)))
+    Ok((Reply { status, headers, cookies: passed, body: String::new(), trailers: take_trailers(&trailers) }, Some(n)))
 }
 
 /// The files a save of this name left beside it when its process ended as it wrote (a crash, a
@@ -939,14 +1690,62 @@ pub(crate) fn site_post(url: &str, headers: &[(String, String)], body: Vec<u8>) 
 }
 
 /// An answer's status, headers, `Set-Cookie`s and body.
-type Head = (u16, Vec<(String, String)>, Vec<String>, Body);
+type Head = (u16, Vec<(String, String)>, Vec<String>, Body, TrailerSlot);
 
 /// The answer's status, headers (a repeated one joined with `, `, as RFC 9110 §5.3 allows; the
 /// `Set-Cookie`s, which cannot be, with a line break), its `Set-Cookie`s, and its body decoded
 /// (FEEDBACK36.md, Q-435 and Q-438; branch feedback36-39). Interim answers are passed over to
 /// the final one: a `103 Early Hints` was taken for the answer, and the call waited out its
 /// time limit for its body (Q-436).
-fn head_of(o: Opts, url: &str, method: &str, resp: ureq::Response) -> Result<Head, String> {
+fn finish_async_head(
+    status: u16,
+    mut headers: Vec<(String, String)>,
+    cookies: Vec<String>,
+    raw: Body,
+    trailers: TrailerSlot,
+) -> Result<Head, String> {
+    let coding = headers.iter().find(|(k, _)| k == "content-encoding").map(|(_, v)| v.trim().to_ascii_lowercase());
+    let reader = decoded(coding.as_deref(), raw)?;
+    if coding.is_some() {
+        headers.retain(|(k, _)| k != "content-encoding" && k != "content-length");
+    }
+    Ok((status, headers, cookies, reader, trailers))
+}
+
+fn head_of(o: Opts, url: &str, method: &str, resp: TransportResponse) -> Result<Head, String> {
+    let resp = match resp {
+        TransportResponse::H2(mut r) => {
+            let trailers = std::sync::Arc::new(Mutex::new(None));
+            let raw: Body = Box::new(H2BodyReader {
+                recv: Some(r.recv),
+                buf: bytes::Bytes::new(),
+                pos: 0,
+                trailers: trailers.clone(),
+                stream: r.stream,
+                deadline: r.deadline,
+                url: std::mem::take(&mut r.url),
+                timeout_ms: r.timeout_ms,
+            });
+            return finish_async_head(r.status, r.headers, r.cookies, raw, trailers);
+        }
+        #[cfg(feature = "realtime")]
+        TransportResponse::H3(mut r) => {
+            let trailers = std::sync::Arc::new(Mutex::new(None));
+            let raw: Body = Box::new(H3BodyReader {
+                stream_rx: Some(r.stream_rx),
+                _send_req: r._send_req,
+                buf: Vec::new(),
+                pos: 0,
+                trailers: trailers.clone(),
+                is_stream: r.is_stream,
+                deadline: r.deadline,
+                url: std::mem::take(&mut r.url),
+                timeout_ms: r.timeout_ms,
+            });
+            return finish_async_head(r.status, r.headers, r.cookies, raw, trailers);
+        }
+        TransportResponse::H1(r) => r,
+    };
     let status = resp.status();
     if (100..200).contains(&status) && status != 101 {
         // ureq reads an interim answer as one whose body lasts until the connection closes:
@@ -971,7 +1770,7 @@ fn head_of(o: Opts, url: &str, method: &str, resp: ureq::Response) -> Result<Hea
     if coding.is_some() {
         headers.retain(|(k, _)| k != "content-encoding" && k != "content-length");
     }
-    Ok((status, headers, cookies, reader))
+    Ok((status, headers, cookies, reader, std::sync::Arc::new(Mutex::new(None))))
 }
 
 /// A body in the coding its `Content-Encoding` names, decoded: ureq decodes gzip and brotli,
@@ -1041,7 +1840,7 @@ fn after_interim(o: Opts, url: &str, method: &str, mut rest: Body) -> Result<Hea
                 let coding = header("content-encoding").map(|c| c.trim().to_ascii_lowercase());
                 let reader = decoded(coding.as_deref(), framed)?;
                 headers.retain(|(k, _)| k != "content-encoding" && k != "transfer-encoding" && (coding.is_none() || k != "content-length"));
-                return Ok((status, headers, cookies, reader));
+                return Ok((status, headers, cookies, reader, std::sync::Arc::new(Mutex::new(None))));
             }
             Ok(httparse::Status::Partial) if buf.len() < 100 << 10 => {
                 let n = rest.read(&mut chunk).map_err(|e| timed_out(o, url, e.to_string()))?;
@@ -1142,8 +1941,8 @@ fn cache() -> std::sync::MutexGuard<'static, (HashMap<String, Cached>, usize)> {
 /// the client drops) was the same call as one with headers that held the rest (FEEDBACK71.md,
 /// Q-974; branch security). Each option is named, so that one added later cannot be left out.
 fn cache_key(o: Opts, method: &str, url: &str, headers: &[(String, String)], body: Option<&(String, Vec<u8>)>) -> String {
-    let Opts { redirects, public_only, cache, timeout_ms, tls, same_origin, held } = o;
-    let opts = format!("{} {} {} {} {} {} {}", redirects, public_only, cache, timeout_ms, tls, same_origin, held);
+    let Opts { redirects, public_only, cache, timeout_ms, tls, same_origin, held, http } = o;
+    let opts = format!("{} {} {} {} {} {} {} {}", redirects, public_only, cache, timeout_ms, tls, same_origin, held, http.tag());
     let mut hs: Vec<(String, &str)> = headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.as_str())).collect();
     hs.sort();
     let (ctype, bytes) = body.map_or(("", &[][..]), |(t, b)| (t.as_str(), b.as_slice()));
@@ -1171,7 +1970,10 @@ fn cached(key: &str) -> Option<Reply> {
 }
 
 fn keep(key: String, secs: u32, reply: &Reply) {
-    let size = key.len() + reply.body.len() + reply.headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+    let size = key.len()
+        + reply.body.len()
+        + reply.headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+        + reply.trailers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
     if size > CACHE_BYTES / 4 {
         return;
     }
@@ -1253,6 +2055,7 @@ fn do_request(it: &mut Interp, fname: &str, method: &str, url: &Value, body: &Va
             m.insert("status".into(), Value::Int(reply.status as i64));
             m.insert("ok".into(), Value::Bool((200..300).contains(&reply.status)));
             m.insert("headers".into(), Value::map(reply.headers.into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
+            m.insert("trailers".into(), Value::map(reply.trailers.into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
             m.insert("file".into(), if bytes.is_some() { Value::str(shown) } else { Value::Nil });
             m.insert("bytes".into(), Value::Int(bytes.unwrap_or(0) as i64));
             // An answer not saved says why in its own words.
@@ -1291,6 +2094,7 @@ fn do_request(it: &mut Interp, fname: &str, method: &str, url: &Value, body: &Va
     m.insert("status".into(), Value::Int(reply.status as i64));
     m.insert("ok".into(), Value::Bool((200..300).contains(&reply.status)));
     m.insert("headers".into(), Value::map(reply.headers.into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
+    m.insert("trailers".into(), Value::map(reply.trailers.into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
     // Each `Set-Cookie` as it came (FEEDBACK36.md, Q-435; branch feedback36-39).
     m.insert("cookies".into(), Value::list(reply.cookies.into_iter().map(Value::str).collect()));
     m.insert("body".into(), Value::str(reply.body));
@@ -1550,7 +2354,7 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         },
     };
     let u = url.to_string();
-    let (status, headers, cookies, mut reader) = match it.unlocked(move || open(o, &method, &u, &hdrs, payload)) {
+    let (status, headers, cookies, mut reader, trailers) = match it.unlocked(move || open(o, &method, &u, &hdrs, payload)) {
         Ok(r) => r,
         Err(e) => return Ok(Value::err(Value::str(format!("http: {}", e)))),
     };
@@ -1575,6 +2379,7 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             Err(Unread::Io(e)) => return Ok(Value::err(Value::str(format!("http: {}: {}", url, e)))),
             Err(Unread::Busy) => return Ok(Value::err(Value::str(format!("http: {}", too_busy(&url))))),
         };
+        m.insert("trailers".into(), Value::map(take_trailers(&trailers).into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
         m.insert("body".into(), Value::str(crate::value::lossy_held(bytes).map_err(|o| o.at(line))?));
         return Ok(Value::map(m));
     }
@@ -1617,10 +2422,12 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         for mut piece in got {
             piece.truncate(params);
             if matches!(it.call(&f, piece, line)?, Value::Bool(false)) {
+                m.insert("trailers".into(), Value::map(take_trailers(&trailers).into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
                 return Ok(Value::map(m));
             }
         }
         if end {
+            m.insert("trailers".into(), Value::map(take_trailers(&trailers).into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
             return Ok(Value::map(m));
         }
     }
@@ -1665,6 +2472,8 @@ mod tests {
             Opts { redirects: 0, ..DEFAULT_OPTS },
             Opts { public_only: true, ..DEFAULT_OPTS },
             Opts { same_origin: true, ..DEFAULT_OPTS },
+            Opts { http: HttpProto::H2, ..DEFAULT_OPTS },
+            Opts { http: HttpProto::H3, ..DEFAULT_OPTS },
         ];
         let url = "https://127.0.0.1:4863/balance";
         let keys: std::collections::HashSet<String> = all.iter().map(|o| cache_key(*o, "GET", url, &[], None)).collect();

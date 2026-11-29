@@ -1,0 +1,626 @@
+// Quillo Multi-Protocol Lab — interactive showcase exercising:
+// - HTTP/1.1 & HTTP/1.0
+// - HTTPS / TLS (--https) + ALPN (h2 & http/1.1)
+// - HTTP/2 over TLS (h2) & HTTP/2 Cleartext prior knowledge (h2c)
+// - HTTP/3 over QUIC + Alt-Svc advertisement (--http3)
+// - Response & stream trailers (respond(..., { trailers }), stream(..., { trailers }), send(..., { trailers }))
+// - WebTransport (HTTP/3 datagrams + streams via channel.*) & WebSocket fallback
+// - Live Data (live / watch / publish over WebSocket)
+// - Server-Sent Events (events + listen) & chunked/NDJSON streaming (stream + http.stream + receive)
+// - Raw UDP datagram sockets (udp.listen + udp.send + udp.reply)
+// - Concurrent parallel() probes persisted to SQLite (db.open / db.migrate)
+
+db.open("data/lab.db")
+db.migrate("migrations")
+
+site_headers({
+    "strict-transport-security": "max-age=31536000; includeSubDomains",
+    "referrer-policy": "no-referrer",
+    "x-frame-options": "DENY",
+    "permissions-policy": "geolocation=(), camera=(), microphone=()",
+    server: null,
+})
+
+let UDP_PORT = int(env("LAB_UDP_PORT", "9445")) ?? 9445
+let H2C_TARGET = env("LAB_H2C_URL", "http://127.0.0.1:8081")
+let CA_FILE = env("LAB_CA", "")
+let HTTPS_OVERRIDE = env("LAB_HTTPS_URL", "")
+let beat = 0
+let rate_buckets = {}
+
+fn clamp_text(s: str, max_len: int = 256) -> str {
+    let trimmed = s.trim()
+    len(trimmed) > max_len ? slice(trimmed, 0, max_len) : trimmed
+}
+
+fn allow_rate(bucket: str, max_hits: int, window_ms: int) -> bool with time {
+    let t = now()
+    if len(keys(rate_buckets)) > 512 {
+        rate_buckets = {}
+    }
+    let entry = rate_buckets[bucket]
+    if entry == null || t - entry.ts > window_ms {
+        rate_buckets = set(rate_buckets, bucket, { ts: t, count: 1 })
+        return true
+    }
+    if entry.count >= max_hits {
+        return false
+    }
+    rate_buckets = set(rate_buckets, bucket, { ts: entry.ts, count: entry.count + 1 })
+    true
+}
+
+every(2000, () => {
+    beat += 1
+    publish("ticks")
+})
+
+// ---- Raw UDP listener + telemetry -------------------------------------------
+
+udp.listen(UDP_PORT, (pkt) => {
+    let from_host = pkt.from.host ?? str(pkt.from)
+    let from_port = pkt.from.port ?? pkt.port
+    let sender = `${from_host}:${from_port}`
+    let safe_payload = clamp_text(pkt.text, 512)
+    let reply_text = json.stringify({
+        ack: true,
+        from: from_host,
+        port: from_port,
+        echo: safe_payload,
+        server_beat: beat,
+    })
+    let _ = db.exec(
+        "insert into udp_log (received_at, sender, payload, ack) values (?, ?, ?, ?)",
+        now(),
+        sender,
+        safe_payload,
+        reply_text
+    )
+    let _ = db.exec("delete from udp_log where id not in (select id from udp_log order by id desc limit 100)")
+    let _ = udp.reply(pkt, reply_text)
+    channel.broadcast("telemetry", {
+        kind: "udp",
+        sender,
+        payload: safe_payload,
+        ts: now(),
+    })
+    publish("probes")
+})
+
+// ---- WebTransport / WebSocket Channel ---------------------------------------
+
+channel.on("telemetry", (msg, peer) => {
+    if !allow_rate(`ch:${peer.id}`, 30, 5000) {
+        return null
+    }
+    let mode = msg.reliable == true ? "stream" : "datagram"
+    let payload = clamp_text(str(msg.text ?? ""), 256)
+    channel.send("telemetry", peer, {
+        kind: "echo",
+        peer_id: peer.id,
+        mode,
+        payload,
+        server_beat: beat,
+        ts: now(),
+    }, { reliable: msg.reliable == true })
+    channel.broadcast("telemetry", {
+        kind: "peer-event",
+        peer_id: peer.id,
+        mode,
+        summary: `Peer ${peer.id} sent via ${mode}`,
+        ts: now(),
+    }, { except: peer })
+})
+
+// ---- Protocol Endpoints (HTTP/1.1, HTTP/2 h2/h2c, HTTP/3, Trailers, SSE) ----
+
+route GET /favicon.ico = respond(204, "", { "cache-control": "public, max-age=86400" })
+
+route GET /api/probe {
+    let body = json.stringify({
+        protocol: request.protocol,
+        scheme: request.scheme,
+        host: request.host,
+        method: request.method,
+        beat,
+        ts: now(),
+    })
+    respond(200, body, {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+        trailers: {
+            "x-probe-protocol": request.protocol,
+            "x-probe-scheme": request.scheme,
+            "x-digest": `beat-${beat}`,
+        },
+    })
+}
+
+route POST /api/echo {
+    if len(request.body) > 4096 {
+        return respond(413, json.stringify({ error: "payload too large (max 4096 bytes)" }), {
+            "content-type": "application/json",
+        })
+    }
+    let body = json.stringify({
+        protocol: request.protocol,
+        scheme: request.scheme,
+        received: request.body,
+        ts: now(),
+    })
+    respond(200, body, {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+        trailers: {
+            "x-echo-protocol": request.protocol,
+            "x-echo-bytes": str(len(request.body)),
+        },
+    })
+}
+
+route GET /api/stream = stream((send) => {
+    let proto = request.protocol
+    let sch = request.scheme
+    send({ chunk: 1, protocol: proto, scheme: sch, label: "frame-alpha" })
+    sleep(10)
+    send({ chunk: 2, protocol: proto, scheme: sch, label: "frame-beta" })
+    sleep(10)
+    send({ chunk: 3, protocol: proto, scheme: sch, label: "frame-gamma" }, {
+        trailers: {
+            "x-stream-protocol": proto,
+            "x-stream-scheme": sch,
+            "x-stream-checksum": "sha256:9f86d0",
+        },
+    })
+}, { type: "application/x-ndjson" })
+
+route GET /events/ticks = events((send) => {
+    let sent = 0
+    while sent < 300 {
+        send({
+            beat,
+            protocol: request.protocol,
+            scheme: request.scheme,
+            peers: len(channel.peers("telemetry")),
+            ts: now(),
+        }, { event: "tick", retry: 1500 })
+        sent += 1
+        sleep(1200)
+    }
+})
+
+// ---- Helpers & Multi-Protocol Probes ----------------------------------------
+
+fn base_target() -> str {
+    if len(HTTPS_OVERRIDE) > 0 { return HTTPS_OVERRIDE }
+    let srv = platform().server
+    srv != null ? srv.url : "http://127.0.0.1:8080"
+}
+
+fn tls_ca() -> str? {
+    len(CA_FILE) > 0 ? CA_FILE : null
+}
+
+fn make_probe_row(
+    name: str,
+    requested: str,
+    wire_protocol: str,
+    scheme: str,
+    status: int,
+    ok: bool,
+    alt_svc: str,
+    trailers: map,
+    latency_ms: int,
+    detail: str
+) -> map {
+    {
+        name,
+        requested,
+        wire_protocol,
+        scheme,
+        status,
+        ok,
+        alt_svc,
+        trailers,
+        latency_ms,
+        detail,
+    }
+}
+
+fn persist_probes(rows: list) with db, time {
+    let ts = now()
+    let _ = db.transaction(() => {
+        for r in rows {
+            db.exec(
+                "insert into probes (created_at, name, requested, wire_protocol, scheme, status, ok, alt_svc, trailers_json, latency_ms, detail) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ts,
+                r.name,
+                r.requested,
+                r.wire_protocol,
+                r.scheme,
+                r.status,
+                r.ok ? 1 : 0,
+                r.alt_svc,
+                json.stringify(r.trailers),
+                r.latency_ms,
+                r.detail
+            )?
+        }
+        db.exec("delete from probes where id not in (select id from probes order by id desc limit 200)")
+    })
+    publish("probes")
+}
+
+fn run_http_probe(label: str, url: str, proto_opt: str, ca_path: str?) with http, time {
+    let t0 = now()
+    let opts = ca_path != null
+        ? { http: proto_opt, ca: ca_path, public_only: false, timeout: 4 }
+        : { http: proto_opt, public_only: false, timeout: 4 }
+    let r = http.get(url, {}, opts)
+    let dt = now() - t0
+    if is_err(r) {
+        return make_probe_row(label, proto_opt, "err", "-", 0, false, "", {}, dt, error(r))
+    }
+    let data = r.json ?? {}
+    let wire = data.protocol ?? "?"
+    let sch = data.scheme ?? "?"
+    let alt = r.headers["alt-svc"] ?? ""
+    let tr = r.trailers ?? {}
+    let detail = `status=${r.status} headers=${len(keys(r.headers))} trailers=${len(keys(tr))}`
+    make_probe_row(label, proto_opt, str(wire), str(sch), r.status, r.ok, str(alt), tr, dt, detail)
+}
+
+fn run_stream_probe(label: str, url: str, proto_opt: str, ca_path: str?) with http, time {
+    let t0 = now()
+    let opts = ca_path != null
+        ? { http: proto_opt, ca: ca_path, public_only: false, timeout: 5 }
+        : { http: proto_opt, public_only: false, timeout: 5 }
+    let count = 0
+    let wire = "?"
+    let sch = "?"
+    let r = http.stream(url, (item) => {
+        count += 1
+        if item.protocol != null { wire = item.protocol }
+        if item.wire != null { wire = item.wire }
+        if item.scheme != null { sch = item.scheme }
+    }, opts)
+    let dt = now() - t0
+    if is_err(r) {
+        return make_probe_row(label, `${proto_opt}-stream`, "err", "-", 0, false, "", {}, dt, error(r))
+    }
+    let tr = r.trailers ?? {}
+    let alt = r.headers["alt-svc"] ?? ""
+    make_probe_row(label, `${proto_opt}-stream`, str(wire), str(sch), r.status, r.ok, str(alt), tr, dt, `chunks=${count} trailers=${len(keys(tr))}`)
+}
+
+fn run_udp_probe(msg_text: str) with net, time {
+    let t0 = now()
+    let payload = json.stringify({ source: "matrix", msg: clamp_text(msg_text, 256), ts: now() })
+    let sent = udp.send("127.0.0.1", UDP_PORT, payload)
+    let dt = now() - t0
+    if is_err(sent) {
+        return make_probe_row("UDP Datagram", "udp", "UDP", "udp", 0, false, "", {}, dt, error(sent))
+    }
+    make_probe_row("UDP Datagram", "udp", "UDP", "udp", 200, true, "", {}, dt, `sent ${len(payload)} bytes to 127.0.0.1:${UDP_PORT}`)
+}
+
+server fn run_all_probes() with http, db, net, time {
+    if !allow_rate("rpc:probes", 15, 5000) {
+        return err("rate limit: wait a moment before probing again")
+    }
+    let target = base_target()
+    let ca = tls_ca()
+    let results = parallel([
+        () => run_http_probe("HTTP/1.1", `${target}/api/probe`, "1", ca),
+        () => run_http_probe("HTTP/2 (ALPN)", `${target}/api/probe`, "2", ca),
+        () => run_stream_probe("HTTP/2 Stream", `${target}/api/stream`, "2", ca),
+        () => run_http_probe("HTTP/3 (QUIC)", `${target}/api/probe`, "3", ca),
+        () => run_stream_probe("HTTP/3 Stream", `${target}/api/stream`, "3", ca),
+        () => run_http_probe("HTTP/2 Cleartext (h2c)", `${H2C_TARGET}/echo`, "h2c", null),
+        () => run_stream_probe("HTTP/2 h2c Stream", `${H2C_TARGET}/stream`, "h2c", null),
+        () => run_udp_probe("hello-from-parallel-probe"),
+    ])
+    persist_probes(results)
+    results
+}
+
+server fn send_udp_burst(text: str, count: int = 1) with net, db, time {
+    if !allow_rate("rpc:udp", 15, 5000) {
+        return err("rate limit: wait a moment before sending more UDP bursts")
+    }
+    let clean = clamp_text(text, 256)
+    let n = count < 1 ? 1 : (count > 5 ? 5 : count)
+    let out = []
+    for i in range(0, n) {
+        let p = run_udp_probe(`${clean} #${i + 1}`)
+        out = out + [p]
+    }
+    persist_probes(out)
+    out
+}
+
+server fn clear_logs() with db, time {
+    if !allow_rate("rpc:clear", 5, 5000) {
+        return err("rate limit: clear logs cooldown")
+    }
+    let _ = db.transaction(() => {
+        db.exec("delete from probes")?
+        db.exec("delete from udp_log")
+    })
+    publish("probes")
+    true
+}
+
+server fn load_dashboard() -> map with db {
+    watch("probes")
+    let recent_probes = db.query("select id, created_at, name, requested, wire_protocol, scheme, status, ok, alt_svc, trailers_json, latency_ms, detail from probes order by id desc limit 14") ?? []
+    let recent_udp = db.query("select id, received_at, sender, payload, ack from udp_log order by id desc limit 8") ?? []
+    {
+        beat,
+        udp_port: UDP_PORT,
+        h2c_target: H2C_TARGET,
+        https_target: base_target(),
+        recent_probes,
+        recent_udp,
+    }
+}
+
+// ---- Reactive Frontend Components -------------------------------------------
+
+component ProbeRunner() {
+    state busy = false
+    state results = []
+    state last_run = ""
+
+    <section.card id="matrix-card">
+        <div.card-head>
+            <div>
+                <h2>1. Multi-Protocol Probe Matrix</h2>
+                <p.muted>Runs HTTP/1.1, HTTP/2 (ALPN + h2c), HTTP/3 (QUIC), chunked/trailer streams, and raw UDP in <code>parallel()</code>.</p>
+            </div>
+            <div.row>
+                <button id="run-probes" type="button" disabled={busy} @click={() => {
+                    busy = true
+                    let r = run_all_probes()
+                    if !is_err(r) { results = r }
+                    last_run = `Completed ${len(results)} probes`
+                    busy = false
+                }}>{busy ? "Probing..." : "Run All Probes"}</button>
+                <button.sec id="clear-logs" type="button" @click={() => {
+                    let _ = clear_logs()
+                    results = []
+                    last_run = "Cleared SQLite logs"
+                }}>Clear Logs</button>
+            </div>
+        </div>
+        {len(last_run) > 0 && <p.status-note>{last_run}</p>}
+        <div.probe-grid>
+            {for p in results =>
+                <div class={p.ok ? "probe-tile ok" : "probe-tile fail"}>
+                    <div.tile-top>
+                        <strong>{p.name}</strong>
+                        <span class={p.ok ? "badge ok" : "badge fail"}>{p.ok ? `${p.status} · ${p.latency_ms}ms` : "OFFLINE"}</span>
+                    </div>
+                    <div.tile-meta>
+                        <code>wire: {p.wire_protocol}</code>
+                        <code>scheme: {p.scheme}</code>
+                    </div>
+                    {len(p.alt_svc) > 0 && <div.kv>Alt-Svc: <code>{p.alt_svc}</code></div>}
+                    {len(keys(p.trailers)) > 0 && <div.kv>Trailers: <code>{json.stringify(p.trailers)}</code></div>}
+                    <div.tile-detail>{p.detail}</div>
+                </div>
+            }
+        </div>
+    </section>
+}
+
+component StreamingAndRealtime() {
+    state sse_beat = 0
+    state sse_proto = "-"
+    state sse_scheme = "-"
+    state sse_peers = 0
+    state stream_chunks = []
+    state streaming = false
+    state ch_input = "ping-protocol-lab"
+    state ch_reliable = false
+    state ch_events = []
+
+    listen("/events/ticks", (ev) => {
+        if ev.beat != null { sse_beat = ev.beat }
+        if ev.protocol != null { sse_proto = ev.protocol }
+        if ev.scheme != null { sse_scheme = ev.scheme }
+        if ev.peers != null { sse_peers = ev.peers }
+    })
+
+    let ch = channel.open("telemetry", (msg) => {
+        ch_events = slice([msg] + ch_events, 0, 8)
+    })
+
+    <section.card id="realtime-card">
+        <div.card-head>
+            <div>
+                <h2>2. WebTransport Channels, SSE Events &amp; Stream Receive</h2>
+                <p.muted>Live SSE heartbeat via <code>events</code>/<code>listen</code>, NDJSON streaming via <code>receive</code>, and HTTP/3 datagram/stream channel via <code>channel.open</code>.</p>
+            </div>
+            <span.pill>SSE beat #{sse_beat} ({sse_proto}/{sse_scheme}) · {sse_peers} peers</span>
+        </div>
+
+        <div.split-two>
+            <div.subbox>
+                <div.row>
+                    <strong>WebTransport / Channel</strong>
+                    <label.chk>
+                        <input type="checkbox" checked={ch_reliable} onchange={(e) => { ch_reliable = !ch_reliable }}/>
+                        <span>reliable stream</span>
+                    </label>
+                </div>
+                <div.row>
+                    <input id="ch-msg" value={ch_input} oninput={(e) => { ch_input = e.target.value }}/>
+                    <button id="ch-send" type="button" @click={() => {
+                        ch.send({ text: ch_input, reliable: ch_reliable }, { reliable: ch_reliable })
+                    }}>Send Channel Msg</button>
+                </div>
+                <ul.compact>
+                    {for m in ch_events =>
+                        <li><code>{m.kind ?? "msg"}</code> {m.mode ?? ""} · {m.payload ?? m.summary ?? json.stringify(m)}</li>
+                    }
+                </ul>
+            </div>
+
+            <div.subbox>
+                <div.row>
+                    <strong>HTTP Stream Receive</strong>
+                    <button id="rx-stream" type="button" disabled={streaming} @click={() => {
+                        streaming = true
+                        stream_chunks = []
+                        receive("/api/stream", (part) => {
+                            stream_chunks = stream_chunks + [part]
+                        })
+                        streaming = false
+                    }}>{streaming ? "Receiving..." : "Receive /api/stream"}</button>
+                </div>
+                <ul.compact>
+                    {for c in stream_chunks =>
+                        <li><code>#{c.chunk ?? "?"}</code> {c.label ?? c} ({c.protocol ?? "-"}/{c.scheme ?? "-"})</li>
+                    }
+                </ul>
+            </div>
+        </div>
+    </section>
+}
+
+component UdpAndLiveTables() {
+    state udp_text = "telemetry:temp=23.4C"
+    state dash = live(load_dashboard)
+
+    <section.card id="live-card">
+        <div.card-head>
+            <div>
+                <h2>3. Raw UDP Sockets &amp; Live Data WebSocket</h2>
+                <p.muted>Sends UDP packets to <code>udp.listen({dash.udp_port ?? 9445})</code>; replies and SQLite writes stream automatically via <code>live()</code>.</p>
+            </div>
+            <span.pill>Server beat #{dash.beat ?? 0}</span>
+        </div>
+
+        <div.row>
+            <input id="udp-input" value={udp_text} oninput={(e) => { udp_text = e.target.value }}/>
+            <button id="udp-send-btn" type="button" @click={() => {
+                let _ = send_udp_burst(udp_text, 1)
+            }}>Send UDP Packet</button>
+            <button.sec id="udp-burst-btn" type="button" @click={() => {
+                let _ = send_udp_burst(udp_text, 3)
+            }}>Send 3x Burst</button>
+        </div>
+
+        <div.split-two>
+            <div>
+                <h3>Recent Protocol Probes (SQLite + Live)</h3>
+                <div.table-wrap>
+                    <table>
+                        <thead>
+                            <tr><th>Probe</th><th>Wire</th><th>Scheme</th><th>Latency</th><th>Trailers</th></tr>
+                        </thead>
+                        <tbody>
+                            {for r in (dash.recent_probes ?? []) =>
+                                <tr>
+                                    <td>{r.name}</td>
+                                    <td><code>{r.wire_protocol}</code></td>
+                                    <td>{r.scheme}</td>
+                                    <td>{r.latency_ms} ms</td>
+                                    <td><code>{r.trailers_json}</code></td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div>
+                <h3>UDP Packet Log</h3>
+                <ul.compact>
+                    {for u in (dash.recent_udp ?? []) =>
+                        <li><code>{u.sender}</code> → {u.payload}</li>
+                    }
+                </ul>
+            </div>
+        </div>
+    </section>
+}
+
+let LAB_CSS = `
+  :root { font-family: system-ui, -apple-system, sans-serif; background: #090d16; color: #e2e8f0; }
+  body { margin: 0; padding: 28px 20px 56px; }
+  main { max-width: 1120px; margin: 0 auto; display: grid; gap: 18px; }
+  h1 { margin: 0 0 4px; font-size: 1.85rem; color: #f8fafc; letter-spacing: -0.02em; }
+  h2 { margin: 0 0 4px; font-size: 1.12rem; color: #f8fafc; }
+  h3 { margin: 14px 0 8px; font-size: 0.95rem; color: #cbd5e1; }
+  .lead { margin: 0; color: #94a3b8; }
+  .hero { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px; }
+  .proto-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-size: 0.75rem; padding: 4px 10px; border-radius: 999px; background: #1e293b; border: 1px solid #334155; color: #7dd3fc; }
+  .card { background: #111827; border: 1px solid #1f2937; border-radius: 14px; padding: 18px 20px; }
+  .card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
+  .pill { font-size: 0.78rem; padding: 4px 10px; border-radius: 999px; background: #0ea5e91f; color: #38bdf8; border: 1px solid #0ea5e94d; white-space: nowrap; }
+  .muted { color: #94a3b8; margin: 0; font-size: 0.9rem; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; font-size: 0.88rem; }
+  button:hover { background: #1d4ed8; }
+  button:disabled { opacity: 0.55; cursor: default; }
+  button.sec { background: #1f2937; border: 1px solid #374151; }
+  button.sec:hover { background: #374151; }
+  input:not([type="checkbox"]) { background: #090d16; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 7px 10px; min-width: 210px; font-size: 0.88rem; }
+  .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 0.84rem; color: #cbd5e1; cursor: pointer; }
+  .status-note { margin: 0 0 10px; color: #4ade80; font-size: 0.86rem; }
+  .probe-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+  .probe-tile { background: #0b1120; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; display: grid; gap: 6px; }
+  .probe-tile.ok { border-color: #166534; }
+  .probe-tile.fail { border-color: #991b1b; }
+  .tile-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .badge { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+  .badge.ok { background: #14532d; color: #4ade80; }
+  .badge.fail { background: #7f1d1d; color: #fca5a5; }
+  .tile-meta { display: flex; gap: 10px; font-size: 0.8rem; }
+  .kv { font-size: 0.78rem; color: #94a3b8; word-break: break-all; }
+  .tile-detail { font-size: 0.78rem; color: #64748b; word-break: break-word; }
+  .split-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+  .subbox { background: #0b1120; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; }
+  ul.compact { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 6px; font-size: 0.82rem; }
+  ul.compact li { background: #111827; border: 1px solid #1f2937; border-radius: 6px; padding: 6px 8px; word-break: break-all; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #1f2937; }
+  th { color: #94a3b8; font-weight: 600; }
+  code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.86em; color: #93c5fd; }
+`
+
+route GET / =
+    <html>
+        <head>
+            <meta charset="utf-8"/>
+            <title>Quillo Multi-Protocol Lab</title>
+            <style>{LAB_CSS}</style>
+        </head>
+        <body>
+            <main>
+                <header.hero>
+                    <div>
+                        <h1>Quillo Multi-Protocol Lab</h1>
+                        <p.lead>Request arrived over <code>{request.protocol}</code> ({request.scheme}) · host <code>{request.host}</code></p>
+                    </div>
+                    <div.proto-chips>
+                        <span.chip>HTTP/1.1</span>
+                        <span.chip>HTTPS TLS</span>
+                        <span.chip>HTTP/2 h2 + h2c</span>
+                        <span.chip>HTTP/3 QUIC</span>
+                        <span.chip>Trailers</span>
+                        <span.chip>WebTransport</span>
+                        <span.chip>WebSocket Live</span>
+                        <span.chip>SSE Events</span>
+                        <span.chip>UDP Sockets</span>
+                    </div>
+                </header>
+                <ProbeRunner/>
+                <StreamingAndRealtime/>
+                <UdpAndLiveTables/>
+            </main>
+        </body>
+    </html>
