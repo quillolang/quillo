@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.16 (2026-11-29)
+
+Reliability and CI maintenance release on top of 0.8.15.
+
+### Fixed
+
+- **Internal TLS scheme header mark (`src/server.rs`)**:
+  - Renamed the internal trusted-TLS marker header from `x-quillo-scheme` to `x-quillo-tls` so request header sanitization and forwarded-scheme handling remain isolated without colliding with incoming `x-quillo-scheme` headers.
+- **HTTP/1.1 timeout sweep with stalled output (`src/httpd.rs`, `tests/cover_httpd.rs`)**:
+  - Guarded `httpd::sweep` so a `408 Request Timeout` is no longer appended behind unsent buffered response data or written into a TLS session with pending output (`wants_write()`); connections with stalled output and an unfinished pipelined head close directly.
+  - Scoped `cover_httpd::a_client_reading_nothing_with_a_head_unfinished_is_closed_without_its_408` to check the response body and status lines for `408` rather than accidentally matching random `x-request-id` or UTC `date` headers.
+
 ## 0.8.15 (2026-11-29)
 
 Native HTTPS, HTTP/2 (`h2` ALPN & `h2c`), and HTTP/3 over QUIC (`--https`, `--http3`, trailers, `request.protocol`/`scheme`, and `http.*` `{ http, trailers }`), protocol throughput optimizations (11/11 faster than Go in `bench/vs-go`), and full protocol docs & runnable showcase (`app/protocol-lab`).
