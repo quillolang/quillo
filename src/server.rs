@@ -430,7 +430,7 @@ pub(crate) fn known_scheme(req: &HttpRequest) -> Option<&'static str> {
 /// A request whose address the app's word gave (`httpd::from_app`) came from a peer on this machine
 /// all the same, as its mark says (FEEDBACK75.md, Q-1064, review; branch feedback75).
 pub(crate) const PROTO_MARK: &str = "x-quillo-proto";
-pub(crate) const SCHEME_MARK: &str = "x-quillo-scheme";
+pub(crate) const SCHEME_MARK: &str = "x-quillo-tls";
 pub(crate) const TRAILER_PREFIX: &str = "x-quillo-trailer-";
 
 pub(crate) fn scheme_by_quiet<S: AsRef<str>>(last: impl FnMut(&str) -> Option<S>, peer: &str) -> Option<&'static str> {
