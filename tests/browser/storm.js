@@ -14,7 +14,17 @@
   window.setInterval = (f, ms, ...a) => { const id = si(f, ms, ...a); active.add(id); return id; };
   window.clearInterval = (id) => { active.delete(id); return ci(id); };
   const nodes = () => document.getElementsByTagName("*").length;
-  const collect = async () => { for (let i = 0; i < 3; i++) { window.gc(); await tick(50); } };
+  const forceGc = () => {
+    try { window.gc({ type: "major", execution: "sync" }); } catch (_) {}
+    window.gc();
+  };
+  const alive = (list) => list.filter((r) => { const el = r.deref(); return el && !el.isConnected; }).length;
+  const collect = async (list) => {
+    for (let i = 0; i < 3 || (list && i < 20 && alive(list) > 0); i++) {
+      forceGc();
+      await tick(50);
+    }
+  };
   const heap = () => performance.memory.usedJSHeapSize;
   // One storm through everything, then back to the start.
   const cycle = async (ms) => {
@@ -51,10 +61,10 @@
     const before = heap();
     for (let i = 0; i < 4; i++) await cycle(800);
     mo.disconnect();
-    await collect();
+    await collect(seen);
     const after = heap();
     out.componentsSeen = seen.length > 100;
-    out.removedButAlive = seen.filter((r) => { const el = r.deref(); return el && !el.isConnected; }).length;
+    out.removedButAlive = alive(seen);
     out.timersRunning = active.size;
     out.sameNodes = nodes() === startNodes;
     out.heapGrowthUnder1MB = after - before < 1024 * 1024;

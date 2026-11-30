@@ -495,6 +495,9 @@ pub fn connect_from(
         owner: t.owner,
     });
     lock(&hub().peers).insert(id, p.clone());
+    if is_ticket_ended(p.owner.as_deref()) {
+        p.close();
+    }
     (p, rx)
 }
 
@@ -2362,6 +2365,14 @@ fn now() -> u64 {
 
 static ENDED_TICKETS: std::sync::OnceLock<Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
 
+/// Returns true when the given ticket owner (`"id ..."`) has already ended via `end_session()`.
+fn is_ticket_ended(owner: Option<&str>) -> bool {
+    let Some(owner) = owner else { return false };
+    let Some(map) = ENDED_TICKETS.get() else { return false };
+    let t_now = now();
+    lock(map).get(owner).is_some_and(|exp| *exp >= t_now)
+}
+
 /// Records ended session owners so existing WebSocket/WebTransport tickets are rejected after logout.
 pub(crate) fn end_tickets(owners: &[String]) {
     let ids: Vec<&str> = owners.iter().map(String::as_str).filter(|o| o.starts_with("id ")).collect();
@@ -2540,12 +2551,8 @@ pub fn ticket_of(query: &str) -> Option<Ticket> {
     if j["e"].as_u64()? < t_now {
         return None;
     }
-    if let Some(owner) = j["o"].as_str() {
-        if let Some(map) = ENDED_TICKETS.get() {
-            if lock(map).get(owner).is_some_and(|exp| *exp >= t_now) {
-                return None;
-            }
-        }
+    if is_ticket_ended(j["o"].as_str()) {
+        return None;
     }
     let place = Place {
         tenant: j["t"].as_str().map(str::to_string),

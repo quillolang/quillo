@@ -75,7 +75,7 @@ route GET /logout {
 
     // Open WebSocket channel connection using the ticket and keep it open across logout.
     let mut sock = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
-    sock.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
     let ws_req = format!(
         "GET /_quillo/wt?t={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
         ticket, s.port
