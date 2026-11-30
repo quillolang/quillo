@@ -68,19 +68,30 @@ jobs:
         if: env.GO == 'true'
         with:
           ref: ${{ env.TAG }}
+      - name: Detect private vault credentials
+        if: env.GO == 'true'
+        shell: bash
+        env:
+          VK_DEPLOY: ${{ secrets.VAULT_DEPLOY_KEY }}
+          VK_TOKEN: ${{ secrets.VAULT_TOKEN }}
+          VP_SECRET: ${{ secrets.QUILLO_PACKAGE_SECRET }}
+        run: |
+          echo "HAS_DEPLOY_KEY=$([ -n "$VK_DEPLOY" ] && echo true || echo false)" >> "$GITHUB_ENV"
+          echo "HAS_VAULT_TOKEN=$([ -n "$VK_TOKEN" ] && echo true || echo false)" >> "$GITHUB_ENV"
+          echo "HAS_PACKAGE_SECRET=$([ -n "$VP_SECRET" ] && echo true || echo false)" >> "$GITHUB_ENV"
       - name: Clear stub vault crate before private checkout
-        if: ${{ env.GO == 'true' && (secrets.VAULT_DEPLOY_KEY != '' || secrets.VAULT_TOKEN != '') }}
+        if: env.GO == 'true' && (env.HAS_DEPLOY_KEY == 'true' || env.HAS_VAULT_TOKEN == 'true')
         shell: bash
         run: rm -rf crates/quillo-vault
       - name: Private quillo-vault crate (via deploy key)
-        if: ${{ env.GO == 'true' && secrets.VAULT_DEPLOY_KEY != '' }}
+        if: env.GO == 'true' && env.HAS_DEPLOY_KEY == 'true'
         uses: actions/checkout@v4
         with:
           repository: quillolang/quillo-vault
           ssh-key: ${{ secrets.VAULT_DEPLOY_KEY }}
           path: crates/quillo-vault
       - name: Private quillo-vault crate (via VAULT_TOKEN)
-        if: ${{ env.GO == 'true' && secrets.VAULT_DEPLOY_KEY == '' && secrets.VAULT_TOKEN != '' }}
+        if: env.GO == 'true' && env.HAS_DEPLOY_KEY != 'true' && env.HAS_VAULT_TOKEN == 'true'
         uses: actions/checkout@v4
         with:
           repository: quillolang/quillo-vault
@@ -90,7 +101,7 @@ jobs:
         if: env.GO == 'true'
         shell: bash
         run: |
-          if [ -d crates/quillo-vault/src/bin ] && [ -n "${{ secrets.QUILLO_PACKAGE_SECRET }}" ]; then
+          if [ -d crates/quillo-vault/src/bin ] && [ "${HAS_PACKAGE_SECRET:-}" = "true" ]; then
             echo "OFFICIAL_VAULT=true" >> "$GITHUB_ENV"
           fi
       - uses: dtolnay/rust-toolchain@stable
@@ -105,7 +116,7 @@ jobs:
           pip install ziglang==0.13.0
           cargo install cargo-zigbuild --version 0.24.1 --locked
       - name: Build
-        if: ${{ env.GO == 'true' && !matrix.glibc }}
+        if: env.GO == 'true' && !matrix.glibc
         env:
           QUILLO_PACKAGE_SECRET: ${{ secrets.QUILLO_PACKAGE_SECRET }}
           QUILLO_PACKAGE_SECRET_VERSION: ${{ secrets.QUILLO_PACKAGE_SECRET_VERSION }}
