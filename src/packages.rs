@@ -1,0 +1,1299 @@
+//! Paid components and plugins (`.qwep` packages): vendor catalog verification,
+//! license activation (`quillo add` / `quillo remove`), `quillo.lock`, `.quillo/`
+//! lease cache, `site.env` keys, runtime vault unlocking, and background lease
+//! refresh (FEEDBACK100.md, Q-1510 to Q-1519).
+
+use crate::error::QuilloError;
+use crate::interp::{Ctrl, Interp};
+use crate::parser::Parser;
+use quillo_vault::{
+    read_header, unlock_and_parse, pack_package, BuildSecret, ComponentSchema, ExportSchema,
+    LeaseLimits, PublicHeader, RefusalAction, UnlockInfo, UnlockResult, VaultError,
+    DEFAULT_GRACE_SECS,
+};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+include!(concat!(env!("OUT_DIR"), "/vault_secret.rs"));
+
+const DEFAULT_REGISTRY: &str = "https://quillolang.org";
+const MAX_DOWNLOAD: u64 = 16 << 20;
+const REFRESH_LEAD_SECS: u64 = 3600;
+const REFRESH_TICK_SECS: u64 = 300;
+pub const LOCK_FILE: &str = "quillo.lock";
+pub const SITE_ENV_FILE: &str = "site.env";
+
+pub const ADD_USAGE: &str = "\
+usage:
+  quillo add <vendor> <component|plugin> [<name>[@version]] [options]
+  quillo add <vendor>/<name>[@version] [options]
+
+options:
+  --license-key KEY   license key (use `-` to read from stdin out of shell history)
+  --dir DIR           program folder (default .)
+  --registry URL      catalog URL (default $QUILLO_REGISTRY, then https://quillolang.org)";
+
+pub const REMOVE_USAGE: &str = "\
+usage:
+  quillo remove <vendor> <component|plugin> [<name>] [options]
+  quillo remove <vendor>/<name> [options]
+
+options:
+  --dir DIR           program folder (default .)
+  --registry URL      catalog URL (default $QUILLO_REGISTRY, then https://quillolang.org)";
+
+pub const PACK_USAGE: &str = "\
+usage:
+  quillo pack <file.qwe|file.qwer> --vendor V --product P --version X.Y.Z [options]
+
+options:
+  --kind TYPE         component or plugin (default inferred from extension)
+  --summary TEXT      short summary shown in package header
+  --out FILE          output .qwep file path (default <product>.qwep)
+  --key-out FILE      write JSON key share for the vendor's license server";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockEntry {
+    pub vendor: String,
+    pub product: String,
+    pub kind: String,
+    pub version: String,
+    pub sha256: String,
+    pub file: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+struct ActivePackage {
+    vendor: String,
+    product: String,
+    kind: String,
+    version: String,
+    program_dir: PathBuf,
+    registry: String,
+    expires: u64,
+    grace_secs: u64,
+    on_refusal: RefusalAction,
+    unloaded_reason: Option<String>,
+    symbols: Vec<String>,
+}
+
+static ACTIVE_PACKAGES: OnceLock<Mutex<HashMap<String, ActivePackage>>> = OnceLock::new();
+static GLOBAL_STOP: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static REFRESH_STARTED: OnceLock<()> = OnceLock::new();
+static ANY_REFUSAL: AtomicBool = AtomicBool::new(false);
+
+pub fn has_any_refusal() -> bool {
+    ANY_REFUSAL.load(Ordering::Relaxed)
+}
+
+fn active_map() -> &'static Mutex<HashMap<String, ActivePackage>> {
+    ACTIVE_PACKAGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn global_stop_slot() -> &'static Mutex<Option<String>> {
+    GLOBAL_STOP.get_or_init(|| Mutex::new(None))
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+pub fn is_qwep(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".qwep")
+}
+
+pub fn hex_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Environment variable name holding a vendor license key, e.g. `QUILLO_LICENSE_ACME`.
+pub fn vendor_env_key(vendor: &str) -> String {
+    let clean: String = vendor
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .collect();
+    format!("QUILLO_LICENSE_{}", clean)
+}
+
+/// Reads the license key for `vendor` from process env or `site.env` in `dir`, never `.env`.
+pub fn read_license_key(dir: &Path, vendor: &str) -> Option<String> {
+    let var = vendor_env_key(vendor);
+    if let Ok(v) = std::env::var(&var) {
+        if !v.trim().is_empty() && !crate::dotenv::set_by_file(&var) {
+            return Some(v.trim().to_string());
+        }
+    }
+    crate::dotenv::read_site_env_var(dir, &var)
+}
+
+fn valid_slug(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn not_a_link(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a symbolic link: refused", path.display())),
+        _ => Ok(()),
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    not_a_link(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
+        }
+    }
+    let name = path.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+    let mut tries = 0;
+    let (tmp, mut out) = loop {
+        let tmp = path.with_file_name(format!("{}.{}-{:08x}.part", name, std::process::id(), fastrand::u32(..)));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        match opts.open(&tmp) {
+            Ok(out) => break (tmp, out),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
+            Err(e) => return Err(format!("{}: {}", tmp.display(), e)),
+        }
+    };
+    let res = out.write_all(bytes);
+    drop(out);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {}", tmp.display(), e));
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {}", path.display(), e)
+    })
+}
+
+/// Parses `quillo.lock` beside the program.
+pub fn read_lock(dir: &Path) -> Result<Vec<LockEntry>, String> {
+    let path = dir.join(LOCK_FILE);
+    not_a_link(&path)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {}", path.display(), e)),
+    };
+    parse_lock(&text)
+}
+
+pub fn parse_lock(text: &str) -> Result<Vec<LockEntry>, String> {
+    let mut out = Vec::new();
+    let mut cur: Option<LockEntry> = None;
+    let flush = |cur: &mut Option<LockEntry>, out: &mut Vec<LockEntry>| -> Result<(), String> {
+        if let Some(e) = cur.take() {
+            if e.vendor.is_empty() || e.product.is_empty() || e.file.is_empty() {
+                return Err(format!("{} has an incomplete [package] entry", LOCK_FILE));
+            }
+            out.push(e);
+        }
+        Ok(())
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("[package.") && line.ends_with(']') {
+            flush(&mut cur, &mut out)?;
+            cur = Some(LockEntry {
+                vendor: String::new(),
+                product: String::new(),
+                kind: "component".into(),
+                version: String::new(),
+                sha256: String::new(),
+                file: String::new(),
+                url: String::new(),
+            });
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!("{}: expected `key = \"value\"`, got `{}`", LOCK_FILE, line));
+        };
+        let k = k.trim();
+        let v = v.trim().trim_matches('"').to_string();
+        let Some(ref mut e) = cur else { continue };
+        match k {
+            "vendor" => e.vendor = v,
+            "product" => e.product = v,
+            "kind" => e.kind = v,
+            "version" => e.version = v,
+            "sha256" => e.sha256 = v,
+            "file" => e.file = v,
+            "url" => e.url = v,
+            "license" | "license_key" | "key" => {
+                return Err(format!("{} must never store `{}`: put license keys in the environment or {}", LOCK_FILE, k, SITE_ENV_FILE));
+            }
+            _ => {}
+        }
+    }
+    flush(&mut cur, &mut out)?;
+    Ok(out)
+}
+
+pub fn write_lock(dir: &Path, entries: &[LockEntry]) -> Result<(), String> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| a.vendor.cmp(&b.vendor).then(a.product.cmp(&b.product)));
+    let mut s = String::from("# Managed by `quillo add` / `quillo remove`. Never store license keys here.\n");
+    let esc = |x: &str| x.replace('\\', "\\\\").replace('"', "\\\"");
+    for e in sorted {
+        s.push_str(&format!(
+            "\n[package.\"{}/{}\"]\nvendor = \"{}\"\nproduct = \"{}\"\nkind = \"{}\"\nversion = \"{}\"\nsha256 = \"{}\"\nfile = \"{}\"\nurl = \"{}\"\n",
+            esc(&e.vendor),
+            esc(&e.product),
+            esc(&e.vendor),
+            esc(&e.product),
+            esc(&e.kind),
+            esc(&e.version),
+            esc(&e.sha256),
+            esc(&e.file),
+            esc(&e.url),
+        ));
+    }
+    write_atomic(&dir.join(LOCK_FILE), s.as_bytes())
+}
+
+pub fn upsert_lock(dir: &Path, entry: LockEntry) -> Result<(), String> {
+    let mut entries = read_lock(dir)?;
+    entries.retain(|e| !(e.vendor == entry.vendor && e.product == entry.product));
+    entries.push(entry);
+    write_lock(dir, &entries)
+}
+
+pub fn remove_lock(dir: &Path, vendor: &str, product: &str) -> Result<bool, String> {
+    let mut entries = read_lock(dir)?;
+    let before = entries.len();
+    entries.retain(|e| !(e.vendor == vendor && e.product == product));
+    if entries.len() == before {
+        return Ok(false);
+    }
+    if entries.is_empty() {
+        let p = dir.join(LOCK_FILE);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    } else {
+        write_lock(dir, &entries)?;
+    }
+    Ok(true)
+}
+
+pub fn lease_path(dir: &Path, vendor: &str, product: &str) -> PathBuf {
+    dir.join(".quillo").join("leases").join(format!("{}--{}.json", vendor, product))
+}
+
+fn catalog_cache_path(dir: &Path) -> PathBuf {
+    dir.join(".quillo").join("vendors-index.json")
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("quillo/", env!("CARGO_PKG_VERSION"), " (packages)"))
+        .build()
+}
+
+fn http_get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+    let resp = agent.get(url).call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => format!("{} answered {}", url, code),
+        e => format!("{}: {}", url, e),
+    })?;
+    let mut bytes = Vec::new();
+    resp.into_reader().take(MAX_DOWNLOAD + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: {}", url, e))?;
+    if bytes.len() as u64 > MAX_DOWNLOAD {
+        return Err(format!("{} exceeds {} MB limit", url, MAX_DOWNLOAD >> 20));
+    }
+    Ok(bytes)
+}
+
+fn http_post_json(agent: &ureq::Agent, url: &str, body: &serde_json::Value) -> Result<(u16, String), String> {
+    let payload = body.to_string();
+    match agent
+        .post(url)
+        .set("content-type", "application/json")
+        .send_string(&payload)
+    {
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.into_string().map_err(|e| format!("{}: {}", url, e))?;
+            Ok((status, text))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let text = resp.into_string().unwrap_or_default();
+            Ok((code, text))
+        }
+        Err(e) => Err(format!("{}: {}", url, e)),
+    }
+}
+
+fn registry_url(explicit: Option<&str>) -> String {
+    explicit
+        .map(str::to_string)
+        .or_else(|| std::env::var("QUILLO_REGISTRY").ok().filter(|r| !r.is_empty()))
+        .unwrap_or_else(|| DEFAULT_REGISTRY.into())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Reads an `.qwep` file's unencrypted public header for `quillo check` and `quillo lsp`.
+pub fn read_qwep_header(path: &Path) -> Result<PublicHeader, String> {
+    not_a_link(path)?;
+    let bytes = crate::error::read_file(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    read_header(&bytes).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+/// Returns whether a string literal in committed source looks like an embedded license key.
+pub fn looks_like_license_key(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 16 || t.contains(char::is_whitespace) {
+        return false;
+    }
+    t.starts_with("ql_live_")
+        || t.starts_with("ql_test_")
+        || t.starts_with("qkey_")
+        || (t.starts_with("QUILLO_LICENSE_") && t.contains('='))
+}
+
+/// Checks if a package's runtime access has been refused/stopped in the background.
+pub fn check_global_stop() -> Result<(), String> {
+    if let Some(reason) = global_stop_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+        return Err(reason.clone());
+    }
+    Ok(())
+}
+
+/// Checks whether calling a global loaded from a paid package is allowed right now.
+pub fn check_symbol_active(symbol: &str) -> Result<(), String> {
+    check_global_stop()?;
+    let map = active_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for pkg in map.values() {
+        if let Some(reason) = &pkg.unloaded_reason {
+            if pkg.symbols.iter().any(|s| s == symbol) {
+                return Err(reason.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn key_for(vendor: &str, product: &str) -> String {
+    format!("{}/{}", vendor, product)
+}
+
+fn fetch_or_cached_catalog(dir: &Path, registry: &str, force_fetch: bool) -> Result<String, String> {
+    let cache = catalog_cache_path(dir);
+    let url = format!("{}/vendors/index.json", registry);
+    let agent = http_agent();
+    match http_get(&agent, &url) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes).map_err(|_| format!("{}: invalid UTF-8", url))?;
+            quillo_vault::verify_catalog(&text).map_err(|e| e.to_string())?;
+            let _ = write_atomic(&cache, text.as_bytes());
+            Ok(text)
+        }
+        Err(fetch_err) => {
+            if !force_fetch {
+                if let Ok(bytes) = crate::error::read_file(&cache) {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        if quillo_vault::verify_catalog(&text).is_ok() {
+                            return Ok(text);
+                        }
+                    }
+                }
+            }
+            Err(fetch_err)
+        }
+    }
+}
+
+fn spawn_refresh_thread() {
+    REFRESH_STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("quillo-vault-refresh".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(REFRESH_TICK_SECS));
+                refresh_active_leases();
+            })
+            .ok();
+    });
+}
+
+fn refresh_active_leases() {
+    let items: Vec<(String, ActivePackage)> = active_map()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    let now = now_unix();
+    let agent = http_agent();
+    let machine = quillo_vault::machine_id();
+    for (k, pkg) in items {
+        if pkg.unloaded_reason.is_some() {
+            continue;
+        }
+        // Check vendor catalog revocation and renew lease ahead of expiry.
+        let cat_json = match fetch_or_cached_catalog(&pkg.program_dir, &pkg.registry, true) {
+            Ok(c) => c,
+            Err(_) => match std::fs::read_to_string(catalog_cache_path(&pkg.program_dir)) {
+                Ok(c) => c,
+                Err(_) => continue,
+            },
+        };
+        let Ok(catalog) = quillo_vault::verify_catalog(&cat_json) else {
+            apply_refusal(&k, &pkg, format!("{}/{}: vendor catalog verification failed", pkg.vendor, pkg.product));
+            continue;
+        };
+        let Some(vendor_entry) = catalog.vendors.iter().find(|v| v.name == pkg.vendor) else {
+            apply_refusal(&k, &pkg, format!("{}/{}: vendor `{}` removed from catalog", pkg.vendor, pkg.product, pkg.vendor));
+            continue;
+        };
+        if vendor_entry.status != "active" {
+            apply_refusal(&k, &pkg, format!("{}/{}: vendor `{}` is {}", pkg.vendor, pkg.product, pkg.vendor, vendor_entry.status));
+            continue;
+        }
+        if now.saturating_add(REFRESH_LEAD_SECS) < pkg.expires {
+            continue;
+        }
+        let Some(license_key) = read_license_key(&pkg.program_dir, &pkg.vendor) else {
+            if now > pkg.expires.saturating_add(pkg.grace_secs) {
+                apply_refusal(&k, &pkg, format!("{}/{}: license expired and {} is missing", pkg.vendor, pkg.product, vendor_env_key(&pkg.vendor)));
+            }
+            continue;
+        };
+        let verify_url = format!("{}/verify", vendor_entry.endpoint.trim_end_matches('/'));
+        let body = serde_json::json!({
+            "vendor": pkg.vendor,
+            "product": pkg.product,
+            "kind": pkg.kind,
+            "version": pkg.version,
+            "license_key": license_key,
+            "machine": machine,
+        });
+        match http_post_json(&agent, &verify_url, &body) {
+            Ok((status, resp_text)) if (200..300).contains(&status) => {
+                match quillo_vault::verify_lease(
+                    &resp_text,
+                    &catalog,
+                    &pkg.vendor,
+                    &pkg.product,
+                    &pkg.version,
+                    &pkg.kind,
+                    &machine,
+                    now,
+                    false,
+                ) {
+                    Ok((lease, action, _)) => {
+                        let _ = write_atomic(&lease_path(&pkg.program_dir, &pkg.vendor, &pkg.product), resp_text.as_bytes());
+                        if let Some(entry) = active_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&k) {
+                            entry.expires = lease.expires;
+                            entry.grace_secs = lease.grace_secs;
+                            entry.on_refusal = action;
+                        }
+                    }
+                    Err(e) => apply_refusal(&k, &pkg, e.to_string()),
+                }
+            }
+            Ok((status, resp_text)) if status == 401 || status == 403 || status == 404 => {
+                let msg = serde_json::from_str::<serde_json::Value>(&resp_text)
+                    .ok()
+                    .and_then(|j| j["error"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| format!("vendor `{}` refused license ({})", pkg.vendor, status));
+                apply_refusal(&k, &pkg, format!("{}/{}: {}", pkg.vendor, pkg.product, msg));
+            }
+            _ => {
+                if now > pkg.expires.saturating_add(pkg.grace_secs) {
+                    apply_refusal(&k, &pkg, format!("{}/{}: license expired and vendor `{}` could not be reached", pkg.vendor, pkg.product, pkg.vendor));
+                }
+            }
+        }
+    }
+}
+
+fn apply_refusal(key: &str, pkg: &ActivePackage, reason: String) {
+    let _ = std::fs::remove_file(lease_path(&pkg.program_dir, &pkg.vendor, &pkg.product));
+    ANY_REFUSAL.store(true, Ordering::Release);
+    if pkg.on_refusal == RefusalAction::Stop {
+        *global_stop_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason.clone());
+    }
+    if let Some(entry) = active_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(key) {
+        entry.unloaded_reason = Some(reason);
+    }
+}
+
+/// Ensures `.qwep` bytes exist locally (downloading via `quillo.lock` on a fresh clone if needed).
+fn read_or_fetch_qwep(program_dir: &Path, qwep_path: &Path) -> Result<Vec<u8>, String> {
+    not_a_link(qwep_path)?;
+    if let Ok(bytes) = crate::error::read_file(qwep_path) {
+        return Ok(bytes);
+    }
+    let rel = qwep_path
+        .strip_prefix(program_dir)
+        .unwrap_or(qwep_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let file_name = qwep_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let entries = read_lock(program_dir)?;
+    let Some(entry) = entries.into_iter().find(|e| e.file == rel || e.file == file_name) else {
+        return Err(format!("cannot read {}: file not found", qwep_path.display()));
+    };
+    if entry.url.is_empty() {
+        return Err(format!("{} is missing and {} has no download URL for `{}/{}`", qwep_path.display(), LOCK_FILE, entry.vendor, entry.product));
+    }
+    let bytes = http_get(&http_agent(), &entry.url)?;
+    let got = hex_sha256(&bytes);
+    if !entry.sha256.is_empty() && !got.eq_ignore_ascii_case(&entry.sha256) {
+        return Err(format!(
+            "{}: downloaded SHA-256 {} does not match {} ({})",
+            entry.file, got, LOCK_FILE, entry.sha256
+        ));
+    }
+    write_atomic(qwep_path, &bytes)?;
+    Ok(bytes)
+}
+
+/// Unlocks and parses `.qwep` inside the vault without exposing plaintext outside.
+pub fn unlock_qwep<T>(
+    program_dir: &Path,
+    qwep_path: &Path,
+    parser: impl FnOnce(&PublicHeader, &LeaseLimits, &str) -> Result<T, String>,
+) -> Result<UnlockResult<T>, String> {
+    let bytes = read_or_fetch_qwep(program_dir, qwep_path)?;
+    let hdr = read_header(&bytes).map_err(|e| format!("{}: {}", qwep_path.display(), e))?;
+    crate::policy::get().package(&hdr.vendor, &hdr.product)?;
+
+    if !quillo_vault::is_official() {
+        return Err(format!(
+            "{}/{}: this package needs an official Quillo build",
+            hdr.vendor, hdr.product
+        ));
+    }
+
+    let registry = registry_url(None);
+    let cat_json = fetch_or_cached_catalog(program_dir, &registry, false)?;
+    let catalog = quillo_vault::verify_catalog(&cat_json).map_err(|e| e.to_string())?;
+    let vendor_entry = catalog
+        .vendors
+        .iter()
+        .find(|v| v.name == hdr.vendor)
+        .ok_or_else(|| format!("unknown vendor `{}` in Quillo catalog", hdr.vendor))?;
+    if vendor_entry.status != "active" {
+        return Err(format!(
+            "vendor `{}` has status `{}`: `{}/{}` cannot load",
+            hdr.vendor, vendor_entry.status, hdr.vendor, hdr.product
+        ));
+    }
+
+    let now = now_unix();
+    let cache_file = lease_path(program_dir, &hdr.vendor, &hdr.product);
+    let cached_lease = not_a_link(&cache_file).ok().and_then(|_| std::fs::read_to_string(&cache_file).ok());
+    let machine = quillo_vault::machine_id();
+    let agent = http_agent();
+
+    let (lease_json, allow_grace) = if let Some(license_key) = read_license_key(program_dir, &hdr.vendor) {
+        let verify_url = format!("{}/verify", vendor_entry.endpoint.trim_end_matches('/'));
+        let body = serde_json::json!({
+            "vendor": hdr.vendor,
+            "product": hdr.product,
+            "kind": hdr.kind,
+            "version": hdr.version,
+            "license_key": license_key,
+            "machine": machine,
+        });
+        match http_post_json(&agent, &verify_url, &body) {
+            Ok((status, text)) if (200..300).contains(&status) => {
+                let _ = write_atomic(&cache_file, text.as_bytes());
+                (text, false)
+            }
+            Ok((status, text)) if status == 401 || status == 403 || status == 404 => {
+                let _ = std::fs::remove_file(&cache_file);
+                let msg = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|j| j["error"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| format!("license refused by `{}` ({})", hdr.vendor, status));
+                return Err(format!("{}/{}: {}", hdr.vendor, hdr.product, msg));
+            }
+            _ => match cached_lease {
+                Some(cached) => (cached, true),
+                None => {
+                    return Err(format!(
+                        "{}/{}: could not verify license with `{}` and no cached lease exists",
+                        hdr.vendor, hdr.product, hdr.vendor
+                    ))
+                }
+            },
+        }
+    } else if let Some(cached) = cached_lease {
+        (cached, true)
+    } else {
+        return Err(format!(
+            "{}/{}: missing license key (set {} or put it in {})",
+            hdr.vendor,
+            hdr.product,
+            vendor_env_key(&hdr.vendor),
+            SITE_ENV_FILE
+        ));
+    };
+
+    let secret: BuildSecret = build_secret();
+    unlock_and_parse(&bytes, &lease_json, &cat_json, &secret, now, allow_grace, parser).map_err(|e| match e {
+        VaultError::LicenseRefused(_) | VaultError::LicenseExpired(_) => {
+            let _ = std::fs::remove_file(&cache_file);
+            e.to_string()
+        }
+        other => other.to_string(),
+    })
+}
+
+/// Registers an unlocked package so background lease refresh and refusal handling apply.
+pub fn track_unlocked(program_dir: &Path, info: &UnlockInfo, symbols: Vec<String>) {
+    let k = key_for(&info.vendor, &info.product);
+    active_map().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(
+        k,
+        ActivePackage {
+            vendor: info.vendor.clone(),
+            product: info.product.clone(),
+            kind: info.kind.clone(),
+            version: info.version.clone(),
+            program_dir: program_dir.to_path_buf(),
+            registry: registry_url(None),
+            expires: info.expires,
+            grace_secs: info.grace_secs,
+            on_refusal: info.on_refusal,
+            unloaded_reason: None,
+            symbols,
+        },
+    );
+    spawn_refresh_thread();
+}
+
+/// Loads a `.qwep` package inside `Interp::run_use`: decrypts & parses inside the vault.
+pub fn use_qwep(
+    it: &mut Interp,
+    qwep: &Path,
+    only: Option<&[(String, String)]>,
+    renames: Option<&HashMap<String, Option<String>>>,
+    line: u32,
+) -> Result<(), Ctrl> {
+    let base_dir = it.base_dir.to_path_buf();
+    let fname = qwep.display().to_string();
+    enum UnlockedKind {
+        Ast { stmts: std::sync::Arc<Vec<crate::ast::Stmt>>, symbols: Vec<String> },
+        RustSource(String),
+    }
+
+    let res = unlock_qwep(&base_dir, qwep, |hdr, limits, src| {
+        if hdr.kind == "plugin" {
+            Ok(UnlockedKind::RustSource(src.to_string()))
+        } else {
+            let mut stmts = Parser::new(src).parse_program().map_err(|e| format!("{}:{}: {}", fname, e.line, e.msg))?;
+            if let Some(max_c) = limits.max_components {
+                let n = stmts.iter().filter(|s| matches!(s, crate::ast::Stmt::Fn(f) if f.component)).count() as u32;
+                if n > max_c {
+                    return Err(format!("{}/{}: license allows at most {} components (package has {})", hdr.vendor, hdr.product, max_c, n));
+                }
+            }
+            let mut syms = Vec::new();
+            for s in &stmts {
+                if let crate::ast::Stmt::Fn(f) = s {
+                    syms.push(f.name.clone());
+                }
+            }
+            let _ = &mut stmts;
+            Ok(UnlockedKind::Ast {
+                stmts: std::sync::Arc::new(stmts),
+                symbols: syms,
+            })
+        }
+    })
+    .map_err(|e| Ctrl::Error(Box::new(QuilloError::new(e, line).in_file(&fname))))?;
+
+    let info = res.info;
+    match res.value {
+        UnlockedKind::Ast { stmts, symbols } => {
+            track_unlocked(&base_dir, &info, symbols);
+            std::sync::Arc::make_mut(&mut it.program).push(stmts.clone());
+            let g = it.globals.clone();
+            let was_file = it.cur_file.replace(std::sync::Arc::from(fname.as_str()));
+            let mut ran_res = Ok(());
+            for s in stmts.iter() {
+                match it.exec_stmt(s, &g) {
+                    Ok(_) => {}
+                    Err(Ctrl::Return(_)) => break,
+                    Err(e) => {
+                        ran_res = Err(match e {
+                            Ctrl::Error(err) => Ctrl::Error(Box::new(err.in_file(&fname))),
+                            other => other,
+                        });
+                        break;
+                    }
+                }
+            }
+            it.cur_file = was_file;
+            ran_res
+        }
+        UnlockedKind::RustSource(src) => {
+            let loaded = crate::native::use_unlocked_rust(it, qwep, &src, only, renames, line)?;
+            track_unlocked(&base_dir, &info, loaded);
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AddOptions {
+    vendor: String,
+    kind: Option<String>,
+    product: Option<String>,
+    version: Option<String>,
+    license_key: Option<String>,
+    dir: Option<PathBuf>,
+    registry: Option<String>,
+}
+
+fn parse_add_args(args: &[String]) -> Result<AddOptions, String> {
+    let mut o = AddOptions::default();
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a, None),
+        };
+        let mut take = |what: &str| -> Result<String, String> {
+            if let Some(v) = inline.clone() {
+                return Ok(v);
+            }
+            i += 1;
+            args.get(i).cloned().ok_or_else(|| format!("`{}` requires {}", flag, what))
+        };
+        match flag {
+            "--license-key" => o.license_key = Some(take("a license key or `-`")?),
+            "--dir" => o.dir = Some(PathBuf::from(take("a folder")?)),
+            "--registry" => o.registry = Some(take("a URL")?),
+            "--help" | "-h" => return Err(String::new()),
+            f if f.starts_with('-') => return Err(format!("unknown option `{}`", f)),
+            p => pos.push(p.to_string()),
+        }
+        i += 1;
+    }
+    if pos.is_empty() {
+        return Err("missing <vendor>".into());
+    }
+    if let Some((v, rest)) = pos[0].split_once('/') {
+        let (prod, ver) = match rest.split_once('@') {
+            Some((p, vr)) => (p, Some(vr.trim_start_matches('v').to_string())),
+            None => (rest, None),
+        };
+        o.vendor = v.to_ascii_lowercase();
+        o.product = Some(prod.to_ascii_lowercase());
+        o.version = ver;
+        if let Some(k) = pos.get(1) {
+            if !matches!(k.as_str(), "component" | "plugin") {
+                return Err(format!("expected `component` or `plugin`, got `{}`", k));
+            }
+            o.kind = Some(k.clone());
+        }
+    } else {
+        o.vendor = pos[0].to_ascii_lowercase();
+        if pos.len() < 2 || !matches!(pos[1].as_str(), "component" | "plugin") {
+            return Err("expected `quillo add <vendor> component|plugin [<name>]`".into());
+        }
+        o.kind = Some(pos[1].clone());
+        if let Some(p) = pos.get(2) {
+            let (prod, ver) = match p.split_once('@') {
+                Some((n, vr)) => (n, Some(vr.trim_start_matches('v').to_string())),
+                None => (p.as_str(), None),
+            };
+            o.product = Some(prod.to_ascii_lowercase());
+            o.version = ver;
+        }
+    }
+    if !valid_slug(&o.vendor) || o.product.as_deref().is_some_and(|p| !valid_slug(p)) {
+        return Err("vendor and product names may use only letters, digits, `_`, and `-`".into());
+    }
+    Ok(o)
+}
+
+fn read_key_from_arg_or_env(arg: Option<&str>, dir: &Path, vendor: &str) -> Result<String, String> {
+    match arg {
+        Some("-") => {
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf).map_err(|e| format!("reading license key from stdin: {}", e))?;
+            let k = buf.trim().to_string();
+            if k.is_empty() {
+                return Err("no license key read from stdin".into());
+            }
+            Ok(k)
+        }
+        Some(k) => Ok(k.trim().to_string()),
+        None => read_license_key(dir, vendor).ok_or_else(|| {
+            format!(
+                "missing license key for `{}`: pass `--license-key -` or set {} in your environment or {}",
+                vendor,
+                vendor_env_key(vendor),
+                SITE_ENV_FILE
+            )
+        }),
+    }
+}
+
+pub fn add_main(args: &[String]) -> i32 {
+    let o = match parse_add_args(args) {
+        Ok(o) => o,
+        Err(e) if e.is_empty() => {
+            println!("{}", ADD_USAGE);
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("quillo add: {}", e);
+            eprintln!("{}", ADD_USAGE);
+            return 2;
+        }
+    };
+    let dir = o.dir.unwrap_or_else(|| PathBuf::from("."));
+    let registry = registry_url(o.registry.as_deref());
+    if !quillo_vault::is_official() {
+        eprintln!("quillo add: paid packages need an official Quillo build");
+        return 1;
+    }
+    if let Ok(pol) = crate::policy::load(&dir.join("main.qwe"), &[]) {
+        if let Err(e) = pol.package(&o.vendor, o.product.as_deref().unwrap_or("*")) {
+            eprintln!("quillo add: {}", e);
+            return 1;
+        }
+    }
+    let license_key = match read_key_from_arg_or_env(o.license_key.as_deref(), &dir, &o.vendor) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("quillo add: {}", e);
+            return 2;
+        }
+    };
+    let cat_json = match fetch_or_cached_catalog(&dir, &registry, true) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("quillo add: {}", e);
+            return 1;
+        }
+    };
+    let catalog = match quillo_vault::verify_catalog(&cat_json) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("quillo add: {}", e);
+            return 1;
+        }
+    };
+    let Some(vendor_entry) = catalog.vendors.iter().find(|v| v.name == o.vendor) else {
+        eprintln!("quillo add: unknown vendor `{}` in {}/vendors/index.json", o.vendor, registry);
+        return 1;
+    };
+    if vendor_entry.status != "active" {
+        eprintln!("quillo add: vendor `{}` is `{}` and cannot issue packages", o.vendor, vendor_entry.status);
+        return 1;
+    }
+    let agent = http_agent();
+    let vcat_url = vendor_entry
+        .catalog
+        .clone()
+        .unwrap_or_else(|| format!("{}/catalog.json", vendor_entry.endpoint.trim_end_matches('/')));
+    let vcat_bytes = match http_get(&agent, &vcat_url) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("quillo add: {}", e);
+            return 1;
+        }
+    };
+    let vcat: serde_json::Value = match serde_json::from_slice(&vcat_bytes) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("quillo add: {}: invalid catalog JSON ({})", vcat_url, e);
+            return 1;
+        }
+    };
+    let items = vcat["packages"].as_array().cloned().unwrap_or_default();
+    let candidates: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|p| o.kind.as_deref().is_none_or(|k| p["kind"].as_str() == Some(k)))
+        .filter(|p| o.product.as_deref().is_none_or(|n| p["name"].as_str() == Some(n)))
+        .collect();
+    let pkg = match candidates.as_slice() {
+        [one] => *one,
+        [] => {
+            eprintln!("quillo add: vendor `{}` offers no matching package", o.vendor);
+            return 1;
+        }
+        many => {
+            let names: Vec<&str> = many.iter().filter_map(|p| p["name"].as_str()).collect();
+            eprintln!("quillo add: vendor `{}` has multiple packages ({}); specify one", o.vendor, names.join(", "));
+            return 2;
+        }
+    };
+    let product = pkg["name"].as_str().unwrap_or("").to_string();
+    let kind = pkg["kind"].as_str().unwrap_or("component").to_string();
+    let version = o.version.unwrap_or_else(|| pkg["version"].as_str().unwrap_or("1.0.0").to_string());
+    let sha_expected = pkg["sha256"].as_str().unwrap_or("").to_string();
+    let pkg_url = pkg["url"].as_str().unwrap_or("").to_string();
+    if pkg_url.is_empty() || !valid_slug(&product) {
+        eprintln!("quillo add: vendor catalog entry for `{}` is incomplete", o.vendor);
+        return 1;
+    }
+
+    let machine = quillo_vault::machine_id();
+    let activate_url = format!("{}/activate", vendor_entry.endpoint.trim_end_matches('/'));
+    let (status, lease_text) = match http_post_json(
+        &agent,
+        &activate_url,
+        &serde_json::json!({
+            "vendor": o.vendor,
+            "product": product,
+            "kind": kind,
+            "version": version,
+            "license_key": license_key,
+            "machine": machine,
+        }),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("quillo add: {}", e);
+            return 1;
+        }
+    };
+    if !(200..300).contains(&status) {
+        eprintln!("quillo add: `{}` refused activation ({}): {}", o.vendor, status, lease_text);
+        return 1;
+    }
+    if let Err(e) = quillo_vault::verify_lease(
+        &lease_text,
+        &catalog,
+        &o.vendor,
+        &product,
+        &version,
+        &kind,
+        &machine,
+        now_unix(),
+        false,
+    ) {
+        eprintln!("quillo add: {}", e);
+        return 1;
+    }
+
+    let bytes = match http_get(&agent, &pkg_url) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("quillo add: {}", e);
+            return 1;
+        }
+    };
+    let got_sha = hex_sha256(&bytes);
+    if !sha_expected.is_empty() && !got_sha.eq_ignore_ascii_case(&sha_expected) {
+        eprintln!("quillo add: SHA-256 mismatch for `{}/{}` (got {}, expected {})", o.vendor, product, got_sha, sha_expected);
+        return 1;
+    }
+    let out_file = format!("{}.qwep", product);
+    let out_path = dir.join(&out_file);
+    if let Err(e) = write_atomic(&out_path, &bytes) {
+        eprintln!("quillo add: {}", e);
+        return 1;
+    }
+    if let Err(e) = write_atomic(&lease_path(&dir, &o.vendor, &product), lease_text.as_bytes()) {
+        eprintln!("quillo add: {}", e);
+        return 1;
+    }
+    if let Err(e) = upsert_lock(
+        &dir,
+        LockEntry {
+            vendor: o.vendor.clone(),
+            product: product.clone(),
+            kind: kind.clone(),
+            version: version.clone(),
+            sha256: got_sha,
+            file: out_file.clone(),
+            url: pkg_url,
+        },
+    ) {
+        eprintln!("quillo add: {}", e);
+        return 1;
+    }
+    println!("added {}/{} {} ({}) -> {}", o.vendor, product, version, kind, out_path.display());
+    println!("Use it in a program: use \"{}\"", out_file);
+    println!("Keep your key in {} or {} (never commit it).", vendor_env_key(&o.vendor), SITE_ENV_FILE);
+    0
+}
+
+pub fn remove_main(args: &[String]) -> i32 {
+    let o = match parse_add_args(args) {
+        Ok(o) => o,
+        Err(e) if e.is_empty() => {
+            println!("{}", REMOVE_USAGE);
+            return 0;
+        }
+        Err(e) => {
+            eprintln!("quillo remove: {}", e);
+            eprintln!("{}", REMOVE_USAGE);
+            return 2;
+        }
+    };
+    let dir = o.dir.unwrap_or_else(|| PathBuf::from("."));
+    let entries = match read_lock(&dir) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("quillo remove: {}", e);
+            return 1;
+        }
+    };
+    let matches: Vec<LockEntry> = entries
+        .into_iter()
+        .filter(|e| e.vendor == o.vendor)
+        .filter(|e| o.kind.as_deref().is_none_or(|k| e.kind == k))
+        .filter(|e| o.product.as_deref().is_none_or(|p| e.product == p))
+        .collect();
+    if matches.is_empty() {
+        eprintln!("quillo remove: no matching package from `{}` in {}", o.vendor, LOCK_FILE);
+        return 1;
+    }
+    if matches.len() > 1 {
+        let names: Vec<&str> = matches.iter().map(|m| m.product.as_str()).collect();
+        eprintln!("quillo remove: multiple packages match `{}` ({}); specify the name", o.vendor, names.join(", "));
+        return 2;
+    }
+    let target = &matches[0];
+    let registry = registry_url(o.registry.as_deref());
+    if let Some(license_key) = read_license_key(&dir, &target.vendor) {
+        if let Ok(cat_json) = fetch_or_cached_catalog(&dir, &registry, false) {
+            if let Ok(cat) = quillo_vault::verify_catalog(&cat_json) {
+                if let Some(vendor_entry) = cat.vendors.iter().find(|v| v.name == target.vendor) {
+                    let release_url = format!("{}/release", vendor_entry.endpoint.trim_end_matches('/'));
+                    let _ = http_post_json(
+                        &http_agent(),
+                        &release_url,
+                        &serde_json::json!({
+                            "vendor": target.vendor,
+                            "product": target.product,
+                            "kind": target.kind,
+                            "license_key": license_key,
+                            "machine": quillo_vault::machine_id(),
+                        }),
+                    );
+                }
+            }
+        }
+    }
+    let pkg_path = dir.join(&target.file);
+    if pkg_path.exists() {
+        let _ = std::fs::remove_file(&pkg_path);
+    }
+    let lp = lease_path(&dir, &target.vendor, &target.product);
+    if lp.exists() {
+        let _ = std::fs::remove_file(&lp);
+    }
+    if let Err(e) = remove_lock(&dir, &target.vendor, &target.product) {
+        eprintln!("quillo remove: {}", e);
+        return 1;
+    }
+    println!("removed {}/{} ({})", target.vendor, target.product, target.file);
+    let var = vendor_env_key(&target.vendor);
+    if crate::dotenv::read_site_env_var(&dir, &var).is_some() {
+        println!("Note: {} is still present in {}.", var, SITE_ENV_FILE);
+    }
+    0
+}
+
+fn build_component_schemas(src: &str) -> Result<Vec<ComponentSchema>, String> {
+    let stmts = Parser::new(src).parse_program().map_err(|e| format!("line {}: {}", e.line, e.msg))?;
+    let mut out = Vec::new();
+    for s in stmts {
+        if let crate::ast::Stmt::Fn(f) = s {
+            if f.name.starts_with('_') {
+                continue;
+            }
+            let eff_mask = f.effects.as_ref().map(|es| {
+                es.iter()
+                    .map(|e| crate::ast::effect_bit(e) as u32)
+                    .fold(0u32, |a, b| a | b)
+            });
+            let kind = if f.component {
+                "component"
+            } else if f.server {
+                "server_fn"
+            } else if f.name.starts_with(|c: char| c.is_ascii_uppercase()) {
+                "view"
+            } else {
+                "fn"
+            };
+            out.push(ComponentSchema {
+                name: f.name.clone(),
+                kind: kind.into(),
+                params: f
+                    .params
+                    .iter()
+                    .map(|p| (p.name.as_str().to_string(), p.ty.as_ref().map_or("any".into(), |t| t.text())))
+                    .collect(),
+                ret: f.ret.as_ref().map(|t| t.text()),
+                effects: eff_mask,
+                line: f.line,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn pack_main(args: &[String]) -> i32 {
+    let mut input: Option<PathBuf> = None;
+    let mut vendor = String::new();
+    let mut product = String::new();
+    let mut version = String::new();
+    let mut kind: Option<String> = None;
+    let mut summary = String::new();
+    let mut out: Option<PathBuf> = None;
+    let mut key_out: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let (flag, inline) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a, None),
+        };
+        let mut take = |what: &str| -> Result<String, String> {
+            if let Some(v) = inline.clone() {
+                return Ok(v);
+            }
+            i += 1;
+            args.get(i).cloned().ok_or_else(|| format!("`{}` requires {}", flag, what))
+        };
+        let r = match flag {
+            "--vendor" => take("a vendor name").map(|v| vendor = v),
+            "--product" => take("a product name").map(|v| product = v),
+            "--version" => take("a version").map(|v| version = v),
+            "--kind" => take("component or plugin").map(|v| kind = Some(v)),
+            "--summary" => take("a summary").map(|v| summary = v),
+            "--out" => take("an output path").map(|v| out = Some(PathBuf::from(v))),
+            "--key-out" => take("a key output path").map(|v| key_out = Some(PathBuf::from(v))),
+            "--help" | "-h" => {
+                println!("{}", PACK_USAGE);
+                return 0;
+            }
+            f if f.starts_with('-') => Err(format!("unknown option `{}`", f)),
+            p => {
+                input = Some(PathBuf::from(p));
+                Ok(())
+            }
+        };
+        if let Err(e) = r {
+            eprintln!("quillo pack: {}", e);
+            return 2;
+        }
+        i += 1;
+    }
+
+    let Some(inp) = input else {
+        eprintln!("quillo pack: missing input file");
+        eprintln!("{}", PACK_USAGE);
+        return 2;
+    };
+    if !valid_slug(&vendor) || !valid_slug(&product) || version.is_empty() {
+        eprintln!("quillo pack: `--vendor`, `--product`, and `--version` are required");
+        return 2;
+    }
+    let src = match std::fs::read_to_string(&inp) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("quillo pack: {}: {}", inp.display(), e);
+            return 1;
+        }
+    };
+    let kind = kind.unwrap_or_else(|| {
+        if crate::native::is_rust(&inp.to_string_lossy()) { "plugin".into() } else { "component".into() }
+    });
+    let (exports, components, effects) = if kind == "plugin" {
+        let parsed = crate::native::parse(&src);
+        let ex = parsed
+            .exports
+            .into_iter()
+            .map(|e| ExportSchema {
+                name: e.name,
+                params: e.params,
+                ret: e.ret.unwrap_or_default(),
+                fails: false,
+                effects: Some(e.effects as u32),
+                line: e.line,
+            })
+            .collect();
+        (ex, Vec::new(), parsed.effects.map(|m| m as u32))
+    } else {
+        match build_component_schemas(&src) {
+            Ok(c) => (Vec::new(), c, None),
+            Err(e) => {
+                eprintln!("quillo pack: {}: {}", inp.display(), e);
+                return 1;
+            }
+        }
+    };
+    let mut header = PublicHeader {
+        format: 1,
+        secret_version: 0,
+        vendor: vendor.clone(),
+        product: product.clone(),
+        kind: kind.clone(),
+        version: version.clone(),
+        summary,
+        effects,
+        exports,
+        components,
+        sealed_build_nonce: String::new(),
+        sealed_build: String::new(),
+        payload_nonce: String::new(),
+    };
+    let mut r_vendor = [0u8; 32];
+    let bytes = match pack_package(&mut header, &src, &build_secret(), &mut r_vendor) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("quillo pack: {}", e);
+            return 1;
+        }
+    };
+    let out_path = out.unwrap_or_else(|| PathBuf::from(format!("{}.qwep", product)));
+    if let Err(e) = write_atomic(&out_path, &bytes) {
+        eprintln!("quillo pack: {}", e);
+        return 1;
+    }
+    if let Some(ko) = key_out {
+        let key_json = serde_json::json!({
+            "vendor": vendor,
+            "product": product,
+            "kind": kind,
+            "version": version,
+            "sha256": hex_sha256(&bytes),
+            "key_share": crate::crypto::b64url(&r_vendor),
+        });
+        if let Err(e) = write_atomic(&ko, format!("{}\n", key_json).as_bytes()) {
+            eprintln!("quillo pack: {}", e);
+            return 1;
+        }
+    }
+    println!("packed {}/{} {} -> {} (sha256: {})", vendor, product, version, out_path.display(), hex_sha256(&bytes));
+    0
+}
+
+/// Silence dead-code warnings when helper constants aren't referenced by every cfg.
+#[allow(dead_code)]
+fn _default_grace() -> u64 {
+    DEFAULT_GRACE_SECS
+}

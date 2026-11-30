@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.20 (2026-11-30)
+
+Encrypted paid components & plugins (`.qwep`) unlocked inside the private `quillo-vault` crate on official release builds (`FEEDBACK100`, `Q-1510`–`Q-1519`) and unquoted dotted browser names in `js(...)` / `js_new(...)` (`FEEDBACK101`, `Q-1520`–`Q-1525`).
+
+### Added
+
+- **Paid Components & Plugins (`FEEDBACK100`, `Q-1510`–`Q-1519`, `crates/quillo-vault`, `src/packages.rs`, `src/policy.rs`, `src/dotenv.rs`, `build.rs`, `.github/workflows/release.yml`)**:
+  - Added the `.qwep` encrypted package format with an unencrypted public JSON header (so `quillo check` and `quillo lsp` inspect component/plugin signatures and effects offline with no license key) and ChaCha20-Poly1305 encrypted body sealed by both a vendor key share and split `QUILLO_PACKAGE_SECRET` shares embedded in official `--features vault` release builds.
+  - Added the public stub crate (`crates/quillo-vault`) in this repository (`is_official() == false`, refusing paid package unlock/add/pack cleanly) and wired `.github/workflows/release.yml` to build official binaries against the private `quillolang/quillo-vault` repository.
+  - Added `quillo add`, `quillo remove`, and `quillo pack` subcommands, `quillo.lock` lockfile management, `.quillo/leases/` caching, Ed25519 root-signed vendor catalog (`/vendors/index.json`) and machine-bound signed vendor leases (7-day offline grace default, background refresh, `unload` / `stop` refusal handling), `QUILLO_LICENSE_<VENDOR>` reads from environment or `site.env` (never committed `.env`), `quillo check` leaked license-key warnings, and `[packages]` (`paid`, `vendors`) host policy rules.
+
+- **Unquoted Dotted Names in `js(...)` & `js_new(...)` (`FEEDBACK101`, `Q-1520`–`Q-1525`, `src/check.rs`, `src/client.rs`, `src/interp.rs`, `src/lsp.rs`, `src/builtin_docs.rs`)**:
+  - Allowed unquoted compile-time dotted JS paths in `js(...)` and `js_new(...)` (e.g. `js(localStorage.setItem, k, v)`, `js_new(URLSearchParams, { page: "2" })`, `x | js(console.log)`) compiling byte-for-byte identically to the quoted form while preserving quoted `js("$.ajax", ...)` and disallowing runtime variable targets.
+  - Added `BROWSER_GLOBALS` typo suggestions (`did you mean ...?`), collision errors when unquoted roots clash with in-scope Quillo bindings/modules (excluding browser `crypto`/`confirm`), `client` library resolution (`Chart as C` → `Chart`), and `js(` / `js_new(` completions in `src/lsp.rs`.
+
 ## 0.8.19 (2026-11-30)
 
 JIT loop stability, HTTP/2 & HTTP/3 `--max-compute` enforcement, multipart upload verification, channel/MCP session revocation, guarded route-group mount inheritance, HTTP client TLS confinement, tenant SQL isolation, and query-stats endpoint hardening (`FEEDBACK98`–`FEEDBACK99`).

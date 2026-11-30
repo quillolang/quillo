@@ -325,7 +325,7 @@ fn use_line(src: &str) -> Option<UseLine> {
         return None;
     }
     u.path = word(i, e).replace('\\', "/");
-    if !crate::native::ends_with_any_case(&u.path, ".qwe") && !crate::native::is_rust(&u.path) {
+    if !crate::native::ends_with_any_case(&u.path, ".qwe") && !crate::native::is_rust(&u.path) && !crate::packages::is_qwep(&u.path) {
         u.path.push_str(if u.names.is_empty() { ".qwe" } else { ".qwer" });
         u.implied = true;
     }
@@ -1633,8 +1633,37 @@ impl Server {
         let src = lines_of(&doc.text).nth(line).unwrap_or("");
         let before: String = src.chars().take(char_col(src, col)).collect();
         let mut items = Vec::new();
-        // After `db.`, `udp.` or any module's name: its functions.
+        // Inside `js(` / `js_new(` first argument: browser globals and imported `client` libraries.
         let trimmed = before.trim_end_matches(is_word);
+        let word_prefix = &before[trimmed.len()..];
+        let call_head = trimmed.trim_end_matches([' ', '\t']);
+        let is_js_call = ["js(", "js_new("].iter().any(|p| {
+            call_head.strip_suffix(p).is_some_and(|rest| !rest.ends_with(is_word))
+        });
+        if is_js_call {
+            let mut seen = std::collections::HashSet::new();
+            for l in lines_of(&doc.text) {
+                if let Some(u) = use_line(l).filter(|u| crate::ast::is_script(&u.path)) {
+                    for (_, name, _) in u.names {
+                        if name != "*" && name.to_ascii_lowercase().starts_with(&word_prefix.to_ascii_lowercase()) && seen.insert(name.clone()) {
+                            items.push(json!({ "label": name, "kind": 6, "detail": format!("JavaScript, in the browser: {}", u.path), "sortText": format!("0{:04}", items.len()) }));
+                        }
+                    }
+                }
+            }
+            for s in &doc.analysis.symbols {
+                if s.detail.contains("(JavaScript, in the browser:") && s.name.to_ascii_lowercase().starts_with(&word_prefix.to_ascii_lowercase()) && seen.insert(s.name.clone()) {
+                    items.push(json!({ "label": s.name, "kind": 6, "detail": s.detail, "sortText": format!("0{:04}", items.len()) }));
+                }
+            }
+            for &g in check::BROWSER_GLOBALS {
+                if g.to_ascii_lowercase().starts_with(&word_prefix.to_ascii_lowercase()) && seen.insert(g.to_string()) {
+                    items.push(json!({ "label": g, "kind": 6, "detail": "browser global", "sortText": format!("1{:04}", items.len()) }));
+                }
+            }
+            return json!(items);
+        }
+        // After `db.`, `udp.` or any module's name: its functions.
         if let Some(prefix) = trimmed.strip_suffix('.') {
             let module: String = prefix.chars().rev().take_while(|c| is_word(*c)).collect::<Vec<_>>().into_iter().rev().collect();
             for (name, sig) in check::builtin_signatures() {

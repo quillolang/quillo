@@ -1,6 +1,6 @@
 [package]
 name = "quillo"
-version = "0.8.19"
+version = "0.8.20"
 edition = "2021"
 # The oldest Rust the locked dependencies build with (Cranelift's); scripts/doctor.sh checks it.
 rust-version = "1.94"
@@ -90,6 +90,8 @@ h3-quinn = { version = "0.0.10", optional = true }
 # `quillo app`: the program in a native window (see src/desktop.rs).
 wry = { version = "0.57", optional = true, features = ["devtools"] }
 tao = { version = "0.37", optional = true }
+# Paid `.qwep` package vault: public stub in this repo, replaced by private `quillo-vault` in official builds.
+quillo-vault = { path = "crates/quillo-vault" }
 
 [dev-dependencies]
 
@@ -109,6 +111,8 @@ realtime = ["dep:wtransport", "dep:quinn", "dep:h3", "dep:h3-quinn"]
 # Numeric functions compiled to machine code (src/jit.rs).
 jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native"]
 app = ["dep:wry", "dep:tao", "dep:muda"]
+# Official release flag enabling embedded split QUILLO_PACKAGE_SECRET in build.rs (paired with private quillo-vault).
+vault = []
 # MySQL and MariaDB for `db` (src/my.rs).
 mysql = ["dep:mysql_async"]
 

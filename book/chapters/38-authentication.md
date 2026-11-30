@@ -206,8 +206,8 @@ otherwise. The browser can read it but not change it, so it holds an id and neve
 every server; [Headers, cookies and sessions](#sessions)
 has the rest.
 
-`end_session()` removes the cookie from this browser, and ends the session's MCP tokens and
-notifications. A copy of the cookie kept elsewhere (a stolen laptop, malware, a log) stays
+`end_session()` removes the cookie from this browser, and ends the session's MCP tokens,
+active channels and channel tickets, and notifications. A copy of the cookie kept elsewhere (a stolen laptop, malware, a log) stays
 valid until it expires: Quillo keeps no list of sessions, and has no "sign out everywhere"
 of its own. A program that needs one keeps a row per sign-in and checks it:
 

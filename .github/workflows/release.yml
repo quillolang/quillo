@@ -68,6 +68,31 @@ jobs:
         if: env.GO == 'true'
         with:
           ref: ${{ env.TAG }}
+      - name: Clear stub vault crate before private checkout
+        if: ${{ env.GO == 'true' && (secrets.VAULT_DEPLOY_KEY != '' || secrets.VAULT_TOKEN != '') }}
+        shell: bash
+        run: rm -rf crates/quillo-vault
+      - name: Private quillo-vault crate (via deploy key)
+        if: ${{ env.GO == 'true' && secrets.VAULT_DEPLOY_KEY != '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: quillolang/quillo-vault
+          ssh-key: ${{ secrets.VAULT_DEPLOY_KEY }}
+          path: crates/quillo-vault
+      - name: Private quillo-vault crate (via VAULT_TOKEN)
+        if: ${{ env.GO == 'true' && secrets.VAULT_DEPLOY_KEY == '' && secrets.VAULT_TOKEN != '' }}
+        uses: actions/checkout@v4
+        with:
+          repository: quillolang/quillo-vault
+          token: ${{ secrets.VAULT_TOKEN }}
+          path: crates/quillo-vault
+      - name: Mark official vault status
+        if: env.GO == 'true'
+        shell: bash
+        run: |
+          if [ -d crates/quillo-vault/src/bin ] && [ -n "${{ secrets.QUILLO_PACKAGE_SECRET }}" ]; then
+            echo "OFFICIAL_VAULT=true" >> "$GITHUB_ENV"
+          fi
       - uses: dtolnay/rust-toolchain@stable
         if: env.GO == 'true'
         with:
@@ -81,10 +106,26 @@ jobs:
           cargo install cargo-zigbuild --version 0.24.1 --locked
       - name: Build
         if: ${{ env.GO == 'true' && !matrix.glibc }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          QUILLO_PACKAGE_SECRET: ${{ secrets.QUILLO_PACKAGE_SECRET }}
+          QUILLO_PACKAGE_SECRET_VERSION: ${{ secrets.QUILLO_PACKAGE_SECRET_VERSION }}
+        run: |
+          if [ "${OFFICIAL_VAULT:-}" = "true" ]; then
+            cargo build --release --locked --features vault --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
       - name: Build, for glibc ${{ matrix.glibc }}
         if: env.GO == 'true' && matrix.glibc
-        run: cargo zigbuild --release --locked --target ${{ matrix.target }}.${{ matrix.glibc }}
+        env:
+          QUILLO_PACKAGE_SECRET: ${{ secrets.QUILLO_PACKAGE_SECRET }}
+          QUILLO_PACKAGE_SECRET_VERSION: ${{ secrets.QUILLO_PACKAGE_SECRET_VERSION }}
+        run: |
+          if [ "${OFFICIAL_VAULT:-}" = "true" ]; then
+            cargo zigbuild --release --locked --features vault --target ${{ matrix.target }}.${{ matrix.glibc }}
+          else
+            cargo zigbuild --release --locked --target ${{ matrix.target }}.${{ matrix.glibc }}
+          fi
       - name: It starts
         if: env.GO == 'true' && matrix.runs
         shell: bash

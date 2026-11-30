@@ -51,6 +51,10 @@ usage:
                                     quillolang.org/plugins into this folder,
                                     their version and hash checked; --example,
                                     --update, --list (`quillo install --help`)
+  quillo add <vendor> <kind> [N]    activate a license and install a paid
+                                    component or plugin (.qwep)
+  quillo remove <vendor> <kind> [N] release a license seat and remove a .qwep
+  quillo pack <file> [options]      seal a component or plugin as a .qwep package
   quillo repl [-i]                  interactive prompt (from a pipe, the answers
                                     alone; -i keeps the prompts)
   quillo lsp                        language server for editors (stdio)
@@ -554,6 +558,10 @@ fn real_main(args: Vec<String>) -> i32 {
         }),
         // Plugins from quillolang.org's catalog, into the program's folder.
         Some("install") => quillo::install::main(&args[2..]),
+        // Paid packages (.qwep): license activation, removal, and sealing.
+        Some("add") => quillo::packages::add_main(&args[2..]),
+        Some("remove") => quillo::packages::remove_main(&args[2..]),
+        Some("pack") => quillo::packages::pack_main(&args[2..]),
         // What the program's files reach, confirmed once per project (FEEDBACK83.md, Q-1300, Part
         // D; branch feedback82-85).
         Some("confirm") => quillo::confirm::main(&args[2..]),
@@ -723,7 +731,7 @@ fn docs(args: &[String]) -> i32 {
 /// The commands, for the nearest to a misspelt one (FEEDBACK31.md, Q-389; `serve`, `classes` and
 /// `fcgi` too: FEEDBACK55.md, Q-852; branch feedback55; `mcp`: FEEDBACK56.md, C.1; branch
 /// feedback56).
-const COMMANDS: &[&str] = &["run", "check", "docs", "build", "fix", "install", "repl", "lsp", "dap", "app", "new", "serve", "classes", "fcgi", "mcp", "policy", "confirm", "version", "help"];
+const COMMANDS: &[&str] = &["run", "check", "docs", "build", "fix", "install", "add", "remove", "pack", "repl", "lsp", "dap", "app", "new", "serve", "classes", "fcgi", "mcp", "policy", "confirm", "version", "help"];
 
 /// The options of `quillo policy`.
 const POLICY_OPTIONS: &[&str] = &["--policy"];
@@ -1007,6 +1015,9 @@ fn help_asked(args: &[String]) -> Option<&'static str> {
     }
     args[2..].iter().any(|a| a == "-h" || a == "--help").then(|| match c {
         "install" => quillo::install::USAGE,
+        "add" => quillo::packages::ADD_USAGE,
+        "remove" => quillo::packages::REMOVE_USAGE,
+        "pack" => quillo::packages::PACK_USAGE,
         "new" => quillo::new::USAGE,
         "confirm" => quillo::confirm::USAGE,
         _ => USAGE,

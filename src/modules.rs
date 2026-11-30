@@ -134,8 +134,8 @@ pub fn resolve_use(base: &Path, from: &Path, path: &str, implied: bool) -> Strin
 /// so; it took the `.qwe` one without a word (FEEDBACK55.md, Q-819; branch feedback55).
 pub fn implied_files(base: &Path, from: &Path, path: &str) -> Vec<String> {
     let (base, rel) = from_program(base, from, path);
-    let stem = [".qwer", ".qwe", ".rs"].iter().find(|e| crate::native::ends_with_any_case(&rel, e)).map_or(rel.as_str(), |e| &rel[..rel.len() - e.len()]);
-    [".qwe", ".qwer", ".rs"].iter().map(|e| format!("{}{}", stem, e)).filter(|p| base.join(p).is_file()).collect()
+    let stem = [".qwer", ".qwep", ".qwe", ".rs"].iter().find(|e| crate::native::ends_with_any_case(&rel, e)).map_or(rel.as_str(), |e| &rel[..rel.len() - e.len()]);
+    [".qwe", ".qwer", ".rs", ".qwep"].iter().map(|e| format!("{}{}", stem, e)).filter(|p| base.join(p).is_file()).collect()
 }
 
 /// What a `use` is told when its path, written without an extension, is more than one file.
@@ -192,8 +192,8 @@ pub fn resolve_as(base: &Path, path: &str, implied: bool) -> String {
     if !implied || base.join(path).exists() {
         return path.to_string();
     }
-    let stem = [".qwer", ".qwe", ".rs"].iter().find(|e| crate::native::ends_with_any_case(path, e)).map_or(path, |e| &path[..path.len() - e.len()]);
-    [".qwe", ".qwer", ".rs"].iter().map(|e| format!("{}{}", stem, e)).find(|p| base.join(p).exists()).unwrap_or_else(|| path.to_string())
+    let stem = [".qwer", ".qwep", ".qwe", ".rs"].iter().find(|e| crate::native::ends_with_any_case(path, e)).map_or(path, |e| &path[..path.len() - e.len()]);
+    [".qwe", ".qwer", ".rs", ".qwep"].iter().map(|e| format!("{}{}", stem, e)).find(|p| base.join(p).exists()).unwrap_or_else(|| path.to_string())
 }
 
 /// The names a file defines at its top level: the name, and whether it is the
@@ -238,7 +238,7 @@ pub fn link(main: &Path, stmts: Arc<Vec<Stmt>>, base: &Path, read: &mut dyn FnMu
             let full = base.join(&path);
             let k = key(&full);
             links.written.entry(k.clone()).or_insert(path.clone());
-            if !crate::native::is_rust(&path) && !files.iter().any(|(f, _)| *f == k) {
+            if !crate::native::is_rust(&path) && !crate::packages::is_qwep(&path) && !files.iter().any(|(f, _)| *f == k) {
                 if let Some(parsed) = read(&path, &full) {
                     links.parsed.insert(k.clone(), parsed.clone());
                     files.push((k, parsed));

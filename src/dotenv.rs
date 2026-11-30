@@ -85,7 +85,12 @@ pub fn load_into_process(path: &Path, required: bool) -> Result<(), String> {
     }
     let policy = crate::policy::get();
     let host = policy.has_host_layer();
+    let is_site_env = path.file_name().is_some_and(|n| n == "site.env");
     for (k, v) in pairs {
+        if k.to_ascii_uppercase().starts_with("QUILLO_LICENSE_") && !is_site_env {
+            eprintln!("quillo: {} sets {}, which belongs in the environment or site.env, never a committed .env: not read", path.display(), k);
+            continue;
+        }
         if std::env::var_os(&k).is_some() && !keys.contains(&k) {
             continue;
         }
@@ -176,7 +181,24 @@ pub fn read(path: &Path) -> Result<HashMap<String, String>, String> {
     for (n, why) in skipped {
         eprintln!("quillo: {}:{}: {}, skipped", path.display(), n, why);
     }
-    Ok(pairs.into_iter().collect())
+    let is_site_env = path.file_name().is_some_and(|n| n == "site.env");
+    Ok(pairs
+        .into_iter()
+        .filter(|(k, _)| is_site_env || !k.to_ascii_uppercase().starts_with("QUILLO_LICENSE_"))
+        .collect())
+}
+
+/// Reads a single key from `site.env` in `dir`, ignoring errors if absent.
+/// Used for `QUILLO_LICENSE_<VENDOR>` (never read from a committed `.env`).
+pub fn read_site_env_var(dir: &Path, name: &str) -> Option<String> {
+    let path = dir.join("site.env");
+    let text = read_file(&path, false, false).ok()??;
+    parse(&text)
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// `env(name)` for a program whose own file holds `own`: the environment's

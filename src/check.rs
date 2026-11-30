@@ -2662,6 +2662,42 @@ pub fn call_shape(name: &str) -> String {
 /// Modules the browser has too (src/client/runtime.js).
 const BROWSER_MODULES: &[&str] = &["json", "math", "bit", "stats", "vec", "date", "money", "re"];
 
+/// Extracts the root name and full dotted path from an unquoted chain (`a.b.c` or `a`).
+pub(crate) fn dotted_js_name(e: &Expr) -> Option<(&str, String)> {
+    match e {
+        Expr::Ident(n, _) => Some((n.as_str(), n.to_string())),
+        Expr::Field(obj, f, _) => {
+            let (root, mut path) = dotted_js_name(obj)?;
+            path.push('.');
+            path.push_str(f);
+            Some((root, path))
+        }
+        _ => None,
+    }
+}
+
+/// Standard browser globals allowed unquoted in `js(...)` / `js_new(...)` and offered by completion.
+pub const BROWSER_GLOBALS: &[&str] = &[
+    "window", "globalThis", "self", "document", "navigator", "location", "history", "screen",
+    "localStorage", "sessionStorage", "console", "performance", "matchMedia",
+    "requestAnimationFrame", "cancelAnimationFrame", "requestIdleCallback", "cancelIdleCallback",
+    "queueMicrotask", "getComputedStyle", "getSelection", "scrollTo", "scrollBy", "scroll",
+    "alert", "confirm", "prompt", "open", "close", "print", "focus", "blur", "fetch", "atob", "btoa",
+    "structuredClone", "crypto", "indexedDB", "caches", "customElements", "innerWidth",
+    "innerHeight", "outerWidth", "outerHeight", "devicePixelRatio", "visualViewport", "Clipboard",
+    "Intl", "CSS", "URL", "URLSearchParams", "AbortController", "AbortSignal", "Headers",
+    "Request", "Response", "FormData", "Blob", "File", "FileReader", "WebSocket", "EventSource",
+    "BroadcastChannel", "MessageChannel", "Worker", "SharedWorker", "ServiceWorker", "Audio",
+    "Image", "Option", "Event", "CustomEvent", "Element", "HTMLElement", "Node", "Document",
+    "Window", "Range", "Selection", "MutationObserver", "IntersectionObserver", "ResizeObserver",
+    "PerformanceObserver", "XMLHttpRequest", "DOMParser", "TextEncoder", "TextDecoder",
+    "Notification", "Geolocation", "Math", "Date", "JSON", "Array", "Object", "Map", "Set",
+    "WeakMap", "WeakSet", "Promise", "Number", "String", "Boolean", "Symbol", "BigInt", "RegExp",
+    "Error", "TypeError", "RangeError", "ArrayBuffer", "DataView", "Uint8Array", "Int32Array",
+    "Float64Array", "isNaN", "isFinite", "parseInt", "parseFloat", "encodeURIComponent",
+    "decodeURIComponent", "encodeURI", "decodeURI",
+];
+
 pub const MODULES: &[&str] = &["json", "db", "http", "udp", "channel", "media", "crypto", "image", "later", "math", "bit", "stats", "vec", "date", "money", "re", "notification"];
 
 /// `notification.send` and the rest, called on a variable of that name: always the module's, never
@@ -3524,6 +3560,28 @@ fn check_source_in(src: &str, file: &str, base_dir: &Path, overrides: HashMap<Pa
     // `use` paths count from the folder of the file a main file that is a link leads to; the
     // rest from the folder given (FEEDBACK55.md, Q-817; branch feedback55).
     let src_dir = crate::modules::source_dir_or(Path::new(file), base_dir);
+    // Built-in `.env` license leak check (FEEDBACK100, Q-1516): keys belong in env or `site.env`.
+    if !opts.confined {
+        let dot_env = src_dir.join(".env");
+        if dot_env.is_file() {
+            if let Ok(raw) = crate::error::read_source_whole(&dot_env) {
+                for (n, line_text) in raw.lines().enumerate() {
+                    let trimmed = line_text.trim();
+                    if let Some((k, _)) = trimmed.strip_prefix("export ").unwrap_or(trimmed).split_once('=') {
+                        let k = k.trim();
+                        if k.to_ascii_uppercase().starts_with("QUILLO_LICENSE_") {
+                            c.diag_at(
+                                Arc::from(dot_env.display().to_string().as_str()),
+                                (n + 1) as u32,
+                                Severity::Warning,
+                                format!("`{}` belongs in the environment or site.env, never in a committed .env", k),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut main_parsed = None;
     match parsed.map(Arc::new).and_then(|stmts| {
         main_parsed = Some(stmts.clone());
@@ -4774,6 +4832,77 @@ impl Checker {
                     continue;
                 }
                 let fname: Arc<str> = Arc::from(full.display().to_string());
+                if crate::packages::is_qwep(&path) {
+                    if let Some(t) = self.overrides.get(&full) {
+                        let _ = t;
+                    }
+                    match crate::packages::read_qwep_header(&full) {
+                        Ok(hdr) => {
+                            if let Err(e) = crate::policy::get().package(&hdr.vendor, &hdr.product) {
+                                self.diag_at(file.clone(), *line, Severity::Error, e);
+                            }
+                            if hdr.kind == "plugin" {
+                                for ex in hdr.exports {
+                                    let exp = crate::native::Export {
+                                        name: ex.name,
+                                        doc: hdr.summary.clone(),
+                                        params: ex.params,
+                                        ret: (!ex.ret.is_empty()).then_some(ex.ret),
+                                        effects: ex.effects.map(|m| m as crate::ast::Effects).unwrap_or(crate::ast::ALL_EFFECTS),
+                                        line: ex.line,
+                                        cfg: Vec::new(),
+                                    };
+                                    self.natives.push((fname.clone(), exp));
+                                }
+                            } else {
+                                for comp in hdr.components {
+                                    let params = comp
+                                        .params
+                                        .iter()
+                                        .map(|(n, ty_s)| Param {
+                                            name: crate::sym::Sym::from(n.as_str()),
+                                            ty: Some(Ty {
+                                                names: vec![ty_s.trim_end_matches('?').to_string()],
+                                                optional: ty_s.ends_with('?'),
+                                                elem: None,
+                                                fields: None,
+                                            }),
+                                            default: None,
+                                        })
+                                        .collect();
+                                    let ret = comp.ret.as_ref().map(|r| Ty {
+                                        names: vec![r.trim_end_matches('?').to_string()],
+                                        optional: r.ends_with('?'),
+                                        elem: None,
+                                        fields: None,
+                                    });
+                                    let stub = FnDef {
+                                        name: comp.name,
+                                        params,
+                                        ret,
+                                        err: None,
+                                        effects: comp.effects.map(|m| crate::ast::effect_names(m as crate::ast::Effects).into_iter().map(str::to_string).collect()),
+                                        server: comp.kind == "server_fn",
+                                        mcp: false,
+                                        component: comp.kind == "component",
+                                        line: comp.line,
+                                        body: Expr::Lit(Lit::Nil),
+                                        nesting: 1,
+                                        file: Some(fname.clone()),
+                                        doc: (!hdr.summary.is_empty()).then(|| hdr.summary.clone()),
+                                        hot: std::sync::atomic::AtomicU32::new(0),
+                                        request_use: std::sync::atomic::AtomicU8::new(0),
+                                        runs_by_itself: std::sync::atomic::AtomicU8::new(0),
+                                        run: 0,
+                                    };
+                                    order.push(Item { stmt: Stmt::Fn(Arc::new(stub)), file: fname.clone() });
+                                }
+                            }
+                        }
+                        Err(e) => self.diag_at(file.clone(), *line, Severity::Error, e),
+                    }
+                    continue;
+                }
                 let text = self.overrides.get(&full).cloned().map_or_else(|| crate::error::read_source(&full), Ok);
                 if let Ok(t) = &text {
                     self.page_possible |= may_call_js(t);
@@ -10183,6 +10312,9 @@ impl Checker {
             Expr::Lit(l) => {
                 if let Lit::Str(s) = l {
                     self.plain_dollar(s);
+                    if crate::packages::looks_like_license_key(s) {
+                        self.warn("this looks like a license key written in source code: store it in the environment or site.env (never commit it)");
+                    }
                 }
                 lit_t(l)
             }
@@ -12640,6 +12772,85 @@ impl Checker {
         }
     }
 
+    /// Validates a resolved `js`/`js_new` target path (`a.b.c`): syntax, blocked runtime calls,
+    /// `.bind`/`.call`/`.apply` warnings, and typos of known browser globals / `client` libraries.
+    fn check_js_path(&mut self, fn_name: &str, path: &str) {
+        let ok = !path.is_empty() && path.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$'));
+        if !ok {
+            self.error(format!("`{}`: {:?} is not a dotted name such as \"L.map\"", fn_name, path));
+        } else if let Some(why) = crate::client::js_path_problem(fn_name, path) {
+            // What `quillo run` refuses, refused here too (FEEDBACK28.md, Q-347;
+            // branch feedback29-fixes).
+            self.error(why);
+        } else if let Some(m @ ("bind" | "call" | "apply")) = path.rsplit_once('.').map(|(_, m)| m) {
+            self.warn(format!("`{}(\"{}\")` is most likely Function's `{}`, which Quillo code does not call, and the handler stops there: give the function itself, or wrap it in a lambda", fn_name, path, m));
+        } else if let Some(root) = path.split('.').next() {
+            if !BROWSER_GLOBALS.contains(&root) && !self.scripts.contains_key(root) {
+                if let Some(near) = closest(root, BROWSER_GLOBALS.iter().copied().chain(self.scripts.keys().map(String::as_str))) {
+                    self.warn(format!("`{}`: `{}` is not a standard browser global (did you mean `{}`?)", fn_name, root, near));
+                }
+            }
+        }
+    }
+
+    /// Checks the first argument of `js(...)` or `js_new(...)`, returning `true` when it is an
+    /// unquoted dotted name (`a.b.c`) so the caller skips evaluating it as a Quillo expression.
+    fn check_js_target(&mut self, fn_name: &str, arg0: Option<&Expr>) -> bool {
+        match arg0 {
+            Some(Expr::Lit(Lit::Str(path))) => {
+                self.check_js_path(fn_name, path);
+                false
+            }
+            Some(e) => {
+                let Some((root, path)) = dotted_js_name(e) else {
+                    self.error(format!("`{}` needs the name of what it calls written out, like {}(\"Chart\", ...)", fn_name, fn_name));
+                    return false;
+                };
+                let local = self.is_local(root);
+                let resolved = self.lookup(root);
+                if !local && self.scripts.contains_key(root) {
+                    let alt = if fn_name == "js_new" {
+                        format!("{}.new(...)", path)
+                    } else {
+                        format!("{}(...)", path)
+                    };
+                    self.diag_at(
+                        self.file.clone(),
+                        self.line,
+                        Severity::Hint,
+                        format!("`{}` is already imported with `client`: you can write `{}` directly", root, alt),
+                    );
+                    self.check_js_path(fn_name, &path);
+                    return true;
+                }
+                let clash = local
+                    || self.services.contains_key(root)
+                    || (MODULES.contains(&root) && root != "crypto")
+                    || resolved.as_ref().is_some_and(|v| &*v.file != "<builtin>" || !BROWSER_GLOBALS.contains(&root));
+                if clash {
+                    let kind = if self.services.contains_key(root) {
+                        "a service"
+                    } else if MODULES.contains(&root) && !local {
+                        "a Quillo module"
+                    } else {
+                        "your variable"
+                    };
+                    if fn_name == "js_new" {
+                        self.error(format!("`js_new` needs the name of what it calls written out: `{}` here is {}, not the page's; write `js_new(\"{}\", ...)`", root, kind, path));
+                    } else if path.contains('.') {
+                        self.error(format!("`{}` needs the name of what it calls written out: `{}` here is {}, not the page's; call `{}(...)` directly, or write `{}(\"{}\", ...)`", fn_name, root, kind, path, fn_name, path));
+                    } else {
+                        self.error(format!("`{}` needs the name of what it calls written out: `{}` here is {}; call `{}(...)` directly, or write `{}(\"Chart\", ...)`", fn_name, root, kind, path, fn_name));
+                    }
+                    return true;
+                }
+                self.check_js_path(fn_name, &path);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn call(&mut self, callee: &Expr, args: &[Expr], pre: Option<T>) -> T {
         self.pattern_runs_in_runs(callee, args);
         let line = self.line;
@@ -12724,28 +12935,20 @@ impl Checker {
                 }
             }
         }
-        if let (Expr::Ident(n, _), None) = (callee, &pre) {
-            if (n == "js" || n == "js_new") && !self.is_local(n) && self.globals.get(n.as_str()).map_or(false, |v| &*v.file == "<builtin>") {
-                match args.first() {
-                    Some(Expr::Lit(Lit::Str(path))) => {
-                        let ok = !path.is_empty() && path.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$'));
-                        if !ok {
-                            self.error(format!("`{}`: {:?} is not a dotted name such as \"L.map\"", n, path));
-                        } else if let Some(why) = crate::client::js_path_problem(n, path) {
-                            // What `quillo run` refuses, refused here too (FEEDBACK28.md, Q-347;
-                            // branch feedback29-fixes).
-                            self.error(why);
-                        } else if let Some(m @ ("bind" | "call" | "apply")) = path.rsplit_once('.').map(|(_, m)| m) {
-                            self.warn(format!("`{}(\"{}\")` is most likely Function's `{}`, which Quillo code does not call, and the handler stops there: give the function itself, or wrap it in a lambda", n, path, m));
-                        }
-                    }
-                    Some(_) => self.error(format!("`{}` needs the name of what it calls written out, like {}(\"Chart\", ...)", n, n)),
-                    None => {}
-                }
+        let mut skip_js_arg0 = false;
+        let mut js_pipe_reordered = false;
+        if let Expr::Ident(n, _) = callee {
+            if (n == "js" || n == "js_new")
+                && !(pre.is_some() && args.is_empty())
+                && !self.is_local(n)
+                && self.globals.get(n.as_str()).is_some_and(|v| &*v.file == "<builtin>")
+            {
+                skip_js_arg0 = self.check_js_target(n, args.first());
+                js_pipe_reordered = pre.is_some() && !args.is_empty();
             }
             // `about(question, choices, default)` with its choices written: what it refuses as it
             // runs (FEEDBACK56.md, Part E, and the user's decision 2026-11-09; branch feedback56).
-            if n == "about" && args.len() == 3 && !self.is_local(n) && self.globals.get(n.as_str()).map_or(false, |v| &*v.file == "<builtin>") {
+            if pre.is_none() && n == "about" && args.len() == 3 && !self.is_local(n) && self.globals.get(n.as_str()).is_some_and(|v| &*v.file == "<builtin>") {
                 self.about_written(args);
             }
         }
@@ -12878,16 +13081,30 @@ impl Checker {
             }
         }
         self.line = line;
-        let mut argts: Vec<T> = pre.into_iter().collect();
+        let mut argts: Vec<T> = if js_pipe_reordered {
+            Vec::new()
+        } else {
+            pre.into_iter().collect()
+        };
         // A callback of `every`, `listen`, `run_after` or `receive` runs later (`PropCollect`).
         let later_call = matches!(callee, Expr::Ident(n, _) if ["every", "listen", "run_after", "receive"].contains(&n.as_str()));
-        for a in args {
+        for (idx, a) in args.iter().enumerate() {
+            if idx == 0 && skip_js_arg0 {
+                argts.push(T::of(STR));
+                if js_pipe_reordered {
+                    argts.extend(pre);
+                }
+                continue;
+            }
             self.hint = lambda_hint(sig.as_deref(), &argts, a);
             let later = later_call && matches!(a, Expr::Lambda(_));
             self.prop.later += later as u32;
             argts.push(self.expr(a));
             self.prop.later -= later as u32;
             self.hint = None;
+            if idx == 0 && js_pipe_reordered {
+                argts.extend(pre);
+            }
         }
         self.line = line;
         if let (Some(at), false) = (self.showing, self.page_lambdas.is_empty()) {

@@ -994,7 +994,7 @@ impl Parser {
         }
         self.lx.last = Some(Tok::RParen);
         // `.QWE` is `.qwe`: it became `Lib.QWE.qwe` (FEEDBACK55.md, Q-820; branch feedback55).
-        if !crate::native::ends_with_any_case(&p, ".qwe") && !crate::native::is_rust(&p) && !crate::ast::is_script(&p) {
+        if !crate::native::ends_with_any_case(&p, ".qwe") && !crate::native::is_rust(&p) && !crate::ast::is_script(&p) && !crate::packages::is_qwep(&p) {
             p.push_str(if names { ".qwer" } else { ".qwe" });
             self.implied_ext = true;
         }

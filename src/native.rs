@@ -3980,6 +3980,105 @@ pub fn use_file(it: &mut Interp, qwer: &Path, only: Option<&[(String, String)]>,
     Ok(())
 }
 
+/// Builds and loads unlocked Rust plugin source from a `.qwep` package in a private 0700 folder
+/// without leaving permanent source files on disk, returning the bound Quillo global names.
+pub(crate) fn use_unlocked_rust(
+    it: &mut Interp,
+    qwep_label: &Path,
+    src: &str,
+    only: Option<&[(String, String)]>,
+    renames: Option<&HashMap<String, Option<String>>>,
+    line: u32,
+) -> Result<Vec<String>, Ctrl> {
+    if no_build() || !crate::policy::get().build {
+        return Err(Ctrl::Error(Box::new(crate::error::QuilloError::new(
+            format!("cannot build paid plugin {}: building plugins is off (--no-build or policy build = false)", qwep_label.display()),
+            line,
+        ))));
+    }
+    let parsed = parse(src);
+    if let Some((l, msg)) = parsed.errors.first() {
+        return Err(Ctrl::Error(Box::new(crate::error::QuilloError::new(msg.clone(), *l).in_file(&qwep_label.display().to_string()))));
+    }
+    if let Some(only) = only {
+        let short = qwep_label.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        for (name, _) in only {
+            if !parsed.exports.iter().any(|e| e.name == *name) {
+                return Err(Ctrl::Error(Box::new(crate::error::QuilloError::new(missing_export(&short, name, &parsed.exports), line))));
+            }
+        }
+    }
+    let _one = BUILDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let priv_dir = private_dir().map_err(|e| Ctrl::Error(Box::new(crate::error::QuilloError::new(e, line))))?;
+    let stem_name = stem(qwep_label);
+    let src_file = priv_dir.join(format!("{}.qwer", stem_name));
+    let build_res: Result<PathBuf, String> = (|| {
+        std::fs::write(&src_file, src).map_err(|e| format!("cannot write ephemeral plugin source: {}", e))?;
+        let crate_name = format!("quillo_qwep_{}_{}", stem_name, std::process::id());
+        let crate_dir = priv_dir.join("crate");
+        std::fs::create_dir_all(&crate_dir).map_err(|e| e.to_string())?;
+        std::fs::write(crate_dir.join("Cargo.toml"), manifest(&crate_name, &parsed.deps)).map_err(|e| e.to_string())?;
+        std::fs::write(crate_dir.join("lib.rs"), glue(&src_file, &parsed.exports)).map_err(|e| e.to_string())?;
+        let target = cache_sub(&cache_dir()?, &["target"])?;
+        let out = std::process::Command::new(cargo_program())
+            .current_dir(cargo_dir())
+            .args(["build", "--release", "--message-format=short", "--manifest-path"])
+            .arg(crate_dir.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(&target)
+            .output()
+            .map_err(|e| format!("cannot build {}: cargo did not run ({})", qwep_label.display(), e))?;
+        if !out.status.success() {
+            let log = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("cannot build {}:\n{}", qwep_label.display(), log));
+        }
+        let lib_file = target.join("release").join(format!("{}{}.{}", std::env::consts::DLL_PREFIX, crate_name, std::env::consts::DLL_EXTENSION));
+        let lib_bytes = std::fs::read(&lib_file).map_err(|e| format!("cannot read built library {}: {}", lib_file.display(), e))?;
+        let _ = std::fs::remove_file(&lib_file);
+        private_library(&lib_bytes, &format!("{}.{}", crate_name, std::env::consts::DLL_EXTENSION), None)
+    })();
+    let _ = std::fs::remove_dir_all(&priv_dir);
+    let lib_path = build_res.map_err(|e| Ctrl::Error(Box::new(crate::error::QuilloError::new(e, line))))?;
+    let lib = open(&lib_path, parsed.exports.len()).map_err(|e| {
+        loaded(&lib_path);
+        Ctrl::Error(Box::new(crate::error::QuilloError::new(e, line)))
+    })?;
+    loaded(&lib_path);
+    let file = qwep_label.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut defined_names = Vec::new();
+    for (i, e) in parsed.exports.iter().enumerate() {
+        let names: Vec<&str> = match only {
+            Some(only) => only.iter().filter(|(n, _)| *n == e.name).map(|(_, a)| a.as_str()).collect(),
+            None => vec![e.name.as_str()],
+        };
+        if names.is_empty() {
+            continue;
+        }
+        let key: &'static str = Box::leak(format!("native:{}:{}", lib_path.display(), e.name).into_boxed_str());
+        functions().lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert_with(|| {
+            Arc::new(Function {
+                lib: lib.clone(),
+                index: i as u32,
+                name: e.name.clone(),
+                file: file.clone(),
+                params: e.params.iter().map(|(n, _)| n.clone()).collect(),
+                any: e.params.iter().map(|(_, t)| holds_any(t)).collect(),
+                effects: e.effects,
+            })
+        });
+        for n in names {
+            let n = match renames.and_then(|r| r.get(n)) {
+                Some(Some(other)) => other.as_str(),
+                Some(None) if only.is_none() => continue,
+                _ => n,
+            };
+            define(&it.globals, n, Value::Builtin(key, call_placeholder));
+            defined_names.push(n.to_string());
+        }
+    }
+    Ok(defined_names)
+}
+
 /// What a `use` is told when it takes a name the file does not have: the nearest of
 /// those it has.
 pub fn missing_export(file: &str, name: &str, exports: &[Export]) -> String {

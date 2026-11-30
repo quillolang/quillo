@@ -2862,7 +2862,13 @@ pub(crate) fn each_free<'a>(e: &'a Expr, fns: bool, bound: &mut Bound, f: &mut d
         }
         Expr::Call(c, args, _) => {
             each_free(c, fns, bound, f);
-            args.iter().for_each(|x| each_free(x, fns, bound, f))
+            let skip_js_name = matches!(&**c, Expr::Ident(n, _) if (n == "js" || n == "js_new") && !bound.has(n.as_str()))
+                && args.first().and_then(crate::check::dotted_js_name).is_some_and(|(root, _)| !bound.has(root));
+            for (i, x) in args.iter().enumerate() {
+                if !(i == 0 && skip_js_name) {
+                    each_free(x, fns, bound, f);
+                }
+            }
         }
         Expr::If(c, a, b) => {
             each_free(c, fns, bound, f);
@@ -6569,12 +6575,21 @@ impl<'a> Compiler<'a> {
             }
         }
         if f == "B.js" || f == "B.js_new" {
-            // `name | js(...)` would take the name from the pipeline.
-            let name = if argv.is_empty() { args.first() } else { None };
-            self.js_name(&f[2..], name)?;
-        }
-        for a in args {
-            argv.push(self.expr(a)?);
+            if !argv.is_empty() && args.is_empty() {
+                return self.err(format!("`{}` needs the name of what it calls written out, like {}(\"Chart\", ...)", &f[2..], &f[2..]));
+            }
+            let path = self.resolve_js_target(&f[2..], args.first())?;
+            let mut reordered = Vec::with_capacity(1 + argv.len() + args.len().saturating_sub(1));
+            reordered.push(js_str(&path));
+            reordered.extend(argv);
+            for a in args.iter().skip(1) {
+                reordered.push(self.expr(a)?);
+            }
+            argv = reordered;
+        } else {
+            for a in args {
+                argv.push(self.expr(a)?);
+            }
         }
         let name = match callee {
             Expr::Ident(n, _) => n.clone(),
@@ -6726,12 +6741,55 @@ impl<'a> Compiler<'a> {
         Ok(self.await_if(true, call))
     }
 
-    /// `js` and `js_new` name what they call in the code itself: a name
-    /// that came from data could be anything on the page, `eval` included.
-    fn js_name(&mut self, f: &str, name: Option<&Expr>) -> Result<(), QuilloError> {
-        let Some(Expr::Lit(Lit::Str(path))) = name else {
-            return self.err(format!("`{}` needs the name of what it calls written out, like {}(\"Chart\", ...)", f, f));
-        };
+    /// Validates and resolves the target dotted name for `js` / `js_new` from either a string
+    /// literal or an unquoted `a.b.c` path (FEEDBACK101 Q-1520..Q-1524).
+    fn resolve_js_target(&mut self, f: &str, name: Option<&Expr>) -> Result<String, QuilloError> {
+        match name {
+            Some(Expr::Lit(Lit::Str(path))) => {
+                self.check_js_str(f, path)?;
+                Ok(path.to_string())
+            }
+            Some(e) => {
+                let Some((root, path)) = crate::check::dotted_js_name(e) else {
+                    return self.err(format!("`{}` needs the name of what it calls written out, like {}(\"Chart\", ...)", f, f));
+                };
+                let local = self.is_local(root);
+                if !local && self.it.js_libs.contains_key(root) {
+                    if let Resolved::Global(js, _) = self.resolve(root)? {
+                        if js.starts_with("B.js_value(") {
+                            let resolved = match (self.it.js_libs.get(root), path.strip_prefix(root)) {
+                                (Some(lib), Some(rest)) => format!("{}{}", lib.global, rest),
+                                _ => path,
+                            };
+                            self.check_js_str(f, &resolved)?;
+                            return Ok(resolved);
+                        }
+                    }
+                }
+                let global_clash = if self.it.declared_services.iter().any(|s| s == root)
+                    || crate::value::page_state_named(&self.it.globals, root)
+                    || (crate::check::MODULES.contains(&root) && root != "crypto")
+                {
+                    true
+                } else if let Some(v) = crate::value::lookup(&self.it.globals, root) {
+                    !matches!(v, Value::Builtin(..)) || !crate::check::BROWSER_GLOBALS.contains(&root)
+                } else {
+                    false
+                };
+                if local || global_clash {
+                    return self.err(format!(
+                        "`{}` needs the name of what it calls written out: `{}` here is a Quillo name, not the page's; write `{}(\"{}\", ...)`",
+                        f, root, f, path
+                    ));
+                }
+                self.check_js_str(f, &path)?;
+                Ok(path)
+            }
+            None => self.err(format!("`{}` needs the name of what it calls written out, like {}(\"Chart\", ...)", f, f)),
+        }
+    }
+
+    fn check_js_str(&self, f: &str, path: &str) -> Result<(), QuilloError> {
         let ok = !path.is_empty() && path.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$'));
         if !ok {
             return self.err(format!("`{}`: {:?} is not a dotted name such as \"L.map\"", f, path));
@@ -6740,6 +6798,15 @@ impl<'a> Compiler<'a> {
             Some(why) => self.err(why),
             None => Ok(()),
         }
+    }
+
+    /// `js` and `js_new` name what they call in the code itself: a name
+    /// that came from data could be anything on the page, `eval` included.
+    fn js_name(&mut self, f: &str, name: Option<&Expr>) -> Result<(), QuilloError> {
+        let Some(Expr::Lit(Lit::Str(path))) = name else {
+            return self.err(format!("`{}` needs the name of what it calls written out, like {}(\"Chart\", ...)", f, f));
+        };
+        self.check_js_str(f, path)
     }
 
     fn is_local(&self, name: &str) -> bool {

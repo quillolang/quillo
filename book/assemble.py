@@ -136,6 +136,7 @@ add("53-rust.md", "rust", shift(pages["rust"], -1), ("page", "rust"))
 add("54-hosting.md", "hosting", shift(site_guide("hosting"), -1), ("guide", "hosting"))
 add("55-shared-hosting.md", "shared-hosting", replace_once(shift(site_guide("shared-hosting"), -1),
     "This page covers how", "This chapter covers how"), ("guide", "shared-hosting"))
+add("56-paid-packages.md", "paid-packages", shift(site_guide("paid-packages"), -1), ("guide", "paid-packages"))
 
 # Reference: the guide's opening (commands, options, settings, editors) as "Running quillo"
 run = pages["introduction"]

@@ -4518,6 +4518,10 @@ impl Interp {
         }
         // By identity too (FEEDBACK55.md, Q-701; branch feedback55).
         crate::builtins::protect(&key, crate::builtins::OWN_SOURCE);
+        // Paid `.qwep` package: verified and unlocked inside `quillo-vault`.
+        if crate::packages::is_qwep(&path) {
+            return crate::packages::use_qwep(self, &full, names.as_deref(), renames, *line).map(|_| Value::Nil);
+        }
         // Rust: built, loaded, and its functions defined (see `native`).
         if crate::native::is_rust(&path) {
             let fname = full.display().to_string();
@@ -6511,17 +6515,68 @@ impl Interp {
                 };
             }
         }
-        if let Some(p) = pre {
-            argv.push(p);
-        }
-        // `print(`it failed: ${r}`)` is the program's own log (FEEDBACK26.md, Q-197;
-        // branch feedback26-fixes).
-        let printing = matches!(f, Value::Builtin("print", _));
-        for a in args {
-            self.printing = printing && matches!(a, Expr::Template(_));
-            let v = self.eval(a, env);
-            self.printing = false;
-            argv.push(v?);
+        let mut pre_val = pre;
+        if let Value::Builtin(fn_name @ ("js" | "js_new"), _) = &f {
+            if !(pre_val.is_some() && args.is_empty()) {
+                match args.first() {
+                    Some(Expr::Lit(Lit::Str(_))) => {
+                        let s = self.eval(&args[0], env)?;
+                        argv.push(s);
+                        if let Some(p) = pre_val.take() {
+                            argv.push(p);
+                        }
+                        for a in args.iter().skip(1) {
+                            argv.push(self.eval(a, env)?);
+                        }
+                    }
+                    Some(arg0) if crate::check::dotted_js_name(arg0).is_some() => {
+                        let (root, path) = crate::check::dotted_js_name(arg0).unwrap();
+                        let allowed = !self.declared_services.iter().any(|s| s == root)
+                            && match lookup(env, root) {
+                                None => true,
+                                Some(Value::Builtin("__jslib", _)) => true,
+                                Some(Value::Builtin(b, _)) => crate::check::BROWSER_GLOBALS.contains(&b),
+                                Some(_) => false,
+                            };
+                        if !allowed {
+                            return fail(line, format!("`{}` needs the name of what it calls written out: `{}` here is a Quillo name, not the page's; write `{}(\"{}\", ...)`", fn_name, root, fn_name, path));
+                        }
+                        if let Some(why) = crate::client::js_path_problem(fn_name, &path) {
+                            return fail(line, why);
+                        }
+                        argv.push(Value::str(path));
+                        if let Some(p) = pre_val.take() {
+                            argv.push(p);
+                        }
+                        for a in args.iter().skip(1) {
+                            argv.push(self.eval(a, env)?);
+                        }
+                    }
+                    _ => {
+                        if let Some(p) = pre_val.take() {
+                            argv.push(p);
+                        }
+                        for a in args {
+                            argv.push(self.eval(a, env)?);
+                        }
+                    }
+                }
+            } else if let Some(p) = pre_val.take() {
+                argv.push(p);
+            }
+        } else {
+            if let Some(p) = pre_val {
+                argv.push(p);
+            }
+            // `print(`it failed: ${r}`)` is the program's own log (FEEDBACK26.md, Q-197;
+            // branch feedback26-fixes).
+            let printing = matches!(f, Value::Builtin("print", _));
+            for a in args {
+                self.printing = printing && matches!(a, Expr::Template(_));
+                let v = self.eval(a, env);
+                self.printing = false;
+                argv.push(v?);
+            }
         }
         self.db_on = db_on;
         if let Value::Func(c) = &f {
@@ -6661,6 +6716,25 @@ impl Interp {
     pub fn call(&mut self, f: &Value, args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
         if self.fuel != u64::MAX {
             self.burn(line)?;
+        }
+        if crate::packages::has_any_refusal() {
+            match f {
+                Value::Func(fn_val) => {
+                    if let Err(e) = crate::packages::check_symbol_active(&fn_val.def.name) {
+                        return fail(line, e);
+                    }
+                }
+                Value::Builtin(name, _) => {
+                    if let Some(real) = name.rsplit(':').next().filter(|_| name.starts_with("native:")) {
+                        if let Err(e) = crate::packages::check_symbol_active(real) {
+                            return fail(line, e);
+                        }
+                    } else if let Err(e) = crate::packages::check_global_stop() {
+                        return fail(line, e);
+                    }
+                }
+                _ => {}
+            }
         }
         match f {
             Value::Builtin(name, func) => {
@@ -9270,6 +9344,11 @@ impl Interp {
     /// taken from attributes by name; a `children` parameter gets the body.
     fn render_component_into(&mut self, el: &HtmlEl, env: &Env, out: &mut Held) -> Result<(), Ctrl> {
         let line = el.line;
+        if crate::packages::has_any_refusal() {
+            if let Err(e) = crate::packages::check_symbol_active(&el.tag) {
+                return fail(line, e);
+            }
+        }
         let Some(f) = lookup(env, &el.tag) else {
             return fail(line, format!("unknown view <{}>", el.tag));
         };

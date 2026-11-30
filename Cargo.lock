@@ -3161,7 +3161,7 @@ checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
 name = "quillo"
-version = "0.8.19"
+version = "0.8.20"
 dependencies = [
  "argon2",
  "brotli-decompressor",
@@ -3195,6 +3195,7 @@ dependencies = [
  "postgres",
  "psm",
  "pulldown-cmark",
+ "quillo-vault",
  "quinn",
  "rcgen",
  "regex",
@@ -3219,6 +3220,18 @@ dependencies = [
  "webpki-roots 0.26.11",
  "wry",
  "wtransport",
+]
+
+[[package]]
+name = "quillo-vault"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "getrandom 0.2.17",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

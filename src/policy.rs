@@ -193,6 +193,11 @@ pub struct Policy {
     /// from (FEEDBACK71.md, Q-977; branch security).
     pub max_memory: Option<usize>,
     pub max_memory_from: Option<PathBuf>,
+    /// Whether paid `.qwep` packages are permitted (`[packages] paid = false` refuses them).
+    pub paid: bool,
+    pub paid_from: Option<PathBuf>,
+    /// Each layer's allowed vendors (`[packages] vendors = ["acme"]`), intersected across layers.
+    pub package_vendors: Vec<(PathBuf, Vec<String>)>,
 }
 
 impl Default for Policy {
@@ -224,6 +229,9 @@ impl Default for Policy {
             max_compute_from: None,
             max_memory: None,
             max_memory_from: None,
+            paid: true,
+            paid_from: None,
+            package_vendors: Vec::new(),
         }
     }
 }
@@ -981,9 +989,16 @@ impl Policy {
                     self.force_env(k, val, file, kind).map_err(|e| at(line, e))?;
                     set_here.push(k.to_string());
                 }
+                ("packages", "paid", V::Bool(b)) => {
+                    if !b && self.paid {
+                        self.paid = false;
+                        self.paid_from = Some(file.to_path_buf());
+                    }
+                }
+                ("packages", "vendors", _) => self.package_vendors.push((file.to_path_buf(), list(&v)?)),
                 (s, k, _) => {
                     let known = [
-                        "plugins.build", "plugins.allow", "plugins.catalog", "effects.allow", "http.private", "http.hosts", "env.names", "env.set", "limits.workers", "limits.max_compute", "limits.max_body", "limits.max_tool_calls", "limits.max_memory",
+                        "plugins.build", "plugins.allow", "plugins.catalog", "packages.paid", "packages.vendors", "effects.allow", "http.private", "http.hosts", "env.names", "env.set", "limits.workers", "limits.max_compute", "limits.max_body", "limits.max_tool_calls", "limits.max_memory",
                         "run.trust_proxy", "run.with", "run.watch", "run.describe", "run.plain_http", "run.split", "run.join", "run.check", "run.instances", "run.max_connections", "run.connections_per_client", "run.live_per_client",
                         "run.drain", "run.socket_mode", "run.listen", "run.base", "run.log", "fs.paths",
                     ];
@@ -1112,6 +1127,25 @@ impl Policy {
         self.plugins.iter().any(|(_, allow)| allow.iter().any(|a| a.contains("@sha256:")))
     }
 
+    /// Why a paid `.qwep` package from `vendor` may not load, if `[packages]` forbids it.
+    pub fn package(&self, vendor: &str, product: &str) -> Result<(), String> {
+        if !self.paid {
+            return Err(format!(
+                "the paid package `{}/{}` is not allowed: {} says packages.paid = false",
+                vendor, product, self.where_(&self.paid_from)
+            ));
+        }
+        for (file, allowed) in &self.package_vendors {
+            if !allowed.iter().any(|v| v == "*" || v.eq_ignore_ascii_case(vendor)) {
+                return Err(format!(
+                    "the paid package `{}/{}` is not from a vendor {} allows ({})",
+                    vendor, product, file.display(), allowed.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Why `env()` may not read `name`, if it may not.
     pub fn env_name(&self, name: &str) -> Result<(), String> {
         for (file, names) in &self.env {
@@ -1175,6 +1209,9 @@ impl Policy {
         }
         if !self.build {
             out.push("no builds".into());
+        }
+        if !self.paid {
+            out.push("no paid packages".into());
         }
         if !self.private {
             out.push("no private addresses".into());
@@ -1261,6 +1298,10 @@ impl Policy {
             })
         };
         said.extend(each("plugins.allow", &self.plugins));
+        if !self.paid {
+            said.push(format!("packages.paid = false{}", from(self.paid_from.as_deref())));
+        }
+        said.extend(each("packages.vendors", &self.package_vendors));
         if self.effects != crate::ast::ALL_EFFECTS {
             said.push(format!("effects.allow = {}{}", crate::ast::effect_names(self.effects).join(", "), from(self.effects_from.as_deref())));
         }
