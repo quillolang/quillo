@@ -91,7 +91,7 @@ h3-quinn = { version = "0.0.10", optional = true }
 wry = { version = "0.57", optional = true, features = ["devtools"] }
 tao = { version = "0.37", optional = true }
 # Paid `.qwep` package vault: public stub in this repo, replaced by private `quillo-vault` in official builds.
-quillo-vault = { path = "crates/quillo-vault" }
+quillo-vault = { version = "0.1.0", path = "crates/quillo-vault" }
 
 [dev-dependencies]
 
