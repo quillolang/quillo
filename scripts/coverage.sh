@@ -27,6 +27,7 @@ export CARGO_TARGET_DIR=$T
 export LLVM_PROFILE_FILE="$T/quillo-app1-%8m%c.profraw"
 export RUSTFLAGS='-Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_cnts,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_bits,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_data,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__data,0x4000'
 export QUILLO_TEST_WINDOW=1
+export QUILLO_ALLOW_DEV_SECRET=${QUILLO_ALLOW_DEV_SECRET:-1}
 cargo test --release --all-features --no-run || exit 1
 rm -f "$T"/*.profraw
 QUILLO_RUNTIME_COVERAGE="$OUT/records" NODE_OPTIONS="--require $ROOT/tests/browser/rtcover-node.js" \

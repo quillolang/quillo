@@ -117,6 +117,7 @@ jobs:
           cargo install cargo-zigbuild --version 0.24.1 --locked
       - name: Build
         if: env.GO == 'true' && !matrix.glibc
+        shell: bash
         env:
           QUILLO_PACKAGE_SECRET: ${{ secrets.QUILLO_PACKAGE_SECRET }}
           QUILLO_PACKAGE_SECRET_VERSION: ${{ secrets.QUILLO_PACKAGE_SECRET_VERSION }}
@@ -128,6 +129,7 @@ jobs:
           fi
       - name: Build, for glibc ${{ matrix.glibc }}
         if: env.GO == 'true' && matrix.glibc
+        shell: bash
         env:
           QUILLO_PACKAGE_SECRET: ${{ secrets.QUILLO_PACKAGE_SECRET }}
           QUILLO_PACKAGE_SECRET_VERSION: ${{ secrets.QUILLO_PACKAGE_SECRET_VERSION }}
