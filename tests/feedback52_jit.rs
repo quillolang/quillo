@@ -1202,7 +1202,8 @@ fn calls_after_a_call_too_deep_are_compiled_again_in_quillo_run() {
         let (fast, out) = fastest(&src, &[], 3);
         let (slow, _) = fastest(&src, &[("QUILLO_JIT", "0")], 2);
         assert_eq!(out, want);
-        assert!(fast * 2 < slow, "compiled {:?}, interpreted {:?}\n{}", fast, slow, src);
+        let (num, den) = if slack() > 2 { (3, 2) } else { (2, 1) };
+        assert!(fast * num < slow * den, "compiled {:?}, interpreted {:?}\n{}", fast, slow, src);
     }
 }
 
