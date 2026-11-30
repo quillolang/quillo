@@ -2421,7 +2421,7 @@ pub fn ticket(it: &mut Interp) -> crate::server::HttpResponse {
     let cipher: String = crypt_ticket(&nonce, plain.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect();
     let sealed = crate::session::seal(
         "quillo channel ticket",
-        &serde_json::json!({ "n": nonce, "c": cipher }).to_string(),
+        &serde_json::json!({ "n": nonce, "c": cipher, "b": it.base, "t": tenant }).to_string(),
     );
     let mut out = serde_json::json!({ "ticket": sealed });
     if let Some((port, hash)) = endpoint() {

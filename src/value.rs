@@ -1599,7 +1599,7 @@ impl Value {
     /// At most `JSON_NESTING` levels deep, as every reader of JSON takes (`json_value`), the
     /// database's and the browser's too (FEEDBACK55.md, Q-875's reviews; branch feedback55).
     pub fn parse_json(text: &str) -> serde_json::Result<Value> {
-        Value::parse_json_as(text, None).0
+        Value::parse_json_as(text, None, false).0
     }
 
     /// `parse_json`, where a value it would make past `--max-memory` is the request's stop: each
@@ -1607,7 +1607,7 @@ impl Value {
     /// none is made past it (FEEDBACK71.md, Q-977, the review's bounded readers: a body's JSON was
     /// counted at 48 bytes a value, where a map's entry takes about 74; branch security).
     pub fn parse_json_held(text: &str) -> Result<serde_json::Result<Value>, crate::httpd::OverMemory> {
-        match Value::parse_json_as(text, None) {
+        match Value::parse_json_as(text, None, true) {
             (_, true, _) => Err(crate::httpd::OverMemory),
             (r, false, _) => Ok(r),
         }
@@ -1624,7 +1624,7 @@ impl Value {
     /// after (`island_marks_held`). `held`: a stop at `--max-memory` is the request's, as
     /// `parse_json_held`'s; else an error, as `parse_json`'s.
     pub fn parse_json_body(text: &str, held: bool) -> Result<serde_json::Result<(Value, usize)>, crate::httpd::OverMemory> {
-        match Value::parse_json_as(text, room_of_limit()) {
+        match Value::parse_json_as(text, room_of_limit(), held) {
             (_, true, _) if held => Err(crate::httpd::OverMemory),
             (r, _, made) => Ok(r.map(|v| (v, made))),
         }
@@ -1638,11 +1638,16 @@ impl Value {
 
     /// `parse_json`, counted against `room` bytes where given (`parse_json_body`): whether
     /// `--max-memory` stopped it, and the bytes it made.
-    fn parse_json_as(text: &str, room: Option<usize>) -> (serde_json::Result<Value>, bool, usize) {
+    fn parse_json_as(text: &str, room: Option<usize>, held: bool) -> (serde_json::Result<Value>, bool, usize) {
         use serde::Deserialize;
         let budget = (text.len() / 8).max(JSON_VALUES);
         if room.is_none() {
-            if let Some(items) = exceeds_json_budget(text, budget) {
+            let most = if held { crate::httpd::most_bytes() } else { usize::MAX };
+            let mem_cap = most / std::mem::size_of::<Value>();
+            if let Some(items) = exceeds_json_budget(text, budget.min(mem_cap)) {
+                if held && most != usize::MAX && items > mem_cap {
+                    return (Err(over_in_json()), true, 0);
+                }
                 let msg = format!("{} ({} items or more; limit is {})", Self::JSON_BUDGET_ERR, items, budget);
                 return (Err(<serde_json::Error as serde::de::Error>::custom(msg)), false, 0);
             }

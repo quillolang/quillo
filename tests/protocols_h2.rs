@@ -368,7 +368,7 @@ fn http_client_uses_h2_alpn_h2c_h1_fallback_and_reads_trailers() {
 
     let client_src = format!(
         r#"
-let cert = {:?}
+let cert = "cert.pem"
 let https_base = "https://127.0.0.1:{https_port}"
 let h2c_base = "http://127.0.0.1:{h2c_port}"
 
@@ -397,10 +397,9 @@ route GET /results = {{
     stream_trailers: stream_res.trailers,
     h2c_on_https_err: h2c_on_https_err,
 }}
-"#,
-        cert_path.to_str().unwrap()
+"#
     );
-    let cli_dir = folder("cli-client", &[("client.qwe", &client_src)]);
+    let cli_dir = folder("cli-client", &[("client.qwe", &client_src), ("cert.pem", &cert.cert.pem())]);
     let (_cli_guard, cli_port) = spawn_quillo(&cli_dir, "client.qwe", &[]);
 
     let ans = support::send(cli_port, "GET", "/results", &[], "");
@@ -448,7 +447,7 @@ fn http3_server_alt_svc_and_client_routes_streams_trailers() {
     // Wait briefly for UDP HTTP/3 socket bind log if needed, then verify Alt-Svc over H2 and run H3 client.
     let client_src = format!(
         r#"
-let cert = {:?}
+let cert = "cert.pem"
 let base = "https://127.0.0.1:{port}"
 
 let h2_head = http.get(base + "/info", {{}}, {{ ca: cert, http: "2" }}) ?? {{ err: "failed" }}
@@ -469,10 +468,9 @@ route GET /results = {{
     h3_stream_chunks: chunks,
     h3_stream_trailers: h3_stream.trailers,
 }}
-"#,
-        cert_path.to_str().unwrap()
+"#
     );
-    let cli_dir = folder("h3-cli", &[("client.qwe", &client_src)]);
+    let cli_dir = folder("h3-cli", &[("client.qwe", &client_src), ("cert.pem", &cert.cert.pem())]);
     let (_cli_guard, cli_port) = spawn_quillo(&cli_dir, "client.qwe", &[]);
 
     let ans = support::send(cli_port, "GET", "/results", &[], "");

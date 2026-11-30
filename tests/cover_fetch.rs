@@ -208,17 +208,14 @@ fn https_server(cfg: rustls::ServerConfig) -> u16 {
     port
 }
 
-fn p(d: &Path, f: &str) -> String {
-    d.join(f).display().to_string()
-}
-
 #[test]
 fn a_ca_file_is_trusted_and_the_same_settings_twice_are_one_client() {
     let k = pki("ca");
     let port = https_server(k.server);
-    let src = format!("http.get(\"https://127.0.0.1:{}/\", {{}}, {{ ca: {:?}, timeout: 5 }}).body", port, p(&k.dir, "ca.pem"));
-    assert_eq!(ev(&src), "\"anonymous\"");
-    assert_eq!(ev(&src), "\"anonymous\"", "the same CA again");
+    let ev_in = |src: &str| quillo::Interp::new(&k.dir).load_source(src, "<input>").unwrap().repr();
+    let src = format!("http.get(\"https://127.0.0.1:{}/\", {{}}, {{ ca: \"ca.pem\", timeout: 5 }}).body", port);
+    assert_eq!(ev_in(&src), "\"anonymous\"");
+    assert_eq!(ev_in(&src), "\"anonymous\"", "the same CA again");
     // Without it, the usual public CAs do not know this one.
     let plain = ev(&format!("http.get(\"https://127.0.0.1:{}/\", {{}}, {{ timeout: 5 }})", port));
     assert!(plain.starts_with("err(") && !plain.contains("anonymous"), "{}", plain);
@@ -229,7 +226,15 @@ fn a_client_certificate_is_presented_and_a_bad_one_is_said() {
     let k = pki("mtls");
     let d = k.dir.clone();
     let port = https_server(k.server);
-    let call = |cert: &str, key: &str| ev(&format!("http.get(\"https://127.0.0.1:{}/\", {{}}, {{ ca: {:?}, cert: {:?}, key: {:?}, timeout: 5 }})", port, p(&d, "ca.pem"), p(&d, cert), p(&d, key)));
+    let call = |cert: &str, key: &str| {
+        quillo::Interp::new(&d)
+            .load_source(
+                &format!("http.get(\"https://127.0.0.1:{}/\", {{}}, {{ ca: \"ca.pem\", cert: {:?}, key: {:?}, timeout: 5 }})", port, cert, key),
+                "<input>",
+            )
+            .unwrap()
+            .repr()
+    };
     assert!(call("client.pem", "client.key").contains("body: \"with a certificate\""), "{}", call("client.pem", "client.key"));
     let empty = call("empty.pem", "client.key");
     assert!(empty.contains("no certificate in it (a PEM file is wanted)") && empty.contains("empty.pem"), "{}", empty);
@@ -238,7 +243,10 @@ fn a_client_certificate_is_presented_and_a_bad_one_is_said() {
     let junk = call("client.pem", "junk.key");
     assert!(junk.contains("cert and key: "), "{}", junk);
     // A CA file with no certificate in it.
-    let none = ev(&format!("http.get(\"https://127.0.0.1:{}/\", {{}}, {{ ca: {:?}, timeout: 5 }})", port, p(&d, "empty.pem")));
+    let none = quillo::Interp::new(&d)
+        .load_source(&format!("http.get(\"https://127.0.0.1:{}/\", {{}}, {{ ca: \"empty.pem\", timeout: 5 }})", port), "<input>")
+        .unwrap()
+        .repr();
     assert!(none.contains("no certificate in it"), "{}", none);
 }
 
