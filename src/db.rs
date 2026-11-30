@@ -859,7 +859,7 @@ unsafe extern "C" fn quillo_open(vfs: *mut rusqlite::ffi::sqlite3_vfs, name: rus
             // By the name SQLite opens and where it really is, as a write of the file is judged.
             crate::builtins::own_file_apart(Path::new(&path))
                 .map(|why| format!("{}: {}", path, why))
-                .or_else(|| attach_sql_refused(&path))
+                .or_else(|| attach_sql_refused(&path, false))
         }) {
             Ok(why) => why,
             Err(_) => Some(format!("{}: {}", path, OWN_QUILLO_OPEN)),
@@ -3290,7 +3290,7 @@ unsafe extern "C" fn authorize(_: *mut std::ffi::c_void, action: std::ffi::c_int
         }
     }
     if let Some(ref name) = name {
-        if let Some(why) = attach_sql_refused(name) {
+        if let Some(why) = attach_sql_refused(name, action == ffi::SQLITE_ATTACH) {
             STATEMENTS_OF.with(|s| {
                 if let Ok(mut s) = s.try_borrow_mut() {
                     s.refused = Some(why);
@@ -3302,9 +3302,9 @@ unsafe extern "C" fn authorize(_: *mut std::ffi::c_void, action: std::ffi::c_int
     ffi::SQLITE_OK
 }
 
-/// Refuses `ATTACH` / `VACUUM INTO` paths outside the program's folder (`--allow-path`) or
-/// belonging to another tenant (`F95-2`), whether or not `quillo.confirmed` is in force.
-fn attach_sql_refused(name: &str) -> Option<String> {
+/// Refuses `ATTACH` / `VACUUM INTO` paths outside the program's folder (`--allow-path`),
+/// belonging to another tenant (`F95-2`), or opening shared/other databases from a tenant (`F98-5`).
+fn attach_sql_refused(name: &str, is_attach: bool) -> Option<String> {
     if SQLITE_EXEC_DEPTH.with(|d| d.get()) == 0 || OWN_SQL.with(|c| c.get()) > 0 {
         return None;
     }
@@ -3333,14 +3333,19 @@ fn attach_sql_refused(name: &str) -> Option<String> {
     ))
     .to_path_buf();
     let target_tenant = tenant_name_of_file(&folded_full);
+    let cur = SQLITE_TENANT.with(|t| t.borrow().clone());
     if let Some(target_t) = target_tenant {
-        let cur = SQLITE_TENANT.with(|t| t.borrow().clone());
         match cur {
             Some(ref me) if !target_t.eq_ignore_ascii_case(me) => {
                 return Some(format!("{}: cannot attach another tenant's database ({})", name, target_t));
             }
-            None => {}
             _ => {}
+        }
+    } else if let Some(ref me) = cur {
+        let folded_str = folded_full.to_string_lossy();
+        let is_open_other = opened_files().folded.contains_key(folded_str.as_ref());
+        if is_attach || is_open_other {
+            return Some(format!("{}: tenant `{}` cannot attach shared or non-tenant databases", name, me));
         }
     }
     None

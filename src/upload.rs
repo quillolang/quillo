@@ -259,3 +259,37 @@ pub fn bytes<'a>(file: &Value, body: &'a [u8]) -> Result<&'a [u8], String> {
     let (s, e) = (*s as usize, *e as usize);
     body.get(s..e).ok_or_else(|| "this file is not part of the current request".to_string())
 }
+
+/// Flattens the parsed `request.files` map into individual upload records for authenticity checks (`F98-3`).
+pub fn collect_files(files: &Map) -> Vec<Value> {
+    let mut out = Vec::new();
+    for v in files.values() {
+        match v {
+            Value::Map(_) => out.push(v.clone()),
+            Value::List(l) => {
+                for item in l.iter() {
+                    if matches!(item, Value::Map(_)) {
+                        out.push(item.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// True only when `file` matches a real multipart upload record parsed for this request (`F98-3`),
+/// preventing hand-crafted JSON maps from spoofing `size`/`type`/`filename` against `start`..`end`.
+pub fn authentic(file: &Value, known: &[Value]) -> bool {
+    let Value::Map(m) = file else { return false };
+    known.iter().any(|k| {
+        let Value::Map(km) = k else { return false };
+        ["field", "filename", "type", "size", "start", "end"]
+            .iter()
+            .all(|f| match (m.get(*f), km.get(*f)) {
+                (Some(a), Some(b)) => crate::value::equal(a, b),
+                _ => false,
+            })
+    })
+}

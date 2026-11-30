@@ -1014,12 +1014,108 @@ impl Interp {
         }
     }
 
+    /// Enforces guarded `routes` group middleware when a request hits a mounted program or remote service.
+    fn guard_mount(&mut self, req: &HttpRequest, path: &str) -> Option<(Option<HttpResponse>, Vec<String>)> {
+        if !self.routes.iter().any(|r| r.method == crate::ast::GUARD_METHOD) {
+            return None;
+        }
+        let segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(|s| percent_decode(s, false)).collect();
+        let may_guard = self.routes.iter().filter(|r| r.method == crate::ast::GUARD_METHOD).any(|r| {
+            let untyped: Vec<crate::ast::Seg> = r
+                .path
+                .iter()
+                .map(|seg| match seg {
+                    crate::ast::Seg::Param(n, Some(_), p) => crate::ast::Seg::Param(n.clone(), None, p.clone()),
+                    other => other.clone(),
+                })
+                .collect();
+            match_path(&r.path, &segs).or_else(|| match_path(&untyped, &segs)).is_some()
+        });
+        if !may_guard {
+            return None;
+        }
+        let qs = req.url.split_once('?').map_or("", |(_, q)| q);
+        let query_v = Value::map(parse_urlencoded(qs));
+        let routes = self.routes.clone();
+        self.rendered_island = false;
+        self.island_nonce = None;
+        self.scroll_island = false;
+        self.page_head = None;
+        self.head_sent = None;
+        self.err_shown = false;
+        self.deferred.clear();
+        self.tenant = None;
+        self.tenant_named = false;
+        self.no_such_tenant = false;
+        self.answering = true;
+        self.set_cookies.clear();
+        self.session = None;
+        self.session_id = None;
+        self.session_ends = None;
+        self.visitor_read = false;
+        self.visitor_other = false;
+        self.locale_read = false;
+        self.locale = None;
+        self.prefetching = None;
+        self.changed = None;
+        let mut excluded = Vec::new();
+        let mut refused = {
+            let a = Answering::begin(self, req);
+            a.0.page_start(req);
+            a.0.guard_first(&routes, req, path, &segs, &query_v, &mut excluded)
+        };
+        drop(crate::stream::take_made());
+        crate::db::left_open(self, || format!("{} {}", req.method, path));
+        let cookies: Vec<String> = self.set_cookies.drain(..).collect();
+        self.answering = false;
+        self.tenant = None;
+        self.tenant_named = false;
+        self.no_such_tenant = false;
+        self.session = None;
+        self.session_id = None;
+        self.session_ends = None;
+        self.visitor_read = false;
+        self.visitor_other = false;
+        self.locale_read = false;
+        self.locale = None;
+        self.page_head = None;
+        self.head_sent = None;
+        self.deferred.clear();
+        if let Some(ref mut resp) = refused {
+            let sets_cookie = !cookies.is_empty();
+            for c in cookies {
+                resp.headers.push(("set-cookie".into(), c));
+            }
+            self.site_headers_into(path, sets_cookie, resp);
+            if !self.base.is_empty() {
+                for (k, v) in resp.headers.iter_mut() {
+                    if k.eq_ignore_ascii_case("location") && *v != DROPPED {
+                        *v = self.with_base(v);
+                    }
+                }
+            }
+            return Some((refused, Vec::new()));
+        }
+        Some((None, cookies))
+    }
+
     pub fn handle(&mut self, req: &HttpRequest) -> HttpResponse {
         // A mounted program answers everything under its prefix, seeing the
         // path without it.
         let path = req.url.split('?').next().unwrap_or("");
+        let mut guard_cookies: Vec<String> = Vec::new();
+        let remote_hit = self.remote_mounts.iter().find(|(p, _)| path == p.as_str() || path.starts_with(&format!("{}/", p))).cloned();
+        let local_hit = remote_hit.is_none() && self.mounts.iter().any(|(p, _)| path == p.as_str() || path.starts_with(&format!("{}/", p)));
+        if remote_hit.is_some() || local_hit {
+            if let Some((refused, cookies)) = self.guard_mount(req, path) {
+                if let Some(resp) = refused {
+                    return resp;
+                }
+                guard_cookies = cookies;
+            }
+        }
         // A service with a prefix that runs elsewhere: passed on to it.
-        if let Some((prefix, url)) = self.remote_mounts.iter().find(|(p, _)| path == p.as_str() || path.starts_with(&format!("{}/", p))).cloned() {
+        if let Some((prefix, url)) = remote_hit {
             // Its readiness, for a gateway that routes by path (FEEDBACK10.md,
             // Q-076; branch feedback10-fixes); Quillo's other addresses are not
             // passed on.
@@ -1049,6 +1145,9 @@ impl Interp {
             }
             let decided: Vec<String> = if taken || is_html(&resp) { policies.into_iter().map(|(k, _)| k).collect() } else { Vec::new() };
             parent_headers_into(&rules, &mut resp, &decided);
+            for c in guard_cookies {
+                resp.headers.push(("set-cookie".into(), c));
+            }
             return resp;
         }
         self.pending_stream = None;
@@ -1098,6 +1197,9 @@ impl Interp {
             if let Some(rules) = &parent {
                 parent_headers_into(rules, &mut resp, &left_out);
             }
+            for c in guard_cookies {
+                resp.headers.push(("set-cookie".into(), c));
+            }
             return resp;
         }
         self.rendered_island = false;
@@ -1120,6 +1222,7 @@ impl Interp {
         self.no_such_tenant = false;
         self.answering = true;
         self.upload_body = None;
+        self.upload_files = None;
         self.route_limit = None;
         self.set_cookies.clear();
         self.session = None;
@@ -2825,6 +2928,7 @@ impl Interp {
             }
             (None, _) => (None, Map::new()),
         };
+        self.upload_files = Some(Arc::new(crate::upload::collect_files(&files)));
         let json_args: &[u8] = form_args.as_deref().map_or(&req.body, str::as_bytes);
         // Read straight into values, with a visitor's budget of them and each held to
         // `--max-memory`, then their marks (a file anywhere in them, a list's or a map's too:
@@ -6509,22 +6613,24 @@ impl Worker {
         // A WebSocket is not kept to its site by the browser: a page on
         // another site could open one here and hear the topics changing.
         // Only the program's own pages connect, as only they call server fns.
-        let waits = (app.watch && path == "/_quillo/events") || path.ends_with("/_quillo/live") || path.ends_with("/_quillo/wt");
+        let waits = (app.watch && path == "/_quillo/events")
+            || self.has_mount_prefix(app, path, "/_quillo/live")
+            || self.has_mount_prefix(app, path, "/_quillo/wt");
         if waits && cross_site(&req) {
             return Answer::Respond(plain(403, "only the program's own pages connect\n"));
         }
         if app.watch && path == "/_quillo/events" {
             return serve_events(app.clone(), req);
         }
-        if path.ends_with("/_quillo/prefetch-used") && crate::metrics::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.has_mount_prefix(app, path, "/_quillo/prefetch-used") && crate::metrics::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
             crate::metrics::prefetch_used();
             return Answer::Respond(plain(204, ""));
         }
-        if path.ends_with("/_quillo/live") {
+        if self.has_mount_prefix(app, path, "/_quillo/live") {
             let tenant = live_tenant(app, &req, path);
             return serve_live(app.shared.clone(), req, tenant);
         }
-        if path.ends_with("/_quillo/wt") && crate::ws::is_upgrade(&req) {
+        if self.has_mount_prefix(app, path, "/_quillo/wt") && crate::ws::is_upgrade(&req) {
             return serve_channels(req);
         }
         if let (Some(key), "/_quillo/announce") = (&app.cluster_key, req.url.as_str()) {
@@ -6538,12 +6644,14 @@ impl Worker {
             return Answer::Respond(r);
         }
         // How long queries take (src/querystats.rs; branch query-stats): the figures
-        // for anyone while on; each statement, and switching on or off, with the
-        // health token (under --watch, from this machine too).
+        // for anyone while on; each statement, and switching on or off, only with the
+        // health token (same as /_quillo/ready, even under --watch), plus same-origin POST check.
         if path == "/_quillo/health/queries" {
+            if req.method == "POST" && cross_site(&req) {
+                return Answer::Respond(plain(403, "cross-site posts are not allowed\n"));
+            }
             let auth = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.as_str());
-            let local = app.watch && (req.remote == "127.0.0.1" || req.remote == "::1");
-            let trusted = crate::querystats::has_token(auth) || local;
+            let trusted = crate::querystats::has_token(auth);
             if req.method == "POST" {
                 if !trusted {
                     return Answer::Respond(plain(403, "send the health token (QUILLO_HEALTH_TOKEN) as Authorization: Bearer ...\n"));
@@ -6588,6 +6696,7 @@ impl Worker {
         };
         let rid = crate::service::request_id(given_rid);
         crate::httpd::request_began(&req.method, &log_url(&req.url), &rid);
+        crate::httpd::note_current_request();
         let prefetch = is_prefetch(&req);
         // Its body's text, and what reading it as JSON or a form makes, held to `--max-memory`
         // as it is read, once, here: past it the request ends as a route's error does, a 500
@@ -6828,6 +6937,33 @@ impl Worker {
 }
 
 impl Worker {
+    fn has_mount_prefix(&self, app: &App, path: &str, suffix: &str) -> bool {
+        let Some(prefix) = path.strip_suffix(suffix) else { return false };
+        if prefix.is_empty() {
+            return true;
+        }
+        let check = |it: &Interp| -> bool {
+            let mut cur = it;
+            let mut rem = prefix;
+            loop {
+                if cur.mounts.iter().any(|(p, _)| p == rem) || cur.remote_mounts.iter().any(|(p, _)| p == rem) {
+                    return true;
+                }
+                if let Some((p, sub)) = cur.mounts.iter().find(|(p, _)| rem.starts_with(p.as_str()) && rem.as_bytes().get(p.len()) == Some(&b'/')) {
+                    rem = &rem[p.len()..];
+                    cur = sub;
+                } else {
+                    return false;
+                }
+            }
+        };
+        if self.generation == app.gen() {
+            self.local.as_ref().is_some_and(check)
+        } else {
+            matches!(&*app.current().1, Loaded::Ready(it) if check(it))
+        }
+    }
+
     /// Whether `req` asked for Quillo's own `/_quillo/ready`: at the root, or under a prefix the
     /// program mounts a program or a service at, which answer it before any route (FEEDBACK79.md,
     /// Q-1255; branch feedback72-81).

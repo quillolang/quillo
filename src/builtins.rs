@@ -2614,6 +2614,24 @@ pub(crate) fn duration_seconds(v: &Value) -> Option<u64> {
     }
 }
 
+fn ensure_upload_files(it: &mut Interp, body: &[u8]) -> Arc<Vec<Value>> {
+    if let Some(files) = &it.upload_files {
+        return files.clone();
+    }
+    let collected = if let Some(req) = it.asked() {
+        let ctype = req.headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).map_or("", |(_, v)| v.as_str());
+        match crate::upload::boundary(ctype) {
+            Some(b) => crate::upload::collect_files(&crate::upload::parse(&b, body).1),
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let arc = Arc::new(collected);
+    it.upload_files = Some(arc.clone());
+    arc
+}
+
 /// `save_upload(file, "uploads/avatar.png")`: writes a file from
 /// `request.files` into the program's folder (folders made as needed) and
 /// gives the path back; an error value if it cannot.
@@ -2626,10 +2644,15 @@ fn save_upload(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let Some(body) = it.upload_body.clone() else {
         return Ok(Value::err(Value::str("save_upload: the current request has no files")));
     };
-    let range = match crate::upload::bytes(&arg(&args, 0), &body) {
+    let file_arg = arg(&args, 0);
+    let range = match crate::upload::bytes(&file_arg, &body) {
         Ok(b) => (b.as_ptr() as usize - body.as_ptr() as usize, b.len()),
         Err(e) => return Ok(Value::err(Value::str(format!("save_upload: {}", e)))),
     };
+    let known = ensure_upload_files(it, &body);
+    if !crate::upload::authentic(&file_arg, &known) {
+        return Ok(Value::err(Value::str("save_upload: this file is not part of the current request")));
+    }
     let Some(full) = inside(it, it.base_dir.join(rel)) else {
         return fail(line, format!("`save_upload` needs a path inside the program's folder, and {:?} leads out of it through a link", &*dest));
     };
@@ -2658,10 +2681,17 @@ fn read_upload(it: &mut Interp, args: Vec<Value>, _: u32) -> R {
     let Some(body) = it.upload_body.clone() else {
         return Ok(Value::err(Value::str("read_upload: the current request has no files")));
     };
-    match crate::upload::bytes(&arg(&args, 0), &body) {
-        Ok(b) => Ok(Value::str(String::from_utf8_lossy(b))),
-        Err(e) => Ok(Value::err(Value::str(format!("read_upload: {}", e)))),
+    let file_arg = arg(&args, 0);
+    let bytes = match crate::upload::bytes(&file_arg, &body) {
+        Ok(b) => b,
+        Err(e) => return Ok(Value::err(Value::str(format!("read_upload: {}", e)))),
+    };
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    let known = ensure_upload_files(it, &body);
+    if !crate::upload::authentic(&file_arg, &known) {
+        return Ok(Value::err(Value::str("read_upload: this file is not part of the current request")));
     }
+    Ok(Value::str(text))
 }
 
 /// Whether a call that sets `item` (as `quillo.confirmed` lists it: `allow_cross_site /`) for the
@@ -5837,6 +5867,9 @@ fn style_with(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let cmd = s_arg(&args, 0, "style_with", line)?;
     if cmd.trim().is_empty() {
         return fail(line, "`style_with` takes the command to run, like style_with(\"npx postcss\")");
+    }
+    if crate::policy::get().run.off.iter().any(|(k, _)| *k == "with") {
+        return fail(line, "`style_with` with a shell command is turned off by the policy (`run.with = false`)");
     }
     // A command run over all the program's CSS: a taken file's, only where it was confirmed.
     if !site_wide(it, || "style_with".into()) {

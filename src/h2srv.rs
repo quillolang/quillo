@@ -398,9 +398,15 @@ pub(crate) async fn run_direct<S: Send>(
     let head_req = req.method == "HEAD";
     let mut sink = LazySink::new(stream, starter);
     let _active_guard = ActiveSinkGuard;
+    thread_local! {
+        static H2_WATCH: crate::httpd::Watched = crate::httpd::watched();
+    }
     let mut worker = take_tl_worker(app);
     let guard = GilGuard(&shared);
-    let answer = worker.answer(app, req, Some(&mut sink));
+    let answer = H2_WATCH.with(|w| {
+        let _watch = w.guard();
+        worker.answer(app, req, Some(&mut sink))
+    });
     drop(guard);
     put_tl_worker(app, worker);
 

@@ -7,7 +7,7 @@
 //!
 //!   GET  /_quillo/health/queries            { enabled, window, queries: { count, errors, min_ms, max_ms, avg_ms } }
 //!                                           and, with the token, `statements`: each statement's figures, slowest first
-//!   POST /_quillo/health/queries?on=1|0     on or off (with the token; under --watch, from this machine too)
+//!   POST /_quillo/health/queries?on=1|0     on or off (with the health token)
 //!
 //! The token is `QUILLO_HEALTH_TOKEN`, sent as `Authorization: Bearer <token>`. Without
 //! it, statements (which show the program's SQL) are not shown: a server behind a

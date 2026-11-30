@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.19 (2026-11-30)
+
+JIT loop stability, HTTP/2 & HTTP/3 `--max-compute` enforcement, multipart upload verification, channel/MCP session revocation, guarded route-group mount inheritance, HTTP client TLS confinement, tenant SQL isolation, and query-stats endpoint hardening (`FEEDBACK98`–`FEEDBACK99`).
+
+### Fixed
+
+- **Channel Ticket/Logout, Guarded Mounts, HTTP TLS Confinement & Query Stats (`FEEDBACK99`, `Q-1496`–`Q-1500`)**:
+  - Tracked session owners on connected channel peers (`Peer::owner`) so `end_session()` closes already-open WebSocket/WebTransport connections (`F99-1`, `src/wt.rs`) in addition to encrypting `wt-ticket` payloads.
+  - Enforced guarded `routes` group middleware (`guard_mount`) before dispatching `mount` and remote service prefixes (`F99-2`, `src/server.rs`).
+  - Confined `http.*` `ca`, `cert`, and `key` PEM file paths through `local_path` and `confirm::path_ok` (`F99-3`, `src/fetch.rs`).
+  - Required `QUILLO_HEALTH_TOKEN` for `/_quillo/health/queries` SQL statements and `on`/`off` toggles even under `--watch`, plus same-origin `POST` checks (`F99-5`, `src/server.rs`, `src/querystats.rs`, `book/chapters/64-concurrency-and-reloading.md`, `USERGUIDE.md`); verified `/x/_quillo/live` route non-shadowing (`F99-4`).
+- **JIT Loops, Compute Limits, Uploads, MCP/Ticket Revocation & Tenant SQLite (`FEEDBACK98`, `Q-1490`–`Q-1495`)**:
+  - Prevented `for x in xs` list loops from re-entering `jitloop::run_list` indefinitely at `WARM` (`256`) on element type mismatches (`F98-1`, `src/interp.rs`).
+  - Wired per-thread `Busy` watchdog guards into `h2srv::run_direct` and GIL-release pause tracking in `Interp::unlocked_as` so `--max-compute` and `compute_left()` apply across HTTP/2 (`h2c` & TLS) and HTTP/3 while excluding `sleep()` / I/O waits (`F98-2`, `src/httpd.rs`, `src/h2srv.rs`, `src/interp.rs`, `src/server.rs`).
+  - Validated `save_upload` and `read_upload` arguments against authentic parsed multipart upload records (`upload_files`) so forged JSON maps cannot spoof `size`/`type`/`filename` against raw body `start..end` slices (`F98-3`, `src/upload.rs`, `src/builtins.rs`, `src/interp.rs`, `src/server.rs`).
+  - Checked `session_ended(it, &k.owner)` inside `token_caller` so explicit `mcp_token({ user })` tokens are revoked by `end_session()` even when `session().user` differs (`F98-4`, `src/mcp.rs`), and encrypted `wt-ticket` payloads with logout revocation in `src/wt.rs` & `src/session.rs`.
+  - Blocked tenant SQL connections (`SQLITE_TENANT`) from attaching shared (`db.connect`) or other non-tenant databases (`F98-5`, `src/db.rs`).
+  - Hardened `.env` proxy env var loading (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`) and `style_with("cmd")` under host policy `[run] with = false`, scoped `/_quillo/live`/`/_quillo/wt`/`/_quillo/prefetch-used` to actual mount prefixes, gated local `--watch` `/_quillo/health/queries` against cross-site CSRF and untrusted forwarding headers, and enforced nonce replay protection in `service::signed_for`.
+
 ## 0.8.18 (2026-11-30)
 
 Security, protocol, and resilience hardening across HTTP/3 stream aborts (`F93-4`), the HTTP MCP door, session revocation, JSON pre-scan budgets, URL/refresh sanitization, HTTP client framing, image decode diagnostics, and log redaction (`FEEDBACK93`/`FEEDBACK96`–`FEEDBACK97`).

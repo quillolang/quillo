@@ -520,6 +520,7 @@ pub fn watched() -> Watched {
 
 impl Watched {
     pub fn begin(&self) {
+        self.0.request.store(request_number(), SeqCst);
         self.0.over.store(false, SeqCst);
         self.0.since.store(clock(), SeqCst);
     }
@@ -527,6 +528,51 @@ impl Watched {
     pub fn end(&self) {
         self.0.since.store(0, SeqCst);
         self.0.over.store(false, SeqCst);
+    }
+
+    /// Runs `begin` now and `end` on drop so an unwind or early return cannot leave the thread marked busy.
+    pub fn guard(&self) -> WatchedGuard<'_> {
+        self.begin();
+        WatchedGuard(self)
+    }
+}
+
+pub struct WatchedGuard<'a>(&'a Watched);
+
+impl Drop for WatchedGuard<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// Records the current thread-local request number on `OWN_BUSY` (`F98-2` / stuck-request logs).
+pub fn note_current_request() {
+    let n = request_number();
+    OWN_BUSY.with(|b| {
+        if let Some(b) = b.borrow().as_ref() {
+            b.request.store(n, SeqCst);
+        }
+    });
+}
+
+/// Pauses `--max-compute` accounting on `OWN_BUSY` while a direct worker releases the GIL to wait (`sleep`, I/O).
+pub struct PauseBusy(Option<Arc<Busy>>);
+
+pub fn pause_watched() -> PauseBusy {
+    let busy = OWN_BUSY.with(|b| b.borrow().clone());
+    if let Some(ref b) = busy {
+        if b.since.swap(0, SeqCst) == 0 {
+            return PauseBusy(None);
+        }
+    }
+    PauseBusy(busy)
+}
+
+impl Drop for PauseBusy {
+    fn drop(&mut self) {
+        if let Some(ref b) = self.0 {
+            b.since.store(clock(), SeqCst);
+        }
     }
 }
 

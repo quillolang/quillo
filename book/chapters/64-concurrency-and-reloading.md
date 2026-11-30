@@ -259,8 +259,8 @@ maximum and average of the last 100, with how many ran and failed in all:
 - **`statements`**, each statement's figures, slowest on average first (at most 100 of
   them, its SQL as written with its `?`s, spaces squeezed), are shown only to a request
   with `Authorization: Bearer` and `QUILLO_HEALTH_TOKEN`, which switching on and off
-  needs too: they show the program's SQL, and a server behind a proxy sees every
-  visitor coming from this machine. Under `--watch`, requests from this machine may.
+  needs too (under `--watch` as well): they show the program's SQL, and a server behind a
+  proxy sees every visitor coming from this machine.
 - `db.exec`, `db.query` and `db.one` are counted, a replica's answers too, failed ones
   as errors; Quillo's own tables (`_quillo_jobs` and the like) are not. The last 500
   statements are kept; past that, the one used longest ago makes room.

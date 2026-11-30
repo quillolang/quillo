@@ -363,6 +363,8 @@ pub struct Peer {
     client: Arc<str>,
     /// What its client's pages have waiting (see `WAITING_ALL`).
     client_waiting: Arc<AtomicUsize>,
+    /// The session owner (`"id ..."`) that created this peer's ticket, so `end_session()` closes it.
+    owner: Option<String>,
 }
 
 /// A page, as a stream's viewer.
@@ -382,6 +384,15 @@ impl crate::media::Sink for Viewer {
 }
 
 impl Peer {
+    fn close(&self) {
+        if self.tx.try_send(Out::Close).is_err() && !self.cut.swap(true, Relaxed) {
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.blocking_send(Out::Close);
+            });
+        }
+    }
+
     /// Queues a message; false when the page is gone or not keeping up.
     fn put(&self, out: Out) -> bool {
         let reliable = matches!(out, Out::Text { reliable: true, .. } | Out::Close);
@@ -392,15 +403,8 @@ impl Peer {
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) if frame => false,
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 DROPPED.fetch_add(1, Relaxed);
-                if reliable && !self.cut.swap(true, Relaxed) {
-                    // It would miss a message it was promised: it is let go,
-                    // and joins again as new, once it has what was queued. The
-                    // thread ends with the writer, which a page that does not
-                    // read ends too (`WRITE_WAIT`).
-                    let tx = self.tx.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.blocking_send(Out::Close);
-                    });
+                if reliable {
+                    self.close();
                 }
                 false
             }
@@ -431,6 +435,7 @@ pub struct Ticket {
     /// the program at the root with no tenant. A ticket carried its session into every mounted
     /// program's channels (FEEDBACK75.md, Q-1061; branch feedback75).
     tenant: Option<Place>,
+    owner: Option<String>,
 }
 
 /// A ticket's tenant and its program's mount point (see `Ticket::tenant`).
@@ -487,6 +492,7 @@ pub fn connect_from(
         waiting: AtomicUsize::new(0),
         client: Arc::from(client),
         client_waiting: client_counter(client),
+        owner: t.owner,
     });
     lock(&hub().peers).insert(id, p.clone());
     (p, rx)
@@ -2354,6 +2360,48 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+static ENDED_TICKETS: std::sync::OnceLock<Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
+
+/// Records ended session owners so existing WebSocket/WebTransport tickets are rejected after logout.
+pub(crate) fn end_tickets(owners: &[String]) {
+    let ids: Vec<&str> = owners.iter().map(String::as_str).filter(|o| o.starts_with("id ")).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let t = now();
+    let map = ENDED_TICKETS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = lock(map);
+    g.retain(|_, exp| *exp >= t);
+    for id in &ids {
+        if g.len() >= 65536 {
+            g.clear();
+        }
+        g.insert((*id).to_string(), t + TICKET_SECS);
+    }
+    drop(g);
+    let close_peers: Vec<Arc<Peer>> = lock(&hub().peers)
+        .values()
+        .filter(|p| p.owner.as_deref().is_some_and(|o| ids.contains(&o)))
+        .cloned()
+        .collect();
+    for peer in close_peers {
+        peer.close();
+    }
+}
+
+fn crypt_ticket(nonce: &str, data: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut out = Vec::with_capacity(data.len());
+    for (idx, chunk) in data.chunks(32).enumerate() {
+        let block = crate::session::digest("quillo channel ticket stream", &format!("{}:{}", nonce, idx));
+        let keystream = Sha256::digest(block.as_bytes());
+        for (j, &byte) in chunk.iter().enumerate() {
+            out.push(byte ^ keystream[j]);
+        }
+    }
+    out
+}
+
 /// `POST /_quillo/wt-ticket`, from the program's own page: what it needs to
 /// connect (a ticket, and where WebTransport listens, with the hash of its
 /// certificate when it has one of its own).
@@ -2366,12 +2414,14 @@ pub fn ticket(it: &mut Interp) -> crate::server::HttpResponse {
     }
     let session = crate::session::current(it).to_json().to_string();
     let tenant = it.tenant().map(|t| t.to_string());
-    // The mount point of the program giving it out: its session is good there alone (FEEDBACK75.md,
-    // Q-1061; branch feedback75).
+    let owner = crate::session::current_owner(it);
+    // Encrypt session data so XSS on the page cannot read HttpOnly session contents from the ticket.
+    let plain = serde_json::json!({ "s": session, "t": tenant, "b": it.base, "e": now() + TICKET_SECS, "o": owner }).to_string();
+    let nonce = format!("{:016x}{:016x}", fastrand::u64(..), fastrand::u64(..));
+    let cipher: String = crypt_ticket(&nonce, plain.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect();
     let sealed = crate::session::seal(
         "quillo channel ticket",
-        &serde_json::json!({ "s": session, "t": tenant, "b": it.base, "e": now() + TICKET_SECS })
-            .to_string(),
+        &serde_json::json!({ "n": nonce, "c": cipher }).to_string(),
     );
     let mut out = serde_json::json!({ "ticket": sealed });
     if let Some((port, hash)) = endpoint() {
@@ -2474,10 +2524,28 @@ fn may_name_channels(program: &[Arc<Vec<crate::ast::Stmt>>]) -> bool {
 pub fn ticket_of(query: &str) -> Option<Ticket> {
     let t = query.split('&').find_map(|kv| kv.strip_prefix("t="))?;
     let t = crate::server::percent_decode(t, false);
-    let j: serde_json::Value =
+    let outer: serde_json::Value =
         serde_json::from_str(&crate::session::unseal("quillo channel ticket", &t)?).ok()?;
-    if j["e"].as_u64()? < now() {
+    let j: serde_json::Value = match (outer["n"].as_str(), outer["c"].as_str()) {
+        (Some(nonce), Some(cipher)) if cipher.len() % 2 == 0 => {
+            let mut bytes = Vec::with_capacity(cipher.len() / 2);
+            for i in (0..cipher.len()).step_by(2) {
+                bytes.push(u8::from_str_radix(&cipher[i..i + 2], 16).ok()?);
+            }
+            serde_json::from_slice(&crypt_ticket(nonce, &bytes)).ok()?
+        }
+        _ => outer,
+    };
+    let t_now = now();
+    if j["e"].as_u64()? < t_now {
         return None;
+    }
+    if let Some(owner) = j["o"].as_str() {
+        if let Some(map) = ENDED_TICKETS.get() {
+            if lock(map).get(owner).is_some_and(|exp| *exp >= t_now) {
+                return None;
+            }
+        }
     }
     let place = Place {
         tenant: j["t"].as_str().map(str::to_string),
@@ -2486,6 +2554,7 @@ pub fn ticket_of(query: &str) -> Option<Ticket> {
     Some(Ticket {
         session: j["s"].as_str()?.to_string(),
         tenant: (place.tenant.is_some() || !place.base.is_empty()).then_some(place),
+        owner: j["o"].as_str().map(str::to_string),
     })
 }
 
@@ -3236,6 +3305,7 @@ mod tests {
             Ticket {
                 session: "{}".into(),
                 tenant: None,
+                owner: None,
             },
             None,
         );

@@ -1345,21 +1345,20 @@ http.get("http://127.0.0.1:{port}/a", {{ k: "v 5 false 60 0 0 false", z: "1" }},
 fn a_cached_answer_is_given_only_to_calls_with_the_same_certificates() {
     let d = dir("mtls", &[]);
     let (port, served) = bank(&d);
-    let p = |f: &str| format!("{:?}", d.join(f).display().to_string());
-    let (ca, alice, alice_key, bob, bob_key) = (p("ca.pem"), p("alice.pem"), p("alice.key"), p("bob.pem"), p("bob.key"));
     // The audit's calls, and one either side: the CA alone, alice again, alice with another
-    // timeout.
+    // timeout. Run inside `d` so `ca`/`cert`/`key` stay inside the program's folder (F99-3).
     let src = format!(
         r#"let url = "https://127.0.0.1:{port}/balance"
-let alice = http.get(url, {{}}, {{ cache: 60, timeout: 5, ca: {ca}, cert: {alice}, key: {alice_key} }}).body
-let bob = http.get(url, {{}}, {{ cache: 60, timeout: 5, ca: {ca}, cert: {bob}, key: {bob_key} }}).body
+let alice = http.get(url, {{}}, {{ cache: 60, timeout: 5, ca: "ca.pem", cert: "alice.pem", key: "alice.key" }}).body
+let bob = http.get(url, {{}}, {{ cache: 60, timeout: 5, ca: "ca.pem", cert: "bob.pem", key: "bob.key" }}).body
 let none = http.get(url, {{}}, {{ cache: 60, timeout: 5 }})
-let ca_only = http.get(url, {{}}, {{ cache: 60, timeout: 5, ca: {ca} }}).body
-let again = http.get(url, {{}}, {{ cache: 60, timeout: 5, ca: {ca}, cert: {alice}, key: {alice_key} }}).body
-let bob_again = http.get(url, {{}}, {{ cache: 60, timeout: 5, ca: {ca}, cert: {bob}, key: {bob_key} }}).body
-let longer = http.get(url, {{}}, {{ cache: 60, timeout: 6, ca: {ca}, cert: {alice}, key: {alice_key} }}).body
+let ca_only = http.get(url, {{}}, {{ cache: 60, timeout: 5, ca: "ca.pem" }}).body
+let again = http.get(url, {{}}, {{ cache: 60, timeout: 5, ca: "ca.pem", cert: "alice.pem", key: "alice.key" }}).body
+let bob_again = http.get(url, {{}}, {{ cache: 60, timeout: 5, ca: "ca.pem", cert: "bob.pem", key: "bob.key" }}).body
+let longer = http.get(url, {{}}, {{ cache: 60, timeout: 6, ca: "ca.pem", cert: "alice.pem", key: "alice.key" }}).body
 [alice, bob, is_err(none), ca_only, again, bob_again, longer]"#
     );
-    assert_eq!(ev(&src), r#"["balance of alice", "balance of bob", true, "balance of anonymous", "balance of alice", "balance of bob", "balance of alice"]"#);
+    let mut it = quillo::Interp::new(&d);
+    assert_eq!(it.load_source(&src, "<input>").unwrap().repr(), r#"["balance of alice", "balance of bob", true, "balance of anonymous", "balance of alice", "balance of bob", "balance of alice"]"#);
     assert_eq!(served.load(Ordering::SeqCst), 4, "alice, bob, the CA alone and alice with another timeout went out; the two again were kept");
 }

@@ -34,7 +34,7 @@ fn make_cert(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::
 fn f93_https_http11_large_body_h3_wt_and_ca_error() {
     let d = temp_dir("fb93-tls");
     let (ca, cert, key) = make_cert(&d);
-    let ca_lit = serde_json::to_string(&ca.display().to_string()).unwrap();
+    let ca_lit = "\"ca.pem\"";
 
     // Server with HTTPS, HTTP/3, channels (F93-1, F93-2, F93-6, F93-7, F93-10, F93-12)
     let srv = d.join("srv.qwe");
@@ -235,7 +235,6 @@ route GET /udp0 = udp.send("127.0.0.1", 0, "hi")
 fn f94_security_hardening_and_f95_sqlite_isolation() {
     let d = temp_dir("fb94-95");
     let (_, cert, key) = make_cert(&d);
-    let ca = d.join("ca.pem");
 
     // F94-2: redirect check warning without local_path, quiet with local_path
     let c_warn = quillo::check::check_source("route GET /go ? { next: str = \"/\" } = redirect(next)\n", "test.qwe", &d);
@@ -278,7 +277,7 @@ route GET /page = <html><body><h1>hi</h1></body></html>
     )
     .unwrap();
     let s_tls = serve_with(&main, &["--https", "--tls-cert", cert.to_str().unwrap(), "--tls-key", key.to_str().unwrap()]);
-    let ca_lit = serde_json::to_string(&ca.display().to_string()).unwrap();
+    let ca_lit = "\"ca.pem\"";
     let cli = d.join("check_tls.qwe");
     std::fs::write(
         &cli,

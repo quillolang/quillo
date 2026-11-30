@@ -156,7 +156,13 @@ fn read_file(path: &Path, required: bool, program: bool) -> Result<Option<String
 pub fn steers(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
     ["QUILLO_POLICY", "QUILLO_HOST", "LD_", "DYLD_", "CARGO", "RUSTC", "RUSTUP_"].iter().any(|p| n.starts_with(p))
-        || ["RUSTFLAGS", "RUSTDOCFLAGS", "QUILLO_NATIVE_CACHE", "XDG_CACHE_HOME", "QUILLO_STOP_WITH_APP", "QUILLO_PROGRAM_ROOT", FROM_FILE_VAR, "QUILLO_APP_URL", "HOME", "TMPDIR", "TMP", "TEMP", "PATH", "USER"].contains(&n.as_str())
+        || [
+            "RUSTFLAGS", "RUSTDOCFLAGS", "QUILLO_NATIVE_CACHE", "XDG_CACHE_HOME",
+            "QUILLO_STOP_WITH_APP", "QUILLO_PROGRAM_ROOT", FROM_FILE_VAR, "QUILLO_APP_URL",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "HOME", "TMPDIR", "TMP", "TEMP", "PATH", "USER",
+        ]
+        .contains(&n.as_str())
 }
 
 /// A file that is always there and empty, for `--env-file`: no settings.

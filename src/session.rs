@@ -846,9 +846,13 @@ fn ended(it: &mut Interp, line: u32) -> R {
             return fail(line, format!("`end_session`: the session's MCP tokens could not be ended, so it was not: {}", why));
         }
     }
-    if it.mcp.is_some() {
+    #[cfg(feature = "realtime")]
+    {
         let ended_ids: Vec<String> = sessions.iter().map(|(o, _)| o.clone()).collect();
-        if let Err(why) = crate::mcp::record_ended_sessions(it, &ended_ids) {
+        crate::wt::end_tickets(&ended_ids);
+    }
+    if it.mcp.is_some() {
+        if let Err(why) = crate::mcp::record_ended_sessions(it, &sessions) {
             return fail(line, format!("`end_session`: the session could not be ended at the MCP door: {}", why));
         }
     }

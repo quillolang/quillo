@@ -320,12 +320,23 @@ const MAX_TIMEOUT_SECS: f64 = 300.0;
 /// The longest `cache`: a day.
 pub(crate) const MAX_CACHE_SECS: i64 = 86_400;
 
+fn tls_path(it: &Interp, fname: &str, name: &str, s: &str) -> Result<String, Value> {
+    let err = |why: String| Value::err(Value::str(format!("{}: {}: {}", fname, name, why)));
+    let Some(full) = crate::builtins::local_path(it, s) else {
+        return Err(err(format!("path must stay inside the program's folder: {}{}", s, crate::builtins::why_out(it, s, "read"))));
+    };
+    if let Err(why) = crate::confirm::path_ok(it.cur_file.as_deref(), &it.base_dir, s, false) {
+        return Err(err(why));
+    }
+    Ok(full.to_string_lossy().into_owned())
+}
+
 /// `saving`: set when the options say `save` or `max_bytes`, found by their names as the keys are
 /// looked over, so that a call without them looks nothing up for them (FEEDBACK85.md, Q-1342;
 /// branch feedback82-85).
-fn opts_of(v: Option<&Value>, fname: &str, line: u32, base: &std::path::Path, saving: &mut bool) -> Result<Opts, Ctrl> {
+fn opts_of(v: Option<&Value>, fname: &str, line: u32, it: &Interp, saving: &mut bool) -> Result<Result<Opts, Value>, Ctrl> {
     let m = match v {
-        None | Some(Value::Nil) => return Ok(DEFAULT_OPTS),
+        None | Some(Value::Nil) => return Ok(Ok(DEFAULT_OPTS)),
         Some(Value::Map(m)) => m,
         Some(other) => return fail(line, format!("`{}` takes options as a map, got {}", fname, other.type_name())),
     };
@@ -370,16 +381,18 @@ fn opts_of(v: Option<&Value>, fname: &str, line: u32, base: &std::path::Path, sa
         let known = if stream { [STREAM_NAMES, OPTION_NAMES].concat().into_iter().filter(|k| !matches!(*k, "save" | "max_bytes")).collect() } else { OPTION_NAMES.to_vec() };
         return fail(line, format!("`{}`: unknown option `{}` (the options are {})", fname, k, known.join(", ")));
     }
-    // Files are named from the program's folder, as `read_file` names them.
-    let file = |name: &str| -> Result<Option<String>, Ctrl> {
+    // Files are named from the program's folder, as `read_file` names them (F99-3).
+    let file = |name: &str| -> Result<Result<Option<String>, Value>, Ctrl> {
         match m.get(name) {
-            None | Some(Value::Nil) => Ok(None),
-            Some(Value::Str(s) | Value::Css(s)) if name == "ca" && &**s == "system" => Ok(Some("system".into())),
-            Some(Value::Str(s) | Value::Css(s)) if !s.is_empty() => Ok(Some(base.join(&**s).to_string_lossy().into_owned())),
+            None | Some(Value::Nil) => Ok(Ok(None)),
+            Some(Value::Str(s) | Value::Css(s)) if name == "ca" && &**s == "system" => Ok(Ok(Some("system".into()))),
+            Some(Value::Str(s) | Value::Css(s)) if !s.is_empty() => Ok(tls_path(it, fname, name, s).map(Some)),
             Some(other) => fail(line, format!("`{}`: `{}` is the path of a PEM file{}, got {}", fname, name, if name == "ca" { " or \"system\"" } else { "" }, other.repr())),
         }
     };
-    let (ca, cert, key) = (file("ca")?, file("cert")?, file("key")?);
+    let ca = match file("ca")? { Ok(v) => v, Err(e) => return Ok(Err(e)) };
+    let cert = match file("cert")? { Ok(v) => v, Err(e) => return Ok(Err(e)) };
+    let key = match file("key")? { Ok(v) => v, Err(e) => return Ok(Err(e)) };
     if cert.is_some() != key.is_some() {
         return fail(line, format!("`{}`: `cert` and `key` go together: a certificate, and its key", fname));
     }
@@ -395,7 +408,7 @@ fn opts_of(v: Option<&Value>, fname: &str, line: u32, base: &std::path::Path, sa
         },
         Some(other) => return fail(line, format!("`{}`: `http` is \"auto\", \"1\", \"2\", \"h2c\" or \"3\", got {}", fname, other.repr())),
     };
-    Ok(Opts { redirects, public_only, cache, timeout_ms, tls: tls_number(ca, cert, key), same_origin: false, held: 0, http })
+    Ok(Ok(Opts { redirects, public_only, cache, timeout_ms, tls: tls_number(ca, cert, key), same_origin: false, held: 0, http }))
 }
 
 /// The server's own network is not where a component's calls go (see the
@@ -2063,7 +2076,10 @@ fn keep(key: String, secs: u32, reply: &Reply) {
 fn do_request(it: &mut Interp, fname: &str, method: &str, url: &Value, body: &Value, headers: &Value, opts: Option<&Value>, line: u32) -> R {
     not_in_component(it, fname, line)?;
     let mut saving = false;
-    let mut o = opts_of(opts, fname, line, &it.base_dir.clone(), &mut saving)?;
+    let mut o = match opts_of(opts, fname, line, it, &mut saving)? {
+        Ok(o) => o,
+        Err(e) => return Ok(e),
+    };
     o.held = crate::confirm::held_id(it.cur_file.as_deref());
     if o.cache > 0 && method != "GET" {
         return fail(line, format!("`{}`: `cache` keeps the answers of GET requests, not {}", fname, method));
@@ -2391,7 +2407,10 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Ok(Value::err(Value::str(format!("http: not an http(s) URL: {}", url))));
     }
-    let mut o = opts_of(Some(&Value::Map(opts.clone())), "http.stream", line, &it.base_dir.clone(), &mut false)?;
+    let mut o = match opts_of(Some(&Value::Map(opts.clone())), "http.stream", line, it, &mut false)? {
+        Ok(o) => o,
+        Err(e) => return Ok(e),
+    };
     o.held = crate::confirm::held_id(it.cur_file.as_deref());
     if o.cache > 0 {
         return fail(line, "`http.stream`: `cache` keeps whole answers, of `http.get`");

@@ -2043,6 +2043,9 @@ pub fn signed_for(req: &HttpRequest, f: &str, named: bool) -> Result<(), HttpRes
     let given = sig.split(',').find_map(|p| p.strip_prefix("sig=")).unwrap_or("");
     let to = header("x-quillo-to").unwrap_or("");
     let c = header("x-quillo-call").unwrap_or("");
+    if c.is_empty() || c.len() > 64 || !c.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(refused(401, "missing or invalid call nonce (x-quillo-call)"));
+    }
     let ok = shared_signed(given, |k| signature(k, t, to, f, "", c, &req.body)).is_some();
     if req.method != "POST" || now_secs().abs_diff(t) > WINDOW || !ok {
         return Err(refused(401, "not signed with this server's QUILLO_SERVICE_SECRET (or too old)"));
@@ -2050,6 +2053,19 @@ pub fn signed_for(req: &HttpRequest, f: &str, named: bool) -> Result<(), HttpRes
     if (named && SERVED_AS.get().is_some_and(|me| *me != to)) || (!named && !to.is_empty()) {
         return Err(refused(401, "this is for another process"));
     }
+    static SEEN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let seen_map = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut seen = seen_map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    seen.retain(|_, when| now.duration_since(*when).as_secs() <= WINDOW);
+    let key = format!("{}:{}:{}", to, f, c);
+    if seen.contains_key(&key) {
+        return Err(refused(409, "this channel call was already taken"));
+    }
+    if seen.len() >= 8192 {
+        seen.clear();
+    }
+    seen.insert(key, now);
     Ok(())
 }
 

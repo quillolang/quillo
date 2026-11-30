@@ -331,6 +331,8 @@ pub struct Interp {
     pub no_such_tenant: bool,
     /// The current request's body when it carries files (see `upload`).
     pub upload_body: Option<Arc<[u8]>>,
+    /// Authentic multipart file records parsed for the current request (`F98-3`).
+    pub upload_files: Option<Arc<Vec<Value>>>,
     /// `Set-Cookie` lines for the response being made (see `session`).
     pub set_cookies: Vec<String>,
     /// The request's session, once read or set.
@@ -3171,6 +3173,7 @@ impl Interp {
             request_id: None,
             deadline: None,
             upload_body: None,
+            upload_files: None,
             set_cookies: Vec::new(),
             session: None,
             session_id: None,
@@ -3324,6 +3327,7 @@ impl Interp {
             request_id: None,
             deadline: None,
             upload_body: None,
+            upload_files: None,
             set_cookies: Vec::new(),
             session: None,
             session_id: None,
@@ -3669,6 +3673,8 @@ impl Interp {
             }
         }
         crate::h2srv::flush_active_sink();
+        // Declare `_pause_busy` before `_relock` so Drop restores `since` only after GIL re-acquisition.
+        let _pause_busy = crate::httpd::pause_watched();
         self.shared.gil.release();
         let _relock = Relock(&self.shared.gil);
         block_here(f)
@@ -3931,6 +3937,7 @@ impl Interp {
         it.prefetching = self.prefetching.clone();
         it.changed = self.changed.clone();
         it.upload_body = self.upload_body.clone();
+        it.upload_files = self.upload_files.clone();
         it.locale = self.locale.clone();
         // The session as the request has it now: one it set before is the one a function reads
         // (FEEDBACK55.md, Q-796; branch feedback55). What it announces for a calling service is
@@ -6165,9 +6172,11 @@ impl Interp {
                 out.reserve(items.len());
             }
             let mut idx = 0usize;
+            let mut tried_jit = false;
             while idx < items.len() {
                 #[cfg(feature = "jit")]
-                if !keep && idx as u64 == crate::jitloop::WARM && matches!(it, Value::List(_)) && self.loops_compile() {
+                if !keep && !tried_jit && idx as u64 == crate::jitloop::WARM && matches!(it, Value::List(_)) && self.loops_compile() {
+                    tried_jit = true;
                     if let Some(s) = scope.take() {
                         Scope::done(s);
                     }
