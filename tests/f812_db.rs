@@ -1541,30 +1541,37 @@ fn q1060_r5_requests_never_wait_for_the_check() {
         return;
     };
     let url = pg.database("f812_r5_hang");
-    struct KillLocker(std::process::Child);
+    struct KillLocker(std::process::Child, Option<std::process::ChildStdin>);
     impl Drop for KillLocker {
         fn drop(&mut self) {
+            let _ = self.1.take();
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
     }
-    let mut locker = KillLocker(Command::new(pg.bin.join("psql")).args([url.as_str(), "-X", "-q"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let mut locker = KillLocker(Command::new(pg.bin.join("psql")).args([url.as_str(), "-X", "-q"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap(), None);
     {
         use std::io::Write;
         let mut stdin = locker.0.stdin.take().unwrap();
-        writeln!(stdin, "begin; lock table pg_catalog.pg_aggregate in access exclusive mode; select pg_sleep(60);").unwrap();
+        writeln!(stdin, "begin;\nlock table pg_catalog.pg_aggregate in access exclusive mode;").unwrap();
+        let _ = stdin.flush();
+        locker.1 = Some(stdin);
     }
     // The lock is held before the program starts (asked with no aggregate, which would wait).
     let mut held = false;
-    for _ in 0..200 {
+    let lock_deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < lock_deadline {
+        if let Ok(Some(status)) = locker.0.try_wait() {
+            panic!("pg_aggregate locker exited early ({}):\n{}", status, pg.log());
+        }
         let out = Command::new(pg.bin.join("psql")).args([url.as_str(), "-qAt", "-c", "select 1 from pg_locks where relation = 'pg_catalog.pg_aggregate'::regclass and mode = 'AccessExclusiveLock'"]).output().unwrap();
         if String::from_utf8_lossy(&out.stdout).trim() == "1" {
             held = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(100));
     }
-    assert!(held);
+    assert!(held, "lock not held within 30s; pg log:\n{}", pg.log());
     let (s, _d) = served("q1060-r5-hang", &url, "");
     for _ in 0..3 {
         let at = Instant::now();
