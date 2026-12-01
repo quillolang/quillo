@@ -528,3 +528,104 @@ fn an_empty_lc_all_leaves_the_locale_to_lang() {
     let o = command(&dir, &["run", "app.qwe"]).env("LC_ALL", "").env_remove("LC_MESSAGES").env("LANG", "en_US.UTF-8").stdin(Stdio::null()).output().unwrap();
     assert_eq!(out(&o), "en-US\n");
 }
+
+#[test]
+fn build_writes_client_cache_enforces_max_js_and_serves_cached() {
+    use std::io::Read;
+    let quillo_prod = |dir: &Path, args: &[&str]| {
+        command(dir, args)
+            .env_remove("QUILLO_RUNTIME_COVERAGE")
+            .output()
+            .expect("run quillo")
+    };
+    let refused_prod = |dir: &Path, args: &[&str]| {
+        let o = quillo_prod(dir, args);
+        assert!(!o.status.success(), "expected failure for {:?}\nstdout: {}\nstderr: {}", args, out(&o), err(&o));
+        (o.status.code().unwrap_or(-1), err(&o))
+    };
+    let app = "component Counter() {\n    state n = 0\n    return <button onclick={() => { n += 1 }}>{str(n)}</button>\n}\nroute GET / = <html><body><Counter/></body></html>\n";
+    let dir = folder("client-cache", &[("app.qwe", app)]);
+
+    // Too small --max-js fails non-zero naming route & budget.
+    let o = quillo_prod(&dir, &["build", "app.qwe", "--max-js", "500"]);
+    assert_eq!(o.status.code(), Some(1), "stdout={} stderr={}", out(&o), err(&o));
+    assert!(err(&o).contains("exceeding --max-js 500 bytes"), "{}", err(&o));
+
+    // Reasonable budget succeeds and prints per-route table + creates .quillo/client/.
+    let o = quillo_prod(&dir, &["build", "app.qwe", "--max-js", "512KB"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let printed = out(&o);
+    assert!(printed.contains("GET /") && printed.contains("shared runtime") && printed.contains("gzip"), "{}", printed);
+    let cache = dir.join(".quillo/client");
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(cache.join("manifest.json")).unwrap()).unwrap();
+    let b_rel = manifest["bundles"][0]["file"].as_str().unwrap().to_string();
+    let b_hash = manifest["bundles"][0]["hash"].as_str().unwrap().to_string();
+    let expected_bundle = std::fs::read_to_string(cache.join(&b_rel)).unwrap();
+
+    // Serve with `--no-build` and verify it serves the cached bundle verbatim.
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut srv = command(&dir, &["run", "app.qwe", "--no-build", "--port", &port.to_string()])
+        .env_remove("QUILLO_RUNTIME_COVERAGE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let addr = format!("127.0.0.1:{port}");
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(mut s) = std::net::TcpStream::connect(&addr) {
+            let _ = s.write_all(b"GET /_quillo/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            if buf.starts_with("HTTP/1.1 200") {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(ready, "server failed to start with --no-build");
+    let mut s = std::net::TcpStream::connect(&addr).unwrap();
+    s.write_all(format!("GET /_quillo/b/{b_hash}.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let _ = srv.kill();
+    let _ = srv.wait();
+    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    assert_eq!(body, expected_bundle);
+
+    // Editing source invalidates manifest: `--no-build` refuses stale cache cleanly.
+    std::fs::write(dir.join("app.qwe"), format!("{app}// edited\n")).unwrap();
+    let (code, stale_err) = refused_prod(&dir, &["run", "app.qwe", "--no-build", "--port", &port.to_string()]);
+    assert_eq!(code, 1, "{stale_err}");
+    assert!(stale_err.contains(".quillo/client is not up to date") && stale_err.contains("--no-build"), "{stale_err}");
+
+    // Rebuilding updates manifest so `--no-build` starts cleanly again.
+    let o = quillo_prod(&dir, &["build", "app.qwe"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let port2 = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let mut srv2 = command(&dir, &["run", "app.qwe", "--no-build", "--port", &port2.to_string()])
+        .env_remove("QUILLO_RUNTIME_COVERAGE")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let addr2 = format!("127.0.0.1:{port2}");
+    let mut ok2 = false;
+    for _ in 0..80 {
+        if std::net::TcpStream::connect(&addr2).is_ok() {
+            ok2 = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = srv2.kill();
+    let _ = srv2.wait();
+    assert!(ok2);
+}

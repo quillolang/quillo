@@ -701,7 +701,7 @@ fn closing_the_window_ends_the_program() {
         .unwrap();
     let mut window = support::Guard::new(child);
     let press = format!(
-        "tell application \"System Events\" to tell (first process whose unix id is {}) to click (first button of window 1 whose subrole is \"AXCloseButton\")",
+        "tell application \"System Events\"\n  get {{name, visible, count of windows}} of every process whose unix id is {0}\n  click (first button of window 1 of (first process whose unix id is {0}) whose subrole is \"AXCloseButton\")\nend tell",
         window.0.id()
     );
     let mut refused = String::new();

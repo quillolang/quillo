@@ -1,6 +1,6 @@
 [package]
 name = "quillo"
-version = "0.8.20"
+version = "0.8.21"
 edition = "2021"
 # The oldest Rust the locked dependencies build with (Cranelift's); scripts/doctor.sh checks it.
 rust-version = "1.94"
@@ -92,6 +92,8 @@ wry = { version = "0.57", optional = true, features = ["devtools"] }
 tao = { version = "0.37", optional = true }
 # Paid `.qwep` package vault: public stub in this repo, replaced by private `quillo-vault` in official builds.
 quillo-vault = { version = "0.1.0", path = "crates/quillo-vault" }
+# Self-contained executable section embedding for `quillo build --binary` (Mach-O, ELF, PE; Q-1535).
+libsui = "0.16"
 
 [dev-dependencies]
 
@@ -123,6 +125,9 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+[profile.release]
+strip = true
 
 # wtransport 0.7.2 (still the newest) with its HTTP/3 control streams read so that the driver's
 # `select!` can drop a read and take it up again: a peer's SETTINGS frame or capsule split across

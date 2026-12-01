@@ -44,9 +44,11 @@ usage:
               [--policy FILE]       AI client is told of its tools instead, as
               [--service-name N]    the MCP doors answer: server/discover on
                                     stdio and over HTTP (under N), and tools/list
-  quillo build <file.qwe>           build the Rust (.qwer files) a program uses,
-                                    into .quillo/native/ next to them, so it
-                                    runs where Rust is not installed
+  quillo build <file.qwe>           build the Rust (.qwer files) a program uses
+               [--max-js BYTES]     into .quillo/native/ and cache client JS into
+               [--binary] [-o FILE] .quillo/client/, printing route sizes;
+               [--data DIR]         --binary seals everything into one executable
+               [--target TRIPLE]    (default output `<name>`; unpacks to `<name>.data`)
   quillo install <plugin>...        download Rust plugins (.qwer) from
                                     quillolang.org/plugins into this folder,
                                     their version and hash checked; --example,
@@ -212,6 +214,14 @@ static ALLOC: quillo::alloc::Mi = quillo::alloc::Mi;
 
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
+    match quillo::binary::maybe_run_embedded(&args) {
+        Ok(Some(code)) => std::process::exit(code),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("quillo: {}", e);
+            std::process::exit(1);
+        }
+    }
     // `quillo run tool.qwe -- a b`: what follows is the program's, for `args()`
     // (FEEDBACK26.md, Q-202; branch feedback26-fixes).
     // `quillo mcp tool.qwe -- a b` too (FEEDBACK56.md, C.1; branch feedback56).
@@ -261,13 +271,13 @@ fn main() {
 const VALUE_OPTIONS: &[&str] = &[
     "--host", "--port", "--listen", "--socket-mode", "--policy", "--workers", "--register", "--service", "--service-url", "--service-name", "--base",
     "--max-body", "--max-compute", "--max-memory", "--drain", "--max-tool-calls", "--allow-path", "--trust-proxy", "--live-per-client", "--max-connections", "--connections-per-client", "--allowed-hosts", "--instances", "--wt-port", "--h3-port", "--tls-cert", "--tls-key", "--log", "--open", "--env-file",
-    "--scale", "--join", "--with", "--allow-join", "--join-as", "--client-cert-header", "--user-header", "--program-root",
+    "--scale", "--join", "--with", "--allow-join", "--join-as", "--client-cert-header", "--user-header", "--program-root", "--max-js", "-o", "--output", "--data", "--target",
 ];
 
 /// Options of `run`, `app` and `check` that take no value.
 const FLAG_OPTIONS: &[&str] = &[
     "--watch", "--watch=reload", "--reload", "--no-check", "--split", "--as-service", "--no-wt", "--no-prefetch", "--no-view-cache",
-    "--no-jobs", "--plain-http", "--https", "--http3", "--no-http3", "--metrics", "--query-stats", "--strict-null", "--describe", "--no-join", "--checked", "--no-build", "--client-cert-subject",
+    "--no-jobs", "--plain-http", "--https", "--http3", "--no-http3", "--metrics", "--query-stats", "--strict-null", "--describe", "--no-join", "--checked", "--no-build", "--client-cert-subject", "--binary",
 ];
 
 /// What an unknown option was probably meant to be: the nearest known one
@@ -377,7 +387,7 @@ fn word_and_flags(args: &[String]) -> Result<(Option<String>, Vec<String>), Stri
                 if let Some(v) = args.get(i + 1) {
                     // `--service-name --watch`: an option is no value, and would go unseen
                     // (FEEDBACK31.md, Q-381; branch feedback27-35-fixes).
-                    if VALUE_OPTIONS.contains(&v.as_str()) || FLAG_OPTIONS.contains(&v.as_str()) || matches!(v.as_str(), "-w" | "-h" | "--help") {
+                    if VALUE_OPTIONS.contains(&v.as_str()) || FLAG_OPTIONS.contains(&v.as_str()) || matches!(v.as_str(), "-w" | "-o" | "-h" | "--help") {
                         return Err(format!("`{}` needs a value, and `{}` is an option", a, v));
                     }
                     flags.push(v.clone());
@@ -516,30 +526,7 @@ fn real_main(args: Vec<String>) -> i32 {
         Some("docs") => docs(&args),
         // Not where the policy says `build = false`, which it did not read (FEEDBACK82.md, Q-1285,
         // found in review; branch feedback82-85).
-        Some("build") => with_one_program(&args, &[], |f, _| match with_policy(Path::new(f), &[], false).and_then(|()| match quillo::policy::get().build_from.as_ref() {
-            Some(from) if !quillo::policy::get().build => {
-                eprintln!("quillo: no build here: the policy {} says build = false", from.display());
-                Err(2)
-            }
-            _ => Ok(()),
-        }) {
-            Err(code) => code,
-            Ok(()) => match quillo::native::build_all(Path::new(f)) {
-                Ok(libs) => {
-                    for l in &libs {
-                        println!("built {}", l.display());
-                    }
-                    if libs.is_empty() {
-                        println!("{} uses no .qwer files: nothing to build", f);
-                    }
-                    0
-                }
-                Err(e) => {
-                    eprintln!("quillo: {}", e);
-                    1
-                }
-            },
-        }),
+        Some("build") => build_cmd(&args),
         // The `use`s a program's files need (src/modules.rs; branch feedback19-fixes).
         Some("fix") => with_one_program(&args, &[], |f, _| match quillo::modules::fix(Path::new(f)) {
             Ok(said) => {
@@ -660,6 +647,217 @@ fn real_main(args: Vec<String>) -> i32 {
             2
         }
     }
+}
+
+/// The options of `quillo build`.
+const BUILD_OPTIONS: &[&str] = &["--max-js", "--binary", "-o", "--output", "--data", "--target"];
+
+fn build_cmd(args: &[String]) -> i32 {
+    if args[2..].iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", USAGE);
+        return 0;
+    }
+    with_program(&args[2..], |f, flags| {
+        let mut max_js: Option<usize> = None;
+        let mut binary = false;
+        let mut output: Option<PathBuf> = None;
+        let mut data_dir: Option<String> = None;
+        let mut target: Option<String> = None;
+        let mut extra_run_opts: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < flags.len() {
+            let a = flags[i].as_str();
+            match (a, flags.get(i + 1)) {
+                ("--max-js", Some(v)) => {
+                    match quillo::client_cache::parse_byte_budget(v) {
+                        Ok(n) => max_js = Some(n),
+                        Err(e) => {
+                            eprintln!("quillo: {}", e);
+                            return 2;
+                        }
+                    }
+                    i += 2;
+                }
+                ("--max-js", None) => {
+                    eprintln!("quillo: `--max-js` needs a byte size");
+                    return 2;
+                }
+                ("--binary", _) => {
+                    binary = true;
+                    i += 1;
+                }
+                ("-o" | "--output", Some(v)) => {
+                    output = Some(PathBuf::from(v));
+                    i += 2;
+                }
+                ("-o" | "--output", None) => {
+                    eprintln!("quillo: `{}` needs a file path", a);
+                    return 2;
+                }
+                ("--data", Some(v)) => {
+                    data_dir = Some(v.clone());
+                    i += 2;
+                }
+                ("--data", None) => {
+                    eprintln!("quillo: `--data` needs a folder");
+                    return 2;
+                }
+                ("--target", Some(v)) => {
+                    target = Some(v.clone());
+                    i += 2;
+                }
+                ("--target", None) => {
+                    eprintln!("quillo: `--target` needs a platform (such as `linux-x86_64`)");
+                    return 2;
+                }
+                _ if VALUE_OPTIONS.contains(&a) => {
+                    if matches!(a, "--policy" | "--allow-path") {
+                        // accepted for `build --binary`
+                    }
+                    let Some(v) = flags.get(i + 1) else {
+                        eprintln!("quillo: `{}` needs a value", a);
+                        return 2;
+                    };
+                    extra_run_opts.push(a.to_string());
+                    extra_run_opts.push(v.clone());
+                    i += 2;
+                }
+                _ if FLAG_OPTIONS.contains(&a) && !matches!(a, "--strict-null" | "--checked" | "--watch" | "--watch=reload" | "--reload") => {
+                    extra_run_opts.push(a.to_string());
+                    i += 1;
+                }
+                _ if a.starts_with('-') => {
+                    eprintln!("quillo: unknown option `{}` for `build`{}", a, nearest(a, BUILD_OPTIONS.iter()));
+                    return 2;
+                }
+                _ => {
+                    eprintln!("quillo: unknown argument `{}`: `build` takes one program", a);
+                    return 2;
+                }
+            }
+        }
+        if !binary && !extra_run_opts.is_empty() {
+            let opt = &extra_run_opts[0];
+            eprintln!("quillo: unknown option `{}` for `build`{}", opt, nearest(opt, BUILD_OPTIONS.iter()));
+            return 2;
+        }
+        if !binary && (output.is_some() || data_dir.is_some() || target.is_some()) {
+            eprintln!("quillo: `-o`/`--output`, `--data`, and `--target` require `--binary`");
+            return 2;
+        }
+        if !binary {
+            // Leave existing non-binary behavior intact.
+        } else if let Some(ref t) = target {
+            if let Err(e) = quillo::binary::parse_target(t) {
+                eprintln!("quillo: {}", e);
+                return 2;
+            }
+        }
+        let cross_target = target.as_deref().is_some_and(|t| {
+            let spec = quillo::binary::parse_target(t).ok();
+            spec.is_some() && spec != quillo::binary::host_target()
+        });
+        let main = Path::new(f);
+        if let Err(code) = with_policy(main, &[], false).and_then(|()| match quillo::policy::get().build_from.as_ref() {
+            Some(from) if !quillo::policy::get().build => {
+                eprintln!("quillo: no build here: the policy {} says build = false", from.display());
+                Err(2)
+            }
+            _ => Ok(()),
+        }) {
+            return code;
+        }
+        let libs = if cross_target {
+            Vec::new()
+        } else {
+            match quillo::native::build_all(main) {
+                Ok(libs) => libs,
+                Err(e) => {
+                    eprintln!("quillo: {}", e);
+                    return 1;
+                }
+            }
+        };
+        for l in &libs {
+            println!("built {}", l.display());
+        }
+        let mut has_client = false;
+        if let Err(e) = quillo::native::walk_program(main, &mut |_, stmts| {
+            for st in stmts {
+                match st {
+                    Stmt::Route(_) => has_client = true,
+                    Stmt::Fn(d) if d.component => has_client = true,
+                    _ => {}
+                }
+            }
+        }) {
+            eprintln!("quillo: {}", e);
+            return 1;
+        }
+        if !has_client && !binary {
+            if libs.is_empty() && max_js.is_none() {
+                println!("{} uses no .qwer files: nothing to build", f);
+            }
+            return 0;
+        }
+        if has_client {
+            let dir = main.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let env_file = dir.join(".env");
+            if let Err(e) = quillo::dotenv::load_into_process(&env_file, false) {
+                eprintln!("quillo: {}", e);
+                return 2;
+            }
+            if let Err(code) = quillo::confirm::at_start(main, false) {
+                return code;
+            }
+            struct RebuildReset;
+            impl Drop for RebuildReset {
+                fn drop(&mut self) {
+                    quillo::client::REBUILD_CLIENT_CACHE.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            quillo::client::REBUILD_CLIENT_CACHE.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _reset = RebuildReset;
+            if let Err(e) = quillo::builtins::quillo_layout_dir(dir) {
+                eprintln!("quillo: {}", e);
+                return 1;
+            }
+            let mut interp = Interp::new(dir);
+            if let Err(e) = interp.load_file(main) {
+                if !binary && max_js.is_none() && !libs.is_empty() {
+                    let _ = std::fs::remove_dir_all(dir.join(".quillo").join("client"));
+                    eprintln!("quillo: skipping .quillo/client cache: {:#}", e);
+                    return 0;
+                }
+                eprintln!("quillo: {:#}", e);
+                return 1;
+            }
+            if let Err(e) = quillo::builtins::quillo_layout(&interp) {
+                eprintln!("quillo: {}", e);
+                return 1;
+            }
+            if let Err(e) = quillo::client_cache::build_and_write(&interp, max_js) {
+                eprintln!("quillo: {}", e);
+                return 1;
+            }
+        }
+        if binary {
+            if let Err(e) = quillo::binary::build_binary(
+                main,
+                quillo::binary::BinaryBuildOptions {
+                    output,
+                    data_dir,
+                    target,
+                    run_opts: extra_run_opts,
+                    has_client,
+                },
+            ) {
+                eprintln!("quillo: {}", e);
+                return 1;
+            }
+        }
+        0
+    })
 }
 
 /// The options of `quillo docs`: `--mcp`, and with it the policy and the name the doors run under.
@@ -1525,6 +1723,10 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             }
             ("--open", Some(_)) => {
                 eprintln!("quillo: --open is for `quillo app`, which opens a window on that page");
+                return Err(2);
+            }
+            ("--binary" | "-o" | "--output" | "--data" | "--target", _) => {
+                eprintln!("quillo: `{}` is for `quillo build --binary`", flags[i]);
                 return Err(2);
             }
             (other, _) if !other.starts_with('-') => {

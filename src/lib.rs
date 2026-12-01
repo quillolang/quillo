@@ -21,6 +21,7 @@ pub mod builtins;
 pub mod builtin_docs;
 pub mod check;
 pub mod client;
+pub mod client_cache;
 pub mod cluster;
 pub mod crypto;
 pub mod dates;
@@ -114,6 +115,7 @@ pub mod upload;
 pub mod value;
 pub mod viewcache;
 pub mod ws;
+pub mod binary;
 
 pub use error::QuilloError;
 pub use interp::Interp;

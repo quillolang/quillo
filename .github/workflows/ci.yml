@@ -37,6 +37,8 @@ jobs:
           echo "QUILLO_TEST_MYSQL_BIN=$RUNNER_TEMP/mariadb" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release
+      - name: Check runtime.graph and runtime.min.js match runtime.js
+        run: npm install --no-save --package-lock=false acorn eslint-scope && node scripts/runtime-graph.mjs --check && rm -rf node_modules
       - name: The environment check, and the sample app it runs
         run: sh scripts/doctor.sh --build && rm -rf target/release/deps target/release/build target/release/incremental target/release/.fingerprint
       # The tests, measuring what of src/client/runtime.js they run: below 99.50%

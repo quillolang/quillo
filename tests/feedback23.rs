@@ -443,11 +443,25 @@ fn a_tenants_calls_outlive_a_restart() {
     eventually(15, "a tenant's call was not delivered after a restart", || get(&s, "/sent") == "ana");
 }
 
-fn signed(port: u16, f: &str, call: &str, body: &str) -> support::Answer {
+fn signed_inner(port: u16, f: &str, call: &str, body: &str, raw: bool) -> support::Answer {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let sig = quillo::service::signature(SECRET, t, "mailer", f, "", call, body.as_bytes());
     let auth = format!("t={},sig={}", t, sig);
-    send(port, "POST", &format!("/_quillo/service/{}", f), &[("x-quillo-service", &auth), ("x-quillo-to", "mailer"), ("x-quillo-call", call), ("content-type", "application/json")], body)
+    let path = format!("/_quillo/service/{}", f);
+    let hdrs = [("x-quillo-service", auth.as_str()), ("x-quillo-to", "mailer"), ("x-quillo-call", call), ("content-type", "application/json")];
+    if raw {
+        support::send_raw(port, "POST", &path, &hdrs, body)
+    } else {
+        send(port, "POST", &path, &hdrs, body)
+    }
+}
+
+fn signed(port: u16, f: &str, call: &str, body: &str) -> support::Answer {
+    signed_inner(port, f, call, body, false)
+}
+
+fn signed_raw(port: u16, f: &str, call: &str, body: &str) -> support::Answer {
+    signed_inner(port, f, call, body, true)
 }
 
 /// Q-186 and Q-188: a service stopped in the middle of a step.
@@ -474,7 +488,7 @@ fn a_step_cut_short_runs_again_and_idempotent_keeps_it_to_once() {
     let port = support::free_port();
     let mut service = as_service(&d.join("mailer.qwe"), port);
     let body = "[\"ana\"]";
-    let t = std::thread::spawn(move || signed(port, "post", "call1", "[\"ana\"]").status);
+    let t = std::thread::spawn(move || signed_raw(port, "post", "call1", "[\"ana\"]").status);
     eventually(5, "the step did not start", || signed(port, "entries", &format!("c{}", fastrand::u32(..)), "[]").body.contains("{\"ok\":1}"));
     // `kill -9` in the middle of it, the work committed.
     service.kill().unwrap();

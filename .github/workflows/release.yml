@@ -139,10 +139,26 @@ jobs:
           else
             cargo zigbuild --release --locked --target ${{ matrix.target }}.${{ matrix.glibc }}
           fi
-      - name: It starts
+      - name: It starts (and official vault .qwep + --binary smoke check, Q-1552d)
         if: env.GO == 'true' && matrix.runs
         shell: bash
-        run: target/${{ matrix.target }}/release/quillo --version
+        run: |
+          EXT=""
+          case "${{ matrix.target }}" in *windows*) EXT=".exe" ;; esac
+          BIN="$PWD/target/${{ matrix.target }}/release/quillo${EXT}"
+          "$BIN" --version
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          printf 'component Badge(text: str) {\n  <span>{text}</span>\n}\n' > "$TMP/badge.qwe"
+          if [ "${OFFICIAL_VAULT:-}" = "true" ]; then
+            "$BIN" pack "$TMP/badge.qwe" --vendor smoke --product badge --version 0.1.0 --out "$TMP/badge.qwep" --key-out "$TMP/badge.key.json"
+            printf 'use "badge.qwep"\nroute GET / = <html><body><Badge text="ok"/></body></html>\n' > "$TMP/check.qwe"
+            "$BIN" check "$TMP/check.qwe"
+          fi
+          printf 'print("binary-smoke-ok")\n' > "$TMP/hello.qwe"
+          "$BIN" build "$TMP/hello.qwe" --binary -o "$TMP/hello-bin${EXT}"
+          OUT="$("$TMP/hello-bin${EXT}" | tr -d '\r')"
+          test "$OUT" = "binary-smoke-ok"
       - name: It starts on CentOS 7 (glibc 2.17) and checks a program
         if: env.GO == 'true' && matrix.glibc
         run: |

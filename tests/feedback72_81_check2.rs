@@ -751,7 +751,7 @@ fn q1020_deep_markup_in_a_page_checks_on_a_small_stack() {
                 );
                 let d = diags(&src);
                 let view = "2 warning: `onclick` in view V never runs: V is placed in a page (t.qwe:3), not in a component. Make it a component, or place it inside one";
-                if n <= 255 {
+                if n < 255 {
                     assert!(d.iter().any(|m| m == view), "{}: {:?}", n, d);
                 } else {
                     assert!(d.iter().any(|m| m.contains("nests too deeply")), "{}: {:?}", n, d);

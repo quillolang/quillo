@@ -1906,9 +1906,9 @@ fn b2_under_base_the_worker_and_its_pages_carry_the_prefix() {
         r,
         serde_json::json!({
             "controlled": true, "worker": "/shop/_quillo/sw.js", "scope": "/shop/",
-            // With Q-1380's failure file, which the worker keeps with the runtime file, a decision of
-            // 2026-11-26 (FEEDBACK89.md; branch feedback86-89).
-            "kept": { "quillo:/shop:V": ["/shop/", "/shop/_quillo/b/H.js", "/shop/_quillo/r/F.js", "/shop/_quillo/r/H.js", "/shop/menu"] },
+            // Pure slot components do not reference failure recovery under AST scope shaking
+            // (Q-1530), so only the core runtime (`r/H.js`) is kept here.
+            "kept": { "quillo:/shop:V": ["/shop/", "/shop/_quillo/b/H.js", "/shop/_quillo/r/H.js", "/shop/menu"] },
             "down": true,
             "menu": { "h1": "Menu", "kept": "iso", "offline": false, "title": "" }, "component": "clicked 1",
             "home": { "h1": "Home", "kept": "iso", "offline": false, "title": "" },

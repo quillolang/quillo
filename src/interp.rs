@@ -4091,6 +4091,10 @@ impl Interp {
         // for: each page compiles its own components, and a reload is a
         // third quicker without it (FEEDBACK15.md, Q-098; branch dev-maps-once).
         self.client_hash = Default::default();
+        if crate::client_cache::try_load_cached(self)? {
+            self.styles = Arc::new(std::sync::Mutex::new(crate::styles::Styles::collect(self)?));
+            return Ok(());
+        }
         let runtime = if crate::client::DEV.load(std::sync::atomic::Ordering::Relaxed) {
             self.client_js = Arc::new(String::new());
             self.client_lazy = Default::default();
@@ -4179,6 +4183,15 @@ impl Interp {
     /// and its code.
     pub fn runtime_file(&self) -> Option<(String, Arc<String>)> {
         self.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).runtime.as_ref().map(|r| (r.hash.clone(), r.js.clone()))
+    }
+
+    pub fn runtime_part(&self, hash: &str) -> Option<Arc<String>> {
+        self.bundles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .runtime
+            .as_ref()
+            .and_then(|r| r.part_js(hash))
     }
 
     /// The runtime file's code only a failure runs, by its hash (FEEDBACK88.md, Q-1380; branch

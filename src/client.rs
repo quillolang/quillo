@@ -26,6 +26,8 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 const RUNTIME: &str = include_str!("client/runtime.js");
+const RUNTIME_GRAPH: &str = include_str!("client/runtime.graph");
+const RUNTIME_MIN: &str = include_str!("client/runtime.min.js");
 
 /// The object the runtime and the page's own scripts (the loader, translations, deferred
 /// parts) share, under one key of `window` rather than a name each (`QW` in the runtime;
@@ -42,6 +44,58 @@ fn version_line() -> String {
 /// the runtime and each component, view and function in a file of its own,
 /// named after the `.qwe` file it is in, with a source map to its lines.
 pub static DEV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static REBUILD_CLIENT_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn runtime_sha256() -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(RUNTIME.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Collects every component name reachable from a route handler expression (`<Comp/>` and helpers).
+pub(crate) fn route_component_roots(it: &Interp, body: &Expr) -> Vec<String> {
+    let mut roots = HashSet::new();
+    let mut visited_fns = HashSet::new();
+    let mut queue = Vec::new();
+    fn scan_html(it: &Interp, el: &HtmlEl, roots: &mut HashSet<String>, queue: &mut Vec<String>, visited: &HashSet<String>) {
+        if let Some(Value::Func(f)) = lookup(&it.globals, &el.tag) {
+            if f.def.component {
+                roots.insert(el.tag.clone());
+            } else if !visited.contains(&el.tag) {
+                queue.push(el.tag.clone());
+            }
+        }
+        for c in &el.children {
+            if let HtmlChild::El(sub) = c {
+                scan_html(it, sub, roots, queue, visited);
+            }
+        }
+    }
+    let scan_expr = |expr: &Expr, roots: &mut HashSet<String>, queue: &mut Vec<String>, visited: &HashSet<String>| {
+        each_expr(expr, &mut |x| match x {
+            Expr::Html(el, _) => scan_html(it, el, roots, queue, visited),
+            Expr::Ident(name, _) => {
+                if let Some(Value::Func(f)) = lookup(&it.globals, name) {
+                    if !f.def.component && !visited.contains(name.as_str()) {
+                        queue.push(name.to_string());
+                    }
+                }
+            }
+            _ => {}
+        });
+    };
+    scan_expr(body, &mut roots, &mut queue, &visited_fns);
+    while let Some(fname) = queue.pop() {
+        if !visited_fns.insert(fname.clone()) {
+            continue;
+        }
+        if let Some(Value::Func(f)) = lookup(&it.globals, &fname) {
+            scan_expr(&f.def.body, &mut roots, &mut queue, &visited_fns);
+        }
+    }
+    let mut out: Vec<String> = roots.into_iter().collect();
+    out.sort();
+    out
+}
 
 /// Builtins that also exist in the browser.
 const CLIENT_BUILTINS: &[&str] = &[
@@ -417,10 +471,10 @@ fn needs_dec_money(it: &Interp, program: &str) -> (bool, bool) {
             match st {
                 Stmt::Let(_, e, _) | Stmt::Assign(_, _, e, _) | Stmt::Expr(e) | Stmt::State(_, e, _) | Stmt::Return(Some(e), _) => expr_needs_dm(e, &mut dec, &mut money),
                 Stmt::SetField(o, _, _, e, _) => { expr_needs_dm(o, &mut dec, &mut money); expr_needs_dm(e, &mut dec, &mut money); }
-                Stmt::Fn(d) => { fn_needs_dm(d, &mut dec, &mut money); expr_needs_dm(&d.body, &mut dec, &mut money); }
+                Stmt::Fn(d) if !d.component => { fn_needs_dm(d, &mut dec, &mut money); expr_needs_dm(&d.body, &mut dec, &mut money); }
                 Stmt::Route(r) => expr_needs_dm(&r.body, &mut dec, &mut money),
                 Stmt::Type(td) => ty_needs_dm(&td.ty, &mut dec, &mut money),
-                Stmt::Use(..) | Stmt::Mount(..) | Stmt::Service(..) | Stmt::Return(None, _) => {}
+                Stmt::Use(..) | Stmt::Mount(..) | Stmt::Service(..) | Stmt::Return(None, _) | Stmt::Fn(_) => {}
             }
         }
     }
@@ -568,6 +622,7 @@ pub(crate) fn bundle_for_states_with_chunks(
     sorted_roots.sort();
     sorted_roots.dedup();
     let mut chunks = Vec::new();
+    let mut chunk_parts: Vec<String> = Vec::new();
     let mut lazy_map = HashMap::new();
     if set != sorted_roots {
         if let Some(rt_file) = rt.filter(|_| !c.0.dev) {
@@ -578,10 +633,15 @@ pub(crate) fn bundle_for_states_with_chunks(
                         let chunk_prog = program_text(it, &dc, false, false);
                         let own_bytes: usize = dc.blocks.iter().map(|s| s.len()).sum::<usize>() + dc.defs.last().map_or(0, |s| s.len());
                         if own_bytes >= 2048 {
-                            if let Some(esm) = rt_file.wrap_esm(&chunk_prog) {
+                            if let Some((esm, needed_parts)) = rt_file.wrap_with_parts(&chunk_prog, true) {
                                 let hash = hash_text(&esm);
                                 lazy_map.insert(d.clone(), format!("{}/_quillo/c/{}.js", it.base, hash));
                                 chunks.push((hash, Arc::new(esm)));
+                                for p in needed_parts {
+                                    if !chunk_parts.contains(&p) {
+                                        chunk_parts.push(p);
+                                    }
+                                }
                             }
                         }
                     }
@@ -598,6 +658,14 @@ pub(crate) fn bundle_for_states_with_chunks(
         names.sort();
         names.join(",")
     };
+    let merge_parts = |mut base: Vec<String>| -> Vec<String> {
+        for p in &chunk_parts {
+            if !base.contains(p) {
+                base.push(p.clone());
+            }
+        }
+        base
+    };
     // Keep `<head>` styles, libs, hints, translation keys and page states from the full set even when
     // deferred subcomponents load lazily in chunks.
     let (meta_c, _) = if lazy_map.is_empty() { (full, boots) } else {
@@ -608,11 +676,11 @@ pub(crate) fn bundle_for_states_with_chunks(
         let t_keys = m.0.t_keys.clone().map(Arc::new);
         let states = Arc::new(m.0.states.clone());
         if let Some(rt) = rt {
-            if let Some(js) = rt.wrap(&program_text(it, &full, boots, false)) {
-                return Ok((PageBundle { js, set, split: true, styles, libs, hints, t_keys }, states, chunks, lazy_key));
+            if let Some((js, rt_parts)) = rt.wrap_with_parts(&program_text(it, &full, boots, false), false) {
+                return Ok((PageBundle { js, set, split: true, rt_parts: merge_parts(rt_parts), styles, libs, hints, t_keys }, states, chunks, lazy_key));
             }
         }
-        return Ok((PageBundle { js: assemble("(function () {", &program_text(it, &full, boots, true), "})();"), set, split: false, styles, libs, hints, t_keys }, states, Vec::new(), String::new()));
+        return Ok((PageBundle { js: assemble("(function () {", &program_text(it, &full, boots, true), "})();"), set, split: false, rt_parts: Vec::new(), styles, libs, hints, t_keys }, states, Vec::new(), String::new()));
     };
     let (c, boots) = (meta_c, boots);
     let styles = styles_of(it, &c);
@@ -621,14 +689,14 @@ pub(crate) fn bundle_for_states_with_chunks(
     let t_keys = c.t_keys.clone().map(Arc::new);
     let states = Arc::new(c.states.clone());
     if c.dev {
-        return Ok((PageBundle { js: dev::bundle(it, &c, boots), set, split: false, styles, libs, hints, t_keys }, states, Vec::new(), String::new()));
+        return Ok((PageBundle { js: dev::bundle(it, &c, boots), set, split: false, rt_parts: Vec::new(), styles, libs, hints, t_keys }, states, Vec::new(), String::new()));
     }
     if let Some(rt) = rt {
-        if let Some(js) = rt.wrap(&program_text(it, &c, boots, false)) {
-            return Ok((PageBundle { js, set, split: true, styles, libs, hints, t_keys }, states, chunks, lazy_key));
+        if let Some((js, rt_parts)) = rt.wrap_with_parts(&program_text(it, &c, boots, false), false) {
+            return Ok((PageBundle { js, set, split: true, rt_parts: merge_parts(rt_parts), styles, libs, hints, t_keys }, states, chunks, lazy_key));
         }
     }
-    Ok((PageBundle { js: assemble("(function () {", &program_text(it, &c, boots, true), "})();"), set, split: false, styles, libs, hints, t_keys }, states, Vec::new(), String::new()))
+    Ok((PageBundle { js: assemble("(function () {", &program_text(it, &c, boots, true), "})();"), set, split: false, rt_parts: Vec::new(), styles, libs, hints, t_keys }, states, Vec::new(), String::new()))
 }
 
 pub struct PageBundle {
@@ -637,6 +705,8 @@ pub struct PageBundle {
     pub set: Vec<String>,
     /// It takes the runtime from the runtime file.
     pub split: bool,
+    /// Optional feature part hashes under `/_quillo/r/<hash>.js` required after the core runtime.
+    pub rt_parts: Vec<String>,
     /// The styles of the components and views it holds.
     pub styles: Vec<String>,
     /// The scripts of the libraries its code uses, loaded before it.
@@ -653,12 +723,21 @@ pub struct PageRef {
     pub hash: String,
     /// It takes the runtime from the runtime file.
     pub split: bool,
+    pub rt_parts: Vec<String>,
     pub styles: Vec<String>,
     pub libs: Vec<String>,
     pub hints: String,
     pub t_keys: Option<Arc<Vec<String>>>,
     /// The page states its code reads: the only ones the page carries (FEEDBACK75.md, Q-1058).
     pub states: Arc<Vec<String>>,
+}
+
+/// Feature part loaded on demand alongside Core (`/_quillo/r/<hash>.js`, Q-1531).
+#[derive(Clone)]
+pub struct RuntimePart {
+    pub hash: String,
+    pub js: Arc<String>,
+    pub(crate) units: Vec<bool>,
 }
 
 /// The runtime as a file of its own, `/_quillo/r/<hash>.js`, which every
@@ -675,6 +754,7 @@ pub struct RuntimeFile {
     pub rec: Option<(String, Arc<String>)>,
     /// The developer tools bridge, fetched only when `<html data-quillo-devtools="1">` is set.
     pub tools: Option<(String, Arc<String>)>,
+    pub(crate) parts: Vec<RuntimePart>,
     keep: Vec<bool>,
     exported: HashSet<String>,
 }
@@ -684,6 +764,52 @@ pub struct RuntimeFile {
 pub fn runtime_file(it: &Interp) -> Result<Option<RuntimeFile>, QuilloError> {
     let (c, boots) = compiled(it, None)?;
     Ok((!c.dev).then(|| runtime_from(it, &c, boots)))
+}
+
+const FEATURE_PACK_FLOOR: usize = 4096;
+const FEATURE_PACKS: &[&[&str]] = &[
+    &["useDec", "useMoney", "B.dec", "B.money", "W.Dec", "B.format_number"],
+    &["useLive", "useSw", "B.ask", "B.notify", "W.live"],
+    &["useMarked", "B.markdown", "B.highlight", "useSelect", "useRawHtml", "B.html", "W.Html"],
+];
+
+fn with_core_bindings(rt: &Runtime, core: &[bool], slice_units: &[bool]) -> String {
+    let members: Vec<usize> = (0..rt.units.len()).filter(|&i| slice_units[i]).collect();
+    let mut used: Vec<&'static str> = Vec::new();
+    for &i in &members {
+        used.extend_from_slice(&rt.refs[i]);
+    }
+    used.sort_unstable();
+    used.dedup();
+    let mut with = Vec::new();
+    for &n in &used {
+        let Some(&i) = rt.by_name.get(n) else { continue };
+        if !core[i] {
+            continue;
+        }
+        if rt.units[i].1.starts_with("let ") {
+            if members.iter().any(|&k| rt.writes[k].contains(&n)) {
+                with.push(format!("get {n}() {{ return {n}; }}, set {n}(v) {{ {n} = v; }}"));
+            } else {
+                with.push(format!("get {n}() {{ return {n}; }}"));
+            }
+        } else {
+            with.push(n.to_string());
+        }
+    }
+    with.join(", ")
+}
+
+fn reach_filtered(rt: &Runtime, main: &[bool], mut todo: Vec<usize>) -> Vec<bool> {
+    let mut seen = vec![false; rt.units.len()];
+    while let Some(i) = todo.pop() {
+        if i >= rt.units.len() || !main[i] || seen[i] {
+            continue;
+        }
+        seen[i] = true;
+        todo.extend_from_slice(&rt.deps[i]);
+    }
+    seen
 }
 
 fn runtime_from(it: &Interp, c: &Compiler, boots: bool) -> RuntimeFile {
@@ -705,23 +831,132 @@ fn runtime_from(it: &Interp, c: &Compiler, boots: bool) -> RuntimeFile {
         .map(|(n, _)| n.to_string())
         .collect();
     exported.sort();
+    // Partition `main` into Core + up to 3 optional feature packs >= 4 KB each (skip under coverage).
+    let (core_keep, parts) = if covering() {
+        (main.clone(), Vec::new())
+    } else {
+        let pack_entries: Vec<Vec<usize>> = FEATURE_PACKS
+            .iter()
+            .map(|names| names.iter().filter_map(|n| rt.by_name.get(n).copied()).filter(|&i| main[i]).collect())
+            .collect();
+        let all_entry: HashSet<usize> = pack_entries.iter().flatten().copied().collect();
+        let mut core_roots: Vec<usize> = rt.pre_deps.clone();
+        for n in names_in(&seed) {
+            if let Some(&i) = rt.by_name.get(n.as_str()) {
+                if main[i] && !all_entry.contains(&i) {
+                    core_roots.push(i);
+                }
+            }
+        }
+        if offline {
+            if let Some(&i) = rt.by_name.get("recKeep") {
+                if main[i] && !all_entry.contains(&i) {
+                    core_roots.push(i);
+                }
+            }
+        }
+        for i in 0..rt.units.len() {
+            if !main[i] && (keep[i] || keep_tools[i]) {
+                core_roots.extend_from_slice(&rt.deps[i]);
+            }
+        }
+        let mut core_mask = reach_filtered(rt, &main, core_roots);
+        let pack_reaches: Vec<Vec<bool>> = pack_entries
+            .iter()
+            .map(|seeds| reach_filtered(rt, &main, seeds.clone()))
+            .collect();
+        let mut candidate_units = vec![vec![false; rt.units.len()]; FEATURE_PACKS.len()];
+        for i in 0..rt.units.len() {
+            if !main[i] || core_mask[i] {
+                continue;
+            }
+            let owners: Vec<usize> = (0..FEATURE_PACKS.len()).filter(|&k| pack_reaches[k][i]).collect();
+            if owners.len() == 1 {
+                candidate_units[owners[0]][i] = true;
+            } else {
+                core_mask[i] = true;
+            }
+        }
+        let dev = DEV.load(std::sync::atomic::Ordering::Relaxed);
+        let mut active_parts: Vec<RuntimePart> = Vec::new();
+        for units in candidate_units {
+            if !units.iter().any(|&u| u) {
+                continue;
+            }
+            let mut body = String::from("(function () {\nwith (window[Symbol.for(\"quillo\")].p()) return (function () {\n");
+            if dev || rt.min_units.is_empty() {
+                for (i, (_, text)) in rt.units.iter().enumerate() {
+                    if units[i] {
+                        compact_js(text, &mut body);
+                    }
+                }
+            } else {
+                for (i, &min) in rt.min_units.iter().enumerate() {
+                    if units[i] {
+                        body.push_str(min);
+                    }
+                }
+            }
+            let part_exp: Vec<&str> = exported
+                .iter()
+                .map(String::as_str)
+                .filter(|n| rt.by_name.get(n).is_some_and(|&i| units[i]))
+                .collect();
+            if !part_exp.is_empty() {
+                let _ = writeln!(body, "Object.assign(window[Symbol.for(\"quillo\")].rt, {{ {} }});", part_exp.join(", "));
+            }
+            body.push_str("})();\n})();\n");
+            if body.len() >= FEATURE_PACK_FLOOR {
+                active_parts.push(RuntimePart {
+                    hash: hash_text(&body),
+                    js: Arc::new(body),
+                    units,
+                });
+            } else {
+                for (i, u) in units.into_iter().enumerate() {
+                    if u {
+                        core_mask[i] = true;
+                    }
+                }
+            }
+        }
+        (core_mask, active_parts)
+    };
+
     let mut js = String::from("(function () {\n");
-    runtime_into(rt, &main, &mut js);
-    if !it.base.is_empty() {
+    runtime_into(rt, &core_keep, &mut js);
+    if !it.base.is_empty() && rt.by_name.get("BASE").is_some_and(|&i| core_keep[i]) {
         let _ = writeln!(js, "BASE = {};", js_str(&it.base));
     }
-    if rt.by_name.get("VERSION").is_some_and(|&i| main[i]) {
+    if rt.by_name.get("VERSION").is_some_and(|&i| core_keep[i]) {
         js.push_str(&version_line());
     }
-    let rec = recovery_file(rt, &keep, &main);
+    let rec = recovery_file(rt, &keep, &core_keep);
     if let Some((hash, _, with)) = &rec {
         let _ = writeln!(js, "RecAt = {}; RecWith = () => ({{ {} }});{}", js_str(&format!("{}/_quillo/r/{}.js", it.base, hash)), with, if offline { " recKeep();" } else { "" });
     }
-    let tools = devtools_file(rt, &keep_tools, &main);
+    let tools = devtools_file(rt, &keep_tools, &core_keep);
     if let Some((hash, _, with)) = &tools {
         let _ = writeln!(js, "ToolsAt = {}; ToolsWith = () => ({{ {} }});", js_str(&format!("{}/_quillo/d/{}.js", it.base, hash)), with);
     }
-    let _ = writeln!(js, "QW.rt = {{ {} }};", exported.join(", "));
+    if !parts.is_empty() {
+        let mut union_parts = vec![false; rt.units.len()];
+        for p in &parts {
+            for (i, &u) in p.units.iter().enumerate() {
+                if u {
+                    union_parts[i] = true;
+                }
+            }
+        }
+        let with_parts = with_core_bindings(rt, &core_keep, &union_parts);
+        let _ = writeln!(js, "QW.p = () => ({{ {} }});", with_parts);
+    }
+    let core_exported: Vec<&str> = exported
+        .iter()
+        .map(String::as_str)
+        .filter(|n| rt.by_name.get(n).is_some_and(|&i| core_keep[i]))
+        .collect();
+    let _ = writeln!(js, "QW.rt = {{ {} }};", core_exported.join(", "));
     js.push_str("})();\n");
     let hash = hash_text(&js);
     RuntimeFile {
@@ -729,6 +964,7 @@ fn runtime_from(it: &Interp, c: &Compiler, boots: bool) -> RuntimeFile {
         js: Arc::new(js),
         rec: rec.map(|(h, js, _)| (h, Arc::new(js))),
         tools: tools.map(|(h, js, _)| (h, Arc::new(js))),
+        parts,
         keep,
         exported: exported.into_iter().collect(),
     }
@@ -738,45 +974,44 @@ fn expand_lazy(rt: &Runtime, main: &[bool], root: Option<usize>) -> Vec<bool> {
     let mut keep = main.to_vec();
     if let Some(l) = root {
         keep[l] = true;
-        let mut todo = names_in(&rt.units[l].1);
-        while let Some(n) = todo.pop() {
-            if let Some(&i) = rt.by_name.get(n.as_str()) {
-                if !keep[i] {
-                    keep[i] = true;
-                    todo.extend(names_in(&rt.units[i].1));
-                }
+        let mut todo: Vec<usize> = rt.deps[l].clone();
+        while let Some(i) = todo.pop() {
+            if !keep[i] {
+                keep[i] = true;
+                todo.extend_from_slice(&rt.deps[i]);
             }
         }
     }
     keep
 }
 
-/// `shake`'s split sets for a runtime file in one walk, each unit's names read once: `main`, all
-/// but what only `LAZY` (failure recovery) or `TOOLS_MOD` (devtools bridge) reaches; `extra`, a
-/// name the file's own line uses when there is failure code.
+/// `shake`'s split sets for a runtime file in one walk, each unit's AST deps read once: `main`,
+/// all but what only `LAZY` (failure recovery) or `TOOLS_MOD` (devtools bridge) reaches; `extra`,
+/// a name the file's own line uses when there is failure code.
 fn shake_split(rt: &Runtime, program: &str, extra: &str) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
     let mut main = vec![false; rt.units.len()];
     let lazy = rt.by_name.get("LAZY").copied();
     let tools = rt.by_name.get("TOOLS_MOD").copied();
-    let mut todo: Vec<String> = names_in(program);
+    let mut todo: Vec<usize> = rt.pre_deps.clone();
+    todo.extend(names_in(program).into_iter().filter_map(|n| rt.by_name.get(n.as_str()).copied()));
     let (mut reached_lazy, mut reached_tools, mut added) = (false, false, false);
     loop {
-        while let Some(n) = todo.pop() {
-            if let Some(&i) = rt.by_name.get(n.as_str()) {
-                if Some(i) == lazy {
-                    reached_lazy = true;
-                } else if Some(i) == tools {
-                    reached_tools = true;
-                } else if !main[i] {
-                    main[i] = true;
-                    todo.extend(names_in(&rt.units[i].1));
-                }
+        while let Some(i) = todo.pop() {
+            if Some(i) == lazy {
+                reached_lazy = true;
+            } else if Some(i) == tools {
+                reached_tools = true;
+            } else if !main[i] {
+                main[i] = true;
+                todo.extend_from_slice(&rt.deps[i]);
             }
         }
         if reached_lazy && !added && !extra.is_empty() {
             added = true;
-            todo.push(extra.to_string());
-            continue;
+            if let Some(&i) = rt.by_name.get(extra) {
+                todo.push(i);
+                continue;
+            }
         }
         break;
     }
@@ -803,15 +1038,18 @@ fn lazy_module(rt: &Runtime, keep: &[bool], main: &[bool], prefix: char, hook: &
     // Not strict: its code reads the runtime's names through `with`.
     let mut js = format!("(function () {{\nwindow[Symbol.for(\"quillo\")].{}(function (R) {{\nwith (R) return (function () {{\n", hook);
     let cover = covering();
-    let mut used: Vec<String> = Vec::new();
+    let dev = DEV.load(std::sync::atomic::Ordering::Relaxed);
+    let mut used: Vec<&'static str> = Vec::new();
     for &i in &lazy {
         let text = &rt.units[i].1;
         if cover {
             let _ = write!(js, "//@rt {}\n{}", rt.starts[i], text);
-        } else {
+        } else if dev || rt.min_units.is_empty() {
             compact_js(text, &mut js);
+        } else {
+            js.push_str(rt.min_units[i]);
         }
-        used.extend(names_in(text));
+        used.extend_from_slice(&rt.refs[i]);
     }
     if cover {
         js.push_str("//@rt end\n");
@@ -820,23 +1058,23 @@ fn lazy_module(rt: &Runtime, keep: &[bool], main: &[bool], prefix: char, hook: &
         js.push_str(&version_line());
     }
     let _ = writeln!(js, "return {};\n}})();\n}});\n}})();", ret);
-    used.sort();
+    used.sort_unstable();
     used.dedup();
     let mut with = Vec::new();
-    for n in used.iter().filter(|n| !n.contains('.')) {
-        let Some(&i) = rt.by_name.get(n.as_str()) else { continue };
+    for &n in &used {
+        let Some(&i) = rt.by_name.get(n) else { continue };
         if !main[i] {
             continue;
         }
         if rt.units[i].1.starts_with("let ") {
             // A setter only for one its code assigns.
-            if lazy.iter().any(|&k| assigns(&rt.units[k].1, n)) {
+            if lazy.iter().any(|&k| rt.writes[k].contains(&n)) {
                 with.push(format!("get {n}() {{ return {n}; }}, set {n}(v) {{ {n} = v; }}"));
             } else {
                 with.push(format!("get {n}() {{ return {n}; }}"));
             }
         } else {
-            with.push(n.clone());
+            with.push(n.to_string());
         }
     }
     // Seventeen digits, where a runtime file's have sixteen: one from before a reload is told apart.
@@ -844,18 +1082,54 @@ fn lazy_module(rt: &Runtime, keep: &[bool], main: &[bool], prefix: char, hook: &
 }
 
 impl RuntimeFile {
+    pub(crate) fn exported_sorted(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.exported.iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub(crate) fn keep_slice(&self) -> &[bool] {
+        &self.keep
+    }
+
+    pub(crate) fn from_cached(
+        hash: String,
+        js: Arc<String>,
+        rec: Option<(String, Arc<String>)>,
+        tools: Option<(String, Arc<String>)>,
+        parts: Vec<RuntimePart>,
+        keep: Vec<bool>,
+        exported: Vec<String>,
+    ) -> Self {
+        RuntimeFile {
+            hash,
+            js,
+            rec,
+            tools,
+            parts,
+            keep,
+            exported: exported.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn part_js(&self, hash: &str) -> Option<Arc<String>> {
+        self.parts.iter().find(|p| p.hash == hash).map(|p| p.js.clone())
+    }
+
     /// A page's program as a bundle that takes the runtime from this file,
     /// or none if it needs something the file does not have (it then
     /// carries its own runtime).
+    #[allow(dead_code)]
     fn wrap(&self, program: &str) -> Option<String> {
-        self.wrap_with(program, false)
+        self.wrap_with_parts(program, false).map(|(js, _)| js)
     }
 
+    #[allow(dead_code)]
     fn wrap_esm(&self, program: &str) -> Option<String> {
-        self.wrap_with(program, true)
+        self.wrap_with_parts(program, true).map(|(js, _)| js)
     }
 
-    fn wrap_with(&self, program: &str, esm: bool) -> Option<String> {
+    fn wrap_with_parts(&self, program: &str, esm: bool) -> Option<(String, Vec<String>)> {
         let rt = runtime_units();
         let need = shake_except(rt, program, rt.by_name.get("TOOLS_MOD").copied());
         if need.iter().zip(&self.keep).any(|(n, k)| *n && !*k) {
@@ -878,6 +1152,12 @@ impl RuntimeFile {
         if used.iter().any(|n| !self.exported.contains(n) || assigns(program, n)) {
             return None;
         }
+        let rt_parts: Vec<String> = self
+            .parts
+            .iter()
+            .filter(|p| need.iter().zip(&p.units).any(|(n, u)| *n && *u))
+            .map(|p| p.hash.clone())
+            .collect();
         let head = if esm {
             format!("export default function ($rt) {{\n\"use strict\";\nconst {{ {} }} = $rt;\n", used.join(", "))
         } else {
@@ -886,7 +1166,7 @@ impl RuntimeFile {
         let mut out = head;
         compact_js(program, &mut out);
         out.push_str(if esm { "}\n" } else { "})(window[Symbol.for(\"quillo\")].rt);\n" });
-        Some(out)
+        Some((out, rt_parts))
     }
 }
 
@@ -983,7 +1263,7 @@ impl Bundles {
             m.used = self.tick;
             return m.page.clone();
         }
-        let page = PageRef { hash: hash_text(&b.js), split: b.split, styles: b.styles, libs: b.libs, hints: b.hints, t_keys: b.t_keys, states };
+        let page = PageRef { hash: hash_text(&b.js), split: b.split, rt_parts: b.rt_parts, styles: b.styles, libs: b.libs, hints: b.hints, t_keys: b.t_keys, states };
         self.by_set.insert(set, Made { page: page.clone(), js: Arc::new(b.js), used: self.tick });
         crate::metrics::BUNDLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         while self.by_set.len() > KEPT {
@@ -1004,6 +1284,22 @@ impl Bundles {
 
     pub fn len(&self) -> usize {
         self.by_set.len()
+    }
+
+    pub(crate) fn set_all_states(&mut self, states: Arc<Vec<String>>) {
+        self.all_states = Some(states);
+    }
+
+    pub(crate) fn insert_chunk(&mut self, hash: String, js: Arc<String>) {
+        self.chunks.insert(hash, js);
+    }
+
+    pub(crate) fn restore_cached(&mut self, set_key: String, roots_key: String, page: PageRef, js: Arc<String>) {
+        self.tick += 1;
+        self.by_roots.insert(roots_key, set_key.clone());
+        if self.by_set.insert(set_key, Made { page, js, used: self.tick }).is_none() {
+            crate::metrics::BUNDLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -1626,7 +1922,7 @@ fn assemble(open: &str, program: &str, close: &str) -> String {
 
 /// Whether the runtime goes out as written, to measure what of runtime.js
 /// the tests run (scripts/runtime-coverage.sh sets QUILLO_RUNTIME_COVERAGE).
-fn covering() -> bool {
+pub(crate) fn covering() -> bool {
     std::env::var_os("QUILLO_RUNTIME_COVERAGE").is_some_and(|v| !v.is_empty())
 }
 
@@ -1637,10 +1933,20 @@ fn covering() -> bool {
 /// (tests/browser/rtcover.js).
 fn runtime_into(rt: &Runtime, keep: &[bool], out: &mut String) {
     if !covering() {
-        compact_js(&rt.preamble, out);
-        for (i, (_, text)) in rt.units.iter().enumerate() {
-            if keep[i] {
-                compact_js(text, out);
+        let dev = DEV.load(std::sync::atomic::Ordering::Relaxed);
+        if dev || rt.min_units.is_empty() {
+            compact_js(&rt.preamble, out);
+            for (i, (_, text)) in rt.units.iter().enumerate() {
+                if keep[i] {
+                    compact_js(text, out);
+                }
+            }
+        } else {
+            out.push_str(rt.min_preamble);
+            for (i, &min) in rt.min_units.iter().enumerate() {
+                if keep[i] {
+                    out.push_str(min);
+                }
             }
         }
         return;
@@ -1661,13 +1967,12 @@ fn shake(rt: &Runtime, program: &str) -> Vec<bool> {
 
 fn shake_except(rt: &Runtime, program: &str, skip: Option<usize>) -> Vec<bool> {
     let mut keep = vec![false; rt.units.len()];
-    let mut todo: Vec<String> = names_in(program);
-    while let Some(n) = todo.pop() {
-        if let Some(&i) = rt.by_name.get(n.as_str()) {
-            if Some(i) != skip && !keep[i] {
-                keep[i] = true;
-                todo.extend(names_in(&rt.units[i].1));
-            }
+    let mut todo: Vec<usize> = rt.pre_deps.clone();
+    todo.extend(names_in(program).into_iter().filter_map(|n| rt.by_name.get(n.as_str()).copied()));
+    while let Some(i) = todo.pop() {
+        if Some(i) != skip && !keep[i] {
+            keep[i] = true;
+            todo.extend_from_slice(&rt.deps[i]);
         }
     }
     keep
@@ -1684,11 +1989,112 @@ struct Runtime {
     /// The line of runtime.js each unit starts on.
     starts: Vec<usize>,
     by_name: HashMap<&'static str, usize>,
+    pre_deps: Vec<usize>,
+    deps: Vec<Vec<usize>>,
+    refs: Vec<Vec<&'static str>>,
+    writes: Vec<Vec<&'static str>>,
+    min_preamble: &'static str,
+    min_units: Vec<&'static str>,
+}
+
+fn parse_csv_names(s: &'static str) -> Vec<&'static str> {
+    if s.is_empty() { Vec::new() } else { s.split(',').collect() }
+}
+
+fn parse_csv_indices(s: &str) -> Vec<usize> {
+    if s.is_empty() {
+        Vec::new()
+    } else {
+        s.split(',').map(|x| x.parse().expect("valid unit index in runtime.graph")).collect()
+    }
+}
+
+fn apply_runtime_graph(rt: &mut Runtime, graph: &'static str) {
+    let n = rt.units.len();
+    rt.deps = vec![Vec::new(); n];
+    rt.refs = vec![Vec::new(); n];
+    rt.writes = vec![Vec::new(); n];
+    let mut seen_units = 0usize;
+    for line in graph.lines() {
+        if let Some(rest) = line.strip_prefix("# units ") {
+            let count: usize = rest.parse().expect("valid unit count in runtime.graph");
+            assert_eq!(count, n, "runtime.graph unit count mismatch; run `node scripts/runtime-graph.mjs`");
+        } else if let Some(rest) = line.strip_prefix("P ") {
+            rt.pre_deps = parse_csv_indices(rest);
+        } else if line == "P" {
+            rt.pre_deps.clear();
+        } else if let Some(rest) = line.strip_prefix("U ") {
+            let mut parts = rest.splitn(4, ' ');
+            let idx: usize = parts.next().and_then(|s| s.parse().ok()).expect("unit index");
+            let start: usize = parts.next().and_then(|s| s.parse().ok()).expect("unit start line");
+            let name = parts.next().expect("unit name");
+            let body = parts.next().expect("unit body");
+            assert_eq!(idx, seen_units, "runtime.graph order mismatch");
+            assert_eq!(start, rt.starts[idx], "runtime.graph start line mismatch at {name}");
+            assert_eq!(name, rt.units[idx].0, "runtime.graph unit name mismatch at {idx}");
+            let mut cols = body.splitn(3, '|');
+            rt.deps[idx] = parse_csv_indices(cols.next().expect("deps"));
+            rt.refs[idx] = parse_csv_names(cols.next().expect("refs"));
+            rt.writes[idx] = parse_csv_names(cols.next().expect("writes"));
+            seen_units += 1;
+        }
+    }
+    assert_eq!(seen_units, n, "runtime.graph missing units; run `node scripts/runtime-graph.mjs`");
+}
+
+fn apply_runtime_min(rt: &mut Runtime, min: &'static str) {
+    let n = rt.units.len();
+    rt.min_units = vec![""; n];
+    let mut pos = 0usize;
+    let mut seen_units = 0usize;
+    let take_line = |pos: &mut usize| -> Option<&'static str> {
+        if *pos >= min.len() {
+            return None;
+        }
+        let rest = &min[*pos..];
+        if let Some(nl) = rest.find('\n') {
+            *pos += nl + 1;
+            Some(&rest[..nl])
+        } else {
+            *pos = min.len();
+            Some(rest)
+        }
+    };
+    while let Some(line) = take_line(&mut pos) {
+        if let Some(rest) = line.strip_prefix("# units ") {
+            let count: usize = rest.parse().expect("valid unit count in runtime.min.js");
+            assert_eq!(count, n, "runtime.min.js unit count mismatch; run `node scripts/runtime-graph.mjs`");
+        } else if let Some(rest) = line.strip_prefix("P ") {
+            let len: usize = rest.parse().expect("preamble len in runtime.min.js");
+            rt.min_preamble = &min[pos..pos + len];
+            pos += len;
+            if min.as_bytes().get(pos) == Some(&b'\n') {
+                pos += 1;
+            }
+        } else if let Some(rest) = line.strip_prefix("U ") {
+            let mut parts = rest.splitn(2, ' ');
+            let idx: usize = parts.next().and_then(|s| s.parse().ok()).expect("unit index");
+            let len: usize = parts.next().and_then(|s| s.parse().ok()).expect("unit len");
+            assert_eq!(idx, seen_units, "runtime.min.js order mismatch");
+            rt.min_units[idx] = &min[pos..pos + len];
+            pos += len;
+            if min.as_bytes().get(pos) == Some(&b'\n') {
+                pos += 1;
+            }
+            seen_units += 1;
+        }
+    }
+    assert_eq!(seen_units, n, "runtime.min.js missing units; run `node scripts/runtime-graph.mjs`");
 }
 
 fn runtime_units() -> &'static Runtime {
     static RT: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| units_of(RUNTIME))
+    RT.get_or_init(|| {
+        let mut rt = units_of(RUNTIME);
+        apply_runtime_graph(&mut rt, RUNTIME_GRAPH);
+        apply_runtime_min(&mut rt, RUNTIME_MIN);
+        rt
+    })
 }
 
 /// The length of the name at the start of `s`: letters, digits, `_` and `$` (`$` left out where
@@ -1824,7 +2230,18 @@ fn units_of(src: &'static str) -> Runtime {
             }
         }
     }
-    Runtime { preamble, units, starts, by_name }
+    Runtime {
+        preamble,
+        units,
+        starts,
+        by_name,
+        pre_deps: Vec::new(),
+        deps: Vec::new(),
+        refs: Vec::new(),
+        writes: Vec::new(),
+        min_preamble: "",
+        min_units: Vec::new(),
+    }
 }
 
 /// The identifiers in some JavaScript, with `B.x` and `W.x` kept whole
@@ -8050,6 +8467,34 @@ mod minify_tests {
         // Strings, regular expressions and comments with quotes, backticks
         // and slashes in them; a line ending in a comment keeps its newline.
         assert_eq!(min("const q = \"`\";\nconst r = /[`/]x/g;\nreturn /`;/.test(s);\nx = a / b;\nf(); // a,\ng();\n"), "const q = \"`\";const r = /[`/]x/g;return /`;/.test(s);x = a / b;f(); // a,\ng();");
+    }
+
+    #[test]
+    fn runtime_graph_matches_runtime_js() {
+        use sha2::{Digest, Sha256};
+        let actual_sha: String = Sha256::digest(super::RUNTIME.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        for (label, text) in [("runtime.graph", super::RUNTIME_GRAPH), ("runtime.min.js", super::RUNTIME_MIN)] {
+            let expected_sha = text
+                .lines()
+                .find_map(|l| l.strip_prefix("# sha256 "))
+                .unwrap_or_else(|| panic!("missing # sha256 header in {label}"));
+            assert_eq!(actual_sha, expected_sha, "src/client/{label} is stale; run `node scripts/runtime-graph.mjs`");
+        }
+        let rt = super::runtime_units();
+        assert!(!rt.units.is_empty());
+        assert_eq!(rt.deps.len(), rt.units.len());
+        assert_eq!(rt.min_units.len(), rt.units.len());
+        if std::process::Command::new("node").arg("--version").output().is_ok() {
+            let mut js = String::from(rt.min_preamble);
+            for &u in &rt.min_units {
+                js.push_str(u);
+            }
+            let f = std::env::temp_dir().join(format!("quillo-min-{}.js", std::process::id()));
+            std::fs::write(&f, &js).unwrap();
+            let out = std::process::Command::new("node").arg("--check").arg(&f).output().unwrap();
+            let _ = std::fs::remove_file(&f);
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 }
 

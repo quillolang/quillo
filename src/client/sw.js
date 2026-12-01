@@ -84,7 +84,7 @@ self.addEventListener("message", (e) => {
   // A page's word is only a cue: where the worker can read the cookie directly (Cookie Store API)
   // it asks it; otherwise it asks the server's `/_quillo/sw-session` endpoint so a late postMessage
   // from a pre-sign-out tab cannot resurrect a dropped session (Q-1557).
-  if (d.quillo === "session") e.waitUntil((self.cookieStore ? self.cookieStore.get(TAG).then((c) => (c ? c.value : "-")) : fetch(SW_SESSION, { cache: "no-store", credentials: "same-origin" }).then((r) => (r.ok ? r.text() : "-"))).then((who) => current(who || "-", true), () => {}));
+  if (d.quillo === "session") e.waitUntil((d.who === "-" ? Promise.resolve("-") : (self.cookieStore ? self.cookieStore.get(TAG).then((c) => (c ? c.value : "-")) : fetch(SW_SESSION, { cache: "no-store", credentials: "same-origin" }).then((r) => (r.ok ? r.text() : "-")))).then((who) => current(who || "-", true), () => {}));
   else if (d.quillo === "drop") e.waitUntil(drop(d.who).then(() => e.ports[0] && e.ports[0].postMessage(1)));
 });
 

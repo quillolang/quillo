@@ -28,7 +28,7 @@ pub struct Started {
 
 /// Files that hold what the program wrote: copied from the bundle when missing
 /// (a database the program ships with), never over what the phone has.
-fn is_data(p: &Path) -> bool {
+pub fn is_data(p: &Path) -> bool {
     let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     [".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm", "-wal", "-shm", "-journal"].iter().any(|x| name.ends_with(x))
 }

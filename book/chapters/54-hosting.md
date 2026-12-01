@@ -9,7 +9,7 @@ page goes through each, with a checklist at the end.
 
 | | |
 |---|---|
-| **The `quillo` binary** | One file of 20 to 25 MB, nothing else: SQLite and the time zone database are built in (the system's copy of the zones is read first, and the built-in one for a name it leaves out, so `US/Pacific` and `EST` work on Ubuntu 24.04, which moved them to its tzdata-legacy package), and TLS is rustls, not OpenSSL. The Linux release builds from 0.7.0 on are linked against glibc 2.17, so they start on CentOS 7, CloudLinux 7 and 8, AlmaLinux 8 and anything newer (0.6.0's need glibc 2.35). They are glibc builds, not static ones, since a plugin is a library the binary loads. Build it on (or for) the same system and CPU as the server: a Linux binary built on a newer distribution than the server's may not start there |
+| **The `quillo` binary** | One stripped file (~32 MB on macOS, smaller without optional features), nothing else: SQLite and the time zone database are built in (the system's copy of the zones is read first, and the built-in one for a name it leaves out, so `US/Pacific` and `EST` work on Ubuntu 24.04, which moved them to its tzdata-legacy package), and TLS is rustls, not OpenSSL. The Linux release builds from 0.7.0 on are linked against glibc 2.17, so they start on CentOS 7, CloudLinux 7 and 8, AlmaLinux 8 and anything newer (0.6.0's need glibc 2.35). They are glibc builds, not static ones, since a plugin is a library the binary loads. Build it on (or for) the same system and CPU as the server: a Linux binary built on a newer distribution than the server's may not start there. You can also pack an app and its prebuilt assets into a single executable with `quillo build main.qwe --binary` *(since 0.8.21)* |
 | **The program's files** | `main.qwe` and the files it uses, `migrations/`, `public/` |
 | **Rust files, built** | A program with [`.qwer` files](#rust) builds them the first time it starts, which needs Rust. Run `quillo build main.qwe` beforehand on the same kind of machine, and deploy `.quillo/` with the program: `.quillo/native/` and `.quillo/plugins.lock`, each library's SHA-256. The server then needs no Rust. With `--no-build` it never builds: a library the lock does not name is refused rather than built again. Cargo runs what is in Quillo's build cache (`~/.cache/quillo/native`, or `QUILLO_NATIVE_CACHE`), so a server that builds keeps it to the account alone *(since 0.8.7)*: each of its folders is made 700, and a folder above it that other users can write in (a home with group write, say) is refused, with the `chmod go-w` to run |
 | **A long-running process** | Any VPS, cloud VM or container service. On shared hosting with `mod_fcgid` (cPanel), the web server starts it: see [Shared hosting](#shared-hosting). Hosting that runs only PHP cannot run it; see [static hosting](#static-hosting) |
@@ -432,6 +432,15 @@ live data) can be rendered to files and put on any static host, shared hosting i
 This site is one: its [export script](https://github.com/quillolang/website/blob/main/export.sh)
 runs it, fetches every page its sitemap lists and the component bundles they load, and
 writes them to a folder that is uploaded as it is.
+
+## Single-file binaries (`quillo build --binary`) *(since 0.8.21)*
+
+`quillo build main.qwe --binary` packs the program's reachable files (`quillo.confirmed`-shaken, refusing symlinks, hard links, outside paths, and unconfirmed dynamic reads), prebuilt client JS bundles (`.quillo/client/`), and `.qwer` native libraries into a single self-extracting executable (`-o FILE`, defaulting to the program folder's name; `.exe` on Windows):
+
+- **Excludes secrets & uploads:** `.env`, `.env.*`, and any directory a route marks `writes` are never packed; pass runtime secrets via environment variables or `.env` beside the binary's data directory.
+- **Unpacks read-only and preserves `data/`:** on startup it unpacks under `<exe>.data/` (or `--data DIR`, refusing `/tmp`, symlinks, wrong owner UID, or group/world-writable modes; directory mode `0700` guarded by `flock`), checks and restores tampered code files, keeps `writes` directories empty (`0700`), and copies files in `data/` only if missing so databases and uploads survive binary upgrades.
+- **Cross-target packaging:** `--target TRIPLE` (such as `x86_64-unknown-linux-gnu`) fetches and `.sha256`-verifies the matching release runner once into `~/.cache/quillo/runners/` and packs `.quillo/native/<target>/` libraries if `.qwer` plugins are used.
+- **Packaging scope (not source encryption):** `--binary` packages your `.qwe` source and static assets cleanly into one executable for deployment, and keeps packaged files read-only; like any self-contained app bundle, `.qwe` source inside is still readable if inspected (for encrypted third-party distribution, use paid `.qwep` packages via `quillo-vault`).
 
 ## Before going live
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.21 (2026-12-02)
+
+Client tree shaking & build cache (`FEEDBACK102` Part A, `Q-1530`–`Q-1534`, `Q-909`), single-file binary packaging via `quillo build --binary` (`FEEDBACK102` Part B, `Q-1535`–`Q-1541`), and CI/test-harness strictness & workflow smoke checks (`FEEDBACK103`, `Q-1550`–`Q-1563`).
+
+### Added
+
+- **AST Scope-Graph Shaking, Local Mangling, Feature Split & Client Cache (`FEEDBACK102` Part A, `Q-1530`–`Q-1534`, `Q-909`, `scripts/runtime-graph.mjs`, `src/client.rs`, `src/client_cache.rs`, `src/interp.rs`, `src/server.rs`, `src/main.rs`)**:
+  - Added build-time AST scope analysis (`scripts/runtime-graph.mjs`) generating `src/client/runtime.graph` (`1093` units) and locally minified `src/client/runtime.min.js` preserving line numbers for `QUILLO_RUNTIME_COVERAGE` and dev mode while compacting shipped runtime bundles.
+  - Partitioned large runtime bundles into a core plus up to 3 feature packs (`num`, `live`, `rich` above a 4 KB floor) under `/_quillo/r/<hash>.js`, cached per route in `.quillo/client/` with `--max-js BYTES` budget checking and `--no-build` freshness enforcement.
+  - Measured `Q-1532` helpers (`B.diff`, `B.fsum`, `B.csv`, `B.url_encode`, `B.uuid`, `B.css`, `B.sql`) under the 3% threshold and skipped unnecessary helper splitting.
+- **Self-Contained Executable Packaging (`FEEDBACK102` Part B, `Q-1535`–`Q-1541`, `src/binary.rs`, `src/main.rs`, `Cargo.toml`)**:
+  - Enabled `[profile.release] strip = true` (verified compatible with `cargo llvm-cov --release`) and integrated `libsui` (`__quillo_app` section for Mach-O with ad-hoc signing, ELF append, PE resource).
+  - Added `quillo build <file.qwe> --binary [-o FILE] [--data DIR] [--target TRIPLE]`, packing a `confirm`-shaken archive excluding `.env*`/`writes` directories, enforcing dual `quillo check` (source + staged copy), refusing symlinks/hard links/outside paths, unpacking read-only into `<name>.data/` (never `/tmp`, `0o700`, `flock`, `QUILLO_BINARY_CHILD` re-exec) with `data/` copy-if-missing persistence and `.sha256`-verified release runner downloads (`~/.cache/quillo/runners/`).
+- **CI & Test Harness Strictness (`FEEDBACK103`, `Q-1550`–`Q-1563`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `scripts/coverage.sh`, `scripts/coverage-json.mjs`)**:
+  - Tracked first-run failure counts vs reruns in coverage reports, enforced `QUILLO_REQUIRE_TOOLS=1`, added `runtime.graph`/`runtime.min.js` check in CI, release-mode strict test runs (`Q-1552`), offline worker/DB/SQL fixes (`Q-1557`/`Q-1559`), and official vault `.qwep` + `--binary` smoke verification (`Q-1552d`) in `.github/workflows/release.yml`.
+
 ## 0.8.20 (2026-11-30)
 
 Encrypted paid components & plugins (`.qwep`) unlocked inside the private `quillo-vault` crate on official release builds (`FEEDBACK100`, `Q-1510`–`Q-1519`) and unquoted dotted browser names in `js(...)` / `js_new(...)` (`FEEDBACK101`, `Q-1520`–`Q-1525`).

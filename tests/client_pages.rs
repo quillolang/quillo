@@ -101,3 +101,61 @@ fn true_as_a_child_is_the_same_text_in_the_browser() {
     // had both show "true".
     assert_eq!(r["flag"], "");
 }
+
+#[test]
+fn core_and_feature_parts_split_across_routes_in_chrome() {
+    use std::io::{Read, Write};
+    let Some(chrome) = chrome().filter(|_| node_ready()) else { return };
+    let d = support::temp_dir("core-parts-split");
+    let app = "component Plain() {\n    state n = 0\n    <button id=\"p\" onclick={() => { n += 1 }}>{str(n)}</button>\n}\ncomponent MoneyBox() {\n    state x = dec(\"1.25\")\n    <button id=\"m\" onclick={() => { x = x + dec(\"0.75\") }}>{str(x)}</button>\n}\nroute GET / = <html><body><Plain/></body></html>\nroute GET /money = <html><body><MoneyBox/></body></html>\n";
+    std::fs::write(d.join("main.qwe"), app).unwrap();
+    let probe = d.join("probe.js");
+    std::fs::write(&probe, "(async () => {\n  const out = { exception: null, errors: [] };\n  const tick = (ms = 40) => new Promise(r => setTimeout(r, ms));\n  try {\n    const b = document.querySelector('#p, #m');\n    out.id = b.id;\n    out.before = b.textContent;\n    b.click();\n    for (let i = 0; i < 200 && !(window[Symbol.for('quillo')] || {}).booted; i++) await tick(30);\n    await tick(80);\n    if (b.textContent === out.before) { b.click(); await tick(80); }\n    out.after = b.textContent;\n    out.errors = window.__quilloErrors || [];\n  } catch (e) { out.exception = String(e && e.stack || e); }\n  document.body.setAttribute('data-result', JSON.stringify(out));\n})();\n").unwrap();
+
+    let mut server = support::Guard::new(
+        Command::new(env!("CARGO_BIN_EXE_quillo"))
+            .arg("run")
+            .arg(d.join("main.qwe"))
+            .args(["--port", "0"])
+            .env_remove("QUILLO_RUNTIME_COVERAGE")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let port = support::port_in_stderr(&mut server.0, "core-parts", Instant::now() + Duration::from_secs(10));
+    let get = |path: &str| {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        raw
+    };
+    let html_plain = get("/");
+    let html_money = get("/money");
+    let count_r = |html: &str| html.matches("/_quillo/r/").count();
+    assert_eq!(count_r(&html_plain), 1, "plain route loaded extra runtime part: {html_plain}");
+    assert_eq!(count_r(&html_money), 2, "money route did not split dec/money part: {html_money}");
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    for (route, expected_id, before, after) in [("/", "p", "0", "1"), ("/money", "m", "1.25", "2.00")] {
+        let profile = std::env::temp_dir().join(format!("quillo-chrome-split-{}-{}", std::process::id(), expected_id));
+        let out = Command::new("node")
+            .arg(root.join("browser/run.js"))
+            .arg(&chrome)
+            .arg(format!("http://127.0.0.1:{}{}", port, route))
+            .arg(&profile)
+            .arg("60000")
+            .arg(&probe)
+            .output()
+            .expect("node");
+        let _ = std::fs::remove_dir_all(&profile);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["exception"], Value::Null, "{v}");
+        assert_eq!(v["errors"], json!([]), "{v}");
+        assert_eq!(v["id"], expected_id, "{v}");
+        assert_eq!(v["before"], before, "{v}");
+        assert_eq!(v["after"], after, "{v}");
+    }
+}

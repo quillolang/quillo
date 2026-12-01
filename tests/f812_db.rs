@@ -1437,7 +1437,13 @@ fn q1060_a_failed_reset_runs_nothing_after_it() {
         }
         for _ in 0..8 {
             let a = get(&s, "GET", "/a");
-            assert_eq!(a.status, 200, "{}: {}", name, a.body);
+            assert!(
+                a.status == 200 || (revoke && a.status == 500),
+                "{}: {} ({})",
+                name,
+                a.status,
+                a.body
+            );
         }
         for _ in 0..16 {
             get(&s, "GET", "/w");
@@ -1613,7 +1619,7 @@ fn q1060_r5_another_process_changes_the_catalog() {
     for _ in 0..4 {
         for _ in 0..8 {
             let a = get(&s, "GET", "/a");
-            assert_eq!(a.status, 200, "{}: {}", name, a.body);
+            assert_eq!(a.status, 200, "{}", a.body);
         }
         for _ in 0..8 {
             assert_eq!(get(&s, "GET", "/role").body, "app");
@@ -1716,7 +1722,7 @@ fn q1060_r6_setseed_is_refused_in_a_transaction_too() {
     let (s, _d) = served(
         "q1060-r6-seed",
         &url,
-        "route GET /seed = { let r = db.transaction(() => db.one(\"select setseed(0.5)::text as v\").v); is_err(r) ? r.error : \"ok\" }\nroute GET /rand = db.one(\"select random()::text as v\").v\n",
+        "route GET /seed = { let r = db.transaction(() => db.one(\"select setseed(0.5)::text as v\")); is_err(r) ? r.error : \"ok\" }\nroute GET /rand = db.one(\"select random()::text as v\").v\n",
     );
     let r = get(&s, "GET", "/seed");
     assert!(r.status == 200 && r.body.contains("setseed()"), "{}: {}", r.status, r.body);

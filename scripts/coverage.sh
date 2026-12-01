@@ -25,7 +25,8 @@ mkdir -p "$OUT/records"
 eval "$(CARGO_TARGET_DIR=$T cargo llvm-cov show-env --sh --release 2>/dev/null | grep -E '^export (__CARGO|RUSTC_WRAPPER|CARGO_LLVM)')"
 export CARGO_TARGET_DIR=$T
 export LLVM_PROFILE_FILE="$T/quillo-app1-%8m%c.profraw"
-export RUSTFLAGS='-Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_cnts,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_bits,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_data,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__data,0x4000'
+export RUSTFLAGS='-Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_cnts,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_bits,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_data,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__data,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__thread_vars,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__thread_data,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__thread_ptrs,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__thread_bss,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__bss,0x4000 -Clink-arg=-Wl,-sectalign,__DATA,__common,0x4000'
+export CARGO_PROFILE_RELEASE_STRIP=none
 export QUILLO_TEST_WINDOW=1
 export QUILLO_ALLOW_DEV_SECRET=${QUILLO_ALLOW_DEV_SECRET:-1}
 cargo test --release --all-features --no-run || exit 1

@@ -179,7 +179,7 @@ fn a_program_sees_what_the_launcher_says_of_the_phone() {
         quillo::Value::Map(m) => {
             assert_eq!(m.get("os").map(|v| v.display()), Some(std::env::consts::OS.to_string()));
             assert_eq!(m.get("arch").map(|v| v.display()), Some(std::env::consts::ARCH.to_string()));
-            assert!(m.get("runtime").is_some_and(|v| v.display() == "server" || v.display() == "script"));
+            assert_eq!(m.get("runtime").map(|v| v.display()), Some("mobile".to_string()));
         }
         other => panic!("expected platform::info() map, got {}", other.display()),
     }

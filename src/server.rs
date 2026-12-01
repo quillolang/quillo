@@ -1555,6 +1555,9 @@ impl Interp {
                         }
                         if let Some((rt, _)) = self.runtime_file().filter(|_| page.split) {
                             s.push(format!("{}/_quillo/r/{}.js", self.base, rt));
+                            for p in &page.rt_parts {
+                                s.push(format!("{}/_quillo/r/{}.js", self.base, p));
+                            }
                         }
                         s.push(format!("{}/_quillo/b/{}.js", self.base, page.hash));
                         bundle_styles = page.styles;
@@ -2569,6 +2572,13 @@ impl Interp {
             };
         }
         if let Some(hash) = rest.strip_prefix("r/").and_then(|r| r.strip_suffix(".js")) {
+            if let Some(part_js) = self.runtime_part(hash) {
+                return HttpResponse {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/javascript; charset=utf-8".into()), ("cache-control".into(), "public, max-age=31536000, immutable".into())],
+                    body: part_js.as_bytes().to_vec(),
+                };
+            }
             // Or its code only a failure runs, fetched the first time a draw fails (FEEDBACK88.md,
             // Q-1380, the user's decision in the thirteenth review of slice C; branch feedback86-89).
             // One this program does not have (seventeen digits: a page from before it changed) is

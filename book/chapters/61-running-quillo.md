@@ -14,8 +14,8 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.20, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
-Features marked *(since 0.8.20)* are built and not released yet: they come in the next
+This guide is for Quillo 0.8.21, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+Features marked *(since 0.8.21)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
 https://github.com/quillolang/quillo/blob/v0.6.0/USERGUIDE.md.
@@ -159,6 +159,7 @@ Their options, given after the command as `quillo run`'s are:
 |---|---|
 | `quillo check --strict-null` | to find where a value may be null and null does not work (see [Checking](#checking)); `check` only, not `run` |
 | `quillo check --policy FILE` *(since 0.7)* | before a deploy to a server with a policy: check the program as it would run under it (see [The policy](#the-policy)) |
+| `quillo build --binary`, `-o FILE`, `--target TRIPLE`, `--data DIR`, `--max-js BYTES` *(since 0.8.21)* | prebuild client bundles (`.quillo/client/`) and Rust plugins, or pack a single self-extracting binary; refuse `--binary` client JS over `--max-js` |
 | `quillo new --minimal`, `--binary` | three files instead of the to-do app; a copy of this `quillo` in the new folder, for a machine that has none |
 | `quillo app --open PATH` | the page the window opens on (`/` by default); `app` takes `run`'s options but `--host`, `--register`, `--service`, `--port` and `--listen`: its window asks the program directly, with no socket (see [Desktop apps](#desktop-apps)); nor `--drain`: it stops with its window. It runs under the whole policy, `--policy` too, as `run` does, and a phone app under its `quillo.policy` *(since 0.8.11: neither read one, and `--policy` was taken and ignored)* |
 | `quillo serve <folder>` | `run`'s options, such as `--port` (see [Static files](#static-files)) |
@@ -171,9 +172,7 @@ Their options, given after the command as `quillo run`'s are:
 | `quillo confirm [<file.qwe>] [PATH...]` *(since 0.8.11)* | list what the program's files reach that is not confirmed yet, ask, and write `quillo.confirmed`; `PATH`s take only the files in those folders, or those files (`quillo confirm lib/`) (see [What a program reaches](#what-a-program-reaches)) |
 | `quillo confirm --yes`, `--list`, `--effects FILE...` | confirm the list without asking, once you have read it (in CI run `quillo check` instead); list everything each file reaches and write nothing; the `//! effects:` line a reading of each Rust file proposes, and where its own line leaves that out (exit 1 then) |
 
-`quillo build`, `fix` and `classes` take a program and no options (`quillo build` builds
-no Rust file that the program's `quillo.confirmed` does not have at its SHA-256, and nothing
-under a policy's `build = false`); `quillo docs --mcp` prints what an AI client is told, `server/discover` on stdio and over HTTP and `tools/list`, as JSON (a program with no tools is refused).
+`quillo build` prebuilds client JS bundles into `.quillo/client/` and Rust files into `.quillo/native/` (printing a route byte summary, enforcing `--max-js BYTES` when set, and failing `--no-build` on stale client caches), or packs everything reachable into one executable with `--binary` (`.quillo/native/`, confirmed `.qwe` files, and static assets, never `.env*` or `writes` folders); it builds no Rust file that the program's `quillo.confirmed` does not have at its SHA-256, and nothing under a policy's `build = false`. `fix` and `classes` take a program and no options; `quillo docs --mcp` prints what an AI client is told, `server/discover` on stdio and over HTTP and `tools/list`, as JSON (a program with no tools is refused).
 
 ## Settings and the environment
 
