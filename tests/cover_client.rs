@@ -27,27 +27,36 @@ fn live_s_every_is_a_positive_time_written_as_it_is() {
 #[test]
 fn an_empty_template_in_a_component_is_an_empty_string() {
     let mut it = Interp::new(".");
-    it.load_source("component C() {\n  state s = ``\n  <p>{s}</p>\n}\n", "case.qwe").unwrap();
+    it.load_source("component C() {\n  state s = ``\n  <p>{s}</p>\n}\nroute GET / = <C/>\n", "case.qwe").unwrap();
     let js = quillo::client::bundle(&it).unwrap();
-    assert!(js.contains("\"\""), "{}", js);
+    assert!(js.contains("$s[\"s\"]=\"\""), "{}", js);
+    let r = it.handle(&quillo::server::HttpRequest { method: "GET".into(), url: "/".into(), headers: vec![("Host".into(), "localhost".into())], body: Vec::new(), remote: "127.0.0.1".into() });
+    let body = String::from_utf8_lossy(&r.body);
+    assert!(body.contains("<p></p>"), "{}", body);
 }
 
-fn bundled(src: &str) -> String {
+fn bundled(src: &str) -> (Interp, String) {
     let mut it = Interp::new(".");
     it.load_source(src, "case.qwe").unwrap_or_else(|e| panic!("{}\n--- source ---\n{}", e, src));
-    quillo::client::bundle(&it).unwrap()
+    let js = quillo::client::bundle(&it).unwrap();
+    (it, js)
 }
 
 #[test]
 fn a_component_reads_the_server_s_constants_as_values() {
-    let js = bundled("let on = true\nlet none = null\ncomponent C() {\n  state n = 0\n  <p @click={() => { n += 1 }}>{on} {none}</p>\n}\n");
-    assert!(js.contains("true") && js.contains("null"), "{}", js);
+    let (mut it, js) = bundled("let on = true\nlet none = null\ncomponent C() {\n  state n = 0\n  <p @click={() => { n += 1 }}>{on} {none}</p>\n}\nroute GET / = <C/>\n");
+    assert!(js.contains("G[\"on\"]=true;") && js.contains("G[\"none\"]=null;"), "{}", js);
+    let r = it.handle(&quillo::server::HttpRequest { method: "GET".into(), url: "/".into(), headers: vec![("Host".into(), "localhost".into())], body: Vec::new(), remote: "127.0.0.1".into() });
+    let body = String::from_utf8_lossy(&r.body);
+    assert!(body.contains("<p> </p>"), "{}", body);
 }
 
 #[test]
 fn a_component_s_function_may_return_early() {
-    let js = bundled("component C() {\n  state n = 0\n  fn f() {\n    if n > 2 {\n      return\n    }\n    n += 1\n  }\n  <p @click={f}>{n}</p>\n}\n");
-    assert!(js.contains("return"), "{}", js);
+    let (mut it, js) = bundled("component C() {\n  state n = 0\n  fn f() {\n    if n > 2 {\n      return\n    }\n    n += 1\n  }\n  <p @click={f}>{n}</p>\n}\nroute GET / = <C/>\n");
+    assert!(js.contains("throw new W.Ret(null)") && js.contains("if($e instanceof W.Ret)return $e.v;"), "{}", js);
+    let r = it.handle(&quillo::server::HttpRequest { method: "GET".into(), url: "/".into(), headers: vec![("Host".into(), "localhost".into())], body: Vec::new(), remote: "127.0.0.1".into() });
+    assert_eq!(r.status, 200);
 }
 
 #[test]
@@ -57,6 +66,8 @@ fn a_handler_cannot_change_a_server_variable_but_may_read_one() {
         // The fix names a page state too (FEEDBACK68.md, Q-962: the message changed for it).
         Err("3 <C> (compiled for the browser): `m` is a server variable that the program changes; pass it as a prop or read it with a `server fn`, or, for one each page has of its own, write `state m = ...` at the top".into())
     );
-    bundled("component C() {\n  state n = 0\n  <p @click={() => { n = other + 1 }}>{n}</p>\n}\nlet other = 0\n");
-    bundled("fn helper() = http.get(\"/x\")\ncomponent C() {\n  state n = 0\n  <p @click={() => { let r = helper()\n n = 1 }}>{n}</p>\n}\n");
+    let (_, js1) = bundled("component C() {\n  state n = 0\n  <p @click={() => { n = other + 1 }}>{n}</p>\n}\nlet other = 0\n");
+    assert!(js1.contains("G[\"other\"]=0;") && js1.contains("W.add(G[\"other\"],1)"), "{}", js1);
+    let (_, js2) = bundled("fn helper() = http.get(\"/x\")\ncomponent C() {\n  state n = 0\n  <p @click={() => { let r = helper()\n n = 1 }}>{n}</p>\n}\n");
+    assert!(js2.contains("G[\"helper\"]=W.meta(async function()") && js2.contains("G[\"C\"]=W.component(\"C\"") && js2.contains("W.put($n_1,1);"), "{}", js2);
 }

@@ -16,18 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 fn chrome() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    let candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ];
-    candidates.iter().map(PathBuf::from).find(|p| p.exists())
+    support::chrome()
 }
 
 /// Node 22 or later (run.js uses its built-in WebSocket).

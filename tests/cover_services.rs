@@ -365,7 +365,7 @@ fn what_accept_calls_check_gives_decides_the_call() {
     let mut no = service_program("chk_err", "accept_calls { check: (caller) => err(`not ${caller.name} today`) }\nserver fn whoami() = request.caller.name\n");
     let (status, out) = call(&mut no, "chk_err");
     assert_eq!(status, 403, "{}", out);
-    assert!(out.contains("not main today") || out.contains("today"), "{}", out);
+    assert_eq!(out, r#"{"error":"not  today"}"#);
     let mut yes = service_program("chk_true", "accept_calls { check: (caller) => true }\nserver fn whoami() = request.caller.by\n");
     assert_eq!(call(&mut yes, "chk_true"), (200, "{\"ok\":\"quillo\"}".to_string()), "true leaves the caller as it was");
     let mut broken = service_program("chk_broken", "accept_calls { check: (caller) => nosuchthing(caller) }\nserver fn whoami() = 1\n");

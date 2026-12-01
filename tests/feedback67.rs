@@ -214,13 +214,7 @@ fn q959_a_run_without_the_check_says_what_to_do_as_it_fails() {
 }
 
 fn chrome() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    support::chrome()
 }
 
 /// One Chrome at a time, for all of a case: its page waits on the server's stage meanwhile.
@@ -3031,10 +3025,9 @@ fn b2_review2_a_page_of_no_one_drops_the_sessions_kept_pages() {
     assert_eq!(harness(port, OUT_SCRIPT), serde_json::json!({ "before": 1, "out": "not handled", "still": 1, "after": 0 }));
 }
 
-// A page's late `session` message after a sign-out: where the worker can read the cookie (Chrome's
-// Cookie Store), the cookie says the session, so Ana stays dropped and a late answer of hers is not
-// kept; without one, the page's word is taken as before. b2 met this race under load, 10 of 25 runs
-// on 0.8.9 as on this branch (a follow-up to B.2; branch feedback72-81).
+// A page's late `session` message after a sign-out: both with Cookie Store and without it
+// (via `/_quillo/sw-session`), the server cookie state says who is signed in, so Ana stays dropped
+// and a late answer of hers is not kept again (Q-1557).
 #[test]
 fn b2_a_late_session_message_after_a_sign_out_leaves_it_dropped() {
     let d = dir("late-session", SECOND);
@@ -3057,7 +3050,7 @@ console.log(JSON.stringify({{ before, after }}));
         )
     };
     assert_eq!(harness(port, &script(true)), serde_json::json!({ "before": true, "after": true }));
-    assert_eq!(harness(port, &script(false)), serde_json::json!({ "before": true, "after": false }));
+    assert_eq!(harness(port, &script(false)), serde_json::json!({ "before": true, "after": true }));
 }
 
 const OTHER_READS_SCRIPT: &str = r#"
@@ -3645,6 +3638,50 @@ fn b3_a_kept_page_whose_policy_stops_the_gate_is_not_given_back() {
     let (_s, port) = logged(&d, &["--no-check"]);
     let r = harness(port, "const b = await makeBrowser(O); await b.install(); await b.go(\"/in/ana\"); await b.go(\"/sandboxed\"); await b.go(\"/mine\"); const kept = (await b.dump()); b.online = false; console.log(JSON.stringify({ kept: Object.entries(kept).filter(([n]) => /:V:/.test(n)).map(([, v]) => v.sort()), sandboxed: (await b.go(\"/sandboxed\")).offlinePage, mine: (await b.go(\"/mine\")).h1 }));");
     assert_eq!(r, serde_json::json!({ "kept": [["/mine", "/sandboxed"]], "sandboxed": true, "mine": "ana" }));
+}
+
+// Real Chrome service-worker privacy + gate check (Q-1558): a signed-in user's cached private page
+// is served offline when `quillo_tag` matches; after clearing `quillo_tag` (another tab / sign-out),
+// Chrome's real sw-gate.js blocks the cached private page and falls back to the offline page.
+#[test]
+fn b2_real_chrome_gate_hides_signed_out_private_page() {
+    let Some(chrome) = chrome() else {
+        eprintln!("skipping: no Chrome");
+        return;
+    };
+    let _turn = chrome_turn();
+    let d = dir(
+        "sw-chrome-priv",
+        "route GET /in/:who { set_session({ user: who }); redirect(\"/\") }\n\
+         route offline GET / = <html><body><h1>Home</h1></body></html>\n\
+         route offline GET /mine = <html><body><h1>Mine {session().user ?? \"nobody\"}</h1></body></html>\n\
+         route GET /ping = \"pong\"\n",
+    );
+    let stages = support::serve(&dir("sw-stages-priv", STAGES).join("main.qwe"), &[]);
+    let (s, port) = logged(&d, &[]);
+    let script = r#"(async () => {@KIT@
+  const out = {};
+  out.controlled = await controlled();
+  await look("/in/ana");
+  await look("/mine");
+  for (let i = 0; i < 60 && !((await kept())["quillo::V:" + ((/(?:^|;\s*)quillo_tag=([^;]*)/.exec(document.cookie) || [])[1] || "")]); i++) await tick(50);
+  await stage(1);
+  out.down = await down();
+  out.signedIn = shown(await look("/mine"));
+  document.cookie = "quillo_tag=; Path=/; Secure; SameSite=Lax; Max-Age=0";
+  out.afterSignOut = await lookUntil("/mine", (d) => d.documentElement.hasAttribute("data-quillo-offline"));
+  document.body.dataset.result = JSON.stringify(out);
+})();"#.replace("@KIT@", SW_KIT);
+    let (c, url, sp) = (chrome.clone(), format!("http://127.0.0.1:{}/", port), stages.port);
+    let page = std::thread::spawn(move || in_chrome_staged(&c, &url, &script, sp));
+    stage_reached(stages.port, 1, &page);
+    drop(s);
+    let r = page.join().unwrap();
+    assert_eq!(r["controlled"], true, "{}", r);
+    assert_eq!(r["down"], true, "{}", r);
+    assert_eq!(r["signedIn"]["h1"], "Mine ana", "{}", r);
+    assert_eq!(r["afterSignOut"]["offline"], true, "{}", r);
+    assert_eq!(r["afterSignOut"]["h1"], "You are offline", "{}", r);
 }
 
 /// The worker's own `start` and `gated`, taken from the served text, run in Node on pages and

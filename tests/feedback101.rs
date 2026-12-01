@@ -22,7 +22,7 @@ fn errors_and_warnings(src: &str) -> Vec<(Severity, String)> {
 }
 
 fn node_available() -> bool {
-    Command::new("node").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    support::node_check()
 }
 
 #[test]

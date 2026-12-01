@@ -531,11 +531,24 @@ fn long_json_stringify_stops_within_max_compute() {
 route GET /ping = "pong"
 "#;
     let d = dir("compute-json", src);
-    let s = support::serve_with(&d.join("main.qwe"), &["--max-compute", "150ms"]);
+    let log = d.join("srv.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_quillo"))
+        .args(["run", "main.qwe", "--port", "0", "--max-compute", "150ms"])
+        .current_dir(&d)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(out)
+        .spawn()
+        .unwrap();
+    let port = support::port_in_log(&mut child, &log, std::time::Duration::from_secs(15));
+    let _guard = support::Guard::new(child);
     let started = std::time::Instant::now();
-    let r = support::send(s.port, "GET", "/exp", &[], "");
+    let r = support::send(port, "GET", "/exp", &[], "");
     let took = started.elapsed();
     assert_eq!(r.status, 500, "{}", r.body);
     assert!(took < std::time::Duration::from_secs(3), "took {:?}", took);
-    assert_eq!(support::send(s.port, "GET", "/ping", &[], "").body, "pong");
+    let srv_log = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(srv_log.contains("computed for longer than"), "expected compute limit error in log:\n{}", srv_log);
+    assert_eq!(support::send(port, "GET", "/ping", &[], "").body, "pong");
 }

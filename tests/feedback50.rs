@@ -274,6 +274,7 @@ fn postgres_money_reads_with_its_currency_s_decimals() {
     assert!(out.contains("[{ m: 500.00m }, { m: -1234.00m }]"), "{}", out);
     if !has_yen {
         eprintln!("skipping the yen half: no Japanese locale on this system");
+        support::require("Japanese PostgreSQL lc_monetary locale (ja_JP.UTF-8)");
         return;
     }
     let d = dir("pg-yen", &program(&yen));

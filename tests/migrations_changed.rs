@@ -8,6 +8,7 @@ use quillo::Interp;
 use std::path::{Path, PathBuf};
 
 fn program(name: &str, open: &str) -> (Interp, PathBuf) {
+    quillo::server::SHOW_ERRORS.store(true, std::sync::atomic::Ordering::Relaxed);
     let d = support::temp_dir(&format!("migrations-{}", name));
     std::fs::create_dir_all(d.join("migrations")).unwrap();
     let src = format!("db.open(\"{}\")\nroute GET /migrate = str(db.migrate(\"migrations\"))\nroute GET /rows = str(db.one(\"select count(*) as c from t\").c)\n", open);
@@ -60,6 +61,6 @@ fn mysql_warns_of_a_changed_migration_and_stops_at_a_failure() {
     write(&d, "002_bad.sql", "this is not sql");
     write(&d, "003_after.sql", "insert into t values (9);");
     let (status, text) = get(&mut it, "/migrate");
-    assert!(text.contains("002_bad.sql") || status == 500, "{}: {}", status, text);
+    assert!(status == 500 && text.contains("002_bad.sql"), "{}: {}", status, text);
     assert_eq!(get(&mut it, "/rows").1, "1");
 }

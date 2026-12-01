@@ -474,12 +474,12 @@ fn files_read_inside_another_noting_are_the_outers_too() {
     let d = folder("noting");
     let (a, b) = (d.join("a.qwe"), d.join("b.qwe"));
     std::fs::write(&a, "1").unwrap();
-    let ((inner, outer_only), all) = quillo::error::noting_reads(|| {
-        let _ = quillo::error::read_source(&a);
+    let ((outer_read, inner), all) = quillo::error::noting_reads(|| {
+        let ok = quillo::error::read_source(&a).is_ok();
         let (_, inner) = quillo::error::noting_reads(|| quillo::error::read_source(&b).is_err());
-        (inner, true)
+        (ok, inner)
     });
-    assert!(outer_only);
+    assert!(outer_read);
     assert_eq!(inner, [b.clone()]);
     assert_eq!(all, [a.clone(), b.clone()]);
     // Alone, nothing is kept after.
@@ -549,12 +549,12 @@ fn a_folder_is_named_anew_when_its_link_moves() {
 
 // ---- builtins.rs: `files`, `file` and the program's own files ----------------------------
 
-/// A file of `n` bytes of `b`, and a moment after it, so its change is no longer too near to
-/// trust a look at it (`statics::racy`).
+/// A file of `n` bytes of `b`, backdated past `statics::racy` so its look is never racy.
 fn written_a_while_ago(p: &Path, n: usize, b: u8) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, vec![b; n]).unwrap();
-    std::thread::sleep(Duration::from_millis(120));
+    let old = std::time::SystemTime::now() - Duration::from_secs(2);
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
 }
 
 // A large file `files` serves, asked for with HEAD or a conditional: judged once, and the look
@@ -603,7 +603,8 @@ fn a_large_journal_behind_a_link_is_refused_however_it_is_asked_for() {
     std::fs::rename(d.join("data/x.db-wal"), d.join("data/plain.bin")).unwrap();
     std::fs::remove_file(d.join("public/big.bin")).unwrap();
     std::os::unix::fs::symlink("../data/plain.bin", d.join("public/big.bin")).unwrap();
-    std::thread::sleep(Duration::from_millis(120));
+    let old = std::time::SystemTime::now() - Duration::from_secs(2);
+    std::fs::File::options().write(true).open(d.join("data/plain.bin")).unwrap().set_modified(old).unwrap();
     assert_eq!(ask(&mut it, "HEAD", "/s/big.bin", &[], b"").status, 200);
     let r = ask(&mut it, "GET", "/s/big.bin", &[("Range", "bytes=100-199")], b"");
     assert_eq!((r.status, r.body.len(), r.header("content-range")), (206, 100, Some("bytes 100-199/2097152")));
@@ -830,7 +831,7 @@ fn compiled_code_compares_a_float_with_an_int_on_its_right_exactly() {
 /// `body` run as a function on the server and, compiled, in Node: both answers, or None
 /// without Node.
 fn on_both(defs: &str, body: &str) -> Option<(String, String)> {
-    if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    if !support::node_check() {
         return None;
     }
     let src = format!("{}\nfn __t() {{\n{}\n}}\n", defs, body);

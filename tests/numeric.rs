@@ -263,7 +263,7 @@ fn checked_like_other_builtins() {
 // ---- the browser ------------------------------------------------------------------------------
 
 fn node_available() -> bool {
-    Command::new("node").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    support::node_check()
 }
 
 /// The server's and the browser's answers. A float that is whole shows as

@@ -207,17 +207,14 @@ fn watch_reloads_changed_files_and_keeps_the_last_good_version() {
         }
     };
 
-    std::thread::sleep(Duration::from_millis(1100));
     std::fs::write(&lib, "fn greet() = \"two\"\n").unwrap();
     wait_for("two");
     assert_ne!(get(srv.port, "/_quillo/dev").1, v1);
 
-    std::thread::sleep(Duration::from_millis(1100));
     std::fs::write(&main, "route GET / = (\n").unwrap();
     std::thread::sleep(Duration::from_millis(800));
     assert_eq!(get(srv.port, "/").1, "two");
 
-    std::thread::sleep(Duration::from_millis(1100));
     std::fs::write(&main, "route GET / = \"three\"\n").unwrap();
     wait_for("three");
 }

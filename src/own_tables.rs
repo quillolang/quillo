@@ -722,13 +722,35 @@ pub(crate) fn my_setup(p: &crate::my::Pool, q_url: &str) -> Result<Vec<String>, 
         qc.batch("create table if not exists _quillo_one (one int primary key)")?;
         qc.batch("insert ignore into _quillo_one values (1)")?;
         let views = [
-            format!("create or replace sql security definer view {}._quillo_migrations as select name from {}._quillo_migrations", pd, qd),
-            format!("create or replace sql security definer view {}._quillo_later as select l.at, l.tries from {}._quillo_later l join {}._quillo_one o on o.one = 1", pd, qd, qd),
+            ("_quillo_migrations", format!("select name from {}._quillo_migrations", qd)),
+            ("_quillo_later", format!("select l.at, l.tries from {}._quillo_later l join {}._quillo_one o on o.one = 1", qd, qd)),
         ];
-        match views.iter().try_for_each(|v| qc.batch(v)) {
+        let mut ensure_views = || -> Result<(), String> {
+            for (name, body) in &views {
+                let existing = qc.query(
+                    "select view_definition as d from information_schema.views where table_schema = ? and table_name = ?",
+                    &[Value::str(&db), Value::str(*name)],
+                    Some(1),
+                )?;
+                let target = format!("{}.{}", pd, my_ident(name));
+                if let Some(def) = existing.first().and_then(|r| match r {
+                    Value::Map(m) => m.get("d").map(|v| v.display().to_string()),
+                    _ => None,
+                }) {
+                    if def.contains(&place) {
+                        continue;
+                    }
+                    qc.batch(&format!("create or replace sql security definer view {} as {}", target, body))?;
+                } else {
+                    qc.batch(&format!("create sql security definer view {} as {}", target, body))?;
+                }
+            }
+            Ok(())
+        };
+        match ensure_views() {
             Ok(()) => said.push(format!("made the views {0}._quillo_migrations (name) and {0}._quillo_later (at, tries) for the program's own SQL", db)),
             Err(e) => said.push(format!(
-                "the views for the program's own SQL were not made ({}): as an administrator, run `grant create view, select on {}.* to {};`, then setup again",
+                "the views for the program's own SQL were not made ({}): as an administrator, run `grant create view, drop, select on {}.* to {};`, then setup again",
                 e, pd, grantee(&qu)
             )),
         }

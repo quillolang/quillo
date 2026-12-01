@@ -384,7 +384,7 @@ fn a_record_argument_whose_default_fails_is_refused() {
     // message (FEEDBACK75.md, Q-1086; branch feedback75).
     let r = call(&mut it, "f", "[{}]");
     let failed = r.headers.iter().any(|(k, v)| k == "x-quillo-answer" && v == "failed");
-    assert!(r.status == 500 && failed && (r.text().contains("internal error in `f`") || r.text().contains("division by zero")), "{} {:?}: {}", r.status, r.headers, r.text());
+    assert!(r.status == 500 && failed && r.text().contains("division by zero"), "{} {:?}: {}", r.status, r.headers, r.text());
 }
 
 #[test]

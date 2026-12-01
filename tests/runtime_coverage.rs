@@ -14,7 +14,7 @@ fn root() -> PathBuf {
 }
 
 fn node_available() -> bool {
-    Command::new("node").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    support::node_check()
 }
 
 fn rtcover(args: &[&str]) -> Output {

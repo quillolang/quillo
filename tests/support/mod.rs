@@ -36,6 +36,58 @@ pub fn free_port() -> u16 {
     }
 }
 
+/// Fails the test when `QUILLO_REQUIRE_TOOLS=1` and a prerequisite tool is missing (Q-1551).
+pub fn require(what: &str) {
+    if std::env::var_os("QUILLO_REQUIRE_TOOLS").is_some_and(|v| !v.is_empty() && v != "0") {
+        panic!("QUILLO_REQUIRE_TOOLS is set, but {} is missing or failed to start", what);
+    }
+}
+
+/// Chrome/Chromium paired with Node >= 22 (with built-in `WebSocket`), or `None` when absent.
+pub fn chrome() -> Option<PathBuf> {
+    if !node_check() {
+        return None;
+    }
+    if let Ok(p) = std::env::var("QUILLO_CHROME") {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Some(pb);
+        }
+        require("QUILLO_CHROME");
+        return None;
+    }
+    let found = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .find(|p| p.exists());
+    if found.is_none() {
+        require("Chrome or Chromium");
+    }
+    found
+}
+
+/// Whether `node` (>= 22, supporting built-in WebSocket) runs cleanly (Q-1551).
+pub fn node_check() -> bool {
+    let ok = Command::new("node")
+        .args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_or(false, |s| s.success());
+    if !ok {
+        require("Node 22+");
+    }
+    ok
+}
+
 /// A fresh folder for a test.
 pub fn temp_dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("quillo-{}-{}", name, std::process::id()));
@@ -74,7 +126,11 @@ fn pg_bin() -> Option<PathBuf> {
             }
         }
     }
-    candidates.into_iter().find(|d| d.join("initdb").exists() && d.join("pg_ctl").exists())
+    let found = candidates.into_iter().find(|d| d.join("initdb").exists() && d.join("pg_ctl").exists());
+    if found.is_none() {
+        require("PostgreSQL (initdb/pg_ctl)");
+    }
+    found
 }
 
 /// A throwaway PostgreSQL server, or None when it is not installed.
@@ -82,13 +138,19 @@ pub fn postgres(name: &str) -> Option<Pg> {
     let bin = pg_bin()?;
     let dir = std::env::temp_dir().join(format!("quillo-pg-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let out = Command::new(bin.join("initdb"))
+    let out = match Command::new(bin.join("initdb"))
         .arg("-D")
         .arg(&dir)
         .args(["-U", "quillo", "--auth=trust", "-E", "UTF8", "--no-locale"])
         .stdin(Stdio::null())
         .output()
-        .ok()?;
+    {
+        Ok(o) => o,
+        Err(e) => {
+            require(&format!("initdb ({})", e));
+            return None;
+        }
+    };
     assert!(out.status.success(), "initdb failed: {}", String::from_utf8_lossy(&out.stderr));
     let port = free_port();
     let opts = format!("-p {} -k {} -c listen_addresses=127.0.0.1 -c fsync=off -c max_connections=60", port, dir.display());
@@ -142,12 +204,24 @@ impl Drop for Maria {
     }
 }
 
-/// A throwaway MariaDB server, or None when it is not installed.
+/// A throwaway MariaDB server (with `--skip-grant-tables`), or None when it is not installed.
 pub fn mariadb(name: &str) -> Option<Maria> {
+    mariadb_inner(name, true)
+}
+
+/// A throwaway MariaDB server enforcing grants/users (`--skip-grant-tables` omitted, Q-1552a).
+pub fn mariadb_with_grants(name: &str) -> Option<Maria> {
+    mariadb_inner(name, false)
+}
+
+fn mariadb_inner(name: &str, skip_grant_tables: bool) -> Option<Maria> {
     let candidates: Vec<PathBuf> = std::env::var("QUILLO_TEST_MYSQL_BIN")
         .map(|d| vec![PathBuf::from(d)])
         .unwrap_or_else(|_| vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into(), "/usr/bin".into(), "/usr/sbin".into()]);
-    let bin = candidates.into_iter().find(|d| d.join("mariadbd").exists() && d.join("mariadb-install-db").exists())?;
+    let Some(bin) = candidates.into_iter().find(|d| d.join("mariadbd").exists() && d.join("mariadb-install-db").exists()) else {
+        require("MariaDB (mariadbd/mariadb-install-db)");
+        return None;
+    };
     let port = free_port();
     let dir = std::env::temp_dir().join(format!("quillo-my-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -159,14 +233,20 @@ pub fn mariadb(name: &str) -> Option<Maria> {
     // making says is kept for its failure (FEEDBACK56.md, found in CI; branch feedback56).
     let tmp = dir.join("tmp");
     std::fs::create_dir_all(&tmp).ok()?;
-    let installed = Command::new(bin.join("mariadb-install-db"))
+    let installed = match Command::new(bin.join("mariadb-install-db"))
         .arg("--no-defaults")
         .arg(format!("--datadir={}", dir.join("data").display()))
         .arg(format!("--tmpdir={}", tmp.display()))
         .args(["--auth-root-authentication-method=normal", "--skip-test-db"])
         .stdin(Stdio::null())
         .output()
-        .ok()?;
+    {
+        Ok(o) => o,
+        Err(e) => {
+            require(&format!("mariadb-install-db ({})", e));
+            return None;
+        }
+    };
     if !installed.status.success() {
         // What the server said as it made the tables is in the data folder's logs.
         let mut logs = String::new();
@@ -184,20 +264,25 @@ pub fn mariadb(name: &str) -> Option<Maria> {
             logs
         );
     }
-    let child = Command::new(bin.join("mariadbd"))
-        .arg("--no-defaults")
+    let mut cmd = Command::new(bin.join("mariadbd"));
+    cmd.arg("--no-defaults")
         .arg(format!("--datadir={}", dir.join("data").display()))
         .arg(format!("--port={}", port))
         .arg("--bind-address=127.0.0.1")
         .arg(format!("--socket={}", dir.join("s").display()))
         .arg(format!("--pid-file={}", dir.join("pid").display()))
         .arg(format!("--log-error={}", dir.join("err.log").display()))
-        .arg(format!("--tmpdir={}", tmp.display()))
-        .arg("--skip-grant-tables")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .arg(format!("--tmpdir={}", tmp.display()));
+    if skip_grant_tables {
+        cmd.arg("--skip-grant-tables");
+    }
+    let child = match cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            require(&format!("mariadbd ({})", e));
+            return None;
+        }
+    };
     stop_with_tests(&child);
     let s = Maria { child, dir, port };
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -511,7 +596,10 @@ pub fn port_on_stdout(child: &mut Child, what: &str, within: Duration) -> u16 {
 pub fn listener_is(port: u16, pid: u32) -> bool {
     match Command::new("lsof").args(["-nP", &format!("-iTCP:{}", port), "-sTCP:LISTEN", "-t"]).stdin(Stdio::null()).stderr(Stdio::null()).output() {
         Ok(o) => String::from_utf8_lossy(&o.stdout).split_whitespace().any(|p| p == pid.to_string()),
-        Err(_) => true,
+        Err(_) => {
+            require("lsof");
+            true
+        }
     }
 }
 
@@ -528,9 +616,62 @@ impl Answer {
     }
 }
 
-/// Sends a request; `headers` as "name: value" lines.
+/// Collapses formatting spaces in compiled JS while preserving string contents and required
+/// identifier separators (Q-1563).
+pub fn norm_js(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut space = false;
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(ch, '"' | '\'' | '`') {
+            space = false;
+            quote = Some(ch);
+            out.push(ch);
+        } else if ch.is_ascii_whitespace() {
+            space = !out.is_empty();
+        } else {
+            if space
+                && (ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+                && out.chars().last().is_some_and(|p| p.is_ascii_alphanumeric() || p == '_' || p == '$')
+            {
+                out.push(' ');
+            }
+            space = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Sends a request without asserting a valid HTTP status (`status: 0` on connect/read errors or closed socket),
+/// for readiness polls and tests intentionally exercising dropped connections.
+pub fn send_raw(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Answer {
+    send_inner(port, method, path, headers, body, false)
+}
+
+/// Sends a request; `headers` as "name: value" lines. Panics if the server drops/resets without an HTTP status (Q-1556).
 pub fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Answer {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    send_inner(port, method, path, headers, body, true)
+}
+
+fn send_inner(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str, strict: bool) -> Answer {
+    let mut s = match TcpStream::connect(("127.0.0.1", port)) {
+        Ok(s) => s,
+        Err(e) if !strict => return Answer { status: 0, headers: Vec::new(), body: e.to_string() },
+        Err(e) => panic!("support::send({} {}) connect failed: {}", method, path, e),
+    };
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     // One Host: the test's own when it gives one, as a request may have only one (FEEDBACK31.md,
     // Q-393; branch feedback27-35-fixes).
@@ -543,14 +684,25 @@ pub fn send(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body:
         head.push_str(&format!("{}: {}\r\n", k, v));
     }
     head.push_str("\r\n");
-    s.write_all(head.as_bytes()).unwrap();
-    s.write_all(body.as_bytes()).unwrap();
+    if let Err(e) = s.write_all(head.as_bytes()).and_then(|_| s.write_all(body.as_bytes())) {
+        if strict {
+            panic!("support::send({} {}) write failed: {}", method, path, e);
+        }
+        return Answer { status: 0, headers: Vec::new(), body: e.to_string() };
+    }
     let mut out = Vec::new();
-    let _ = s.read_to_end(&mut out);
+    match s.read_to_end(&mut out) {
+        Ok(_) => {}
+        Err(e) if !strict => return Answer { status: 0, headers: Vec::new(), body: e.to_string() },
+        Err(e) => panic!("support::send({} {}) read failed: {}", method, path, e),
+    }
     let out = String::from_utf8_lossy(&out).into_owned();
     let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
     let mut lines = head.lines();
     let status = lines.next().and_then(|l| l.split(' ').nth(1)).and_then(|c| c.parse().ok()).unwrap_or(0);
+    if strict && status == 0 {
+        panic!("support::send({} {}) received empty or invalid HTTP response: {:?}", method, path, out);
+    }
     let headers = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
     Answer { status, headers, body: body.to_string() }
 }

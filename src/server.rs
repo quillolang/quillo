@@ -2664,6 +2664,11 @@ impl Interp {
                 return resp;
             }
         }
+        if rest == "sw-session" {
+            if let Some(resp) = crate::pwa::session_answer(self, req) {
+                return resp;
+            }
+        }
         // A page's push subscription, for a program that uses `notification` (FEEDBACK67.md, B.3;
         // branch pwa); bound to who the request's session says.
         if rest == "push" && self.site.notification {
@@ -4129,7 +4134,7 @@ fn serve_live(shared: Arc<Shared>, req: HttpRequest, page_at: LivePlace) -> Answ
             return;
         }
         rt.spawn(async move {
-            let _place = place;
+            let place = place;
             let _page = crate::metrics::LivePage::new();
             let Ok(mut stream) = tokio::net::TcpStream::from_std(stream) else { return };
             let own = |topics| own_topics(topics, &page_at);
@@ -4152,6 +4157,7 @@ fn serve_live(shared: Arc<Shared>, req: HttpRequest, page_at: LivePlace) -> Answ
                 let mut resp = json_response(200, serde_json::from_str(&live_json(&shared, seq, &changed, false)).unwrap_or_default());
                 resp.headers.push(("cache-control".into(), "no-store".into()));
                 crate::httpd::write_response(&mut before, &resp, false, true);
+                drop(place);
                 let _ = tokio::time::timeout(Duration::from_secs(30), tokio::io::AsyncWriteExt::write_all(&mut stream, &before)).await;
                 return;
             };
@@ -5565,10 +5571,35 @@ fn carry_data(old: &Interp, new: &Interp) -> String {
     line
 }
 
-/// Each file's time, and where it leads: a link pointed elsewhere is a change (FEEDBACK31.md,
-/// Q-383; branch feedback27-35-fixes).
-fn mtimes(files: &[PathBuf]) -> Vec<(Option<std::time::SystemTime>, Option<PathBuf>)> {
-    files.iter().map(|f| (std::fs::metadata(f).and_then(|m| m.modified()).ok(), f.canonicalize().ok())).collect()
+/// Each file's stamp: modification time, byte length, content hash and canonical path so rapid
+/// sub-second saves and link updates are never missed (FEEDBACK31.md Q-383; FEEDBACK103 Q-1560).
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+    hash: u64,
+    canon: Option<PathBuf>,
+}
+
+fn stamp_of(f: &Path) -> FileStamp {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(f).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map_or(0, |m| m.len());
+    let hash = if len <= 1024 * 1024 {
+        std::fs::read(f).map_or(0, |bytes| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut h);
+            h.finish()
+        })
+    } else {
+        0
+    };
+    FileStamp { mtime, len, hash, canon: f.canonicalize().ok() }
+}
+
+fn mtimes(files: &[PathBuf]) -> Vec<FileStamp> {
+    files.iter().map(|f| stamp_of(f)).collect()
 }
 
 /// Polls the program's files and reloads it when one changes. Under
@@ -5741,13 +5772,13 @@ fn watcher_of(app: Arc<App>, others: Vec<Arc<App>>) -> impl FnOnce() + Send + 's
     move || watch(app, others, files, seen)
 }
 
-fn watch(app: Arc<App>, others: Vec<Arc<App>>, mut files: Vec<PathBuf>, mut seen: Vec<(Option<std::time::SystemTime>, Option<PathBuf>)>) {
-    let mut served: std::collections::HashMap<PathBuf, Option<std::time::SystemTime>> = Default::default();
+fn watch(app: Arc<App>, others: Vec<Arc<App>>, mut files: Vec<PathBuf>, mut seen: Vec<FileStamp>) {
+    let mut served: std::collections::HashMap<PathBuf, FileStamp> = Default::default();
     // Told of changes by the system where it can be (see `events`); else a
     // stat of each file every 50 ms, cheap for the hundreds a program has
     // (FEEDBACK15.md, Q-098 and Q-099; branches dev-maps-once, file-events).
     let mut said = false;
-    let open = |files: &[PathBuf], served: &std::collections::HashMap<PathBuf, Option<std::time::SystemTime>>, said: &mut bool| {
+    let open = |files: &[PathBuf], served: &std::collections::HashMap<PathBuf, FileStamp>, said: &mut bool| {
         let all: Vec<PathBuf> = files.iter().cloned().chain(served.keys().cloned()).collect();
         match events::Events::open(&all) {
             Ok(ev) => Some(ev),
@@ -5774,7 +5805,7 @@ fn watch(app: Arc<App>, others: Vec<Arc<App>>, mut files: Vec<PathBuf>, mut seen
             // migration that arrives as the one before it is applied) is a change still, where
             // times read after it took it for seen and it waited for another change
             // (FEEDBACK62.md, Q-919, found by CI; branch cache-and-migrate).
-            let before: std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, Option<PathBuf>)> = files.iter().cloned().zip(mtimes(&files)).collect();
+            let before: std::collections::HashMap<PathBuf, FileStamp> = files.iter().cloned().zip(mtimes(&files)).collect();
             if app.reload() {
                 for o in &others {
                     o.reload_saying(false);
@@ -5797,8 +5828,8 @@ fn watch(app: Arc<App>, others: Vec<Arc<App>>, mut files: Vec<PathBuf>, mut seen
             if files.contains(&file) {
                 continue;
             }
-            let m = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
-            match served.insert(file.clone(), m) {
+            let m = stamp_of(&file);
+            match served.insert(file.clone(), m.clone()) {
                 Some(before) if before != m => {
                     if file.extension().is_some_and(|x| x.eq_ignore_ascii_case("css")) {
                         css.push(path);

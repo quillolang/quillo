@@ -38,7 +38,13 @@ tests=$?
 # (FEEDBACK49.md, Q-607).
 rerun=0
 if [ "$tests" -ne 0 ]; then
-  awk '/^     Running /{bin=$NF; gsub(/[()]/, "", bin)} /^test .* \.\.\. FAILED$/{print bin, $2}' "$OUT/tests.log" >"$OUT/failed.txt"
+  awk '/^     Running (unittests |tests\/)/{bin=$NF; gsub(/[()]/, "", bin)} /^test .* \.\.\. FAILED$/{if (bin != "") print bin, $2}' "$OUT/tests.log" >"$OUT/failed.txt"
+  failed_count=$(awk '/^test result: / { for (i = 1; i <= NF; i++) if ($i == "failed;") sum += $(i-1) } END { print sum + 0 }' "$OUT/tests.log")
+  parsed_count=$(wc -l < "$OUT/failed.txt" | tr -d ' ')
+  if [ "$parsed_count" -eq 0 ] || [ "$parsed_count" -ne "$failed_count" ] || grep -q "process didn't exit successfully" "$OUT/tests.log"; then
+    echo "test binary crashed or unparsed/doctest failure in $OUT/tests.log (parsed $parsed_count vs failed $failed_count): no number is written"
+    exit 1
+  fi
   tests=0
   while read -r bin name; do
     case "$bin" in /*) ;; *) bin="$ROOT/$bin" ;; esac

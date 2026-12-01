@@ -1039,6 +1039,39 @@ pub fn worker_answer(it: &Interp, req: &HttpRequest) -> Option<HttpResponse> {
     Some(HttpResponse { status: if fresh { 304 } else { 200 }, headers, body: if fresh { Vec::new() } else { body } })
 }
 
+/// `GET <base>/_quillo/sw-session`: returns the caller's active `quillo_tag` ("-" when absent or
+/// the session cookie no longer opens) so service workers without `cookieStore` can verify the
+/// current session instead of trusting a stale tab's `postMessage` (Q-1557).
+#[cold]
+#[inline(never)]
+pub fn session_answer(it: &mut Interp, req: &HttpRequest) -> Option<HttpResponse> {
+    if !matches!(req.method.as_str(), "GET" | "HEAD") || crate::platform::runtime() != "server" || it.site.offline.is_none() {
+        return None;
+    }
+    let (mut session_cookie, mut had) = (false, None);
+    for (_, v) in req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
+        for (name, value) in v.split(';').filter_map(crate::server::cookie_pair) {
+            session_cookie |= crate::session::is_session_cookie(name);
+            if name == crate::session::TAG_COOKIE && had.is_none() {
+                had = Some(value.to_string());
+            }
+        }
+    }
+    let tag = if let Some(t) = had.filter(|t| !t.is_empty() && session_cookie) {
+        if crate::session::cookie_opens(it, req) == Some(false) { "-".into() } else { t }
+    } else {
+        "-".into()
+    };
+    Some(HttpResponse {
+        status: 200,
+        headers: vec![
+            ("content-type".into(), "text/plain; charset=utf-8".into()),
+            ("cache-control".into(), "no-store".into()),
+        ],
+        body: if req.method == "HEAD" { Vec::new() } else { tag.into_bytes() },
+    })
+}
+
 /// What the worker may do with an answer, once its headers are set (`mark`).
 #[derive(Default, Clone, Copy)]
 pub struct Marked {

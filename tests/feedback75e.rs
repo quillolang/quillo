@@ -151,7 +151,8 @@ fn q1080_a_recursive_record_nested_past_64_levels_is_checked_through_server_fns_
     let wrong = r#"{"name":"x","role":"owner","is_admin":true,"sub":"not a list"}"#;
     for wrappers in [31, 33, 50] {
         let r = support::send(s.port, "POST", "/teams", &[("content-type", "application/json")], &nested(wrappers, &team(0), "sub", wrong));
-        assert!(r.status == 400 || r.status == 404, "{} deep: {} {}", wrappers, r.status, r.body.chars().take(300).collect::<String>());
+        assert_eq!(r.status, 400, "{} deep: {} {}", wrappers, r.status, r.body.chars().take(300).collect::<String>());
+        assert!(r.body.contains("no route pattern matches"), "{} deep: {}", wrappers, r.body.chars().take(300).collect::<String>());
         assert!(!r.body.contains("owner"), "{} deep: {}", wrappers, r.body.chars().take(300).collect::<String>());
     }
     let right = r#"{"name":"Zoë 🚀","role":"member","is_admin":true}"#;
@@ -263,7 +264,7 @@ route POST /ab { json: Boxed } = { made: json }
     for body in [r#"{"ab":"s","cc":4,"aa":1}"#, r#"{"ab":3,"cc":"s","aa":1}"#, r#"{"ab":[1],"cc":4,"aa":1}"#, r#"{"ab":3,"cc":4,"aa":true}"#] {
         let t = Instant::now();
         let r = post(body);
-        assert!((r.status == 400 || r.status == 404) && t.elapsed() < Duration::from_secs(1), "{}: {} {:?}", body, r.status, t.elapsed());
+        assert!(r.status == 400 && r.body.contains("no route pattern matches") && t.elapsed() < Duration::from_secs(1), "{}: {} {:?}", body, r.status, t.elapsed());
     }
 }
 
@@ -340,7 +341,7 @@ route GET /prog = [kind(chain(600, { value: 0, kids: [] })), kind(chain(10, { va
     assert_eq!(r.body, r#"["node 600","not a node","not a node"]"#);
     let deep = |leaf: &str| format!("{{\"t\":{}}}", nested(33, "\"value\":1", "kids", leaf));
     let r = support::send(s.port, "POST", "/m", &[("content-type", "application/json")], &deep(r#"{"value":"x"}"#));
-    assert!(r.status == 400 || r.status == 404, "{} {}", r.status, r.body.chars().take(200).collect::<String>());
+    assert!(r.status == 400 && r.body.contains("no route pattern matches"), "{} {}", r.status, r.body.chars().take(200).collect::<String>());
     let r = support::send(s.port, "POST", "/m", &[("content-type", "application/json")], &deep(r#"{"value":7}"#));
     assert_eq!((r.status, r.body.as_str()), (200, r#"{"made":1}"#));
 }
@@ -417,7 +418,7 @@ server fn tt(t: Tt) -> int {
     let r = support::send(s.port, "POST", "/t", &[("content-type", "application/json")], r#"{"k":[{"a":2,"b":3}],"a":1}"#);
     assert_eq!(r.body, r#"{"made":{"k":[{"k":[],"a":2}],"a":1}}"#);
     let r = support::send(s.port, "POST", "/t", &[("content-type", "application/json")], &format!("{}{{\"c\":1}}{}", "{\"k\":[".repeat(30), "],\"b\":1}".repeat(30)));
-    assert!(r.status == 400 || r.status == 404, "{} {}", r.status, r.body.chars().take(200).collect::<String>());
+    assert!(r.status == 400 && r.body.contains("no route pattern matches"), "{} {}", r.status, r.body.chars().take(200).collect::<String>());
 }
 
 /// A server fn's arguments made from an RPC are not checked a second time, and nothing else is
@@ -601,7 +602,7 @@ server fn big(b: Big) -> int {
         // Made invalid: a list of a number and a string fits neither list of the union.
         let bad = body.replacen("{\"u\":[", "{\"u\":[[1,\"a\"],", 1);
         let r = post(&bad);
-        assert!(r.status == 400 || r.status == 404, "case {}: {} {}", case, r.status, bad);
+        assert!(r.status == 400 && r.body.contains("no route pattern matches"), "case {}: {} {}", case, r.status, bad);
     }
 }
 
@@ -633,7 +634,7 @@ server fn ev(e: Expr) -> int {
         let body = nested(k, "{\"n\":\"bad\"}");
         let t = Instant::now();
         let r = support::send(s.port, "POST", "/e", &[("content-type", "application/json")], &body);
-        assert!(r.status == 400 || r.status == 404, "k={}: {} {}", k, r.status, r.body.chars().take(200).collect::<String>());
+        assert!(r.status == 400 && r.body.contains("no route pattern matches"), "k={}: {} {}", k, r.status, r.body.chars().take(200).collect::<String>());
         let rpc = support::send(s.port, "POST", "/_quillo/rpc/ev", &[("content-type", "application/json")], &format!("[{}]", body));
         assert_eq!(rpc.status, 400, "k={}: {}", k, rpc.body.chars().take(200).collect::<String>());
         assert!(t.elapsed() < Duration::from_secs(1), "k={}: {:?}", k, t.elapsed());
@@ -648,7 +649,7 @@ server fn ev(e: Expr) -> int {
         assert_eq!(support::send(s.port, "POST", "/shape", &[("content-type", "application/json")], body).body, want);
     }
     let r = support::send(s.port, "POST", "/shape", &[("content-type", "application/json")], r#"{"edges":3}"#);
-    assert!(r.status == 400 || r.status == 404, "{} {}", r.status, r.body);
+    assert!(r.status == 400 && r.body.contains("no route pattern matches"), "{} {}", r.status, r.body);
 }
 
 // ---- Q-1079: service callers' tokens -----------------------------------------------------------
@@ -910,13 +911,7 @@ fn q1083_a_script_url_in_a_translations_html_form_is_blocked() {
 // ---- Chrome ------------------------------------------------------------------------------------
 
 fn chrome() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    support::chrome()
 }
 
 /// One Chrome at a time in this file.

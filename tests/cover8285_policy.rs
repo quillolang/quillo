@@ -132,7 +132,7 @@ fn sigterm(child: &Child) {
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
 }
 
-const HOME: &str = "route GET / = \"home\"\nroute GET /ip = request.ip\nroute GET /slow with time = { sleep(20000); return \"slow done\" }\n";
+const HOME: &str = "let slow_in = false\nroute GET / = \"home\"\nroute GET /ip = request.ip\nroute GET /slow_in = slow_in\nroute GET /slow with time = { slow_in = true; sleep(20000); return \"slow done\" }\n";
 
 // ---- src/policy.rs: the layers, the report and the summary --------------------------------------
 
@@ -416,14 +416,18 @@ fn the_ceilings_and_the_log_a_provider_sets_are_held() {
         let _ = s.read_to_end(&mut got);
         String::from_utf8_lossy(&got).into_owned()
     });
-    std::thread::sleep(Duration::from_millis(500));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while send(port, "GET", "/slow_in", &[], "").body != "true" {
+        assert!(Instant::now() < deadline, "slow request did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     sigterm(&g.0);
     assert_eq!(wait_exit(&mut g.0, 15), Some(0), "{}", read(&d.join("l.log")));
     let answer = slow.join().unwrap();
     assert!(!answer.contains("slow done"), "{}", answer);
     let log = read(&d.join("l.log"));
     assert!(log.contains(&format!("policy {} (max_connections 2; drain 300ms; log off)", host)), "{}", log);
-    assert!(log.contains("GET /slow still running") || log.contains("stopping with requests in progress"), "{}", log);
+    assert!(log.contains("GET /slow still running"), "{}", log);
     assert!(!log.contains("GET / -> 200"), "the log is off: {}", log);
 }
 

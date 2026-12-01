@@ -145,7 +145,7 @@ fn run(file: &Path, extra: &[&str], env: &[(&str, &str)]) -> Run {
     let mut r = Run { child, port: 0, log };
     r.port = support::port_in_log(&mut r.child, &r.log, Duration::from_secs(25));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while support::send(r.port, "GET", "/_quillo/ready", &[], "").status == 0 {
+    while support::send_raw(r.port, "GET", "/_quillo/ready", &[], "").status == 0 {
         assert!(Instant::now() < deadline, "the server does not answer");
         std::thread::sleep(Duration::from_millis(20));
     }

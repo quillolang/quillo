@@ -619,7 +619,9 @@ fn graceful_stop_handles_closed_stderr_and_lingering_pipeline() {
     s.set_read_timeout(Some(Duration::from_secs(3))).ok();
     s.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhiGET / HTTP/1.1\r\n").unwrap();
     let mut buf = [0u8; 256];
-    let _ = s.read(&mut buf);
+    let n = s.read(&mut buf).unwrap();
+    let resp = String::from_utf8_lossy(&buf[..n]);
+    assert!(resp.starts_with("HTTP/1.1 200") && resp.ends_with("ok"), "{}", resp);
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     let stop_deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {

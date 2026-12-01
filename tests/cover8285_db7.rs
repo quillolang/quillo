@@ -1381,7 +1381,7 @@ fn no_database_file_is_opened_or_made_in_the_programs_own_quillo() {
             assert!(line.ends_with(&format!("{}: {}", file, OWN_QUILLO)), "{}: {}", sql, out);
         }
     }
-    assert!(out.contains(&format!("`new_tenant`: ./.quillo/plugins.lock: {}", OWN_QUILLO)) || out.contains(&format!(".quillo/plugins.lock: {}", OWN_QUILLO)), "{}", out);
+    assert!(out.contains(&format!("`new_tenant`: ./.quillo/plugins.lock: {}", OWN_QUILLO)), "{}", out);
     let made: Vec<String> = ["", "native"].iter().flat_map(|f| std::fs::read_dir(d.join(".quillo").join(f)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned())).filter(|n| n != "native").collect();
     assert!(made.is_empty(), "{:?}", made);
     assert!(std::fs::read_dir(d.join("store/native")).unwrap().next().is_none() && !d.join("store/plugins.lock").exists());

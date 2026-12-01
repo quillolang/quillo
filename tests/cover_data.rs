@@ -725,13 +725,9 @@ fn a_query_that_fails_unexpectedly_is_an_error_value_and_the_server_goes_on() {
     let f = interval_app("interval", &pg);
     let s = serve(&f, &[]);
     let r = send(s.port, "GET", "/i", &[], "");
-    // Reading this value panics in a debug build, where overflow is checked (see the
-    // finding below), and the request hears of it; once it does not, the request gets
-    // the value. A release build gives wrong text today, and goes on all the same.
+    // Reading this value is exact in both debug and release builds, without panic or overflow.
     assert_eq!(r.status, 200, "{}", r.body);
-    if cfg!(debug_assertions) {
-        assert!(r.body.contains("the database call failed unexpectedly") || r.body.contains(LEAST_INTERVAL), "{}", r.body);
-    }
+    assert!(r.body.contains(LEAST_INTERVAL), "{}", r.body);
     assert_eq!(send(s.port, "GET", "/one", &[], "").body, "1");
 }
 

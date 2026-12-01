@@ -504,16 +504,19 @@ fn a_gzip_answer_bomb_takes_no_more_than_its_limit() {
     let pid = run.pid();
     // Released once both hold 33 MiB each, or after a while.
     let until = Instant::now() + Duration::from_secs(if cfg!(debug_assertions) { 120 } else { 30 });
-    let held = |pid| now_kb(pid).map_or(true, |kb| kb.saturating_sub(run.base.unwrap_or(0)) >= 2 * 33 * 1024);
+    let held = |pid| now_kb(pid).map_or(false, |kb| kb.saturating_sub(run.base.expect("base RSS")) >= 2 * 33 * 1024);
     while (had.load(SeqCst) < 2 || !held(pid)) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(held(pid), "server did not hold expected buffered memory (or exited early)");
     go.store(true, SeqCst);
     let out = run.wait_for("done\n", if cfg!(debug_assertions) { 300 } else { 60 }).to_string();
     assert_eq!(out.matches("the answer is longer than 64 MiB, the most that is read whole").count(), 2, "{}", out);
     // Two of 64 MiB over the process's own size, and 48 MiB for the allocator (the pieces' slack)
     // and the code first run after it was measured; each was 192 MiB at its height, 470 MB in all.
-    if let Some(kb) = run.grew_kb() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let kb = run.grew_kb().expect("live process RSS");
         assert!(kb < 2 * 64 * 1024 + 48 * 1024, "{} KB over its own {:?} KB", kb, run.base);
     }
     drop(run);
@@ -1376,7 +1379,9 @@ fn a_stack_past_its_room_is_refused_within_it() {
             assert!(first.starts_with("err(") && first.contains("the pattern is too costly for this text"), "{}", out);
             // Its 64 MiB, and 32 MiB for the allocator and the call's own; its stack alone would be
             // over 100 MB.
-            if let Some(kb) = run.grew_kb() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let kb = run.grew_kb().expect("live process RSS");
                 assert!(kb < (64 + 32) * 1024, "{} KB over its own {:?} KB", kb, run.base);
             }
         } else {
@@ -1423,7 +1428,9 @@ fn a_guarded_search_makes_no_more_than_it_may() {
         }
         // Over the process's own size (the texts read): the room, and a margin for the allocator
         // and the call's own; each was 521 MB or more at its height.
-        if let Some(kb) = run.grew_kb() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let kb = run.grew_kb().expect("live process RSS");
             let most = if args.is_empty() { 256 + 64 } else { 64 + 32 };
             assert!(kb < most * 1024, "{:?}: {} KB over its own {:?} KB", args, kb, run.base);
         }

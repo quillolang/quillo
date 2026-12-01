@@ -751,7 +751,11 @@ fn q1020_deep_markup_in_a_page_checks_on_a_small_stack() {
                 );
                 let d = diags(&src);
                 let view = "2 warning: `onclick` in view V never runs: V is placed in a page (t.qwe:3), not in a component. Make it a component, or place it inside one";
-                assert!(d.iter().any(|m| m == view) || d.iter().any(|m| m.contains("nests too deeply")), "{}: {:?}", n, d);
+                if n <= 255 {
+                    assert!(d.iter().any(|m| m == view), "{}: {:?}", n, d);
+                } else {
+                    assert!(d.iter().any(|m| m.contains("nests too deeply")), "{}: {:?}", n, d);
+                }
             }
         })
         .unwrap();
@@ -877,14 +881,7 @@ const PROBE: &str = r#"(async () => {
 "#;
 
 fn chrome() -> Option<PathBuf> {
-    let node = Command::new("node").args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"]).output().map(|o| o.status.success()).unwrap_or(false);
-    let c = std::env::var("QUILLO_CHROME").ok().map(PathBuf::from).or_else(|| {
-        ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-            .iter()
-            .map(PathBuf::from)
-            .find(|p| p.exists())
-    });
-    let c = c.filter(|_| node);
+    let c = support::chrome();
     if c.is_none() {
         eprintln!("skipping: needs Chrome and Node 22 or later");
     }

@@ -228,7 +228,7 @@ fn app_toml_env_keeps_a_tab_and_a_backslash_at_the_end() {
 fn quillo_new_says_what_stops_it() {
     let d = dir("new", &[("a-file", b"x")]);
     assert!(said(&quillo(&d, &["new", "a-file"])).contains("a-file is a file, not a folder"));
-    assert!(said(&quillo(&d, &["new", "/"])).contains("the folder needs a name") || !quillo(&d, &["new", "/"]).status.success());
+    assert!(said(&quillo(&d, &["new", "/"])).contains("the folder needs a name"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

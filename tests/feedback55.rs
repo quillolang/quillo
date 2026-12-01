@@ -70,13 +70,7 @@ fn tag_of<'a>(html: &'a str, id: &str) -> &'a str {
 }
 
 fn chrome() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    support::chrome()
 }
 
 /// `url` in headless Chrome, with `script` run in the page: what it stored in `data-result`.
@@ -1916,7 +1910,7 @@ fn tie_prone_floats() -> Vec<String> {
 // Node's String with no exponent.
 #[test]
 fn floats_are_written_as_node_writes_them() {
-    if support::node(";").map(|o| !o.status.success()).unwrap_or(true) {
+    if !support::node_check() {
         eprintln!("skipping: no node");
         return;
     }
@@ -5303,7 +5297,7 @@ fn spans(want: &str) -> String {
 }
 
 fn node_here() -> bool {
-    Command::new("node").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    support::node_check()
 }
 
 /// What `__t` in `src` gives on the server, as `repr` writes it, once the browser's runtime (in

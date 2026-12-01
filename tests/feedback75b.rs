@@ -213,10 +213,13 @@ fn raw(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8
     (status, body.to_string())
 }
 
-/// A process's resident memory, in KB, as `ps` says it.
+/// A process's resident memory, in KB, as `ps` says it; panics if the process is gone.
 fn rss_kb(pid: u32) -> u64 {
     let out = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+    let s = String::from_utf8_lossy(&out.stdout);
+    let kb: u64 = s.trim().parse().unwrap_or_else(|e| panic!("rss_kb({}) failed (process dead?): {} status={} stdout={:?}", pid, e, out.status, s));
+    assert!(kb > 0, "rss_kb({}) returned 0 KB", pid);
+    kb
 }
 
 /// The most resident memory a process had while `f` ran, past what it had before, in KB: `ps`
@@ -1416,13 +1419,7 @@ fn a_parents_policy_lets_a_mounted_pages_scripts_through() {
 }
 
 fn chrome_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    support::chrome()
 }
 
 /// `url` in headless Chrome, with `script` run in the page: what it stored in `data-result`.
@@ -1778,7 +1775,7 @@ fn a_servers_log_hides_a_password_in_the_query() {
 }
 
 fn node_available() -> bool {
-    Command::new("node").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    support::node_check()
 }
 
 /// `__t`'s value in Node, with `prelude` run first.

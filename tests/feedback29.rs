@@ -504,7 +504,7 @@ fn check_says_what_run_refuses_of_the_page() {
 
 /// `defs` and `body` on the server and, compiled, in Node: what each gives, an error's text too.
 fn both(defs: &str, body: &str) -> Option<(String, String)> {
-    if !Command::new("node").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+    if !support::node_check() {
         return None;
     }
     let src = format!("{}\nfn __t() {{\n{}\n}}\n", defs, body);
@@ -530,15 +530,15 @@ fn a_mistake_from_javascript_is_told_what_to_write() {
         }
     }
     // A miss is null, not -1, on both sides; other comparisons say what they said.
-    let (server, page) = both("", "let i = index_of([1, 2], 5)\ni < 0").unwrap_or_default();
+    let Some((server, page)) = both("", "let i = index_of([1, 2], 5)\ni < 0") else { return };
     assert!(server.contains("not -1"), "{}", server);
-    assert!(page.is_empty() || page.contains("not -1"), "{}", page);
+    assert!(page.contains("not -1"), "{}", page);
     let (server, _) = both("", "[1] < \"a\"").unwrap_or_default();
     assert!(!server.contains("not -1"), "{}", server);
     // A map's own `length` is a field like any.
-    let (server, page) = both("", "let m = { length: 3 }\nm.length").unwrap_or_default();
+    let Some((server, page)) = both("", "let m = { length: 3 }\nm.length") else { return };
     assert_eq!(server, "3");
-    assert!(page.is_empty() || page == "3", "{}", page);
+    assert_eq!(page, "3");
 }
 
 // ---- Q-345: a style with no element of its own -------------------------------------------------

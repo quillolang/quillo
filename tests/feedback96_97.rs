@@ -69,6 +69,19 @@ route GET /me = session().user ?? "none"
         ];
 
         // F96-1: missing, non-JSON, and duplicate Content-Type rejected with 415
+        {
+            use std::io::{Read, Write};
+            let mut raw = std::net::TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+            let head = format!(
+                "POST /_quillo/mcp HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/list\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                cookie, mcp_body.len(), mcp_body
+            );
+            raw.write_all(head.as_bytes()).unwrap();
+            let mut resp = String::new();
+            raw.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 415"), "missing Content-Type must return 415: {}", resp);
+        }
+
         let r_txt = send(
             s.port,
             "POST",
@@ -400,26 +413,5 @@ route GET /ok = "ok"
 }
 
 fn chrome_bin() -> Option<PathBuf> {
-    if !Command::new("node")
-        .args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|p| p.exists())
+    support::chrome()
 }

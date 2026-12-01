@@ -139,10 +139,13 @@ fn script(d: &Path, name: &str, src: &str, args: &[&str]) -> (Option<i32>, Strin
     (code, o.join().unwrap(), e.join().unwrap())
 }
 
-/// The resident memory of a process, in KB (`ps`, on macOS and Linux).
+/// The resident memory of a process, in KB (`ps`, on macOS and Linux); panics if the process is gone.
 fn rss_kb(pid: u32) -> u64 {
     let out = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+    let s = String::from_utf8_lossy(&out.stdout);
+    let kb: u64 = s.trim().parse().unwrap_or_else(|e| panic!("rss_kb({}) failed (process dead?): {} status={} stdout={:?}", pid, e, out.status, s));
+    assert!(kb > 0, "rss_kb({}) returned 0 KB", pid);
+    kb
 }
 
 /// A JSON string of `s`.

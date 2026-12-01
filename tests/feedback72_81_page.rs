@@ -9,7 +9,7 @@
 mod support;
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -145,17 +145,7 @@ impl Served {
 }
 
 fn chrome() -> Option<PathBuf> {
-    let node = Command::new("node").args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"]).output();
-    if !node.map(|o| o.status.success()).unwrap_or(false) {
-        return None;
-    }
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    support::chrome()
 }
 
 /// The page script around `body`: once the page has loaded (and, with `boot`, once the runtime has
@@ -1077,7 +1067,7 @@ fn state_inside_a_block_says_where_it_goes() {
     ];
     for (stmt, want) in cases {
         let e = refused(&format!("component S(show: bool) {{\n    {}\n    <p>hi</p>\n}}\n\nroute GET / = <html><body><S show={{true}}/></body></html>\n", stmt));
-        assert!(e.contains(&format!("main.qwe:2: error: {}", want)) || e.contains(want), "{}\n{}", want, e);
+        assert!(e.lines().any(|l| l.contains("main.qwe:2: error: ") && l.contains(want)), "{}\n{}", want, e);
         assert!(!e.contains("newer Quillo"), "{}", e);
     }
 }

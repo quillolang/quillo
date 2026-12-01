@@ -4325,11 +4325,11 @@ server fn plain_one() -> int = 1
         // -32600), a response a client may not send; each 400, with no id where none was read.
         let mut list_h = mirrored("tools/list", None);
         list_h.push(("Content-Type".into(), "application/json".into()));
-        for (body, code) in [("{", -32700), ("", -32700), ("[1]", -32600), ("\"x\"", -32600), (r#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#, -32600), (r#"{"jsonrpc":"2.0","id":7,"result":{}}"#, -32600), (r#"{"jsonrpc":"2.0","error":{"code":1,"message":"x"}}"#, -32600)] {
+        for (body, code, want_id) in [("{", -32700, json!(null)), ("", -32700, json!(null)), ("[1]", -32600, json!(null)), ("\"x\"", -32600, json!(null)), (r#"{"jsonrpc":"2.0","id":null,"method":"tools/list"}"#, -32600, json!(null)), (r#"{"jsonrpc":"2.0","id":7,"result":{}}"#, -32600, json!(7)), (r#"{"jsonrpc":"2.0","error":{"code":1,"message":"x"}}"#, -32600, json!(null))] {
             let a = post(p, &ana, &list_h, body);
             let (status, id, c, _) = said(&a);
             assert_eq!((status, c), (400, code), "{}: {}", body, a.body);
-            assert!(id.is_null() || id == json!(7), "{}: {}", body, a.body);
+            assert_eq!(id, want_id, "{}: {}", body, a.body);
         }
         // A notification is taken and not answered: 202, no body, whatever its headers.
         for headers in [list_h.clone(), Vec::new()] {
@@ -9313,7 +9313,7 @@ fn f_review_second_a_change_in_the_app_refuses_billings_question() {
                 assert_eq!(support::send(s.port, "GET", "/audits", &[], "").body, "2");
                 let by = if apart { "[billing] quillo: error in server fn `refund` (called by a service)" } else { "quillo: service billing: error in `refund`" };
                 let log = s.says("`confirm` comes after `db.exec`: ask before changing anything");
-                assert!(log.lines().any(|l| l.starts_with(by) || log.contains(by)), "{}", log);
+                assert!(log.lines().any(|l| l.starts_with(by)), "{}", log);
                 s.says("`confirm` comes after `db.exec` (in `billing.write`): ask before changing anything");
             } else {
                 let err = door.stderr();

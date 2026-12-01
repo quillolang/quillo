@@ -226,7 +226,7 @@ fn a_mark_left_open_ends_at_an_import() {
     for line in ["import lib/a.qwe use one", "client /a.js use go", "preload module \"https://a.b/c.js\" use go", "preconnect \"https://a.b/c.js\"", "import csv use parse"] {
         let src = format!("fn f() = <p>\n{}\n", line);
         let got = parsed(&src).unwrap_err();
-        assert!(got.contains("never closed") || got.contains("<p>"), "{}: {}", line, got);
+        assert!(got.contains("never closed") && got.contains("<p>"), "{}: {}", line, got);
     }
     // Plain words in markup are its text.
     assert!(parsed("fn f() = <p>\nclient of ours\nimport\n</p>\n").is_ok());

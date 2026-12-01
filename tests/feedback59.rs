@@ -329,7 +329,9 @@ fn streamed_parts_links_and_the_development_script_are_covered() {
     let (_g, port, _log) = serve_logged(&d, &[]);
     let (policy, body) = fetch(port, "/p");
     assert!(body.contains("got 42") && body.contains("swap(Object.getOwnPropertyDescriptor(Document.prototype,\"currentScript\")"), "{}", body);
-    for h in script_hashes(&body) {
+    let hashes = script_hashes(&body);
+    assert!(!hashes.is_empty(), "{}", body);
+    for h in hashes {
         assert!(policy.contains(&h), "{} not in {}: {}", h, policy, body);
     }
     assert!(!body.contains("style=\"display:contents\""), "{}", body);
@@ -339,7 +341,9 @@ fn streamed_parts_links_and_the_development_script_are_covered() {
     assert_eq!(a.status, 200, "{}", a.body);
     assert!(a.body.contains("got 42") && a.body.contains("swap(Object.getOwnPropertyDescriptor(Document.prototype,\"currentScript\")") && !a.body.contains("swap(\"0\")"), "{}", a.body);
     let policy = a.header("content-security-policy").unwrap();
-    for h in script_hashes(&a.body) {
+    let hashes = script_hashes(&a.body);
+    assert!(!hashes.is_empty(), "{}", a.body);
+    for h in hashes {
         assert!(policy.contains(&h), "{} not in {}: {}", h, policy, a.body);
     }
     drop(_g);
@@ -371,13 +375,7 @@ fn streamed_parts_links_and_the_development_script_are_covered() {
 }
 
 fn chrome() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    support::chrome()
 }
 
 fn in_chrome(chrome: &Path, url: &str, script: &str) -> serde_json::Value {

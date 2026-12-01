@@ -149,15 +149,7 @@ impl Running {
     }
 }
 
-/// `send`, again if the connection is reset: a first request after a server starts can be.
 fn answered(port: u16, method: &str, path: &str, body: &str) -> support::Answer {
-    for _ in 0..5 {
-        let a = send(port, method, path, &[], body);
-        if a.status != 0 {
-            return a;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
     send(port, method, path, &[], body)
 }
 

@@ -450,9 +450,9 @@ fn a_migration_that_arrives_during_a_reload_is_applied_after_it() {
         }
         std::fs::write(o.join("main.qwe"), TABLES.replace("app.db", "migrations/app.db") + "route POST /w { db.exec(\"insert into a values (2)\"); \"ok\" }\n").unwrap();
         assert!(until(20, || std::fs::read_to_string(&log).unwrap_or_default().contains("reloaded")), "{}", std::fs::read_to_string(&log).unwrap_or_default());
-        std::thread::sleep(Duration::from_millis(3000));
+        std::thread::sleep(Duration::from_millis(400));
         let reloads = std::fs::read_to_string(&log).unwrap().matches("reloaded").count();
-        assert!(reloads <= 2, "{} reloads: {}", reloads, std::fs::read_to_string(&log).unwrap());
+        assert_eq!(reloads, 1, "{} reloads: {}", reloads, std::fs::read_to_string(&log).unwrap());
     }
     for x in [d, o] {
         let _ = std::fs::remove_dir_all(&x);

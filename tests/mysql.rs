@@ -195,7 +195,9 @@ fn mysql() {
     );
     // MariaDB keeps JSON as text; MySQL gives it back as a value.
     let data = eval(&mut it, "db.one(\"select data from things\").data");
-    assert!(data == r#""{\"tags\":[\"x\"]}""# || data == r#"{ tags: ["x"] }"#, "{}", data);
+    let is_mariadb = eval(&mut it, r#"db.one("select version() as v").v"#).to_ascii_lowercase().contains("mariadb");
+    let want_data = if is_mariadb { r#""{\"tags\":[\"x\"]}""# } else { r#"{ tags: ["x"] }"# };
+    assert_eq!(data, want_data, "{}", data);
     // Placeholders: `?`, and `:name` with a map.
     assert_eq!(eval(&mut it, r#"db.one("select name from things where id = :id and name = :name", { id: 1, name: "Ada" }).name"#), r#""Ada""#);
     assert_eq!(eval(&mut it, r#"db.one("select ':no' as s, ? + ? as sum", 2, 3)"#), r#"{ s: ":no", sum: 5 }"#);

@@ -131,11 +131,17 @@ fn formats_as_each_locale_writes() {
 fn formats_as_intl_does() {
     const CLDR: &str = "47";
     if !node_available() {
+        if std::env::var_os("QUILLO_REQUIRE_TOOLS").is_some_and(|v| !v.is_empty() && v != "0") {
+            panic!("QUILLO_REQUIRE_TOOLS is set, but Node is missing");
+        }
         return;
     }
     let cldr = node("console.log(process.versions.cldr ?? '')");
     let cldr = String::from_utf8_lossy(&cldr.stdout).trim().to_string();
     if cldr.split('.').next() != Some(CLDR) {
+        if std::env::var_os("QUILLO_REQUIRE_TOOLS").is_some_and(|v| !v.is_empty() && v != "0") {
+            panic!("QUILLO_REQUIRE_TOOLS is set, but Node CLDR is {}, expected {}", cldr, CLDR);
+        }
         eprintln!("skipping: Node's CLDR is {}, the locale table's {}", cldr, CLDR);
         return;
     }

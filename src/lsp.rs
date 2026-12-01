@@ -1928,12 +1928,6 @@ impl Server {
     }
 }
 
-impl Default for Server {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// A private name's signature says so: `private fn page_of(...)` (branch
 /// public-private-editor).
 fn private_detail(name: &str, detail: &str) -> String {

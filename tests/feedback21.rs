@@ -43,7 +43,7 @@ fn both(body: &str) -> (String, String) {
 }
 
 fn node_available() -> bool {
-    Command::new("node").arg("--version").output().is_ok()
+    support::node_check()
 }
 
 // ---- Q-172: an element that goes nowhere ---------------------------------------------------

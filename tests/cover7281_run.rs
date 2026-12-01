@@ -170,7 +170,7 @@ fn serve(file: &Path, extra: &[&str]) -> Run {
     let mut r = Run { child, port: 0, log };
     r.port = support::port_in_log(&mut r.child, &r.log, Duration::from_secs(60));
     let deadline = Instant::now() + Duration::from_secs(60);
-    while support::send(r.port, "GET", "/_quillo/health", &[], "").status != 200 {
+    while support::send_raw(r.port, "GET", "/_quillo/health", &[], "").status != 200 {
         assert!(Instant::now() < deadline, "the server does not answer");
         std::thread::sleep(Duration::from_millis(20));
     }

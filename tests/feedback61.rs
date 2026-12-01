@@ -157,17 +157,7 @@ fn quillo() -> PathBuf {
 }
 
 fn chrome() -> Option<PathBuf> {
-    let node = Command::new("node").args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"]).output();
-    if !node.map(|o| o.status.success()).unwrap_or(false) {
-        return None;
-    }
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    support::chrome()
 }
 
 /// Fails unless `quillo check` passes the program in `dir`, under a deadline.
@@ -816,6 +806,7 @@ fn moved_rows_of_several_nodes_keep_their_scroll_and_frames() {
     let Some(rs) = in_pages("q894", MOVES, BOTH, MOVES_BODY) else { return };
     for (r, path) in rs.iter().zip(BOTH) {
         if r["moveBefore"] == false {
+            support::require("Chrome moveBefore");
             eprintln!("skipping: this Chrome has no moveBefore");
             return;
         }

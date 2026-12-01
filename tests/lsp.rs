@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 struct Client {
     child: std::process::Child,
-    out: BufReader<std::process::ChildStdout>,
+    rx: std::sync::mpsc::Receiver<Result<Value, String>>,
     next: u64,
 }
 
@@ -20,8 +20,31 @@ impl Client {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let out = BufReader::new(child.stdout.take().unwrap());
-        Client { child, out, next: 1 }
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        std::thread::spawn(move || loop {
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if out.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(v) = line.strip_prefix("Content-Length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut buf = vec![0; len];
+            if let Err(e) = out.read_exact(&mut buf) {
+                let _ = tx.send(Err(e.to_string()));
+                return;
+            }
+            let _ = tx.send(serde_json::from_slice(&buf).map_err(|e| e.to_string()));
+        });
+        Client { child, rx, next: 1 }
     }
 
     fn send(&mut self, msg: Value) {
@@ -32,21 +55,10 @@ impl Client {
     }
 
     fn recv(&mut self) -> Value {
-        let mut len = 0;
-        loop {
-            let mut line = String::new();
-            self.out.read_line(&mut line).unwrap();
-            let line = line.trim_end();
-            if line.is_empty() {
-                break;
-            }
-            if let Some(v) = line.strip_prefix("Content-Length:") {
-                len = v.trim().parse().unwrap();
-            }
-        }
-        let mut buf = vec![0; len];
-        self.out.read_exact(&mut buf).unwrap();
-        serde_json::from_slice(&buf).unwrap()
+        self.rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("quillo lsp timed out waiting for a message")
+            .expect("quillo lsp stdout read/parse failed")
     }
 
     fn notify(&mut self, method: &str, params: Value) {
@@ -781,7 +793,6 @@ fn hints_know_plugins_awkward_types_and_awkward_text() {
     let shown = h["contents"]["value"].as_str().unwrap();
     assert!(shown.contains("trim(") && shown.contains("without the whitespace at both ends"), "{}", h);
 
-    let _ = quillo::lsp::Server::default();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

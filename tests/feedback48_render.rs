@@ -204,14 +204,7 @@ fn a_pre_whose_text_starts_with_a_newline_keeps_it() {
 // ---- the page and the browser -------------------------------------------
 
 fn chrome() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
-        .filter(|_| Command::new("node").args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"]).output().is_ok_and(|o| o.status.success()))
+    support::chrome()
 }
 
 fn app() -> PathBuf {

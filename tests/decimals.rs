@@ -21,7 +21,7 @@ fn ev_err(src: &str) -> String {
 }
 
 fn node_available() -> bool {
-    Command::new("node").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    support::node_check()
 }
 
 /// `body` run on the server, as a function's body: what it gives, or

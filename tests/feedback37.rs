@@ -58,7 +58,7 @@ fn a_server_whose_stderr_has_closed_still_stops_on_a_signal() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
-            assert!(status.success() || status.code().is_some(), "{:?}", status);
+            assert!(status.success(), "{:?}", status);
             break;
         }
         assert!(Instant::now() < deadline, "Q-452: SIGTERM did not stop it");
@@ -81,7 +81,7 @@ fn rust_beside_the_program_is_a_rs_file_built_together() {
     let run = quillo(&d, &["run", "main.qwe"]);
     let (o, e) = out(&run);
     assert_eq!(o, "a 42\n", "Q-453: {}", e);
-    assert!(!e.contains("building ./a.rs\n") || e.contains("together") || !e.contains("building"), "built in one call when both were new: {}", e);
+    assert!(e.contains("together"), "built in one call when both were new: {}", e);
     let build = quillo(&d, &["build", "main.qwe"]);
     let (o, _) = out(&build);
     assert!(o.contains("liba-") && o.contains("libb-"), "{}", o);

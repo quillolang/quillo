@@ -283,6 +283,15 @@ fn q1422_q1423_bridge_message_replaces_duplicate_id_and_orders_sends_without_blo
     }
     bridge_message(&p, &serde_json::json!({ "op": "close", "id": 42 }).to_string(), to_page.clone());
     assert!(t0.elapsed() < Duration::from_millis(500));
+    let deadline = Instant::now() + WAIT;
+    let mut saw_final_close = false;
+    while !saw_final_close {
+        assert!(Instant::now() < deadline, "bridge did not deliver final close after sends");
+        let msg = rx.recv_timeout(WAIT).unwrap();
+        if msg["op"] == "closed" && msg["id"] == 42 {
+            saw_final_close = true;
+        }
+    }
 
     // Verify deliver_js helper output format stays valid.
     assert!(deliver_js("{\"op\":\"opened\",\"id\":42}").contains("quillo-wire-receive"));
@@ -292,28 +301,7 @@ fn q1422_q1423_bridge_message_replaces_duplicate_id_and_orders_sends_without_blo
 // ---- Q-1424 and Q-1425 browser tests (Chrome + rtcover) --------------------------------
 
 fn chrome() -> Option<PathBuf> {
-    if !Command::new("node")
-        .args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|p| p.exists())
+    support::chrome()
 }
 
 fn run_in_chrome(name: &str, src: &str, path: &str, script_body: &str) -> Option<serde_json::Value> {
@@ -456,9 +444,10 @@ route GET / = <html><body><BoomView/><SlotReent/></body></html>
   document.getElementById("slot-toggle").click();
   await wait(() => !document.getElementById("slot-inner"), 2000);
   await tick(80);
+  const slotAbsent = !document.getElementById("slot-inner");
   Element.prototype.setAttribute = origSetAttr;
 
-  return { afterError, afterReent, slotVal, slotTitle, firedReentrant };
+  return { afterError, afterReent, slotVal, slotTitle, firedReentrant, slotAbsent };
 "#,
     ) else {
         return;
@@ -468,6 +457,10 @@ route GET / = <html><body><BoomView/><SlotReent/></body></html>
     assert_eq!(v["firedReentrant"], true, "{}", v);
     assert_eq!(v["slotVal"], "2", "{}", v);
     assert_eq!(v["slotTitle"], "s-2", "{}", v);
+    assert_eq!(v["slotAbsent"], true, "{}", v);
+    let errs = v["errors"].as_array().unwrap();
+    assert_eq!(errs.len(), 1, "expected only Part 1's boom error: {}", v);
+    assert!(errs[0].as_str().unwrap_or("").contains("boom in effect"), "{}", v);
 }
 
 #[test]
@@ -577,4 +570,5 @@ route GET /tall = <html><head><title>Tall</title></head><body><nav><a id="to-hom
     // Clamped scrollTo settles after ~15 frames instead of spinning for 2000ms.
     assert!(v["callsAfter800ms"].as_u64().unwrap() <= 35, "{}", v);
     assert_eq!(v["callsAfter800ms"], v["callsAfter1500ms"], "navScrollBack kept spinning past 800ms: {}", v);
+    assert_eq!(v["errors"], serde_json::json!([]), "unexpected browser errors: {}", v);
 }

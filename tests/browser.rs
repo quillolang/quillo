@@ -9,18 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn chrome() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    let candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ];
-    candidates.iter().map(PathBuf::from).find(|p| p.exists())
+    support::chrome()
 }
 
 /// Serves `tests/browser/<app>`, loads it in headless Chrome (driven by
@@ -1335,7 +1324,10 @@ fn media_plays(args: &[&str], via: &str) {
         ff = ffmpeg_rtp(video, audio, 300);
         ff.is_some()
     });
-    let Some(mut ff) = ff else { return };
+    let Some(mut ff) = ff else {
+        support::require("ffmpeg with libx264 and libopus");
+        return;
+    };
     let _ = ff.kill();
     let _ = ff.wait();
     let Some(r) = r else { return };

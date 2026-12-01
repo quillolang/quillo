@@ -8,7 +8,7 @@ use quillo::Interp;
 use std::process::Command;
 
 fn node_available() -> bool {
-    Command::new("node").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    support::node_check()
 }
 
 /// Runs `body` as the body of a function on the server and in Node.

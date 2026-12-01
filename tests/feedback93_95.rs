@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use support::{free_port, send, serve_with, temp_dir};
+use support::{send, serve_with, temp_dir};
 
 fn make_cert(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let ca_key = dir.join("ca.key");
@@ -265,10 +265,8 @@ fn f94_security_hardening_and_f95_sqlite_isolation() {
         &main,
         r#"
 route POST /up ? { to: str } {
-    for f in request.files() {
-        let _ = save_upload(f, to)
-    }
-    "saved"
+    let r = save_upload(request.files.f, to)
+    is_err(r) ? respond(403, r.error) : "saved"
 }
 route GET /rid = request.id
 server fn ping() = "pong"
@@ -310,26 +308,44 @@ print("TLS_CHECKS_OK")
     assert!(out.status.success() && stdout.contains("TLS_CHECKS_OK"), "stdout={}\nstderr={}", stdout, stderr);
 
     // F94-1: cert.pem, quillo.policy, and app.toml writes refused even when policy/app.toml don't exist
-    let port_file = free_port();
-    let s_plain = serve_with(&main, &["--tls-cert", cert.to_str().unwrap(), "--tls-key", key.to_str().unwrap()]);
-    let _ = port_file;
+    let orig_srv = std::fs::read(&cert).unwrap();
+    let up_log = d.join("up.log");
+    let up_err = std::fs::File::create(&up_log).unwrap();
+    let mut up_child = Command::new(env!("CARGO_BIN_EXE_quillo"))
+        .args(["run", "--no-wt", "--port", "0", "--tls-cert", cert.to_str().unwrap(), "--tls-key", key.to_str().unwrap()])
+        .arg(&main)
+        .current_dir(&d)
+        .env("QUILLO_SECRET", "test-secret-key-for-feedback93-test")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(up_err)
+        .spawn()
+        .expect("start quillo");
+    let up_port = support::port_in_log(&mut up_child, &up_log, std::time::Duration::from_secs(15));
+    let _up_guard = support::Guard::new(up_child);
+    let boundary = "----q94";
+    let body = format!(
+        "--{b}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\nbad\r\n--{b}--\r\n",
+        b = boundary
+    );
+    let ctype = format!("multipart/form-data; boundary={}", boundary);
     for target in ["srv.pem", "quillo.policy", "app.toml"] {
-        let boundary = "----q94";
-        let body = format!(
-            "--{b}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\nbad\r\n--{b}--\r\n",
-            b = boundary
-        );
-        let ctype = format!("multipart/form-data; boundary={}", boundary);
-        let r = send(s_plain.port, "POST", &format!("/up?to={}", target), &[("content-type", &ctype)], &body);
-        assert_eq!(r.status, 500, "overwrite of {} must fail", target);
+        let r = send(up_port, "POST", &format!("/up?to={}", target), &[("content-type", &ctype)], &body);
+        assert_eq!(r.status, 403, "overwrite of {} must be refused: {}", target, r.body);
+        assert!(r.body.contains("save_upload"), "{}: {}", target, r.body);
     }
+    assert_eq!(std::fs::read(&cert).unwrap(), orig_srv);
     assert!(!d.join("quillo.policy").exists() && !d.join("app.toml").exists());
+    // Control: a normal path succeeds.
+    let ok_up = send(up_port, "POST", "/up?to=ok.txt", &[("content-type", &ctype)], &body);
+    assert_eq!((ok_up.status, ok_up.body.as_str()), (200, "saved"));
+    assert_eq!(std::fs::read_to_string(d.join("ok.txt")).unwrap(), "bad");
 
     // F94-4: WebSocket unmasked frame gets close frame 1002 + EOF
-    let mut ws = TcpStream::connect(("127.0.0.1", s_plain.port)).unwrap();
+    let mut ws = TcpStream::connect(("127.0.0.1", up_port)).unwrap();
     let hs = format!(
         "GET /_quillo/live HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-        s_plain.port
+        up_port
     );
     ws.write_all(hs.as_bytes()).unwrap();
     let mut buf = [0u8; 512];
@@ -403,28 +419,7 @@ route GET /fast = "ok"
 }
 
 fn chrome_bin() -> Option<PathBuf> {
-    if !Command::new("node")
-        .args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .find(|p| p.exists())
+    support::chrome()
 }
 
 #[test]

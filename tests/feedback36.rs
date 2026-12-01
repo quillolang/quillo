@@ -470,7 +470,7 @@ print(error(http.get("https://127.0.0.1:1/", {}, { ca: "system", timeout: 2 })))
         ), ("empty.pem", b"")],
     );
     let out = stdout(&quillo(&d, &["run", "main.qwe"]));
-    assert!(out.contains("ca ./nope.pem: I/O error") || out.contains("ca ./nope.pem"), "{}", out);
+    assert!(out.contains("ca ./nope.pem: I/O error"), "{}", out);
     assert!(out.contains("no certificate in it"), "{}", out);
     assert!(out.contains("cert ./c.pem"), "{}", out);
     let bad = dir("tls-bad", &[("a.qwe", b"http.get(\"https://x/\", {}, { cert: \"c.pem\" })\n"), ("b.qwe", b"http.get(\"https://x/\", {}, { ca: 3 })\n")]);

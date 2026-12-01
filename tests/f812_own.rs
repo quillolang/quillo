@@ -409,7 +409,7 @@ fn a_tenants_own_tables_are_in_a_schema_of_quillos() {
 /// (the user's decision of 2026-11-26; branch feedback86-89).
 #[test]
 fn on_mariadb_too() {
-    let Some(m) = support::mariadb("f812own") else {
+    let Some(m) = support::mariadb_with_grants("f812own") else {
         eprintln!("skipping: no MariaDB");
         return;
     };
@@ -423,11 +423,6 @@ fn on_mariadb_too() {
          create user 'q'@'%' identified by 'q'; create database shop_quillo; grant all on shop_quillo.* to 'q'@'%' with grant option; \
          grant create view, select on shop.* to 'q'@'%'",
     );
-    // The tests' MariaDB runs with `--skip-grant-tables`, where no privilege holds anything.
-    if !ok && said.contains("skip-grant-tables") {
-        eprintln!("skipping: this MariaDB holds no privileges (--skip-grant-tables)");
-        return;
-    }
     assert!(ok, "{}", said);
     let (app, q) = (root.replace("root@", "app:app@"), root.replace("root@", "q:q@"));
     let main = format!(
@@ -438,7 +433,7 @@ fn on_mariadb_too() {
     checked(&d, "main.qwe");
     checked(&d, "setup.qwe");
     let (ok, said) = quillo(&d, &["run", "setup.qwe"], &[]);
-    assert!(ok && said.contains("made the database shop_quillo"), "{}", said);
+    assert!(ok && said.contains("made the database shop_quillo") && said.contains("made the views"), "{}", said);
     let s = support::serve(&d.join("main.qwe"), &[]);
     let a = pay(s.port, "/pay", "m1");
     assert_eq!(a.body, r#"{"paid":1}"#);

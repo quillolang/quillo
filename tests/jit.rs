@@ -184,6 +184,8 @@ fn overflow() {
 }
 "#;
     same(defs, &[("collatz(27)", "111"), ("isqrt(99)", "9"), ("first_over(1000.0)", "18"), ("first_over(1e300)", "-1")]);
+    #[cfg(feature = "jit")]
+    assert!(quillo::jit::compiled() > 0, "while-loop functions were not JIT-compiled");
     let got = run(defs, &["overflow()", "overflow()"]);
     assert!(got.iter().all(|g| g.contains("ERROR") && g.contains("overflow")), "{:?}", got);
 }

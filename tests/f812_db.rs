@@ -1054,7 +1054,9 @@ fn probe(name: &str, setup: &str, poke: &str) {
     if setup.starts_with("create extension") {
         let out = Command::new(pg.bin.join("psql")).args([url.as_str(), "-q", "-c", setup.split(';').next().unwrap_or("")]).output().unwrap();
         if !out.status.success() {
-            eprintln!("skipping {}: {}", name, String::from_utf8_lossy(&out.stderr));
+            let err = String::from_utf8_lossy(&out.stderr);
+            eprintln!("skipping {}: {}", name, err);
+            support::require(&format!("PostgreSQL {}: {}", name, err.trim()));
             return;
         }
     }
@@ -1216,7 +1218,8 @@ fn bypass(name: &str, setup: &str) {
     rechecked(&pg, 0);
     for _ in 0..4 {
         for _ in 0..8 {
-            get(&s, "GET", "/a");
+            let a = get(&s, "GET", "/a");
+            assert_eq!(a.status, 200, "{}: {}", name, a.body);
         }
         for _ in 0..8 {
             assert_eq!(get(&s, "GET", "/role").body, "app", "{}: a role was left", name);
@@ -1433,7 +1436,8 @@ fn q1060_a_failed_reset_runs_nothing_after_it() {
             psql(&pg, &url, "revoke execute on function pg_catalog.pg_advisory_unlock_all() from public");
         }
         for _ in 0..8 {
-            get(&s, "GET", "/a");
+            let a = get(&s, "GET", "/a");
+            assert_eq!(a.status, 200, "{}: {}", name, a.body);
         }
         for _ in 0..16 {
             get(&s, "GET", "/w");
@@ -1608,7 +1612,8 @@ fn q1060_r5_another_process_changes_the_catalog() {
     }
     for _ in 0..4 {
         for _ in 0..8 {
-            get(&s, "GET", "/a");
+            let a = get(&s, "GET", "/a");
+            assert_eq!(a.status, 200, "{}: {}", name, a.body);
         }
         for _ in 0..8 {
             assert_eq!(get(&s, "GET", "/role").body, "app");
@@ -1708,9 +1713,16 @@ fn q1060_r6_setseed_is_refused_in_a_transaction_too() {
         return;
     };
     let url = pg.database("f812_r6_seed");
-    let (s, _d) = served("q1060-r6-seed", &url, "route GET /seed = db.transaction(() => db.one(\"select setseed(0.5)::text as v\").v)\n");
+    let (s, _d) = served(
+        "q1060-r6-seed",
+        &url,
+        "route GET /seed = { let r = db.transaction(() => db.one(\"select setseed(0.5)::text as v\").v); is_err(r) ? r.error : \"ok\" }\nroute GET /rand = db.one(\"select random()::text as v\").v\n",
+    );
     let r = get(&s, "GET", "/seed");
-    assert_ne!(r.status, 200, "{}", r.body);
+    assert!(r.status == 200 && r.body.contains("setseed()"), "{}: {}", r.status, r.body);
+    let r1 = get(&s, "GET", "/rand").body;
+    let r2 = get(&s, "GET", "/rand").body;
+    assert_ne!(r1, r2, "random() was seeded");
 }
 
 /// A built-in on the safe list a superuser replaced in place with PL/pgSQL (its oid kept) is no

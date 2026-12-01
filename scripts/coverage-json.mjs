@@ -36,13 +36,9 @@ for (const m of log.matchAll(/^test result: \w+\. (\d+) passed; (\d+) failed/gm)
   passed += Number(m[1]);
   failed += Number(m[2]);
 }
-// coverage.sh runs each failed test again by itself, its profile kept with the others; a
-// number is written only when every one then passes (Q-607), and says how many it took.
+// coverage.sh runs each failed test again by itself, its profile kept with the others; keep
+// the first run's passed/failed counts honest while recording how many passed on rerun (Q-1550).
 const rerun = Number(process.env.COVERAGE_RERUN || 0);
-if (rerun) {
-  passed += rerun;
-  failed -= rerun;
-}
 
 // A copy made by `git archive` has no .git: COVERAGE_COMMIT and COVERAGE_BRANCH name what it is.
 const inGit = !process.env.COVERAGE_COMMIT;

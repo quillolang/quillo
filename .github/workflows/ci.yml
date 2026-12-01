@@ -13,11 +13,11 @@ jobs:
           # origin/main, to find the lines of runtime.js a change touches.
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      # 24: its CLDR (47) is the one money's locale table was made from, which
+      # 24.11.0: its CLDR (47) is the one money's locale table was made from, which
       # tests/money.rs compares with Intl.
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: "24.11.0"
       # The build and the test binaries take most of the runner's disk, and once took it all
       # ("No space left on device", 2026-11-09): what this job never uses goes first.
       - name: Room on the disk
@@ -27,9 +27,10 @@ jobs:
           df -h /
       # tests/postgres.rs and tests/mysql.rs start servers of their own from these
       # binaries, and skip without them.
-      - name: PostgreSQL and MariaDB for the tests
+      - name: PostgreSQL, MariaDB, ffmpeg and locales for the tests
         run: |
-          sudo apt-get update && sudo apt-get install -y postgresql mariadb-server && sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+          sudo apt-get update && sudo apt-get install -y postgresql postgresql-plperl mariadb-server ffmpeg locales && sudo apt-get clean && sudo rm -rf /var/lib/apt/lists/*
+          sudo locale-gen ja_JP.UTF-8
           echo "QUILLO_TEST_PG_BIN=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/mariadb"
           ln -s "$(command -v mariadbd || echo /usr/sbin/mariadbd)" "$(command -v mariadb-install-db)" "$RUNNER_TEMP/mariadb/"
@@ -40,14 +41,30 @@ jobs:
         run: sh scripts/doctor.sh --build && rm -rf target/release/deps target/release/build target/release/incremental target/release/.fingerprint
       # The tests, measuring what of src/client/runtime.js they run: below 99.50%
       # of its lines, or a line changed since main that no test runs, fails.
-      # QUILLO_REQUIRE_MCP_SDK: the tests that drive the MCP door with MCP's own
-      # TypeScript client (and the schema validator), from npm, fail here rather
-      # than skip, so a skip is never taken for a pass.
+      # QUILLO_REQUIRE_MCP_SDK & QUILLO_REQUIRE_TOOLS: fail rather than silently skip
+      # when Chrome, Node, PostgreSQL, MariaDB, ffmpeg, locales, or MCP SDK are missing (Q-1551).
       - name: Tests (the browser tests use the runner's Chrome), and runtime.js's coverage
-        run: BASE=origin/main sh scripts/runtime-coverage.sh
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$base" ]; then
+            before="${{ github.event.before }}"
+            if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ]; then
+              base="$before"
+            else
+              base="origin/main"
+            fi
+          fi
+          BASE="$base" sh scripts/runtime-coverage.sh
         env:
           QUILLO_REQUIRE_MCP_SDK: "1"
+          QUILLO_REQUIRE_TOOLS: "1"
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      - name: Release-mode strict checks (Q-1552)
+        run: |
+          QUILLO_TEST_BIN="$PWD/target/release/quillo" \
+            cargo test --release --test feedback52_jit --test feedback75c --test cover089_re
+        env:
+          QUILLO_REQUIRE_TOOLS: "1"
       - name: Check the sample app and the test programs
         run: for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; done
 

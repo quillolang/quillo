@@ -164,7 +164,7 @@ fn quillo_check_holds_code_to_the_fields() {
 // ---- the browser ------------------------------------------------------------------------------
 
 fn node_available() -> bool {
-    Command::new("node").arg("--version").output().map(|o| o.status.success()).unwrap_or(false)
+    support::node_check()
 }
 
 fn both(body: &str) -> (String, String) {

@@ -542,17 +542,7 @@ route GET / = <html><body><P/></body></html>
 // ---- both renderers --------------------------------------------------------------------------
 
 fn chrome() -> Option<PathBuf> {
-    let node = Command::new("node").args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"]).output();
-    if !node.map(|o| o.status.success()).unwrap_or(false) {
-        return None;
-    }
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists())
+    support::chrome()
 }
 
 /// The page script around `body`, run once the runtime has started, with `$` and `tick`; what it

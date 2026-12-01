@@ -11,7 +11,7 @@ use std::process::Command;
 use quillo::Interp;
 
 fn node_available() -> bool {
-    let ok = Command::new("node").arg("--version").output().map(|o| o.status.success()).unwrap_or(false);
+    let ok = support::node_check();
     if !ok {
         eprintln!("skipping: needs Node");
     }

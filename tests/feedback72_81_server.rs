@@ -143,7 +143,7 @@ fn run(file: &Path, extra: &[&str], env: &[(&str, &str)]) -> Run {
     let mut r = Run { child, port: 0, log };
     r.port = support::port_in_log(&mut r.child, &r.log, Duration::from_secs(30));
     let deadline = Instant::now() + Duration::from_secs(15);
-    while support::send(r.port, "GET", "/_quillo/health", &[], "").status != 200 {
+    while support::send_raw(r.port, "GET", "/_quillo/health", &[], "").status != 200 {
         assert!(Instant::now() < deadline, "the server does not answer");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1073,19 +1073,7 @@ const PROBE: &str = r##"(async () => {
 "##;
 
 fn chrome() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("QUILLO_CHROME") {
-        return Some(PathBuf::from(p));
-    }
-    let candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ];
-    let node = Command::new("node").args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"]).output().map(|o| o.status.success()).unwrap_or(false);
-    let c = candidates.iter().map(PathBuf::from).find(|p| p.exists()).filter(|_| node);
+    let c = support::chrome();
     if c.is_none() {
         eprintln!("skipping: needs Chrome and Node 22 or later");
     }

@@ -175,7 +175,14 @@ fn a_program_sees_what_the_launcher_says_of_the_phone() {
     assert_eq!(p["arch"], std::env::consts::ARCH);
     #[cfg(target_os = "macos")]
     assert!(p["os_version"].is_string(), "a null from the launcher hides nothing: {}", p);
-    assert!(matches!(quillo::platform::info(), quillo::Value::Map(_)));
+    match quillo::platform::info() {
+        quillo::Value::Map(m) => {
+            assert_eq!(m.get("os").map(|v| v.display()), Some(std::env::consts::OS.to_string()));
+            assert_eq!(m.get("arch").map(|v| v.display()), Some(std::env::consts::ARCH.to_string()));
+            assert!(m.get("runtime").is_some_and(|v| v.display() == "server" || v.display() == "script"));
+        }
+        other => panic!("expected platform::info() map, got {}", other.display()),
+    }
 }
 
 #[test]
