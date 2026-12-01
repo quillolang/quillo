@@ -2054,10 +2054,10 @@ fn apply_runtime_min(rt: &mut Runtime, min: &'static str) {
         let rest = &min[*pos..];
         if let Some(nl) = rest.find('\n') {
             *pos += nl + 1;
-            Some(&rest[..nl])
+            Some(rest[..nl].trim_end_matches('\r'))
         } else {
             *pos = min.len();
-            Some(rest)
+            Some(rest.trim_end_matches('\r'))
         }
     };
     while let Some(line) = take_line(&mut pos) {
@@ -2068,6 +2068,9 @@ fn apply_runtime_min(rt: &mut Runtime, min: &'static str) {
             let len: usize = rest.parse().expect("preamble len in runtime.min.js");
             rt.min_preamble = &min[pos..pos + len];
             pos += len;
+            if min.as_bytes().get(pos) == Some(&b'\r') {
+                pos += 1;
+            }
             if min.as_bytes().get(pos) == Some(&b'\n') {
                 pos += 1;
             }
@@ -2078,6 +2081,9 @@ fn apply_runtime_min(rt: &mut Runtime, min: &'static str) {
             assert_eq!(idx, seen_units, "runtime.min.js order mismatch");
             rt.min_units[idx] = &min[pos..pos + len];
             pos += len;
+            if min.as_bytes().get(pos) == Some(&b'\r') {
+                pos += 1;
+            }
             if min.as_bytes().get(pos) == Some(&b'\n') {
                 pos += 1;
             }

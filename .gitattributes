@@ -1,3 +1,5 @@
 # `git archive` writes the commit into COMMIT, which build.rs reads when there is no
 # git (FEEDBACK31.md, Q-389; branch feedback27-35-fixes).
 COMMIT export-subst
+src/client/runtime.min.js text eol=lf
+src/client/runtime.graph text eol=lf
