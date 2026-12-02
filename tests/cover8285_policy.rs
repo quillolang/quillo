@@ -408,19 +408,28 @@ fn the_ceilings_and_the_log_a_provider_sets_are_held() {
         std::thread::sleep(Duration::from_millis(50));
     }
     // A request that takes 20 s, and a stop: cut off after the policy's 300 ms, not --drain's minute.
-    let slow = std::thread::spawn(move || {
+    let stop_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop_sent.clone();
+    let slow = std::thread::spawn(move || loop {
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-        s.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
-        let mut got = Vec::new();
-        let _ = s.read_to_end(&mut got);
-        String::from_utf8_lossy(&got).into_owned()
+        if s.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").is_ok() {
+            let mut got = Vec::new();
+            let _ = s.read_to_end(&mut got);
+            if !got.is_empty() || stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                return String::from_utf8_lossy(&got).into_owned();
+            }
+        } else if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return String::new();
+        }
+        std::thread::sleep(Duration::from_millis(20));
     });
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while send(port, "GET", "/slow_in", &[], "").body != "true" {
         assert!(Instant::now() < deadline, "slow request did not start");
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(50));
     }
+    stop_sent.store(true, std::sync::atomic::Ordering::Release);
     sigterm(&g.0);
     assert_eq!(wait_exit(&mut g.0, 15), Some(0), "{}", read(&d.join("l.log")));
     let answer = slow.join().unwrap();

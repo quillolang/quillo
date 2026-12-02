@@ -4943,8 +4943,9 @@ fn mcp minting() -> str with time = mcp_token()
             if let Some(line) = text.lines().find(|l| l.starts_with("quillo: MCP door for AI clients at ")) {
                 let url = line.split(" at ").nth(1).unwrap().split(',').next().unwrap().to_string();
                 let token = line.split("Bearer ").nth(1).unwrap().split(' ').next().unwrap().to_string();
-                assert!(text.contains(&format!("claude mcp add --transport http main {} --header \"Authorization: Bearer {}\"", url, token)), "{}", text);
-                return (url, token);
+                if text.contains(&format!("claude mcp add --transport http main {} --header \"Authorization: Bearer {}\"", url, token)) {
+                    return (url, token);
+                }
             }
             assert!(Instant::now() < deadline, "no token said: {}", text);
             std::thread::sleep(Duration::from_millis(20));
