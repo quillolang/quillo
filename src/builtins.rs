@@ -72,6 +72,9 @@ pub fn install(env: &Env) {
         ("err", err),
         ("is_err", is_err),
         ("unwrap", unwrap),
+        ("assert", assert_cond),
+        ("assert_eq", assert_eq),
+        ("assert_ne", assert_ne),
         ("raw", raw),
         ("escape", escape_fn),
         ("url_encode", url_encode),
@@ -316,7 +319,10 @@ fn program_args(_: &mut Interp, _: Vec<Value>, _: u32) -> R {
 // (FEEDBACK29.md, Q-357; branch feedback29-fixes). Not while the program serves, where the
 // input is the terminal's and a request is not the one to end the process.
 
-fn for_scripts(name: &str, line: u32) -> Result<(), Ctrl> {
+fn for_scripts(it: &Interp, name: &str, line: u32) -> Result<(), Ctrl> {
+    if it.test_mode {
+        return fail(line, format!("`{}` is for a script, not a `test fn`", name));
+    }
     if crate::value::serving() {
         return fail(line, format!("`{}` is for a script: a program that serves reads requests, and stops when it is told to", name));
     }
@@ -324,9 +330,9 @@ fn for_scripts(name: &str, line: u32) -> Result<(), Ctrl> {
 }
 
 /// `stdin()`: all that is piped in, as text; "" for nothing.
-fn stdin_text(_: &mut Interp, _: Vec<Value>, line: u32) -> R {
+fn stdin_text(it: &mut Interp, _: Vec<Value>, line: u32) -> R {
     use std::io::Read;
-    for_scripts("stdin", line)?;
+    for_scripts(it, "stdin", line)?;
     let mut b = Vec::new();
     Ok(match std::io::stdin().lock().read_to_end(&mut b) {
         Ok(_) => Value::str(String::from_utf8_lossy(&b)),
@@ -335,9 +341,9 @@ fn stdin_text(_: &mut Interp, _: Vec<Value>, line: u32) -> R {
 }
 
 /// `read_line()`: the next line in, without its line break; null at the end.
-fn read_line(_: &mut Interp, _: Vec<Value>, line: u32) -> R {
+fn read_line(it: &mut Interp, _: Vec<Value>, line: u32) -> R {
     use std::io::BufRead;
-    for_scripts("read_line", line)?;
+    for_scripts(it, "read_line", line)?;
     let mut s = String::new();
     Ok(match std::io::stdin().lock().read_line(&mut s) {
         Ok(0) => Value::Nil,
@@ -355,9 +361,9 @@ fn read_line(_: &mut Interp, _: Vec<Value>, line: u32) -> R {
 }
 
 /// `exit(n)`: ends the script with status `n`, 0 to 255, once what it printed is out.
-fn exit_with(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
+fn exit_with(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     use std::io::Write;
-    for_scripts("exit", line)?;
+    for_scripts(it, "exit", line)?;
     let n = match args.first() {
         None => 0,
         Some(Value::Int(n)) if (0..=255).contains(n) => *n as i32,
@@ -1319,6 +1325,70 @@ fn unwrap(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
         Value::Err(e, _, _) => fail(line, format!("unwrap of an error: {}", e.display_held().map_err(|o| o.at(line))?)),
         v => Ok(v),
     }
+}
+
+fn assert_msg(v: Option<&Value>, line: u32) -> Result<Option<String>, Ctrl> {
+    match v {
+        None | Some(Value::Nil) => Ok(None),
+        Some(other) => {
+            let s = other.display_held().map_err(|o| o.at(line))?;
+            Ok((!s.is_empty()).then_some(s))
+        }
+    }
+}
+
+/// `assert(cond, message = null)`: null when truthy, else a marked error value.
+fn assert_cond(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    let cond = arg(&args, 0);
+    if matches!(&cond, Value::Err(..)) {
+        let text = match assert_msg(args.get(1), line)? {
+            Some(m) => format!("{}: got error", m),
+            None => "assertion failed: got error".to_string(),
+        };
+        return Ok(Value::own_err(Value::str(text)));
+    }
+    if cond.truthy() {
+        return Ok(Value::Nil);
+    }
+    let text = assert_msg(args.get(1), line)?.unwrap_or_else(|| "assertion failed".to_string());
+    Ok(Value::own_err(Value::str(text)))
+}
+
+fn assert_repr(v: &Value, line: u32) -> Result<String, Ctrl> {
+    match v {
+        Value::List(_) | Value::Map(_) | Value::Err(..) => v.display_held().map_err(|o| o.at(line)),
+        _ => Ok(v.repr()),
+    }
+}
+
+/// `assert_eq(got, want, message = null)`: null when `got == want`, else a marked error value.
+fn assert_eq(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    let got = arg(&args, 0);
+    let want = arg(&args, 1);
+    if crate::value::equal(&got, &want) {
+        return Ok(Value::Nil);
+    }
+    let detail = format!("expected {}, got {}", assert_repr(&want, line)?, assert_repr(&got, line)?);
+    let text = match assert_msg(args.get(2), line)? {
+        Some(m) => format!("{}: {}", m, detail),
+        None => detail,
+    };
+    Ok(Value::own_err(Value::str(text)))
+}
+
+/// `assert_ne(got, want, message = null)`: null when `got != want`, else a marked error value.
+fn assert_ne(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    let got = arg(&args, 0);
+    let want = arg(&args, 1);
+    if !crate::value::equal(&got, &want) {
+        return Ok(Value::Nil);
+    }
+    let detail = format!("expected values to differ, both were {}", assert_repr(&got, line)?);
+    let text = match assert_msg(args.get(2), line)? {
+        Some(m) => format!("{}: {}", m, detail),
+        None => detail,
+    };
+    Ok(Value::own_err(Value::str(text)))
 }
 
 // ---- web ---------------------------------------------------------------

@@ -891,7 +891,7 @@ fn make_as(it: &mut Interp, name: &str, f: &str, args: Vec<Value>, tenant: Optio
         // The copies that joined first, in turn, as the guide says: a copy is added to take the
         // load off the app, so while one answers the app runs none itself, and it runs a call
         // when no copy answers it (FEEDBACK32.md, Q-399; branch feedback27-35-fixes).
-        if joined.is_empty() {
+        if joined.is_empty() || it.test_mode {
             return local(it, name, f, args, tenant, rid, id, link, line);
         }
         return match remote_hop(it, &joined, name, f, args.clone(), tenant.clone(), rid.clone(), id.clone(), root.clone(), None, sent, false) {
@@ -902,6 +902,9 @@ fn make_as(it: &mut Interp, name: &str, f: &str, args: Vec<Value>, tenant: Optio
             Outcome::Missed(_) => local(it, name, f, args, tenant, rid, id, link, line),
             ran => ran,
         };
+    }
+    if it.test_mode {
+        return Outcome::Missed(format!("cannot call remote service `{}` in `quillo test` (network is disabled by default)", name));
     }
     // The addresses the app was given and the copies that joined, all taken in turn.
     let mut urls = configured;
@@ -2137,6 +2140,9 @@ pub(crate) struct ToolHop {
 /// after it (security review). `sent`: some try of it was sent.
 #[allow(clippy::too_many_arguments)]
 fn remote_hop(it: &mut Interp, urls: &[String], name: &str, f: &str, args: Vec<Value>, tenant: Option<Arc<str>>, rid: Option<Arc<str>>, call: String, root: Option<Arc<str>>, tool: Option<&ToolHop>, sent: &mut bool, probe: bool) -> Outcome {
+    if it.test_mode {
+        return Outcome::Refused(0, format!("`{}.{}`: remote service calls are disabled in `quillo test`", name, f));
+    }
     let carried = it.asking.as_ref().map(|a| a.for_service(name));
     let mut back = None;
     let out = remote_tries(it, urls, name, f, args, tenant, rid, call, root, tool, carried.as_ref(), &mut back, sent, probe);
@@ -4032,6 +4038,8 @@ pub fn declare(it: &mut Interp, name: &str, prefix: Option<&str>, file: &str, op
                 // Not served under another name (FEEDBACK55.md, Q-701; branch feedback55).
                 crate::builtins::protect_settings(&dir, None);
                 let mut sub = Interp::with_shared(dir, it.shared.clone());
+                sub.test_mode = it.test_mode;
+                sub.allowed = it.allowed;
                 sub.services = it.services.clone();
                 sub.is_service = true;
                 sub.env_file = std::sync::Arc::new(own);

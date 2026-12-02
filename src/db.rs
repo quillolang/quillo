@@ -3612,6 +3612,18 @@ fn open_backend(it: &mut Interp, target: &str) -> Result<Arc<Backend>, String> {
 /// `open_backend`; with `make` false, a Postgres schema (`?schema=`) must
 /// exist already; with `tenant` (and `make`), MySQL's database is made when not there.
 fn open_backend_as(it: &mut Interp, target: &str, make: bool, tenant: bool) -> Result<Arc<Backend>, String> {
+    if it.test_mode {
+        if is_server_url(target) {
+            return Err("tests cannot connect to a live database by default (postgres/mysql disabled in `quillo test`)".into());
+        }
+        if target != ":memory:" {
+            let full = if Path::new(target).is_absolute() { Path::new(target).to_path_buf() } else { it.base_dir.join(target) };
+            if let Some(why) = crate::builtins::quillo_refused(it, &full) {
+                return Err(why);
+            }
+        }
+        return connect(":memory:").map(|c| Arc::new(Backend::Sqlite(Mutex::new(c)))).map_err(|e| e.to_string());
+    }
     if is_mysql_url(target) {
         #[cfg(feature = "mysql")]
         {
@@ -3780,7 +3792,7 @@ fn backend(it: &mut Interp) -> Result<Arc<Backend>, String> {
         }
         return backend_in(it, slot);
     }
-    let target = std::env::var("QUILLO_DB").unwrap_or_else(|_| ":memory:".into());
+    let target = if it.test_mode { ":memory:".into() } else { std::env::var("QUILLO_DB").unwrap_or_else(|_| ":memory:".into()) };
     if target.contains("{tenant}") {
         tenant_template(&it.base_dir, &target);
         let t = Arc::new(TenantDbs::new(Target::Text(target)));
@@ -3841,22 +3853,26 @@ fn tenant_backend(it: &mut Interp, dbs: &Arc<TenantDbs>) -> Result<Arc<Backend>,
     crate::confirm::db_ok(dbs.held, &it.base_dir, &target).map_err(|e| format!("tenant {}: {}", name, e))?;
     if !is_server_url(&target) && target != ":memory:" {
         let full = if Path::new(&target).is_absolute() { Path::new(&target).to_path_buf() } else { it.base_dir.join(&target) };
-        note_tenant_path(&full, &name);
+        if !it.test_mode {
+            note_tenant_path(&full, &name);
+        }
         // Never a file of the program's own `.quillo`, judged before its folder is made
         // (`new_tenant`'s too).
         if let Some(why) = crate::builtins::quillo_refused(it, &full).or_else(|| made_refused(&full)) {
             return Err(format!("tenant {}: {}", name, why));
         }
-        if !make && !full.exists() {
-            return Err(no_such(it));
+        if !it.test_mode {
+            if !make && !full.exists() {
+                return Err(no_such(it));
+            }
+            if let Some(dir) = full.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            // Judged again where it now really is, its folder made, before the file is: what the
+            // system takes from a folder made since is that folder's (FEEDBACK83.md, Q-1300, found in
+            // review of the coverage fixes; branch feedback82-85).
+            crate::confirm::db_ok(dbs.held, &it.base_dir, &target).map_err(|e| format!("tenant {}: {}", name, e))?;
         }
-        if let Some(dir) = full.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Judged again where it now really is, its folder made, before the file is: what the
-        // system takes from a folder made since is that folder's (FEEDBACK83.md, Q-1300, found in
-        // review of the coverage fixes; branch feedback82-85).
-        crate::confirm::db_ok(dbs.held, &it.base_dir, &target).map_err(|e| format!("tenant {}: {}", name, e))?;
     }
     // A server that is down stays an error; only a schema or a database that is not there
     // means no such tenant.
@@ -4898,7 +4914,9 @@ fn tenants(it: &mut Interp, _: Vec<Value>, line: u32) -> R {
 /// tenant (a `{tenant}` template, or a function), or one opened now.
 /// `open_backend`, held first to what the code `held` (`confirm::held_id`) was confirmed for.
 fn open_held(it: &mut Interp, target: &str, held: u32) -> Result<Arc<Backend>, String> {
-    crate::confirm::db_ok(held, &it.base_dir, target)?;
+    if !it.test_mode {
+        crate::confirm::db_ok(held, &it.base_dir, target)?;
+    }
     open_backend(it, target)
 }
 
@@ -4948,6 +4966,12 @@ fn slot_for(it: &mut Interp, args: &[Value], f: &str, line: u32) -> Result<Resul
         return Ok(Ok(DbSlot::One(b)));
     }
     match args.first() {
+        Some(Value::Str(t) | Value::Css(t)) if it.test_mode && t.contains("{tenant}") => {
+            if is_server_url(t) {
+                return Ok(Err("tests cannot connect to a live database by default (postgres/mysql disabled in `quillo test`)".into()));
+            }
+            Ok(open_held(it, ":memory:", held).map(DbSlot::One))
+        }
         Some(Value::Str(t) | Value::Css(t)) if t.contains("{tenant}") => {
             tenant_template(&it.base_dir, t);
             Ok(Ok(DbSlot::PerTenant(Arc::new(TenantDbs { held, ..TenantDbs::new(Target::Text(t.to_string())) }))))
@@ -4989,11 +5013,13 @@ fn open(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                 // At once: a transaction rolled back does not undo the switch.
                 it.shared.publish(&topics);
             }
-            if let Some(Value::Str(t) | Value::Css(t)) = args.first() {
-                if !is_server_url(t) && &**t != ":memory:" && !t.contains("{tenant}") {
-                    let full = if Path::new(&**t).is_absolute() { Path::new(&**t).to_path_buf() } else { it.base_dir.join(&**t) };
-                    let full = std::fs::canonicalize(&full).unwrap_or(full);
-                    *OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(full.display().to_string());
+            if !it.test_mode {
+                if let Some(Value::Str(t) | Value::Css(t)) = args.first() {
+                    if !is_server_url(t) && &**t != ":memory:" && !t.contains("{tenant}") {
+                        let full = if Path::new(&**t).is_absolute() { Path::new(&**t).to_path_buf() } else { it.base_dir.join(&**t) };
+                        let full = std::fs::canonicalize(&full).unwrap_or(full);
+                        *OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(full.display().to_string());
+                    }
                 }
             }
             Ok(Value::Nil)

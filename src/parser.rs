@@ -1284,13 +1284,21 @@ impl Parser {
                     let saved = self.save();
                     self.next()?;
                     let what = match self.peek()? {
-                        Tok::Ident(w) if self.line()? == line && ["fn", "view", "component", "let", "server", "type"].contains(&w.as_str()) => Some(w),
+                        Tok::Ident(w) if self.line()? == line && ["fn", "view", "component", "let", "server", "type", "test"].contains(&w.as_str()) => Some(w),
                         _ => None,
                     };
                     if let Some(what) = what {
                         if !top {
                             return Err(QuilloError::new(format!("`{}` is written at the top level of a file, before what it names", k), line));
                         }
+                        if what == "test" {
+                            let test_saved = self.save();
+                            self.next()?;
+                            if self.eat_kw("fn")? {
+                                return Err(QuilloError::new(format!("a `test fn` cannot be `{}`: tests run only under `quillo test`", k), line));
+                            }
+                            self.restore(test_saved);
+                        } else {
                         if private && what == "server" {
                             return Err(QuilloError::new("a `server fn` cannot be private: it is an address on the server that anyone can call; keep the work in a private `fn` it calls", line));
                         }
@@ -1317,6 +1325,7 @@ impl Parser {
                             }
                         }
                         return Ok(stmt);
+                        }
                     }
                     self.restore(saved);
                 }
@@ -1394,6 +1403,42 @@ impl Parser {
                             let note = Expr::Call(Box::new(Expr::Ident("__callers".into(), line)), vec![Expr::Lit(Lit::Str(def.name.as_str().into())), list], line);
                             self.more.push(Stmt::Expr(note));
                         }
+                        return Ok(Stmt::Fn(Arc::new(def)));
+                    }
+                    self.restore(saved);
+                }
+                // `test fn name() { ... }` or `test fn "description" () { ... }`:
+                // a test case; otherwise `test` is an ordinary name (FEEDBACK106, Q-1570).
+                "test" => {
+                    let saved = self.save();
+                    self.next()?;
+                    if self.line()? == line && self.at_kw("server")? {
+                        let s2 = self.save();
+                        self.next()?;
+                        if self.line()? == line && self.eat_kw("fn")? {
+                            return Err(QuilloError::new("a `test fn` cannot be a `server fn`: tests call `server fn`s directly", line));
+                        }
+                        self.restore(s2);
+                    }
+                    if self.line()? == line && self.eat_kw("fn")? {
+                        if !top {
+                            return Err(QuilloError::new("`test fn` must be declared at the top level of a file", line));
+                        }
+                        if self.mcp_tag()? {
+                            return Err(QuilloError::new("a `test fn` is not an MCP tool: `fn mcp` is for tools, `test fn` runs only under `quillo test`", line));
+                        }
+                        let name = if matches!(self.peek()?, Tok::Str(_)) {
+                            let Tok::Str(parts) = self.next()?.tok else { unreachable!() };
+                            match lit_string(parts) {
+                                Some(n) if !n.trim().is_empty() => n,
+                                Some(_) => return Err(QuilloError::new("a `test fn` name cannot be empty", line)),
+                                None => return Err(QuilloError::new("a test's name is plain text: write `test fn \"...\" ()`", line)),
+                            }
+                        } else {
+                            self.expect_ident("a test name after `test fn`")?
+                        };
+                        let mut def = self.parse_fn_rest(name, line)?;
+                        def.test = true;
                         return Ok(Stmt::Fn(Arc::new(def)));
                     }
                     self.restore(saved);
@@ -1884,7 +1929,7 @@ impl Parser {
         name_unmarked_styles(&mut body, ours);
         // Its `///` comment (FEEDBACK56.md, Q-854; branch feedback56).
         let doc = self.lx.doc_above(line);
-        Ok(FnDef { name, params, ret, err, effects, server: false, mcp: false, component: false, body, line, nesting, file: self.file.clone(), doc, hot: Default::default(), request_use: Default::default(), runs_by_itself: Default::default(), run: 0 })
+        Ok(FnDef { name, params, ret, err, effects, server: false, mcp: false, component: false, test: false, body, line, nesting, file: self.file.clone(), doc, hot: Default::default(), request_use: Default::default(), runs_by_itself: Default::default(), run: 0 })
     }
 
     /// `style <css>` at a file's top level: the CSS of the components the file declares, and no
@@ -1916,7 +1961,7 @@ impl Parser {
             args[1] = Expr::Lit(Lit::Nil);
         }
         let body = Expr::Block(vec![Stmt::Expr(Expr::Call(Box::new(Expr::Ident("__style".into(), line)), args, line))]);
-        Ok(Stmt::Fn(Arc::new(FnDef { name, params: Vec::new(), ret: None, err: None, effects: None, server: false, mcp: false, component: false, body, line, nesting: 1, file: self.file.clone(), doc: None, hot: Default::default(), request_use: Default::default(), runs_by_itself: Default::default(), run: 0 })))
+        Ok(Stmt::Fn(Arc::new(FnDef { name, params: Vec::new(), ret: None, err: None, effects: None, server: false, mcp: false, component: false, test: false, body, line, nesting: 1, file: self.file.clone(), doc: None, hot: Default::default(), request_use: Default::default(), runs_by_itself: Default::default(), run: 0 })))
     }
 
     /// `style <css>` in a component's or view's body: the call of `__style`,
@@ -2008,7 +2053,7 @@ impl Parser {
         let (mut body, nesting) = body?;
         name_unmarked_styles(&mut body, ours);
         let doc = self.lx.doc_above(line);
-        let def = FnDef { name, params, ret: None, err: None, effects: None, server: false, mcp, component: true, body, line, nesting, file: self.file.clone(), doc, hot: Default::default(), request_use: Default::default(), runs_by_itself: Default::default(), run: 0 };
+        let def = FnDef { name, params, ret: None, err: None, effects: None, server: false, mcp, component: true, test: false, body, line, nesting, file: self.file.clone(), doc, hot: Default::default(), request_use: Default::default(), runs_by_itself: Default::default(), run: 0 };
         key_not_a_param(&def)?;
         Ok(def)
     }
@@ -5197,6 +5242,7 @@ fn arrow(params: Vec<Param>, ret: Option<Ty>, (body, nesting): (Expr, u32), line
         server: false,
         mcp: false,
         component: false,
+        test: false,
         line,
         body,
         nesting,

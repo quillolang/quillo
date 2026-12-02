@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.8.23 (2026-12-02)
+
+In-language testing story (`FEEDBACK106`, `Q-1570`–`Q-1575`): `test fn` declarations, assertion builtins returning marked error values, production exclusion, and isolated `quillo test` execution.
+
+### Added
+
+- **`test fn` Syntax & Checker Rules (`FEEDBACK106`, `Q-1570`, `Q-1573`, `src/ast.rs`, `src/lexer.rs`, `src/parser.rs`, `src/check.rs`, `src/modules.rs`, `src/privacy.rs`, `src/lsp.rs`)**:
+  - Added top-level `test fn name() { ... }` and quoted `test fn "description" () { ... }` declarations while preserving `@` decorator refusal (with a hint toward `test fn`) and keeping `test` usable as an ordinary identifier.
+  - Added `SymbolKind::TestFn` and `Analysis::tests`, rejected parameters or `private`/`public`/`mcp`/`server` modifiers on `test fn`, caught duplicate test names per file, and prevented non-test code from calling a `test fn` directly.
+  - Excluded `test fn` declarations from production globals, routes, `server_fns`, client JS bundles, MCP tools, `quillo.confirmed` scans, and `--binary` dynamic read scans (`src/interp.rs`, `src/client.rs`, `src/confirm.rs`, `src/binary.rs`).
+- **Assertion Builtins (`FEEDBACK106`, `Q-1572`, `src/builtins.rs`, `src/builtin_docs.rs`, `src/viewcache.rs`)**:
+  - Added `assert(cond, message = null)`, `assert_eq(got, want, message = null)`, and `assert_ne(got, want, message = null)` returning `null` when satisfied or a marked error value (`Value::own_err`) on failure.
+- **`quillo test` Runner & Sandbox (`FEEDBACK106`, `Q-1571`, `Q-1574`, `src/testing.rs`, `src/db.rs`, `src/service.rs`, `src/main.rs`)**:
+  - Added `quillo test [<file.qwe|folder>] [--filter PATTERN] [--policy FILE]` to type-check and discover `test fn` cases across program files, `use`d modules, and `tests/*.qwe` (making `main.qwe`'s public names visible without boilerplate `use`), running each test in a fresh isolated `Interp::new_for_test` sandbox.
+  - Allowed pure logic, `server fn`s, local in-process services, and isolated in-memory SQLite (redirecting local file SQLite targets to `:memory:` per test) while blocking live DB connections (`postgres://`, `mysql://`), outbound network (`http.*`, `net`, remote services), and script-only `stdin`/`read_line`/`exit`.
+
 ## 0.8.22 (2026-12-02)
 
 Supply-chain, developer-door, and `js(...)` security hardening (`FEEDBACK104`, `Q-1564`–`Q-1569`), plus test-writing guidelines (`FEEDBACK105`).

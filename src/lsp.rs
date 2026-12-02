@@ -570,7 +570,7 @@ fn find_class(line: &str, class: &str) -> Option<(usize, usize)> {
 
 fn symbol_kind(k: SymbolKind) -> u32 {
     match k {
-        SymbolKind::Function | SymbolKind::ServerFn => 12,
+        SymbolKind::Function | SymbolKind::ServerFn | SymbolKind::TestFn => 12,
         SymbolKind::View | SymbolKind::Component => 5,
         SymbolKind::Variable => 13,
         SymbolKind::Route => 6,
@@ -1720,7 +1720,7 @@ impl Server {
             if s.file != file && only_as.contains(s.name.as_str()) {
                 continue;
             }
-            if s.kind != SymbolKind::Route && seen.insert(s.name.clone()) {
+            if !matches!(s.kind, SymbolKind::Route | SymbolKind::TestFn) && seen.insert(s.name.clone()) {
                 let kind = match s.kind {
                     SymbolKind::Variable => 6,
                     SymbolKind::View | SymbolKind::Component => 7,
@@ -2141,6 +2141,7 @@ fn keyword_doc(w: &str) -> Option<String> {
         "route" => "`route METHOD /path/:param ? { query } { request pattern } = expr`\n\nDeclares an HTTP route. Routes are tried in order; the first whose method, path and patterns match handles the request.",
         "component" => "`component Name(props) { state count = 0 ... <html/> }`\n\nA view that also runs in the browser: rendered on the server, then interactive. Assigning to its state re-renders it. Handlers: `onclick={() => { count += 1 }}`.",
         "server" => "`server fn name(params) = ...`\n\nA function the browser can call. Component code awaits it automatically.",
+        "test" => "`test fn name() { ... }` or `test fn \"description\" () { ... }`\n\nDeclares a test case run by `quillo test` in an isolated sandbox (in-memory SQLite; no live database or network). Never served or included in production runs or builds.",
         "view" => "`view Name(params, children) = <html/>`\n\nA function returning HTML, used as `<Name .../>`.",
         "reply" => "`reply status [body]`\n\nEnds the current request immediately with that response, from anywhere.",
         "with" => "`fn f() with db, http = ...`, `route GET /x with db = ...`, `routes /admin with db { ... }`\n\nDeclares the effects a function, a route or a group's routes may use: db, http, net, fs, env, time, random. Nothing called inside may do more.",

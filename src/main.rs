@@ -38,6 +38,11 @@ usage:
   quillo check <file.qwe>           check a program without running it, and
                [--strict-null]      warn where a value may be null and null
                                     does not work
+  quillo test [<file.qwe|dir>]      discover and run `test fn` cases in isolated
+              [--filter PATTERN]    sandboxes (in-memory SQLite, no network)
+              [--policy FILE]
+  quillo test [<path>] [options]    run `test fn` tests in the program and its
+               [--filter PATTERN]   `tests/` folder in isolated sandboxes
   quillo fix <file.qwe>             write the `import`s a program's files need
   quillo docs <file.qwe>            the program's API as OpenAPI 3: its routes,
               [--mcp]               and its server fns' contracts; --mcp: what an
@@ -489,6 +494,7 @@ fn real_main(args: Vec<String>) -> i32 {
         // What the policy in force says, and where each value came from (FEEDBACK82.md, Q-1286;
         // branch feedback82-85).
         Some("policy") => policy_command(&args[2..]),
+        Some("test") => quillo::testing::run(&args[2..]),
         Some("check") => {
             // `--policy FILE`: what the program would be refused under it, said before a deploy
             // (FEEDBACK41.md, Q-478; branch feedback40-43).
@@ -929,7 +935,7 @@ fn docs(args: &[String]) -> i32 {
 /// The commands, for the nearest to a misspelt one (FEEDBACK31.md, Q-389; `serve`, `classes` and
 /// `fcgi` too: FEEDBACK55.md, Q-852; branch feedback55; `mcp`: FEEDBACK56.md, C.1; branch
 /// feedback56).
-const COMMANDS: &[&str] = &["run", "check", "docs", "build", "fix", "install", "add", "remove", "pack", "repl", "lsp", "dap", "app", "new", "serve", "classes", "fcgi", "mcp", "policy", "confirm", "version", "help"];
+const COMMANDS: &[&str] = &["run", "check", "test", "docs", "build", "fix", "install", "add", "remove", "pack", "repl", "lsp", "dap", "app", "new", "serve", "classes", "fcgi", "mcp", "policy", "confirm", "version", "help"];
 
 /// The options of `quillo policy`.
 const POLICY_OPTIONS: &[&str] = &["--policy"];
@@ -1218,6 +1224,7 @@ fn help_asked(args: &[String]) -> Option<&'static str> {
         "pack" => quillo::packages::PACK_USAGE,
         "new" => quillo::new::USAGE,
         "confirm" => quillo::confirm::USAGE,
+        "test" => quillo::testing::USAGE,
         _ => USAGE,
     })
 }
@@ -2801,12 +2808,15 @@ fn check(file: &str, opts: quillo::check::Options) -> i32 {
     let files = analysis.symbols.iter().map(|s| s.file.as_str()).chain([file]).collect::<std::collections::HashSet<_>>().len();
     // "1 route", not "1 routes" (FEEDBACK45.md, Q-528; branch feedback40-43).
     let some = |n: usize, what: &str| format!("{} {}{}", n, what, if n == 1 { "" } else { "s" });
+    let tests = count(SymbolKind::TestFn);
     println!(
-        "{}: ok ({}, {}, {}{}){}",
+        "{}: ok ({}, {}, {}{}{}{}){}",
         file,
         some(count(SymbolKind::Route), "route"),
         some(count(SymbolKind::Function) + count(SymbolKind::ServerFn) + count(SymbolKind::View), "function"),
         some(count(SymbolKind::Component), "component"),
+        if tests > 0 { format!(", {}", some(tests, "test")) } else { String::new() },
+        String::new(),
         if files > 1 { format!(", in {} files", files) } else { String::new() },
         plural_warnings(warnings)
     );

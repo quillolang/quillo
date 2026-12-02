@@ -2295,6 +2295,9 @@ const BUILTINS: &[(&str, &str, &str)] = &[
     ("err", "any=", "error(any)"),
     ("is_err", "any", "bool"),
     ("unwrap", "any", "any"),
+    ("assert", "any, any=", "null | error(str)"),
+    ("assert_eq", "any, any, any=", "null | error(str)"),
+    ("assert_ne", "any, any, any=", "null | error(str)"),
     ("raw", "any", "html"),
     ("escape", "any", "str"),
     ("url_encode", "any", "str"),
@@ -2892,12 +2895,16 @@ pub fn def_text(d: &FnDef) -> String {
 /// (`Checker::def_text_written`; FEEDBACK45.md, Q-523, found in review; branch feedback86-89).
 fn def_text_with(d: &FnDef, name: &dyn Fn(&Param) -> String) -> String {
     // A tool says so, in the editor's hover and outline (FEEDBACK56.md, Q-853; branch feedback56).
-    let kw = match (d.component, d.server, d.mcp) {
-        (true, ..) => "component",
-        (_, true, true) => "server fn mcp",
-        (_, true, false) => "server fn",
-        (_, false, true) => "fn mcp",
-        _ => "fn",
+    let kw = if d.test {
+        "test fn"
+    } else {
+        match (d.component, d.server, d.mcp) {
+            (true, ..) => "component",
+            (_, true, true) => "server fn mcp",
+            (_, true, false) => "server fn",
+            (_, false, true) => "fn mcp",
+            _ => "fn",
+        }
     };
     let ps: Vec<String> = d
         .params
@@ -2913,7 +2920,12 @@ fn def_text_with(d: &FnDef, name: &dyn Fn(&Param) -> String) -> String {
             s
         })
         .collect();
-    let mut s = format!("{} {}({})", kw, d.name, ps.join(", "));
+    let shown_name = if d.test && !d.name.is_empty() && !d.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        format!("{:?}", d.name)
+    } else {
+        d.name.clone()
+    };
+    let mut s = format!("{} {}({})", kw, shown_name, ps.join(", "));
     if let Some(r) = &d.ret {
         s.push_str(&format!(" -> {}", r.text()));
     }
@@ -2988,8 +3000,17 @@ pub enum SymbolKind {
     ServerFn,
     View,
     Component,
+    TestFn,
     Variable,
     Route,
+}
+
+/// A declared `test fn` discovered during static analysis (`FEEDBACK106`).
+#[derive(Clone, Debug)]
+pub struct TestCase {
+    pub name: String,
+    pub file: String,
+    pub line: u32,
 }
 
 /// A top-level definition.
@@ -3094,6 +3115,8 @@ pub struct Analysis {
     /// `diagnostics` too) and what to do, which a held start refuses (`untaken_at_load`;
     /// FEEDBACK83.md, Q-1300, found by the coverage tests of 0038a97; branch feedback82-85).
     pub unread: Vec<(Diagnostic, String)>,
+    /// Declared `test fn` cases in discovery order.
+    pub tests: Vec<TestCase>,
 }
 
 /// A service's tools, offered by the program checked (`Analysis::service_tools`).
@@ -3367,6 +3390,76 @@ pub fn check_file_with(path: &Path, overrides: HashMap<PathBuf, String>) -> Anal
     check_file_opts(path, overrides, Options::default())
 }
 
+// Optional `(target_test_key, main_file_path, relative_use_path)` injected for a `tests/*.qwe`
+// file so tests see `main.qwe`'s public names cleanly without manual `use ../main.qwe` boilerplate.
+thread_local! {
+    static TEST_PRELUDE: std::cell::RefCell<Option<(PathBuf, PathBuf, String)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn apply_test_prelude(stmts: &mut Vec<Stmt>, file: &Path, src_dir: &Path) {
+    TEST_PRELUDE.with(|cell| {
+        let Some((target_key, main_path, rel)) = cell.borrow().clone() else { return };
+        let file_key = crate::modules::key(file);
+        if file_key != target_key {
+            return;
+        }
+        let main_key = crate::modules::key(&main_path);
+        if file_key == main_key {
+            return;
+        }
+        let already = stmts.iter().any(|s| {
+            matches!(s, Stmt::Use(p, None, _, o) if !crate::ast::is_script(p) && {
+                let resolved = src_dir.join(crate::modules::resolve_use(src_dir, file, p, o.implied));
+                crate::modules::key(&resolved) == main_key
+            })
+        });
+        if !already {
+            stmts.insert(0, Stmt::Use(rel, None, 0, LibOptions::default()));
+        }
+    });
+}
+
+/// Runs `f` with an implicit `use` prelude pointing from `test_file` to `main`, scoped strictly
+/// to `test_file` so nested `use`d files (like `main` itself) do not get self-imports.
+pub fn with_test_prelude<R>(main: Option<&Path>, test_file: &Path, f: impl FnOnce() -> R) -> R {
+    let prelude = main
+        .filter(|m| crate::modules::key(m) != crate::modules::key(test_file))
+        .map(|m| {
+            let rel = crate::testing::rel_use_path(test_file, m);
+            (crate::modules::key(test_file), m.to_path_buf(), rel)
+        });
+    let prev = TEST_PRELUDE.with(|c| c.replace(prelude));
+    let _guard = TestPreludeReset(prev);
+    f()
+}
+
+/// Checks a test file alongside an optional `main` program (`quillo test`), making `main`'s
+/// public symbols visible when not already `use`d.
+pub fn check_test_file_opts(main: Option<&Path>, test_file: &Path, overrides: HashMap<PathBuf, String>, opts: Options) -> Analysis {
+    with_test_prelude(main, test_file, || {
+        crate::error::with_source_budget(|| {
+            let src = overrides.get(test_file).cloned().map_or_else(|| crate::error::read_source(test_file), Ok);
+            match src {
+                Ok(src) => {
+                    let base = main
+                        .map(|m| m.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))
+                        .or_else(|| test_file.parent().filter(|p| !p.as_os_str().is_empty()))
+                        .unwrap_or(Path::new("."));
+                    check_source_with(&src, &test_file.display().to_string(), base, overrides, opts)
+                }
+                Err(_) => check_file_budgeted(test_file, overrides, opts),
+            }
+        })
+    })
+}
+
+struct TestPreludeReset(Option<(PathBuf, PathBuf, String)>);
+impl Drop for TestPreludeReset {
+    fn drop(&mut self) {
+        TEST_PRELUDE.with(|c| *c.borrow_mut() = self.0.take());
+    }
+}
+
 /// `check_file_with`, with options.
 pub fn check_file_opts(path: &Path, overrides: HashMap<PathBuf, String>, opts: Options) -> Analysis {
     // A program's sources are read to `MOST_PROGRAM` together, the main file among them
@@ -3583,6 +3676,10 @@ fn check_source_in(src: &str, file: &str, base_dir: &Path, overrides: HashMap<Pa
         }
     }
     let mut main_parsed = None;
+    let parsed = parsed.map(|mut stmts| {
+        apply_test_prelude(&mut stmts, Path::new(file), &src_dir);
+        stmts
+    });
     match parsed.map(Arc::new).and_then(|stmts| {
         main_parsed = Some(stmts.clone());
         c.link(stmts, src, file, &src_dir)
@@ -4163,6 +4260,10 @@ struct Checker {
     /// The program's main file, whose folder names the others in messages.
     main: Arc<str>,
     file: Arc<str>,
+    /// Tests declared across the checked files: `(file, name)` for duplicate checks and `name` ->
+    /// `(file, line)` for clear error messages when non-test code tries to call a `test fn`.
+    tests_seen: HashSet<(String, String)>,
+    test_names: HashMap<String, (Arc<str>, u32)>,
     line: u32,
     out: Analysis,
     reported: HashSet<(Arc<str>, u32, String)>,
@@ -4437,6 +4538,8 @@ impl Checker {
             depth: 0,
             main: Arc::from(file),
             file: Arc::from(file),
+            tests_seen: HashSet::new(),
+            test_names: HashMap::new(),
             line: 0,
             out: Analysis::default(),
             reported: HashSet::new(),
@@ -4583,6 +4686,9 @@ impl Checker {
     /// (`written_exprs`, `written_decls`): any alias of a name linking renames.
     fn reparsed_written(&mut self, src: &str, names: &HashMap<String, String>, file: &str, key: &Path) -> Result<Vec<Stmt>, crate::error::QuilloError> {
         let mut stmts = Parser::new(src).parse_program()?;
+        let base = std::path::Path::new(file).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        let src_dir = crate::modules::source_dir_or(std::path::Path::new(file), base);
+        apply_test_prelude(&mut stmts, std::path::Path::new(file), &src_dir);
         let aliases: HashSet<String> = stmts
             .iter()
             .filter_map(|s| match s {
@@ -4885,6 +4991,7 @@ impl Checker {
                                         server: comp.kind == "server_fn",
                                         mcp: false,
                                         component: comp.kind == "component",
+                                        test: false,
                                         line: comp.line,
                                         body: Expr::Lit(Lit::Nil),
                                         nesting: 1,
@@ -5281,6 +5388,16 @@ impl Checker {
             // What each function reads, for a call from top-level code made before it is all
             // defined (FEEDBACK45.md, Q-514; branch feedback40-43).
             match &it.stmt {
+                Stmt::Fn(d) if d.test => {
+                    let fkey = it.file.to_string();
+                    if !self.tests_seen.insert((fkey.clone(), d.name.clone())) {
+                        self.diag_at(it.file.clone(), d.line, Severity::Error, format!("test `{}` is defined twice", d.name));
+                    } else {
+                        self.test_names.entry(d.name.clone()).or_insert_with(|| (it.file.clone(), d.line));
+                        self.out.tests.push(TestCase { name: d.name.clone(), file: fkey, line: d.line });
+                    }
+                    continue;
+                }
                 Stmt::Fn(d) => {
                     self.bodies.insert(d.name.clone(), d.clone());
                 }
@@ -5378,6 +5495,8 @@ impl Checker {
                         SymbolKind::Component
                     } else if d.server {
                         SymbolKind::ServerFn
+                    } else if d.test {
+                        SymbolKind::TestFn
                     } else if is_view(d) {
                         SymbolKind::View
                     } else {
@@ -7575,6 +7694,8 @@ impl Checker {
                         // feedback26-fixes).
                         if self.letting.iter().any(|l| l == name) {
                             self.error(format!("`{}` does not exist until its `let` ends: a function that calls itself is a `fn`", name));
+                        } else if self.test_names.contains_key(name) && self.gone_name(name).is_none() {
+                            self.error(format!("`{}` is a `test fn` and cannot be called directly: run tests with `quillo test`", name));
                         } else if let Some(msg) = self.gone_name(name) {
                             self.error(msg);
                         } else {
@@ -7884,6 +8005,9 @@ impl Checker {
                 }
             }
         }
+        if d.test && !d.params.is_empty() {
+            self.error(format!("`test fn` `{}` takes no parameters: tests run with no arguments", d.name));
+        }
         self.fns.push(FnCtx {
             server: d.server,
             name: d.name.clone(),
@@ -7894,7 +8018,13 @@ impl Checker {
             component: d.component.then(|| d.name.clone()),
             nested: false,
             state_init: false,
-            on_server: (d.server && !d.component).then_some("in a `server fn`"),
+            on_server: if d.server && !d.component {
+                Some("in a `server fn`")
+            } else if d.test {
+                Some("in a `test fn`")
+            } else {
+                None
+            },
             exits: T::NEVER,
             page_names: Vec::new(),
         });
@@ -8970,6 +9100,8 @@ impl Checker {
                     } else if d.mcp {
                         // (FEEDBACK56.md, Q-853; branch feedback56)
                         self.error("`fn mcp` must be declared at the top level, as `server fn` is: a tool is an address of the program's");
+                    } else if d.test {
+                        self.error("`test fn` must be declared at the top level");
                     }
                     self.twice(&d.name, Kind::Fn);
                     let sig = Arc::new(Sig::of_def(d));

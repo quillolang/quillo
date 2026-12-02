@@ -5,8 +5,8 @@
 > built-in SQLite. There is no package file, no build step and no JavaScript to write.
 > `quillo run` serves the program; `quillo check` checks it without running it.
 
-This is for Quillo 0.8.22. Features marked *(since 0.7)* came in 0.7.0. On an older release,
-read its own: https://quillolang.org/v0.8.21/llms.txt, https://quillolang.org/v0.8.20/llms.txt, https://quillolang.org/v0.8.19/llms.txt, https://quillolang.org/v0.8.18/llms.txt, https://quillolang.org/v0.8.17/llms.txt, https://quillolang.org/v0.8.16/llms.txt, https://quillolang.org/v0.8.15/llms.txt, https://quillolang.org/v0.8.14/llms.txt, https://quillolang.org/v0.8.13/llms.txt, https://quillolang.org/v0.8.12/llms.txt, https://quillolang.org/v0.8.11/llms.txt, https://quillolang.org/v0.8.10/llms.txt, https://quillolang.org/v0.8.9/llms.txt, https://quillolang.org/v0.8.8/llms.txt, https://quillolang.org/v0.8.7/llms.txt, https://quillolang.org/v0.8.6/llms.txt, https://quillolang.org/v0.8.5/llms.txt, https://quillolang.org/v0.8.4/llms.txt, https://quillolang.org/v0.8.3/llms.txt,
+This is for Quillo 0.8.23. Features marked *(since 0.7)* came in 0.7.0. On an older release,
+read its own: https://quillolang.org/v0.8.22/llms.txt, https://quillolang.org/v0.8.21/llms.txt, https://quillolang.org/v0.8.20/llms.txt, https://quillolang.org/v0.8.19/llms.txt, https://quillolang.org/v0.8.18/llms.txt, https://quillolang.org/v0.8.17/llms.txt, https://quillolang.org/v0.8.16/llms.txt, https://quillolang.org/v0.8.15/llms.txt, https://quillolang.org/v0.8.14/llms.txt, https://quillolang.org/v0.8.13/llms.txt, https://quillolang.org/v0.8.12/llms.txt, https://quillolang.org/v0.8.11/llms.txt, https://quillolang.org/v0.8.10/llms.txt, https://quillolang.org/v0.8.9/llms.txt, https://quillolang.org/v0.8.8/llms.txt, https://quillolang.org/v0.8.7/llms.txt, https://quillolang.org/v0.8.6/llms.txt, https://quillolang.org/v0.8.5/llms.txt, https://quillolang.org/v0.8.4/llms.txt, https://quillolang.org/v0.8.3/llms.txt,
 https://quillolang.org/v0.8.2/llms.txt, https://quillolang.org/v0.8.1/llms.txt,
 https://quillolang.org/v0.8.0/llms.txt, https://quillolang.org/v0.7.0/llms.txt or
 https://quillolang.org/v0.6.0/llms.txt.
@@ -20,6 +20,10 @@ each builtin's edge cases are only there. Rules for working on a Quillo program:
   main.qwe`). It finds syntax errors, wrong types, misspelled fields, missing `import`s,
   JavaScript habits that mean something else here, and markup the browser would break.
   Fix what it says before you go on.
+- Write in-language tests with `test fn name() { ... }` or `test fn "description" () { ... }`
+  (never `@test` — Quillo has no decorators) using `assert`, `assert_eq`, and `assert_ne`,
+  and run them with `quillo test` (pure functions, `server fn`s, and isolated in-memory SQLite;
+  excluded from `quillo run`, `quillo serve`, and `quillo build`).
 - `quillo fix` *(since 0.7)* writes the `import` lines a program's files need.
 - `quillo run --watch` serves at http://127.0.0.1:8080 and reloads on each save.
   `quillo serve <folder>` *(since 0.7)* serves a folder of files as they are, as a static

@@ -3175,11 +3175,6 @@ route GET /order/:id with db {
 
 An order of 2,500 shows "Placing your order…", then, a couple of seconds later, "Your
 order is placed." One of 200,000 is declined at the charge: the stock is released, and
-the page says `Your order could not be placed (declined); nothing was charged.`
-
-Five rules carry it, and leaving out any one breaks it:
-
-1. **The reference is the key.** The caller makes it up, and a step keyed on it changes
    nothing the second time. A job's tries are new calls with new ids, so `request.call`
    and `idempotent` do not do this job here, though they do for one call sent again.
 2. **A "no" is an answer, not an error.** A step gives `{ ok: false, why }`. An error value

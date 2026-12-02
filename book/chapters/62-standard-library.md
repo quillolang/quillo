@@ -88,6 +88,7 @@
 - **Records:** `type User = { ... }` makes `User(fields)`, which builds and checks one
   (see [Records](#records)).
 - **Errors:** `err is_err unwrap`
+- **Testing:** `assert assert_eq assert_ne` (`assert(cond, message)` / `assert_eq(got, want, message)` / `assert_ne(got, want, message)`: return a marked error value on failure so a `test fn` fails with it, or `null` when it passes)
 - **Web:** `raw escape url_encode local_path env now file files markdown_page redirect respond json.parse json.stringify
   cookie set_cookie delete_cookie session set_session end_session site_headers`
   (`local_path` under [Route groups](#routes-route-groups), `site_headers` under [What a route

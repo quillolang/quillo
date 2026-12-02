@@ -651,7 +651,13 @@ impl Lexer {
                 '?' if n == Some('?') => two(self, Tok::QQ),
                 '?' => Tok::Question,
                 '~' => Tok::Tilde,
-                '@' => return Err(QuilloError::new("unexpected character `@`: there are no decorators, and in markup it starts an event, as `@click`", line)),
+                '@' => {
+                    let after: String = self.text().get(self.pos..).unwrap_or_default().iter().take(5).collect();
+                    if after.starts_with("test") && !after.chars().nth(4).is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        return Err(QuilloError::new("unexpected character `@`: there are no decorators (to write a test, use `test fn name() { ... }`), and in markup it starts an event, as `@click`", line));
+                    }
+                    return Err(QuilloError::new("unexpected character `@`: there are no decorators, and in markup it starts an event, as `@click`", line));
+                }
                 // One that cannot be seen is named by its code (FEEDBACK31.md, Q-386; branch
                 // feedback27-35-fixes).
                 other if other.is_control() || other.is_whitespace() || matches!(other, '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{00AD}') => {

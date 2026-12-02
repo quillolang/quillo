@@ -82,6 +82,9 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("err", "x", "An error value holding `x`."),
     ("is_err", "x", "Whether `x` is an error value."),
     ("unwrap", "x", "`x`, or a runtime error if it is an error value."),
+    ("assert", "cond, message", "Null when `cond` is truthy; otherwise a marked error value failing the test."),
+    ("assert_eq", "got, want, message", "Null when `got == want`; otherwise a marked error value showing what differed."),
+    ("assert_ne", "got, want, message", "Null when `got != want`; otherwise a marked error value failing the test."),
     // Numbers
     ("abs", "x", "The size of `x`, without its sign; a decimal stays a decimal."),
     ("round", "x, digits, mode", "A float rounds half away from zero, to an int or `digits` places; a decimal half to even, or by `mode`."),

@@ -14,8 +14,8 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.22, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
-Features marked *(since 0.8.22)* are built and not released yet: they come in the next
+This guide is for Quillo 0.8.23, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+Features marked *(since 0.8.23)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
 https://github.com/quillolang/quillo/blob/v0.6.0/USERGUIDE.md.
@@ -159,6 +159,7 @@ Their options, given after the command as `quillo run`'s are:
 |---|---|
 | `quillo check --strict-null` | to find where a value may be null and null does not work (see [Checking](#checking)); `check` only, not `run` |
 | `quillo check --policy FILE` *(since 0.7)* | before a deploy to a server with a policy: check the program as it would run under it (see [The policy](#the-policy)) |
+| `quillo test [<path>] [--filter PATTERN]` | discover and run `test fn` tests in the program and its `tests/` folder in fresh sandboxes (in-memory SQLite; no live DB or network; see [Testing](#testing)) |
 | `quillo build --binary`, `-o FILE`, `--target TRIPLE`, `--data DIR`, `--max-js BYTES` *(since 0.8.21)* | prebuild client bundles (`.quillo/client/`) and Rust plugins, or pack a single self-extracting binary; refuse `--binary` client JS over `--max-js` |
 | `quillo new --minimal`, `--binary` | three files instead of the to-do app; a copy of this `quillo` in the new folder, for a machine that has none |
 | `quillo app --open PATH` | the page the window opens on (`/` by default); `app` takes `run`'s options but `--host`, `--register`, `--service`, `--port` and `--listen`: its window asks the program directly, with no socket (see [Desktop apps](#desktop-apps)); nor `--drain`: it stops with its window. It runs under the whole policy, `--policy` too, as `run` does, and a phone app under its `quillo.policy` *(since 0.8.11: neither read one, and `--policy` was taken and ignored)* |

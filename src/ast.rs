@@ -231,6 +231,8 @@ pub struct FnDef {
     pub mcp: bool,
     /// `component`: a view with `state` that also runs in the browser.
     pub component: bool,
+    /// `test fn`: a test case, run only by `quillo test` and omitted from production.
+    pub test: bool,
     pub line: u32,
     pub body: Expr,
     /// How deeply its body nests (at most `parser::MAX_NESTING`): a call
@@ -453,6 +455,7 @@ impl RouteDef {
                 server: false,
                 mcp: false,
                 component: false,
+                test: false,
                 body: Expr::Lit(Lit::Nil),
                 line: self.line,
                 nesting: 1,

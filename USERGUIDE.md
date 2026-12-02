@@ -19,8 +19,8 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.22, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
-Features marked *(since 0.8.22)* are built and not released yet: they come in the next
+This guide is for Quillo 0.8.23, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+Features marked *(since 0.8.23)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
 https://github.com/quillolang/quillo/blob/v0.6.0/USERGUIDE.md.
@@ -164,6 +164,7 @@ Their options, given after the command as `quillo run`'s are:
 |---|---|
 | `quillo check --strict-null` | to find where a value may be null and null does not work (see [Checking](#checking)); `check` only, not `run` |
 | `quillo check --policy FILE` *(since 0.7)* | before a deploy to a server with a policy: check the program as it would run under it (see [The policy](#the-policy)) |
+| `quillo test [<path>] [--filter PATTERN]` | discover and run `test fn` tests in the program and its `tests/` folder in fresh sandboxes (in-memory SQLite; no live DB or network; see [Testing](#testing)) |
 | `quillo build --binary`, `-o FILE`, `--target TRIPLE`, `--data DIR`, `--max-js BYTES` *(since 0.8.21)* | prebuild client bundles (`.quillo/client/`) and Rust plugins, or pack a single self-extracting binary; refuse `--binary` client JS over `--max-js` |
 | `quillo new --minimal`, `--binary` | three files instead of the to-do app; a copy of this `quillo` in the new folder, for a machine that has none |
 | `quillo app --open PATH` | the page the window opens on (`/` by default); `app` takes `run`'s options but `--host`, `--register`, `--service`, `--port` and `--listen`: its window asks the program directly, with no socket (see [Desktop apps](#desktop-apps)); nor `--drain`: it stops with its window. It runs under the whole policy, `--policy` too, as `run` does, and a phone app under its `quillo.policy` *(since 0.8.11: neither read one, and `--policy` was taken and ignored)* |
@@ -1047,7 +1048,8 @@ Most expressions read as they would in JavaScript. The differences:
   `fn` inside a function is a local closure. There is no tail-call optimisation: 10,000
   calls deep is the limit, in a tail position or not.
 - There are no classes, interfaces, enums (a `"a" | "b"` type, checked when the program
-  runs, is the nearest), generics (beyond `list<T>` and map shapes), decorators or
+  runs, is the nearest), generics (beyond `list<T>` and map shapes), decorators (tests use
+  `test fn`, tools `fn mcp`, routes `server fn`) or
   exceptions. A file sees its own names and what it takes with `use`, without a prefix:
   `import lib/auth use login`, then `login()`, not `auth.login()` (see [Files of a
   program](#files-of-a-program)). `mount` and `service` are the boundaries.
@@ -7710,11 +7712,6 @@ route GET /order/:id with db {
 
 An order of 2,500 shows "Placing your order…", then, a couple of seconds later, "Your
 order is placed." One of 200,000 is declined at the charge: the stock is released, and
-the page says `Your order could not be placed (declined); nothing was charged.`
-
-Five rules carry it, and leaving out any one breaks it:
-
-1. **The reference is the key.** The caller makes it up, and a step keyed on it changes
    nothing the second time. A job's tries are new calls with new ids, so `request.call`
    and `idempotent` do not do this job here, though they do for one call sent again.
 2. **A "no" is an answer, not an error.** A step gives `{ ok: false, why }`. An error value
@@ -7824,6 +7821,7 @@ stays the simpler choice when the next move depends on the answer.
 - **Records:** `type User = { ... }` makes `User(fields)`, which builds and checks one
   (see [Records](#records)).
 - **Errors:** `err is_err unwrap`
+- **Testing:** `assert assert_eq assert_ne` (`assert(cond, message)` / `assert_eq(got, want, message)` / `assert_ne(got, want, message)`: return a marked error value on failure so a `test fn` fails with it, or `null` when it passes)
 - **Web:** `raw escape url_encode local_path env now file files markdown_page redirect respond json.parse json.stringify
   cookie set_cookie delete_cookie session set_session end_session site_headers`
   (`local_path` under [Route groups](#route-groups), `site_headers` under [What a route
@@ -10048,9 +10046,62 @@ not work: an argument `str | null` for a `str` parameter, `count + 1` with `coun
 null`, a `-> str` function that may return null. Checks narrow the type, as in
 TypeScript: after `if x == null { return ... }`, in `x != null ? f(x) : ""`, `x != null &&
 f(x)`, `if x { ... }`, and in the arms of a `match` after `null =>`. As in TypeScript,
-`xs[i]` is an item, not "or null" past the end. A parameter with a default (`page: int =
-1`) is null only if its default may be. Editors get the same warnings with the
+Parameters with a default (`page: int = 1`) is null only if its default may be. Editors get the same warnings with the
 language server's `initializationOptions: { "strictNull": true }`.
+
+#### Testing
+
+Write in-language tests with a `test fn` head (never `@test`: Quillo has no decorators):
+
+```quillo
+fn add(a: int, b: int) = a + b
+
+test fn adds_two() {
+    assert_eq(add(1, 2), 3)
+}
+
+test fn "handles negative numbers" () {
+    assert(add(-1, 1) == 0, "sum should be zero")
+    assert_ne(add(-1, 1), 2)
+}
+```
+
+Run `quillo test` (or `quillo test main.qwe`, `quillo test tests/math_test.qwe`, `--filter PATTERN`).
+It discovers every `test fn` in the program (and `use`d files) as well as `.qwe` files inside
+`tests/`, checks them statically, and runs each test in its own fresh sandbox (`server fn`s and
+in-memory SQLite work; live Postgres/MySQL connections, outgoing network calls, and `exit()`/`stdin()`
+are disabled by default). `assert(cond, msg?)`, `assert_eq(got, want, msg?)`, and
+`assert_ne(got, want, msg?)` return marked error values on failure, and any unhandled error fails the
+test. `test fn` declarations cannot take parameters, be called from non-test code, or open HTTP
+routes or MCP tools, and are omitted completely from `quillo run`, `quillo serve`, `quillo build`,
+and browser bundles.
+
+### Testing
+
+Write unit and `server fn` tests in the program's `.qwe` files or beside it in `tests/*.qwe`
+using `test fn` (and optional human-readable string descriptions):
+
+```quillo
+test fn adds_two() {
+    assert_eq(add(1, 2), 3)
+}
+
+test fn "handles empty input" () {
+    assert(is_err(parse_id("")))
+}
+```
+
+Run `quillo test` (or `quillo test path.qwe [--filter PATTERN]`) to type-check and run every
+discovered `test fn` in its own fresh sandbox:
+
+- Pure functions, `server fn`s, and local SQLite (`db.open(":memory:")` or app SQLite files
+  redirected to an isolated in-memory database per test) work by default; live database
+  connections (`postgres://`, `mysql://`) and network requests (`http.*`, remote services) are
+  disabled in test mode.
+- Assertions (`assert`, `assert_eq`, `assert_ne`) return a marked error value on failure rather
+  than an exception, so any `test fn` that produces, returns, or drops an error fails cleanly.
+- `test fn` declarations take no arguments, cannot be called directly from non-test code, and are
+  excluded from `quillo run`, `quillo serve`, `quillo build`, client bundles, and MCP doors.
 
 ## Concurrency and reloading
 
@@ -12004,7 +12055,7 @@ does not do it today; the way around it follows.
 ## Layout
 
 ```
-src/main.rs        CLI: run, app, new, check, fix, docs, build, fcgi, repl, lsp, dap, version
+src/main.rs        CLI: run, app, new, check, test, fix, docs, build, fcgi, repl, lsp, dap, version
 src/new.rs         quillo new: a program to start from
 src/lib.rs         the crate: what the binary and the tests use
 build.rs           stamps the commit into `quillo --version`

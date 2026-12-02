@@ -1,7 +1,7 @@
 # Appendix C: How Quillo is built {#layout}
 
 ```
-src/main.rs        CLI: run, app, new, check, fix, docs, build, fcgi, repl, lsp, dap, version
+src/main.rs        CLI: run, app, new, check, test, fix, docs, build, fcgi, repl, lsp, dap, version
 src/new.rs         quillo new: a program to start from
 src/lib.rs         the crate: what the binary and the tests use
 build.rs           stamps the commit into `quillo --version`

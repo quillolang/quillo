@@ -188,7 +188,7 @@ const PURE: &[&str] = &[
     "map", "filter", "find", "any", "all", "reduce", "sum", "min", "max", "sort", "sort_by", "reverse", "first", "last", "range", "enumerate", "push", "keys", "values",
     "get", "has", "set", "remove", "merge", "unique", "flatten", "zip", "take", "drop", "count", "group_by", "join_on",
     // Errors, and what a function it is given does is told as it calls.
-    "err", "error", "is_err", "unwrap", "parallel", "defer", "unwatched",
+    "err", "error", "is_err", "unwrap", "assert", "assert_eq", "assert_ne", "parallel", "defer", "unwatched",
     // What the parser writes, and a browser's, which do nothing here.
     "__merge", "__concat", "__css_value", "__record", "__style", "every", "run_after", "page_updated", "js", "js_new", "js_has", "waiting", "local_path",
     // Dates, which are told the moment they work on.

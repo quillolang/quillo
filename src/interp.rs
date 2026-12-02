@@ -651,6 +651,13 @@ pub struct Interp {
     tracks: Vec<crate::viewcache::Track>,
     /// The calls in progress, while a debugger is attached (src/debug.rs).
     pub(crate) trace: crate::debug::Trace,
+    /// Running under `quillo test`: collects `test fn` declarations into `tests`, skips browser
+    /// bundle compilation, disables network and live databases (`FEEDBACK106`).
+    pub test_mode: bool,
+    /// Currently executing inside a `test fn` body.
+    pub in_test: bool,
+    /// Collected `test fn` closures when `test_mode` is true, in declaration order.
+    pub tests: Vec<Arc<Closure>>,
 }
 
 /// Deepest call nesting allowed before a "too much recursion" error.
@@ -3131,6 +3138,42 @@ impl Interp {
         Self::with_shared(base_dir, Arc::new(Shared::new()))
     }
 
+    /// An isolated interpreter for `quillo test`: collects `test fn`s, disables network effects
+    /// (`http`, `net`), and restricts databases to in-memory SQLite (`FEEDBACK106`).
+    pub fn new_for_test(base_dir: impl Into<PathBuf>) -> Self {
+        let mut it = Self::new(base_dir);
+        it.test_mode = true;
+        it.allowed = crate::ast::ALL_EFFECTS & !(crate::ast::effect_bit("http") | crate::ast::effect_bit("net")) & crate::policy::ceiling();
+        it
+    }
+
+    /// Runs a single `test fn` closure inside this interpreter, failing if it hits a runtime error,
+    /// returns an error value, or drops an unhandled error (`dropped`).
+    pub fn run_test_case(&mut self, c: &Arc<Closure>) -> Result<(), String> {
+        let outer_dropped = self.dropped.take();
+        let outer_catching = self.catching_drops;
+        let outer_in_test = self.in_test;
+        self.catching_drops += 1;
+        self.in_test = true;
+        let res = self.call(&Value::Func(c.clone()), Vec::new(), c.def.line);
+        self.in_test = outer_in_test;
+        self.catching_drops = outer_catching;
+        let dropped = std::mem::replace(&mut self.dropped, outer_dropped);
+        if let Some(Value::Err(e, _, at)) = dropped {
+            let text = crate::value::told(|| e.display());
+            return Err(at.before(&text));
+        }
+        match res {
+            Ok(Value::Err(e, _, at)) | Err(Ctrl::Return(Value::Err(e, _, at))) => {
+                let text = crate::value::told(|| e.display());
+                Err(at.before(&text))
+            }
+            Ok(_) | Err(Ctrl::Return(_)) => Ok(()),
+            Err(Ctrl::Error(e)) => Err(format!("{:#}", e)),
+            Err(Ctrl::Reply(_)) => Err("`reply` cannot be used inside a `test fn`".to_string()),
+        }
+    }
+
     /// A new interpreter using an existing lock, for reloading a program
     /// while other threads keep serving. The caller must hold the lock.
     pub fn with_shared(base_dir: impl Into<PathBuf>, shared: Arc<Shared>) -> Self {
@@ -3288,6 +3331,9 @@ impl Interp {
             view_cache: crate::viewcache::enabled().then(Default::default),
             tracks: Vec::new(),
             trace: Default::default(),
+            test_mode: false,
+            in_test: false,
+            tests: Vec::new(),
         }
     }
 
@@ -3442,6 +3488,9 @@ impl Interp {
             view_cache: self.view_cache.clone(),
             tracks: Vec::new(),
             trace: Default::default(),
+            test_mode: self.test_mode,
+            in_test: false,
+            tests: Vec::new(),
         }
     }
 
@@ -4009,9 +4058,12 @@ impl Interp {
         let abs = source_path(Path::new(file));
         self.uses_atomic |= src.contains(".atomic");
         let mut stmts = parse_cached(src, abs.clone(), file, None)?;
+        let src_dir = self.src_dir().to_path_buf();
+        if self.test_mode {
+            crate::check::apply_test_prelude(Arc::make_mut(&mut stmts), Path::new(file), &src_dir);
+        }
         // What each file sees, before any of them runs (src/modules.rs).
         if stmts.iter().any(|s| matches!(s, Stmt::Use(p, ..) if !crate::ast::is_script(p))) {
-            let src_dir = self.src_dir().to_path_buf();
             let links = crate::modules::link(Path::new(file), stmts.clone(), &src_dir, &mut |_, full| {
                 let src = crate::error::read_source(full).ok()?;
                 parse_cached(&src, source_path(full), &full.display().to_string(), None).ok()
@@ -4021,6 +4073,9 @@ impl Interp {
             }
             if let Some(names) = links.renames(&crate::modules::key(Path::new(file))) {
                 stmts = parse_cached(src, abs.clone(), file, Some(names))?;
+                if self.test_mode {
+                    crate::check::apply_test_prelude(Arc::make_mut(&mut stmts), Path::new(file), &src_dir);
+                }
             }
             self.links = Arc::new(links);
         }
@@ -4041,8 +4096,10 @@ impl Interp {
         // The markup it made at load with islands in it, kept, for answers to give them their nonce;
         // this load's, in place of any before (`server::LoadKept`; the fourth review of slice W1;
         // FEEDBACK51.md, Q-667; branch feedback86-89).
-        self.load_kept = crate::server::LoadKept::of(&self.globals, &self.island_names);
-        self.build_client().map_err(|e| e.in_file(file))?;
+        if !self.test_mode {
+            self.load_kept = crate::server::LoadKept::of(&self.globals, &self.island_names);
+            self.build_client().map_err(|e| e.in_file(file))?;
+        }
         Ok(last)
     }
 
@@ -4231,7 +4288,7 @@ impl Interp {
         // decided by the user 2026-11-24; branch feedback82-85). Once, for the program: a program
         // it mounts or a service it loads is read with it, by its check.
         let outermost = LOADS.with(|l| l.get()) == 0;
-        if outermost && crate::confirm::held() {
+        if outermost && !self.test_mode && crate::confirm::held() {
             crate::check::untaken_at_load(path).map_err(|e| QuilloError::new(e, 0))?;
         }
         let _loading = Loading::enter();
@@ -4311,6 +4368,12 @@ impl Interp {
     #[inline(never)]
     fn run_decl(&mut self, s: &Stmt, env: &Env) -> Result<Value, Ctrl> {
         match s {
+            Stmt::Fn(def) if def.test => {
+                if self.test_mode {
+                    self.tests.push(Arc::new(Closure { def: def.clone(), env: env.clone() }));
+                }
+                Ok(Value::Nil)
+            }
             Stmt::Fn(def) => {
                 define(env, &def.name, Value::Func(Arc::new(Closure { def: def.clone(), env: env.clone() })));
                 // A taken file's `server fn`, called from the browser only where it was confirmed
@@ -4353,6 +4416,7 @@ impl Interp {
                     server: false,
                     mcp: false,
                     component: false,
+                    test: false,
                     line,
                     body: Expr::Call(
                         Box::new(Expr::Ident("__record".into(), line)),
@@ -4406,6 +4470,8 @@ impl Interp {
                 let full = self.src_dir().join(file);
                 let dir = full.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.base_dir.to_path_buf());
                 let mut sub = Interp::with_shared(dir, self.shared.clone());
+                sub.test_mode = self.test_mode;
+                sub.allowed = self.allowed;
                 sub.services = self.services.clone();
                 sub.base = format!("{}{}", self.base, prefix);
                 // What a service mounts is part of the service.
@@ -7409,6 +7475,9 @@ impl Interp {
                 f.name,
                 f.effects.as_deref().unwrap_or_default().join(", ")
             ),
+            None if self.test_mode && (missing & (crate::ast::effect_bit("http") | crate::ast::effect_bit("net")) != 0) => {
+                format!("`{}` needs {}, which tests disable by default (no network in `quillo test`)", what, need)
+            }
             None if crate::policy::ceiling() != ALL_EFFECTS => format!("`{}` needs {}, which {} does not allow", what, need, crate::policy::get().effects_source()),
             None => format!("`{}` needs {}, which is not allowed here", what, need),
         }
@@ -7505,6 +7574,11 @@ impl Interp {
     #[cold]
     fn check_builtin_effect(&self, name: &str, args: &[Value], line: u32) -> Result<(), Ctrl> {
         let mut need = builtin_effect(name);
+        // In `quillo test`, local in-process services run without HTTP while remote services are
+        // refused cleanly inside `service::remote_hop` (FEEDBACK106, Q-1574).
+        if self.test_mode && self.restrictor.is_none() && matches!(name, "__service" | "__service_later") {
+            need &= !crate::ast::effect_bit("http");
+        }
         // An answer saved to a file writes one (FEEDBACK85.md, Q-1342; branch feedback82-85).
         if name.starts_with("http.") && crate::fetch::saves(name, args) {
             need |= crate::ast::effect_bit("fs");

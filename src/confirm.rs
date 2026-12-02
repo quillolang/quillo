@@ -634,7 +634,7 @@ fn carried(stmts: &[Stmt], name: &str) -> Option<String> {
             Stmt::Let(Pattern::Bind(n), e, _) => {
                 tops.insert(n.as_str(), (e, false));
             }
-            Stmt::Fn(d) => {
+            Stmt::Fn(d) if !d.test => {
                 tops.insert(d.name.as_str(), (&d.body, true));
             }
             Stmt::Assign(n, _, e, _) => set.push((n.as_str(), e)),
@@ -837,6 +837,13 @@ fn callee(c: &Expr) -> String {
 
 /// The calls and markup of a file's code, into its list.
 fn read_calls(stmts: &[Stmt], b: &mut Block) {
+    let prod: Vec<Stmt>;
+    let stmts = if stmts.iter().any(|s| matches!(s, Stmt::Fn(d) if d.test)) {
+        prod = stmts.iter().filter(|s| !matches!(s, Stmt::Fn(d) if d.test)).cloned().collect();
+        &prod
+    } else {
+        stmts
+    };
     // A call given its first argument by a pipe (`url | http.get()`): read with it.
     let mut piped: HashSet<*const Expr> = HashSet::new();
     crate::check::each_expr_of(stmts, &mut |e| match e {

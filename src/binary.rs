@@ -297,6 +297,13 @@ fn callee_name(c: &Expr) -> String {
 }
 
 fn dynamic_read_calls(stmts: &[Stmt]) -> Vec<(u32, String)> {
+    let prod: Vec<Stmt>;
+    let stmts = if stmts.iter().any(|s| matches!(s, Stmt::Fn(d) if d.test)) {
+        prod = stmts.iter().filter(|s| !matches!(s, Stmt::Fn(d) if d.test)).cloned().collect();
+        &prod
+    } else {
+        stmts
+    };
     let mut out = Vec::new();
     let mut piped = std::collections::HashSet::<*const Expr>::new();
     crate::check::each_expr_of(stmts, &mut |e| match e {

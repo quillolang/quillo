@@ -220,6 +220,59 @@ not work: an argument `str | null` for a `str` parameter, `count + 1` with `coun
 null`, a `-> str` function that may return null. Checks narrow the type, as in
 TypeScript: after `if x == null { return ... }`, in `x != null ? f(x) : ""`, `x != null &&
 f(x)`, `if x { ... }`, and in the arms of a `match` after `null =>`. As in TypeScript,
-`xs[i]` is an item, not "or null" past the end. A parameter with a default (`page: int =
-1`) is null only if its default may be. Editors get the same warnings with the
+Parameters with a default (`page: int = 1`) is null only if its default may be. Editors get the same warnings with the
 language server's `initializationOptions: { "strictNull": true }`.
+
+### Testing
+
+Write in-language tests with a `test fn` head (never `@test`: Quillo has no decorators):
+
+```quillo
+fn add(a: int, b: int) = a + b
+
+test fn adds_two() {
+    assert_eq(add(1, 2), 3)
+}
+
+test fn "handles negative numbers" () {
+    assert(add(-1, 1) == 0, "sum should be zero")
+    assert_ne(add(-1, 1), 2)
+}
+```
+
+Run `quillo test` (or `quillo test main.qwe`, `quillo test tests/math_test.qwe`, `--filter PATTERN`).
+It discovers every `test fn` in the program (and `use`d files) as well as `.qwe` files inside
+`tests/`, checks them statically, and runs each test in its own fresh sandbox (`server fn`s and
+in-memory SQLite work; live Postgres/MySQL connections, outgoing network calls, and `exit()`/`stdin()`
+are disabled by default). `assert(cond, msg?)`, `assert_eq(got, want, msg?)`, and
+`assert_ne(got, want, msg?)` return marked error values on failure, and any unhandled error fails the
+test. `test fn` declarations cannot take parameters, be called from non-test code, or open HTTP
+routes or MCP tools, and are omitted completely from `quillo run`, `quillo serve`, `quillo build`,
+and browser bundles.
+
+## Testing {#checking-testing}
+
+Write unit and `server fn` tests in the program's `.qwe` files or beside it in `tests/*.qwe`
+using `test fn` (and optional human-readable string descriptions):
+
+```quillo
+test fn adds_two() {
+    assert_eq(add(1, 2), 3)
+}
+
+test fn "handles empty input" () {
+    assert(is_err(parse_id("")))
+}
+```
+
+Run `quillo test` (or `quillo test path.qwe [--filter PATTERN]`) to type-check and run every
+discovered `test fn` in its own fresh sandbox:
+
+- Pure functions, `server fn`s, and local SQLite (`db.open(":memory:")` or app SQLite files
+  redirected to an isolated in-memory database per test) work by default; live database
+  connections (`postgres://`, `mysql://`) and network requests (`http.*`, remote services) are
+  disabled in test mode.
+- Assertions (`assert`, `assert_eq`, `assert_ne`) return a marked error value on failure rather
+  than an exception, so any `test fn` that produces, returns, or drops an error fails cleanly.
+- `test fn` declarations take no arguments, cannot be called directly from non-test code, and are
+  excluded from `quillo run`, `quillo serve`, `quillo build`, client bundles, and MCP doors.

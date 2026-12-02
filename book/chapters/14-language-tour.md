@@ -148,7 +148,8 @@ Most expressions read as they would in JavaScript. The differences:
   `fn` inside a function is a local closure. There is no tail-call optimisation: 10,000
   calls deep is the limit, in a tail position or not.
 - There are no classes, interfaces, enums (a `"a" | "b"` type, checked when the program
-  runs, is the nearest), generics (beyond `list<T>` and map shapes), decorators or
+  runs, is the nearest), generics (beyond `list<T>` and map shapes), decorators (tests use
+  `test fn`, tools `fn mcp`, routes `server fn`) or
   exceptions. A file sees its own names and what it takes with `use`, without a prefix:
   `import lib/auth use login`, then `login()`, not `auth.login()` (see [Files of a
   program](#files-of-a-program)). `mount` and `service` are the boundaries.

@@ -472,7 +472,7 @@ fn needs_dec_money(it: &Interp, program: &str) -> (bool, bool) {
             match st {
                 Stmt::Let(_, e, _) | Stmt::Assign(_, _, e, _) | Stmt::Expr(e) | Stmt::State(_, e, _) | Stmt::Return(Some(e), _) => expr_needs_dm(e, &mut dec, &mut money),
                 Stmt::SetField(o, _, _, e, _) => { expr_needs_dm(o, &mut dec, &mut money); expr_needs_dm(e, &mut dec, &mut money); }
-                Stmt::Fn(d) if !d.component => { fn_needs_dm(d, &mut dec, &mut money); expr_needs_dm(&d.body, &mut dec, &mut money); }
+                Stmt::Fn(d) if !d.component && !d.test => { fn_needs_dm(d, &mut dec, &mut money); expr_needs_dm(&d.body, &mut dec, &mut money); }
                 Stmt::Route(r) => expr_needs_dm(&r.body, &mut dec, &mut money),
                 Stmt::Type(td) => ty_needs_dm(&td.ty, &mut dec, &mut money),
                 Stmt::Use(..) | Stmt::Mount(..) | Stmt::Service(..) | Stmt::Return(None, _) | Stmt::Fn(_) => {}
@@ -514,6 +514,7 @@ fn ast_has_tag(it: &Interp, tags: &[&str]) -> bool {
             match st {
                 Stmt::Let(_, e, _) | Stmt::Assign(_, _, e, _) | Stmt::Expr(e) | Stmt::State(_, e, _) | Stmt::Return(Some(e), _) => expr_has_tag(e, tags, &mut found),
                 Stmt::SetField(o, _, _, e, _) => { expr_has_tag(o, tags, &mut found); expr_has_tag(e, tags, &mut found); }
+                Stmt::Fn(d) if d.test => {}
                 Stmt::Fn(d) => expr_has_tag(&d.body, tags, &mut found),
                 Stmt::Route(r) => expr_has_tag(&r.body, tags, &mut found),
                 Stmt::Type(_) | Stmt::Use(..) | Stmt::Mount(..) | Stmt::Service(..) | Stmt::Return(None, _) => {}
@@ -4245,6 +4246,7 @@ impl<'a> Compiler<'a> {
                             server: false,
                             mcp: false,
                             component: false,
+                            test: false,
                             line: td.line,
                             body: e.clone(),
                             nesting: 0,
@@ -4489,6 +4491,7 @@ impl<'a> Compiler<'a> {
                     server: false,
                     mcp: false,
                     component: false,
+                    test: false,
                     line: self.line,
                     body: e,
                     nesting: 0,
@@ -4761,6 +4764,7 @@ impl<'a> Compiler<'a> {
             server: false,
             mcp: false,
             component: false,
+            test: false,
             line,
             body: e,
             nesting: 0,
@@ -5899,8 +5903,8 @@ impl<'a> Compiler<'a> {
                 }
                 Stmt::Fn(def) => {
                     self.line = def.line;
-                    if def.server || def.component {
-                        return self.err("`server fn` and `component` must be declared at the top level");
+                    if def.server || def.component || def.test {
+                        return self.err("`server fn`, `component`, and `test fn` must be declared at the top level");
                     }
                     // It can see itself, as on the server (FEEDBACK25.md, Q-316; branch
                     // feedback26-fixes).

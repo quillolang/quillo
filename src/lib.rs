@@ -17,8 +17,8 @@ macro_rules! eprintln {
 
 pub mod alloc;
 pub mod ast;
-pub mod builtins;
 pub mod builtin_docs;
+pub mod builtins;
 pub mod check;
 pub mod client;
 pub mod client_cache;
@@ -26,49 +26,52 @@ pub mod cluster;
 pub mod crypto;
 pub mod dates;
 pub mod db;
-pub mod txn;
+pub mod debug;
 pub mod decimal;
 pub mod defer;
 pub mod describe;
 pub mod dotenv;
+pub mod embed;
 pub mod entities;
-pub mod debug;
 pub mod error;
+pub mod fcgi;
 pub mod fetch;
-pub mod head;
 pub mod foreign;
+pub mod h2srv;
+pub mod h3srv;
+pub mod head;
 pub mod highlight;
 pub mod httpd;
 pub mod i18n;
 pub mod idempotency;
-pub mod install;
 pub mod imaging;
+pub mod install;
 pub mod island;
 pub mod jobs;
 pub mod modules;
-pub mod svcauth;
-pub mod embed;
-pub mod fcgi;
-pub mod h2srv;
-pub mod h3srv;
 pub mod policy;
+pub mod svcauth;
+pub mod txn;
 // What a program's files reach, and what was confirmed of it (FEEDBACK83.md, Q-1300; branch
 // feedback82-85).
 pub mod confirm;
 
 /// Standard base64, padded (`btoa`'s).
 pub fn crypto_b64(bytes: &[u8]) -> String {
-    let mut s: String = crypto::b64url(bytes).chars().map(|c| match c { '-' => '+', '_' => '/', c => c }).collect();
+    let mut s: String = crypto::b64url(bytes)
+        .chars()
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
     while s.len() % 4 != 0 {
         s.push('=');
     }
     s
 }
-pub mod udp;
-pub mod wt;
-pub mod media;
-pub mod native;
-pub mod packages;
+pub mod binary;
 pub mod interp;
 #[cfg(feature = "jit")]
 pub mod jit;
@@ -76,46 +79,51 @@ pub mod jit;
 pub mod jitloop;
 pub mod lexer;
 pub mod livecache;
+pub mod lsp;
+pub mod mcp;
+pub mod media;
 pub mod metrics;
 pub mod migrate;
 pub mod mobile;
-pub mod new;
-pub mod sites;
-pub mod platform;
-pub mod pwa;
-pub mod push;
 pub mod money;
 #[cfg(feature = "mysql")]
 pub mod my;
-pub mod lsp;
-pub mod mcp;
-pub mod parser;
-pub mod script;
-pub mod pg;
-pub mod querystats;
-pub mod privacy;
-pub mod server;
+pub mod native;
+pub mod new;
 pub mod numeric;
+pub mod packages;
+pub mod par;
+pub mod parser;
+pub mod pg;
+pub mod platform;
+pub mod privacy;
+pub mod push;
+pub mod pwa;
+pub mod querystats;
 pub mod re;
 pub mod ready;
 pub mod record;
-pub mod par;
+pub mod script;
+pub mod server;
 pub mod service;
+pub mod session;
+pub mod shared;
+pub mod site;
+pub mod sites;
+pub mod sql;
+pub mod sqlinfo;
+pub mod stack;
+pub mod statics;
 pub mod stream;
 pub mod styles;
 pub mod sym;
-pub mod shared;
-pub mod session;
-pub mod site;
-pub mod statics;
-pub mod stack;
-pub mod sql;
-pub mod sqlinfo;
+pub mod testing;
+pub mod udp;
 pub mod upload;
 pub mod value;
 pub mod viewcache;
 pub mod ws;
-pub mod binary;
+pub mod wt;
 
 pub use error::QuilloError;
 pub use interp::Interp;

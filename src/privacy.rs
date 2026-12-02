@@ -227,7 +227,9 @@ impl Renamer<'_> {
     fn func(&self, def: &mut Arc<FnDef>) -> R {
         let def = Arc::get_mut(def).expect("a function just parsed has one owner");
         let props = def.component || def.name.starts_with(|c: char| c.is_uppercase());
-        self.name(&mut def.name);
+        if !def.test {
+            self.name(&mut def.name);
+        }
         for p in def.params.iter_mut() {
             if props && self.map.contains_key(p.name.as_str()) {
                 return Err(crate::error::QuilloError::new(
