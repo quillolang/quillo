@@ -207,8 +207,9 @@ pub(crate) fn js_path_problem(f: &str, path: &str) -> Option<String> {
         };
         return Some(format!("`{}` does not call {}: it runs text as code{}", f, path, instead));
     }
+    // Normalize nested global/window aliases (`document.defaultView` too) before matching AROUND (FEEDBACK104, Q-1566).
     let mut bare: &str = path;
-    while let Some(rest) = ["window.", "globalThis.", "self."].iter().find_map(|p| bare.strip_prefix(p)) {
+    while let Some(rest) = ["window.", "globalThis.", "self.", "document.defaultView."].iter().find_map(|p| bare.strip_prefix(p)) {
         bare = rest;
     }
     if AROUND.contains(&bare) {

@@ -232,7 +232,8 @@ pub fn read_header(bytes: &[u8]) -> Result<PublicHeader, String> {
         return Err("not a valid .qwep package".into());
     }
     let hlen = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    if hlen == 0 || bytes.len() < 12 + hlen {
+    // Check with checked_sub so a large u32 header length cannot wrap `12 + hlen` on 32-bit targets (FEEDBACK104, Q-1569).
+    if hlen == 0 || bytes.len().checked_sub(12).is_none_or(|rest| rest < hlen) {
         return Err("truncated .qwep header".into());
     }
     let header: PublicHeader = serde_json::from_slice(&bytes[12..12 + hlen])

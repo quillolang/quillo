@@ -178,12 +178,27 @@ fn catalog(agent: &ureq::Agent, registry: &str) -> Result<Vec<Entry>, String> {
         .unwrap_or_default())
 }
 
-/// A URL in the catalog: absolute, or a path on the registry.
-fn absolute(registry: &str, u: &str) -> String {
-    if u.starts_with("https://") || u.starts_with("http://") {
-        u.to_string()
+fn is_loopback_http(u: &str) -> bool {
+    url::Url::parse(u).ok().is_some_and(|p| {
+        p.scheme() == "http"
+            && match p.host() {
+                Some(url::Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            }
+    })
+}
+
+/// A URL in the catalog: HTTPS absolute, or a path on the registry. Non-HTTPS sub-URLs
+/// (including `http://` downgrades) are refused outside loopback test registries (FEEDBACK104, Q-1567).
+fn absolute(registry: &str, u: &str) -> Result<String, String> {
+    if u.starts_with("https://") || (is_loopback_http(registry) && is_loopback_http(u)) {
+        Ok(u.to_string())
+    } else if u.contains("://") {
+        Err(format!("refusing non-HTTPS URL `{}` in catalog", u))
     } else {
-        format!("{}/{}", registry, u.trim_start_matches('/'))
+        Ok(format!("{}/{}", registry, u.trim_start_matches('/')))
     }
 }
 
@@ -277,7 +292,8 @@ fn install_one(agent: &ureq::Agent, registry: &str, e: &Entry, o: &Options, dir:
             }
         }
     }
-    let bytes = download(agent, &absolute(registry, &e.file))?;
+    let file_url = absolute(registry, &e.file)?;
+    let bytes = download(agent, &file_url)?;
     let got = hex_sha256(&bytes);
     if got != e.sha256 {
         return Err(format!("{}: the download's SHA-256 is {}, the catalog says {}; nothing written", e.name, got, e.sha256));
@@ -311,7 +327,8 @@ fn without_effects(bytes: &[u8]) -> Vec<u8> {
 /// Whether the copy here is the catalog's but for its `//! effects:` line, the catalog's having
 /// one of its own now.
 fn old_differs_only_in_effects(agent: &ureq::Agent, registry: &str, e: &Entry, old: &[u8]) -> bool {
-    match download(agent, &absolute(registry, &e.file)) {
+    let Ok(url) = absolute(registry, &e.file) else { return false };
+    match download(agent, &url) {
         Ok(new) => hex_sha256(&new) == e.sha256 && without_effects(&new) == without_effects(old),
         Err(_) => false,
     }
@@ -357,7 +374,8 @@ fn install_extras(agent: &ureq::Agent, registry: &str, e: &Entry, _o: &Options, 
             println!("  {} is already here: kept", target.display());
             continue;
         }
-        write_atomic(&target, &download(agent, &absolute(registry, u))?)?;
+        let url = absolute(registry, u)?;
+        write_atomic(&target, &download(agent, &url)?)?;
         println!("  and {}", target.display());
     }
     Ok(())
@@ -604,5 +622,27 @@ mod tests {
         assert_eq!(main(&["--registry".into(), newer, "--dir".into(), dir.display().to_string(), "--update".into()]), 0);
         assert_eq!(std::fs::read(dir.join("hi.qwer")).unwrap(), v2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FEEDBACK104 Q-1567: catalog sub-URLs must not downgrade an https:// registry to http://.
+    #[test]
+    fn q1567_catalog_sub_urls_refuse_http_downgrade() {
+        assert_eq!(
+            absolute("https://quillolang.org", "/plugins/files/csv.qwer").unwrap(),
+            "https://quillolang.org/plugins/files/csv.qwer"
+        );
+        assert_eq!(
+            absolute("https://quillolang.org", "https://cdn.example/csv.qwer").unwrap(),
+            "https://cdn.example/csv.qwer"
+        );
+        let err = absolute("https://quillolang.org", "http://evil.example/csv.qwer").unwrap_err();
+        assert!(err.contains("refusing non-HTTPS URL"), "{}", err);
+        assert!(absolute("https://quillolang.org", "http://127.0.0.1:8080/csv.qwer").is_err());
+        assert!(absolute("https://quillolang.org", "file:///etc/passwd").is_err());
+        assert_eq!(
+            absolute("http://127.0.0.1:8080", "http://127.0.0.1:9000/hi.qwer").unwrap(),
+            "http://127.0.0.1:9000/hi.qwer"
+        );
+        assert!(absolute("http://127.0.0.1:8080", "http://169.254.169.254/latest").is_err());
     }
 }

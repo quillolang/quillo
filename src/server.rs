@@ -2714,12 +2714,18 @@ impl Interp {
             return crate::service::join_here(self, req);
         }
         // The program's API, for a gateway or a reader, under `--describe`
-        // (FEEDBACK10.md, Q-077; branch feedback10-fixes).
+        // (FEEDBACK10.md, Q-077; branch feedback10-fixes; GET-only + cross_site check per FEEDBACK104, Q-1568).
         if rest == "describe" && crate::describe::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+            if !matches!(req.method.as_str(), "GET" | "HEAD") {
+                return plain(405, "method not allowed\n");
+            }
+            if cross_site(req) {
+                return plain(403, "this endpoint does not answer requests from other sites\n");
+            }
             // The file's name, as `quillo docs` titles it, however the program was started
             // (FEEDBACK32.md, Q-398; branch feedback27-35-fixes).
             let title = crate::service::served_as().map(str::to_string).filter(|t| !t.is_empty()).unwrap_or_else(|| "api".into());
-            return json_response(200, crate::describe::of_interp(self, &title));
+            return json_response(200, crate::describe::of_interp_http(self, &title));
         }
         if rest == "live" {
             // Without waiting; the server's worker threads answer `live`

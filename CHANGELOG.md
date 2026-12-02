@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.8.22 (2026-12-02)
+
+Supply-chain, developer-door, and `js(...)` security hardening (`FEEDBACK104`, `Q-1564`–`Q-1569`), plus test-writing guidelines (`FEEDBACK105`).
+
+### Fixed
+
+- **Paid Package Lockfile & Header Validation (`FEEDBACK104`, `Q-1564`, `Q-1565`, `Q-1569`, `src/packages.rs`, `crates/quillo-vault/src/lib.rs`)**:
+  - Moved `quillo.lock` fetching behind `valid_slug`, `[packages]` policy, `quillo_vault::is_official()`, and signed vendor catalog verification so un-official builds and blocked packages never trigger network requests or disk writes from `quillo.lock`.
+  - Required non-empty 64-hex `sha256`, HTTPS URLs without credentials, host matching against the signed vendor catalog/registry, and matching package header `(vendor, product)` slugs when fetching from `quillo.lock`.
+  - Enforced `valid_slug` on unauthenticated `.qwep` `vendor`/`product` headers in both `read_qwep_header` and `unlock_qwep` before constructing `.quillo/leases/` paths.
+  - Replaced `12 + hlen` with `checked_sub(12)` in `quillo_vault::read_header` to guard against `u32::MAX` wrap on 32-bit targets.
+- **Window Alias Check in `js(...)` (`FEEDBACK104`, `Q-1566`, `src/client.rs`)**:
+  - Stripped `document.defaultView.` (including nested combinations) alongside `window.`, `globalThis.`, and `self.` in `js_path_problem`.
+- **Plugin Catalog Downgrade Protection (`FEEDBACK104`, `Q-1567`, `src/install.rs`)**:
+  - Refused non-HTTPS sub-URLs (`http://`, `file://`) returned in plugin catalog entries (`absolute`), preserving loopback `http://` only when the registry itself is a loopback test server.
+- **Describe Endpoint Hardening (`FEEDBACK104`, `Q-1568`, `src/describe.rs`, `src/server.rs`)**:
+  - Restricted `/_quillo/describe` to `GET`/`HEAD` (returning `405` otherwise), enforced `cross_site` rejection (`403`), and omitted source `x-quillo-at` (`file:line`) from HTTP `/_quillo/describe` output while keeping it in `of_source` (`quillo docs`).
+
 ## 0.8.21 (2026-12-02)
 
 Client tree shaking & build cache (`FEEDBACK102` Part A, `Q-1530`–`Q-1534`, `Q-909`), single-file binary packaging via `quillo build --binary` (`FEEDBACK102` Part B, `Q-1535`–`Q-1541`), and CI/test-harness strictness & workflow smoke checks (`FEEDBACK103`, `Q-1550`–`Q-1563`).

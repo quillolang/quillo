@@ -27,9 +27,19 @@ pub static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// The running program's document.
 pub fn of_interp(it: &Interp, title: &str) -> J {
+    build_interp(it, title, true)
+}
+
+/// The running program's document for `/_quillo/describe` over HTTP, omitting source
+/// `x-quillo-at` locations (FEEDBACK104, Q-1568).
+pub fn of_interp_http(it: &Interp, title: &str) -> J {
+    build_interp(it, title, false)
+}
+
+fn build_interp(it: &Interp, title: &str, include_at: bool) -> J {
     let mut parts = Parts::default();
     collect_interp(it, "", &mut parts);
-    let mut doc = parts.document(title);
+    let mut doc = parts.document(title, include_at);
     // Under `--base /shop` every address the program makes carries the prefix: a gateway that
     // imports the document is told so (FEEDBACK32.md, Q-398; branch feedback27-35-fixes).
     if !it.base.is_empty() {
@@ -48,7 +58,7 @@ pub fn of_source(path: &Path) -> Result<J, QuilloError> {
     // security).
     crate::error::with_source_budget(|| collect_file(path, &base, "", &mut parts, &mut seen, 0))?;
     let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    Ok(parts.document(&title))
+    Ok(parts.document(&title, true))
 }
 
 /// A `server fn`'s contract as one line of plain text, the same wherever
@@ -191,7 +201,7 @@ fn collect_file(path: &Path, base: &Path, prefix: &str, parts: &mut Parts, seen:
 }
 
 impl Parts {
-    fn document(&self, title: &str) -> J {
+    fn document(&self, title: &str, include_at: bool) -> J {
         // The routes of one method on one shape of path are one operation: several bodies a
         // `oneOf`, several queries one list, a parameter required where every route requires it,
         // and the path's template named as the first route names it, as OpenAPI takes one
@@ -302,14 +312,18 @@ impl Parts {
                     op.insert("requestBody".into(), json!({ "required": true, "content": content }));
                 }
             }
-            let at = |r: &RouteDef| {
-                let file = r.file.as_deref().map(|f| Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-                format!("{}:{}", file.unwrap_or_default(), r.line)
-            };
-            if routes.len() == 1 {
-                op.insert("x-quillo-at".into(), json!(at(first)));
-            } else {
-                op.insert("x-quillo-at".into(), J::Array(routes.iter().map(|(_, r)| json!(at(r))).collect()));
+            // Omit source file:line (`x-quillo-at`) over HTTP `/_quillo/describe`; keep it only in
+            // `of_source` for local `quillo docs` (FEEDBACK104, Q-1568).
+            if include_at {
+                let at = |r: &RouteDef| {
+                    let file = r.file.as_deref().map(|f| Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                    format!("{}:{}", file.unwrap_or_default(), r.line)
+                };
+                if routes.len() == 1 {
+                    op.insert("x-quillo-at".into(), json!(at(first)));
+                } else {
+                    op.insert("x-quillo-at".into(), J::Array(routes.iter().map(|(_, r)| json!(at(r))).collect()));
+                }
             }
             let entry = paths.entry(path).or_insert_with(|| J::Object(Map::new()));
             if let J::Object(m) = entry {

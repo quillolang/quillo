@@ -351,7 +351,12 @@ fn registry_url(explicit: Option<&str>) -> String {
 pub fn read_qwep_header(path: &Path) -> Result<PublicHeader, String> {
     not_a_link(path)?;
     let bytes = crate::error::read_file(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    read_header(&bytes).map_err(|e| format!("{}: {}", path.display(), e))
+    let hdr = read_header(&bytes).map_err(|e| format!("{}: {}", path.display(), e))?;
+    // Reject unauthenticated header slug traversal before anything turns it into a path (FEEDBACK104, Q-1565).
+    if !valid_slug(&hdr.vendor) || !valid_slug(&hdr.product) {
+        return Err(format!("{}: invalid vendor or product name in package header", path.display()));
+    }
+    Ok(hdr)
 }
 
 /// Returns whether a string literal in committed source looks like an embedded license key.
@@ -536,12 +541,40 @@ fn apply_refusal(key: &str, pkg: &ActivePackage, reason: String) {
     }
 }
 
-/// Ensures `.qwep` bytes exist locally (downloading via `quillo.lock` on a fresh clone if needed).
-fn read_or_fetch_qwep(program_dir: &Path, qwep_path: &Path) -> Result<Vec<u8>, String> {
-    not_a_link(qwep_path)?;
-    if let Ok(bytes) = crate::error::read_file(qwep_path) {
-        return Ok(bytes);
+/// Validates that `sha256` is a non-empty 64-character hex digest (FEEDBACK104, Q-1564).
+pub fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Validates that a `quillo.lock` download URL is HTTPS without credentials and matches the signed
+/// vendor catalog's endpoint, catalog, or registry host (FEEDBACK104, Q-1564).
+pub fn lock_url_matches_vendor(
+    lock_url: &str,
+    vendor_endpoint: &str,
+    vendor_catalog: Option<&str>,
+    registry: &str,
+) -> Result<(), String> {
+    let parsed = url::Url::parse(lock_url).map_err(|e| format!("invalid package URL `{}`: {}", lock_url, e))?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!("package URL `{}` must use https without credentials", lock_url));
     }
+    let Some(host) = parsed.host_str() else {
+        return Err(format!("package URL `{}` has no host", lock_url));
+    };
+    let allowed = [Some(vendor_endpoint), vendor_catalog, Some(registry)]
+        .into_iter()
+        .flatten()
+        .filter_map(|u| url::Url::parse(u).ok())
+        .filter(|u| u.scheme() == "https")
+        .filter_map(|u| u.host_str().map(str::to_string))
+        .any(|h| h.eq_ignore_ascii_case(host));
+    if !allowed {
+        return Err(format!("package URL `{}` host `{}` does not match signed vendor catalog", lock_url, host));
+    }
+    Ok(())
+}
+
+fn find_lock_entry(program_dir: &Path, qwep_path: &Path) -> Result<LockEntry, String> {
     let rel = qwep_path
         .strip_prefix(program_dir)
         .unwrap_or(qwep_path)
@@ -549,22 +582,33 @@ fn read_or_fetch_qwep(program_dir: &Path, qwep_path: &Path) -> Result<Vec<u8>, S
         .replace('\\', "/");
     let file_name = qwep_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let entries = read_lock(program_dir)?;
-    let Some(entry) = entries.into_iter().find(|e| e.file == rel || e.file == file_name) else {
-        return Err(format!("cannot read {}: file not found", qwep_path.display()));
-    };
-    if entry.url.is_empty() {
-        return Err(format!("{} is missing and {} has no download URL for `{}/{}`", qwep_path.display(), LOCK_FILE, entry.vendor, entry.product));
-    }
-    let bytes = http_get(&http_agent(), &entry.url)?;
-    let got = hex_sha256(&bytes);
-    if !entry.sha256.is_empty() && !got.eq_ignore_ascii_case(&entry.sha256) {
+    entries
+        .into_iter()
+        .find(|e| e.file == rel || e.file == file_name)
+        .ok_or_else(|| format!("cannot read {}: file not found", qwep_path.display()))
+}
+
+fn verify_active_vendor(
+    program_dir: &Path,
+    vendor: &str,
+    product: &str,
+) -> Result<(String, String, quillo_vault::VendorEntry), String> {
+    let registry = registry_url(None);
+    let cat_json = fetch_or_cached_catalog(program_dir, &registry, false)?;
+    let catalog = quillo_vault::verify_catalog(&cat_json).map_err(|e| e.to_string())?;
+    let vendor_entry = catalog
+        .vendors
+        .iter()
+        .find(|v| v.name == vendor)
+        .ok_or_else(|| format!("unknown vendor `{}` in Quillo catalog", vendor))?
+        .clone();
+    if vendor_entry.status != "active" {
         return Err(format!(
-            "{}: downloaded SHA-256 {} does not match {} ({})",
-            entry.file, got, LOCK_FILE, entry.sha256
+            "vendor `{}` has status `{}`: `{}/{}` cannot load",
+            vendor, vendor_entry.status, vendor, product
         ));
     }
-    write_atomic(qwep_path, &bytes)?;
-    Ok(bytes)
+    Ok((registry, cat_json, vendor_entry))
 }
 
 /// Unlocks and parses `.qwep` inside the vault without exposing plaintext outside.
@@ -573,31 +617,55 @@ pub fn unlock_qwep<T>(
     qwep_path: &Path,
     parser: impl FnOnce(&PublicHeader, &LeaseLimits, &str) -> Result<T, String>,
 ) -> Result<UnlockResult<T>, String> {
-    let bytes = read_or_fetch_qwep(program_dir, qwep_path)?;
-    let hdr = read_header(&bytes).map_err(|e| format!("{}: {}", qwep_path.display(), e))?;
-    crate::policy::get().package(&hdr.vendor, &hdr.product)?;
-
-    if !quillo_vault::is_official() {
-        return Err(format!(
-            "{}/{}: this package needs an official Quillo build",
-            hdr.vendor, hdr.product
-        ));
-    }
-
-    let registry = registry_url(None);
-    let cat_json = fetch_or_cached_catalog(program_dir, &registry, false)?;
-    let catalog = quillo_vault::verify_catalog(&cat_json).map_err(|e| e.to_string())?;
-    let vendor_entry = catalog
-        .vendors
-        .iter()
-        .find(|v| v.name == hdr.vendor)
-        .ok_or_else(|| format!("unknown vendor `{}` in Quillo catalog", hdr.vendor))?;
-    if vendor_entry.status != "active" {
-        return Err(format!(
-            "vendor `{}` has status `{}`: `{}/{}` cannot load",
-            hdr.vendor, vendor_entry.status, hdr.vendor, hdr.product
-        ));
-    }
+    not_a_link(qwep_path)?;
+    // Enforce slug, policy, and official-build gates before any `quillo.lock` network fetch or
+    // disk write (FEEDBACK104, Q-1564 / Q-1565).
+    let (bytes, hdr, cat_json, vendor_entry) = if let Ok(bytes) = crate::error::read_file(qwep_path) {
+        let hdr = read_header(&bytes).map_err(|e| format!("{}: {}", qwep_path.display(), e))?;
+        if !valid_slug(&hdr.vendor) || !valid_slug(&hdr.product) {
+            return Err(format!("{}: invalid vendor or product name in package header", qwep_path.display()));
+        }
+        crate::policy::get().package(&hdr.vendor, &hdr.product)?;
+        if !quillo_vault::is_official() {
+            return Err(format!("{}/{}: this package needs an official Quillo build", hdr.vendor, hdr.product));
+        }
+        let (_registry, cat_json, vendor_entry) = verify_active_vendor(program_dir, &hdr.vendor, &hdr.product)?;
+        (bytes, hdr, cat_json, vendor_entry)
+    } else {
+        let entry = find_lock_entry(program_dir, qwep_path)?;
+        if !valid_slug(&entry.vendor) || !valid_slug(&entry.product) {
+            return Err(format!("{}: invalid vendor or product name in {}", qwep_path.display(), LOCK_FILE));
+        }
+        crate::policy::get().package(&entry.vendor, &entry.product)?;
+        if !quillo_vault::is_official() {
+            return Err(format!("{}/{}: this package needs an official Quillo build", entry.vendor, entry.product));
+        }
+        if entry.url.is_empty() || !is_valid_sha256(&entry.sha256) {
+            return Err(format!(
+                "{} is missing and {} lacks a valid download URL/sha256 for `{}/{}`",
+                qwep_path.display(),
+                LOCK_FILE,
+                entry.vendor,
+                entry.product
+            ));
+        }
+        let (registry, cat_json, vendor_entry) = verify_active_vendor(program_dir, &entry.vendor, &entry.product)?;
+        lock_url_matches_vendor(&entry.url, &vendor_entry.endpoint, vendor_entry.catalog.as_deref(), &registry)?;
+        let bytes = http_get(&http_agent(), &entry.url)?;
+        let got = hex_sha256(&bytes);
+        if !got.eq_ignore_ascii_case(&entry.sha256) {
+            return Err(format!(
+                "{}: downloaded SHA-256 {} does not match {} ({})",
+                entry.file, got, LOCK_FILE, entry.sha256
+            ));
+        }
+        let hdr = read_header(&bytes).map_err(|e| format!("{}: {}", qwep_path.display(), e))?;
+        if !valid_slug(&hdr.vendor) || !valid_slug(&hdr.product) || hdr.vendor != entry.vendor || hdr.product != entry.product {
+            return Err(format!("{}: downloaded package header does not match {}", qwep_path.display(), LOCK_FILE));
+        }
+        write_atomic(qwep_path, &bytes)?;
+        (bytes, hdr, cat_json, vendor_entry)
+    };
 
     let now = now_unix();
     let cache_file = lease_path(program_dir, &hdr.vendor, &hdr.product);
