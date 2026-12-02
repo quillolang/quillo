@@ -80,15 +80,15 @@ fn make_tar_gz(file_name: &str, content: &[u8]) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
-/// Minimal valid ELF64 LSB x86_64 header + PT_LOAD segment for testing ELF injection.
-fn minimal_elf64() -> Vec<u8> {
+/// Minimal valid ELF64 LSB header + PT_LOAD segment for testing ELF injection.
+fn minimal_elf64(machine: u16) -> Vec<u8> {
     let mut buf = vec![0u8; 4096];
     buf[0..4].copy_from_slice(b"\x7fELF");
     buf[4] = 2; // 64-bit
     buf[5] = 1; // little endian
     buf[6] = 1; // ELF version
     buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    buf[18..20].copy_from_slice(&machine.to_le_bytes()); // e_machine
     buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
     buf[24..32].copy_from_slice(&0x400000u64.to_le_bytes()); // e_entry
     buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
@@ -380,14 +380,21 @@ fn binary_excludes_writes_and_preserves_data_dir_across_upgrades() {
 
 #[test]
 fn target_downloads_verifies_sha256_caches_and_rejects_bad_hash() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
     let dir = setup("cross", &[("main.qwe", "print(1 + 1)\n")]);
     let cache = support::temp_dir("bin-runner-cache");
     let ver = env!("CARGO_PKG_VERSION");
-    let target = "x86_64-unknown-linux-gnu";
+    let (alias, target, machine) = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        ("linux-arm64", "aarch64-unknown-linux-gnu", 183u16)
+    } else {
+        ("linux-x86_64", "x86_64-unknown-linux-gnu", 62u16)
+    };
     let asset = format!("quillo-v{}-{}.tar.gz", ver, target);
     let sha_asset = format!("{}.sha256", asset);
 
-    let elf = minimal_elf64();
+    let elf = minimal_elf64(machine);
     let tgz = make_tar_gz("quillo", &elf);
     let good_sha = format!("{}  {}\n", crate::Sha256::digest(&tgz).iter().map(|b| format!("{:02x}", b)).collect::<String>(), asset);
     let bad_sha = format!("{}  {}\n", "0".repeat(64), asset);
@@ -398,10 +405,15 @@ fn target_downloads_verifies_sha256_caches_and_rejects_bad_hash() {
     let sha_good = good_sha.clone();
     let asset_path = format!("/{}", asset);
     let sha_path = format!("/{}", sha_asset);
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let stop1_srv = stop1.clone();
 
     let srv = std::thread::spawn(move || {
         for _ in 0..4 {
             let Ok((mut stream, _)) = listener.accept() else { break };
+            if stop1_srv.load(Ordering::Relaxed) {
+                break;
+            }
             let mut buf = [0u8; 1024];
             let n = stream.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
@@ -426,12 +438,15 @@ fn target_downloads_verifies_sha256_caches_and_rejects_bad_hash() {
 
     let out_elf = dir.join("app-linux");
     let res = Command::new(bin_path())
-        .args(["build", "main.qwe", "--binary", "--target", "linux-x86_64", "-o", out_elf.to_str().unwrap()])
+        .args(["build", "main.qwe", "--binary", "--target", alias, "-o", out_elf.to_str().unwrap()])
         .env("QUILLO_RELEASE_URL", format!("http://127.0.0.1:{}", port))
         .env("QUILLO_RUNNER_CACHE", &cache)
         .current_dir(&dir)
         .output()
         .unwrap();
+    stop1.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let _ = srv.join();
     assert!(res.status.success(), "stdout={}\nstderr={}", out_str(&res), err_str(&res));
     let built = fs::read(&out_elf).unwrap();
     assert!(built.starts_with(b"\x7fELF"));
@@ -440,23 +455,27 @@ fn target_downloads_verifies_sha256_caches_and_rejects_bad_hash() {
     // Verify cached copy works completely offline (unreachable port).
     let out_elf2 = dir.join("app-linux-cached");
     let cached_res = Command::new(bin_path())
-        .args(["build", "main.qwe", "--binary", "--target", "linux-x86_64", "-o", out_elf2.to_str().unwrap()])
+        .args(["build", "main.qwe", "--binary", "--target", alias, "-o", out_elf2.to_str().unwrap()])
         .env("QUILLO_RELEASE_URL", "http://127.0.0.1:1")
         .env("QUILLO_RUNNER_CACHE", &cache)
         .current_dir(&dir)
         .output()
         .unwrap();
     assert!(cached_res.status.success(), "{}", err_str(&cached_res));
-    let _ = srv;
 
     // Fresh cache + tampered .sha256 must be rejected.
     let listener2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port2 = listener2.local_addr().unwrap().port();
     let asset_path2 = format!("/{}", asset);
     let sha_path2 = format!("/{}", sha_asset);
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let stop2_srv = stop2.clone();
     let srv2 = std::thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..4 {
             let Ok((mut stream, _)) = listener2.accept() else { break };
+            if stop2_srv.load(Ordering::Relaxed) {
+                break;
+            }
             let mut buf = [0u8; 1024];
             let n = stream.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
@@ -469,12 +488,14 @@ fn target_downloads_verifies_sha256_caches_and_rejects_bad_hash() {
     });
     let cache2 = support::temp_dir("bin-runner-cache-bad");
     let bad_res = Command::new(bin_path())
-        .args(["build", "main.qwe", "--binary", "--target", "linux-x86_64"])
+        .args(["build", "main.qwe", "--binary", "--target", alias])
         .env("QUILLO_RELEASE_URL", format!("http://127.0.0.1:{}", port2))
         .env("QUILLO_RUNNER_CACHE", &cache2)
         .current_dir(&dir)
         .output()
         .unwrap();
+    stop2.store(true, Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port2));
     let _ = srv2.join();
     assert!(!bad_res.status.success());
     assert!(err_str(&bad_res).contains("SHA-256 mismatch"), "{}", err_str(&bad_res));
@@ -488,7 +509,7 @@ fn target_downloads_verifies_sha256_caches_and_rejects_bad_hash() {
         ],
     );
     let _ = quillo(&dir_qwer, &["confirm", "main.qwe", "--yes"]);
-    let cross_qwer = quillo(&dir_qwer, &["build", "main.qwe", "--binary", "--target", "linux-x86_64"]);
+    let cross_qwer = quillo(&dir_qwer, &["build", "main.qwe", "--binary", "--target", alias]);
     assert!(!cross_qwer.status.success());
     assert!(err_str(&cross_qwer).contains("cannot cross-compile Rust"), "{}", err_str(&cross_qwer));
 }
