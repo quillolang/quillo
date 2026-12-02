@@ -5903,8 +5903,11 @@ impl<'a> Compiler<'a> {
                 }
                 Stmt::Fn(def) => {
                     self.line = def.line;
-                    if def.server || def.component || def.test {
-                        return self.err("`server fn`, `component`, and `test fn` must be declared at the top level");
+                    if def.test {
+                        return self.err("`test fn` must be declared at the top level");
+                    }
+                    if def.server || def.component {
+                        return self.err("`server fn` and `component` must be declared at the top level");
                     }
                     // It can see itself, as on the server (FEEDBACK25.md, Q-316; branch
                     // feedback26-fixes).
