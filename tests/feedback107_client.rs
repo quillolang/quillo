@@ -596,23 +596,32 @@ mod q1583_no_link_on_the_cache_path {
         // one of a process that is gone, last changed over an hour ago. One of a running process
         // is left, and so is a recent one whatever its PID, which may be another PID namespace's
         // (Q-1583's reviews).
+        // Its time is the newest of anything in it: one whose top is old but whose `b/` a build
+        // still writes in is left (Q-1583's fourth review).
         let live = format!("client.new-{}-0", std::process::id());
-        for n in ["client.old-1-0", "client.new-999999-0", "client.new-999998-0", &live] {
+        for n in ["client.old-1-0", "client.new-999999-0", "client.new-999998-0", "client.new-999997-0", &live] {
             std::fs::create_dir_all(d.join(".quillo").join(n).join("b")).unwrap();
         }
         #[cfg(unix)]
-        for n in ["client.new-999999-0", &live] {
-            let t = Command::new("touch").args(["-t", "202001010000"]).arg(d.join(".quillo").join(n)).status().unwrap();
-            assert!(t.success());
+        for (n, inner) in [("client.new-999999-0", true), (live.as_str(), true), ("client.new-999997-0", false)] {
+            let mut paths = vec![d.join(".quillo").join(n)];
+            if inner {
+                paths.insert(0, d.join(".quillo").join(n).join("b"));
+            }
+            for p in paths {
+                let t = Command::new("touch").args(["-t", "202001010000"]).arg(p).status().unwrap();
+                assert!(t.success());
+            }
         }
         assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
         let mut names: Vec<String> = std::fs::read_dir(d.join(".quillo")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
-        let mut want = vec!["client".to_string(), "client.new-999998-0".to_string(), live.clone()];
+        let mut want = vec!["client".to_string(), "client.new-999997-0".to_string(), "client.new-999998-0".to_string(), live.clone()];
         want.sort();
         assert_eq!(names, want);
-        std::fs::remove_dir_all(d.join(".quillo").join(&live)).unwrap();
-        std::fs::remove_dir_all(d.join(".quillo/client.new-999998-0")).unwrap();
+        for n in [live.as_str(), "client.new-999998-0", "client.new-999997-0"] {
+            std::fs::remove_dir_all(d.join(".quillo").join(n)).unwrap();
+        }
         // A file where the folder is: said, and left.
         std::fs::remove_dir_all(d.join(".quillo/client")).unwrap();
         std::fs::write(d.join(".quillo/client"), "mine").unwrap();
@@ -651,14 +660,16 @@ mod q1583_no_link_on_the_cache_path {
         let d = app("litter", COUNTER);
         let keys = keys_dir("litter");
         assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
+        // Each as a browser writes it: `.DS_Store` and `._*` by their magic numbers (Q-1583's
+        // fourth review).
         for f in [".DS_Store", "._quillo.js", "Thumbs.db", "desktop.ini", "b/.DS_Store", "r/._x.js", "c/Thumbs.db", "d/desktop.ini"] {
-            std::fs::write(d.join(".quillo/client").join(f), "litter").unwrap();
+            std::fs::write(d.join(".quillo/client").join(f), litter(f)).unwrap();
         }
         let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
         assert!(o.status.success(), "{}", err(&o));
         assert!(!d.join(".quillo/client/.DS_Store").exists() && !d.join(".quillo/client/b/.DS_Store").exists());
         // Litter beside a file of the program's: the program's file is what is named.
-        std::fs::write(d.join(".quillo/client/.DS_Store"), "litter").unwrap();
+        std::fs::write(d.join(".quillo/client/.DS_Store"), litter(".DS_Store")).unwrap();
         std::fs::write(d.join(".quillo/client/notes.txt"), "mine").unwrap();
         let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
         assert_eq!(o.status.code(), Some(1));
@@ -676,19 +687,115 @@ mod q1583_no_link_on_the_cache_path {
         for f in ["r/0123456789abcdef.js", "b/fedcba9876543210.js", "d/d0123456789abcdef.js", "quillo.js"] {
             let p = d.join(".quillo/client").join(f);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, "old").unwrap();
+            // `quillo.js` as 0.8.23 wrote it: its opening and version line (Q-1583's fourth review).
+            std::fs::write(p, if f == "quillo.js" { OLD_BUNDLE } else { "old" }).unwrap();
         }
         std::fs::create_dir_all(d.join(".quillo/client/c")).unwrap();
         let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
         assert!(o.status.success(), "{}", err(&o));
         assert!(d.join(".quillo/client/manifest.mac").is_file());
         assert!(!d.join(".quillo/client/r/0123456789abcdef.js").exists());
+        // The empty bundle 0.8.23 wrote for a program with no component's.
+        std::fs::remove_dir_all(d.join(".quillo/client")).unwrap();
+        std::fs::create_dir_all(d.join(".quillo/client/b")).unwrap();
+        std::fs::write(d.join(".quillo/client/quillo.js"), "(function () {\n\"use strict\";\n})();\n").unwrap();
+        let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+        assert!(o.status.success(), "{}", err(&o));
         std::fs::remove_dir_all(d.join(".quillo/client")).unwrap();
         std::fs::create_dir_all(d.join(".quillo/client/r")).unwrap();
         std::fs::write(d.join(".quillo/client/r/runtime.js"), "mine").unwrap();
         let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
         assert_eq!(o.status.code(), Some(1));
         assert!(err(&o).contains("quillo: `.quillo/client/r/runtime.js` was not written by Quillo's client cache"), "{}", err(&o));
+    }
+}
+
+/// What a file browser writes under `name`: `.DS_Store` and `._*` with their magic numbers.
+fn litter(name: &str) -> Vec<u8> {
+    let base = name.rsplit('/').next().unwrap();
+    let mut b = if base == ".DS_Store" {
+        vec![0, 0, 0, 1, b'B', b'u', b'd', b'1']
+    } else if base.starts_with("._") {
+        vec![0, 5, 0x16, 7]
+    } else {
+        Vec::new()
+    };
+    b.extend_from_slice(b"\0\0litter");
+    b
+}
+
+/// The opening and version line of a whole bundle Quillo 0.8.23 wrote.
+const OLD_BUNDLE: &str = "(function () {\n\"use strict\";let BASE=\"\";let DEV=false;class QuilloError extends Error{}\nlet VERSION=\"0.8.23\";\n})();\n";
+
+// What judging by names alone lost (Q-1583's fourth review), each refused by name, its data left:
+// A `.quillo -> web` with the program's own `web/client/quillo.js`; B a folder named `quillo.js`;
+// C a real `._notes` beside a cache; D a folder named `manifest.mac`; and `._data` folders.
+mod q1583_entries_judged_by_what_they_are {
+    use super::*;
+
+    fn refused(d: &Path, keys: &Path, named: &str) {
+        let o = quillo(d, keys, &["build", "app.qwe"], &[]);
+        assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+        assert!(
+            err(&o).contains(&format!("quillo: `.quillo/client/{named}` was not written by Quillo's client cache, so the build will not replace the folder; move it out or delete `.quillo/client`")),
+            "{named}: {}",
+            err(&o)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_programs_own_quillo_js_is_not_overwritten() {
+        let d = app("entries-a", COUNTER);
+        let keys = keys_dir("entries-a");
+        std::fs::create_dir_all(d.join("web/client")).unwrap();
+        std::fs::write(d.join("web/client/quillo.js"), "my own code").unwrap();
+        std::os::unix::fs::symlink("web", d.join(".quillo")).unwrap();
+        refused(&d, &keys, "quillo.js");
+        assert_eq!(std::fs::read_to_string(d.join("web/client/quillo.js")).unwrap(), "my own code");
+    }
+
+    #[test]
+    fn a_folder_named_like_a_cache_file_is_not_deleted() {
+        for name in ["quillo.js", "manifest.mac", "manifest.json"] {
+            let d = app("entries-bd", COUNTER);
+            let keys = keys_dir("entries-bd");
+            std::fs::create_dir_all(d.join(".quillo/client").join(name).join("sub")).unwrap();
+            std::fs::write(d.join(".quillo/client").join(name).join("sub/thesis.txt"), "mine").unwrap();
+            refused(&d, &keys, name);
+            assert_eq!(std::fs::read_to_string(d.join(".quillo/client").join(name).join("sub/thesis.txt")).unwrap(), "mine");
+        }
+    }
+
+    #[test]
+    fn a_real_dot_underscore_file_or_folder_is_not_litter() {
+        let d = app("entries-c", COUNTER);
+        let keys = keys_dir("entries-c");
+        assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
+        std::fs::write(d.join(".quillo/client/._notes"), "my notes").unwrap();
+        refused(&d, &keys, "._notes");
+        assert_eq!(std::fs::read_to_string(d.join(".quillo/client/._notes")).unwrap(), "my notes");
+        std::fs::remove_file(d.join(".quillo/client/._notes")).unwrap();
+        // A `.DS_Store` without its magic, and `Thumbs.db` as a folder, are not litter either.
+        std::fs::write(d.join(".quillo/client/.DS_Store"), "mine").unwrap();
+        refused(&d, &keys, ".DS_Store");
+        std::fs::remove_file(d.join(".quillo/client/.DS_Store")).unwrap();
+        for folder in ["._data", "b/._data", "Thumbs.db"] {
+            std::fs::create_dir_all(d.join(".quillo/client").join(folder)).unwrap();
+            std::fs::write(d.join(".quillo/client").join(folder).join("x.txt"), "mine").unwrap();
+            refused(&d, &keys, folder);
+            assert_eq!(std::fs::read_to_string(d.join(".quillo/client").join(folder).join("x.txt")).unwrap(), "mine");
+            std::fs::remove_dir_all(d.join(".quillo/client").join(folder)).unwrap();
+        }
+        // A link where the cache's file is, to the program's own.
+        #[cfg(unix)]
+        {
+            std::fs::write(d.join("mine.js"), "mine").unwrap();
+            std::fs::remove_file(d.join(".quillo/client/quillo.js")).unwrap();
+            std::os::unix::fs::symlink(d.join("mine.js"), d.join(".quillo/client/quillo.js")).unwrap();
+            refused(&d, &keys, "quillo.js");
+            assert_eq!(std::fs::read_to_string(d.join("mine.js")).unwrap(), "mine");
+        }
     }
 }
 

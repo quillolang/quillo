@@ -213,23 +213,67 @@ fn own_place(p: &Path, shown: &Path, program: &Path, within: Option<&Path>) -> R
     Ok(Some(to))
 }
 
-/// The names a `.quillo/client` Quillo writes holds, and its folders' files.
-const CACHE_NAMES: &[&str] = &["r", "b", "c", "d", "manifest.json", "manifest.mac", "quillo.js"];
 
-/// What a file browser leaves in any folder it shows (Finder's `.DS_Store` and `._*`, Windows'
-/// `Thumbs.db` and `desktop.ini`): not the program's, and never what keeps a cache from being
-/// replaced (FEEDBACK107.md, Q-1583's third review; branch feedback107-109).
-fn browser_litter(name: &str) -> bool {
-    name == ".DS_Store" || name.starts_with("._") || name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini")
+/// The first `n` bytes of the regular file `p`, read without following a link.
+fn head_of(p: &Path, n: usize) -> Option<Vec<u8>> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW);
+    let f = o.open(p).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut b = Vec::with_capacity(n);
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, n as u64), &mut b).ok()?;
+    Some(b)
 }
 
-/// Whether `p` is a folder only the client cache could have made: nothing but `CACHE_NAMES`, its
-/// folders holding only `<hash>.js` files (and a file browser's litter anywhere), and, with
-/// `whole`, a manifest of the cache's, or none at all (empty, or a cache of before 0.8.24 whose
-/// build stopped before it wrote one). Err names, relative to it, the first thing that is not the
-/// cache's. A build replaces, and a failed one deletes, only such a folder: with `.quillo -> app`,
-/// a folder `app/client` of the program's was deleted (FEEDBACK107.md, Q-1583's second and third
-/// reviews; branch feedback107-109).
+/// Whether the entry `p` named `name` is what a file browser leaves in a folder it shows: a
+/// regular file, never a folder or a link, and by what it holds, not its name alone: Finder's
+/// `._*` (AppleDouble, 00 05 16 07) and `.DS_Store` (00 00 00 01 "Bud1"), Windows' `Thumbs.db` and
+/// `desktop.ini` under 1 MB. A real `._notes` of the program's was deleted with the cache
+/// (FEEDBACK107.md, Q-1583's third and fourth reviews; branch feedback107-109).
+fn browser_litter(p: &Path, name: &str) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return false };
+    if !m.is_file() {
+        return false;
+    }
+    if name == ".DS_Store" {
+        head_of(p, 8).is_some_and(|h| h == [0, 0, 0, 1, b'B', b'u', b'd', b'1'])
+    } else if name.starts_with("._") {
+        head_of(p, 4).is_some_and(|h| h == [0, 5, 0x16, 7])
+    } else {
+        (name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini")) && m.len() < 1 << 20
+    }
+}
+
+/// Whether `p` is a regular file (no folder, no link).
+fn plain_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
+}
+
+/// Whether the regular file `p` is the whole bundle a Quillo build before 0.8.24 wrote: its
+/// opening and its version line (`VERSION="0.8.`), as 0.8.23 wrote them, or, for a program with
+/// no component, the empty wrapper it wrote.
+fn old_whole_bundle(p: &Path) -> bool {
+    let Some(b) = head_of(p, 16 << 20) else { return false };
+    let text = String::from_utf8_lossy(&b);
+    // A program with no component's: the empty wrapper alone.
+    text == "(function () {\n\"use strict\";\n})();\n"
+        || text.starts_with("(function () {\n\"use strict\";") && text.contains("class QuilloError extends Error{}") && text.contains("VERSION=\"0.")
+}
+
+/// Whether `p` is a folder only the client cache could have made: nothing but its folders `r`,
+/// `b`, `c`, `d` (real folders) of `<hash>.js` files and its `quillo.js`, `manifest.json` and
+/// `manifest.mac`, each a regular file, and a file browser's litter anywhere (`browser_litter`);
+/// with `whole`, a manifest of the cache's, or none, where `quillo.js` is absent or the bundle an
+/// earlier Quillo wrote (a build before 0.8.24 that stopped before its manifest). Err names,
+/// relative to it, the first thing that is not the cache's. A build replaces, and a failed one
+/// deletes, only such a folder: with `.quillo -> app`, a folder `app/client` of the program's was
+/// deleted, and with names alone judged, `web/client/quillo.js` of the program's was overwritten
+/// and a folder named `quillo.js` deleted (FEEDBACK107.md, Q-1583's second to fourth reviews;
+/// branch feedback107-109).
 fn cache_made(p: &Path, whole: bool) -> Result<(), String> {
     if !std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
         return Err(String::new());
@@ -239,31 +283,44 @@ fn cache_made(p: &Path, whole: bool) -> Result<(), String> {
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let n = e.file_name().to_string_lossy().into_owned();
-        if browser_litter(&n) {
-            continue;
-        }
-        if !CACHE_NAMES.contains(&n.as_str()) {
-            return Err(n);
-        }
-        if n.len() == 1 {
-            if !e.file_type().is_ok_and(|t| t.is_dir()) {
-                return Err(n);
-            }
-            let mut inner: Vec<std::fs::DirEntry> = std::fs::read_dir(e.path()).map_err(|_| n.clone())?.flatten().collect();
-            inner.sort_by_key(|f| f.file_name());
-            for f in inner {
-                let fname = f.file_name().to_string_lossy().into_owned();
-                if browser_litter(&fname) {
-                    continue;
+        let path = e.path();
+        match n.as_str() {
+            "r" | "b" | "c" | "d" => {
+                if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    return Err(n);
                 }
-                if !(f.file_type().is_ok_and(|t| t.is_file()) && fname.strip_suffix(".js").is_some_and(is_hash)) {
-                    return Err(format!("{n}/{fname}"));
+                let mut inner: Vec<std::fs::DirEntry> = std::fs::read_dir(&path).map_err(|_| n.clone())?.flatten().collect();
+                inner.sort_by_key(|f| f.file_name());
+                for f in inner {
+                    let fname = f.file_name().to_string_lossy().into_owned();
+                    let fp = f.path();
+                    let ours = fname.strip_suffix(".js").is_some_and(is_hash) && plain_file(&fp);
+                    if !ours && !browser_litter(&fp, &fname) {
+                        return Err(format!("{n}/{fname}"));
+                    }
+                }
+            }
+            "quillo.js" | "manifest.json" | "manifest.mac" => {
+                if !plain_file(&path) {
+                    return Err(n);
+                }
+            }
+            _ => {
+                if !browser_litter(&path, &n) {
+                    return Err(n);
                 }
             }
         }
     }
-    if whole && std::fs::symlink_metadata(p.join("manifest.json")).is_ok() && !std::fs::read(p.join("manifest.json")).is_ok_and(|b| serde_json::from_slice::<ClientManifest>(&b).is_ok()) {
-        return Err("manifest.json".into());
+    if whole {
+        let manifest = p.join("manifest.json");
+        if std::fs::symlink_metadata(&manifest).is_ok() {
+            if !std::fs::read(&manifest).is_ok_and(|b| serde_json::from_slice::<ClientManifest>(&b).is_ok()) {
+                return Err("manifest.json".into());
+            }
+        } else if std::fs::symlink_metadata(p.join("quillo.js")).is_ok() && !old_whole_bundle(&p.join("quillo.js")) {
+            return Err("quillo.js".into());
+        }
     }
     Ok(())
 }
@@ -343,7 +400,7 @@ fn clear_leftovers(dir: &Path) {
         let gone = if rest.starts_with(".old-") {
             true
         } else if let Some(r) = rest.strip_prefix(".new-") {
-            let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d > std::time::Duration::from_secs(3600)));
+            let old = newest_change(&e.path()).is_some_and(|t| t.elapsed().is_ok_and(|d| d > std::time::Duration::from_secs(3600)));
             #[cfg(unix)]
             {
                 old && r.split('-').next().and_then(|p| p.parse::<i32>().ok()).is_some_and(|pid| {
@@ -363,6 +420,32 @@ fn clear_leftovers(dir: &Path) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+}
+
+/// When anything in the folder `p` last changed: it, its entries and theirs (a cache's depth), at
+/// most 10,000 looked at; a build still writing in a subfolder leaves the top's time alone
+/// (Q-1583's fourth review).
+fn newest_change(p: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = std::fs::symlink_metadata(p).ok()?.modified().ok()?;
+    let mut seen = 0usize;
+    let mut todo = vec![(p.to_path_buf(), 0u8)];
+    while let Some((d, depth)) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 10_000 {
+                return Some(std::time::SystemTime::now());
+            }
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
+            if let Ok(t) = m.modified() {
+                newest = newest.max(t);
+            }
+            if m.is_dir() && depth < 1 {
+                todo.push((e.path(), depth + 1));
+            }
+        }
+    }
+    Some(newest)
 }
 
 /// The cache as it is written: a new folder beside `.quillo/client`, each file made new in it
@@ -519,57 +602,90 @@ fn user_key(program: &Path, make: bool) -> Result<[u8; 32], NoKey> {
     read_key(&file).ok_or_else(|| not_own(&file))
 }
 
-/// Where root's `quillo build` records each cache it builds: a file named by the SHA-256 of the
-/// cache folder's real path, holding the SHA-256 of its manifest, root's, 0644, in folders root's,
-/// 0755. Another user's `quillo run` serves a cache wholly root's only where its record is there,
-/// root's alone, and names that manifest: what `sudo git clone`, `sudo tar x` or `sudo unzip`
-/// brings has none, and no other user can write one. A key every user could read could sign any
-/// cache (FEEDBACK107.md, Q-1578's second and third reviews; branch feedback107-109).
+/// Where root's `quillo build` records each cache it builds: a file named by the SHA-256 of its
+/// manifest, root's, 0644, in folders root's, 0755. Another user's `quillo run` serves a cache
+/// wholly root's only where its manifest's record is there, root's alone: what `sudo git clone`,
+/// `sudo tar x` or `sudo unzip` brings has none, and no other user can write one. By the manifest,
+/// not the folder: a `cp -a` of a release, or a staging folder renamed, keeps its cache; its files
+/// are each still checked for their owner and hash. A key every user could read could sign any
+/// cache (FEEDBACK107.md, Q-1578's second to fourth reviews; branch feedback107-109).
 const RECORDS_DIR: &str = "/var/lib/quillo/caches";
 
-/// The record of the cache at `dir` (its real path) in `records`.
-fn record_path(records: &Path, dir: &Path) -> PathBuf {
-    records.join(sha256_hex(dir.as_os_str().as_encoded_bytes()))
+/// How long a record no build has touched is kept: a root build removes older ones.
+const RECORD_DAYS: u64 = 180;
+
+/// The record of the manifest `bytes` in `records`.
+fn record_path(records: &Path, bytes: &[u8]) -> PathBuf {
+    records.join(sha256_hex(bytes))
 }
 
-/// Writes the record of the cache at `dir` with manifest `manifest` in `records`, every mode set
-/// as said whatever the umask (027 left the service's user unable to read it).
-fn write_record(records: &Path, dir: &Path, manifest: &[u8]) -> Result<PathBuf, String> {
-    let dir = std::fs::canonicalize(dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))?;
-    std::fs::create_dir_all(records).map_err(|e| format!("cannot make {}: {}", records.display(), e))?;
-    #[cfg(unix)]
-    for d in [records.parent(), Some(records)].into_iter().flatten() {
-        std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| format!("cannot set {}: {}", d.display(), e))?;
+/// Why `d` is not a folder of `owner`'s alone (a real folder, not a link, that no one else may
+/// write), if it is not.
+fn owners_folder(d: &Path, owner: u32) -> Option<String> {
+    let alone = std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && owned_by(&m, Some(owner)));
+    (!alone).then(|| format!("{} is not root's alone (a link, another user's, or others may write it)", d.display()))
+}
+
+/// What root's build does after the cache is in place (`build_and_write_as`): records its manifest
+/// `bytes` in `records` as `owner`'s (root's, 0), each folder on the way made 0755 where missing
+/// and checked, never through a link, the record written apart and renamed in (a new time for one
+/// there), and records no build touched for `RECORD_DAYS` removed (FEEDBACK107.md, Q-1578's third
+/// and fourth reviews; branch feedback107-109).
+fn record_build(records: &Path, bytes: &[u8], owner: u32) -> Result<PathBuf, String> {
+    let base = records.parent().unwrap_or(records);
+    let top = base.parent().unwrap_or(base);
+    for d in [top, base, records] {
+        if std::fs::symlink_metadata(d).is_err() {
+            std::fs::create_dir(d).map_err(|e| format!("cannot make {}: {}", d.display(), e))?;
+            #[cfg(unix)]
+            std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| format!("cannot set {}: {}", d.display(), e))?;
+        }
     }
-    let file = record_path(records, &dir);
+    for d in [base, records] {
+        if let Some(why) = owners_folder(d, owner) {
+            return Err(why);
+        }
+    }
+    let file = record_path(records, bytes);
     let tmp = beside(&file, "new")?;
     let wrote = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).and_then(|mut f| {
         #[cfg(unix)]
         f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
-        f.write_all(sha256_hex(manifest).as_bytes())
+        f.write_all(sha256_hex(bytes).as_bytes())
     });
     let put = wrote.and_then(|_| std::fs::rename(&tmp, &file));
     if put.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     put.map_err(|e| format!("cannot write {}: {}", file.display(), e))?;
+    if let Ok(rd) = std::fs::read_dir(records) {
+        let limit = std::time::Duration::from_secs(RECORD_DAYS * 24 * 3600);
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let stale = std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|d| d > limit)));
+            if stale && n.len() == 64 && n.bytes().all(|c| c.is_ascii_hexdigit()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     Ok(file)
 }
 
-/// Whether the record of the cache at `dir` in `records` is there, `owner`'s alone (it and its
-/// folder), and names the manifest `bytes`; why not, if not.
-fn record_ok(records: &Path, dir: &Path, bytes: &[u8], owner: Option<u32>) -> Result<(), String> {
-    let file = record_path(records, dir);
+/// Whether the record of the manifest `bytes` in `records` is there, `owner`'s alone (it, its
+/// folder and the one above), and names it; why not, if not.
+fn record_ok(records: &Path, bytes: &[u8], owner: Option<u32>) -> Result<(), String> {
+    let file = record_path(records, bytes);
     if std::fs::symlink_metadata(&file).is_err() {
         return Err(format!("there is no root record at {}; build it with `sudo quillo build`", file.display()));
     }
     let alone = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| owned_by(&m, owner));
-    if !alone(records) || !alone(&file) {
+    let base = records.parent().unwrap_or(records);
+    if !alone(base) || !alone(records) || !alone(&file) || !plain_file(&file) {
         return Err(format!("the root record at {} is not root's alone (a link, another user's, or others may write it)", file.display()));
     }
     match read_key_text(&file) {
         Some(t) if t.trim() == sha256_hex(bytes) => Ok(()),
-        _ => Err(format!("the root record at {} is of another build; build it again with `sudo quillo build`", file.display())),
+        _ => Err(format!("the root record at {} is not this build's; build it again with `sudo quillo build`", file.display())),
     }
 }
 
@@ -597,7 +713,7 @@ fn is_root() -> bool {
 }
 
 /// The key this process's builds sign with and its runs check first: any user's but root's, whose
-/// builds are recorded instead (`write_record`).
+/// builds are recorded instead (`record_build`).
 fn own_key(program: &Path, make: bool) -> Result<[u8; 32], NoKey> {
     if is_root() {
         Err(NoKey::Absent(format!("root's builds are recorded in {RECORDS_DIR}, not signed")))
@@ -683,6 +799,12 @@ fn public_env_now(names: impl Iterator<Item = String>) -> BTreeMap<String, Optio
 /// Written in a new folder beside it and put in place whole, signed with this user's key
 /// (FEEDBACK107.md, Q-1578, Q-1583; branch feedback107-109).
 pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String> {
+    build_and_write_as(it, max_js, is_root().then_some((Path::new(RECORDS_DIR), 0)))
+}
+
+/// `build_and_write`, as root (`records` and its owner given) or as any other user (None): root's
+/// build records its manifest and signs nothing (FEEDBACK107.md, Q-1578's fourth review).
+fn build_and_write_as(it: &Interp, max_js: Option<usize>, root: Option<(&Path, u32)>) -> Result<(), String> {
     let dir = cache_dir(it);
     let place = cache_place(&dir)?;
     if let Some(why) = not_the_caches(&place, &dir) {
@@ -846,7 +968,7 @@ pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String>
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("cannot encode manifest: {e}"))?;
     out.put("manifest.json", manifest_json.as_bytes())?;
-    if !is_root() {
+    if root.is_none() {
         match own_key(it.src_dir(), true) {
             Ok(key) => out.put("manifest.mac", manifest_mac(&key, manifest_json.as_bytes()).as_bytes())?,
             Err(no) => eprintln!(
@@ -858,8 +980,8 @@ pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String>
     }
     out.finish(&place)?;
     // Root's build, recorded where only root writes (Q-1578's third review).
-    if is_root() {
-        if let Err(e) = write_record(Path::new(RECORDS_DIR), &place, manifest_json.as_bytes()) {
+    if let Some((records, owner)) = root {
+        if let Err(e) = record_build(records, manifest_json.as_bytes(), owner) {
             eprintln!("quillo: {e}; another user's `quillo run` compiles the client at start instead of using {}", dir.display());
         }
     }
@@ -1082,7 +1204,7 @@ fn signed_here(dir: &Path, bytes: &[u8], program: &Path, owner: Option<u32>, rec
     if owner.is_none() || !theirs(dir) || !theirs(&dir.join("manifest.json")) {
         return Err(None);
     }
-    record_ok(records, dir, bytes, owner).map_err(Some)?;
+    record_ok(records, bytes, owner).map_err(Some)?;
     Ok(owner)
 }
 
@@ -1230,70 +1352,84 @@ pub fn parse_byte_budget(s: &str) -> Result<usize, String> {
 mod tests {
     use super::*;
 
-    // A cache wholly of the trusted owner's (root's, where a release is built as root and served by
-    // a service's user), recorded by its build, is served without this user's key; with no record
-    // (what `sudo git clone` brings), a record of another build or not the owner's alone, one file
-    // or folder of anyone else's or that others may write, it is not, and the reason is said.
-    // Tests cannot make files root's, so the owner here is this user, given as root would be, and
-    // the records' folder a temporary one (FEEDBACK107.md, Q-1578's reviews; branch
-    // feedback107-109).
+    const COUNTER: &str = "component Counter() {\n    state n = 0\n    return <button onclick={() => { n += 1 }}>{str(n)}</button>\n}\nroute GET / = <html><body><Counter/></body></html>\n";
+
+    /// A program in `d/<name>`, loaded.
+    fn program(d: &Path, name: &str) -> Interp {
+        std::fs::create_dir_all(d.join(name)).unwrap();
+        let main = d.join(name).join("app.qwe");
+        if !main.exists() {
+            std::fs::write(&main, COUNTER).unwrap();
+        }
+        let mut it = Interp::new(&d.join(name));
+        it.load_file(&main).unwrap();
+        it
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    // Root's build (the function production calls, its records' folder and owner given: tests
+    // cannot make files root's, so the owner is this user) records the manifest, signs nothing,
+    // and a cache wholly of the owner's with its record is served without this user's key, also
+    // from a copy of the release. With no record (what `sudo git clone` brings), one not this
+    // build's or not the owner's alone, a file or folder others may write, it is not, and the
+    // reason is said (FEEDBACK107.md, Q-1578's reviews; branch feedback107-109).
     #[cfg(unix)]
     #[test]
     fn a_cache_wholly_of_the_owners_is_served_when_recorded() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let d = std::env::temp_dir().join(format!("quillo-cc-owner-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("app")).unwrap();
-        let main = d.join("app/app.qwe");
-        std::fs::write(&main, "component Counter() {\n    state n = 0\n    return <button onclick={() => { n += 1 }}>{str(n)}</button>\n}\nroute GET / = <html><body><Counter/></body></html>\n").unwrap();
-        let mut it = Interp::new(&d.join("app"));
-        it.load_file(&main).unwrap();
-        // Under a umask of 027, as root's may be: the modes are set, not left to it.
-        // SAFETY: umask has no preconditions; restored below.
-        let was = unsafe { libc::umask(0o027) };
-        build_and_write(&it, None).unwrap();
-        let dir = cache_dir(&it);
-        let real = cache_place(&dir).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
         let records = d.join("lib/quillo/caches");
+        let me = std::fs::metadata(&d).unwrap().uid();
+        // A record no build touched for 180 days goes; another name is left.
+        std::fs::create_dir_all(&records).unwrap();
+        let stale = records.join("a".repeat(64));
+        std::fs::write(&stale, "x").unwrap();
+        std::fs::write(records.join("notes"), "x").unwrap();
+        for f in [&stale, &records.join("notes")] {
+            assert!(std::process::Command::new("touch").args(["-t", "202001010000"]).arg(f).status().unwrap().success());
+        }
+        let it = program(&d, "app");
+        build_and_write_as(&it, None, Some((&records, me))).unwrap();
+        assert!(!stale.exists() && records.join("notes").exists());
+        let dir = cache_dir(&it);
+        assert!(!dir.join("manifest.mac").exists());
         let manifest = std::fs::read(dir.join("manifest.json")).unwrap();
-        let rec = write_record(&records, &real, &manifest).unwrap();
-        unsafe { libc::umask(was) };
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&records), mode(records.parent().unwrap()), mode(&rec)), (0o755, 0o755, 0o644));
-        assert_eq!((mode(&dir), mode(&dir.join("b")), mode(&dir.join("quillo.js"))), (0o755, 0o755, 0o644));
-        assert_eq!(mode(&dir.join("manifest.json")), 0o644);
-        // Not under this user's key: as root's build is to the service's user.
-        std::fs::remove_file(dir.join("manifest.mac")).unwrap();
+        let rec = record_path(&records, &manifest);
+        assert_eq!(mode(&rec), 0o644);
+        let real = cache_place(&dir).unwrap();
         let set = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
-        let me = std::fs::metadata(&dir).unwrap().uid();
-        let mut it = Interp::new(&d.join("app"));
-        it.load_file(&main).unwrap();
+        let mut it = program(&d, "app");
         let mut load = |owner: Option<u32>| try_load_as(&mut it, &dir, &real, owner, &records).unwrap();
         assert!(load(Some(me)));
         assert!(!load(Some(me + 1)));
         assert!(!load(None));
-        let manifest_text = String::from_utf8(manifest.clone()).unwrap();
-        let why = |owner: u32| signed_here(&real, &manifest, &d.join("app"), Some(owner), &records).err().flatten();
-        assert_eq!(why(me), None);
+        let why = || signed_here(&real, &manifest, &d.join("app"), Some(me), &records).err().flatten();
+        assert_eq!(why(), None);
         // No record (brought, not built): refused, the reason given.
         std::fs::rename(&rec, d.join("kept")).unwrap();
         assert!(!load(Some(me)));
-        assert_eq!(why(me).unwrap(), format!("there is no root record at {}; build it with `sudo quillo build`", rec.display()));
+        assert_eq!(why().unwrap(), format!("there is no root record at {}; build it with `sudo quillo build`", rec.display()));
         std::fs::rename(d.join("kept"), &rec).unwrap();
         assert!(load(Some(me)));
-        // A record of another build.
+        // A record that does not name this manifest.
         std::fs::write(&rec, sha256_hex(b"another")).unwrap();
-        assert!(!load(Some(me)));
-        assert_eq!(why(me).unwrap(), format!("the root record at {} is of another build; build it again with `sudo quillo build`", rec.display()));
-        std::fs::write(&rec, sha256_hex(manifest_text.as_bytes())).unwrap();
+        assert_eq!(why().unwrap(), format!("the root record at {} is not this build's; build it again with `sudo quillo build`", rec.display()));
+        std::fs::write(&rec, sha256_hex(&manifest)).unwrap();
         assert!(load(Some(me)));
-        // A record or its folder others may write, or a link to one.
-        for p in [&rec, &records] {
-            let m = mode(p);
-            set(p, m | 0o020);
+        // The record, its folder or the one above others may write, or a link to one.
+        for p in [rec.clone(), records.clone(), records.parent().unwrap().to_path_buf()] {
+            let m = mode(&p);
+            set(&p, m | 0o020);
             assert!(!load(Some(me)));
-            assert!(why(me).unwrap().contains("is not root's alone"));
-            set(p, m);
+            assert!(why().unwrap().contains("is not root's alone"), "{}", p.display());
+            set(&p, m);
         }
         std::fs::rename(&rec, d.join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(d.join("elsewhere"), &rec).unwrap();
@@ -1303,16 +1439,65 @@ mod tests {
         assert!(load(Some(me)));
         // A bundle others may write; then a folder; then the cache folder.
         let b = std::fs::read_dir(dir.join("b")).unwrap().next().unwrap().unwrap().path();
-        set(&b, 0o664);
-        assert!(!load(Some(me)));
-        set(&b, 0o644);
-        set(&dir.join("r"), 0o775);
-        assert!(!load(Some(me)));
-        set(&dir.join("r"), 0o755);
-        set(&dir, 0o775);
-        assert!(!load(Some(me)));
-        set(&dir, 0o755);
+        for p in [b, dir.join("r"), dir.clone()] {
+            let m = mode(&p);
+            set(&p, m | 0o020);
+            assert!(!load(Some(me)));
+            set(&p, m);
+        }
         assert!(load(Some(me)));
+        // A copy of the release (`cp -a`), its record by the manifest: served there too.
+        assert!(std::process::Command::new("cp").args(["-a"]).arg(d.join("app")).arg(d.join("copy")).status().unwrap().success());
+        let mut copy = program(&d, "copy");
+        let cdir = cache_dir(&copy);
+        let creal = cache_place(&cdir).unwrap();
+        assert!(try_load_as(&mut copy, &cdir, &creal, Some(me), &records).unwrap());
+        // Root's build refuses a records' folder others may write, or one that is a link.
+        set(&records, 0o775);
+        assert!(record_build(&records, &manifest, me).unwrap_err().contains("is not root's alone"));
+        set(&records, 0o755);
+        std::fs::rename(&records, d.join("moved")).unwrap();
+        std::os::unix::fs::symlink(d.join("moved"), &records).unwrap();
+        assert!(record_build(&records, &manifest, me).unwrap_err().contains("is not root's alone"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // Each mode is set, not left to the umask: under root's 027 the service's user could read
+    // none of it. Run in a child process, as the umask is the whole process's (Q-1578's third and
+    // fourth reviews).
+    #[cfg(unix)]
+    #[test]
+    fn modes_are_set_whatever_the_umask() {
+        use std::os::unix::fs::MetadataExt;
+        if std::env::var_os("QUILLO_UMASK_CHILD").is_none() {
+            let o = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["client_cache::tests::modes_are_set_whatever_the_umask", "--exact", "--test-threads=1"])
+                .env("QUILLO_UMASK_CHILD", "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && out.contains("1 passed"), "{}{}", out, String::from_utf8_lossy(&o.stderr));
+            return;
+        }
+        // SAFETY: umask has no preconditions; this process runs this test alone.
+        unsafe { libc::umask(0o027) };
+        let d = std::env::temp_dir().join(format!("quillo-cc-umask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let me = std::fs::metadata(&d).unwrap().uid();
+        let records = d.join("lib/quillo/caches");
+        let it = program(&d, "app");
+        build_and_write_as(&it, None, Some((&records, me))).unwrap();
+        let dir = cache_dir(&it);
+        let rec = record_path(&records, &std::fs::read(dir.join("manifest.json")).unwrap());
+        assert_eq!(
+            [mode(&d.join("lib")), mode(records.parent().unwrap()), mode(&records), mode(&rec)],
+            [0o755, 0o755, 0o755, 0o644]
+        );
+        assert_eq!(
+            [mode(&d.join("app/.quillo")), mode(&dir), mode(&dir.join("b")), mode(&dir.join("quillo.js")), mode(&dir.join("manifest.json"))],
+            [0o755, 0o755, 0o755, 0o644, 0o644]
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }
