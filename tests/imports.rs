@@ -199,7 +199,7 @@ fn mistakes_say_what_to_write() {
         ("import module lib/a.qwe use A".to_string(), "what runs in the browser starts with".to_string()),
         ("client lib/a.qwe use one".to_string(), "`client` is for what runs in the browser, a .js or .mjs file or an address; lib/a.qwe is Quillo: import lib/a.qwe use ...".to_string()),
         ("preload lib/a.qwe use one".to_string(), "`preload` is for what runs in the browser".to_string()),
-        ("import lib/a.qwe use * as all".to_string(), "`* as all` takes a whole ES module, not `lib/a.qwe`".to_string()),
+        ("import lib/a.qwe use * as all".to_string(), "a file's names are taken one by one, not under one name: `import lib/a.qwe use price, rate`, or `use lib/a.qwe` for all of them".to_string()),
         (format!("client \"{}\" use *", url), "a script gives the page names of its own".to_string()),
         (format!("client \"{}\" use * as all", url), "write client module".to_string()),
         (format!("client module \"{}\" use default", url), "a module's default export needs a name of yours".to_string()),

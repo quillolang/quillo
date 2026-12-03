@@ -445,12 +445,12 @@ fn a_used_folder_cannot_be_read() {
     let app = App::new("use-dir", &[("main.qwe", "use \"lib.qwe\"\n"), ("lib.qwe/x", "")]);
     let d = app.check(Options::default());
     assert_eq!(d.len(), 1, "{:?}", d);
-    assert!(d[0].starts_with("main.qwe:1 cannot read "), "{:?}", d);
+    assert_eq!(d[0], "main.qwe:1 lib.qwe is a folder: name a .qwe file in it", "{:?}", d);
 }
 
 #[test]
 fn newer_syntax_in_a_used_file_is_noted() {
-    let app = App::new("newer", &[("lib.qwe", "let x = 1 # 2\n"), ("main.qwe", "use \"lib.qwe\"\n")]);
+    let app = App::new("newer", &[("lib.qwe", "let x = 1 frobnicate\n"), ("main.qwe", "use \"lib.qwe\"\n")]);
     let a = check_file(&app.main());
     assert_eq!(a.syntax_errors.len(), 1);
     assert!(a.syntax_errors[0].0.ends_with("lib.qwe") && a.syntax_errors[0].1 == 1, "{:?}", a.syntax_errors);

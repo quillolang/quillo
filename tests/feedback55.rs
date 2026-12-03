@@ -2671,13 +2671,16 @@ fn a_missing_file_is_said_once_for_every_form() {
         ("two/written.qwe", "use helpers.qwe\nimport m.qwe use m\nprint(h(), m())\n"),
     ]);
     let check = |f: &str| s11_check(&d, f);
+    // Said as a file not there, from the program's folder (FEEDBACK108.md, Q-1619; branch
+    // feedback107-109).
+    let folder = d.canonicalize().unwrap().display().to_string();
     let (ok, out, _) = check("whole.qwe");
-    assert!(!ok && out == "whole.qwe:1: error: cannot read lib/b.qwe: No such file or directory (os error 2) (did you mean lib/bx.qwe?)\nquillo: 1 error\n", "{}", out);
+    assert!(!ok && out == format!("whole.qwe:1: error: there is no file lib/b.qwe (paths count from the program's folder, {folder}) (did you mean lib/bx.qwe?)\nquillo: 1 error\n"), "{}", out);
     for (f, want) in [
-        ("rs.qwe", "rs.qwe:1: error: cannot read imagin.rs: No such file or directory (os error 2) (did you mean imaging.rs?)\n"),
-        ("rs_whole.qwe", "rs_whole.qwe:1: error: cannot read imagin.rs: No such file or directory (os error 2) (did you mean imaging.rs?)\n"),
-        ("explicit.qwe", "explicit.qwe:1: error: cannot read helpers.rs: No such file or directory (os error 2) (did you mean helpers.qwe?)\n"),
-        ("explicit2.qwe", "explicit2.qwe:1: error: cannot read helpers.qwer: No such file or directory (os error 2) (did you mean helpers.qwe?)\n"),
+        ("rs.qwe", format!("rs.qwe:1: error: there is no file imagin.rs (paths count from the program's folder, {folder}) (did you mean imaging.rs?)\n")),
+        ("rs_whole.qwe", format!("rs_whole.qwe:1: error: there is no file imagin.rs (paths count from the program's folder, {folder}) (did you mean imaging.rs?)\n")),
+        ("explicit.qwe", format!("explicit.qwe:1: error: there is no file helpers.rs (paths count from the program's folder, {folder}) (did you mean helpers.qwe?)\n")),
+        ("explicit2.qwe", format!("explicit2.qwe:1: error: there is no file helpers.qwer (paths count from the program's folder, {folder}) (did you mean helpers.qwe?)\n")),
     ] {
         let (ok, out, _) = check(f);
         assert!(!ok && out == format!("{}quillo: 1 error\n", want), "{}: {}", f, out);
@@ -3512,7 +3515,7 @@ print(json.stringify(check_program("lib.qwe")))
     }
     assert!(lines[10].contains("path must stay inside the program's folder: ../x.qwe"), "{}", lines[10]);
     assert!(lines[11].contains("path must stay inside the program's folder: /etc/passwd"), "{}", lines[11]);
-    assert!(lines[12].contains("cannot read %2e%2e/x.qwe"), "{}", lines[12]);
+    assert!(lines[12].contains("there is no file %2e%2e/x.qwe (paths count from the program's folder)\""), "{}", lines[12]);
     for (i, line) in lines[13..19].iter().enumerate() {
         assert_eq!(*line, "[]", "use {}: {}", i, out);
     }
@@ -7538,14 +7541,14 @@ fn watch_reloads_when_a_file_the_failed_load_named_is_fixed_or_made() {
     std::fs::write(d.join("lib.qwe"), "fn ver() = 2\n").unwrap();
     until_logged(&log, "the fixed lib.qwe loads", || body_of(port, "/") == "2");
     let said = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(said.matches("expected an expression, found end of input").count(), 1, "{}", said);
+    assert_eq!(said.matches("lib.qwe:1: error: line 1 ends with `+`, and nothing follows it").count(), 1, "{}", said);
     assert!(said.contains("quillo: reloaded main.qwe (1 route)\n"), "{}", said);
     // A reload that fails for a file not there: the version before is served, the error said
     // once, and the file, made, loads it.
     std::fs::write(d.join("main.qwe"), "import lib.qwe use ver\nimport b.qwe use bee\nroute GET / = str(ver()) + bee()\n").unwrap();
     until_logged(&log, "the failed reload is said", || std::fs::read_to_string(&log).unwrap().contains("still serving the previous version"));
     let said = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(said.matches("cannot read b.qwe").count(), 1, "{}", said);
+    assert_eq!(said.matches("main.qwe:2: error: there is no file b.qwe (paths count from the program's folder").count(), 1, "{}", said);
     assert_eq!(body_of(port, "/"), "2");
     std::fs::write(d.join("b.qwe"), "fn bee() = \"B\"\n").unwrap();
     until_logged(&log, "the file made loads", || body_of(port, "/") == "2B");
@@ -7810,7 +7813,7 @@ fn lsp_a_project_opened_through_a_link_gets_its_diagnostics() {
     // Unsaved text with an error, the file on disk without.
     s.open(&uri, "fn ver() = 1 +\n");
     let got = s.published();
-    assert!(got.get(&uri).is_some_and(|m| m.len() == 1 && m[0].contains("expected an expression")), "{:?}", got);
+    assert!(got.get(&uri).is_some_and(|m| m.len() == 1 && m[0] == "line 1 ends with `+`, and nothing follows it"), "{:?}", got);
     assert!(!got.keys().any(|u| u.contains("/prog/lib.qwe")), "nothing under the real path: {:?}", got);
     // Fixed in the editor, though the disk is not: none.
     std::fs::write(d.join("prog/lib.qwe"), "fn ver() = 1 +\n").unwrap();
@@ -7822,7 +7825,7 @@ fn lsp_a_project_opened_through_a_link_gets_its_diagnostics() {
     s.notify("textDocument/didClose", serde_json::json!({ "textDocument": { "uri": uri } }));
     s.open(&real_uri, "fn ver() = 1 +\n");
     let got = s.published();
-    assert!(got.get(&real_uri).is_some_and(|m| m.len() == 1 && m[0].contains("expected an expression")), "{:?}", got);
+    assert!(got.get(&real_uri).is_some_and(|m| m.len() == 1 && m[0] == "line 1 ends with `+`, and nothing follows it"), "{:?}", got);
     s.notify("textDocument/didClose", serde_json::json!({ "textDocument": { "uri": real_uri } }));
     // Both files open through the link: what the program says of the main file is left to the
     // main file's own check, not published again under its real path.
@@ -7854,7 +7857,7 @@ fn lsp_one_file_open_through_two_links_is_told_under_both() {
     s.open(&u2, "fn ver() = 1 +\n");
     let got = s.published();
     for u in [&u1, &u2] {
-        assert!(got.get(u).is_some_and(|m| m.len() == 1 && m[0].contains("expected an expression")), "{}: {:?}", u, got);
+        assert!(got.get(u).is_some_and(|m| m.len() == 1 && m[0] == "line 1 ends with `+`, and nothing follows it"), "{}: {:?}", u, got);
     }
     // Fixed in one: cleared under both.
     s.notify("textDocument/didChange", serde_json::json!({ "textDocument": { "uri": u1, "version": 2 }, "contentChanges": [{ "text": "fn ver() = 2\n" }] }));
@@ -9337,8 +9340,8 @@ fn the_smallest_int_can_be_written() {
     );
     for (src, msg) in [
         ("print(5 - 9223372036854775808)\n", "number `9223372036854775808` is too large: the smallest int is written `-9223372036854775808`"),
-        ("print(9223372036854775808)\n", "number `9223372036854775808` is too large"),
-        ("print(-9223372036854775809)\n", "number `9223372036854775809` is too large"),
+        ("print(9223372036854775808)\n", "number `9223372036854775808` is past an int (at most 9223372036854775807)"),
+        ("print(-9223372036854775809)\n", "number `9223372036854775809` is past an int (at most 9223372036854775807)"),
     ] {
         let (ok, out) = check(src);
         assert!(!ok && out.contains(msg), "{}\n{}", src, out);

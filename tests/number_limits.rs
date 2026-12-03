@@ -117,9 +117,9 @@ fn running_totals_stop_at_the_step_that_overflows() {
 fn a_literal_too_large_for_an_int_is_refused_by_name() {
     assert_eq!(gives(MAX), MAX);
     refused(&[
-        ("9223372036854775808", "number `9223372036854775808` is too large"),
-        ("let x = 99999999999999999999", "number `99999999999999999999` is too large"),
-        ("1_000_000_000_000_000_000_000", "number `1000000000000000000000` is too large"),
+        ("9223372036854775808", "number `9223372036854775808` is past an int (at most 9223372036854775807): `9223372036854775808.0` is a float, `9223372036854775808m` a decimal"),
+        ("let x = 99999999999999999999", "number `99999999999999999999` is past an int (at most 9223372036854775807): `99999999999999999999.0` is a float, `99999999999999999999m` a decimal"),
+        ("1_000_000_000_000_000_000_000", "number `1000000000000000000000` is past an int (at most 9223372036854775807): `1000000000000000000000.0` is a float, `1000000000000000000000m` a decimal"),
     ]);
     // A float says the same number with a point, and has room.
     assert_eq!(gives("99999999999999999999.0"), "100000000000000000000");

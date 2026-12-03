@@ -889,7 +889,7 @@ pub enum LibHint {
 
 /// How a browser library is taken (branch library-hints): `module` for an ES module,
 /// whose exports are kept in the runtime rather than on the page, and a hint.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct LibOptions {
     pub module: bool,
     pub hint: Option<LibHint>,
@@ -899,6 +899,25 @@ pub struct LibOptions {
     /// Its path was written without an extension, which the parser gave it: the file is the
     /// `.qwe`, `.qwer` or `.rs` one there (FEEDBACK55.md, Q-819; branch feedback55).
     pub implied: bool,
+    /// The word it was written with when not `use`: `import`, `client`, `preload` or
+    /// `preconnect`, which a message about it names (FEEDBACK108.md, Q-1618; branch
+    /// feedback107-109).
+    pub word: Option<&'static str>,
+}
+
+/// Compared and shown by what the line means, not the word it was written with (`word`): `import
+/// lib/a.qwe use one` means what `use one from lib/a.qwe` did (FEEDBACK108.md, Q-1618; branch
+/// feedback107-109).
+impl PartialEq for LibOptions {
+    fn eq(&self, o: &Self) -> bool {
+        (self.module, self.hint, self.old, self.implied) == (o.module, o.hint, o.old, o.implied)
+    }
+}
+
+impl std::fmt::Debug for LibOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibOptions").field("module", &self.module).field("hint", &self.hint).field("old", &self.old).field("implied", &self.implied).finish()
+    }
 }
 
 /// Whether a script says by its name that it is an ES module (branch library-hints).

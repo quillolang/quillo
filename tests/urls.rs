@@ -543,7 +543,7 @@ mod refused {
         preconnect_module_path: "use go with module, preconnect from /assets/lib.js" => "`preconnect` is for a script at another address";
         preconnect_mjs_path: "use go with preconnect from /assets/lib.mjs" => "`preconnect` is for a script at another address";
         whole_without_module: r#"use * as THREE from "https://cdn.example/three.js""# => "write client module";
-        whole_of_a_qwe: "use * as Auth from lib/auth.qwe" => "takes a whole ES module, not `lib/auth.qwe`";
+        whole_of_a_qwe: "use * as Auth from lib/auth.qwe" => "a file's names are taken one by one, not under one name: `import lib/auth.qwe use price, rate`, or `use lib/auth.qwe` for all of them";
         default_unnamed: r#"use default with module from "https://cdn.example/lib.js""# => "default export needs a name of yours";
         default_unnamed_mjs: "use default from /assets/lib.mjs" => "default export needs a name of yours";
         module_of_a_plugin: "use go with module from plugin.qwer" => "are for a browser library";

@@ -4652,6 +4652,11 @@ impl Interp {
         }
         let path = &crate::modules::resolve_use(&src_dir, &from, path, options.implied);
         let full = src_dir.join(path);
+        // A file not there, of any kind, as `check` says it (FEEDBACK108.md, Q-1619; branch
+        // feedback107-109).
+        if let Err(e) = std::fs::metadata(&full) {
+            return fail(*line, crate::modules::unread_use(&src_dir, path, options.implied, &e, None, names.as_deref()));
+        }
         let key = full.canonicalize().unwrap_or_else(|_| full.clone());
         self.note_link(&full);
         // The file's names for a Rust file's functions, its own (FEEDBACK55.md, Q-816;
@@ -4684,8 +4689,9 @@ impl Interp {
                 other => other.map(|_| Value::Nil),
             };
         }
-        let src = crate::error::read_source(&full)
-            .map_err(|e| QuilloError::new(format!("cannot read {}: {}", full.display(), e), *line))?;
+        // Said as `check` says it, with the path as written from the program's folder
+        // (FEEDBACK108.md, Q-1619; branch feedback107-109).
+        let src = crate::error::read_source(&full).map_err(|e| QuilloError::new(crate::modules::unread_use(&src_dir, path, options.implied, &e, None, names.as_deref()), *line))?;
         let fname = full.display().to_string();
         let abs = source_path(&full);
         self.uses_atomic |= src.contains(".atomic");

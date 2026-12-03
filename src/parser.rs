@@ -481,6 +481,98 @@ pub fn blank_test_fns(src: &str) -> Result<Option<(String, usize)>, String> {
     Ok(Some((out, spans.len())))
 }
 
+/// What a `use` that takes a Quillo file under one name is told (FEEDBACK108.md, Q-1618; branch
+/// feedback107-109).
+fn one_name(path: &str) -> String {
+    format!("a file's names are taken one by one, not under one name: `import {0} use price, rate`, or `use {0}` for all of them", path)
+}
+
+/// Where the `}` of an attribute's `{` at `open` may go when left out: before each `>` (or `/>`) on
+/// its line outside brackets and strings that is no `=>`, `->`, `>=` or `>>`, in order; none
+/// where its `}` is on the line (FEEDBACK108.md, Q-1617; branch feedback107-109).
+fn tag_ends_on_line(text: &[char], open: usize) -> Vec<usize> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut found = Vec::new();
+    let mut i = open + 1;
+    while let Some(&c) = text.get(i) {
+        if c == '\n' {
+            break;
+        }
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    i += 1;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' | '`' => quote = Some(c),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Vec::new();
+                    }
+                }
+                '>' if depth == 0 && !matches!(text.get(i - 1), Some('=' | '-' | '>')) && !matches!(text.get(i + 1), Some('=' | '>')) => {
+                    found.push(if text.get(i - 1) == Some(&'/') { i - 1 } else { i });
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    found
+}
+
+/// The bracket that closes `open`.
+fn closing(open: char) -> char {
+    match open {
+        '(' => ')',
+        '[' => ']',
+        _ => '}',
+    }
+}
+
+/// ` of `if``, ` of `fn total``: what the `{` at `pos` is the body of, by the words its line
+/// starts with, when nothing else on that line before it is open; or nothing (FEEDBACK108.md,
+/// Q-1613; branch feedback107-109).
+fn opened_by(text: &[char], pos: usize) -> String {
+    if text.get(pos) != Some(&'{') {
+        return String::new();
+    }
+    let start = text[..pos].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+    let before: String = text[start..pos].iter().collect();
+    let line = before.trim().trim_start_matches('}').trim_start();
+    if line.contains(['{', '[']) || line.matches('(').count() != line.matches(')').count() || line.contains(" = ") || line.ends_with('=') {
+        return String::new();
+    }
+    let mut words = line.split_whitespace();
+    let first = words.next().unwrap_or("");
+    fn name(w: Option<&str>) -> Option<&str> {
+        w.map(|w| w.split(['(', '<']).next().unwrap_or("")).filter(|w| !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_'))
+    }
+    match first {
+        "if" | "else" | "for" | "while" | "match" => format!(" of `{}`", first),
+        "fn" | "view" | "component" | "type" => name(words.next()).map_or(String::new(), |n| format!(" of `{} {}`", first, n)),
+        "server" if words.next() == Some("fn") => name(words.next()).map_or(String::new(), |n| format!(" of `server fn {}`", n)),
+        "route" => {
+            let shown: String = line.chars().take(40).collect();
+            format!(" of `{}`", shown.trim_end())
+        }
+        _ => String::new(),
+    }
+}
+
+/// Whether a parse error `msg` is one more input could mend: the input ended inside a statement,
+/// with a bracket left open or an operator last (`parse_program`'s words for each),
+/// for the REPL to read on (FEEDBACK108.md, Q-1613; branch feedback107-109).
+pub fn wants_more(msg: &str) -> bool {
+    msg.contains("end of input") || msg.ends_with("and nothing follows it") || (msg.contains(" is never closed: add `") && (msg.ends_with("where it ends") || msg.ends_with("where its block ends")))
+}
+
 /// The column of `pos` on its line, in characters.
 fn col_at(text: &[char], pos: usize) -> u32 {
     text[..pos].iter().rev().take_while(|c| **c != '\n').count() as u32
@@ -1050,6 +1142,54 @@ impl Parser {
         self.word_at(n, "use")
     }
 
+    /// What a map written with its key and value not joined by `:` is told, at `found`, the
+    /// token after a block's first words: `{a 1}` and `{"a" 1}` (a value after the key), `{a = 1,`
+    /// (a `,` after an assignment), `{3: 4}` (a number key). By the text of the line up to the
+    /// last token read, from a `{` (FEEDBACK108.md, Q-1616; branch feedback107-109).
+    fn map_as_block(&self, found: &Tok) -> Option<&'static str> {
+        let text = self.lx.text();
+        let upto = self.last_end.min(text.len());
+        let start = text[..upto].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+        let line: String = text[start..upto].iter().collect();
+        let (before, after) = line.rsplit_once('{')?;
+        let after = after.trim();
+        // A `{` where a value goes: after `=`, `(`, `,`, `[`, `:` or `return`; a block's body
+        // (`if ok { print "hi" }`) is other code.
+        let before = before.trim_end();
+        if !(before.ends_with(['=', '(', ',', '[', ':']) && !before.ends_with("==") || before.ends_with("return") && !before.ends_with("_return")) {
+            return None;
+        }
+        let name = |w: &str| w.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && w.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let text_key = |w: &str| w.len() >= 2 && w.starts_with('"') && w.ends_with('"') && !w[1..w.len() - 1].contains('"');
+        match found {
+            // Not a function called without its parentheses, `{ log "x" }`: a word and then text is
+            // read as one (found in review).
+            Tok::Int(_) | Tok::Float(_) | Tok::Dec(_) | Tok::Str(_) | Tok::Ident(_) if text_key(after) || (name(after) && !matches!(found, Tok::Str(_)) && !self.is_function(after)) => {
+                Some("a map's key and value are joined by `:`: `{ a: 1 }`")
+            }
+            Tok::Comma => {
+                let (key, value) = after.split_once('=')?;
+                (name(key.trim()) && !value.starts_with(['=', '>']) && !value.trim().is_empty()).then_some("a map's key and value are joined by `:`: `{ a: 1 }`, not `=`")
+            }
+            Tok::Colon if !after.is_empty() && after.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '_') => Some("a map's key is a name or text: `\"3\": 4`"),
+            _ => None,
+        }
+    }
+
+    /// Whether `name` is a builtin's or a function this file declares (`fn name`): a call written
+    /// without its parentheses, not a map's key (FEEDBACK108.md, Q-1616, found in review; branch
+    /// feedback107-109). Asked only after an error.
+    fn is_function(&self, name: &str) -> bool {
+        let text: String = self.lx.text().iter().collect();
+        crate::builtins::names().iter().any(|n| n == name) || text.contains(&format!("fn {}(", name)) || text.contains(&format!("fn {} (", name))
+    }
+
+    /// The text of this line from `at`, a character index, to its end (FEEDBACK108.md, Q-1615;
+    /// branch feedback107-109).
+    fn rest_of_line_from(&self, at: usize) -> String {
+        self.lx.text().get(at..).unwrap_or_default().iter().take_while(|c| **c != '\n').collect()
+    }
+
     /// What is left of this statement's line, as written.
     fn rest_of_line(&self) -> String {
         (0..).map_while(|i| self.lx.peek_char_at(i).filter(|c| *c != '\n' && *c != ';')).collect()
@@ -1200,7 +1340,8 @@ impl Parser {
             return Err(QuilloError::new(format!(
                 "`{}` is for what runs in the browser, a .js or .mjs file or an address; {} is Quillo: import {} use ...", word, path, path), line));
         }
-        self.use_stmt(path, names, line, LibOptions { module, hint, old: false, implied: false })
+        let word = IMPORT_WORDS.iter().copied().find(|w| *w == word);
+        self.use_stmt(path, names, line, LibOptions { module, hint, old: false, implied: false, word })
     }
 
     /// What every way of taking from a file must agree with, however it was written.
@@ -1236,8 +1377,10 @@ impl Parser {
         if options.module || options.hint.is_some() {
             return Err(QuilloError::new(format!("`with module`, `with preload` and `with preconnect` are for a browser library (a `.js` file or an address), not `{}`", path), line));
         }
-        if let Some((_, alias)) = names.iter().flatten().find(|(n, _)| n == "*") {
-            return Err(QuilloError::new(format!("`* as {}` takes a whole ES module, not `{}`", alias, path), line));
+        // A Quillo or Rust file's names are taken one by one (FEEDBACK108.md, Q-1618; branch
+        // feedback107-109).
+        if names.iter().flatten().any(|(n, _)| n == "*") {
+            return Err(QuilloError::new(one_name(&path), line));
         }
         Ok(Stmt::Use(path, names, line, options))
     }
@@ -1251,12 +1394,97 @@ impl Parser {
 
     pub fn parse_program(&mut self) -> PResult<Vec<Stmt>> {
         match self.program() {
-            Err(mut e) if !self.trial && self.pending.borrow().is_some() => {
-                self.judge_fix(&mut e);
+            Err(mut e) if !self.trial => {
+                if self.pending.borrow().is_some() {
+                    self.judge_fix(&mut e);
+                }
+                self.left_open(&mut e);
                 Err(e)
             }
             r => r,
         }
+    }
+
+    /// The error leaving `parse_program`, said of what was left open or run together: a bracket
+    /// by where it opened (the innermost one open at the end of the input, or the one whose
+    /// closing bracket was wanted where a later line went on), a line ending in an operator, a
+    /// number run into letters; and never on a line past the file's last (FEEDBACK108.md, Q-1613,
+    /// Q-1620; branch feedback107-109). Not in a look ahead or a trial of a fix, which tell an
+    /// input that ended by its words.
+    #[cold]
+    fn left_open(&mut self, e: &mut QuilloError) {
+        let text = self.lx.text();
+        let first = self.lx.line - text[..self.lx.pos.min(text.len())].iter().filter(|c| **c == '\n').count() as u32;
+        let last = first + text.iter().filter(|c| **c == '\n').count() as u32 - u32::from(text.last() == Some(&'\n'));
+        if e.named.is_none() && e.fix.is_none() {
+            if let Some(m) = self.run_together(&e.msg) {
+                e.msg = m;
+            } else if e.msg == "unexpected end of input: missing `}`" || e.msg == "expected an expression, found end of input" || (e.msg.starts_with("expected `") && e.msg.ends_with("found end of input") && ["`)`", "`]`", "`}`"].iter().any(|c| e.msg[9..].starts_with(c))) {
+                if let Some(&(_, line, pos)) = self.lx.stack.last() {
+                    let open = text[pos];
+                    let of = opened_by(text, pos);
+                    let close = closing(open);
+                    let r#where = if of.is_empty() { "where it ends" } else { "where its block ends" };
+                    e.msg = format!("the `{}`{} on line {} is never closed: add `{}` {}", open, of, line, close, r#where);
+                    e.line = line;
+                } else if let Some(t) = self.lx.last.as_ref().filter(|_| e.msg == "expected an expression, found end of input").filter(|t| !matches!(t, Tok::Ident(_) | Tok::Int(_) | Tok::Float(_) | Tok::Dec(_) | Tok::Str(_) | Tok::RParen | Tok::RBrace | Tok::RBracket | Tok::Newline | Tok::Question | Tok::Semi | Tok::Eof)) {
+                    e.msg = format!("line {} ends with {}, and nothing follows it", self.lx.last_line, t.describe());
+                    e.line = self.lx.last_line;
+                }
+            } else if let Some((close, found)) = ["`)`", "`]`", "`}`"].iter().find_map(|c| {
+                let rest = e.msg.strip_prefix("expected ")?.strip_prefix(c)?;
+                let found = rest.rsplit_once(", found ")?.1;
+                (found.starts_with('`') && found.ends_with('`') && found.len() > 2).then(|| (c.as_bytes()[1] as char, found.to_string()))
+            }) {
+                let open = match close {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                // Or the one a `}` of the block around it took off the stack (`Lexer::dropped`).
+                let dropped = self.lx.dropped.filter(|d| text.get(d.2) == Some(&open) && close != '}' && found == "`}`");
+                if let Some(&(_, line, pos)) = self.lx.stack.iter().rev().filter(|s| s.1 < e.line).find(|s| text.get(s.2) == Some(&open)).or(dropped.as_ref().filter(|d| d.1 < e.line)) {
+                    e.msg = format!("the `{}`{} on line {} is never closed: add `{}` before {} on line {}", open, opened_by(text, pos), line, close, found, e.line);
+                    e.line = line;
+                }
+            }
+        }
+        if e.line > last {
+            e.line = last.max(first);
+        }
+    }
+
+    /// `12abc`, `1.5e`, `let 3x = 3`: a number and the word run into it, which the parser found
+    /// as two (FEEDBACK108.md, Q-1620; branch feedback107-109). What to say of the error `msg`, by
+    /// the word it found, where the parser read it.
+    fn run_together(&self, msg: &str) -> Option<String> {
+        let rest = msg.strip_prefix("expected ")?;
+        let word = rest.rsplit_once(", found `")?.1.split('`').next()?;
+        if word.is_empty() || !word.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        let text = self.lx.text();
+        let len = word.chars().count();
+        let is_word = |end: usize| end >= len && end <= text.len() && text[end - len..end].iter().copied().eq(word.chars());
+        let end = [self.peeked.as_ref().map(|_| self.peeked_end), Some(self.last_end)].into_iter().flatten().find(|&end| is_word(end))?;
+        let start = end - len;
+        let mut from = start;
+        while from > 0 && (text[from - 1].is_alphanumeric() || matches!(text[from - 1], '.' | '_')) {
+            from -= 1;
+        }
+        let number: String = text[from..start].iter().collect();
+        if !number.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        if word == "e" || word == "E" {
+            return Some(format!("`{}{}` has no exponent: `{}{}3`", number, word, number, word));
+        }
+        // A name being declared: the word before it.
+        let before: String = text[..from].iter().rev().skip_while(|c| **c == ' ' || **c == '\t').take_while(|c| c.is_alphanumeric() || **c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+        if matches!(before.as_str(), "let" | "state" | "fn" | "for" | "view" | "component" | "type" | "const" | "var") {
+            return Some(format!("`{}{}` is not a name: a name starts with a letter or `_`", number, word));
+        }
+        Some(format!("`{}{}` is neither a number nor a name: a name starts with a letter or `_`, and a number is written `12`, `1.5e3`, `12.5m` or `0x1F`", number, word))
     }
 
     fn program(&mut self) -> PResult<Vec<Stmt>> {
@@ -1302,6 +1530,39 @@ impl Parser {
             }
             Tok::Eof | Tok::RBrace => Ok(()),
             other => {
+                // `a if c else b`, Python's; `new Map()`, JavaScript's (FEEDBACK108.md, Q-1615;
+                // branch feedback107-109).
+                if matches!(&other, Tok::Ident(w) if w == "if") && self.rest_of_line_from(self.peeked_end).split_whitespace().any(|w| w == "else") {
+                    return self.err_at("there is no `a if c else b`: `c ? a : b`");
+                }
+                // `with db { ... }` on its own: effects follow a function's parameters; `with dbx`
+                // is told the effect it is close to (FEEDBACK108.md, Q-008; branch feedback107-109).
+                if let (Tok::Ident(w), Some("with")) = (&other, self.word_before().as_deref()) {
+                    let near = EFFECTS.iter().filter(|x| crate::check::edit_distance(w, x) <= if w.chars().count() <= 4 { 1 } else { 2 }).min_by_key(|x| crate::check::edit_distance(w, x));
+                    if let Some(x) = near {
+                        let mean = if x == w { String::new() } else { format!(" (did you mean `{}`?)", x) };
+                        return self.err_at(format!("expected end of statement, found `{}`{}: `with {}` goes after a function's parameters, `fn f() with {} {{ ... }}`", w, mean, x, x));
+                    }
+                }
+                if matches!(&other, Tok::Ident(_)) && self.word_before().as_deref() == Some("new") {
+                    return self.err_at("there is no `new`: a map is `{}`, a list `[]`, and a type is made by calling it, `User({ ... })`");
+                }
+                // `use lib/m.qwe as m`: a file taken under one name (FEEDBACK108.md, Q-1618; branch
+                // feedback107-109).
+                if matches!(&other, Tok::Ident(w) if w == "as") {
+                    let text = self.lx.text();
+                    let upto = self.lx.pos.min(text.len());
+                    let start = text[..upto].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+                    let line: String = text[start..upto].iter().collect();
+                    if let Some(path) = line.trim_start().strip_prefix("use ").and_then(|r| r.trim_end().strip_suffix("as")) {
+                        return self.err_at(one_name(path.trim()));
+                    }
+                }
+                // `{a 1}`, `{"a" 1}`, `{a = 1, b = 2}`: a map whose key and value are not joined
+                // by `:`, read as a block (FEEDBACK108.md, Q-1616; branch feedback107-109).
+                if let Some(h) = self.map_as_block(&other) {
+                    return self.err_at(h);
+                }
                 if let Some(h) = old_syntax_hint(&other) {
                     return self.err_at(h);
                 }
@@ -1449,7 +1710,15 @@ impl Parser {
                     // (FEEDBACK45.md, Q-519; branch feedback40-43).
                     if self.at(&Tok::Colon)? {
                         if let Pattern::Bind(n) = &pat {
-                            return self.err_at(format!("a `let` takes no type, but its value's: `let {} = ...`, or `int(...)` to make one", n));
+                            // `int(...)` named only where `int` was written (FEEDBACK108.md, Q-1621;
+                            // branch feedback107-109).
+                            let line = self.line()?;
+                            let saved = self.save();
+                            self.next()?;
+                            let int = matches!(self.peek()?, Tok::Ident(t) if t == "int");
+                            self.restore(saved);
+                            let make = if int { ", or `int(...)` to make one" } else { "" };
+                            return Err(QuilloError::new(format!("a `let` takes no type, but its value's: `let {} = ...`{}", n, make), line));
                         }
                     }
                     self.expect(&Tok::Assign, "`=`")?;
@@ -1966,7 +2235,7 @@ impl Parser {
                 return self.err_at("a function takes no `...rest`: take a list");
             }
             if self.at(&Tok::LBrace)? {
-                return self.destructured_params(&name);
+                return self.destructured_params(&name, &params);
             }
             let pname = self.expect_ident("a parameter name")?;
             let ty = self.param_type(&pname)?;
@@ -2182,7 +2451,7 @@ impl Parser {
                 return self.err_at("a function takes no `...rest`: take a list");
             }
             if self.at(&Tok::LBrace)? {
-                return self.destructured_params(&name);
+                return self.destructured_params(&name, &params);
             }
             let pname = self.expect_ident("a parameter name")?;
             let ty = if self.eat(&Tok::Colon)? { Some(self.parse_type()?) } else { None };
@@ -2547,10 +2816,17 @@ impl Parser {
             match t.tok {
                 Tok::Ident(e) if EFFECTS.contains(&e.as_str()) => effs.push(e),
                 other => {
+                    // `with dbx`: the effect it is close to (FEEDBACK108.md, Q-008; branch
+                    // feedback107-109).
+                    let near = match &other {
+                        Tok::Ident(w) => EFFECTS.iter().filter(|x| crate::check::edit_distance(w, x) <= if w.chars().count() <= 4 { 1 } else { 2 }).min_by_key(|x| crate::check::edit_distance(w, x)),
+                        _ => None,
+                    };
+                    let near = near.map_or(String::new(), |x| format!(" (did you mean `{}`?)", x));
                     return Err(QuilloError::new(
-                        format!("expected an effect after `with` ({}), found {}", EFFECTS.join(", "), other.describe()),
+                        format!("expected an effect after `with` ({}), found {}{}", EFFECTS.join(", "), other.describe(), near),
                         t.line,
-                    ))
+                    ));
                 }
             }
             if !self.eat(&Tok::Comma)? {
@@ -4044,6 +4320,8 @@ impl Parser {
                     None => return Err(QuilloError::new("map keys must be plain strings", t.line)),
                 },
                 Tok::LBracket => return Err(QuilloError::new("a map's key is a name or text, and for one in a variable use `set(m, k, v)`", t.line)),
+                // A number key (FEEDBACK108.md, Q-1616; branch feedback107-109).
+                Tok::Int(_) | Tok::Float(_) | Tok::Dec(_) => return Err(QuilloError::new("a map's key is a name or text: `\"3\": 4`", t.line)),
                 other => return Err(QuilloError::new(format!("expected a map key, found {}", other.describe()), t.line)),
             };
             if self.eat(&Tok::Colon)? {
@@ -4214,12 +4492,44 @@ impl Parser {
 
     /// React's `function Card({ title, body })`: a view's props are its parameters, each by name
     /// (FEEDBACK48.md, Q-577; branch main).
-    fn destructured_params<T>(&mut self, name: &str) -> PResult<T> {
-        let names = match self.parse_binding() {
-            Ok(Pattern::Record(fs)) => fs.iter().filter_map(|f| f.path.first().cloned()).collect::<Vec<_>>().join(", "),
-            _ => String::new(),
+    /// The parameters before the pattern are kept in what to write, and those after it; a `{`
+    /// with no names and no `}` on its line is the `(`'s left open, said so (FEEDBACK108.md,
+    /// Q-1614; branch feedback107-109).
+    fn destructured_params<T>(&mut self, name: &str, before: &[Param]) -> PResult<T> {
+        let brace = self.line()?;
+        let at = self.peeked_end.saturating_sub(1);
+        let pattern = self.parse_binding();
+        let found = match &pattern {
+            Ok(Pattern::Record(fs)) => fs.iter().filter_map(|f| f.path.first().cloned()).collect::<Vec<_>>(),
+            _ => Vec::new(),
         };
-        let names = if names.is_empty() { "title, body".to_string() } else { names };
+        if found.is_empty() && pattern.is_err() {
+            let text = self.lx.text();
+            let rest = text.get(at + 1..).unwrap_or_default().iter().take_while(|c| **c != '\n');
+            if !rest.clone().any(|c| *c == '}') {
+                if let Some(&(_, line, _)) = self.lx.stack.iter().rev().find(|s| text.get(s.2) == Some(&'(') && s.2 < at) {
+                    let on = if line == brace { String::new() } else { format!(" on line {}", brace) };
+                    return Err(QuilloError::new(format!("the `(` of `{}` on line {} is never closed: add `)` before `{{`{}", name, line, on), line));
+                }
+            }
+        }
+        let mut names: Vec<String> = before.iter().map(|p| p.name.to_string()).collect();
+        names.extend(found.iter().cloned());
+        if pattern.is_ok() {
+            while self.eat(&Tok::Comma)? {
+                match self.peek()? {
+                    Tok::Ident(n) if !KEYWORDS.contains(&n.as_str()) => {
+                        names.push(n);
+                        self.next()?;
+                        if self.eat(&Tok::Colon)? {
+                            self.parse_type()?;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let names = if found.is_empty() { names.into_iter().chain(["title".to_string(), "body".to_string()]).collect::<Vec<_>>().join(", ") } else { names.join(", ") };
         if name.starts_with(|c: char| c.is_uppercase()) {
             self.err_at(format!("a view's parameters are its props, each by name: write `view {}({})`, without the braces", name, names))
         } else {
@@ -4230,10 +4540,25 @@ impl Parser {
     fn parse_for(&mut self, line: u32) -> PResult<Expr> {
         // JavaScript's `(x, i)`, for the index (FEEDBACK48.md, Q-574; branch main).
         if self.at(&Tok::LParen)? {
+            // C's and JavaScript's `for (let i = 0; i < 3; i += 1)`: a `let`, `var` or `;` in the
+            // parentheses (FEEDBACK108.md, Q-1615; branch feedback107-109).
+            let inside: String = self.rest_of_line_from(self.peeked_end);
+            let first = inside.split(|c: char| !(c.is_alphanumeric() || c == '_')).find(|w| !w.is_empty()).unwrap_or("");
+            if matches!(first, "let" | "var" | "const") || inside.split(')').next().is_some_and(|i| i.contains(';')) {
+                return self.err_at("there is no `for (...; ...; ...)`: `for i in range(0, 3) { ... }`");
+            }
             return self.err_at("`for (x, i)`: a pattern takes no parentheses; for each item with its index, write `for [i, x] in enumerate(xs)`");
         }
         let pat = self.parse_binding()?;
         if !self.eat_kw("in")? {
+            // `for x of xs`, JavaScript's; `for i = 0; ...`, C's without parentheses (FEEDBACK108.md,
+            // Q-1615; branch feedback107-109).
+            if self.at_kw("of")? {
+                return self.err_at("expected `in` after the `for` pattern, found `of`: `for x in xs`");
+            }
+            if self.at(&Tok::Assign)? {
+                return self.err_at("there is no `for (...; ...; ...)`: `for i in range(0, 3) { ... }`");
+            }
             return self.err_at("expected `in` after the `for` pattern");
         }
         self.no_bare_arrow += 1;
@@ -4590,6 +4915,36 @@ impl Parser {
                 return e.with_fix(Fix { title: "Add }".into(), line: at_line, col: col_at(text, at), len: 0, text: "}".into() });
             }
             return e;
+        }
+        // A value that is no handler's block, `value={x>`: its `}` left out before the tag's `>` on
+        // the `{`'s line, which was read as greater than. Said where the parser takes the file with
+        // the `}` put there (FEEDBACK108.md, Q-1617; branch feedback107-109).
+        // Only where the error went past the `{`'s line, naming no attribute, and the value holds no
+        // arrow: what Q-1371 says of a handler, and of an error on the tag's own line, stays.
+        let arrow = text.get(open..).unwrap_or_default().iter().take_while(|c| **c != '\n').collect::<String>().contains("=>");
+        // On the `{`'s own line, only before a `/>` (`<img src={x/>`), which no value ends in.
+        if !wanted && after.is_none() && !self.trial && e.line >= line && !arrow {
+            let ended = e.msg.contains("end of input");
+            let past = e.line > line;
+            // The last place the parser takes, of the last few (`<p title={x>hi</p>`: not before
+            // the end tag's `>`).
+            if let Some(at) = tag_ends_on_line(text, open).into_iter().filter(|&at| past || text[at] == '/').rev().take(4).find(|&at| self.takes_edit(at, 0, "}", ended)) {
+                {
+                    let on = if e.line != line { format!(" on line {}", line) } else { String::new() };
+                    let after = if text[at] == '/' {
+                        format!(" is never closed: add `}}` before the tag's `/>`{}; without it, that `/` is read as division and the `>` as greater than", on)
+                    } else if VOID_TAGS.contains(&tag) {
+                        format!(" is never closed: add `}}` before the tag's `>`{}; without it, that `>` is read as greater than", on)
+                    } else {
+                        format!(" is never closed: add `}}` before the tag's `>`{}; without it, that `>` is read as greater than and the text of <{}> as code", on, tag)
+                    };
+                    let fix = Fix { title: "Add }".into(), line, col: col_at(text, at), len: 0, text: "}".into() };
+                    // Said where the `{` opened, as its words say (found in review).
+                    let mut e = e.with_named(Place { line, col, before: format!("`{}={{` on line {}, column ", name, line), after }).with_fix(fix);
+                    e.line = line;
+                    return e;
+                }
+            }
         }
         // Said of this `{`, and of what the parser wanted for it, which is no word on whether a
         // `}` comes later (`title={a b}`).
@@ -5398,7 +5753,8 @@ impl Parser {
         self.lx.bump();
         // A `{` read, as the lexer counts its own (`Lexer::braces`; Q-1371).
         self.lx.braces = self.lx.braces.wrapping_add(1);
-        self.lx.stack.push('(');
+        // Its line and place, for a `{` left open (FEEDBACK108.md, Q-1613; branch feedback107-109).
+        self.lx.stack.push(('(', self.lx.line, open));
         self.lx.last = Some(Tok::LParen);
         let e = self.parse_expr()?;
         // `@click={n += 1}`: an assignment, which a handler runs, not a value (FEEDBACK45.md,
@@ -5590,6 +5946,14 @@ pub fn more_errors(src: &str, after: u32) -> Vec<QuilloError> {
         }
     }
     let mut out: Vec<QuilloError> = Vec::new();
+    // From where the parse stopped, which the first error may name a line before: a bracket left
+    // open is said where it opened (`Parser::left_open`; FEEDBACK108.md, Q-1613; branch
+    // feedback107-109).
+    let after = {
+        let mut p = Parser::new(src);
+        p.trial = true;
+        p.parse_program().err().map_or(after, |e| e.line.max(after))
+    };
     let mut last = after;
     // The error's own line may start the next statement (`let a = (1` is said at the `let` of
     // the line after): look from there, and a line further each time nothing new is found.

@@ -150,7 +150,7 @@ route GET /report = {
     // A file with no header at all still says why it does not parse.
     std::fs::write(d.join("broken.qwe"), "route GET / = {\n").unwrap();
     let e = quillo::service::offered(&d.join("broken.qwe")).unwrap_err();
-    assert!(e.contains("broken.qwe") && e.contains("missing `}`"), "{}", e);
+    assert!(e.contains("broken.qwe") && e.contains("the `{` on line 1 is never closed: add `}` where it ends"), "{}", e);
 }
 
 #[test]

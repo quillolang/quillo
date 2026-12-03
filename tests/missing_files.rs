@@ -17,7 +17,7 @@ fn run(dir: &std::path::Path, src: &str) -> Result<Interp, String> {
 fn use_says_which_file_it_cannot_read() {
     let d = temp_dir("missing-use");
     let e = run(&d, "use \"lib/gone.qwe\"\n").err().expect("refused");
-    assert!(e.contains(&format!("cannot read {}", d.join("lib/gone.qwe").display())), "{}", e);
+    assert!(e.contains("main.qwe:1: there is no file lib/gone.qwe (paths count from the program's folder)"), "{}", e);
 }
 
 #[test]

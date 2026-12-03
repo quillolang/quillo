@@ -538,7 +538,7 @@ fn a_feeds_link_running_to_the_end_is_told() {
     let e = refused("print(<rss version=\"2.0\"><channel><link>http://example.com/");
     assert!(e.contains("main.qwe:1: error: `<channel>` is never closed: add `</channel>` at the end of the file"), "{}", e);
     let e = refused("let a = 1\nprint(<rss version=\"2.0\"><channel><link>{\"a\"");
-    assert!(e.contains("main.qwe:2: error: expected `}`, found end of input"), "{}", e);
+    assert!(e.contains("main.qwe:2: error: the `{` on line 2 is never closed: add `}` where it ends"), "{}", e);
     let e = refused("let a = 1\nprint(<rss version=\"2.0\"><channel><link>http://example.com/</link x></link></channel></rss>)\n");
     assert!(e.contains("main.qwe:2: error: `</link>` does not close `<channel>` from line 2: expected `</channel>`"), "{}", e);
 }

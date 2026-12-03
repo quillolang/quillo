@@ -325,7 +325,7 @@ fn what_a_use_cannot_take_stops_the_program() {
 #[test]
 fn a_file_that_is_missing_or_broken_is_reported_where_it_is_used() {
     let m = program("missing", &[("main.qwe", "import lib/gone.qwe use one\nfn out() = 1\n")]);
-    assert!(diags(&m).iter().any(|l| l.contains("cannot read")), "{:#?}", diags(&m));
+    assert!(diags(&m).iter().any(|l| l.contains("there is no file lib/gone.qwe (paths count from the program's folder)")), "{:#?}", diags(&m));
     let m = program("broken", &[("main.qwe", "use lib/a.qwe\nfn out() = 1\n"), ("lib/a.qwe", "fn (\n")]);
     assert!(diags(&m).iter().any(|l| l.starts_with("lib/a.qwe:1")), "{:#?}", diags(&m));
 }

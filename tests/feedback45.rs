@@ -397,10 +397,10 @@ fn other_languages_words_say_what_quillo_writes() {
 #[test]
 fn several_syntax_errors_are_said_in_one_run() {
     let lines = |src: &str| check_source(src, "t.qwe", Path::new(".")).diagnostics.iter().map(|d| d.line).collect::<Vec<_>>();
-    assert_eq!(lines("let a = (1\nlet b = 2 +\nlet c = [1 2]\nfn f( = 1\nlet ok = 1\n"), [2, 3, 4]);
-    assert_eq!(lines("fn f() {\n  let x = (1\n  print(x)\n}\nfn g() = [1 2]\nfn h() = 3\n"), [3, 5]);
+    assert_eq!(lines("let a = (1\nlet b = 2 +\nlet c = [1 2]\nfn f( = 1\nlet ok = 1\n"), [1, 3, 4]);
+    assert_eq!(lines("fn f() {\n  let x = (1\n  print(x)\n}\nfn g() = [1 2]\nfn h() = 3\n"), [2, 5]);
     // One error, at the end: said once.
-    assert_eq!(lines("let a = 1\nlet b = (\n"), [3]);
+    assert_eq!(lines("let a = 1\nlet b = (\n"), [2]);
     // At most ten.
     let many: String = (0..30).map(|_| "let x = (1\n").collect();
     assert_eq!(lines(&many).len(), 10);
@@ -418,7 +418,7 @@ fn import_mistakes_are_said_at_the_import_line() {
     assert_eq!(d("import lib/m.qwe use secret\nprint(secret())\n"), ["1 `secret` is private to lib/m.qwe: make it `public` there, or take something public"]);
     let missing = d("import lib/mm.qwe use price\nprint(price(1))\n");
     assert_eq!(missing.len(), 1, "{:?}", missing);
-    assert!(missing[0].starts_with("1 cannot read lib/mm.qwe") && missing[0].ends_with("(did you mean lib/m.qwe?)"), "{:?}", missing);
+    assert_eq!(missing[0], "1 there is no file lib/mm.qwe (paths count from the program's folder) (did you mean lib/m.qwe?)", "{:?}", missing);
     assert_eq!(d("import lib/m.qwe price\n"), ["1 `import` takes names from a file, and says which after `use`: import lib/m.qwe use price"]);
     assert_eq!(d("import lib/m.qwe use *, price\n"), ["1 `*` takes every public name: write `use *` alone, or name each one"]);
     assert_eq!(d("import lib/m.qwe use price,\nprint(price(1))\n"), ["1 this `use` list ends with `,`: drop it, or name what else to take on the next line"]);

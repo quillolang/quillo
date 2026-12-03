@@ -134,7 +134,7 @@ fn a_file_style_that_is_global_and_one_that_is_global_alone() {
     let mut it = Interp::new(".");
     it.load_source("style global \"p { color: red }\"\ncomponent C() {\n  <p/>\n}\n", "case.qwe").unwrap();
     // `global` on a line of its own is the style's name, and this file has no components.
-    errs("style global\nfn f() = 1\n", "3 a file's `style` styles the components declared in it, and this file has none");
+    errs("style global\nfn f() = 1\n", "2 a file's `style` styles the components declared in it, and this file has none");
 }
 
 #[test]

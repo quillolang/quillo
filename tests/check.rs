@@ -474,7 +474,9 @@ fn patterns_written_out_are_checked() {
 #[test]
 fn only_unknown_syntax_may_be_for_a_newer_quillo() {
     let newer = |src: &str| !check_source(src, "t.qwe", Path::new(".")).syntax_errors.is_empty();
-    assert!(newer("let x = 1 # 2"));
+    assert!(newer("let x = 1 frobnicate"));
+    // `#` says what to write now (FEEDBACK108.md, Q-1620; branch feedback107-109).
+    assert!(!newer("let x = 1 # 2"));
     assert!(newer("let x = 1 as int"));
     assert!(newer("let s = \"\\q\""));
     // A message that says what was expected, with no word it does not know,
@@ -784,7 +786,7 @@ component Sales() {
 }
 route GET / = <Sales/>"#);
     one(r#"use * as THREE from "https://cdn.example/three.js""#, "`* as THREE` takes a whole ES module: write client module");
-    one("use * as Auth from lib/auth.qwe", "takes a whole ES module, not `lib/auth.qwe`");
+    one("use * as Auth from lib/auth.qwe", "a file's names are taken one by one, not under one name: `import lib/auth.qwe use price, rate`, or `use lib/auth.qwe` for all of them");
     one(r#"use default with module from "https://cdn.example/dayjs.js""#, "default export needs a name of yours");
     one("use cache_get with module from redis.qwer", "are for a browser library");
     one("use Local with module, preconnect from /assets/local.js", "`preconnect` is for a script at another address");

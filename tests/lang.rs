@@ -292,7 +292,7 @@ view Card(title: str, highlight = false, children) =
 #[test]
 fn parse_errors_have_lines() {
     let e = ev_err("let a = 1\nlet b = (2 +\n");
-    assert!(e.contains("end of input"), "{}", e);
+    assert!(e.contains("2: the `(` on line 2 is never closed: add `)` where it ends"), "{}", e);
     let e = ev_err("let a = 1\n<div>x</span>");
     assert!(e.contains("<input>:2:") && e.contains("expected `</div>`"), "{}", e);
     // A missing end tag is told at the element that lacks it (branch
@@ -443,7 +443,7 @@ fn while_loops() {
     assert_eq!(ev("fn find(xs, x) {\n  let i = 0\n  while i < len(xs) {\n    if xs[i] == x { return i }\n    i += 1\n  }\n  null\n}\n[find([4, 5, 6], 6), find([], 1)]"), "[2, null]");
     // Only null, false and errors end it, as with `if`.
     assert_eq!(ev("let xs = [1, 2, 3]\nlet n = 0\nwhile first(xs) {\n  xs = drop(xs, 1)\n  n += 1\n}\nn"), "3");
-    assert!(ev_err("while true {").contains("end of input"));
+    assert!(ev_err("while true {").contains("the `{` of `while` on line 1 is never closed: add `}` where its block ends"));
     assert!(ev_err("let while = 1").contains("keyword"));
     assert!(ev_err("let i = 0\nwhile i < 2 i += 1").contains("expected `{` after the `while` condition"));
 }

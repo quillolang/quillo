@@ -347,7 +347,7 @@ fn docs_writes_the_programs_api_as_openapi() {
     let o = quillo(&dir, &["docs", "bad.qwe"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(out(&o).is_empty());
-    assert!(err(&o).starts_with("quillo: bad.qwe:2: "), "{}", err(&o));
+    assert!(err(&o).starts_with("quillo: bad.qwe:1: the `(` on line 1 is never closed: add `)` where it ends"), "{}", err(&o));
     let o = quillo(&dir, &["docs", "nope.qwe"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).starts_with("quillo: cannot read nope.qwe"), "{}", err(&o));

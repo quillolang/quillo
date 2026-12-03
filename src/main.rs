@@ -499,6 +499,9 @@ fn real_main(args: Vec<String>) -> i32 {
         Some("policy") => policy_command(&args[2..]),
         Some("test") => quillo::testing::run(&args[2..]),
         Some("check") => {
+            // Its terminal names the program's folder for a file not there (FEEDBACK108.md, Q-1619,
+            // decided in review; branch feedback107-109).
+            quillo::modules::FOLDER_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
             // `--policy FILE`: what the program would be refused under it, said before a deploy
             // (FEEDBACK41.md, Q-478; branch feedback40-43).
             let mut rest = Vec::new();
@@ -2933,7 +2936,9 @@ fn repl(prompts: bool) -> i32 {
         buf.push_str(&line);
         let stmts = match Parser::new(&buf).parse_program() {
             Ok(s) => s,
-            Err(e) if e.msg.contains("end of input") => continue,
+            // A bracket left open is said by where it opened (FEEDBACK108.md, Q-1613; branch
+            // feedback107-109).
+            Err(e) if quillo::parser::wants_more(&e.msg) => continue,
             Err(e) => {
                 eprintln!("error: {}", e);
                 failed = true;

@@ -3951,6 +3951,9 @@ struct Checker {
     drawers: HashSet<String>,
     /// The functions being read in their own `let`.
     letting: Vec<String>,
+    /// The names of a `let`'s `{ a = 1 }`, a map written with `=`, told once as that and not as
+    /// names never declared (FEEDBACK108.md, Q-1616; branch feedback107-109).
+    map_with_eq: Vec<Sym>,
     /// The route's fields checked against values written in its pattern, which bind no name:
     /// each name, and where it is (FEEDBACK58.md, Q-874; branch cache-and-migrate).
     set_fields: Vec<(String, String)>,
@@ -4532,6 +4535,7 @@ impl Checker {
             references: true,
             held: false,
             letting: Vec::new(),
+            map_with_eq: Vec::new(),
             set_fields: Vec::new(),
             plain_dollars: HashSet::new(),
             value_comments: Vec::new(),
@@ -5095,7 +5099,7 @@ impl Checker {
                                 }
                             }
                         }
-                        Err(e) => self.missing_file(&file, *line, path, &full, names.as_deref(), e),
+                        Err(e) => self.missing_file(&file, *line, path, &full, names.as_deref(), e, base, options.implied),
                     }
                     continue;
                 }
@@ -5131,7 +5135,7 @@ impl Checker {
                             self.diag_at(fname, e.line, Severity::Error, e.msg)
                         }
                     },
-                    Err(e) => self.missing_file(&file, *line, path, &full, names.as_deref(), e),
+                    Err(e) => self.missing_file(&file, *line, path, &full, names.as_deref(), e, base, options.implied),
                 }
                 continue;
             }
@@ -5226,7 +5230,7 @@ impl Checker {
         }
     }
 
-    fn missing_file(&mut self, file: &Arc<str>, line: u32, path: &str, full: &Path, names: Option<&[(String, String)]>, e: std::io::Error) {
+    fn missing_file(&mut self, file: &Arc<str>, line: u32, path: &str, full: &Path, names: Option<&[(String, String)]>, e: std::io::Error, base: &Path, implied: bool) {
         let k = self.key_of(file);
         match names {
             Some(list) => {
@@ -5244,7 +5248,14 @@ impl Checker {
             let names: Vec<String> = entries.flatten().map(|en| en.file_name().to_string_lossy().to_string()).filter(|n| kinds(n)).collect();
             // The same name of another kind first: `helpers.rs` for `helpers.qwe`.
             let stem = |n: &str| n.rsplit_once('.').map_or(n.to_string(), |(s, _)| s.to_string());
-            names.iter().find(|n| stem(n) == stem(&want) && **n != want).cloned().or_else(|| closest(&want, names.iter().map(|n| n.as_str())))
+            // Another name only where it is close: one edit in a name of up to four letters, two
+            // in a longer one (`lib.qwe` was told of `l01.qwe`; FEEDBACK108.md, Q-1619; branch
+            // feedback107-109).
+            let close = |n: &str| {
+                let (a, b) = (stem(n).to_lowercase(), stem(&want).to_lowercase());
+                edit_distance(&a, &b) <= if b.chars().count() <= 4 { 1 } else { 2 }
+            };
+            names.iter().find(|n| stem(n) == stem(&want) && **n != want).cloned().or_else(|| closest(&want, names.iter().map(|n| n.as_str())).filter(|n| close(n)))
         });
         let shown = path.trim_start_matches("./");
         // A file past what a check reads of a program's files together, which a start reads
@@ -5252,7 +5263,14 @@ impl Checker {
         // coverage tests of 0038a97; branch feedback82-85).
         let past = past_program_budget(&e);
         let hint = near.filter(|_| !past).map_or(String::new(), |n| format!(" (did you mean {}?)", Path::new(shown).with_file_name(n).display()));
-        let message = format!("cannot read {}: {}{}", shown, e, hint);
+        // What is there instead, and the folder paths count from, as `run` says it (FEEDBACK108.md,
+        // Q-1619; branch feedback107-109). The folder only for `quillo check` in a terminal
+        // (`modules::FOLDER_SHOWN`), never where a check is confined or a run's message may reach
+        // a page.
+        let folder = (!self.confined && crate::modules::FOLDER_SHOWN.load(std::sync::atomic::Ordering::Relaxed)).then(|| base.canonicalize().unwrap_or_else(|_| base.to_path_buf()));
+        let said = if past { format!("cannot read {}: {}", shown, e) } else { crate::modules::unread_use(base, path, implied, &e, folder.as_deref(), names) };
+        let hint = if said.contains(" is a folder: ") { String::new() } else { hint };
+        let message = format!("{}{}", said, hint);
         if past {
             unread(&Diagnostic { file: file.to_string(), line, severity: Severity::Error, message: message.clone() }, larger_files());
         }
@@ -5552,7 +5570,11 @@ impl Checker {
                         self.error("this `let` never matches the value it is given, so it fails every time it runs");
                     }
                     self.capital_let(p, e);
+                    // A map written with `=` or `=>` (FEEDBACK108.md, Q-1616; branch feedback107-109).
+                    let eq_names = self.map_written_as_block(e);
+                    self.map_with_eq.extend(eq_names);
                     let t = self.expr(e);
+                    self.map_with_eq.clear();
                     let mut binds = Vec::new();
                     self.bind_pattern(p, t, &mut binds);
                     self.keep_component(p, e, &mut binds);
@@ -9100,6 +9122,32 @@ impl Checker {
         }
     }
 
+    /// A `let`'s value that is a block of assignments to names never declared, `{a = 1, b = 2}`
+    /// (an error, and those names, not said again as never declared), or a block that is one
+    /// lambda of one parameter giving a value written out, `{a => 1}` (a warning): a map written
+    /// with `=` or `=>` (FEEDBACK108.md, Q-1616; branch feedback107-109).
+    fn map_written_as_block(&mut self, e: &Expr) -> Vec<Sym> {
+        let Expr::Block(stmts) = e else { return Vec::new() };
+        match stmts.as_slice() {
+            [Stmt::Expr(Expr::Lambda(d))] if d.params.len() == 1 && matches!(d.body, Expr::Lit(_)) => {
+                self.warn("this `{ ... }` is a block that gives a function; a map is `{ a: 1 }`");
+                Vec::new()
+            }
+            [] => Vec::new(),
+            _ => {
+                let mut names = Vec::new();
+                for st in stmts {
+                    match st {
+                        Stmt::Assign(n, AssignOp::Set, _, _) if !self.scopes.iter().any(|s| s.contains_key(n.as_str())) && !self.globals.contains_key(n.as_str()) => names.push(*n),
+                        _ => return Vec::new(),
+                    }
+                }
+                self.error("a map's key and value are joined by `:`: `{ a: 1 }`, not `=`");
+                names
+            }
+        }
+    }
+
     fn stmt(&mut self, s: &Stmt, last: bool) -> T {
         match s {
             Stmt::Expr(e) => {
@@ -9133,6 +9181,11 @@ impl Checker {
                     self.error("this `let` never matches the value it is given, so it fails every time it runs");
                 }
                 self.capital_let(p, e);
+                // `let m = {a = 1}` and `let m = {a => 1}`: a map written with `=` or `=>`, which
+                // reads as a block (FEEDBACK108.md, Q-1616; branch feedback107-109).
+                let eq_names = self.map_written_as_block(e);
+                let eq_from = self.map_with_eq.len();
+                self.map_with_eq.extend(eq_names);
                 let making = matches!((p, e), (Pattern::Bind(_), Expr::Lambda(_)));
                 if let (true, Pattern::Bind(n)) = (making, p) {
                     self.letting.push(n.to_string());
@@ -9143,6 +9196,7 @@ impl Checker {
                 let collect_was = if gathering { Some(self.prop.collect.replace(Vec::new())) } else { None };
                 self.prop.apart += (gathering && making) as u32;
                 let t = self.expr(e);
+                self.map_with_eq.truncate(eq_from);
                 self.prop.apart -= (gathering && making) as u32;
                 if let Some(was) = collect_was {
                     let mut got = std::mem::replace(&mut self.prop.collect, was).unwrap_or_default();
@@ -9294,6 +9348,7 @@ impl Checker {
                 }
                 let found = self.scopes.iter().rev().find_map(|s| s.get(name.as_str()).cloned()).or_else(|| self.globals.get(name.as_str()).cloned());
                 match found {
+                    None if self.map_with_eq.contains(name) => {}
                     None => self.error(format!("cannot assign to `{}`: it was never declared (use `let {} = …`)", name, name)),
                     Some(v) => {
                         if v.kind == Kind::Global && &*v.file == "<builtin>" {
@@ -9412,10 +9467,11 @@ impl Checker {
                 }
                 T::of(NIL)
             }
-            Stmt::Use(_, _, line, _) => {
+            Stmt::Use(_, _, line, options) => {
                 self.line = *line;
                 if !self.scopes.is_empty() {
-                    self.error("`use` must be at the top level");
+                    // By the word it was written with (FEEDBACK108.md, Q-1618; branch feedback107-109).
+                    self.error(format!("`{}` must be at the top level", options.word.unwrap_or("use")));
                 }
                 T::of(NIL)
             }
@@ -10720,7 +10776,23 @@ impl Checker {
             return T::ANY;
         }
         self.depth += 1;
+        // A call's argument or a list's item that is a map written with `=` or `=>`, as a `let`'s
+        // value is (FEEDBACK108.md, Q-1616, extended in review; branch feedback107-109).
+        let eq_from = match e {
+            Expr::Call(_, xs, _) | Expr::List(xs) if xs.iter().any(|x| matches!(x, Expr::Block(_))) => {
+                let from = self.map_with_eq.len();
+                for x in xs {
+                    let names = self.map_written_as_block(x);
+                    self.map_with_eq.extend(names);
+                }
+                Some(from)
+            }
+            _ => None,
+        };
         let t = crate::stack::maybe_grow(256 << 10, 4 << 20, || self.expr_here(e));
+        if let Some(from) = eq_from {
+            self.map_with_eq.truncate(from);
+        }
         self.depth -= 1;
         t
     }

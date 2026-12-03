@@ -84,7 +84,7 @@ fn templates_say_what_is_wrong_inside() {
 
 #[test]
 fn numbers_that_only_look_like_more() {
-    refused(&[("let n = 1e\nn", 1, "expected end of statement, found `e`"), ("1e+", 1, "expected end of statement, found `e`")]);
+    refused(&[("let n = 1e\nn", 1, "`1e` has no exponent: `1e3`"), ("1e+", 1, "`1e` has no exponent: `1e3`")]);
     assert_eq!(gives("[1e3, 2.5e-1, 6E+2]"), "[1000.0, 0.25, 600.0]");
 }
 
@@ -111,8 +111,8 @@ fn a_definition_in_the_wrong_place() {
 fn components_and_their_state() {
     refused(&[
         ("component foo() = 1", 1, "component names start with a capital letter: `foo`"),
-        ("component A() {", 1, "unexpected end of input: missing `}`"),
-        ("component A()\n", 2, "expected `=` or `{` to start the body of component `A`"),
+        ("component A() {", 1, "the `{` of `component A` on line 1 is never closed: add `}` where its block ends"),
+        ("component A()\n", 1, "expected `=` or `{` to start the body of component `A`"),
         ("component A() {\n  state x\n  <div/>\n}", 2, "expected end of statement, found `x`"),
         ("component A() {\n  state reply = 1\n  <div/>\n}", 2, "expected a state name, found `reply`, which is a keyword: pick another name"),
     ]);
@@ -181,7 +181,7 @@ fn maps_and_patterns_say_what_they_found() {
     refused(&[
         ("let a = 1\n{ ...a b }", 2, "expected `,` or `}` in map, found `b`"),
         ("{ `a${1}`: 1 }", 1, "map keys must be plain strings"),
-        ("{ a: 1, 2: 3 }", 1, "expected a map key, found `2`"),
+        ("{ a: 1, 2: 3 }", 1, "a map's key is a name or text: `\"3\": 4`"),
         ("{ a: 1, \"b\" }", 1, "expected `:` after map key \"b\""),
         ("{ a: 1 b: 2 }", 1, "expected `,` or `}` in map, found `b`"),
         ("if true 1", 1, "expected `{` after the `if` condition (or write `cond ? a : b`)"),
@@ -203,7 +203,7 @@ fn markup_says_where_it_went_wrong() {
         // starts with what no value starts with is not.
         ("<div a=>x</div>", 1, "attribute `a` needs a \"string\" or {expression} value"),
         ("<div", 1, "unexpected end of input: unclosed <div>"),
-        ("<div\n  a=\"b\"\n", 3, "unexpected end of input: unclosed <div>"),
+        ("<div\n  a=\"b\"\n", 2, "unexpected end of input: unclosed <div>"),
         ("<div !>", 1, "unexpected `!` in <div> tag"),
         ("<div></div x>", 1, "expected `>` to close </div"),
         ("<div>{ /* c </div>", 1, "`/*` on line 1 is never closed: add `*/` where the comment ends"),

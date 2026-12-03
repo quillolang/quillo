@@ -285,7 +285,7 @@ fn a_brace_wanted_where_the_value_ended_is_said_of_its_brace_with_no_fix() {
     said(&page("on_like={() => { n += 1 } title=\"x\"/>"), &wanted(6, "on_like", 19, "`title`"), true);
     said(&page("on_like={a b}/>"), &wanted(6, "on_like", 19, "`b`"), true);
     // At the end of the input, which the REPL reads on after: still said so.
-    says("route GET / = <p onclick={() => { print(1) }>hi\n", "2 `onclick={` on line 1, column 26: expected `}` to close it, found end of input");
+    says("route GET / = <p onclick={() => { print(1) }>hi\n", "1 `onclick={` on line 1, column 26: expected `}` to close it, found end of input");
 }
 
 // ---- Q-1371 (c): everything else, as it was ----------------------------------------------------
@@ -296,8 +296,10 @@ fn other_errors_in_and_after_an_attribute_are_as_they_were() {
     // review), and in a self-closing tag; a `)` or `]` left out, the `{` closed.
     as_it_was(&like("<button class={n > 0 ? \"on\" : \"off\">=</button>"), "3 expected an expression, found `<`", false);
     as_it_was(&like("<p class={n > 0 ? \"a\" : \"b\">=> next</p>"), "3 expected an expression, found `>`", false);
-    as_it_was(&like("<input hidden={n > 0/>"), "3 expected an expression, found `>`", false);
-    as_it_was(&like("<input value={n/>"), "3 expected an expression, found `>`", false);
+    // A `/>` on the `{`'s line is told as the `}` left out before it (FEEDBACK108.md, Q-1617, the
+    // coordinator's decision in review; branch feedback107-109).
+    said(&like("<input hidden={n > 0/>"), "3 `hidden={` on line 3, column 19 is never closed: add `}` before the tag's `/>`; without it, that `/` is read as division and the `>` as greater than", false);
+    said(&like("<input value={n/>"), "3 `value={` on line 3, column 18 is never closed: add `}` before the tag's `/>`; without it, that `/` is read as division and the `>` as greater than", false);
     as_it_was(&like("<p hidden={f(n) > g(0}>x</p>"), "3 expected `)` after arguments, found `}`", false);
     as_it_was(&like("<p hidden={xs[0] > ys[1}>x</p>"), "3 expected `]`, found `}`", false);
     as_it_was(&like("<input hidden={f(n) > g(0}/>"), "3 expected `)` after arguments, found `}`", false);
@@ -305,8 +307,10 @@ fn other_errors_in_and_after_an_attribute_are_as_they_were() {
     // `#id` shorthand after a comparison (the second review's), markup in a prop before `/>`.
     as_it_was(&like("<p hidden={n > 0 #main>t</p>"), "3 unexpected character `#`", true);
     let card = |v: &str| format!("component Card(icon) {{\n    <p>{{icon}}</p>\n}}\nroute GET / = <Card icon={{{}/>\n", v);
-    as_it_was(&card("<b>hi</b>"), "4 expected an expression, found `>`", false);
-    as_it_was(&card("<br/>"), "4 expected an expression, found `>`", false);
+    // Told as the `}` left out before the tag's `/>` (FEEDBACK108.md, Q-1617, decided in review;
+    // branch feedback107-109).
+    said(&card("<b>hi</b>"), "4 `icon={` on line 4, column 26 is never closed: add `}` before the tag's `/>`; without it, that `/` is read as division and the `>` as greater than", false);
+    said(&card("<br/>"), "4 `icon={` on line 4, column 26 is never closed: add `}` before the tag's `/>`; without it, that `/` is read as division and the `>` as greater than", false);
     // A value that is no handler: a string, a map, the `{` closed with a missing operand.
     as_it_was(&like("<p style={{color: \"red\"}>♥ {n}</p>"), "3 unexpected character `♥`", false);
     as_it_was(&like("<button title={\"like\">♥ {n}</button>"), "3 unexpected character `♥`", false);
@@ -734,7 +738,7 @@ fn a_templates_part_on_line_one_keeps_a_byte_order_mark_or_hash_bang_as_its_text
         assert_eq!(first_error(&src.replacen("route", "x()\nroute", 1)).0, format!("2 {bom}"), "{:?}", src);
     }
     for src in ["route GET / = `${#!x\n<p title={a b}>x</p>}`\n", "route GET / = `${#!x\n1}`\n"] {
-        assert_eq!(first_error(src).0, "1 unexpected character `#`", "{:?}", src);
+        assert_eq!(first_error(src).0, "1 unexpected character `#`: a comment starts with `//`", "{:?}", src);
     }
     // A file's own byte-order mark is still taken away.
     let (got, _) = first_error("\u{FEFF}route GET / = `${<p title={a b}>x</p>}`\n");
@@ -766,9 +770,11 @@ fn a_character_outside_ascii_has_no_newer_quillo_note() {
     assert_eq!((got.as_str(), note), ("3 unexpected character `♥`", false));
     // One in ASCII that Quillo does not take yet may still be a newer Quillo's; a letter outside
     // ASCII is a name's.
-    for c in ['#', '$', '^'] {
+    // `#`, `$` and `^` say what to write now, which names a rule: no note (FEEDBACK108.md,
+    // Q-1620; branch feedback107-109).
+    for (c, says) in [('#', "a comment starts with `//`"), ('$', "a name has no `$`; to put a value in text, `${y}` inside backticks"), ('^', "a power is `pow(5, 2)`; for bits, `bit.xor(a, b)`")] {
         let (got, note) = first_error(&format!("let x = 3 {} 4\n", c));
-        assert_eq!((got, note), (format!("1 unexpected character `{}`", c), true));
+        assert_eq!((got, note), (format!("1 unexpected character `{}`: {}", c, says), false));
     }
     clean("let é = 1\nprint(é)\n");
 }

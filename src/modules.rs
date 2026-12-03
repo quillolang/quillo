@@ -138,6 +138,49 @@ pub fn implied_files(base: &Path, from: &Path, path: &str) -> Vec<String> {
     [".qwe", ".qwer", ".rs", ".qwep"].iter().map(|e| format!("{}{}", stem, e)).filter(|p| base.join(p).is_file()).collect()
 }
 
+/// Whether a missing file's message names the program's folder by its path: only `quillo check`
+/// in a terminal sets it. A `run`'s messages reach pages (`--watch` tells open pages a save that
+/// did not load, and the playground shows its log to visitors), which never get a path of the
+/// server's (FEEDBACK108.md, Q-1619, the coordinator's decision in review; branch feedback107-109).
+pub static FOLDER_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a `use` of `path` (as resolved, from the program's folder `base`) that could not be read
+/// is told, the same in `run` and `check`: a folder named, a file not there (with each one an
+/// extension left out could be, and the folder paths count from where `folder` is given), or the
+/// system's word (FEEDBACK108.md, Q-1619; branch feedback107-109).
+/// `names`: what an `import` takes, which the form it is told keeps (found in review).
+pub fn unread_use(base: &Path, path: &str, implied: bool, e: &std::io::Error, folder: Option<&Path>, names: Option<&[(String, String)]>) -> String {
+    let shown = path.trim_start_matches("./");
+    let stem = [".qwer", ".qwep", ".qwe", ".rs"].iter().find(|x| crate::native::ends_with_any_case(shown, x)).map_or(shown, |x| &shown[..shown.len() - x.len()]);
+    let dir = if base.join(shown).is_dir() { Some(shown) } else if implied && !stem.is_empty() && base.join(stem).is_dir() { Some(stem) } else { None };
+    if let Some(dir) = dir {
+        let dir = dir.trim_end_matches('/');
+        let mut files: Vec<String> = std::fs::read_dir(base.join(dir))
+            .map(|rd| rd.flatten().map(|en| en.file_name().to_string_lossy().into_owned()).filter(|n| crate::native::ends_with_any_case(n, ".qwe") && !n.starts_with('.')).collect())
+            .unwrap_or_default();
+        files.sort();
+        // No made-up file: one in it, or none named (found in review).
+        let Some(file) = files.first() else { return format!("{} is a folder: name a .qwe file in it", dir) };
+        return match names {
+            Some(list) => {
+                let taken: Vec<String> = list.iter().map(|(n, a)| if n == a { n.clone() } else { format!("{} as {}", n, a) }).collect();
+                format!("{} is a folder: name a file in it, `import {}/{} use {}`", dir, dir, file, taken.join(", "))
+            }
+            None => format!("{} is a folder: name a file in it, `use {}/{}`", dir, dir, file),
+        };
+    }
+    if e.kind() != std::io::ErrorKind::NotFound {
+        return format!("cannot read {}: {}", shown, e);
+    }
+    if implied {
+        return format!("there is no file {0}.qwe, {0}.qwer or {0}.rs", stem);
+    }
+    match folder {
+        Some(f) => format!("there is no file {} (paths count from the program's folder, {})", shown, f.display()),
+        None => format!("there is no file {} (paths count from the program's folder)", shown),
+    }
+}
+
 /// What a `use` is told when its path, written without an extension, is more than one file.
 pub fn two_files(could: &[String]) -> String {
     let shown: Vec<&str> = could.iter().map(|c| c.trim_start_matches("./")).collect();

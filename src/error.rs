@@ -263,8 +263,21 @@ pub fn may_be_newer_syntax(msg: &str) -> bool {
     }
     // `expected X, found `word``: a word this Quillo does not know as syntax.
     match msg.rsplit_once("found `") {
-        Some((_, rest)) => {
-            let word = rest.split('`').next().unwrap_or("");
+        Some((head, rest)) => {
+            let (word, after) = rest.split_once('`').unwrap_or((rest, ""));
+            // Not a typo: a word followed by what to write (`found `of`: `for x in xs``, `(did you
+            // mean `db`?)`), a keyword or a builtin type's name (`print(1` before `let`, `{name
+            // str}`), or one within two edits of the word wanted (FEEDBACK108.md, Q-008; branch
+            // feedback107-109).
+            const STATEMENT: &[&str] = &["let", "fn", "view", "route", "routes", "use", "import", "return", "if", "else", "match", "for", "while", "component", "type", "state", "reply", "server"];
+            if !after.is_empty() || STATEMENT.contains(&word) || crate::parser::TYPE_NAMES.contains(&word) {
+                return false;
+            }
+            if let Some(wanted) = head.strip_prefix("expected `").and_then(|r| r.split('`').next()).filter(|w| !w.is_empty() && w.chars().all(char::is_alphabetic)) {
+                if crate::check::edit_distance(word, wanted) <= 2 {
+                    return false;
+                }
+            }
             !word.is_empty() && word.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && word.chars().all(|c| c.is_alphanumeric() || c == '_')
         }
         None => false,

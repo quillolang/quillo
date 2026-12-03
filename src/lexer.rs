@@ -159,8 +159,17 @@ pub struct Lexer {
     chars: Arc<Vec<char>>,
     pub pos: usize,
     pub line: u32,
-    /// Open brackets. Newlines are ignored inside `(` and `[`.
-    pub stack: Vec<char>,
+    /// Open brackets. Newlines are ignored inside `(` and `[`. Each with the line it opened on
+    /// and where it is in the text: what a bracket left open is told by (FEEDBACK108.md, Q-1613;
+    /// branch feedback107-109).
+    pub stack: Vec<(char, u32, usize)>,
+    /// The line of the last token produced: where a statement left unfinished at the end of the
+    /// input ends (FEEDBACK108.md, Q-1613; branch feedback107-109).
+    pub last_line: u32,
+    /// The last open bracket a closing bracket of another kind took off `stack`: the `(` of
+    /// `f() {⏎ let a = (1⏎}`, which the `}` closed with its block (FEEDBACK108.md, Q-1613, found in
+    /// review; branch feedback107-109). Only code that does not parse has one.
+    pub dropped: Option<(char, u32, usize)>,
     /// How many `{` have been read, as tokens and by the parser at a markup value's `{`: whether
     /// a handler's block holds a block or a map of its own (FEEDBACK87.md, Q-1371; branch
     /// feedback86-89).
@@ -280,7 +289,7 @@ impl Lexer {
             }
         }
         let odd_eols = if odd.is_empty() { None } else { Some(Arc::new(odd)) };
-        Lexer { chars: Arc::new(chars), pos: 0, line, stack: Vec::new(), last: None, comment_newline: None, unclosed: None, plain_dollars: Default::default(), comments: Default::default(), triple: None, braces: 0, eol, odd_eols }
+        Lexer { chars: Arc::new(chars), pos: 0, line, stack: Vec::new(), last_line: line, dropped: None, last: None, comment_newline: None, unclosed: None, plain_dollars: Default::default(), comments: Default::default(), triple: None, braces: 0, eol, odd_eols }
     }
 
     /// The ending of the line a fix adds text to at `at`: the line break after it, or, on a last
@@ -485,7 +494,7 @@ impl Lexer {
     /// expression and the next line does not obviously continue it
     /// (`|`, `??`, `.method`, `else`, `- x`, ...).
     fn newline_significant(&self) -> bool {
-        if matches!(self.stack.last(), Some('(') | Some('[')) {
+        if matches!(self.stack.last(), Some(('(' | '[', _, _))) {
             return false;
         }
         let value_like = match &self.last {
@@ -525,6 +534,16 @@ impl Lexer {
             return false;
         }
         self.peek_char().is_some()
+    }
+
+    /// Takes the innermost open bracket off `stack` for a closing one of `open`'s kind, noting one
+    /// of another kind (`dropped`; FEEDBACK108.md, Q-1613, found in review; branch feedback107-109).
+    fn pop_bracket(&mut self, open: char) {
+        if let Some(top) = self.stack.pop() {
+            if self.chars.get(top.2) != Some(&open) {
+                self.dropped = Some(top);
+            }
+        }
     }
 
     pub fn next_token(&mut self) -> Result<Token, QuilloError> {
@@ -576,28 +595,28 @@ impl Lexer {
             };
             match c {
                 '(' => {
-                    self.stack.push('(');
+                    self.stack.push(('(', line, self.pos - 1));
                     Tok::LParen
                 }
                 ')' => {
-                    self.stack.pop();
+                    self.pop_bracket('(');
                     Tok::RParen
                 }
                 '{' => {
-                    self.stack.push('{');
+                    self.stack.push(('{', line, self.pos - 1));
                     self.braces = self.braces.wrapping_add(1);
                     Tok::LBrace
                 }
                 '}' => {
-                    self.stack.pop();
+                    self.pop_bracket('{');
                     Tok::RBrace
                 }
                 '[' => {
-                    self.stack.push('[');
+                    self.stack.push(('[', line, self.pos - 1));
                     Tok::LBracket
                 }
                 ']' => {
-                    self.stack.pop();
+                    self.pop_bracket('[');
                     Tok::RBracket
                 }
                 // `++`, `*=`, `/=`, `.5` (FEEDBACK45.md, Q-520): before the arms that take `+`, `*`, `/`, `.`.
@@ -685,10 +704,25 @@ impl Lexer {
                 '\\' if matches!(n, Some('\n') | None) || self.text().get(self.pos..).map_or(false, |r| r.iter().take_while(|c| **c != '\n').all(|c| c.is_whitespace())) => {
                     return Err(QuilloError::new("unexpected character `\\`: a line goes on by itself after an operator, so end it with `+` (or `,`, `(`), not `\\`", line));
                 }
+                // Other languages' comment, power and variable marks (FEEDBACK108.md, Q-1620;
+                // branch feedback107-109). Inside a string or a template each is text.
+                // Not inside an attribute's `{...}` in markup, `hidden={n > 0 #main>`, where it is
+                // the tag's text read as code (found in review).
+                '#' | '^' | '$' if !self.stack.iter().any(|s| s.0 == '(' && self.chars.get(s.2) == Some(&'{')) => {
+                    return Err(QuilloError::new(
+                        match c {
+                            '#' => "unexpected character `#`: a comment starts with `//`",
+                            '^' => "unexpected character `^`: a power is `pow(5, 2)`; for bits, `bit.xor(a, b)`",
+                            _ => "unexpected character `$`: a name has no `$`; to put a value in text, `${y}` inside backticks",
+                        },
+                        line,
+                    ))
+                }
                 other => return Err(QuilloError::new(format!("unexpected character `{}`", other), line)),
             }
         };
         self.last = Some(tok.clone());
+        self.last_line = line;
         Ok(Token { tok, line })
     }
 
@@ -714,7 +748,8 @@ impl Lexer {
             if s.is_empty() {
                 return Err(QuilloError::new("expected hex digits after `0x`", line));
             }
-            return i64::from_str_radix(&s, 16).map(Tok::Int).map_err(|_| QuilloError::new(format!("number `0x{}` is too large", s), line));
+            // Its limit said (FEEDBACK108.md, Q-1621; branch feedback107-109).
+            return i64::from_str_radix(&s, 16).map(Tok::Int).map_err(|_| QuilloError::new(format!("number `0x{}` is past an int (at most 0x7FFFFFFFFFFFFFFF)", s), line));
         }
         // A `_` goes between two digits: `1__000` and `1_` are refused, as JavaScript and Rust
         // refuse them (FEEDBACK45.md, Q-529; branch feedback40-43).
@@ -785,9 +820,12 @@ impl Lexer {
         if s == "9223372036854775808" && matches!(self.last, Some(Tok::Minus)) {
             return Ok(Tok::Int(i64::MIN));
         }
-        s.parse::<i64>()
-            .map(Tok::Int)
-            .map_err(|_| QuilloError::new(format!("number `{}` is too large", s), line))
+        // Its limit, and the float and the decimal it can be (a decimal where it fits one)
+        // (FEEDBACK108.md, Q-1621; branch feedback107-109).
+        s.parse::<i64>().map(Tok::Int).map_err(|_| {
+            let dec = if crate::decimal::Dec::parse(&s).is_some() { format!(", `{}m` a decimal", s) } else { String::new() };
+            QuilloError::new(format!("number `{0}` is past an int (at most 9223372036854775807): `{0}.0` is a float{1}", s, dec), line)
+        })
     }
 
     fn escape(&mut self, unterminated: &dyn Fn() -> QuilloError) -> Result<char, QuilloError> {

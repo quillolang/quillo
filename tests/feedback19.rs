@@ -207,8 +207,8 @@ fn hex_literals_are_ints() {
 
 #[test]
 fn hex_past_an_int_or_without_digits_is_refused() {
-    refused("0x8000000000000000", "number `0x8000000000000000` is too large");
-    refused("0xFFFF_FFFF_FFFF_FFFF", "number `0xFFFFFFFFFFFFFFFF` is too large");
+    refused("0x8000000000000000", "number `0x8000000000000000` is past an int (at most 0x7FFFFFFFFFFFFFFF)");
+    refused("0xFFFF_FFFF_FFFF_FFFF", "number `0xFFFFFFFFFFFFFFFF` is past an int (at most 0x7FFFFFFFFFFFFFFF)");
     refused("0x", "expected hex digits after `0x`");
     refused("0x_", "expected hex digits after `0x`");
 }
