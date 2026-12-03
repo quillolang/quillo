@@ -188,7 +188,9 @@ fn nums(args: &[Value], i: usize, f: &str, line: u32) -> Result<(Vec<f64>, bool)
     });
     let k = bad.into_inner();
     if k != usize::MAX {
-        return fail(line, format!("`{}` expects a list of numbers, but item {} is {}", f, k, l[k].type_name()));
+        // The item as code writes it, from 0, as the checker and record checks say it
+        // (FEEDBACK108.md, Q-1607; branch feedback107-109).
+        return fail(line, format!("`{}` expects a list of numbers, but `[{}]` is {}", f, k, l[k].type_name()));
     }
     Ok((out, !floats.into_inner()))
 }
@@ -2196,7 +2198,8 @@ fn v_clip(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let mut out = Vec::with_capacity(l.len());
     for (k, v) in l.iter().enumerate() {
         let Some(x) = v.as_f64() else {
-            return fail(line, format!("`vec.clip` expects a list of numbers, but item {} is {}", k, v.type_name()));
+            // As above (FEEDBACK108.md, Q-1607; branch feedback107-109).
+            return fail(line, format!("`vec.clip` expects a list of numbers, but `[{}]` is {}", k, v.type_name()));
         };
         out.push(match (lo, hi) {
             (Some(a), _) if x < a => args[1].clone(),

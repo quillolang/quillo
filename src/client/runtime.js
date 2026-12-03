@@ -4415,7 +4415,8 @@ const NSi = (l, f, i = 1) => {
     const v = l[k];
     if (typeof v === "number") { out[k] = v; if (ints && !Number.isInteger(v)) ints = false; continue; }
     const x = numOf(v);
-    if (x === null) fail(`\`${f}\` expects a list of numbers, but item ${k} is ${typeName(v)}${decNote(v)}`);
+    // The item as code writes it, from 0 (FEEDBACK108.md, Q-1607; branch feedback107-109).
+    if (x === null) fail(`\`${f}\` expects a list of numbers, but \`[${k}]\` is ${typeName(v)}${decNote(v)}`);
     out[k] = x;
     if (v instanceof Fl) ints = false;
   }
@@ -4987,7 +4988,7 @@ B.vec = {
   clip: (l, lo, hi) => {
     l = L(l, "vec.clip");
     const a = given(lo) ? N(lo, "vec.clip", 2) : null, b = given(hi) ? N(hi, "vec.clip", 3) : null;
-    return l.map((v, k) => { const x = numOf(v); if (x === null) fail(`\`vec.clip\` expects a list of numbers, but item ${k} is ${typeName(v)}${decNote(v)}`); return a !== null && x < a ? lo : b !== null && x > b ? hi : v; });
+    return l.map((v, k) => { const x = numOf(v); if (x === null) fail(`\`vec.clip\` expects a list of numbers, but \`[${k}]\` is ${typeName(v)}${decNote(v)}`); return a !== null && x < a ? lo : b !== null && x > b ? hi : v; });
   },
   abs: (l) => { const [x, ints] = NSi(l, "vec.abs"); return x.map((v) => back(Math.abs(v), ints)); },
   sqrt: (l) => NS(l, "vec.sqrt").map((v) => fl(Math.sqrt(v))),

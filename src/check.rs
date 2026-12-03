@@ -3895,6 +3895,9 @@ struct FnCtx {
     /// A component's own frame: the names of its page values so far (`Checker::page_lets_here`;
     /// FEEDBACK35.md, Q-431, found in review of FEEDBACK86-89; branch feedback86-89).
     page_names: Vec<Sym>,
+    /// The function, for its `-> T` and `! E` as written (FEEDBACK108.md, Q-1601 and Q-1603;
+    /// branch feedback107-109).
+    def: Option<Arc<FnDef>>,
 }
 
 /// One test a `let` holds (`Checker::aliases`): as written, the way it holds there (true or
@@ -4120,6 +4123,13 @@ struct Checker {
     /// The blocks whose last statement's value nothing takes, marked before they are checked, and
     /// how it is said of (`mark_tails`; FEEDBACK80.md, Q-1267; branch feedback72-81).
     drop_marks: HashMap<*const Expr, DropHow>,
+    /// The blocks whose last value a function with `-> T` gives back, checked against `T` where
+    /// they end, in their own scope (FEEDBACK108.md, Q-1603; branch feedback107-109).
+    tail_blocks: HashSet<*const Expr>,
+    /// A result is being held to its `-> T` (`Checker::return_written`).
+    returning: bool,
+    /// `written_miss` went past its depth.
+    written_gave_up: bool,
     /// The names `site` declared (FEEDBACK33.md, Q-412; branch feedback27-35-fixes).
     sites: HashSet<String>,
     /// Files' text to use instead of what is on disk.
@@ -4460,6 +4470,9 @@ impl Checker {
             render_refs_cache: HashMap::new(),
             render_possible: HashMap::new(),
             drop_marks: HashMap::new(),
+            tail_blocks: HashSet::new(),
+            returning: false,
+            written_gave_up: false,
             sites: HashSet::new(),
             overrides: HashMap::new(),
             globals,
@@ -8027,6 +8040,7 @@ impl Checker {
             },
             exits: T::NEVER,
             page_names: Vec::new(),
+            def: Some(d.clone()),
         });
         self.push();
         if d.server {
@@ -8049,7 +8063,9 @@ impl Checker {
         } else {
             None
         };
+        let tails = self.mark_tail_blocks(d);
         let t = self.expr(&d.body);
+        self.unmark_tail_blocks(tails);
         if let Some((cur, text, later, apart, attr, collect)) = prop_was {
             self.prop.cur = cur;
             (self.prop.text, self.prop.later, self.prop.apart, self.prop.attr, self.prop.collect) = (text, later, apart, attr, collect);
@@ -8505,6 +8521,10 @@ impl Checker {
                 self.warn(format!("`{}` is named twice in this `with`", e));
             }
         }
+        // `-> Nothing`, `! Eror` (FEEDBACK108.md, Q-1600; branch feedback107-109).
+        for ty in d.ret.iter().chain(d.err.iter()) {
+            self.unknown_types(ty);
+        }
         for (i, p) in d.params.iter().enumerate() {
             // `a: Int`, `a: String`: Kotlin's and Java's names, taken for a record of the
             // program's own that is not there, and every call failed (FEEDBACK45.md, Q-519;
@@ -8525,6 +8545,8 @@ impl Checker {
                         self.error(format!("there is no type `{}`: the builtin types are written in small letters, `{}`", n, b));
                     }
                 }
+                // `x: Usr`, `list<Lin>` (FEEDBACK108.md, Q-1600; branch feedback107-109).
+                self.unknown_types(ty);
             }
             // `fn f(a, a)`: the last argument was `a` (FEEDBACK45.md, Q-508; branch
             // feedback40-43).
@@ -8571,7 +8593,10 @@ impl Checker {
                 }
             }
             Expr::Block(_) | Expr::Match(..) => self.check_return_value(t, ret, err, &name),
-            _ => self.check_return_value(t, ret, err, &name),
+            _ => {
+                self.check_return_value(t, ret, err, &name);
+                self.return_written(e, t);
+            }
         }
     }
 
@@ -8586,17 +8611,271 @@ impl Checker {
 
     fn check_return_value(&mut self, t: T, ret: Option<T>, err: Option<u16>, name: &str) {
         let vals = t.bits & !ERR;
+        // The types as written: `User`, `str?`, `! { code: int }` (FEEDBACK108.md, Q-1601; branch
+        // feedback107-109).
+        let def = self.fns.last().and_then(|f| f.def.clone());
+        let ret_text = |r: T| def.as_ref().and_then(|d| d.ret.as_ref()).map_or_else(|| bits_text(r.bits), written_text);
         if let Some(r) = ret {
             if vals != 0 && t.bits & ERR == 0 && vals & r.bits == 0 {
-                self.error(format!("`{}` must return {}, but this returns {}", name, bits_text(r.bits), bits_text(vals)));
+                self.error(format!("`{}` must return {}, but this returns {}", name, ret_text(r), bits_text(vals)));
             } else if self.strict_null && !t.vague() && vals & NIL != 0 && vals != NIL && r.bits & NIL == 0 {
-                self.warn(format!("`{}` must return {}, but this may be null (it is {})", name, bits_text(r.bits), t_text(t)));
+                self.warn(format!("`{}` must return {}, but this may be null (it is {})", name, ret_text(r), t_text(t)));
             }
         }
         if let Some(e) = err {
             if t.bits & ERR != 0 && t.err != 0 && t.err & e == 0 {
-                self.error(format!("`{}` declares errors as `! {}`, but this returns err({})", name, bits_text(e), bits_text(t.err)));
+                let declared = def.as_ref().and_then(|d| d.err.as_ref()).map_or_else(|| bits_text(e), |t| t.text());
+                self.error(format!("`{}` declares errors as `! {}`, but this returns err({})", name, declared, bits_text(t.err)));
             }
+        }
+    }
+
+    /// Each capitalised name in a type written that is no type of the program's, nor one it takes:
+    /// a value could never be it, and it passed as `any` (FEEDBACK108.md, Q-1600; branch
+    /// feedback107-109). `Int`, `String` and the like are told apart where parameters are read.
+    fn unknown_types(&mut self, ty: &Ty) {
+        // Only where it is said: a quiet walk says nothing.
+        if self.quiet > 0 {
+            return;
+        }
+        let other_lang = |n: &str| match n {
+            "Int" | "Integer" | "Long" => Some("int"),
+            "String" | "Str" => Some("str"),
+            "Bool" | "Boolean" => Some("bool"),
+            "Any" | "Object" => Some("any"),
+            "Float" | "Double" => Some("float"),
+            "List" | "Array" => Some("list"),
+            "Map" | "Dict" => Some("map"),
+            _ => None,
+        };
+        let mut stack = vec![ty];
+        let mut seen = 0;
+        while let Some(t) = stack.pop() {
+            seen += 1;
+            if seen > 4096 {
+                break;
+            }
+            for n in &t.names {
+                if !crate::ast::is_type_name(n) {
+                    continue;
+                }
+                let known = RECORDS.with(|r| r.borrow().contains_key(n)) || self.globals.contains_key(n.as_str());
+                if let (false, Some(b)) = (known, other_lang(n)) {
+                    // As a parameter's is told (FEEDBACK45.md, Q-519).
+                    self.error(format!("there is no type `{}`: the builtin types are written in small letters, `{}`", n, b));
+                } else if !known {
+                    let records: Vec<String> = RECORDS.with(|r| r.borrow().keys().cloned().collect());
+                    let near = closest(n, records.iter().map(|s| s.as_str()));
+                    let shown = crate::privacy::demangle(n);
+                    self.error(format!(
+                        "there is no type `{}`{}: a type is a builtin (`int`, `str`, …) or one of the program's `type`s, or one taken with `import lib/x.qwe use {}`",
+                        shown,
+                        near.map_or(String::new(), |m| format!(" (did you mean `{}`?)", m)),
+                        shown
+                    ));
+                }
+            }
+            if let Some(e) = &t.elem {
+                stack.push(e);
+            }
+            if let Some(fs) = &t.fields {
+                stack.extend(fs.iter().map(|(_, f)| f));
+            }
+        }
+    }
+
+    /// The blocks whose last value `d` gives back, when it says `-> T`: its body's, and those of
+    /// the `if`s and `match`es it ends with (FEEDBACK108.md, Q-1603; branch feedback107-109).
+    fn mark_tail_blocks(&mut self, d: &FnDef) -> Vec<*const Expr> {
+        fn walk(e: &Expr, out: &mut Vec<*const Expr>, depth: u32) {
+            if depth > 64 {
+                return;
+            }
+            crate::stack::maybe_grow(64 << 10, 1 << 20, || match e {
+                Expr::Block(stmts) => {
+                    out.push(e as *const Expr);
+                    if let Some(Stmt::Expr(x)) = stmts.last() {
+                        walk(x, out, depth + 1);
+                    }
+                }
+                Expr::If(_, a, b) => {
+                    walk(a, out, depth + 1);
+                    if let Some(b) = b {
+                        walk(b, out, depth + 1);
+                    }
+                }
+                Expr::Match(_, arms, _) => arms.iter().for_each(|a| walk(&a.body, out, depth + 1)),
+                _ => {}
+            })
+        }
+        let mut out = Vec::new();
+        // Only where it is said: a quiet walk says nothing.
+        if d.ret.is_some() && self.quiet == 0 {
+            walk(&d.body, &mut out, 0);
+            // Only those not marked already: a body walked again inside itself (a recursive
+            // call's result worked out) leaves the outer walk's marks.
+            out.retain(|p| self.tail_blocks.insert(*p));
+        }
+        out
+    }
+
+    fn unmark_tail_blocks(&mut self, tails: Vec<*const Expr>) {
+        for p in tails {
+            self.tail_blocks.remove(&p);
+        }
+    }
+
+    /// Why `x` (when written out) of type `a` cannot be of the type written `want`, which the
+    /// checker reads as `wt`, at `path`: the first place it is not, by the path the code would
+    /// write (`m.a.b[0].c`, items counted from 0), with each field missing in the order written
+    /// (FEEDBACK108.md, Q-1601 to Q-1607; branch feedback107-109). An item that is not written
+    /// out is typed again here, where it was written; a map's fields are read from its type.
+    fn written_miss(&mut self, x: Option<&Expr>, a: T, want: &Ty, wt: T, path: &str, depth: u32) -> Option<Miss> {
+        if depth > 16 {
+            // Past its depth the walk gives up, and the call says what the kinds tell (the old
+            // `mismatch`), not nothing (found in review; FEEDBACK108.md, Q-1606; branch
+            // feedback107-109).
+            self.written_gave_up = true;
+            return None;
+        }
+        if wt.is_any() || want.names.iter().any(|n| n == "any") {
+            return None;
+        }
+        // A value not written out whose type is the one written: nothing to find (`return user`).
+        if a == wt && !matches!(x, Some(Expr::Lit(_) | Expr::List(_) | Expr::Map(_))) {
+            return None;
+        }
+        // A string the union does not hold (FEEDBACK108.md, Q-1602; branch feedback107-109).
+        if let Some(Expr::Lit(Lit::Str(s))) = x {
+            if let Some(cs) = string_choices(want) {
+                if cs.iter().any(|c| **c == **s) {
+                    return None;
+                }
+                return Some(Miss::Is { path: path.to_string(), found: lit_shown(&Lit::Str(s.clone())), want: written_text(want) });
+            }
+        }
+        if a.bits != 0 && a.bits & wt.bits == 0 {
+            // The value itself by its kind, as the checker always said it; a part of it with its
+            // value when written out (`str "three"`), or its whole type.
+            let found = if depth == 0 { bits_text(a.bits) } else { found_text(x, a) };
+            return Some(Miss::Is { path: path.to_string(), found, want: written_text(want) });
+        }
+        match holds(want)? {
+            Holds::Alias(td) => self.written_miss(x, a, &td.ty, wt, path, depth + 1),
+            Holds::Items(e) => {
+                let we = wt.items().unwrap_or(T::ANY);
+                match x {
+                    Some(Expr::List(items)) => {
+                        let ae = a.items().unwrap_or(T::ANY);
+                        for (k, item) in items.iter().enumerate() {
+                            let it = match item {
+                                Expr::Lit(l) => lit_t(l),
+                                Expr::List(_) | Expr::Map(_) => ae,
+                                Expr::Lambda(_) => T::of(FN),
+                                other => {
+                                    self.quiet += 1;
+                                    let was = std::mem::replace(&mut self.returning, false);
+                                    let t = self.expr(other);
+                                    self.returning = was;
+                                    self.quiet -= 1;
+                                    t
+                                }
+                            };
+                            if let Some(m) = self.written_miss(Some(item), it, &e, we, &format!("{}[{}]", path, k), depth + 1) {
+                                return Some(m);
+                            }
+                        }
+                        None
+                    }
+                    // What it holds is known only as one type: said of the list.
+                    _ => {
+                        let ae = a.items()?;
+                        self.written_miss(None, ae, &e, we, path, depth + 1)
+                            .map(|_| Miss::Is { path: path.to_string(), found: t_text(a), want: written_text(want) })
+                    }
+                }
+            }
+            h @ (Holds::Fields(_) | Holds::Record(_)) => {
+                let (fs, owner): (&[(String, Ty)], &Ty) = match &h {
+                    Holds::Fields(t) => (t.fields.as_deref().unwrap_or_default(), t),
+                    Holds::Record(td) => (td.ty.fields.as_deref().unwrap_or_default(), &td.ty),
+                    _ => return None,
+                };
+                let name = || match &h {
+                    Holds::Record(td) => td.name.clone(),
+                    _ => owner.text(),
+                };
+                let wf = wt.fields();
+                let field_t = |shape: &Option<Shape>, k: &str| -> Option<T> {
+                    shape.as_ref().and_then(|s| s.binary_search_by(|(n, _)| (**n).cmp(k)).ok().map(|i| s[i].1))
+                };
+                let entries = match x {
+                    Some(Expr::Map(es)) => Some(es),
+                    _ => None,
+                };
+                let af = a.fields();
+                if entries.is_none() && af.is_none() {
+                    return None;
+                }
+                let has = |k: &str| match entries {
+                    Some(es) => es.iter().any(|(n, _)| n == k),
+                    None => field_t(&af, k).is_some(),
+                };
+                // Each field it must have and has not, as written; one that may be null may be
+                // left out, as the checker always took it (FEEDBACK108.md, Q-1606; branch
+                // feedback107-109).
+                let missing: Vec<String> = fs
+                    .iter()
+                    .filter(|(k, _)| field_t(&wf, k).is_some_and(|t| t.bits & NIL == 0) && !has(k))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                // A result's map shape is not held to its fields as the program runs, and a
+                // server fn's document promises none (FEEDBACK56.md, Q-856): only a record's are
+                // said there.
+                let lax = self.returning && matches!(h, Holds::Fields(..));
+                if !missing.is_empty() && !lax {
+                    return Some(Miss::Lacks { path: path.to_string(), fields: missing, want: name() });
+                }
+                for (k, fty) in fs {
+                    let ex = entries.and_then(|es| es.iter().rev().find(|(n, _)| n == k).map(|(_, e)| e));
+                    let Some(at) = field_t(&af, k).or_else(|| match ex {
+                        Some(Expr::Lit(l)) => Some(lit_t(l)),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    let sub = if path.is_empty() { k.clone() } else { format!("{}.{}", path, k) };
+                    let fw = field_t(&wf, k).unwrap_or(T::ANY);
+                    if let Some(m) = self.written_miss(ex, at, fty, fw, &sub, depth + 1) {
+                        return Some(m);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// What a function with `-> T` gives back, held to `T` as written past its kind: called where
+    /// the value is, in its own scope (`return x`, a body `= x`, a block's last value), as a value
+    /// shadowing a builtin there (`let len = m`, then `[len]`) is the program's own
+    /// (FEEDBACK108.md, Q-1603; branch feedback107-109).
+    fn return_written(&mut self, x: &Expr, t: T) {
+        if self.quiet > 0 {
+            return;
+        }
+        let Some(f) = self.fns.last() else { return };
+        let (Some(def), Some(wt)) = (f.def.clone(), f.ret) else { return };
+        let Some(want) = def.ret.as_ref() else { return };
+        let vals = t.without(ERR);
+        // Its kind is said by `check_return_value`.
+        if vals.bits == 0 || vals.bits & wt.bits == 0 {
+            return;
+        }
+        self.returning = true;
+        let miss = self.written_miss(Some(x), vals, want, wt, "", 0);
+        self.returning = false;
+        if let Some(m) = miss {
+            self.error(m.returned(&def.name, &written_text(want)));
         }
     }
 
@@ -8622,6 +8901,7 @@ impl Checker {
             on_server: Some("in a route"),
             exits: T::NEVER,
             page_names: Vec::new(),
+            def: None,
         });
         self.push();
         self.define("request", request_t(), None, Kind::Bound);
@@ -9197,6 +9477,8 @@ impl Checker {
                 if !self.scopes.is_empty() {
                     self.error("`type` must be at the top level");
                 }
+                // `lines: list<Lin>` (FEEDBACK108.md, Q-1600; branch feedback107-109).
+                self.unknown_types(&td.ty);
                 // A default must be of its field's type. It is made with each record, not as
                 // top-level code runs, so it may read what is defined later (found in review).
                 let sequential = std::mem::replace(&mut self.sequential, false);
@@ -9352,12 +9634,15 @@ impl Checker {
             on_server,
             exits: T::NEVER,
             page_names: Vec::new(),
+            def: Some(d.clone()),
         });
         let saved_seq = self.sequential;
         self.sequential = false;
         self.push();
         self.params_hinted(d, hint);
+        let tails = self.mark_tail_blocks(d);
         let t = self.expr(&d.body);
+        self.unmark_tail_blocks(tails);
         self.check_return_expr(&d.body, t);
         self.pop();
         self.sequential = saved_seq;
@@ -9406,6 +9691,7 @@ impl Checker {
             on_server: None,
             exits: T::NEVER,
             page_names: Vec::new(),
+            def: None,
         });
         self.push();
         if d.server {
@@ -11003,6 +11289,14 @@ impl Checker {
                     let st = self.stmt(s, i + 1 == stmts.len());
                     if i + 1 < stmts.len() {
                         self.error_dropped(s, st);
+                    } else if !self.tail_blocks.is_empty() && self.tail_blocks.contains(&(e as *const Expr)) {
+                        // The value the function gives back, held to its `-> T` here, where the
+                        // block's own names are (FEEDBACK108.md, Q-1603; branch feedback107-109).
+                        if let Stmt::Expr(x) = s {
+                            if !matches!(x, Expr::If(..) | Expr::Match(..) | Expr::Block(_)) {
+                                self.return_written(x, st);
+                            }
+                        }
                     }
                     if matches!(s, Stmt::Return(..)) || (st.bits == 0 && matches!(s, Stmt::Expr(_))) {
                         never = true;
@@ -14780,6 +15074,26 @@ impl Checker {
         }
         for (i, p) in sig.params.iter().enumerate() {
             let what = || if sig.builtin { format!("argument {}", i + 1) } else { format!("argument `{}`", p.name) };
+            // A function of the program's: the value held to its parameter's type as written, all
+            // the way down, and told with that type and the path to what is wrong (FEEDBACK108.md,
+            // Q-1601, Q-1602, Q-1606 and Q-1607; branch feedback107-109).
+            let written_ty = sig.def.as_ref().filter(|_| !sig.builtin && p.annotated).and_then(|d| d.params.get(i)).and_then(|q| q.ty.as_ref());
+            // Only where it is said: a quiet walk says nothing.
+            let miss = match (args.get(i), written_ty) {
+                (Some(a), Some(ty)) if a.bits != 0 && self.quiet == 0 => {
+                    self.written_gave_up = false;
+                    let x = arg_exprs.get(i.wrapping_sub(args.len() - arg_exprs.len()));
+                    self.written_miss(x, *a, ty, p.full, &p.name, 0).map(|m| (m, written_text(ty)))
+                }
+                _ => None,
+            };
+            // Given up past its depth: the kinds' check says it, as before.
+            let written_ty = written_ty.filter(|_| !std::mem::take(&mut self.written_gave_up));
+            if let Some((m, top)) = miss {
+                let who = format!("{} of `{}`", what(), said);
+                self.error(format!("{}{}", m.given(&who, &top, &p.name), hides_as(&sig, name, said, said_at.as_deref())));
+                continue;
+            }
             match args.get(i) {
                 None if !p.optional => {
                     let given_fn = i > 0 && args.get(i - 1).is_some_and(|a| a.bits == FN) && sig.params[i - 1].ty != FN;
@@ -14817,7 +15131,7 @@ impl Checker {
                     // as a value given alone is (FEEDBACK45.md, Q-512; branch feedback40-43). Only
                     // an item that cannot be one: inferred unions (`x * 2` is `num | dec`) pass.
                     let bad_item = match (written, p.full.items()) {
-                        (Some(Expr::List(items)), Some(we)) if we.bits != ANY => {
+                        (Some(Expr::List(items)), Some(we)) if we.bits != ANY && written_ty.is_none() => {
                             let mut found = None;
                             for (k, item) in items.iter().enumerate() {
                                 self.quiet += 1;
@@ -14832,7 +15146,7 @@ impl Checker {
                         }
                         _ => None,
                     };
-                    if let Some(why) = mismatch(*a, p.full) {
+                    if let Some(why) = mismatch(*a, p.full).filter(|_| written_ty.is_none()) {
                         self.error(format!("{} of `{}` {}{}", what(), said, why, hides_as(&sig, name, said, said_at.as_deref())));
                     } else if let Some((k, it, we)) = bad_item {
                         self.error(format!("{} of `{}` must be {}, but its item {} is {}, not {}{}", what(), said, t_text(p.full), k, t_text(it), t_text(we), hides_as(&sig, name, said, said_at.as_deref())));
@@ -15552,7 +15866,20 @@ impl Checker {
                 )),
                 None => self.error(format!("<{}> has no parameter `{}`", el.tag, n)),
                 Some(p) => {
-                    if p.annotated && t.bits != 0 && t.bits & p.ty == 0 {
+                    // Held to the type as written, all the way down, as a function's argument is
+                    // (FEEDBACK108.md, Q-1604; branch feedback107-109).
+                    let written_ty = sig.def.as_ref().and_then(|d| d.params.iter().find(|q| &*q.name == n)).and_then(|q| q.ty.as_ref());
+                    let x = el.attrs.iter().find(|(a, _)| a == n).and_then(|(_, v)| match v {
+                        AttrVal::Expr(e) => Some(e),
+                        _ => None,
+                    });
+                    let miss = match written_ty {
+                        Some(ty) if p.annotated && t.bits != 0 && self.quiet == 0 => self.written_miss(x, t, ty, p.full, n, 0).map(|m| (m, written_text(ty))),
+                        _ => None,
+                    };
+                    if let Some((m, top)) = miss {
+                        self.error(m.given(&format!("prop `{}` of <{}>", n, el.tag), &top, n));
+                    } else if p.annotated && t.bits != 0 && t.bits & p.ty == 0 {
                         self.error(format!("`{}` of <{}> must be {}, got {}", n, el.tag, bits_text(p.ty), bits_text(t.bits)));
                     } else if p.annotated && !p.optional && p.ty & NIL == 0 && !self.loading_states.is_empty() {
                         self.loading_read(el, n, p.ty);
@@ -16698,6 +17025,190 @@ fn mismatch(a: T, want: T) -> Option<String> {
         }
     }
     None
+}
+
+// ---- types as written (FEEDBACK108.md, Q-1601 to Q-1607; branch feedback107-109) ----------
+
+/// Where a value cannot be the type written for it.
+enum Miss {
+    /// At `path` (the value's own name, or empty: the value itself) is `found`, where `want` is
+    /// written.
+    Is { path: String, found: String, want: String },
+    /// The map at `path` has none of `fields`, which `want` needs.
+    Lacks { path: String, fields: Vec<String>, want: String },
+}
+
+impl Miss {
+    /// As said of a value given to `who` ("argument `o` of `save`", "prop `item` of <Card>"), whose
+    /// type is written `top`, and which the code names `name`.
+    fn given(&self, who: &str, top: &str, name: &str) -> String {
+        match self {
+            Miss::Is { path, found, want } if path == name => {
+                // `list<Order>` given one Order (FEEDBACK108.md, Q-1601; branch feedback107-109).
+                let hint = if found == "map" && want.starts_with("list<") { ": a list of them is `[{ … }]`" } else { "" };
+                format!("{} must be {}, got {}{}", who, want, found, hint)
+            }
+            Miss::Is { path, found, .. } if item_of(path, name) => format!("{} must be {}, but `{}` is {}", who, top, path, found),
+            Miss::Is { path, found, want } => format!("{} has `{}` as {}, but it must be {}", who, path, found, want),
+            Miss::Lacks { path, fields, want } if path == name => format!("{} is missing {}, which {} needs", who, named_list(fields), want),
+            Miss::Lacks { path, fields, want } => format!("{} has `{}` without {}, which {} needs", who, path, named_list(fields), want),
+        }
+    }
+
+    /// As said of what function `f`, written `-> top`, gives back.
+    fn returned(&self, f: &str, top: &str) -> String {
+        match self {
+            Miss::Is { path, found, want } if path.is_empty() => format!("`{}` must return {}, but this returns {}", f, want, found),
+            Miss::Is { path, found, .. } if item_of(path, "") => format!("`{}` must return {}, but `{}` is {}", f, top, path, found),
+            Miss::Is { path, found, want } => format!("`{}` must return {}, but this has `{}` as {}, and it must be {}", f, top, path, found, want),
+            Miss::Lacks { path, fields, want } if path.is_empty() => format!("`{}` must return {}, but this is missing {}, which {} needs", f, top, named_list(fields), want),
+            Miss::Lacks { path, fields, want } => format!("`{}` must return {}, but this has `{}` without {}, which {} needs", f, top, path, named_list(fields), want),
+        }
+    }
+}
+
+/// Whether `path` is an item of the list named `name`: `xs[2]`.
+fn item_of(path: &str, name: &str) -> bool {
+    path.strip_prefix(name)
+        .and_then(|r| r.strip_prefix('['))
+        .and_then(|r| r.strip_suffix(']'))
+        .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `` `a`, `b` and `c` ``
+fn named_list(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|n| format!("`{}`", n)).collect();
+    match quoted.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {}", rest.join(", "), last),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    }
+}
+
+/// A type as written, and a `type` that is a union of strings with its strings:
+/// `Role ("admin" | "member")`.
+fn written_text(ty: &Ty) -> String {
+    let s = cut_union(ty.text());
+    if let ([n], None, None) = (ty.names.as_slice(), &ty.elem, &ty.fields) {
+        if let Some(td) = record(n).filter(|td| !td.is_record()) {
+            if string_choices(ty).is_some() {
+                return format!("{} ({})", s, cut_union(td.ty.text()));
+            }
+        }
+    }
+    s
+}
+
+/// A long union cut as values are, at about 40 characters, by whole choices: `"a" | "b" | …`
+/// (found in review; FEEDBACK108.md, Q-1601; branch feedback107-109).
+fn cut_union(text: String) -> String {
+    if text.chars().count() <= 40 {
+        return text;
+    }
+    let parts: Vec<&str> = text.split(" | ").collect();
+    if parts.len() < 2 {
+        return text;
+    }
+    let mut shown: Vec<&str> = Vec::new();
+    let mut len = 0;
+    for p in &parts {
+        let n = p.chars().count() + if shown.is_empty() { 0 } else { 3 };
+        if !shown.is_empty() && len + n > 40 {
+            break;
+        }
+        shown.push(p);
+        len += n;
+    }
+    if shown.len() == parts.len() {
+        return text;
+    }
+    format!("{} | …", shown.join(" | "))
+}
+
+/// The strings a union of strings allows, through the program's `type`s: None when it allows other
+/// text too (`str`, `any`), or no text at all.
+fn string_choices(ty: &Ty) -> Option<Vec<String>> {
+    fn add(ty: &Ty, out: &mut Vec<String>, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        for n in &ty.names {
+            if n.starts_with('"') {
+                match serde_json::from_str::<String>(n) {
+                    Ok(s) => out.push(s),
+                    Err(_) => return false,
+                }
+                continue;
+            }
+            match record(n) {
+                Some(td) if !td.is_record() => {
+                    if !add(&td.ty, out, depth + 1) {
+                        return false;
+                    }
+                }
+                _ if name_bits(n) & STR != 0 => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+    let mut out = Vec::new();
+    (add(ty, &mut out, 0) && !out.is_empty()).then_some(out)
+}
+
+/// What a type written holds past its kind: a list's item type, or a map's fields as written
+/// (with the record's name, or the shape written), through the program's `type`s.
+/// Nothing is copied for each value checked: the type written is borrowed, and a `type` of the
+/// program shared.
+enum Holds<'t> {
+    Items(&'t Ty),
+    /// A map shape written out.
+    Fields(&'t Ty),
+    Record(Arc<TypeDef>),
+    /// A `type` that names another type (`type Lines = list<Line>`), looked into in turn.
+    Alias(Arc<TypeDef>),
+}
+
+fn holds(ty: &Ty) -> Option<Holds<'_>> {
+    let [n] = ty.names.as_slice() else { return None };
+    match n.as_str() {
+        "list" => ty.elem.as_deref().map(Holds::Items),
+        "map" => ty.fields.as_ref().map(|_| Holds::Fields(ty)),
+        _ => {
+            let td = record(n)?;
+            if td.is_record() {
+                td.ty.fields.is_some().then_some(Holds::Record(td))
+            } else {
+                Some(Holds::Alias(td))
+            }
+        }
+    }
+}
+
+/// A value written in the code, as a message shows it: `"three"`, `5`, cut to about 40 characters.
+fn lit_shown(l: &Lit) -> String {
+    match l {
+        Lit::Nil => "null".into(),
+        Lit::Bool(b) => b.to_string(),
+        Lit::Int(n) => n.to_string(),
+        Lit::Float(f) => f.to_string(),
+        Lit::Dec(d) => format!("{}m", d),
+        Lit::Str(s) => {
+            let cut: String = s.chars().take(40).collect();
+            let more = if cut.len() < s.len() { "…" } else { "" };
+            format!("{}{}", serde_json::to_string(&cut).unwrap_or_default(), more)
+        }
+    }
+}
+
+/// What was found where a type is written: the value when it is written out (`str "three"`), else
+/// its kind.
+fn found_text(x: Option<&Expr>, a: T) -> String {
+    match x {
+        Some(Expr::Lit(Lit::Nil)) => "null".into(),
+        Some(Expr::Lit(l)) => format!("{} {}", bits_text(lit_t(l).bits), lit_shown(l)),
+        _ => t_text(a),
+    }
 }
 
 /// `(did you mean `title`?)`, or the fields the map has.

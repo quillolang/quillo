@@ -2749,7 +2749,7 @@ fn a_types_alias_is_a_type_and_as_takes_no_types_name() {
     let (ok, out, err) = s11_quillo(&d, &["run", "main.qwe"]);
     assert!(ok && out == "{ x: 3 } point other 1 2\n", "{}{}", out, err);
     let (ok, out, _) = s11_check(&d, "wrong.qwe");
-    assert!(!ok && out.contains("wrong.qwe:3: error: argument `p` of `norm` must be map, got int"), "{}", out);
+    assert!(!ok && out.contains("wrong.qwe:3: error: argument `p` of `norm` must be Point, got int"), "{}", out);
     let (ok, out, _) = s11_check(&d, "shadow.qwe");
     assert!(!ok && out.contains("shadow.qwe:1: error: `Point` is a type of the program: take `one` from lib.qwe under another name"), "{}", out);
     let (ok, _, err) = s11_quillo(&d, &["run", "shadow.qwe", "--no-check"]);

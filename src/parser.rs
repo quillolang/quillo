@@ -23,6 +23,8 @@ fn key_not_a_param(def: &FnDef) -> PResult<()> {
 
 // `date`: text that is a calendar date, YYYY-MM-DD (FEEDBACK13.md, Q-093; branch open-fixes).
 // `money` (FEEDBACK50.md, Q-621; branch feedback50-fixes).
+/// There are no tuples (FEEDBACK108.md, Q-1609; branch feedback107-109).
+pub const NO_TUPLES: &str = "there are no tuples: a list, `[1, 2]`, or a map, `{ a: 1, b: 2 }` (type `{ a: int, b: int }`)";
 pub const TYPE_NAMES: &[&str] = &["int", "float", "dec", "num", "str", "date", "money", "bool", "list", "map", "html", "fn", "any", "response"];
 pub const VOID_TAGS: &[&str] =
     &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
@@ -386,6 +388,9 @@ pub struct Parser {
     peeked_end: usize,
     last_end: usize,
     test_spans: Vec<(usize, usize)>,
+    /// A function's result type, after `->`, is being parsed: what a mistake in it is told with
+    /// (FEEDBACK108.md, Q-1608; branch feedback107-109).
+    ret_type: bool,
 }
 
 /// An element whose end tag has not been read yet.
@@ -729,6 +734,28 @@ fn bound_once(p: &Pattern, line: u32) -> PResult<()> {
     }
 }
 
+/// `fn f(x: int)`, as a message shows the function being written (FEEDBACK108.md, Q-1608;
+/// branch feedback107-109).
+fn fn_head(name: &str, params: &[Param]) -> String {
+    let ps: Vec<String> = params.iter().map(|p| match &p.ty {
+        Some(t) => format!("{}: {}", p.name, t.text()),
+        None => p.name.to_string(),
+    }).collect();
+    format!("fn {}({})", name, ps.join(", "))
+}
+
+/// A path parameter's type as written elsewhere (`integer`, `string`), as `:id(int)` takes it.
+fn path_type_meant(t: &str) -> &str {
+    match t {
+        "integer" | "long" | "i64" | "i32" | "Int" | "Integer" => "int",
+        "number" => "num",
+        "string" | "text" | "String" | "Str" | "uuid" => "str",
+        "double" | "f64" | "f32" | "real" | "Float" | "Double" => "float",
+        "decimal" => "dec",
+        other => other,
+    }
+}
+
 fn lit_string(parts: Vec<StrPart>) -> Option<String> {
     let mut s = String::new();
     for p in parts {
@@ -764,7 +791,7 @@ impl Parser {
         Parser { lx: Lexer::new(src, line), peeked: None, in_typedef: false, no_bare_arrow: 0, depth: 0, deepest: 0, ternaries: Default::default(), file: None, styling: None, file_style: None, file_styles: 0, components: 0, callers_ok: false, callers: None, view_next: false, open: Vec::new(), unclosed_at_end: None, top: false, more: Vec::new(),
                  privates: Default::default(), privacy_tag: crate::privacy::tag(None, src), implied_ext: false, block_of: "",
                  arrow_at: NO_ARROW, arrow_block: None, after_arrow: None, brace_wanted: None, trial: false, notes: 0, pending: Default::default(),
-                 peeked_end: 0, last_end: 0, test_spans: Vec::new() }
+                 peeked_end: 0, last_end: 0, test_spans: Vec::new(), ret_type: false }
     }
 
     /// Records `file` on the functions and routes parsed (see `FnDef::file`).
@@ -1954,8 +1981,50 @@ impl Parser {
         if self.at(&Tok::Colon)? {
             return self.err_at("a function's result type follows `->`: `fn f(a: int) -> int = ...`");
         }
-        let ret = if self.eat(&Tok::Arrow)? { Some(self.parse_type()?) } else { None };
-        let err = if self.eat(&Tok::Bang)? { Some(self.parse_type()?) } else { None };
+        // `fn f(x: int) => int { … }`: TypeScript's arrow where the result type follows `->`
+        // (FEEDBACK108.md, Q-1608; branch feedback107-109). `=> x + 1` is left to the body's error.
+        if self.at(&Tok::FatArrow)? {
+            let saved = self.save();
+            self.next()?;
+            let written = self.parse_type().ok().filter(|_| matches!(self.peek(), Ok(Tok::LBrace | Tok::Assign)));
+            self.restore(saved);
+            if let Some(t) = written {
+                return self.err_at(format!("the result type follows `->`, not `=>`: `{} -> {} {{ … }}`", fn_head(&name, &params), t.text()));
+            }
+        }
+        let ret = if self.eat(&Tok::Arrow)? {
+            // What a mistake in it is told with (FEEDBACK108.md, Q-1608; branch feedback107-109).
+            let was = std::mem::replace(&mut self.ret_type, true);
+            let r = self.parse_type();
+            self.ret_type = was;
+            let r = r?;
+            // `-> int[]`, `-> list[int]`: the item type, not the outer one (FEEDBACK108.md, Q-1608;
+            // branch feedback107-109).
+            if self.at(&Tok::LBracket)? {
+                let (item, optional) = self.list_item_written(&r);
+                return self.err_at(format!("a list's item type goes in `<>`: `{} -> list<{}>{}`", fn_head(&name, &params), item, if optional { "?" } else { "" }));
+            }
+            Some(r)
+        } else {
+            None
+        };
+        let bang_line = self.line()?;
+        let err = if self.eat(&Tok::Bang)? {
+            // `-> int ! { return 1 }`: no error type, and the body read as a map type
+            // (FEEDBACK108.md, Q-1612; branch feedback107-109). Said at the `!`.
+            if self.at(&Tok::LBrace)? && !self.shape_ahead() {
+                // With the result type written, none made up (found in review).
+                let ret = ret.as_ref().map_or_else(String::new, |r| format!(" -> {}", r.text()));
+                let after = if ret.is_empty() { "a `!`" } else { "a `!` after the result type" };
+                return Err(QuilloError::new(format!(
+                    "{} names the error's type: `{}{} ! str {{ … }}`; drop the `!` if `{}` gives no error",
+                    after, fn_head(&name, &params), ret, name
+                ), bang_line));
+            }
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
         let effects = self.parse_with()?;
         if std::mem::take(&mut self.callers_ok) && self.eat_kw("for")? {
             if !self.eat(&Tok::LBracket)? {
@@ -1998,7 +2067,9 @@ impl Parser {
             body
         } else {
             self.styling = outer;
-            return self.err_at(format!("expected `=` or `{{` to start the body of `{}`", name));
+            // What was found, always (FEEDBACK108.md, Q-1608; branch feedback107-109).
+            let found = self.peek()?.describe();
+            return self.err_at(format!("expected `=` or `{{` to start the body of `{}`, found {}", name, found));
         };
         let ours = std::mem::replace(&mut self.styling, outer);
         let (mut body, nesting) = body?;
@@ -2220,11 +2291,43 @@ impl Parser {
                     Some(s) => serde_json::to_string(&s).unwrap_or_default(),
                     None => return Err(QuilloError::new("a string in a type cannot contain `${…}`", t.line)),
                 },
+                // `xs: [str]`: a route pattern's list, where a type writes `list<str>` (FEEDBACK108.md,
+                // Q-1610; branch feedback107-109).
+                Tok::LBracket => {
+                    let inner = if self.at(&Tok::RBracket)? { None } else { self.parse_type().ok() };
+                    let item = inner.map_or_else(|| "str".to_string(), |i| i.text());
+                    return Err(QuilloError::new(format!("a list type is `list<{0}>` (`[{0}]` is how a route pattern writes it)", item), t.line));
+                }
+                // `(int, str)`: a tuple (FEEDBACK108.md, Q-1609; branch feedback107-109).
+                Tok::LParen => {
+                    let tuple = self.parse_type().is_ok() && self.at(&Tok::Comma).unwrap_or(false);
+                    return Err(QuilloError::new(if tuple { NO_TUPLES.to_string() } else { "expected a type, found `(`".to_string() }, t.line));
+                }
                 other => return Err(QuilloError::new(format!("expected a type, found {}", other.describe()), t.line)),
             };
+            let known = TYPE_NAMES.contains(&name.as_str()) || crate::ast::is_type_name(&name);
+            // `map<str, int>`, `Box<int>`, `Optional<int>`: only `list` takes a type in `<>`; and
+            // `fn(int) -> int` (FEEDBACK108.md, Q-1608 and Q-1609; branch feedback107-109).
+            if known && name != "list" && self.at(&Tok::Lt)? && self.line()? == t.line {
+                let msg = self.angled(&name);
+                return Err(QuilloError::new(msg, t.line));
+            }
+            if name == "fn" && self.at(&Tok::LParen)? && self.line()? == t.line {
+                return Err(QuilloError::new("a function's type is written `fn`, without its parameters", t.line));
+            }
             // `list<int>`: what the list holds.
             if name == "list" && self.eat(&Tok::Lt)? {
-                elem = Some(Box::new(self.parse_type()?));
+                // `list<>` and `list<int, str>` (FEEDBACK108.md, Q-1609; branch feedback107-109).
+                if self.at(&Tok::Gt)? {
+                    return Err(QuilloError::new("a list's item type goes in `<>`: `list<int>`, or `list` for any items", t.line));
+                }
+                let e = self.parse_type()?;
+                if self.at(&Tok::Comma)? {
+                    self.next()?;
+                    let other = self.parse_type().map_or_else(|_| "str".to_string(), |o| o.text());
+                    return Err(QuilloError::new(format!("a list takes one item type: `list<{} | {}>`", e.text(), other), t.line));
+                }
+                elem = Some(Box::new(e));
                 self.expect(&Tok::Gt, "`>` after the list's type")?;
                 // In a `type`, this `>` ends the line: it is no comparison, to go on
                 // past it (FEEDBACK16.md, Q-136; branch feedback20-fixes). Elsewhere a
@@ -2238,7 +2341,7 @@ impl Parser {
             }
             if name == "null" {
                 optional = true;
-            } else if TYPE_NAMES.contains(&name.as_str()) || name.starts_with('"') || crate::ast::is_type_name(&name) {
+            } else if known || name.starts_with('"') {
                 if !names.contains(&name) {
                     names.push(name);
                 }
@@ -2246,7 +2349,7 @@ impl Parser {
                 // `integer`, `string`, `ayn`: the type meant, when it is plain (FEEDBACK45.md,
                 // Q-517; branch feedback40-43).
                 let meant = match name.as_str() {
-                    "integer" | "long" | "i64" | "i32" | "number" => Some("int"),
+                    "integer" | "long" | "i64" | "i32" => Some("int"),
                     "string" | "text" | "String" => Some("str"),
                     "boolean" | "Boolean" => Some("bool"),
                     "double" | "f64" | "f32" | "real" => Some("float"),
@@ -2254,15 +2357,44 @@ impl Parser {
                     "array" | "vec" | "Vec" => Some("list"),
                     "dict" | "object" | "record" | "hash" => Some("map"),
                     "function" | "func" | "lambda" => Some("fn"),
-                    _ => TYPE_NAMES.iter().copied().filter(|t| crate::check::edit_distance(&name, t) <= 2 && crate::check::edit_distance(&name, t) < name.len()).min_by_key(|t| (crate::check::edit_distance(&name, t), *t)),
+                    // A near name only when it is one edit away, or two with the same first letter
+                    // (`strng`): `set` was said to be `dec`, and `unit` `int` (FEEDBACK108.md,
+                    // Q-1611; branch feedback107-109).
+                    _ => TYPE_NAMES
+                        .iter()
+                        .copied()
+                        .filter(|t| {
+                            let d = crate::check::edit_distance(&name, t);
+                            d < name.len() && (d == 1 || (d == 2 && name.chars().next() == t.chars().next()))
+                        })
+                        .min_by_key(|t| (crate::check::edit_distance(&name, t), *t)),
                 };
-                return Err(QuilloError::new(
-                    match meant {
+                // Types other languages have, and union words left unquoted (FEEDBACK108.md,
+                // Q-1609 and Q-1611; branch feedback107-109).
+                let msg = match name.as_str() {
+                    "number" => "unknown type `number`: did you mean `num` (an int or a float)?".to_string(),
+                    "set" => {
+                        let item = if self.eat(&Tok::Lt)? { self.parse_type().map_or_else(|_| "int".to_string(), |i| i.text()) } else { "int".to_string() };
+                        format!("there is no `set` type: a `list<{}>`, or a map with the items as keys", item)
+                    }
+                    "enum" => "there is no `enum`: a union of strings, `type Status = \"active\" | \"inactive\"`".to_string(),
+                    "void" | "unit" => "there is no `void` or `unit`: a function that gives nothing has no `->`".to_string(),
+                    _ => match meant {
                         Some(m) => format!("unknown type `{}`: did you mean `{}`?", name, m),
+                        None if self.union_word(&name, &names)? => {
+                            // With the word before it, or else the one after.
+                            let before = names.iter().rev().find(|n| n.starts_with('"')).map(|n| n.trim_matches('"').to_string());
+                            let (a, b) = match (before, self.next_union_word()?) {
+                                (Some(w), _) => (w, name.clone()),
+                                (None, Some(w)) => (name.clone(), w),
+                                (None, None) => (name.clone(), "other".to_string()),
+                            };
+                            format!("unknown type `{}`: the words of a union are quoted, `\"{}\" | \"{}\"`", name, a, b)
+                        }
                         None => format!("unknown type `{}` (known types: {}, null, and the program's own, which start with a capital letter)", name, TYPE_NAMES.join(", ")),
                     },
-                    t.line,
-                ));
+                };
+                return Err(QuilloError::new(msg, t.line));
             }
             if self.eat(&Tok::Question)? {
                 optional = true;
@@ -2275,6 +2407,46 @@ impl Parser {
             names.push("any".into());
         }
         Ok(Ty { names, optional, elem, fields })
+    }
+
+    /// At the `<` after `name`, a type other than `list`: what to write instead (FEEDBACK108.md,
+    /// Q-1608 and Q-1609; branch feedback107-109). The `<` and what it holds are read.
+    fn angled(&mut self, name: &str) -> String {
+        let _ = self.next();
+        let first = self.parse_type().ok().map(|t| t.text());
+        let second = if self.eat(&Tok::Comma).unwrap_or(false) { self.parse_type().ok().map(|t| t.text()) } else { None };
+        let inner = first.clone().unwrap_or_else(|| "int".to_string());
+        match name {
+            "map" if self.ret_type => "only `list` takes a type in `<>`: `-> map`, or the map's fields, `-> { name: str }`".to_string(),
+            "map" => "only `list` takes a type in `<>`: a map is `map`, or its fields, `{ name: str }`".to_string(),
+            "Result" => format!("an error type goes after `!`: `-> {} ! {}`", inner, second.unwrap_or_else(|| "str".to_string())),
+            "Promise" | "Future" | "Task" => format!("a function that waits gives its value: `-> {}`", inner),
+            "Optional" | "Option" | "Maybe" | "Nullable" => format!("there is no `{}`: `{}?` is {} {} or null", name, inner, crate::ast::article(&inner), inner),
+            "List" | "Array" => format!("there is no type `{}`: the builtin types are written in small letters, `list<{}>`", name, inner),
+            "Map" | "Dict" | "HashMap" => format!("there is no type `{}`: a map is `map`, or its fields, `{{ name: str }}`", name),
+            "Set" | "HashSet" => format!("there is no `{}` type: a `list<{}>`, or a map with the items as keys", name, inner),
+            _ => format!("`{0}` takes no type in `<>`: write `{0}`", name),
+        }
+    }
+
+    /// Whether `name`, a word no type has, stands in a union (`active | inactive`).
+    fn union_word(&mut self, name: &str, names: &[String]) -> PResult<bool> {
+        Ok(name.chars().all(|c| c.is_ascii_lowercase() || c == '_') && (!names.is_empty() || self.at(&Tok::Bar)?))
+    }
+
+    /// The word after the next `|`, if one follows: `inactive` of `active | inactive`.
+    fn next_union_word(&mut self) -> PResult<Option<String>> {
+        if !self.at(&Tok::Bar)? {
+            return Ok(None);
+        }
+        let saved = self.save();
+        self.next()?;
+        let w = match self.next()?.tok {
+            Tok::Ident(w) => Some(w),
+            _ => None,
+        };
+        self.restore(saved);
+        Ok(w)
     }
 
     /// `type Name = ...` after the `=`: a record's fields, each perhaps with
@@ -2522,7 +2694,9 @@ impl Parser {
             // Not `id` or `path`: there, `/{id}` is a parameter meant (found in review).
             const REQUEST: &[&str] = &["method", "query", "query_string", "params", "headers", "cookies", "body", "json", "form", "files", "ip"];
             if let Some((name, ty)) = self.braced_param().filter(|(n, _)| !(path.is_empty() && REQUEST.contains(&n.as_str()))) {
-                let typed = ty.as_ref().map_or(String::new(), |t| format!("({})", t));
+                // `{id:integer}`: the type as a path parameter takes it, `(int)`, which `(integer)` is
+                // not (FEEDBACK108.md, Q-1611; branch feedback107-109).
+                let typed = ty.as_ref().map_or(String::new(), |t| format!("({})", path_type_meant(t)));
                 let written = ty.as_ref().map_or(name.clone(), |t| format!("{}:{}", name, t));
                 return Err(QuilloError::new(format!("path parameters are written `:{0}{1}`, as in `/users/:{0}{1}`, not `{{{2}}}`", name, typed, written), self.lx.line));
             }
@@ -2662,6 +2836,13 @@ impl Parser {
     /// written and a `?` after the `]`: `tags: list<str>?`, for a parameter and a map's or a
     /// record's field alike (FEEDBACK56.md, Q-861; branch feedback56).
     fn list_hint(&mut self, name: &str, ty: &Ty) -> String {
+        let (item, optional) = self.list_item_written(ty);
+        format!("a list's item type goes in `<>`: `{}: list<{}>{}`", name, item, if optional { "?" } else { "" })
+    }
+
+    /// At a `[` after the type `ty`: the item type meant, `int` of `int[]` and of `list[int]`, and
+    /// whether a `?` follows the `]`. The `[` is not read.
+    fn list_item_written(&mut self, ty: &Ty) -> (String, bool) {
         let saved = self.save();
         let _ = self.next();
         let inner = if self.at(&Tok::RBracket).unwrap_or(true) { None } else { self.parse_type().ok() };
@@ -2673,7 +2854,18 @@ impl Parser {
             None if ty.names == ["list"] && ty.elem.is_none() => "int".to_string(),
             None => ty.text(),
         };
-        format!("a list's item type goes in `<>`: `{}: list<{}>{}`", name, item, if optional { "?" } else { "" })
+        (item, optional)
+    }
+
+    /// At a `{` after a `!`: whether a map type follows (`{ code: int }`), not a body.
+    fn shape_ahead(&mut self) -> bool {
+        let saved = self.save();
+        let _ = self.next();
+        let _ = self.skip_list_seps();
+        let key = matches!(self.next().map(|t| t.tok), Ok(Tok::Ident(_) | Tok::Str(_)));
+        let shape = key && self.at(&Tok::Colon).unwrap_or(false);
+        self.restore(saved);
+        shape
     }
 
     /// `{id}` or `{id:int}` just after a path's `/`: its name and type. Not a request pattern
@@ -3608,6 +3800,10 @@ impl Parser {
                 }
                 self.no_bare_arrow_off(|p| {
                     let e = p.parse_expr()?;
+                    // `(1, 2)`: a tuple (FEEDBACK108.md, Q-1609; branch feedback107-109).
+                    if p.at(&Tok::Comma)? {
+                        return p.err_at(NO_TUPLES);
+                    }
                     p.expect(&Tok::RParen, "`)`")?;
                     Ok(e)
                 })
@@ -4186,6 +4382,41 @@ impl Parser {
                     fields.push(RecField { path, pat, default });
                     match self.peek()? {
                         Tok::Comma | Tok::Newline | Tok::Semi | Tok::RBrace => {}
+                        // `q: list<str>`, `p: map<str, int>` and `n: int?`, as a type writes them
+                        // (FEEDBACK108.md, Q-1609 and Q-1610; branch feedback107-109).
+                        Tok::Lt if matches!(&fields.last(), Some(RecField { pat: Pattern::Type(t), .. }) if t == "list") => {
+                            let key = fields.last().map_or(String::new(), |f: &RecField| f.path.join("."));
+                            self.next()?;
+                            let item = self.parse_type().map_or_else(|_| "str".to_string(), |t| t.text());
+                            return self.err_at(format!("a list in a pattern is `[{1}]`: `? {{ {0}: [{1}] }}`", key, item));
+                        }
+                        Tok::Lt if matches!(&fields.last(), Some(RecField { pat: Pattern::Type(_), .. })) => {
+                            let t = match &fields.last() {
+                                Some(RecField { pat: Pattern::Type(t), .. }) => t.clone(),
+                                _ => String::new(),
+                            };
+                            let msg = self.angled(&t);
+                            return self.err_at(msg);
+                        }
+                        Tok::Question if matches!(&fields.last(), Some(RecField { pat: Pattern::Type(_), default: None, .. })) => {
+                            let (key, t) = match &fields.last() {
+                                Some(RecField { path, pat: Pattern::Type(t), .. }) => (path.join("."), t.clone()),
+                                _ => (String::new(), String::new()),
+                            };
+                            // A builtin's empty value; for any other type, none made up (found in
+                            // review).
+                            let zero = match t.as_str() {
+                                "int" | "num" => "0",
+                                "float" => "0.0",
+                                "dec" => "0m",
+                                "bool" => "false",
+                                "list" => "[]",
+                                "map" => "{}",
+                                "str" => "\"\"",
+                                _ => "...",
+                            };
+                            return self.err_at(format!("a field that may be left out takes a default in a pattern: `{}: {} = {}`", key, t, zero));
+                        }
                         other => {
                             return self.err_at(format!("expected `,` or `}}` in record pattern, found {}", other.describe()))
                         }

@@ -182,7 +182,7 @@ fn other_types_that_grow_on_each_line_check_at_once() {
     let _gone = Gone(d.clone());
     for (name, src, want) in [
         ("two", &two, "error: argument `x` of `f` must be int, got map"),
-        ("swap", &swap, "error: argument `x` of `f` holds an item that has `a` as "),
+        ("swap", &swap, "error: argument `x` of `f` has `x[0].a` as "),
         ("wide", &wide, "error: argument `x` of `f` must be int, got map"),
         ("choice", &choice, ""),
     ] {

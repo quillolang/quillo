@@ -241,7 +241,7 @@ fn a_typo_in_requests_fields_is_said() {
 #[test]
 fn a_list_with_one_item_of_another_type_is_refused() {
     let d = diags("fn f(a: list<int>) = a\nprint(f([1, \"a\"]))\nprint(f([1, 2]))\nprint(f([]))\nfn g(a: list<num>) = a\nprint(g([1, 2.5]))\nfn h(a: list<int | str>) = a\nprint(h([1, \"a\"]))\n");
-    assert_eq!(d, ["2 argument `a` of `f` must be list<int>, but its item 2 is str, not int"]);
+    assert_eq!(d, ["2 argument `a` of `f` must be list<int>, but `a[1]` is str \"a\""]);
     // What is worked out from values not known is let be: `x * 2` is `num | dec` (found in review).
     assert!(diags("fn tot(xs: list<int>) = sum(xs)\nlet data = json.parse(\"[1, 2]\")\nprint(tot(data | map((x) => x * 2)))\nprint(tot([data[0] + 1, 2]))\nfn half(n: int) = [n / 2, n]\nprint(tot(half(4)))\n").is_empty());
 }

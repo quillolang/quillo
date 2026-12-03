@@ -342,9 +342,9 @@ fn maps_know_their_fields() {
 
 #[test]
 fn annotations_say_what_lists_and_maps_hold() {
-    one("fn total(xs: list<int>) = sum(xs)\nfn f() = total([\"a\"])", "argument `xs` of `total` must be list<int>, got list<str>");
-    one("fn tl(p: { title: str }) = p.title\nfn f() = tl({ name: \"x\" })", "argument `p` of `tl` has no field `title`");
-    one("fn tl(p: { title: str }) = p.title\nfn f() = tl({ title: 1 })", "has `title` as int, but it must be str");
+    one("fn total(xs: list<int>) = sum(xs)\nfn f() = total([\"a\"])", "argument `xs` of `total` must be list<int>, but `xs[0]` is str \"a\"");
+    one("fn tl(p: { title: str }) = p.title\nfn f() = tl({ name: \"x\" })", "argument `p` of `tl` is missing `title`, which { title: str } needs");
+    one("fn tl(p: { title: str }) = p.title\nfn f() = tl({ title: 1 })", "argument `p` of `tl` has `p.title` as int 1, but it must be str");
     one("fn tl(p: { title: str }) = p.titel", "this map has no field `titel`");
     one("fn tl(ps: list<{ id: int }>) = ps | map((p) => p.di)", "this map has no field `di`");
     // Optional fields may be missing; extra ones are fine.

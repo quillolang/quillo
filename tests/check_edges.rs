@@ -390,9 +390,9 @@ fn markup_attributes_are_checked() {
 
 #[test]
 fn nested_shapes_say_where_they_differ() {
-    says("fn f(p: { a: { b: int } }) = p\nprint(f({ a: { b: \"x\" } }))", &["2 argument `p` of `f` has `a` that has `b` as str, but it must be int"]);
-    says("fn f(p: list<{ a: int }>) = p\nprint(f([{ a: \"x\" }]))", &["2 argument `p` of `f` holds an item that has `a` as str, but it must be int"]);
-    says("fn f(p: { a: list<int> }) = p\nprint(f({ a: [\"x\"] }))", &["2 argument `p` of `f` has `a` that must be list<int>, got list<str>"]);
+    says("fn f(p: { a: { b: int } }) = p\nprint(f({ a: { b: \"x\" } }))", &["2 argument `p` of `f` has `p.a.b` as str \"x\", but it must be int"]);
+    says("fn f(p: list<{ a: int }>) = p\nprint(f([{ a: \"x\" }]))", &["2 argument `p` of `f` has `p[0].a` as str \"x\", but it must be int"]);
+    says("fn f(p: { a: list<int> }) = p\nprint(f({ a: [\"x\"] }))", &["2 argument `p` of `f` has `p.a[0]` as str \"x\", but it must be int"]);
 }
 
 #[test]

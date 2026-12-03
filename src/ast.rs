@@ -952,6 +952,21 @@ pub fn is_type_name(n: &str) -> bool {
     n.chars().next().map_or(false, |c| c.is_ascii_uppercase()) && n.chars().any(|c| c.is_ascii_lowercase())
 }
 
+/// `a` or `an` before `word`, by its sound: an int, an Item, a str, a User, a Uuid, a One
+/// (FEEDBACK108.md, the review's grammar rule; branch feedback107-109).
+pub fn article(word: &str) -> &'static str {
+    let w: String = word.trim_start_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+    // A vowel said as a consonant: `u` as "you", `o` as "w".
+    const SAID_YOU_OR_W: &[&str] = &["uu", "ur", "us", "uni", "uti", "uk", "eu", "one", "once"];
+    if SAID_YOU_OR_W.iter().any(|p| w.starts_with(p)) {
+        return "a";
+    }
+    match w.chars().next() {
+        Some('a' | 'e' | 'i' | 'o' | 'u') => "an",
+        _ => "a",
+    }
+}
+
 /// The attribute a component's or view's elements carry when it has a
 /// style of its own (`data-q-<id>`), from its file and name (FEEDBACK8.md,
 /// Q-067; branch feedback8-fixes).

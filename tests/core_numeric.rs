@@ -42,7 +42,7 @@ fn arguments_of_the_wrong_kind() {
         ("math.prod([1, \"a\"])", "`math.prod` expects numbers, got str"),
         ("vec.arange(\"a\")", "`vec.arange` expects a number as argument 1, got str"),
         ("vec.zeros(-1)", "`vec.zeros`: -1 is not a count from 0 to 10000000"),
-        ("vec.clip([\"a\"], 0, 1)", "`vec.clip` expects a list of numbers, but item 0 is str"),
+        ("vec.clip([\"a\"], 0, 1)", "`vec.clip` expects a list of numbers, but `[0]` is str"),
         ("vec.column([1], 1.5)", "`vec.column` expects a str or int key as argument 2, got float"),
     ]);
 }
