@@ -713,6 +713,10 @@ fn sql(it: &mut Interp, query: bool, sql: &str, params: Vec<Value>) -> Result<Va
                 return Err(msg);
             }
             Ok(v) => return Ok(v),
+            // The reason, kept: "there is no tenant \"acme\": new_tenant(\"acme\", ...) makes its
+            // database", a `quillo confirm` refusal, which "the database failed" lost, from the log
+            // too (FEEDBACK108.md, Q-1671; branch feedback107-109).
+            Err(crate::interp::Ctrl::Error(e)) => return Err(e.msg.clone()),
             Err(_) => return Err("the database failed".into()),
         }
     }

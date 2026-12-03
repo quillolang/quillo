@@ -384,14 +384,15 @@ fn a_migration_the_hold_refuses_says_why_after_its_files_name() {
     assert_eq!(code, Some(0), "{}", out);
     let (code, out) = run(&d, &[]);
     assert_ne!(code, 0, "{}", out);
-    assert!(out.contains("main.qwe:2: db.migrate: migration 001_a.sql failed: outside/x.db is not confirmed for main.qwe (quillo confirm)"), "{}", out);
+    // The file by its folder, its line and statement ((FEEDBACK108.md, Q-1659; branch feedback107-109)).
+    assert!(out.contains("main.qwe:2: db.migrate: m/001_a.sql:1: outside/x.db is not confirmed for main.qwe (quillo confirm) (in `attach database 'outside/x.db' as o`; the file was rolled back)"), "{}", out);
     assert!(!out.contains("not authorized") && !out.contains("applied: "), "{}", out);
     assert!(!d.join("outside/x.db").exists());
     // A failure of its own: SQLite's words, as they were.
     write(&d, "m/001_a.sql", "create tabel t (x int);\n");
     let (code, out) = run(&d, &[]);
     assert_ne!(code, 0, "{}", out);
-    assert!(out.contains("main.qwe:2: db.migrate: migration 001_a.sql failed: near \"tabel\": syntax error"), "{}", out);
+    assert!(out.contains("main.qwe:2: db.migrate: m/001_a.sql:1:8: near \"tabel\": syntax error\n"), "{}", out);
     write(&d, "m/001_a.sql", "create table t (x int);\n");
     let (code, out) = run(&d, &[]);
     assert_eq!(code, 0, "{}", out);

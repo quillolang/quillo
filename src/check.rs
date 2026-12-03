@@ -14879,6 +14879,7 @@ impl Checker {
             Some(Expr::Lit(Lit::Str(s))) => s.to_string(),
             _ => return,
         };
+        self.sql_call_mistakes(what, &sql, &args[1..]);
         let [_, Expr::List(_)] = args else { return };
         // As the databases read it (outside quoted text, names and comments), and not where
         // PostgreSQL takes an array: `= any(?)`, `?::int[]` (FEEDBACK55.md, Q-755; branch
@@ -14891,6 +14892,59 @@ impl Checker {
         self.warn(format!(
             "`{what}` takes its parameters one by one, as in `{what}(sql, a, b)`: this list is one parameter, {what_happens}. Pass the values after the SQL, or json.stringify(list) to store a list"
         ));
+    }
+
+    /// What a call of `db.exec`, `db.query` or `db.one` with its SQL written out surely fails on as
+    /// it runs, said before it runs, as SQLite, PostgreSQL and MySQL all read the SQL: as many
+    /// values as the SQL takes, a map that has each name it takes, one statement where one runs
+    /// (FEEDBACK108.md, Q-1670; branch feedback107-109). A list given is Q-629's (`sql_params`).
+    fn sql_call_mistakes(&mut self, what: &str, sql: &str, given: &[Expr]) {
+        let scans: Vec<_> = crate::sql::Dialect::ALL.iter().map(|d| crate::sql::scan_apart(*d, sql)).collect();
+        let s0 = &scans[0];
+        let short = what.rsplit('.').next().unwrap_or(what);
+        if scans.iter().all(|s| s.stmts.len() > 1) && (short != "exec" || !given.is_empty()) {
+            self.warn(format!("`{}`: {}", what, crate::db::MORE_THAN_ONE));
+            return;
+        }
+        if given.iter().any(|e| matches!(e, Expr::List(_))) || !scans.iter().all(|s| s.count == s0.count && s.named == s0.named) {
+            return;
+        }
+        if s0.named {
+            // The same names as each database reads them (SQLite's `:a::text` is one name).
+            let names: Vec<Vec<&str>> = scans.iter().map(|s| s.signed_names().collect()).collect();
+            if names.iter().any(|n| *n != names[0]) {
+                return;
+            }
+            // One map written out, its keys plain: each name the SQL takes, there.
+            let [Expr::Map(fields)] = given else { return };
+            if fields.iter().any(|(k, _)| k == "...") {
+                return;
+            }
+            for name in s0.signed_names() {
+                let bare = &name[1..];
+                if fields.iter().any(|(k, _)| k == bare || k == name) {
+                    continue;
+                }
+                let near = fields.iter().map(|(k, _)| (edit_distance(k, bare), k.as_str())).filter(|(d, k)| *d <= 2 && *d < k.len().max(bare.len())).min();
+                let hint = near.map_or_else(String::new, |(_, k)| format!(" (did you mean `{}`?)", k));
+                self.warn(format!("the SQL names `{}`, and the map has no `{}`{}", name, bare, hint));
+                return;
+            }
+            return;
+        }
+        let want = s0.count;
+        if want == 0 || given.len() == want {
+            return;
+        }
+        let marks = s0.marks();
+        let plain = marks.iter().all(|&(a, b, _)| &sql[a..b] == "?");
+        let takes = if plain { format!("{} `?`", want) } else { format!("{} value{}", want, if want == 1 { "" } else { "s" }) };
+        let got = match given.len() {
+            0 => "no value".to_string(),
+            1 => "1 value".to_string(),
+            n => format!("{} values", n),
+        };
+        self.warn(format!("this SQL has {}, and `{}` is given {}", takes, what, got));
     }
 
     fn warn_sql(&mut self, name: &str) {
@@ -16114,7 +16168,14 @@ impl Checker {
             // A key misspelled was the default, quietly (FEEDBACK55.md, Q-738; branch feedback55).
             if sig.name == "db.transaction" {
                 if let [Expr::Map(opts), _, ..] = arg_exprs {
-                    for (k, _) in opts {
+                    for (k, v) in opts {
+                        // An isolation written out that is none, with the nearest (FEEDBACK108.md,
+                        // Q-1670; branch feedback107-109).
+                        if let (true, Expr::Lit(Lit::Str(i))) = (k == "isolation", v) {
+                            if !crate::txn::ISOLATIONS.contains(&i.as_ref()) {
+                                self.error(crate::txn::isolation_refused(name, i));
+                            }
+                        }
                         if !crate::txn::OPTIONS.contains(&k.as_str()) {
                             let near = crate::txn::OPTIONS.iter().map(|o| (edit_distance(k, o), *o)).filter(|(d, _)| *d <= 2).min();
                             let hint = near.map_or_else(|| format!(" ({})", crate::txn::OPTIONS.join(", ")), |(_, o)| format!(" (did you mean `{}`?)", o));

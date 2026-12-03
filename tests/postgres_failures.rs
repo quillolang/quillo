@@ -71,7 +71,9 @@ fn outside_a_request_failures_of_several_statements_and_of_values_give_error_val
     // A number PostgreSQL's json keeps as written, and a float can't hold: that cell is an error
     // value, not the whole query (FEEDBACK55.md, Q-732; branch feedback55).
     says(eval(&mut it, "db.query(\"select '1e999'::json as j, 2 as k\")"), "[{ j: err(\"db: this JSON could not be read: the number 1e999 is past what a float holds\"), k: 2 }]");
-    says(eval(&mut it, "db.one(\"select ?::bigint as n\", 100000000000000000000000000m)"), "cannot send dec 100000000000000000000000000m as int8");
+    // The value by its number from 1, and, as it is past an int8's range, that range: no `int(...)`
+    // makes it fit (FEEDBACK108.md, Q-1663; branch feedback107-109; found in review).
+    says(eval(&mut it, "db.one(\"select ?::bigint as n\", 100000000000000000000000000m)"), "value 1 is the dec 100000000000000000000000000m, and PostgreSQL takes an int (int8) there: it is past int8's range, -9223372036854775808 to 9223372036854775807");
     assert_eq!(eval(&mut it, "db.one(\"select ?::bigint as n\", 7m).n"), "7", "one that fits goes");
 }
 
@@ -111,6 +113,7 @@ fn a_server_gone_before_the_first_request_gives_an_error_value() {
     std::fs::write(d.join("app.qwe"), format!("db.open(\"{}\")\nroute GET /rows = error(db.query(\"select 1 as x\"))\nroute GET /up = \"up\"\n", url)).unwrap();
     let s = support::serve(&d.join("app.qwe"), &[]);
     drop(pg);
-    says(support::send(s.port, "GET", "/rows", &[], "").body, "Connection refused");
+    // Where it tried, in plain words (FEEDBACK108.md, Q-1660; branch feedback107-109).
+    says(support::send(s.port, "GET", "/rows", &[], "").body, "(database gone): connection refused: is the server running, on that port?");
     assert_eq!(support::send(s.port, "GET", "/up", &[], "").body, "up");
 }

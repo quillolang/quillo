@@ -386,7 +386,8 @@ fn values_by_name_and_maps_for_no_values() {
     m.insert("a".into(), Value::Int(1));
     let one = [Value::map(m)];
     for d in Dialect::ALL {
-        assert_eq!(scan(d, "select :a, ?").values(&one).err().unwrap(), "no value for ?2", "{:?}", d);
+        // Which `?`, and what to do ((FEEDBACK108.md, Q-1664; branch feedback107-109)).
+        assert_eq!(scan(d, "select :a, ?").values(&one).err().unwrap(), "the 2nd placeholder is `?`, which takes no value from a map: name it (`:name`), or give the values in order after the SQL", "{:?}", d);
         assert_eq!(scan(d, "select 1").values(&one).unwrap().len(), 0, "{:?}", d);
         assert_eq!(scan(d, "select :a").values(&one).unwrap().len(), 1, "{:?}", d);
     }
@@ -1248,7 +1249,8 @@ fn a_connection_ended_under_a_statement_is_let_go() {
     assert!(ended.starts_with("err(") || ended.starts_with("ERROR"), "{}", ended);
     assert_eq!(ev(&mut it, "db.one(\"select 2 as x\").x"), "2");
     let ended = ev(&mut it, "db.migrate()");
-    assert!(ended.contains("migration 001_end.sql failed"), "{}", ended);
+    // The file by its folder, and that it was rolled back ((FEEDBACK108.md, Q-1659; branch feedback107-109)).
+    assert!(ended.contains("db.migrate: migrations/001_end.sql: terminating connection due to administrator command (the file was rolled back) [57P01]"), "{}", ended);
     assert_eq!(ev(&mut it, "db.one(\"select 3 as x\").x"), "3");
 }
 

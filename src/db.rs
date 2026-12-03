@@ -709,7 +709,7 @@ fn given_values(scan: &crate::sql::Scan, mut params: Vec<Value>) -> Result<Vec<V
         }
     }
     if params.is_empty() && scan.count > 0 {
-        return Err(crate::sql::wrong_count(scan.count, 0));
+        return Err(crate::sql::count_said(scan.dialect, &scan.sql, scan.count, 0));
     }
     Ok(params)
 }
@@ -922,6 +922,19 @@ fn kind_of(msg: &str) -> Option<&'static str> {
     let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
     // PostgreSQL's SQLSTATE, in whatever language its words are (Q-493).
     let sqlstate = m.rsplit_once(" [").and_then(|(_, c)| c.strip_suffix(']')).filter(|c| c.len() == 5);
+    // MySQL's codes, as its errors end now: `[23000, 1062]` (FEEDBACK108.md, Q-1669; branch
+    // feedback107-109).
+    if let Some((_, code)) = m.rsplit_once(" [").and_then(|(_, c)| c.strip_suffix(']')).and_then(|c| c.split_once(", ")) {
+        match code {
+            "1062" => return Some("unique"),
+            "1451" | "1452" => return Some("foreign_key"),
+            "1048" => return Some("not_null"),
+            "3819" | "4025" => return Some("check"),
+            "1213" | "1205" | "1020" => return Some("conflict"),
+            "1792" => return Some("read_only"),
+            _ => {}
+        }
+    }
     if let Some(code) = sqlstate {
         match code {
             "23505" => return Some("unique"),
@@ -2970,7 +2983,7 @@ fn prepared_apart<'c>(c: &'c Connection, sql: &str) -> Result<rusqlite::CachedSt
     compiled_as(sql, |key| {
         let before = (key.len() - sql.len()) as i32;
         c.prepare_cached(key).map_err(|e| match e {
-            rusqlite::Error::SqlInputError { error, msg, offset, .. } => rusqlite::Error::SqlInputError { error, msg, sql: sql.to_string(), offset: (offset - before).max(0) }.to_string(),
+            rusqlite::Error::SqlInputError { error, msg, offset, .. } => said_with_hint(rusqlite::Error::SqlInputError { error, msg, sql: sql.to_string(), offset: (offset - before).max(0) }),
             e => prepare_error(e),
         })
     })
@@ -3685,7 +3698,11 @@ fn open_backend_as(it: &mut Interp, target: &str, make: bool, tenant: bool) -> R
             return Err(why);
         }
     }
-    connect(&full).map(kept).map_err(|e| e.to_string())
+    connect(&full).map(kept).map_err(|e| match e {
+        // Named as the program named it (FEEDBACK108.md, Q-1660; branch feedback107-109).
+        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::NotADatabase => format!("{} is not a SQLite database", target),
+        e => e.to_string(),
+    })
 }
 
 /// Every SQLite database the program has opened, held weakly: each is checkpointed and closed on a
@@ -3830,7 +3847,9 @@ fn backend(it: &mut Interp) -> Result<Arc<Backend>, String> {
         it.db_fast = (0, None);
         return tenant_backend(it, &t);
     }
-    let b = open_backend(it, &target)?;
+    // `$QUILLO_DB` named as where the database was looked for: every call failed the same way, and
+    // nothing said where the target came from (FEEDBACK108.md, Q-1660; branch feedback107-109).
+    let b = open_backend(it, &target).map_err(|e| if it.test_mode || std::env::var_os("QUILLO_DB").is_none() { e } else { quillo_db_failed(&target, e) })?;
     // Opening is done outside the lock, so another request's `db.open` may have got here
     // first, with a database per tenant: that is the program's, and this one is let go
     // (FEEDBACK19.md, Q-159; branch feedback20-fixes).
@@ -3839,6 +3858,24 @@ fn backend(it: &mut Interp) -> Result<Arc<Backend>, String> {
     it.db_fast = (0, None);
     backend_in(it, slot)
 }
+
+/// Why `$QUILLO_DB` (`target`) did not open: "the program's database ($QUILLO_DB, PostgreSQL at
+/// localhost:5432) cannot be opened: connection refused" (FEEDBACK108.md, Q-1660; branch
+/// feedback107-109).
+#[cold]
+fn quillo_db_failed(target: &str, e: String) -> String {
+    // A server's "cannot connect to PostgreSQL at h:p (database d): why" as where, and why.
+    if let Some(rest) = e.strip_prefix(CANNOT_CONNECT) {
+        if let Some((at, why)) = rest.split_once("): ").map(|(a, w)| (a.rsplit_once(" (database ").map_or(a, |(x, _)| x), w)).or_else(|| rest.split_once(": ")) {
+            return format!("the program's database ($QUILLO_DB, {}) cannot be opened: {}", at, why);
+        }
+    }
+    let _ = target;
+    format!("the program's database ($QUILLO_DB) cannot be opened: {}", e)
+}
+
+/// How a server's connection failure begins (`pg::connect_failed`, `my::connect_failed`).
+pub(crate) const CANNOT_CONNECT: &str = "cannot connect to ";
 
 /// The database a slot of the program's gives.
 fn backend_in(it: &mut Interp, slot: DbSlot) -> Result<Arc<Backend>, String> {
@@ -3920,7 +3957,10 @@ fn tenant_backend(it: &mut Interp, dbs: &Arc<TenantDbs>) -> Result<Arc<Backend>,
         let prefix = migration_prefix(by.as_deref(), &it.base_dir, &dir);
         let code = (by, it.base_dir.clone());
         let judge = migration_judge(code.clone(), b.dialect(), String::new());
-        let applied = it.unlocked(move || migrate_as(code, || crate::migrate::run_keyed(&mb, &dir, &judge, &prefix)));
+        // Named by its folder in the program's, never where it is on the server (FEEDBACK108.md,
+        // Q-1659; branch feedback107-109).
+        let shown = dir.strip_prefix(&*it.base_dir).map_or_else(|_| dir.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()), |p| p.display().to_string());
+        let applied = it.unlocked(move || migrate_as(code, || crate::migrate::run_keyed(&mb, &dir, &judge, &prefix, &shown)));
         migrated(&b);
         let applied = applied.map_err(|e| format!("tenant {}: {}", name, e))?;
         for m in applied {
@@ -4611,7 +4651,7 @@ fn from_sql(v: ValueRef, kind: Col) -> Value {
 /// names them (`?1` is a number: FEEDBACK55.md, Q-748), and is no value where the SQL has no
 /// placeholder (Q-747; branch feedback55); a key is a name with any of SQLite's signs
 /// (`:id`, `@id`, `$id`, `#id`), or as written.
-fn bind(stmt: &mut rusqlite::Statement, params: &[Value]) -> Result<(), String> {
+fn bind(stmt: &mut rusqlite::Statement, sql: &str, params: &[Value]) -> Result<(), String> {
     let want = stmt.parameter_count();
     if let [Value::Map(m)] = params {
         fn named(n: Option<&str>) -> Option<&str> {
@@ -4626,14 +4666,16 @@ fn bind(stmt: &mut rusqlite::Statement, params: &[Value]) -> Result<(), String> 
                 let v = named(name.as_deref()).and_then(|n| m.get(&n[1..]).or_else(|| m.get(n)));
                 match v {
                     Some(v) => stmt.raw_bind_parameter(i, to_sql(v)).map_err(|e| e.to_string())?,
-                    None => return Err(format!("no value for {}", name.as_deref().unwrap_or("?"))),
+                    // What the map has, and which `?` it cannot fill (FEEDBACK108.md, Q-1664;
+                    // branch feedback107-109).
+                    None => return Err(crate::sql::no_value(crate::sql::Dialect::Sqlite, sql, named(name.as_deref()), i, m)),
                 }
             }
             return Ok(());
         }
     }
     if params.len() != want {
-        return Err(crate::sql::wrong_count(want, params.len()));
+        return Err(crate::sql::count_said(crate::sql::Dialect::Sqlite, sql, want, params.len()));
     }
     for (i, v) in params.iter().enumerate() {
         stmt.raw_bind_parameter(i + 1, to_sql(v)).map_err(|e| e.to_string())?;
@@ -4647,7 +4689,114 @@ fn bind(stmt: &mut rusqlite::Statement, params: &[Value]) -> Result<(), String> 
 fn prepare_error(e: rusqlite::Error) -> String {
     match e {
         rusqlite::Error::MultipleStatement => MORE_THAN_ONE.to_string(),
-        e => e.to_string(),
+        e => said_with_hint(e),
+    }
+}
+
+/// SQLite's words, and where a "no such column" names a word the SQL wrote in double quotes as a
+/// value, that it is a column's name in SQL, as PostgreSQL reads it (FEEDBACK108.md, Q-1667;
+/// branch feedback107-109). Double-quoted text stays on: off, views and triggers an older Quillo
+/// made with it fail every statement that reads or fires them (the user's decision, 2026-12-04).
+fn said_with_hint(e: rusqlite::Error) -> String {
+    let said = e.to_string();
+    if let rusqlite::Error::SqlInputError { msg, sql, offset, .. } = &e {
+        if msg.starts_with("no such column") && *offset >= 0 {
+            if let Some(name) = crate::sql::quoted_text_at(crate::sql::Dialect::Sqlite, sql, *offset as usize) {
+                return format!("{} {}", said, crate::sql::double_quoted_hint(&name));
+            }
+        }
+    }
+    said
+}
+
+/// SQLite's words for a statement that failed as it ran, with what the program gave it, which
+/// SQLite does not say: the value a unique column has already, the value no parent row has, the
+/// value an integer primary key cannot take (FEEDBACK108.md, Q-1661; branch feedback107-109).
+/// Only for one statement; only once it failed.
+#[cold]
+#[inline(never)]
+fn sqlite_failed(c: &Connection, sql: &str, params: &[Value], e: rusqlite::Error) -> String {
+    use rusqlite::ffi;
+    let said = e.to_string();
+    let code = match &e {
+        rusqlite::Error::SqliteFailure(f, _) => f.extended_code,
+        _ => return said,
+    };
+    if !matches!(code, ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY | ffi::SQLITE_CONSTRAINT_FOREIGNKEY | ffi::SQLITE_MISMATCH) {
+        return said;
+    }
+    let scan = crate::sql::scan(crate::sql::Dialect::Sqlite, sql);
+    let Some(table) = scan.tables.writes.first().cloned().filter(|_| scan.stmts.len() == 1) else { return said };
+    // Quillo's own reading of the schema and of one parent row: not the program's statements.
+    let _own = OwnSql::enter();
+    let quoted = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
+    let columns = |t: &str| -> Vec<(String, String, i64)> {
+        c.prepare(&format!("select name, type, pk from pragma_table_info('{}')", t.replace('\'', "''")))
+            .and_then(|mut s| s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))).and_then(|rows| rows.collect()))
+            .unwrap_or_default()
+    };
+    let cols = columns(&table);
+    let names: Vec<String> = cols.iter().map(|(n, _, _)| n.clone()).collect();
+    // The value the statement gives `col`, as the program wrote it or gave it.
+    let value_of = |col: &str| -> Option<Value> {
+        match crate::sql::given_to(crate::sql::Dialect::Sqlite, sql, col, &names)? {
+            crate::sql::Given::Value(slot) => scan.given(slot, params).cloned(),
+            crate::sql::Given::Written(t) if t.starts_with('\'') => Some(Value::str(t[1..t.len().saturating_sub(1).max(1)].replace("''", "'"))),
+            crate::sql::Given::Written(t) => Some(t.parse::<i64>().map(Value::Int).or_else(|_| t.parse::<f64>().map(Value::Float)).unwrap_or_else(|_| Value::str(t))),
+        }
+    };
+    match code {
+        ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY => {
+            // "UNIQUE constraint failed: users.email" or "...: t.a, t.b".
+            let Some((_, list)) = said.split_once(": ") else { return said };
+            // Of the statement's own table only: a trigger's insert into another table can be
+            // the one refused (found in review).
+            let own = |tc: &str| tc.rsplit_once('.').is_some_and(|(t, _)| t.eq_ignore_ascii_case(&table));
+            if !list.split(", ").all(own) {
+                return said;
+            }
+            let vals: Option<Vec<String>> = list.split(", ").map(|tc| value_of(tc.rsplit_once('.').map_or(tc, |(_, c)| c)).map(|v| crate::interp::short(&v))).collect();
+            match vals {
+                Some(v) if v.len() == 1 => format!("{} (the value {} is there already)", said, v[0]),
+                Some(v) if !v.is_empty() => format!("{} (the values {} and {} are there already)", said, v[..v.len() - 1].join(", "), v[v.len() - 1]),
+                _ => said,
+            }
+        }
+        ffi::SQLITE_CONSTRAINT_FOREIGNKEY => {
+            // Each one-column key whose value the statement gives, and which no parent row has.
+            let keys: Vec<(i64, i64, String, String, Option<String>)> = c
+                .prepare(&format!("select id, seq, \"table\", \"from\", \"to\" from pragma_foreign_key_list('{}')", table.replace('\'', "''")))
+                .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).and_then(|rows| rows.collect()))
+                .unwrap_or_default();
+            for (id, _, parent, from, to) in &keys {
+                if keys.iter().filter(|k| k.0 == *id).count() != 1 {
+                    continue;
+                }
+                let Some(v) = value_of(from).filter(|v| !matches!(v, Value::Nil)) else { continue };
+                let to = match to {
+                    Some(t) => t.clone(),
+                    None => match columns(parent).into_iter().find(|(_, _, pk)| *pk == 1) {
+                        Some((n, _, _)) => n,
+                        None => continue,
+                    },
+                };
+                let there = c
+                    .prepare(&format!("select 1 from {} where {} = ? limit 1", quoted(parent), quoted(&to)))
+                    .and_then(|mut s| s.exists([to_sql(&v)]));
+                if let Ok(false) = there {
+                    return format!("{}: {}.{} = {} is not {} {} in {}", said, table, from, crate::interp::short(&v), crate::ast::article(&to), to, parent);
+                }
+            }
+            said
+        }
+        _ => {
+            // A datatype mismatch: a value an integer primary key (the row's id) cannot take.
+            let Some((pk, _, _)) = cols.iter().find(|(_, ty, pk)| *pk == 1 && ty.eq_ignore_ascii_case("integer")).filter(|_| cols.iter().filter(|c| c.2 > 0).count() == 1) else { return said };
+            match value_of(pk) {
+                Some(v) => format!("{}: {}.{} is an integer primary key, got {}", said, table, pk, crate::interp::short(&v)),
+                None => said,
+            }
+        }
     }
 }
 
@@ -4679,14 +4828,14 @@ pub(crate) fn rows(conn: &Connection, sql: &str, params: &[Value], limit: Option
     // request, an insert in a loop): faster than Python's sqlite3 there too (branch
     // feedback40-43). Kept for the code that runs it (`compiled_as`).
     let mut stmt = prepared(conn, sql)?;
-    bind(&mut stmt, params)?;
+    bind(&mut stmt, sql, params)?;
     let mut rows = stmt.raw_query();
     let mut out = Vec::new();
     // Its columns as of its first row: a statement kept from before the table changed is made
     // again by SQLite as it runs, and its columns before that are the old table's.
     // The keys made once, and each row's map made at its size (2026-11-09, the server benchmark).
     let mut cols: Option<Vec<(Key, Col)>> = None;
-    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+    while let Some(row) = rows.next().map_err(|e| sqlite_failed(conn, sql, params, e))? {
         let cols = cols.get_or_insert_with(|| {
             let st: &rusqlite::Statement = row.as_ref();
             st.columns().map(|c| (Key::new(c.name()), col_kind(c.decl_type()))).collect()
@@ -5379,7 +5528,8 @@ fn migrate(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let code = (it.cur_file.clone(), it.base_dir.clone());
     let judge = migration_judge(code.clone(), b.dialect(), folder.clone());
     let ran = b.clone();
-    let r = it.unlocked(move || migrate_as(code, || crate::migrate::run_keyed(&b, &to, &judge, &prefix)));
+    let shown = folder.clone();
+    let r = it.unlocked(move || migrate_as(code, || crate::migrate::run_keyed(&b, &to, &judge, &prefix, &shown)));
     migrated(&ran);
     match r {
         Ok(applied) => {
@@ -5493,7 +5643,13 @@ fn migrate_as<T>(code: (Option<Arc<str>>, Arc<Path>), run: impl FnOnce() -> Resu
     STATEMENTS_AT.set((0, 0));
     r.map_err(|e| match refused {
         Some(why) if sqlite_refused_at(&e).is_some() => format!("{}: {}", e[..sqlite_refused_at(&e).unwrap_or(0)].trim_end_matches([':', ' ']), why),
-        _ => e,
+        // SQLite's words inside the message that names the file, its line and the statement
+        // (FEEDBACK108.md, Q-1659; branch feedback107-109).
+        Some(why) => match ["not authorized", "authorization denied"].iter().find_map(|w| e.find(w).map(|at| (at, w.len()))) {
+            Some((at, len)) => format!("{}{}{}", &e[..at], why, &e[at + len..]),
+            None => e,
+        },
+        None => e,
     })
 }
 
@@ -5552,11 +5708,13 @@ fn sqlite_exec(c: &Connection, scan: &crate::sql::Scan, sql: &str, params: &[Val
     let (mut changed, mut id) = (0, None);
     let mut run = |stmt: &mut rusqlite::Statement| -> Result<(), String> {
         let (before, was) = (c.total_changes(), if upsert && !discard { c.last_insert_rowid() } else { 0 });
+        // With what the program gave it, once it failed (FEEDBACK108.md, Q-1661; branch
+        // feedback107-109).
         if stmt.column_count() == 0 {
-            stmt.raw_execute().map_err(|e| e.to_string())?;
+            stmt.raw_execute().map_err(|e| sqlite_failed(c, sql, params, e))?;
         } else {
             // Its first step does all it changes, rows it returns or not; they are not wanted.
-            stmt.raw_query().next().map_err(|e| e.to_string())?;
+            stmt.raw_query().next().map_err(|e| sqlite_failed(c, sql, params, e))?;
         }
         changed = if c.total_changes() == before { 0 } else { c.changes() };
         id = if !discard && changed == 1 && inserts {
@@ -5570,7 +5728,7 @@ fn sqlite_exec(c: &Connection, scan: &crate::sql::Scan, sql: &str, params: &[Val
     if params.is_empty() {
         let mut batch = rusqlite::Batch::new(c, sql);
         let mut later = None;
-        while let Some(mut stmt) = rusqlite::fallible_iterator::FallibleIterator::next(&mut batch).map_err(|e| e.to_string())? {
+        while let Some(mut stmt) = rusqlite::fallible_iterator::FallibleIterator::next(&mut batch).map_err(said_with_hint)? {
             run(&mut stmt)?;
             // The first committed: the statements after it, from the next one's preparing on,
             // wait for SQLite's lock in place, as the script is not run again (`sqlite_released`;
@@ -5583,11 +5741,11 @@ fn sqlite_exec(c: &Connection, scan: &crate::sql::Scan, sql: &str, params: &[Val
         // Kept for the code that runs it (`prepared_apart`); apart, as one statement made either
         // way cost `db.exec` 0.14% where nothing is held (measured, 100,000 `db.exec`).
         let mut stmt = prepared_apart(c, sql)?;
-        bind(&mut stmt, params)?;
+        bind(&mut stmt, sql, params)?;
         run(&mut stmt)?;
     } else {
         let mut stmt = c.prepare_cached(sql).map_err(prepare_error)?;
-        bind(&mut stmt, params)?;
+        bind(&mut stmt, sql, params)?;
         run(&mut stmt)?;
     }
     if discard {
@@ -5907,7 +6065,8 @@ pub(crate) fn system_store(it: &mut Interp, make: bool) -> Result<OwnStore, Stri
                     return Ok(OwnStore::Nowhere);
                 }
             } else {
-                backend(it).map_err(|e| format!("the program's database ($QUILLO_DB) cannot be opened: {}", e))?;
+                // Said where `backend` opens it (FEEDBACK108.md, Q-1660; branch feedback107-109).
+                backend(it)?;
                 if matches!(&*it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner), Some(DbSlot::One(_))) {
                     return Ok(OwnStore::On(None));
                 }
@@ -6037,9 +6196,11 @@ fn exec_many(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // 65,535 parameters, and at most 1,000.
     let many = if server { crate::sql::scan(b.dialect(), &sql).values_tuple(width) } else { None };
     let per = many.as_ref().map_or(1, |_| (60_000 / width.max(1)).clamp(1, 1000));
+    let all = rows.len();
+    let inserts = crate::sql::scan(b.dialect(), &sql).first_words().is_some_and(|(w, _)| w.eq_ignore_ascii_case("insert") || w.eq_ignore_ascii_case("replace"));
     let mut body = |it: &mut Interp| -> R {
         let mut total = 0;
-        for chunk in rows.chunks(per) {
+        for (k, chunk) in rows.chunks(per).enumerate() {
             let text = match &many {
                 Some(head) => {
                     let one = format!("({})", vec!["?"; width].join(", "));
@@ -6060,12 +6221,25 @@ fn exec_many(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             it.db_on = on;
             match exec_as(it, a, 0, false)? {
                 Value::Map(m) => total += match m.get("changes") { Some(Value::Int(n)) => *n, _ => 0 },
-                err => return Ok(err),
+                // Which row, of how many, and that none of them stayed (FEEDBACK108.md, Q-1662;
+                // branch feedback107-109). Rows sent many to a statement are said as a range.
+                err => return Ok(row_failed(err, k * per + 1, chunk.len(), all, inserts)),
             }
         }
         Ok(changes(total))
     };
     crate::txn::run(it, on, &crate::txn::Options::default(), line, &mut body)
+}
+
+/// `db.exec_many`'s error for the rows `first..first + n` of `all`: "db: row 3 of 3: UNIQUE
+/// constraint failed: u.id (the value 5 is there already); nothing was inserted" (Q-1662).
+#[cold]
+fn row_failed(err: Value, first: usize, n: usize, all: usize, inserts: bool) -> Value {
+    let Value::Err(e, ..) = &err else { return err };
+    let said = e.display();
+    let said = said.strip_prefix("db: ").unwrap_or(&said);
+    let rows = if n == 1 { format!("row {} of {}", first, all) } else { format!("one of rows {} to {} of {}", first, first + n - 1, all) };
+    db_err(format!("{}: {}; nothing was {}", rows, said, if inserts { "inserted" } else { "changed" }))
 }
 
 /// `db.exec` / `db.query` on connection `on` (None: the program's).
@@ -6688,7 +6862,12 @@ fn calls_own_on_mysql(it: &mut Interp, b: &Arc<Backend>, scan: &crate::sql::Scan
 /// read-only transaction) and 1836 (read-only mode). The statement is the primary's, not the
 /// replica down (FEEDBACK55.md, Q-750; branch feedback55).
 fn read_only_refusal(e: &str) -> bool {
-    e.ends_with("[25006]") || (e.ends_with("[55000]") && e.contains("recovery")) || ["ERROR 1290 ", "ERROR 1792 ", "ERROR 1836 ", "(1290)", "(1792)", "(1836)"].iter().any(|c| e.contains(c))
+    // MySQL's codes at the end, as its errors are said now (FEEDBACK108.md, Q-1669; branch
+    // feedback107-109), and at the head, as the driver said them.
+    e.ends_with("[25006]")
+        || (e.ends_with("[55000]") && e.contains("recovery"))
+        || [", 1290]", ", 1792]", ", 1836]"].iter().any(|c| e.ends_with(c))
+        || ["ERROR 1290 ", "ERROR 1792 ", "ERROR 1836 ", "(1290)", "(1792)", "(1836)"].iter().any(|c| e.contains(c))
 }
 
 /// `db.query(sql, ...params)`: every row, as maps from column to value.
@@ -7302,7 +7481,7 @@ fn apart(it: &mut Interp, b: &Arc<Backend>, sql: String, params: Vec<Value>) -> 
                 rows(&c, &sql, &params, None)
             } else {
                 let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
-                bind(&mut stmt, &params)?;
+                bind(&mut stmt, &sql, &params)?;
                 stmt.raw_execute().map_err(|e| e.to_string())?;
                 Ok(Vec::new())
             }

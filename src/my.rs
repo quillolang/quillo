@@ -83,7 +83,7 @@ fn opts_of(url: &str) -> Result<Opts, String> {
     }
     let found_rows = !rest.iter().any(|p| p.starts_with("client_found_rows="));
     let url = if rest.is_empty() { base.to_string() } else { format!("{}?{}", base, rest.join("&")) };
-    let opts = Opts::from_url(&url).map_err(|e| e.to_string())?;
+    let opts = Opts::from_url(&url).map_err(|e| url_refused(&url, e))?;
     let mut b = OptsBuilder::from_opts(opts.clone());
     // An IPv6 address, `[::1]`, without its brackets, which the driver looked up as a name
     // (FEEDBACK55.md, Q-756; branch feedback55).
@@ -128,6 +128,97 @@ fn opts_of(url: &str) -> Result<Opts, String> {
     Ok(OptsBuilder::from_opts(opts).ssl_opts(ssl).into())
 }
 
+/// What part of a MySQL URL the driver refused, in words: an option it does not take (PostgreSQL's
+/// `pool_size`, said as MySQL's `pool_max`), a port that is no number; else the driver's words,
+/// without the URL's password (FEEDBACK108.md, Q-1668; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn url_refused(url: &str, e: mysql_async::UrlError) -> String {
+    let cut = |t: &str| t.chars().take(40).collect::<String>();
+    match &e {
+        mysql_async::UrlError::UnknownParameter { param } if param == "pool_size" => {
+            let n = url.split(['?', '&']).find_map(|p| p.strip_prefix("pool_size=")).filter(|v| v.parse::<usize>().is_ok()).unwrap_or("8");
+            format!("`pool_size` is PostgreSQL's: on MySQL write `pool_max={}`", n)
+        }
+        mysql_async::UrlError::UnknownParameter { param } => {
+            format!("the MySQL URL has no option `{}` (it takes pool_min, pool_max, require_ssl, ssl_ca, verify_ca, socket, …)", cut(param))
+        }
+        mysql_async::UrlError::InvalidParamValue { param, value } => format!("the MySQL URL's `{}` cannot be `{}`", cut(param), cut(value)),
+        mysql_async::UrlError::Parse(url::ParseError::InvalidPort) => {
+            let rest = url.split_once("://").map_or(url, |(_, r)| r);
+            let authority = &rest[..rest.find(['/', '?']).unwrap_or(rest.len())];
+            // A `#` before the `@` ends the URL there, and a valid port was blamed: the user or
+            // password's own, never shown (found in review).
+            if authority.rsplit_once('@').is_some_and(|(u, _)| u.contains('#')) {
+                return "the MySQL URL's user or password has a `#`, which must be written `%23`".to_string();
+            }
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            let port = host.rsplit_once(']').map_or(host, |(_, t)| t).rsplit_once(':').map_or("", |(_, p)| p);
+            // With no `user@`, the text may be a password: not shown (as PostgreSQL's, Q-1668).
+            if !authority.contains('@') {
+                return "the port in the MySQL URL is not a number from 0 to 65535".to_string();
+            }
+            format!("the port in the MySQL URL, `{}`, is not a number from 0 to 65535", cut(port))
+        }
+        e => crate::fetch::scrub_credentials(&e.to_string()),
+    }
+}
+
+/// A MySQL error as PostgreSQL's are said: the server's message and its codes after it, `Cannot add
+/// or update a child row: ... [23000, 1452]`, where the driver put "Server error: `ERROR 1452
+/// (23000): ...'" with quotes that do not match; and the system's words once, where the driver
+/// said "Input/output error: " twice (FEEDBACK108.md, Q-1669; branch feedback107-109).
+#[cold]
+#[inline(never)]
+pub(crate) fn my_err(e: &mysql_async::Error) -> String {
+    match e {
+        mysql_async::Error::Server(s) => format!("{} [{}, {}]", s.message, s.state, s.code),
+        mysql_async::Error::Io(mysql_async::IoError::Io(io)) => crate::builtins::io_words(io),
+        mysql_async::Error::Io(io) => io.to_string(),
+        mysql_async::Error::Driver(d) => d.to_string(),
+        mysql_async::Error::Url(u) => u.to_string(),
+        mysql_async::Error::Other(o) => o.to_string(),
+    }
+}
+
+/// Why a connection to the server could not be made, with where it was tried, as PostgreSQL's is
+/// said: "cannot connect to MySQL at localhost:3306 (database app): connection refused: is the
+/// server running, on that port?" (FEEDBACK108.md, Q-1660; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn connect_failed(opts: &Opts, e: &mysql_async::Error) -> String {
+    let at = match opts.socket() {
+        Some(s) => format!("the socket {}", s),
+        // An IPv6 address in brackets, as a URL writes it (found in review).
+        None if opts.ip_or_hostname().contains(':') => format!("[{}]:{}", opts.ip_or_hostname(), opts.tcp_port()),
+        None => format!("{}:{}", opts.ip_or_hostname(), opts.tcp_port()),
+    };
+    let said = my_err(e);
+    let why = match e {
+        mysql_async::Error::Server(_) => said,
+        _ => match crate::fetch::net_words(&format!("mysql://{}", if opts.ip_or_hostname().contains(':') { format!("[{}]:{}", opts.ip_or_hostname(), opts.tcp_port()) } else { format!("{}:{}", opts.ip_or_hostname(), opts.tcp_port()) }), &e.to_string(), false) {
+            Some(w) if w == "connection refused" => "connection refused: is the server running, on that port?".to_string(),
+            // A host not found; a certificate's failure is the driver's (as PostgreSQL's).
+            Some(w) if w.starts_with("no address found") => w,
+            _ => said,
+        },
+    };
+    match opts.db_name() {
+        Some(d) => format!("{}MySQL at {} (database {}): {}", crate::db::CANNOT_CONNECT, at, d, why),
+        None => format!("{}MySQL at {}: {}", crate::db::CANNOT_CONNECT, at, why),
+    }
+}
+
+/// SQL of several statements where one runs (a query, or `db.exec` given values), which MySQL
+/// refuses as a syntax error (1064) near the second: said as SQLite says it, with MySQL's codes
+/// (FEEDBACK108.md, Q-1666; branch feedback107-109).
+fn more_than_one(e: String, scan: &crate::sql::Scan) -> String {
+    if scan.stmts.len() > 1 && e.ends_with(", 1064]") {
+        return format!("{} [42000, 1064]", crate::db::MORE_THAN_ONE);
+    }
+    e
+}
+
 fn run<T>(f: impl std::future::Future<Output = T>) -> T {
     crate::pg::runtime().block_on(f)
 }
@@ -156,6 +247,9 @@ pub struct Pool {
     pool: Option<mysql_async::Pool>,
     /// What its connections asked the server, once for all of them.
     asked: Arc<Asked>,
+    /// Where it connects, for what a failure to connect says (FEEDBACK108.md, Q-1660; branch
+    /// feedback107-109).
+    opts: Opts,
 }
 
 /// What a pool's connections asked the server, kept for all of them.
@@ -205,17 +299,17 @@ impl Pool {
             if let Some(name) = opts.db_name().map(str::to_string) {
                 let server = OptsBuilder::from_opts(opts.clone()).db_name(None::<String>);
                 run(async {
-                    let mut c = mysql_async::Conn::new(server).await.map_err(|e| e.to_string())?;
-                    c.query_drop(format!("create database if not exists `{}`", name.replace('`', "``"))).await.map_err(|e| e.to_string())?;
-                    c.disconnect().await.map_err(|e| e.to_string())
+                    let mut c = mysql_async::Conn::new(server).await.map_err(|e| connect_failed(&opts, &e))?;
+                    c.query_drop(format!("create database if not exists `{}`", name.replace('`', "``"))).await.map_err(|e| my_err(&e))?;
+                    c.disconnect().await.map_err(|e| my_err(&e))
                 })?;
             }
         }
-        let pool = mysql_async::Pool::new(opts);
+        let pool = mysql_async::Pool::new(opts.clone());
         let asked = Arc::new(Asked::default());
-        let c = run(pool.get_conn()).map_err(|e| e.to_string())?;
+        let c = run(pool.get_conn()).map_err(|e| connect_failed(&opts, &e))?;
         drop(Conn(Some(c), None, false, asked.clone(), false));
-        Ok(Pool { pool: Some(pool), asked })
+        Ok(Pool { pool: Some(pool), asked, opts })
     }
 
     /// Makes the database a URL names, or says false when it is there. Of two at once, the
@@ -225,11 +319,11 @@ impl Pool {
         let name = opts.db_name().unwrap_or("").replace('`', "``");
         let server = OptsBuilder::from_opts(opts.clone()).db_name(None::<String>);
         run(async {
-            let mut c = mysql_async::Conn::new(server).await.map_err(|e| e.to_string())?;
+            let mut c = mysql_async::Conn::new(server).await.map_err(|e| connect_failed(&opts, &e))?;
             let made = match c.query_drop(format!("create database `{}`", name)).await {
                 Ok(()) => Ok(true),
                 Err(e) if e.to_string().contains("database exists") => Ok(false),
-                Err(e) => Err(e.to_string()),
+                Err(e) => Err(my_err(&e)),
             };
             let _ = c.disconnect().await;
             made
@@ -238,7 +332,7 @@ impl Pool {
 
     pub fn checkout(&self) -> Result<Conn, String> {
         let pool = self.pool.as_ref().expect("open");
-        run(pool.get_conn()).map(|c| Conn(Some(c), None, false, self.asked.clone(), false)).map_err(|e| e.to_string())
+        run(pool.get_conn()).map(|c| Conn(Some(c), None, false, self.asked.clone(), false)).map_err(|e| connect_failed(&self.opts, &e))
     }
 
     /// `checkout`, as a future a request waits on without a thread, for at most
@@ -249,10 +343,11 @@ impl Pool {
     pub fn checkout_later(&self) -> impl std::future::Future<Output = Result<Conn, String>> + Send + 'static {
         let pool = self.pool.clone().expect("open");
         let asked = self.asked.clone();
+        let opts = self.opts.clone();
         async move {
             match tokio::time::timeout(crate::pg::CHECKOUT_WAIT, pool.get_conn()).await {
                 Ok(Ok(c)) => Ok(Conn(Some(c), None, false, asked, false)),
-                Ok(Err(e)) => Err(e.to_string()),
+                Ok(Err(e)) => Err(connect_failed(&opts, &e)),
                 Err(_) => Err(format!(
                     "no MySQL connection free after {} s: all the pool's are in use (`?pool_max=N` in the URL allows more)",
                     crate::pg::CHECKOUT_WAIT.as_secs()
@@ -351,7 +446,7 @@ impl Conn {
             result.drop_result().await?;
             Ok::<_, mysql_async::Error>(if over { Err(()) } else { Ok(out) })
         });
-        let rows = r.map_err(|e| self.failed(e))?.map_err(|_| crate::db::ROWS_OVER.to_string())?;
+        let rows = r.map_err(|e| more_than_one(self.failed(e), &scan))?.map_err(|_| crate::db::ROWS_OVER.to_string())?;
         self.still_in_tx()?;
         Ok(rows)
     }
@@ -470,7 +565,7 @@ impl Conn {
         if known > 0 {
             return Ok(known);
         }
-        let n: Option<usize> = run(self.conn().query_first("select @@max_allowed_packet")).map_err(|e| e.to_string())?;
+        let n: Option<usize> = run(self.conn().query_first("select @@max_allowed_packet")).map_err(|e| my_err(&e))?;
         let n = n.unwrap_or(usize::MAX);
         self.3.packet.store(n, Relaxed);
         Ok(n)
@@ -525,7 +620,7 @@ impl Conn {
             self.by_columns(&scan, &mut params)?;
             run(self.conn().exec_drop(sql, params))
         };
-        r.map_err(|e| self.failed(e))?;
+        r.map_err(|e| more_than_one(self.failed(e), &scan))?;
         self.changed(&scan);
         self.still_in_tx()?;
         let c = self.conn();
@@ -568,7 +663,7 @@ impl Conn {
                 *c = true;
             }
         }
-        e.to_string()
+        my_err(&e)
     }
 
     /// Starts (or stops) noting conflicts with other transactions.

@@ -6082,10 +6082,11 @@ fn placeholders_without_values_are_refused_on_every_database() {
             "insert into ub (name, qty) values (?, ?)",
             "insert into ub (name, qty) values (:n, :q)",
             "insert into ub (name, qty) values (?1, ?2)",
-            "insert into ub (name, qty) values ('a', ?2)",
         ] {
             has(&ev(&mut it, &format!("db.exec(\"{}\")", sql)), "the query has 2 parameters, got 0", &format!("{} {}", kind, sql));
         }
+        // `?2` the only one shown: the value its number takes (FEEDBACK108.md, Q-1665; branch feedback107-109).
+        has(&ev(&mut it, "db.exec(\"insert into ub (name, qty) values ('a', ?2)\")"), "`?2` takes value 2, and no value was given", kind);
         // One, in a query too.
         has(&ev(&mut it, "db.query(\"select * from ub where name = ?\")"), "the query has 1 parameter, got 0", kind);
         has(&ev(&mut it, "db.one(\"select * from ub where name = :name\")"), "the query has 1 parameter, got 0", kind);
@@ -6141,7 +6142,8 @@ fn a_map_where_the_sql_has_no_placeholder_is_no_value() {
         assert_eq!(ev(&mut it, "db.one(\"select count(*) as n from r6\", { unused: 1 }).n"), "2", "{}", kind);
         assert_eq!(ev(&mut it, "db.exec(\"update r6 set author = 'cy' where id = 1\", { x: 1 }).changes"), "1", "{}", kind);
         // A name the SQL uses still needs its value; a list is still one value.
-        has(&ev(&mut it, "db.query(\"select id from r6 where author = :author\", { x: 1 })"), "no value for :author", kind);
+        // What the map has (FEEDBACK108.md, Q-1664; branch feedback107-109).
+        has(&ev(&mut it, "db.query(\"select id from r6 where author = :author\", { x: 1 })"), "no value for `:author`: the map has `x`", kind);
         has(&ev(&mut it, "db.query(\"select id from r6\", [1])"), "the query has 0 parameters, got 1", kind);
     }
 }
@@ -6166,7 +6168,8 @@ fn a_map_for_a_lone_placeholder_is_its_value() {
         assert_eq!(ev(&mut it, "db.one(\"select ?1 as a\", { k: 1 }).a | json.parse()"), "{ k: 1 }", "{}", kind);
         // By name, as before.
         assert_eq!(ev(&mut it, "db.one(\"select meta from r7 where id = :id\", { id: 1, other: 2 }).meta | json.parse()"), "{ tags: [\"a\"] }", "{}", kind);
-        has(&ev(&mut it, "db.one(\"select :a + :b as s\", { a: 1 })"), "no value for :b", kind);
+        // What the map has (FEEDBACK108.md, Q-1664; branch feedback107-109).
+        has(&ev(&mut it, "db.one(\"select :a + :b as s\", { a: 1 })"), "no value for `:b`: the map has `a`", kind);
     }
 }
 
@@ -7044,7 +7047,8 @@ fn named_values_and_mysqls_variables() {
             "sqlite" => {
                 assert_eq!(ev(&mut it, "db.one(\"select @x as v, $y as w, :z as u\", { x: 3, y: \"é\", z: null })"), "{ v: 3, w: \"é\", u: null }");
                 assert_eq!(ev(&mut it, "db.one(\"select @x as v\", { \"@x\": 4 })"), "{ v: 4 }");
-                has(&ev(&mut it, "db.one(\"select @x as v\", { y: 1 })"), "no value for @x", kind);
+                // What the map has (FEEDBACK108.md, Q-1664; branch feedback107-109).
+                has(&ev(&mut it, "db.one(\"select @x as v\", { y: 1 })"), "no value for `@x`: the map has `y`", kind);
             }
             "mariadb" => {
                 has(&ev(&mut it, "db.one(\"select @x as v\", { x: 3 })"), "`@x` is a variable of MySQL's session (null unless set), not one of the values: write `:x`", kind);

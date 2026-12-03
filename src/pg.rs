@@ -37,7 +37,7 @@ pub fn is_url(s: &str) -> bool {
 /// feedback82-85). A Unix socket is no host, and said.
 pub fn hosts(url: &str) -> Result<Vec<String>, String> {
     let Options { url, .. } = take_options(url)?;
-    let config: tokio_postgres::Config = url.parse().map_err(|e| format!("bad Postgres URL: {}", e))?;
+    let config: tokio_postgres::Config = url.parse().map_err(|e| url_refused(&url, e))?;
     let mut out = Vec::new();
     for h in config.get_hosts() {
         match h {
@@ -361,7 +361,7 @@ fn watch(st: &DbState, config: &postgres::Config, tls: Connector) {
         let known = { let said = st.said.load(Relaxed); said & 2 != 0 && said >> 2 == epoch };
         let r = (|| -> Result<(), String> {
             if c.as_ref().map_or(true, |c| c.client.is_closed()) {
-                let client = config.connect(tls.clone()).map_err(|e| describe(&e))?;
+                let client = config.connect(tls.clone()).map_err(|e| connect_failed(config.get_hosts(), config.get_ports(), config.get_dbname(), &e))?;
                 c = Some(Conn { client, stmts: HashMap::new(), conflict: None, aside: false, money: None, typed: HashMap::new(), in_tx: false, broken: false, schema: (Arc::default(), 0), owner: Owner::Nobody, dirty: false });
             }
             let conn = c.as_mut().expect("connected");
@@ -545,7 +545,7 @@ impl Pool {
     /// `open`; with `make` false, the schema (`?schema=`) must exist.
     pub fn open_as(url: &str, make: bool) -> Result<Pool, String> {
         let Options { url, max, schema, tls } = take_options(url)?;
-        let mut config: tokio_postgres::Config = url.parse().map_err(|e| format!("bad Postgres URL: {}", e))?;
+        let mut config: tokio_postgres::Config = url.parse().map_err(|e| url_refused(&url, e))?;
         let tls = tls.settle(&mut config)?;
         // Added to the URL's own `options`, which it replaced: `?options=-c statement_timeout=100`
         // was lost with `&schema=` (FEEDBACK55.md, Q-737; branch feedback55).
@@ -598,7 +598,7 @@ impl Pool {
         let Some(schema) = schema else {
             return Pool::open_as(url, false).map(|_| false).or_else(|e| Err(format!("its database is made beforehand: {}", e)));
         };
-        let mut config: tokio_postgres::Config = plain.parse().map_err(|e| format!("bad Postgres URL: {}", e))?;
+        let mut config: tokio_postgres::Config = plain.parse().map_err(|e| url_refused(&plain, e))?;
         let tls = tls.settle(&mut config)?;
         let pool = Pool {
             config: config.clone().into(),
@@ -623,7 +623,7 @@ impl Pool {
     }
 
     fn connect(&self) -> Result<Conn, String> {
-        let client = self.config.connect(self.tls.clone()).map_err(|e| describe(&e))?;
+        let client = self.config.connect(self.tls.clone()).map_err(|e| connect_failed(self.async_config.get_hosts(), self.async_config.get_ports(), self.async_config.get_dbname(), &e))?;
         let schema = (self.schema.clone(), self.schema.count.load(Relaxed));
         Ok(Conn { client, stmts: HashMap::new(), conflict: None, aside: false, money: None, typed: HashMap::new(), in_tx: false, broken: false, schema, owner: Owner::Nobody, dirty: false })
     }
@@ -1070,8 +1070,17 @@ fn describe(e: &postgres::Error) -> String {
     match e.as_db_error() {
         Some(db) => {
             let mut s = db.message().to_string();
+            // Where in the statement, and the server's hint, as psql shows them: both were dropped
+            // (FEEDBACK108.md, Q-1658; branch feedback107-109). The place is in characters from 1,
+            // of the text sent (`said` gives it in the program's).
+            if let Some(postgres::error::ErrorPosition::Original(n)) = db.position() {
+                s.push_str(&format!(", at character {}", n));
+            }
             if let Some(d) = db.detail() {
                 s.push_str(&format!(" ({})", d));
+            }
+            if let Some(h) = db.hint() {
+                s.push_str(&format!(" ({})", h));
             }
             // Its SQLSTATE, which `db.error_kind` reads: the words are in the server's language
             // (FEEDBACK43.md, Q-493; branch feedback40-43).
@@ -1091,6 +1100,219 @@ fn describe(e: &postgres::Error) -> String {
             s
         }
     }
+}
+
+/// Why a connection to the server could not be made, with where it was tried: "cannot connect to
+/// PostgreSQL at localhost:5432 (database app): connection refused: is the server running, on that
+/// port?" (FEEDBACK108.md, Q-1660; branch feedback107-109). The server's own refusal (a password,
+/// a database not there) as it said it, with its code; else the driver's words, kept whole where
+/// they have none here.
+#[cold]
+#[inline(never)]
+pub(crate) fn connect_failed(hosts: &[tokio_postgres::config::Host], ports: &[u16], db: Option<&str>, e: &postgres::Error) -> String {
+    let port = |i: usize| ports.get(i).or(ports.first()).copied().unwrap_or(5432);
+    // A password with an `@` left unescaped, which the driver reads into the host: only what
+    // follows its last `@`, never the password's tail (FEEDBACK108.md, Q-1660; branch feedback107-109).
+    let shown = |name: &str| {
+        let h = name.rsplit_once('@').map_or(name, |(_, h)| h);
+        // An IPv6 address in brackets, as a URL writes it: `[::1]:5432` (found in review).
+        if h.contains(':') && !h.starts_with('[') { format!("[{}]", h) } else { h.to_string() }
+    };
+    let at_sign = hosts.iter().any(|h| matches!(h, tokio_postgres::config::Host::Tcp(n) if n.contains('@')));
+    let places: Vec<String> = hosts
+        .iter()
+        .enumerate()
+        .map(|(i, h)| match h {
+            tokio_postgres::config::Host::Tcp(name) => format!("{}:{}", shown(name), port(i)),
+            #[cfg(unix)]
+            tokio_postgres::config::Host::Unix(dir) => format!("the socket {}/.s.PGSQL.{}", dir.display(), port(i)),
+        })
+        .collect();
+    let at = if places.is_empty() { format!("localhost:{}", port(0)) } else { places.join(" or ") };
+    let first = hosts.first().map_or_else(|| "localhost".to_string(), |h| match h {
+        tokio_postgres::config::Host::Tcp(name) => shown(name),
+        #[cfg(unix)]
+        tokio_postgres::config::Host::Unix(_) => "localhost".into(),
+    });
+    let said = describe(e);
+    let why = match e.as_db_error() {
+        // What the driver read as the host had an `@`: the user or password's own, unescaped,
+        // never shown (found in review).
+        _ if at_sign => "the URL's user or password has an `@`, which must be written `%40`".to_string(),
+        Some(_) => said,
+        None => match crate::fetch::net_words(&format!("postgres://{}:{}", first, port(0)), &said, false) {
+            Some(w) if w == "connection refused" => "connection refused: is the server running, on that port?".to_string(),
+            // A host not found; a certificate's failure is the driver's, with the URL's own advice.
+            Some(w) if w.starts_with("no address found") => w,
+            _ => said,
+        },
+    };
+    match db {
+        Some(d) => format!("{}PostgreSQL at {} (database {}): {}", crate::db::CANNOT_CONNECT, at, d, why),
+        None => format!("{}PostgreSQL at {}: {}", crate::db::CANNOT_CONNECT, at, why),
+    }
+}
+
+/// The options a PostgreSQL URL takes: the driver's, and Quillo's own (`take_options`).
+const URL_OPTIONS: &[&str] = &[
+    "sslmode", "schema", "pool_size", "options", "sslrootcert", "sslcert", "sslkey", "open_tenants", "user", "password", "dbname",
+    "application_name", "sslnegotiation", "host", "hostaddr", "port", "connect_timeout", "tcp_user_timeout", "keepalives",
+    "keepalives_idle", "keepalives_interval", "keepalives_retries", "target_session_attrs", "channel_binding", "load_balance_hosts",
+];
+
+/// What part of a PostgreSQL URL the driver refused (`e`, "invalid connection string" for any):
+/// a port that is no number, an option it does not take; else the driver's words (FEEDBACK108.md,
+/// Q-1668; branch feedback107-109). Never the URL itself, which may hold a password.
+#[cold]
+#[inline(never)]
+fn url_refused(url: &str, e: impl std::fmt::Display) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (authority, query) = {
+        let end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let q = rest.split_once('?').map_or("", |(_, q)| q);
+        (&rest[..end], q)
+    };
+    let hosts = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    for h in hosts.split(',') {
+        // After an IPv6 address's brackets.
+        let tail = h.rsplit_once(']').map_or(h, |(_, t)| t);
+        if let Some((_, p)) = tail.rsplit_once(':') {
+            if !p.is_empty() && p.parse::<u16>().is_err() {
+                // With no `user@`, `postgres://me:secret` reads as a host and a port: the text is
+                // not shown, as it may be a password (FEEDBACK108.md, Q-1668; branch feedback107-109).
+                if !authority.contains('@') {
+                    return "the port in the PostgreSQL URL is not a number from 0 to 65535".to_string();
+                }
+                let p: String = p.chars().take(40).collect();
+                return format!("the port in the PostgreSQL URL, `{}`, is not a number from 0 to 65535", p);
+            }
+        }
+    }
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let k = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if !URL_OPTIONS.contains(&k) {
+            let k: String = k.chars().take(40).collect();
+            if k == "pool_max" {
+                let n = pair.split_once('=').map(|(_, v)| v).filter(|v| v.parse::<usize>().is_ok()).unwrap_or("8");
+                return format!("`pool_max` is MySQL's: on PostgreSQL write `pool_size={}`", n);
+            }
+            return format!("the PostgreSQL URL has no option `{}` (it takes sslmode, schema, pool_size, options, …)", k);
+        }
+    }
+    format!("bad Postgres URL: {}", crate::fetch::scrub_credentials(&e.to_string()))
+}
+
+/// A statement's failure `e`, said of the statement as the program wrote it (`scan`) with the
+/// values it gave (`params`): the place in its text, not in the one sent, where Quillo wrote
+/// `$1` for `?` (Q-1658); a value of the wrong type by its number from 1 and its column, where the
+/// driver counted from 0 (Q-1663); more than one statement, as SQLite says it (Q-1666); text in
+/// double quotes, which PostgreSQL reads as a column's name (Q-1667) (FEEDBACK108.md; branch
+/// feedback107-109). Only for one that failed.
+#[cold]
+#[inline(never)]
+fn said(e: String, scan: &crate::sql::Scan, params: &[Value]) -> String {
+    use crate::sql::Dialect::Postgres;
+    if let Some(rest) = e.strip_prefix("error serializing parameter ") {
+        let (n, why) = rest.split_once(": ").unwrap_or((rest, ""));
+        if let Ok(i) = n.parse::<usize>() {
+            let slot = scan.native_slot(i);
+            let ty = why.rsplit_once(" as ").map_or("", |(_, t)| t);
+            if !why.starts_with("cannot send ") {
+                return format!("value {}: {}", slot, why);
+            }
+            let Some(v) = scan.given(slot, params) else { return e };
+            let (kind, make) = match ty {
+                "int2" | "int4" | "int8" => ("an int", Some("int")),
+                "float4" | "float8" => ("a float", Some("float")),
+                "numeric" => ("a dec", Some("dec")),
+                "bool" => ("a bool", None),
+                _ => ("", None),
+            };
+            let shown = crate::interp::short(v);
+            let what = match (crate::sql::column_of(Postgres, &scan.sql, slot), kind.is_empty()) {
+                (Some(c), false) => format!("{} is {} column ({})", c, kind, ty),
+                (Some(c), true) => format!("{} is a {} column", c, ty),
+                (None, false) => format!("PostgreSQL takes {} ({}) there", kind, ty),
+                (None, true) => format!("PostgreSQL takes a {} there", ty),
+            };
+            // Past the column's range no `int(...)` helps: its range, said (found in review).
+            let range = match ty {
+                "int2" => Some((i16::MIN as i64, i16::MAX as i64)),
+                "int4" => Some((i32::MIN as i64, i32::MAX as i64)),
+                "int8" => Some((i64::MIN, i64::MAX)),
+                _ => None,
+            };
+            let fits = |(lo, hi): (i64, i64)| match v {
+                // An f64 at or past 2^63 is past i64's range (which `as f64` rounds up to).
+                Value::Float(f) => f.is_finite() && f.trunc() >= lo as f64 && f.trunc() <= hi as f64 && f.trunc() < 9.223372036854775807e18,
+                Value::Dec(d) => d.trunc_i64().is_some_and(|i| lo <= i && i <= hi),
+                _ => true,
+            };
+            let pass = match (make, range) {
+                (_, Some(r)) if !fits(r) => format!(": it is past {}'s range, {} to {}", ty, r.0, r.1),
+                (Some(f), _) => format!(": pass `{}({})`, or a number", f, shown),
+                (None, _) => String::new(),
+            };
+            return format!("value {} is the {} {}, and {}{}", slot, v.type_name(), shown, what, pass);
+        }
+        return e;
+    }
+    let Some(head) = e.strip_suffix(']').and_then(|x| x.rsplit_once(" [")) else { return e };
+    let (msg, code) = head;
+    // More than one statement: no place, as a syntax error would have.
+    if code == "42601" && scan.stmts.len() > 1 && !msg.contains(", at character ") {
+        return format!("{} [{}]", crate::db::MORE_THAN_ONE, code);
+    }
+    let Some((before, after)) = msg.split_once(", at character ") else { return e };
+    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+    let Ok(n) = digits.parse::<usize>() else { return e };
+    let sent = scan.native();
+    let at = written_at(scan, sent, n);
+    let mut out = format!("{}, at character {}{}", before, at, &after[digits.len()..]);
+    if code == "42703" {
+        let byte = scan.sql.char_indices().nth(at.saturating_sub(1)).map_or(scan.sql.len(), |(b, _)| b);
+        if let Some(name) = crate::sql::quoted_text_at(Postgres, &scan.sql, byte) {
+            out = format!("{} {}", out, crate::sql::double_quoted_hint(&name));
+        }
+    }
+    format!("{} [{}]", out, code)
+}
+
+/// `said`, of the text `sql` read again (kept: one look-up).
+#[cold]
+#[inline(never)]
+fn said_of(e: String, sql: &str, params: &[Value]) -> String {
+    said(e, &crate::sql::scan(crate::sql::Dialect::Postgres, sql), params)
+}
+
+/// The character (from 1) of the program's text that character `n` of the text sent (`sent`, with
+/// `$1` where it wrote `?` or `:name`) is.
+fn written_at(scan: &crate::sql::Scan, sent: &str, n: usize) -> usize {
+    let written: &str = &scan.sql;
+    if sent == written {
+        return n;
+    }
+    let target = sent.char_indices().nth(n.saturating_sub(1)).map_or(sent.len(), |(b, _)| b);
+    let (mut w, mut s) = (0usize, 0usize);
+    let mut byte = None;
+    for &(start, end, _) in scan.marks() {
+        let seg = start.saturating_sub(w);
+        if target < s + seg {
+            byte = Some(w + (target - s));
+            break;
+        }
+        s += seg;
+        // `$` and its digits, in the text sent.
+        let len = 1 + sent.get(s + 1..).map_or(0, |r| r.bytes().take_while(u8::is_ascii_digit).count());
+        if target < s + len {
+            byte = Some(start);
+            break;
+        }
+        s += len;
+        w = end;
+    }
+    let byte = byte.unwrap_or(w + target.saturating_sub(s)).min(written.len());
+    written[..byte].chars().count() + 1
 }
 
 // ---- running SQL ---------------------------------------------------------
@@ -1289,6 +1511,10 @@ impl Conn {
     }
 
     pub fn query(&mut self, sql: &str, params: &[Value], limit: Option<usize>) -> Result<Vec<Value>, String> {
+        self.query_written(sql, params, limit).map_err(|e| said_of(e, sql, params))
+    }
+
+    fn query_written(&mut self, sql: &str, params: &[Value], limit: Option<usize>) -> Result<Vec<Value>, String> {
         let (scan, params) = translate(sql, params)?;
         let sql = scan.native();
         let mut again = true;
@@ -1318,6 +1544,10 @@ impl Conn {
     /// them: 0 for a statement that reads (PostgreSQL counted a `select`'s rows), and a
     /// script's last statement's, where it was null (FEEDBACK55.md, Q-753; branch feedback55).
     pub fn exec(&mut self, sql: &str, params: &[Value]) -> Result<Value, String> {
+        self.exec_written(sql, params).map_err(|e| said_of(e, sql, params))
+    }
+
+    fn exec_written(&mut self, sql: &str, params: &[Value]) -> Result<Value, String> {
         let scan = crate::sql::scan(crate::sql::Dialect::Postgres, sql);
         let changes = if params.is_empty() && scan.stmts.len() > 1 {
             let r = self.client.simple_query(sql);
@@ -1735,7 +1965,7 @@ impl Lanes {
                 return Ok(l);
             }
         }
-        let (client, conn) = self.config.connect(self.tls.clone()).await.map_err(|e| describe(&e))?;
+        let (client, conn) = self.config.connect(self.tls.clone()).await.map_err(|e| connect_failed(self.config.get_hosts(), self.config.get_ports(), self.config.get_dbname(), &e))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -1853,7 +2083,12 @@ impl Lanes {
 
     /// Runs a query for request `n` (see `lane`).
     pub async fn query(self: Arc<Self>, n: usize, sql: String, params: Vec<Value>, limit: Option<usize>, reset: bool) -> Result<Vec<Value>, String> {
-        let (scan, params) = translate(&sql, &params)?;
+        let (scan, given) = translate(&sql, &params)?;
+        let r = self.query_written(n, &scan, given, limit, reset).await;
+        r.map_err(|e| said(e, &scan, &params))
+    }
+
+    async fn query_written(self: Arc<Self>, n: usize, scan: &Arc<crate::sql::Scan>, params: Vec<Value>, limit: Option<usize>, reset: bool) -> Result<Vec<Value>, String> {
         let lane = self.lane(n).await?;
         let _sent = lane.send();
         let mut again = true;
@@ -1880,11 +2115,16 @@ impl Lanes {
     }
 
     pub async fn exec(self: Arc<Self>, n: usize, sql: String, params: Vec<Value>, reset: bool) -> Result<Value, String> {
+        let r = self.exec_written(n, &sql, &params, reset).await;
+        r.map_err(|e| said_of(e, &sql, &params))
+    }
+
+    async fn exec_written(self: Arc<Self>, n: usize, sql: &str, params: &[Value], reset: bool) -> Result<Value, String> {
         let lane = self.lane(n).await?;
         let _sent = lane.send();
         let scan = crate::sql::scan(crate::sql::Dialect::Postgres, &sql);
         let changes = if params.is_empty() && scan.stmts.len() > 1 {
-            last_count(&scan, &after_reset(&lane, reset, lane.client.simple_query(&sql)).await?.map_err(|e| describe(&e))?)
+            last_count(&scan, &after_reset(&lane, reset, lane.client.simple_query(sql)).await?.map_err(|e| describe(&e))?)
         } else {
             let params = scan.values(&params)?;
             let mut again = true;

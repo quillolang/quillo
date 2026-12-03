@@ -1084,7 +1084,14 @@ impl<'a> Reader<'a> {
         // A name as MySQL writes it: a word, or in backticks.
         let col = |k: usize| {
             let t = self.text(k);
-            let n = if self.kind(k) == Some(Kind::Quoted) { t.trim_start_matches('`').trim_end_matches('`').replace("``", "`") } else { t.to_string() };
+            // And as SQLite and PostgreSQL quote one, for what a failure says (`column_of`;
+            // FEEDBACK108.md, Q-1661; branch feedback107-109): MySQL's are in backticks.
+            let n = match self.kind(k) {
+                Some(Kind::Quoted) if t.starts_with('"') => t[1..t.len().saturating_sub(1).max(1)].replace("\"\"", "\""),
+                Some(Kind::Quoted) if t.starts_with('[') => t[1..t.len().saturating_sub(1).max(1)].to_string(),
+                Some(Kind::Quoted) => t.trim_start_matches('`').trim_end_matches('`').replace("``", "`"),
+                _ => t.to_string(),
+            };
             Some(n.to_lowercase().into_boxed_str())
         };
         let named = |k: usize| matches!(self.kind(k), Some(Kind::Word | Kind::Quoted)) && !["and", "or", "not", "where", "set", "on", "when", "then", "else"].iter().any(|w| self.is_word(k, w));
@@ -1647,9 +1654,14 @@ impl Scan {
     /// position, as many as the SQL has.
     pub fn values(&self, params: &[Value]) -> Result<Vec<Value>, String> {
         if let Some(m) = self.by_names(params) {
-            let get = |slot: usize| match self.name_of(slot) {
-                Some(name) => Scan::by_name(m, name).cloned().ok_or_else(|| format!("no value for {}", name)),
-                None => Err(format!("no value for ?{}", slot)),
+            // What the map has, and which `?` it cannot fill, said (FEEDBACK108.md, Q-1664; branch
+            // feedback107-109).
+            let get = |slot: usize| {
+                let name = self.name_of(slot);
+                match name.and_then(|n| Scan::by_name(m, n)) {
+                    Some(v) => Ok(v.clone()),
+                    None => Err(no_value(self.dialect, &self.sql, name, slot, m)),
+                }
             };
             return match &self.order {
                 Some(o) => o.iter().map(|&s| get(s)).collect(),
@@ -1660,12 +1672,21 @@ impl Scan {
             return Ok(Vec::new());
         }
         if params.len() != self.count {
-            return Err(wrong_count(self.count, params.len()));
+            return Err(count_said(self.dialect, &self.sql, self.count, params.len()));
         }
         Ok(match &self.order {
             None => params.to_vec(),
             Some(o) => o.iter().map(|s| params[s - 1].clone()).collect(),
         })
+    }
+
+    /// The value `slot` (from 1) takes from `params`: by its name from one map, else by place. For
+    /// what a failure says (FEEDBACK108.md, Q-1661; branch feedback107-109).
+    pub fn given<'a>(&self, slot: usize, params: &'a [Value]) -> Option<&'a Value> {
+        match self.by_names(params) {
+            Some(map) => Scan::by_name(map, self.name_of(slot)?),
+            None => params.get(slot.checked_sub(1)?),
+        }
     }
 
     /// The value placeholder `m` (its place in `marks`) takes from `params`.
@@ -1957,6 +1978,249 @@ pub fn wrong_count(want: usize, got: usize) -> String {
     format!("the query has {} parameter{}, got {}", want, if want == 1 { "" } else { "s" }, got)
 }
 
+// ---- what a statement that failed is told (FEEDBACK108.md, Q-1661 to Q-1667; branch
+// feedback107-109). Read again from the text, only once it failed: nothing is kept for it.
+
+/// `n` as "1st", "2nd", "3rd", "4th", "11th".
+fn nth(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{}{}", n, suffix)
+}
+
+/// `n` as a word, to ten ("first", "second"); past it as `nth`.
+fn nth_word(n: usize) -> String {
+    const W: [&str; 10] = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
+    W.get(n.wrapping_sub(1)).map_or_else(|| nth(n), |w| w.to_string())
+}
+
+/// A name as a message shows it: cut at 40 characters.
+fn cut40(s: &str) -> String {
+    match s.char_indices().nth(40) {
+        Some((at, _)) => format!("{}…", &s[..at]),
+        None => s.to_string(),
+    }
+}
+
+/// "`a`", "`a` and `b`", "`a`, `b` and `c`", at most six, then how many more.
+fn names_listed(names: &[&str]) -> String {
+    let shown: Vec<String> = names.iter().take(6).map(|n| format!("`{}`", cut40(n))).collect();
+    let more = names.len().saturating_sub(6);
+    match (shown.len(), more) {
+        (0, _) => String::new(),
+        (1, 0) => shown[0].clone(),
+        (_, 0) => format!("{} and {}", shown[..shown.len() - 1].join(", "), shown[shown.len() - 1]),
+        _ => format!("{} and {} more", shown.join(", "), more),
+    }
+}
+
+/// Why one map gives no value for a placeholder: one named (`name`, with its sign), with the keys
+/// the map has and the nearest of them; or the `slot`th value's `?` (`name` None), which no map
+/// gives a value to (FEEDBACK108.md, Q-1664; branch feedback107-109).
+#[cold]
+#[inline(never)]
+pub fn no_value(d: Dialect, sql: &str, name: Option<&str>, slot: usize, m: &Map) -> String {
+    let Some(name) = name else {
+        let r = Reader::new(d, sql);
+        let (marks, ..) = r.marks();
+        let at = marks.iter().position(|&(_, s)| s == slot).map_or(slot, |p| p + 1);
+        return format!("the {} placeholder is `?`, which takes no value from a map: name it (`:name`), or give the values in order after the SQL", nth(at));
+    };
+    let bare = name.get(1..).unwrap_or("");
+    let keys: Vec<&str> = m.keys().map(|k| k.as_str()).collect();
+    if keys.is_empty() {
+        return format!("no value for `{}`: the map is empty", name);
+    }
+    let near = keys
+        .iter()
+        .filter(|k| **k != bare)
+        .map(|k| (if k.eq_ignore_ascii_case(bare) { 0 } else { crate::check::edit_distance(k, bare) }, *k))
+        .filter(|(d, k)| *d <= 2 && *d < k.chars().count().max(bare.chars().count()))
+        .min();
+    // The SQL's name, which the nearest key was likely meant to be.
+    let hint = if near.is_some() { format!(" (did you mean `{}`?)", cut40(bare)) } else { String::new() };
+    format!("no value for `{}`: the map has {}{}", name, names_listed(&keys), hint)
+}
+
+/// The count of values given against the statement's, said as it is wrong: `$1` with `?`, whose
+/// `?` PostgreSQL reads as jsonb's operator; `?2` (or `$2`) with fewer values than its number,
+/// where the SQL shows one placeholder; else as `wrong_count` says it (FEEDBACK108.md, Q-1665;
+/// branch feedback107-109).
+#[cold]
+#[inline(never)]
+pub fn count_said(d: Dialect, sql: &str, want: usize, got: usize) -> String {
+    let r = Reader::new(d, sql);
+    let params: Vec<usize> = r.spans.iter().filter(|sp| !sp.routine).flat_map(|sp| sp.from..sp.to).filter(|&i| matches!(r.toks[i].kind, Kind::Param(_))).collect();
+    let numbered = params.iter().any(|&i| matches!(r.toks[i].kind, Kind::Param(Mark::Dollar(_))));
+    let questions = params.iter().any(|&i| matches!(r.toks[i].kind, Kind::Param(Mark::Question)));
+    let (marks, largest, ..) = r.marks();
+    if numbered && questions && d != Dialect::Sqlite {
+        let next = largest + 1;
+        return format!("`$1` and `?` do not mix in one statement (with `$1`, a `?` is jsonb's operator): write `${}` for the {} value", next, nth_word(next));
+    }
+    let mut slots: Vec<usize> = marks.iter().map(|&(_, s)| s).collect();
+    slots.sort_unstable();
+    slots.dedup();
+    if got < want && slots.len() < want {
+        if let Some(&(t, _)) = marks.iter().find(|&&(t, s)| s == want && matches!(r.toks[t].kind, Kind::Param(Mark::Numbered(_) | Mark::Dollar(_)))) {
+            let given = match got {
+                0 => "no value was given".to_string(),
+                1 => "1 value was given".to_string(),
+                n => format!("{} values were given", n),
+            };
+            return format!("`{}` takes value {}, and {}", r.text(t), want, given);
+        }
+    }
+    wrong_count(want, got)
+}
+
+/// The column the value `slot` (from 1) is given to or compared with, in lower case, as
+/// `Scan::column` reads it for MySQL: for what a failure says on the others (FEEDBACK108.md,
+/// Q-1661 and Q-1663; branch feedback107-109).
+#[cold]
+#[inline(never)]
+pub fn column_of(d: Dialect, sql: &str, slot: usize) -> Option<String> {
+    let r = Reader::new(d, sql);
+    let (marks, ..) = r.marks();
+    marks.iter().filter(|&&(_, s)| s == slot).find_map(|&(t, _)| r.column_at(t)).map(String::from)
+}
+
+/// What a statement gives a column: a value of the program's (from 1), or one written in the SQL.
+#[derive(Debug, PartialEq)]
+pub enum Given {
+    Value(usize),
+    Written(String),
+}
+
+/// What the one statement `sql` gives `column` (in lower case): a placeholder's value, or a number
+/// or a string written in an insert's one row of values, its columns listed or, with none listed,
+/// the table's (`table_cols`, in order). None when it cannot be told (FEEDBACK108.md, Q-1661;
+/// branch feedback107-109).
+#[cold]
+#[inline(never)]
+pub fn given_to(d: Dialect, sql: &str, column: &str, table_cols: &[String]) -> Option<Given> {
+    let r = Reader::new(d, sql);
+    let (marks, ..) = r.marks();
+    let sp = r.spans.iter().find(|sp| !sp.routine)?;
+    let insert = r.is_word(sp.from, "insert") || r.is_word(sp.from, "replace");
+    // An insert of several rows, of a `select`'s rows, or an upsert, whose `do update` gives the
+    // column another value: which value was refused is not known, and none is said (found in
+    // review: the first row's was named where the second's was refused).
+    let v = (sp.from..sp.to).find(|&k| r.is_word(k, "values") && r.kind(k + 1) == Some(Kind::Open));
+    if insert {
+        let v = v?;
+        if (sp.from..sp.to).any(|k| r.is_word(k, "conflict") || r.is_word(k, "duplicate") || (k > v && r.is_word(k, "select"))) {
+            return None;
+        }
+        let mut depth = 0usize;
+        let end = (v + 1..sp.to).find(|&k| match r.toks[k].kind {
+            Kind::Open => {
+                depth += 1;
+                false
+            }
+            Kind::Close => {
+                depth -= 1;
+                depth == 0
+            }
+            _ => false,
+        })?;
+        if r.kind(end + 1) == Some(Kind::Comma) {
+            return None;
+        }
+    }
+    if let Some(&(_, slot)) = marks.iter().find(|&&(t, _)| r.column_at(t).is_some_and(|c| c.eq_ignore_ascii_case(column))) {
+        return Some(Given::Value(slot));
+    }
+    // An insert's row written out: `insert into t (a, b) values (1, 'x')`.
+    if !insert {
+        return None;
+    }
+    let v = v?;
+    let list = (sp.from..v).find(|&j| r.kind(j) == Some(Kind::Open));
+    let names: Vec<String> = match list {
+        Some(l) => (l + 1..v).take_while(|&j| r.kind(j) != Some(Kind::Close)).filter(|&j| matches!(r.kind(j), Some(Kind::Word | Kind::Quoted))).map(|j| {
+            let t = r.text(j);
+            if r.kind(j) == Some(Kind::Quoted) { t[1..t.len().saturating_sub(1).max(1)].to_lowercase() } else { t.to_lowercase() }
+        }).collect(),
+        None => table_cols.iter().map(|c| c.to_lowercase()).collect(),
+    };
+    let item = names.iter().position(|n| n.eq_ignore_ascii_case(column))?;
+    // The items of the one row, each one token.
+    let (mut k, mut i, mut depth) = (v + 2, 0usize, 0usize);
+    let mut found = None;
+    while k < sp.to {
+        match r.toks[k].kind {
+            Kind::Open => depth += 1,
+            Kind::Close if depth == 0 => break,
+            Kind::Close => depth -= 1,
+            Kind::Comma if depth == 0 => i += 1,
+            Kind::Str | Kind::Num if depth == 0 && i == item && matches!(r.kind(k - 1), Some(Kind::Open | Kind::Comma)) && matches!(r.kind(k + 1), Some(Kind::Comma | Kind::Close)) => {
+                found = Some(Given::Written(r.text(k).to_string()));
+            }
+            // A placeholder, its columns not listed (`insert into t values (?, 1)`).
+            Kind::Param(_) if depth == 0 && i == item && matches!(r.kind(k - 1), Some(Kind::Open | Kind::Comma)) && matches!(r.kind(k + 1), Some(Kind::Comma | Kind::Close)) => {
+                found = marks.iter().find(|&&(t, _)| t == k).map(|&(_, slot)| Given::Value(slot));
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    // Only one row: of several, which failed is not known.
+    if r.kind(k + 1) == Some(Kind::Comma) {
+        return None;
+    }
+    found
+}
+
+/// The name in double quotes at byte `at` of `sql`, where it stands for a value: after an
+/// operator or `like`, `in (`, or in a row of `values`. SQL reads it as a column's name, where the
+/// program meant text (FEEDBACK108.md, Q-1667; branch feedback107-109).
+#[cold]
+#[inline(never)]
+pub fn quoted_text_at(d: Dialect, sql: &str, at: usize) -> Option<String> {
+    let r = Reader::new(d, sql);
+    let k = r.toks.iter().position(|t| t.start <= at && at < t.end.max(t.start + 1))?;
+    let t = r.text(k);
+    if r.kind(k) != Some(Kind::Quoted) || !t.starts_with('"') || t.len() < 2 {
+        return None;
+    }
+    let before = k.checked_sub(1).and_then(|j| r.kind(j));
+    let value = match before {
+        Some(Kind::Op) => true,
+        Some(Kind::Word) => ["like", "then", "else", "when", "is", "ilike"].iter().any(|w| r.is_word(k - 1, w)),
+        Some(Kind::Open | Kind::Comma) => {
+            // Inside `in (...)` or a row of `values (...)`.
+            let mut depth = 0usize;
+            let mut open = None;
+            for j in (0..k).rev() {
+                match r.toks[j].kind {
+                    Kind::Close => depth += 1,
+                    Kind::Open if depth == 0 => {
+                        open = Some(j);
+                        break;
+                    }
+                    Kind::Open => depth -= 1,
+                    _ => {}
+                }
+            }
+            open.is_some_and(|o| o > 0 && (r.is_word(o - 1, "in") || r.is_word(o - 1, "values") || r.kind(o - 1) == Some(Kind::Comma) && r.kind(o.saturating_sub(2)) == Some(Kind::Close)))
+        }
+        _ => false,
+    };
+    value.then(|| t[1..t.len() - 1].replace("\"\"", "\""))
+}
+
+/// What is said after a message where the SQL wrote text in double quotes: `quoted_text_at`.
+pub fn double_quoted_hint(name: &str) -> String {
+    let name = cut40(name);
+    format!("(in SQL, \"{}\" is a column's name: write '{}' for text)", name, name.replace('\'', "''"))
+}
+
 // ---- kept ------------------------------------------------------------------------------
 
 /// A hash of the text alone, short work for SQL (FxHash's step); the texts are the program's.
@@ -2012,6 +2276,13 @@ thread_local! {
 }
 
 /// `sql` as `d` reads it: read once, then kept.
+/// `sql` read as `d` reads it, and not kept: for `quillo check`, whose reading of each call's SQL
+/// in every dialect, kept, put the run's own statements behind it in the per-thread list and cost
+/// each later call (+0.65%, 60,000 named `db.query`; FEEDBACK108.md, Q-1670; branch feedback107-109).
+pub fn scan_apart(d: Dialect, sql: &str) -> Scan {
+    Scan::new(d, sql)
+}
+
 pub fn scan(d: Dialect, sql: &str) -> Arc<Scan> {
     if sql.len() > LARGEST_KEPT {
         return Arc::new(Scan::new(d, sql));

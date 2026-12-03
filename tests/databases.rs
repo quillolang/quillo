@@ -294,5 +294,6 @@ server fn load_all() = [me(), views, db.query("select * from posts")]
     };
     assert_eq!(topics(&mut it, "load_posts", "[6]"), serde_json::json!(["thread:6"]));
     assert_eq!(topics(&mut it, "load_all", "[]"), serde_json::json!(["db:posts", "db:sessions", "var:views"]));
-    assert!(eval(&mut it, "unwatched(1)").contains("`unwatched` expects a function"), "{}", eval(&mut it, "unwatched(1)"));
+    // The argument by name, and the value given (FEEDBACK108.md, Q-1653; branch feedback107-109).
+    assert!(eval(&mut it, "unwatched(1)").contains("`unwatched`'s `f` must be a function, got int 1"), "{}", eval(&mut it, "unwatched(1)"));
 }

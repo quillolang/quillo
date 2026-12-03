@@ -2595,7 +2595,8 @@ fn db_migrate_reads_only_a_folder_its_file_may_read() {
     write(&app, "main.qwe", "db.open(\"data/app.db\")\nprint(str(db.migrate()))\n");
     let (code, out) = quillo(&app, &["run", "--no-check", "main.qwe"]);
     assert_ne!(code, Some(0), "{}", out);
-    assert!(out.contains("db.migrate: migration 002_a.sql failed: ") && out.contains("mig.db is not confirmed for main.qwe (quillo confirm)") && !out.contains("not authorized"), "{}", out);
+    // The file by its folder and line, and the statement (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    assert!(out.contains("db.migrate: migrations/002_a.sql:1: ") && out.contains("mig.db is not confirmed for main.qwe (quillo confirm) (in `attach database '../outside/mig.db' as o`; the file was rolled back)") && !out.contains("not authorized"), "{}", out);
     fresh();
     write(&app, "main.qwe", "import kit/k.qwe use Badge, m\ndb.open(\"data/app.db\")\nroute GET /m = m()\n");
     write(&app, "kit/k.qwe", "component Badge() {\n  return <b>b</b>\n}\nfn m() {\n  return str(db.migrate(\"kit/m\"))\n}\n");
@@ -2603,7 +2604,8 @@ fn db_migrate_reads_only_a_folder_its_file_may_read() {
     write(&app, "quillo.confirmed", "[\"main.qwe\"]\nwrites = [\"data/\"]\nfiles = [\"migrations/\", \"mïg/\"]\n\n[\"kit/k.qwe\"]\nfiles = [\"kit/m/\"]\nsite = [\"db.migrate\"]\n");
     let (g, port, log) = serve(&app, &["--no-check"]);
     assert_eq!(send(port, "GET", "/m", &[], "").status, 500);
-    assert!(log_has(&log, "db.migrate: migration 001_a.sql failed: ", 30) && log_has(&log, "kit.db is not confirmed for kit/k.qwe (quillo confirm)", 30), "{}", read(&log));
+    // The file by its folder and line (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    assert!(log_has(&log, "db.migrate: kit/m/001_a.sql:1: ", 30) && log_has(&log, "kit.db is not confirmed for kit/k.qwe (quillo confirm)", 30), "{}", read(&log));
     assert!(!app.join("data/kit.db").exists() && !outside.join("mig.db").exists());
     drop(g);
 }

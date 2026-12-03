@@ -129,7 +129,7 @@ pub(crate) fn folders() -> Vec<std::path::PathBuf> {
 /// applied. Stops at the first file that fails, which is rolled back. Each file is judged as it is
 /// read (`judge`), all of them before any runs.
 pub fn run(db: &Backend, dir: &Path, judge: Judge<'_>) -> Result<Vec<String>, String> {
-    run_keyed(db, dir, judge, "")
+    run_keyed(db, dir, judge, "", &dir.display().to_string())
 }
 
 /// `run`, each file recorded in `_quillo_migrations` under its name with `prefix` before it, and
@@ -138,7 +138,12 @@ pub fn run(db: &Backend, dir: &Path, judge: Judge<'_>) -> Result<Vec<String>, St
 /// always were: recorded by the bare name whatever the folder, a kit's `002_lock_down.sql` run first
 /// kept the main file's own `migrations/002_lock_down.sql` from ever running ("changed after it was
 /// applied") (FEEDBACK83.md, Q-1300, found by the final review of a6cee54; branch feedback82-85).
-pub fn run_keyed(db: &Backend, dir: &Path, judge: Judge<'_>, prefix: &str) -> Result<Vec<String>, String> {
+///
+/// A failure names the file by `shown` (the folder as the program named it) and its name, and the
+/// line, with the statement, where the database says (FEEDBACK108.md, Q-1659; branch
+/// feedback107-109).
+pub fn run_keyed(db: &Backend, dir: &Path, judge: Judge<'_>, prefix: &str, shown: &str) -> Result<Vec<String>, String> {
+    let shown = if shown.is_empty() { String::new() } else { format!("{}/", shown.trim_end_matches('/')) };
     {
         let mut f = FOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if f.len() < 64 && !f.iter().any(|d| d == dir) {
@@ -169,7 +174,7 @@ pub fn run_keyed(db: &Backend, dir: &Path, judge: Judge<'_>, prefix: &str) -> Re
                 if off {
                     own(&c, "pragma foreign_keys = off").map_err(|e| e.to_string())?;
                 }
-                let r = sqlite_one(&c, &format!("{}{}", prefix, name), name, text, &says, off);
+                let r = sqlite_one(&c, &format!("{}{}", prefix, name), name, text, &says, off).map_err(|e| e.said(&format!("{}{}", shown, name), text, crate::sql::Dialect::Sqlite));
                 if off {
                     let _ = own(&c, "pragma foreign_keys = on");
                 }
@@ -188,7 +193,7 @@ pub fn run_keyed(db: &Backend, dir: &Path, judge: Judge<'_>, prefix: &str) -> Re
                 return Err(e);
             }
             let own = crate::db::own_tables::mode(db);
-            let r = pg_run(&mut c, prefix, &todo, own.as_deref());
+            let r = pg_run(&mut c, prefix, &todo, own.as_deref(), &shown);
             // What a migration set in the session (`set search_path`) is not the next request's
             // (FEEDBACK55.md, Q-708; branch feedback55).
             if c.batch(pg::RESET).is_ok() {
@@ -202,9 +207,111 @@ pub fn run_keyed(db: &Backend, dir: &Path, judge: Judge<'_>, prefix: &str) -> Re
         Backend::Mysql(pool) => {
             let mut c = pool.checkout()?;
             let own = crate::db::own_tables::mode(db);
-            let r = my_run(&mut c, prefix, &todo, own.as_deref());
+            let r = my_run(&mut c, prefix, &todo, own.as_deref(), &shown);
             pool.give_back(c);
             r
+        }
+    }
+}
+
+/// Why a file failed, and where in it: the byte the database points at, else the statement that
+/// failed (a range of the file's text), when known.
+struct Failed {
+    why: String,
+    at: Option<usize>,
+    stmt: Option<(usize, usize)>,
+}
+
+impl From<String> for Failed {
+    fn from(why: String) -> Failed {
+        Failed { why, at: None, stmt: None }
+    }
+}
+
+impl Failed {
+    /// "migrations/002_b.sql:3: no such table: bb (in `insert into bb (id) values (2)`; the file was
+    /// rolled back)", or for a syntax error, its line and column: "migrations/002_b.sql:1:8: near
+    /// \"tabel\": syntax error" (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    fn said(self, path: &str, text: &str, d: crate::sql::Dialect) -> String {
+        let line_col = |b: usize| {
+            let b = b.min(text.len());
+            let before = &text[..b];
+            let line = before.matches('\n').count() + 1;
+            let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            (line, col)
+        };
+        // The statement the place is in, where the database gave a place only.
+        let stmt = self.stmt.or_else(|| {
+            let at = self.at?;
+            let scan = crate::sql::scan(d, text);
+            scan.stmts.iter().find(|st| st.start <= at && at <= st.end).map(|st| (st.start, st.end))
+        });
+        let syntax = self.why.contains("syntax error") || self.why.contains("incomplete input");
+        // PostgreSQL's code stays last, where it is read (`db.error_kind`).
+        let (why, code) = match self.why.strip_suffix(']').and_then(|w| w.rsplit_once(" [")) {
+            Some((w, c)) if c.len() == 5 => (w.to_string(), format!(" [{}]", c)),
+            _ => (self.why.clone(), String::new()),
+        };
+        match (self.at, stmt) {
+            (Some(at), _) if syntax => {
+                let (l, c) = line_col(at);
+                format!("{}:{}:{}: {}{}", path, l, c, why, code)
+            }
+            (at, Some((a, b))) => {
+                let (l, _) = line_col(at.unwrap_or(a));
+                let one: String = text[a..b.min(text.len())].trim_end_matches([';', ' ', '\n', '\r', '\t']).split_whitespace().collect::<Vec<_>>().join(" ");
+                let one = match one.char_indices().nth(60) {
+                    Some((i, _)) => format!("{}…", &one[..i]),
+                    None => one,
+                };
+                format!("{}:{}: {} (in `{}`; the file was rolled back){}", path, l, why, one, code)
+            }
+            (Some(at), None) => format!("{}:{}: {} (the file was rolled back){}", path, line_col(at).0, why, code),
+            (None, None) => format!("{}: {}", path, self.why),
+        }
+    }
+}
+
+/// Runs a SQLite file's statements one by one, as `execute_batch` does, keeping where each is:
+/// where SQLite points in the one it could not make (its offset), or the one that failed as it
+/// ran.
+fn sqlite_file(c: &rusqlite::Connection, text: &str) -> Result<(), Failed> {
+    use rusqlite::fallible_iterator::FallibleIterator;
+    let mut batch = rusqlite::Batch::new(c, text);
+    let mut pos = 0usize;
+    loop {
+        let stmt = match batch.next() {
+            Ok(Some(s)) => s,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                // SQLite's offset is in the rest of the text it was given, from where it stopped.
+                let at = match &e {
+                    rusqlite::Error::SqlInputError { sql, offset, .. } if *offset >= 0 && sql.len() <= text.len() => Some(text.len() - sql.len() + *offset as usize),
+                    _ => None,
+                };
+                let why = match e {
+                    rusqlite::Error::SqlInputError { msg, .. } => msg,
+                    e => e.to_string(),
+                };
+                // With no place, the statement SQLite was making: the next one after the last.
+                let stmt = match at {
+                    Some(_) => None,
+                    None => crate::sql::scan(crate::sql::Dialect::Sqlite, text).stmts.iter().find(|st| st.start >= pos).map(|st| (st.start, st.end)),
+                };
+                return Err(Failed { why, at, stmt });
+            }
+        };
+        // Where this statement is: its text, as SQLite kept it, from where the last one ended.
+        let range = stmt.expanded_sql().and_then(|t| {
+            let i = text.get(pos..)?.find(t.as_str())? + pos;
+            pos = i + t.len();
+            let lead = crate::sql::lex(crate::sql::Dialect::Sqlite, &t).0.first().map_or(0, |tok| tok.start);
+            Some((i + lead, i + t.len()))
+        });
+        let mut stmt = stmt;
+        let stepped = stmt.raw_query().next().map(|_| ()).map_err(|e| e.to_string());
+        if let Err(why) = stepped {
+            return Err(Failed { why, at: None, stmt: range });
         }
     }
 }
@@ -221,7 +328,7 @@ fn own(c: &rusqlite::Connection, sql: &str) -> rusqlite::Result<()> {
     c.execute_batch(sql)
 }
 
-fn sqlite_one(c: &rusqlite::Connection, key: &str, name: &str, text: &str, says: &SqliteSays, off: bool) -> Result<bool, String> {
+fn sqlite_one(c: &rusqlite::Connection, key: &str, name: &str, text: &str, says: &SqliteSays, off: bool) -> Result<bool, Failed> {
     let hash = digest(text);
     own(c, "begin immediate").map_err(|e| e.to_string())?;
     // Quillo's own table, read as its own: the file's code may not read it (db.rs `authorize`), and
@@ -245,35 +352,33 @@ fn sqlite_one(c: &rusqlite::Connection, key: &str, name: &str, text: &str, says:
     }
     // Rows already pointing at nothing (made with foreign keys off, by the `sqlite3` shell say)
     // are not this file's doing: only those it leaves are refused (found in review).
-    let before = if off { violations(c).map_err(|e| format!("migration {} failed: {}", name, e)) } else { Ok(Vec::new()) };
+    let before = if off { violations(c) } else { Ok(Vec::new()) };
     let before = match before {
         Ok(b) => b,
         Err(e) => {
             let _ = own(c, "rollback");
-            return Err(e);
+            return Err(e.into());
         }
     };
-    let done = c
-        .execute_batch(text)
+    let done = sqlite_file(c, text)
         .and_then(|_| {
             let _own = crate::db::OwnSql::enter();
-            c.execute("insert into _quillo_migrations (name, sha256, applied_at) values (?1, ?2, datetime('now'))", [key, &hash])
+            c.execute("insert into _quillo_migrations (name, sha256, applied_at) values (?1, ?2, datetime('now'))", [key, &hash]).map(|_| ()).map_err(|e| e.to_string().into())
         })
-        .map_err(|e| e.to_string())
-        .and_then(|_| if off { foreign_key_check(c, name, &before) } else { Ok(()) });
+        .and_then(|_| if off { foreign_key_check(c, name, &before).map_err(Failed::from) } else { Ok(()) });
     match done {
         // A deferred constraint fails at the commit, which leaves the file open
         // (FEEDBACK16.md, Q-143; branch feedback20-fixes).
         Ok(()) => {
             if let Err(e) = own(c, "commit") {
                 let _ = own(c, "rollback");
-                return Err(format!("migration {} failed: {}", name, e));
+                return Err(format!("{} (the file was rolled back)", e).into());
             }
             Ok(true)
         }
         Err(e) => {
             let _ = own(c, "rollback");
-            Err(format!("migration {} failed: {}", name, e))
+            Err(e)
         }
     }
 }
@@ -419,11 +524,28 @@ fn foreign_key_check(c: &rusqlite::Connection, name: &str, before: &[(String, Op
     }
 }
 
+/// PostgreSQL's failure of a file sent whole, where it says the place (", at character N" in
+/// `pg::describe`, in characters from 1 of the file's text): the place as a byte, out of the
+/// words (FEEDBACK108.md, Q-1659; branch feedback107-109).
+fn pg_failed(e: String, text: &str) -> Failed {
+    let Some((head, tail)) = e.split_once(", at character ") else {
+        // No place (a constraint, as the file ran): which statement is not known.
+        return match e.strip_suffix(']').and_then(|w| w.rsplit_once(" [")) {
+            Some((w, c)) => format!("{} (the file was rolled back) [{}]", w, c).into(),
+            None => format!("{} (the file was rolled back)", e).into(),
+        };
+    };
+    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+    let Ok(n) = digits.parse::<usize>() else { return e.into() };
+    let at = text.char_indices().nth(n.saturating_sub(1)).map_or(text.len(), |(b, _)| b);
+    Failed { why: format!("{}{}", head, &tail[digits.len()..]), at: Some(at), stmt: None }
+}
+
 /// MySQL: one server at a time through a named lock. A statement that
 /// changes the schema commits at once there (MySQL's rule), so a migration
 /// that fails part way may leave what came before it done.
 #[cfg(feature = "mysql")]
-fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own: Option<&crate::db::own_tables::Own>) -> Result<Vec<String>, String> {
+fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own: Option<&crate::db::own_tables::Own>, shown: &str) -> Result<Vec<String>, String> {
     // As `pg_run`'s (`own_tables`; branch feedback86-89).
     let record = |c: &mut crate::my::Conn, sql: &str, params: &[Value], rows: bool| -> Result<Vec<Value>, String> {
         match own {
@@ -461,13 +583,13 @@ fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own:
                 Ok(_) => {
                     if let Err(e) = c.batch("commit") {
                         let _ = c.batch("rollback");
-                        return Err(format!("migration {} failed: {}", name, e));
+                        return Err(format!("{}{}: {}", shown, name, e));
                     }
                     applied.push(name.clone());
                 }
                 Err(e) => {
                     let _ = c.batch("rollback");
-                    return Err(format!("migration {} failed: {} (on MySQL, its schema changes before the failure stay: they commit as they run)", name, e));
+                    return Err(format!("{}{}: {} (on MySQL, its schema changes before the failure stay: they commit as they run)", shown, name, e));
                 }
             }
         }
@@ -477,7 +599,7 @@ fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own:
     r
 }
 
-fn pg_run(c: &mut pg::Conn, prefix: &str, todo: &[(String, String)], own: Option<&crate::db::own_tables::Own>) -> Result<Vec<String>, String> {
+fn pg_run(c: &mut pg::Conn, prefix: &str, todo: &[(String, String)], own: Option<&crate::db::own_tables::Own>, shown: &str) -> Result<Vec<String>, String> {
     // Quillo's record, as its role where one holds its tables, in the migration's own transaction
     // (`own_tables`; the user's decision of 2026-11-26, branch feedback86-89).
     let record = |c: &mut pg::Conn, sql: &str, params: &[Value], rows: bool| -> Result<Vec<Value>, String> {
@@ -517,13 +639,13 @@ fn pg_run(c: &mut pg::Conn, prefix: &str, todo: &[(String, String)], own: Option
                 Ok(_) => {
                     if let Err(e) = c.batch("commit") {
                         let _ = c.batch("rollback");
-                        return Err(format!("migration {} failed: {}", name, e));
+                        return Err(format!("{}{}: {} (the file was rolled back)", shown, name, e));
                     }
                     applied.push(name.clone());
                 }
                 Err(e) => {
                     let _ = c.batch("rollback");
-                    return Err(format!("migration {} failed: {}", name, e));
+                    return Err(pg_failed(e, text).said(&format!("{}{}", shown, name), text, crate::sql::Dialect::Postgres));
                 }
             }
         }

@@ -181,10 +181,11 @@ fn values_are_sent_as_the_column_wants_them() {
     assert_eq!(stored(&mut it, "i4", "3.00m"), "3");
     assert_eq!(stored(&mut it, "i8", "\" 7 \""), "7");
     assert_eq!(stored(&mut it, "i2", "null"), "null");
-    says(stored(&mut it, "i4", "2.5"), "cannot send float 2.5 as int4");
-    says(stored(&mut it, "i4", "2.5m"), "cannot send");
-    says(stored(&mut it, "i4", "\"x\""), "cannot send str \"x\" as int4");
-    says(stored(&mut it, "i4", "true"), "cannot send bool true as int4");
+    // The value by its number from 1, its column, and what to pass (FEEDBACK108.md, Q-1663; branch feedback107-109).
+    says(stored(&mut it, "i4", "2.5"), "value 1 is the float 2.5, and i4 is an int column (int4): pass `int(2.5)`, or a number");
+    says(stored(&mut it, "i4", "2.5m"), "value 1 is the dec 2.5m, and i4 is an int column (int4)");
+    says(stored(&mut it, "i4", "\"x\""), "value 1 is the str \"x\", and i4 is an int column (int4)");
+    says(stored(&mut it, "i4", "true"), "value 1 is the bool true, and i4 is an int column (int4)");
     // Past the column's range, the server says so: the value goes as an int8, so that in a
     // `where` it is no match (FEEDBACK55.md, Q-731; branch feedback55).
     says(stored(&mut it, "i2", "70000"), "smallint out of range [22003]");
@@ -194,11 +195,11 @@ fn values_are_sent_as_the_column_wants_them() {
     assert_eq!(stored(&mut it, "f8", "1.25m"), "1.25");
     assert_eq!(stored(&mut it, "f8", "\" 0.5 \""), "0.5");
     assert_eq!(stored(&mut it, "f4", "1.5"), "1.5");
-    says(stored(&mut it, "f8", "\"x\""), "cannot send str \"x\" as float8");
-    says(stored(&mut it, "f8", "true"), "cannot send bool true as float8");
+    says(stored(&mut it, "f8", "\"x\""), "value 1 is the str \"x\", and f8 is a float column (float8)");
+    says(stored(&mut it, "f8", "true"), "value 1 is the bool true, and f8 is a float column (float8)");
     // A boolean is a boolean.
     assert_eq!(stored(&mut it, "b", "true"), "true");
-    says(stored(&mut it, "b", "1"), "cannot send int 1 as bool");
+    says(stored(&mut it, "b", "1"), "value 1 is the int 1, and b is a bool column (bool)");
     // JSON takes anything; other types get the text, parsed by Postgres.
     assert_eq!(stored(&mut it, "j", "{ a: [1, null] }"), "{ a: [1, null] }");
     assert_eq!(stored(&mut it, "ts", "\"2024-01-02 03:04:05\""), "\"2024-01-02T03:04:05\"");
@@ -208,7 +209,8 @@ fn values_are_sent_as_the_column_wants_them() {
 fn a_float_too_large_for_a_bigint_is_refused() {
     let Some(pg) = server("toolarge") else { return };
     let mut it = program("toolarge", &pg.url, COLUMNS);
-    says(stored(&mut it, "i8", "1e30"), "cannot send float");
+    // The value and its column (FEEDBACK108.md, Q-1663; branch feedback107-109).
+    says(stored(&mut it, "i8", "1e30"), "value 1 is the float 1000000000000000000000000000000, and i8 is an int column (int8): it is past int8's range, -9223372036854775808 to 9223372036854775807");
 }
 
 #[test]
@@ -261,7 +263,8 @@ fn named_placeholders_take_their_values_from_a_map() {
     let mut it = program("named", &pg.url, "");
     assert_eq!(eval(&mut it, "db.one(\"select :a::int + :a::int + :b::int as v\", { a: 1, b: 2 }).v"), "4");
     assert_eq!(eval(&mut it, "db.one(\"select :a::int as v\", { \":a\": 3 }).v"), "3");
-    says(eval(&mut it, "db.one(\"select :a::int + :b::int as v\", { a: 1 })"), "no value for :b");
+    // What the map has (FEEDBACK108.md, Q-1664; branch feedback107-109).
+    says(eval(&mut it, "db.one(\"select :a::int + :b::int as v\", { a: 1 })"), "no value for `:b`: the map has `a`");
     // A map where a `?` is asked for is one value.
     assert_eq!(eval(&mut it, "db.one(\"select ?::jsonb as v\", { a: 1 }).v"), "{ a: 1 }");
     // Named ones in quotes are text.
@@ -396,20 +399,21 @@ fn a_server_that_stops_gives_errors_not_a_crash() {
     let d = support::temp_dir("dbpg-stops");
     let mut it = load(&d, &format!("db.open(\"main.db\")\n{}", src));
     drop(down);
-    // The connection kept is dead: `begin` fails on it, then there is none to be had.
+    // The connection kept is dead: `begin` fails on it, then there is none to be had. Refused in
+    // plain words (FEEDBACK108.md, Q-1660; branch feedback107-109).
     eventually("a new connection was not tried", || {
         let r = eval(&mut it, "far.transaction(() => 1)");
         assert!(r.starts_with("err(\"db:"), "{}", r);
-        r.contains("Connection refused").then_some(())
+        r.contains("connection refused: is the server running").then_some(())
     });
     // A part that cannot begin: nothing is kept in the others, and they let go.
-    says(eval(&mut it, "db.atomic([near, far], () => near.exec(\"insert into t values (1)\"))"), "Connection refused");
+    says(eval(&mut it, "db.atomic([near, far], () => near.exec(\"insert into t values (1)\"))"), "connection refused: is the server running");
     assert_eq!(eval(&mut it, "len(near.query(\"select * from t\"))"), "0");
-    says(eval(&mut it, "db.atomic([far, near], () => 1)"), "Connection refused");
+    says(eval(&mut it, "db.atomic([far, near], () => 1)"), "connection refused: is the server running");
     assert_eq!(eval(&mut it, "db.atomic([near], () => 2)"), "2");
     // Nor can a tenant be listed.
     let mut it = load(&d, &format!("db.open(\"{}?schema=t_{{tenant}}\")\n", gone));
-    says(eval(&mut it, "db.tenants()"), "Connection refused");
+    says(eval(&mut it, "db.tenants()"), "connection refused: is the server running");
     assert_eq!(eval(&mut it, "db.tenant_exists(\"acme\")"), "false");
 }
 
@@ -724,7 +728,8 @@ fn tls_options_that_cannot_work_are_said_before_connecting() {
     says(open(&mut it, &format!("sslmode=verify-full&sslrootcert={}", empty.display())), "no PEM certificates in it");
     says(open(&mut it, &format!("sslmode=verify-full&sslrootcert={}", not_a_cert.display())), "sslrootcert");
     says(open(&mut it, "sslmode=verify-full&sslrootcert=/no/such/ca.pem"), "sslrootcert /no/such/ca.pem");
-    says(eval(&mut it, "db.open(\"postgres://u@127.0.0.1:port/x\")"), "bad Postgres URL");
+    // The part of the URL that is wrong (FEEDBACK108.md, Q-1668; branch feedback107-109).
+    says(eval(&mut it, "db.open(\"postgres://u@127.0.0.1:port/x\")"), "the port in the PostgreSQL URL, `port`, is not a number from 0 to 65535");
 }
 
 #[test]

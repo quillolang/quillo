@@ -64,7 +64,8 @@ fn a_rebuild_that_turns_foreign_keys_off_keeps_the_rows_pointing_at_it() {
     // The rebuilt table is the new one, and its key still holds: a book of no author is refused.
     let after = "db.open(\"app.db\")\n[db.query(\"select sql from sqlite_master where name = 'authors'\")[0].sql, db.exec(\"insert into books (author_id, title) values (9, 'x')\")]";
     let v = load(&d, after).unwrap();
-    assert!(v.contains("varchar(80) not null default ''") && v.contains("err(\"db: FOREIGN KEY constraint failed\")"), "{}", v);
+    // The row and the parent it names (FEEDBACK108.md, Q-1661; branch feedback107-109).
+    assert!(v.contains("varchar(80) not null default ''") && v.contains("err(\"db: FOREIGN KEY constraint failed: books.author_id = 9 is not an id in authors\")"), "{}", v);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -102,7 +103,8 @@ fn a_rebuild_that_breaks_a_key_is_rolled_back_and_says_where() {
     let broken = REBUILD.replace("select id, coalesce(name, '') from authors", "select id, coalesce(name, '') from authors where id = 1");
     std::fs::write(d.join("migrations/002.sql"), &broken).unwrap();
     let e = load(&d, ROWS).unwrap_err();
-    assert!(e.contains("migration 002.sql failed: it turns foreign keys off, and leaves books row 3 pointing at no row of authors") && e.contains("rolled back"), "{}", e);
+    // The file by its folder (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    assert!(e.contains("db.migrate: migrations/002.sql: it turns foreign keys off, and leaves books row 3 pointing at no row of authors") && e.contains("rolled back"), "{}", e);
     // `notes`' row too: one named, the rest counted.
     assert!(e.contains("(and 1 more)"), "{}", e);
     let state = "db.open(\"app.db\")\n[db.query(\"select name from _quillo_migrations\") | map((r) => r.name), len(db.query(\"select * from authors\")), db.query(\"select name from sqlite_master where name = 'authors_new'\"), db.one(\"pragma foreign_keys\").foreign_keys]";
@@ -126,7 +128,8 @@ fn files_without_the_pragma_behave_as_before() {
     assert!(!err.contains("warning"), "{}", err);
     std::fs::write(d.join("migrations/003.sql"), "drop table a;\n").unwrap();
     let (ok, _, err) = run(&d, "db.open(\"app.db\")\nprint(db.migrate())");
-    assert!(!ok && err.contains("003.sql failed") && err.contains("FOREIGN KEY constraint failed") && !err.contains("warning"), "{}", err);
+    // The file by its folder and line, and the statement (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    assert!(!ok && err.contains("db.migrate: migrations/003.sql:1: FOREIGN KEY constraint failed (in `drop table a`; the file was rolled back)") && !err.contains("warning"), "{}", err);
     std::fs::remove_file(d.join("migrations/003.sql")).unwrap();
     std::fs::write(d.join("migrations/002.sql"), "pragma foreign_keys = off;\ndrop table lone;\n").unwrap();
     let (ok, out, err) = run(&d, "db.open(\"app.db\")\nprint(db.migrate())\nprint(db.one(\"pragma foreign_keys\"))");
@@ -416,7 +419,8 @@ fn old_orphans_are_counted_not_matched_by_row() {
     load(&w, "db.open(\"app.db\")\ndb.exec(\"pragma foreign_keys = off\")\ndb.exec(\"update tags set owner = 9 where k = 'a'\")\ndb.exec(\"pragma foreign_keys = on\")").unwrap();
     std::fs::write(w.join("migrations/002.sql"), "pragma foreign_keys = off;\ndelete from people where id = 2;\n").unwrap();
     let (ok, _, err) = run(&w, "db.open(\"app.db\")\nprint(db.migrate())");
-    assert!(!ok && err.contains("002.sql failed") && err.contains("pointing at no row of people"), "{}", err);
+    // The file by its folder (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    assert!(!ok && err.contains("db.migrate: migrations/002.sql: it turns foreign keys off") && err.contains("pointing at no row of people"), "{}", err);
     for x in [d, w] {
         let _ = std::fs::remove_dir_all(&x);
     }

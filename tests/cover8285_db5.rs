@@ -171,7 +171,9 @@ fn a_taken_files_exec_many_is_judged_by_sqlites_authorizer_row_by_row() {
     checked(&d);
     let (code, out) = run(&d, &[]);
     assert_eq!(code, 0, "{}", out);
-    let want = ["main: { changes: 2 }", "kit:", OWN_WRITE, OWN_WRITE, "{ changes: 2 }", "{ changes: 0 }", &own_named("kit/k.qwe")].join("\n");
+    // Which row, of how many, and that none went in (FEEDBACK108.md, Q-1662; branch feedback107-109).
+    let row = |n: usize| format!("db: row 1 of {}: {}; nothing was inserted", n, &OWN_WRITE["db: ".len()..]);
+    let want = ["main: { changes: 2 }", "kit:", &row(2), &row(1), "{ changes: 2 }", "{ changes: 0 }", &own_named("kit/k.qwe")].join("\n");
     assert!(out.contains(&format!("{}\n", want)), "{}", out);
     let db = d.join("data/app.db");
     assert_eq!(column(&db, "select x from _quillo_mine order by rowid"), ["m1", "m2"]);

@@ -168,7 +168,8 @@ fn placeholders_are_found_only_where_they_are_placeholders() {
     assert_eq!(named(&mut it, "select :a as a -- :no"), "1");
     assert_eq!(named(&mut it, "select :a as a # :no"), "1");
     says(named(&mut it, "select :a as a /* :no"), "");
-    says(named(&mut it, "select :b as a"), "no value for :b");
+    // What the map has ((FEEDBACK108.md, Q-1664; branch feedback107-109)).
+    says(named(&mut it, "select :b as a"), "no value for `:b`: the map has `a`");
 }
 
 #[test]

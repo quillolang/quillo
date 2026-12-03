@@ -121,7 +121,8 @@ fn a_database_another_holds_says_it_is_locked_and_works_once_let_go() {
     let mut it = load(&d, "db.open(\"app.db\")\ndb.exec(\"create table _quillo_migrations (name text primary key, sha256 text not null, applied_at text not null)\")\n");
     let other = rusqlite::Connection::open(d.join("app.db")).unwrap();
     other.execute_batch("begin immediate").unwrap();
-    says(eval(&mut it, "db.migrate()"), "db.migrate: database is locked");
+    // The file by its folder (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    says(eval(&mut it, "db.migrate()"), "db.migrate: migrations/001_t.sql: database is locked");
     other.execute_batch("rollback").unwrap();
     assert_eq!(eval(&mut it, "db.migrate()"), r#"["001_t.sql"]"#);
 }
@@ -136,7 +137,8 @@ fn a_file_that_fails_at_its_commit_is_reported() {
     std::fs::create_dir(d.join("migrations")).unwrap();
     std::fs::write(d.join("migrations/001_kids.sql"), FAILS_AT_COMMIT).unwrap();
     let mut it = load(&d, "db.open(\"app.db\")\n");
-    says(eval(&mut it, "db.migrate()"), "db.migrate: migration 001_kids.sql failed: FOREIGN KEY constraint failed");
+    // The file by its folder, and that it was rolled back (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    says(eval(&mut it, "db.migrate()"), "db.migrate: migrations/001_kids.sql: FOREIGN KEY constraint failed (the file was rolled back)");
 }
 
 #[test]
@@ -160,5 +162,6 @@ fn a_tenants_database_that_fails_to_migrate_names_the_tenant() {
     let mut it = load(&d, src);
     let r = it.handle(&HttpRequest { method: "POST".into(), url: "/signup/acme".into(), headers: vec![("Host".into(), "localhost".into())], body: Vec::new(), remote: "127.0.0.1".into() });
     let text = r.text();
-    assert!(text.contains("tenant acme: migration 001_bad.sql failed"), "{} {}", r.status, text);
+    // The file by its folder, line and column (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    assert!(text.contains("tenant acme: migrations/001_bad.sql:1:22: near \\\";\\\": syntax error"), "{} {}", r.status, text);
 }

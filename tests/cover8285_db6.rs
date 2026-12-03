@@ -399,7 +399,7 @@ fn on_mysql_the_mysql_and_sys_schemas_and_catalogs_are_refused_by_every_spelling
         ("db.query", "select * from information_schema.optimizer_trace", "", reads6("the catalog optimizer_trace")),
         ("db.query", "select 1 as mysql", "", "[{ mysql: 1 }]".into()),
         ("db.query", "select 'mysql.user' as s", "", "[{ s: \"mysql.user\" }]".into()),
-        ("db.query", "select count(*) as n from `mysql.user`", "", "db: Server error: `ERROR 1146 (42S02): Table 'spellings.mysql.user' doesn't exist'".into()),
+        ("db.query", "select count(*) as n from `mysql.user`", "", "db: Table 'spellings.mysql.user' doesn't exist [42S02, 1146]".into()), // PostgreSQL's shape (FEEDBACK108.md, Q-1669)
         ("db.query", "select count(*) > 0 as n from information_schema.tables where table_schema = 'mysql'", "", "[{ n: 1 }]".into()),
         ("db.query", "select concat(?2, ?1, '\u{e9}') as s", "\"v\", \"w\"", "[{ s: \"wv\u{e9}\" }]".into()),
         ("db.query", "select concat(:a, '-', :a) as s", "{a: \"v\"}", "[{ s: \"v-v\" }]".into()),

@@ -64,7 +64,8 @@ fn a_database_that_cannot_be_opened_stops_the_program_as_it_starts() {
             ("memory.qwe", b"db.open(\":memory:\")\ndb.exec(\"create table t (i int)\")\nroute GET /w = \"ok\"\n"),
         ],
     );
-    for (file, why) in [("file.qwe", "file is not a database"), ("server.qwe", "Connection refused"), ("in_fn.qwe", "file is not a database")] {
+    // Where it tried, in plain words (FEEDBACK108.md, Q-1660; branch feedback107-109).
+    for (file, why) in [("file.qwe", "junk.db is not a SQLite database"), ("server.qwe", "cannot connect to PostgreSQL at 127.0.0.1:1 (database none): connection refused"), ("in_fn.qwe", "junk.db is not a SQLite database")] {
         let (status, said) = start_alone(&d, file);
         assert_eq!(status, Some(1), "{}: {}", file, said);
         assert!(said.contains(why) && said.contains("the program's database cannot be opened, so the program does not start"), "{}: {}", file, said);

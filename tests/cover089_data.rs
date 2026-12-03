@@ -1082,9 +1082,9 @@ route GET /ping = "pong"
     let t = Instant::now();
     let (status, body) = call(port, "POST", "/tx", wait);
     assert_eq!(status, 500, "{}", body);
-    // The driver's own words, as the system says them ("Connection refused (os error 61)" on
-    // macOS, 111 on Linux).
-    assert!(body.starts_with(r#"{"error":"db: "#) && body.contains("Connection refused") && !body.contains("no MySQL connection free"), "{}", body);
+    // Where it tried, and the refusal in plain words, the same on macOS and Linux
+    // (FEEDBACK108.md, Q-1660; branch feedback107-109).
+    assert!(body.starts_with(r#"{"error":"db: cannot connect to MySQL at "#) && body.contains("connection refused: is the server running, on that port?") && !body.contains("no MySQL connection free"), "{}", body);
     assert!(t.elapsed() < Duration::from_secs(25), "the driver's error came after {:?}", t.elapsed());
     assert_eq!(call(port, "GET", "/ping", wait), (200, "pong".to_string()));
 }

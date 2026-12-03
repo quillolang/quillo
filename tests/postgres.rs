@@ -494,7 +494,8 @@ let has = db.query("select k from (values ('{\"a\": 1}'::jsonb)) as v(k) where k
  bad.error, count.error, is_err(fk), is_err(strict), db.one("select 1 where false"), missing.error, extra, has]
 "#,
     );
-    assert!(r.starts_with("[{ id: 1 }, [\"Ada\", \"Bob\"], \"db: relation \\\"nope\\\" does not exist [42P01]\", \"db: the query has 1 parameter, got 2\", true, true, null, \"db: no value for :b\", { s: 1 }, [{ k: { a: 1 } }]]"), "{}", r);
+    // The place in the statement, and what the map has (FEEDBACK108.md, Q-1658, Q-1664; branch feedback107-109).
+    assert!(r.starts_with("[{ id: 1 }, [\"Ada\", \"Bob\"], \"db: relation \\\"nope\\\" does not exist, at character 15 [42P01]\", \"db: the query has 1 parameter, got 2\", true, true, null, \"db: no value for `:b`: the map has `a`\", { s: 1 }, [{ k: { a: 1 } }]]"), "{}", r);
 }
 
 fn transactions_commit_roll_back_and_nest(url: &str) {

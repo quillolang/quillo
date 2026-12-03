@@ -26,7 +26,9 @@ let a = other.exec_many("insert into t values (?)", [[1], [2], [3]])
 let b = other.exec_many("insert into t values (?)", [[4], [2]])
 [a, b.error, other.one("select count(*) as n from t").n]
 "#);
-    assert_eq!(r, r#"[{ changes: 3 }, "db: UNIQUE constraint failed: t.n", 3]"#);
+    // Which row, the value, and that none stayed (FEEDBACK108.md, Q-1661 and Q-1662; branch
+    // feedback107-109).
+    assert_eq!(r, r#"[{ changes: 3 }, "db: row 2 of 2: UNIQUE constraint failed: t.n (the value 2 is there already); nothing was inserted", 3]"#);
 }
 
 #[test]

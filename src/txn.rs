@@ -96,12 +96,7 @@ pub fn options(v: &Value, f: &str, line: u32) -> Result<Options, Ctrl> {
                 "serializable" => Isolation::Serializable,
                 "repeatable_read" => Isolation::RepeatableRead,
                 "read_committed" => Isolation::ReadCommitted,
-                other => {
-                    return fail(
-                        line,
-                        format!("`{}`'s isolation is \"serializable\", \"repeatable_read\" or \"read_committed\", got {:?}", f, other),
-                    )
-                }
+                other => return fail(line, isolation_refused(f, other)),
             })
         }
         Some(other) => return fail(line, format!("`{}`'s isolation is a string, got {}", f, other.type_name())),
@@ -161,4 +156,18 @@ pub(crate) fn gave_up() -> Value {
     Value::err(Value::str(
         "db: the transaction was rolled back: it conflicted with another (a serialization failure or a deadlock); try again, or give it retries",
     ))
+}
+
+/// The isolation levels `db.transaction` takes.
+pub const ISOLATIONS: [&str; 3] = ["serializable", "repeatable_read", "read_committed"];
+
+/// What `f` says of an isolation it does not take, with the nearest it does: `"serialisable"`
+/// (FEEDBACK108.md, Q-1670; branch feedback107-109). `quillo check` says the same of one written
+/// out.
+pub fn isolation_refused(f: &str, got: &str) -> String {
+    let low = got.to_ascii_lowercase().replace([' ', '-'], "_");
+    let near = ISOLATIONS.iter().map(|o| (crate::check::edit_distance(&low, o), *o)).filter(|(d, _)| *d <= 3).min();
+    let hint = near.map_or_else(String::new, |(_, o)| format!(" (did you mean {:?}?)", o));
+    let shown: String = got.chars().take(40).collect();
+    format!("`{}`'s isolation is \"serializable\", \"repeatable_read\" or \"read_committed\", got {:?}{}", f, shown, hint)
 }

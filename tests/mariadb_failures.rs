@@ -65,5 +65,6 @@ fn a_server_stopped_while_the_program_runs_gives_an_error_value() {
     drop(m);
     let got = eval(&mut it, "db.query(\"select 1 as x\")");
     assert!(got.starts_with("err(\"db: "), "{}", got);
-    says(got, "Connection refused");
+    // Where it tried, in plain words (FEEDBACK108.md, Q-1660; branch feedback107-109).
+    says(got, "(database gone): connection refused: is the server running, on that port?");
 }

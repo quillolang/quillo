@@ -195,8 +195,9 @@ fn on_postgresql_what_the_reader_cannot_place_is_refused_and_says_so() {
         ("db.query", "select 1 as one;", "[{ one: 1 }]"),
         ("db.query", "select '\u{e9}' as two; ", "[{ two: \"\u{e9}\" }]"),
         ("db.exec", "drop materialized view kit_mv", "{ changes: 0, last_id: null }"),
-        ("db.query", "explain", "db: syntax error at end of input [42601]"),
-        ("db.query", "explain (costs off", "db: syntax error at end of input [42601]"),
+        // The place, in the text as written (FEEDBACK108.md, Q-1658; branch feedback107-109).
+        ("db.query", "explain", "db: syntax error at end of input, at character 8 [42601]"),
+        ("db.query", "explain (costs off", "db: syntax error at end of input, at character 19 [42601]"),
     ];
     let mut calls: Vec<(&str, &str)> = refused.iter().map(|(f, s, _)| (*f, *s)).collect();
     calls.extend(ran.iter().map(|(f, s, _)| (*f, *s)));
@@ -1038,7 +1039,8 @@ fn a_taken_files_migration_turns_foreign_keys_off_as_quillo_does_and_sets_no_oth
     let (code, out) = run(&d, &[]);
     assert_ne!(code, 0, "{}", out);
     // 001 was applied (its own transaction committed), 002 refused inside its own.
-    assert!(out.contains(&format!("kit/k.qwe:6: db.migrate: migration 002_rebuild.sql failed: {}\n", &sets("foreign_keys", "off")["db: ".len()..])), "{}", out);
+    // The file by its folder and line, and the statement (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    assert!(out.contains(&format!("kit/k.qwe:6: db.migrate: kit/m/002_rebuild.sql:1: {} (in `pragma foreign_keys = off`; the file was rolled back)\n", &sets("foreign_keys", "off")["db: ".len()..])), "{}", out);
     assert_eq!(column(&d.join("data/k.db"), "select name from pragma_table_info('parent') order by cid"), ["id"]);
     assert_eq!(column(&d.join("data/k.db"), "select cast(p as text) from child"), ["1"]);
     // A migration that sets another pragma: refused, and the run stops.
@@ -1047,7 +1049,7 @@ fn a_taken_files_migration_turns_foreign_keys_off_as_quillo_does_and_sets_no_oth
     write(&d, "kit/m/003_v.sql", "pragma user_version = 9;\n");
     let (code, out) = run(&d, &[]);
     assert_ne!(code, 0, "{}", out);
-    assert!(out.contains(&format!("kit/k.qwe:6: db.migrate: migration 003_v.sql failed: {}\n", &sets("user_version", "9")["db: ".len()..])), "{}", out);
+    assert!(out.contains(&format!("kit/k.qwe:6: db.migrate: kit/m/003_v.sql:1: {} (in `pragma user_version = 9`; the file was rolled back)\n", &sets("user_version", "9")["db: ".len()..])), "{}", out);
     assert_eq!(column(&d.join("data/k.db"), "select name from sqlite_master where name = 'child'"), ["child"]);
 }
 
@@ -1242,16 +1244,17 @@ fn a_taken_files_sqlite_migration_is_judged_where_sqlite_runs_it() {
     );
     write(&d, "quillo.confirmed", "[\"main.qwe\"]\nwrites = [\"data/\"]\n\n[\"kit/k.qwe\"]\nwrites = [\"data/app.db\"]\nfiles = [\"kit/m/\"]\nsite = [\"db.migrate\"]\n");
     let by_text = "kit/k.qwe:5: db.migrate: kit/m/001_a.sql: a taken file's migration begins or ends no transaction where a quillo.confirmed holds the run: each file runs in one of Quillo's own, which its `commit` or `rollback` would end (kit/k.qwe's SQL). Run it from the main file's migrations\n";
-    let as_run = |what: &str| format!("kit/k.qwe:5: db.migrate: migration 001_a.sql failed: `{}` in a taken file's migration is refused where a quillo.confirmed holds the run: each file runs in a transaction of Quillo's own, which it would begin or end (kit/k.qwe's SQL). Run it from the main file's migrations\n", what);
+    // The file by its folder and line, and the statement (FEEDBACK108.md, Q-1659; branch feedback107-109).
+    let as_run = |what: &str, stmt: &str| format!("kit/k.qwe:5: db.migrate: kit/m/001_a.sql:2: `{}` in a taken file's migration is refused where a quillo.confirmed holds the run: each file runs in a transaction of Quillo's own, which it would begin or end (kit/k.qwe's SQL). Run it from the main file's migrations (in `{}`; the file was rolled back)\n", what, stmt);
     let cases: Vec<(&str, String)> = vec![
         ("create table kk (x text);\nselect :a(x');commit;pragma foreign_keys=off;begin;select :b(');\n", by_text.to_string()),
         ("create table kk (x text);\nselect :a::b(x');commit;pragma foreign_keys=off;begin;select :c(');\n", by_text.to_string()),
         ("create table kk (x text);\nselect @a(x');end;select :b(');\n", by_text.to_string()),
         ("create table kk (x text);\nselect #a(x');rollback;select :b(');\n", by_text.to_string()),
         ("create table kk (x text);\nselect $caf\u{e9}(x');commit;select :b(');\n", by_text.to_string()),
-        ("create table kk (x text);\nexplain commit;\n", as_run("commit")),
-        ("create table kk (x text);\nexplain savepoint s;\n", as_run("savepoint")),
-        ("create table kk (x text);\nexplain release s;\n", as_run("release")),
+        ("create table kk (x text);\nexplain commit;\n", as_run("commit", "explain commit")),
+        ("create table kk (x text);\nexplain savepoint s;\n", as_run("savepoint", "explain savepoint s")),
+        ("create table kk (x text);\nexplain release s;\n", as_run("release", "explain release s")),
     ];
     for (file, refused) in &cases {
         let _ = std::fs::remove_file(d.join("data/app.db"));
@@ -1266,7 +1269,8 @@ fn a_taken_files_sqlite_migration_is_judged_where_sqlite_runs_it() {
     checked(&d);
     let (code, out) = run(&d, &[]);
     assert_eq!(code, 0, "{}", out);
-    assert!(out.contains("kit: [\"001_a.sql\"] [{ foreign_keys: 1 }]\nmain: [{ foreign_keys: 1 }] db: FOREIGN KEY constraint failed\n"), "{}", out);
+    // The row and the parent it names (FEEDBACK108.md, Q-1661; branch feedback107-109).
+    assert!(out.contains("kit: [\"001_a.sql\"] [{ foreign_keys: 1 }]\nmain: [{ foreign_keys: 1 }] db: FOREIGN KEY constraint failed: child.p = 999 is not an id in parent\n"), "{}", out);
     assert_eq!(column(&d.join("data/app.db"), "select x from kk"), [":a(x');commit;"]);
 }
 
