@@ -1450,12 +1450,13 @@ fn an_error_in_a_page_names_its_place_in_development_only() {
     let (app, script) = (dir.join("placed.qwe"), dir.join("placed.js"));
     let r = run_page_args(&chrome, &app, 0, "/", Some(&script), &["--watch"]);
     let said = r["said"][0].as_str().unwrap_or_else(|| panic!("{}", r));
-    assert!(said.contains("placed.qwe:2: division by zero\n  in inner, called at "), "{}", said);
+    // With its numbers (FEEDBACK108.md, Q-1637; branch feedback107-109).
+    assert!(said.contains("placed.qwe:2: division by zero: `7 / 0`: an int `/` by 0 is an error, so test `d != 0` first\n  in inner, called at "), "{}", said);
     assert!(said.contains("placed.qwe:3\n  in share, called at "), "{}", said);
     assert!(said.contains("placed.qwe:7"), "{}", said);
     assert!(said.ends_with("<the error>"), "{}", said);
     let r = run_page_args(&chrome, &app, 0, "/", Some(&script), &[]);
-    assert_eq!(r["said"], serde_json::json!(["quillo: division by zero"]));
+    assert_eq!(r["said"], serde_json::json!(["quillo: division by zero: `7 / 0`: an int `/` by 0 is an error, so test `d != 0` first"]));
 }
 
 /// A `server fn` that fails as it runs: under `--watch` the page's error value and the console say

@@ -239,7 +239,7 @@ fn loops_with_what_compiled_code_does_not_do_run_in_the_interpreter() {
 
 #[test]
 fn a_while_whose_condition_is_a_number_runs_in_the_interpreter_to_its_error() {
-    fails("number-while", "let k = 0\nwhile k + 1 {\n    k += 1\n    let z = 5 % (1000 - k)\n}\nlet r = k\n", 4, "division by zero");
+    fails("number-while", "let k = 0\nwhile k + 1 {\n    k += 1\n    let z = 5 % (1000 - k)\n}\nlet r = k\n", 4, "division by zero: `5 % 0`: an int `%` by 0 is an error, so test `d != 0` first");
 }
 
 #[test]

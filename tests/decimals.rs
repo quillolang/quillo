@@ -70,9 +70,9 @@ fn arithmetic_is_exact() {
     same("[sum([0.1m, 0.2m, 0.3m]), sum([1, 2.50m]), sum([])]", "[0.6m, 3.50m, 0]");
     same("[min([3m, 1.5m, 2]), max([3m, 1.5m, 2]), abs(-2.50m), -(1.5m)]", "[1.5m, 3m, 2.50m, -1.5m]");
     same("[1.5m < 2, 2 <= 2.0m, 0.1m > 0.09m, -1m < -0.5m, sort([3m, 1, 2.5m])]", "[true, true, true, true, [1, 2.5m, 3m]]");
-    same("let big = 79228162514264337593543950335m\nbig + 1", "ERROR: decimal overflow");
-    same("1m / 0", "ERROR: division by zero");
-    same("1.5m % 0m", "ERROR: division by zero");
+    same("let big = 79228162514264337593543950335m\nbig + 1", "ERROR: decimal overflow: 79228162514264337593543950335m + 1 is past the largest dec, 79228162514264337593543950335; a float holds numbers this large");
+    same("1m / 0", "ERROR: division by zero: `1m / 0`: a dec `/` by 0 is an error, so test `d != 0` first");
+    same("1.5m % 0m", "ERROR: division by zero: `1.5m % 0`: a dec `%` by 0 is an error, so test `d != 0` first");
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn compiled_functions_leave_decimals_to_the_interpreter() {
 fn ints_past_2_53_reach_the_page_whole() {
     same("let n = 9007199254740993\n[n, n + 1, n - 2, n * 1, str(n), type_of(n), n > 9007199254740992]",
         "[9007199254740993, 9007199254740994, 9007199254740991, 9007199254740993, \"9007199254740993\", \"int\", true]");
-    same("9223372036854775807 + 1", "ERROR: integer overflow");
+    same("9223372036854775807 + 1", "ERROR: integer overflow: 9223372036854775807 + 1 is past the largest int; use a float (`float(a) + b`) or a dec");
     same("[dec(9007199254740993), 9007199254740993 + 0.5m]", "[9007199254740993m, 9007199254740993.5m]");
 }
 

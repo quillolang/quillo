@@ -26,7 +26,7 @@ fn a_build_that_fails_gives_its_error_each_time_it_is_asked() {
     let src = "fn f() = __built(\"/cover-fail.txt\", () => err(\"no tools\"))\n[f(), f()]";
     assert_eq!(value(src), "[err(\"no tools\"), err(\"no tools\")]");
     let src = "fn f() = __built(\"/cover-raise.txt\", () => 1 / 0)\n[f(), f()]";
-    assert_eq!(value(src), "[err(\"division by zero\"), err(\"division by zero\")]");
+    assert_eq!(value(src), "[err(\"division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first\"), err(\"division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first\")]");
 }
 
 #[test]

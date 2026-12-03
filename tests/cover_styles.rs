@@ -20,7 +20,7 @@ fn a_builtin_can_make_the_styles() {
 #[test]
 fn a_style_function_that_fails_stops_the_load_with_why() {
     assert_eq!(loads(&format!("fn engine(css) = err(\"no engine\")\nstyle_with(engine)\n{}", CARD)), Err("0 style_with `engine` failed: no engine".into()));
-    assert_eq!(loads(&format!("fn engine(css) = 1 / 0\nstyle_with(engine)\n{}", CARD)), Err("0 style_with `engine` failed: division by zero".into()));
+    assert_eq!(loads(&format!("fn engine(css) = 1 / 0\nstyle_with(engine)\n{}", CARD)), Err("0 style_with `engine` failed: division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first".into()));
     assert_eq!(
         loads(&format!("fn engine(css) {{\n    reply 404\n}}\nstyle_with(engine)\n{}", CARD)),
         Err("0 style_with `engine` failed: it did not give CSS text".into())

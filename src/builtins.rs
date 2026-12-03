@@ -1002,6 +1002,10 @@ fn sum(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
             // Text is no number: `+` joined it, and amounts read from a form or a CSV summed to
             // "012.505.00" (FEEDBACK55.md, Q-783; branch feedback55).
             None if matches!(x, Value::Str(_) | Value::Css(_)) => return fail(line, sum_of_text(x, i)),
+            // Which item (FEEDBACK108.md, Q-1637; branch feedback107-109).
+            None if matches!((&acc, x), (Value::Int(_), Value::Int(_))) => {
+                return fail(line, format!("integer overflow in `sum` at `[{}]`: the total is past the {} int; use `float(...)` or `dec(...)` items", i, if matches!(x, Value::Int(n) if *n < 0) { "smallest" } else { "largest" }))
+            }
             None => crate::interp::binop(crate::ast::BinOp::Add, acc, x.clone(), line)?,
         };
     }
@@ -1023,14 +1027,68 @@ fn extreme(args: &[Value], name: &str, line: u32, want: std::cmp::Ordering) -> R
             Some(b) => match compare(x, &b) {
                 Some(o) if o == want => x.clone(),
                 Some(_) => b,
-                None => {
-                    let hint = crate::interp::dec_hint(x, &b);
-                    return fail(line, format!("`{}` cannot compare {} with {}{}", name, x.type_name(), b.type_name(), hint));
-                }
+                // Which items, by their place in the list (FEEDBACK108.md, Q-1640; branch
+                // feedback107-109).
+                None => return fail(line, cannot_order(name, &l, (x, x), (&b, &b))),
             },
         });
     }
     Ok(best.unwrap_or(Value::Nil))
+}
+
+/// Where `item` is in `orig`: the same list or map (not a copy), or an equal value, NaN as NaN
+/// (Q-1640).
+fn place_of(orig: &[Value], item: &Value) -> Option<usize> {
+    orig.iter().position(|x| match (x, item) {
+        (Value::List(a), Value::List(b)) => Arc::ptr_eq(a, b),
+        (Value::Map(a), Value::Map(b)) => Arc::ptr_eq(a, b),
+        (Value::Float(a), Value::Float(b)) if a.is_nan() && b.is_nan() => true,
+        _ => equal(x, item),
+    })
+}
+
+/// `sort`, `sort_by`, `min` or `max` given two keys that cannot be compared: each by its value
+/// and its item's place, inside a list key the place where they differ, and what null and NaN
+/// come from (FEEDBACK108.md, Q-1640 and Q-1635; branch feedback107-109). Each side is the key
+/// and its item.
+#[cold]
+#[inline(never)]
+fn cannot_order(name: &str, orig: &[Value], a: (&Value, &Value), b: (&Value, &Value)) -> String {
+    let at = |item: &Value| place_of(orig, item).map_or(String::new(), |i| format!(" at `[{}]`", i));
+    let said = |v: &Value| match v {
+        Value::Nil => "null".to_string(),
+        v if crate::interp::is_nan(v) => "NaN".to_string(),
+        v => format!("the {} {}", v.type_name(), crate::interp::short(v)),
+    };
+    let why = |x: &Value, y: &Value| {
+        if crate::interp::is_nan(x) || crate::interp::is_nan(y) {
+            format!(": {}", crate::interp::NAN_NO_ORDER)
+        } else if matches!(x, Value::Nil) || matches!(y, Value::Nil) {
+            if name == "sort_by" {
+                ": an item without that field gives null; give one with `?? 0`".to_string()
+            } else {
+                ": null has no order among other values; leave it out first, `filter(xs, (x) => x != null)`".to_string()
+            }
+        } else {
+            crate::interp::dec_hint(x, y).to_string()
+        }
+    };
+    if let (Value::List(x), Value::List(y)) = (a.0, b.0) {
+        if let Some(k) = (0..x.len().min(y.len())).find(|k| compare(&x[*k], &y[*k]).is_none()) {
+            let kind = |v: &Value| if crate::interp::is_nan(v) { "NaN".to_string() } else { v.type_name().to_string() };
+            return format!(
+                "`{}` cannot compare list with list: at `[{}]` of each, {}{} with {}{}{}",
+                name,
+                k,
+                kind(&x[k]),
+                at(a.1),
+                kind(&y[k]),
+                at(b.1),
+                why(&x[k], &y[k])
+            );
+        }
+    }
+    format!("`{}` cannot compare {}{} with {}{}{}", name, said(a.0), at(a.1), said(b.0), at(b.1), why(a.0, b.0))
 }
 
 fn min(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
@@ -1041,7 +1099,7 @@ fn max(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     extreme(&args, "max", line, std::cmp::Ordering::Greater)
 }
 
-fn sort_values(mut items: Vec<(Value, Value)>, name: &str, line: u32) -> R {
+fn sort_values(mut items: Vec<(Value, Value)>, orig: &[Value], name: &str, line: u32) -> R {
     let mut bad = None;
     let mut budget = crate::httpd::ComputeBudget::start();
     let mut over = false;
@@ -1051,15 +1109,18 @@ fn sort_values(mut items: Vec<(Value, Value)>, name: &str, line: u32) -> R {
             return std::cmp::Ordering::Equal;
         }
         compare(&a.0, &b.0).unwrap_or_else(|| {
-            bad = Some((a.0.type_name(), b.0.type_name(), crate::interp::dec_hint(&a.0, &b.0)));
+            if bad.is_none() {
+                bad = Some((a.clone(), b.clone()));
+            }
             std::cmp::Ordering::Equal
         })
     });
     if over {
         return fail(line, crate::httpd::over_compute());
     }
-    if let Some((x, y, hint)) = bad {
-        return fail(line, format!("`{}` cannot compare {} with {}{}", name, x, y, hint));
+    // The two items, by their place in the list (FEEDBACK108.md, Q-1640; branch feedback107-109).
+    if let Some((x, y)) = bad {
+        return fail(line, cannot_order(name, orig, (&x.0, &x.1), (&y.0, &y.1)));
     }
     Ok(Value::list(items.into_iter().map(|(_, v)| v).collect()))
 }
@@ -1070,7 +1131,7 @@ fn sort(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if let Some(v) = crate::numeric::sort_numbers(&l) {
         return Ok(v);
     }
-    sort_values(l.iter().map(|v| (v.clone(), v.clone())).collect(), "sort", line)
+    sort_values(l.iter().map(|v| (v.clone(), v.clone())).collect(), &l, "sort", line)
 }
 
 fn sort_by(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
@@ -1085,7 +1146,7 @@ fn sort_by(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if it.fuel != u64::MAX {
         it.script_read(items.iter().map(|(k, _)| k), line)?;
     }
-    sort_values(items, "sort_by", line)
+    sort_values(items, &l, "sort_by", line)
 }
 
 fn reverse(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
@@ -1144,7 +1205,8 @@ fn range(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
         }
         let n = range_count(a, b, step);
         if n > 10_000_000 {
-            return fail(line, "range is too large");
+            // Its numbers (FEEDBACK108.md, Q-1643; branch feedback107-109).
+            return fail(line, crate::interp::range_too_large(&format!("range({}, {}, {})", a, b, step), n as i128));
         }
         // Asked about first under `--max-memory` (FEEDBACK71.md, Q-977; branch security).
         made((n as usize).saturating_mul(ITEM_BYTES), line)?;
@@ -1155,6 +1217,12 @@ fn range(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     } else {
         (0, i_arg(&args, 0, "range", line)?)
     };
+    // Said as it was written, `range(0, n)`, not as `..` (FEEDBACK108.md, Q-1643; branch
+    // feedback107-109).
+    if b.saturating_sub(a) > 10_000_000 {
+        let written = if args.len() > 1 { format!("range({}, {})", a, b) } else { format!("range({})", b) };
+        return fail(line, crate::interp::range_too_large(&written, b as i128 - a as i128));
+    }
     crate::interp::binop(crate::ast::BinOp::Range, Value::Int(a), Value::Int(b), line)
 }
 
@@ -1182,6 +1250,12 @@ fn get(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if let k @ Value::Err(..) = arg(&args, 1) {
         return Ok(k);
     }
+    // An int key's digits written on the stack, nothing made (FEEDBACK108.md, slice G's speed
+    // review; branch feedback107-109).
+    if let Value::Int(i) = arg(&args, 1) {
+        let mut digits = [0u8; 20];
+        return Ok(m.get(crate::interp::int_text(i, &mut digits)).cloned().unwrap_or_else(|| arg(&args, 2)));
+    }
     let k = arg(&args, 1).key_text_held().map_err(|o| o.at(line))?;
     Ok(m.get(k.as_str()).cloned().unwrap_or_else(|| arg(&args, 2)))
 }
@@ -1191,6 +1265,11 @@ fn has(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // An error is no key (FEEDBACK55.md, Q-784; branch feedback55).
     if let k @ Value::Err(..) = arg(&args, 1) {
         return Ok(k);
+    }
+    // As `get` (FEEDBACK108.md, slice G's speed review; branch feedback107-109).
+    if let Value::Int(i) = arg(&args, 1) {
+        let mut digits = [0u8; 20];
+        return Ok(Value::Bool(m.contains_key(crate::interp::int_text(i, &mut digits))));
     }
     Ok(Value::Bool(m.contains_key(arg(&args, 1).key_text_held().map_err(|o| o.at(line))?.as_str())))
 }
@@ -5098,7 +5177,8 @@ fn num_arg(args: &[Value], i: usize, f: &str, line: u32) -> Result<f64, Ctrl> {
 fn abs(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     match arg(&args, 0) {
         Value::Dec(d) => Ok(Value::Dec(d.abs())),
-        Value::Int(n) => n.checked_abs().map(Value::Int).ok_or_else(|| Ctrl::Error(Box::new(crate::QuilloError::new("integer overflow", line)))),
+        // Said with its number (FEEDBACK108.md, Q-1637; branch feedback107-109).
+        Value::Int(n) => n.checked_abs().map(Value::Int).ok_or_else(|| Ctrl::Error(Box::new(crate::QuilloError::new(format!("integer overflow: `abs({})` has no positive int; `abs(float(x))` gives a float", n), line)))),
         _ => Ok(Value::Float(num_arg(&args, 0, "abs", line)?.abs())),
     }
 }
@@ -5187,9 +5267,11 @@ fn round(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
 /// in ints: what is left over decides, a half away from zero for `round` (FEEDBACK55.md, Q-788;
 /// branch feedback55). The smallest int over -1 is past an int.
 pub(crate) fn int_div_rounded(f: &str, a: i64, b: i64, line: u32) -> R {
+    // Said with the call and its numbers (FEEDBACK108.md, Q-1637; branch feedback107-109).
     if b == 0 {
-        return fail(line, "division by zero");
+        return fail(line, format!("division by zero: `{}({} / 0)`: an int `/` by 0 is an error, so test `d != 0` first", f, a));
     }
+    let (a0, b0) = (a, b);
     let (a, b) = (a as i128, b as i128);
     let (q, r) = (a / b, a % b);
     let q = match f {
@@ -5198,7 +5280,7 @@ pub(crate) fn int_div_rounded(f: &str, a: i64, b: i64, line: u32) -> R {
         "round" if r != 0 && 2 * r.abs() >= b.abs() => q + if (a < 0) == (b < 0) { 1 } else { -1 },
         _ => q,
     };
-    i64::try_from(q).map(Value::Int).or_else(|_| fail(line, "integer overflow"))
+    i64::try_from(q).map(Value::Int).or_else(|_| fail(line, format!("integer overflow: `{}({} / {})` is past the largest int; use a float or a dec", f, a0, if b0 < 0 { format!("({})", b0) } else { b0.to_string() })))
 }
 
 /// How many arguments the builtin `name` takes at most, from check.rs's table (`usize::MAX`: any
@@ -5207,18 +5289,41 @@ pub(crate) fn int_div_rounded(f: &str, a: i64, b: i64, line: u32) -> R {
 /// compare, which a call of a builtin does not notice.
 #[inline(always)]
 pub(crate) fn most_args(name: &'static str) -> usize {
+    most_of(arity_entry(name))
+}
+
+/// Whether `n` arguments are more than the builtin `name` takes or fewer than it needs: one
+/// compare of where `n` is in the range, from the same entry `most_args` reads. A builtin called
+/// through a variable with too few ran on nothing, `fs[1]("a")` of `split` gave `["a"]`
+/// (FEEDBACK108.md, Q-1641; branch feedback107-109).
+#[inline(always)]
+pub(crate) fn args_refused(name: &'static str, n: usize) -> bool {
+    let e = arity_entry(name);
+    let least = ((e >> 8) & 0xff) as usize;
+    n.wrapping_sub(least) > most_of(e).wrapping_sub(least)
+}
+
+#[inline(always)]
+fn most_of(e: u64) -> usize {
+    if e & 0xff == 0xff { usize::MAX } else { (e & 0xff) as usize }
+}
+
+/// The table's entry for `name`: where the name is, shifted 16, the fewest it needs (Q-1641),
+/// shifted 8, and the most it takes (0xff for any).
+#[inline(always)]
+fn arity_entry(name: &'static str) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     let p = name.as_ptr() as u64;
     let at = most_slot(p);
     let e = MOST[at].load(Relaxed);
-    if e >> 8 == p {
-        return if e & 0xff == 0xff { usize::MAX } else { (e & 0xff) as usize };
+    if e >> 16 == p {
+        return e;
     }
     let e = MOST[(at + 1) & (MOST.len() - 1)].load(Relaxed);
-    if e >> 8 == p {
-        return if e & 0xff == 0xff { usize::MAX } else { (e & 0xff) as usize };
+    if e >> 16 == p {
+        return e;
     }
-    most_args_found(name, at)
+    arity_found(name, at)
 }
 
 static MOST: [std::sync::atomic::AtomicU64; 1024] = [const { std::sync::atomic::AtomicU64::new(0) }; 1024];
@@ -5238,23 +5343,23 @@ fn most_slot(p: u64) -> usize {
 /// branch feedback55).
 #[cold]
 #[inline(never)]
-fn most_args_found(name: &'static str, at: usize) -> usize {
+fn arity_found(name: &'static str, at: usize) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     let p = name.as_ptr() as u64;
-    let decode = |e: u64| if e & 0xff == 0xff { usize::MAX } else { (e & 0xff) as usize };
     for k in 2..MOST_PROBES {
         let e = MOST[(at + k) & (MOST.len() - 1)].load(Relaxed);
-        if e >> 8 == p {
-            return decode(e);
+        if e >> 16 == p {
+            return e;
         }
         if e == 0 {
             break;
         }
     }
     let n = crate::check::most_args(name);
-    // Where a pointer has its top byte, nothing is kept (and the table is asked each time).
-    if p >> 56 == 0 {
-        let e = p << 8 | n.map_or(0xff, |n| n.min(0xfe) as u64);
+    let least = if crate::interp::arity_refusable(name) { crate::check::fewest_args(name).min(0xfe) as u64 } else { 0 };
+    let e = p << 16 | least << 8 | n.map_or(0xff, |n| n.min(0xfe) as u64);
+    // Where a pointer has its top 16 bits, nothing is kept (and the table is asked each time).
+    if p >> 48 == 0 {
         for k in 0..MOST_PROBES {
             let slot = &MOST[(at + k) & (MOST.len() - 1)];
             match slot.compare_exchange(0, e, Relaxed, Relaxed) {
@@ -5264,7 +5369,7 @@ fn most_args_found(name: &'static str, at: usize) -> usize {
             }
         }
     }
-    n.unwrap_or(usize::MAX)
+    e
 }
 
 /// `round(n, digits)` of an int: itself for `digits` from 0, else the nearest multiple of
@@ -5275,7 +5380,10 @@ fn round_int(n: i64, digits: i64, line: u32) -> R {
     }
     let p = 10i128.pow(digits.unsigned_abs().min(20) as u32);
     let q = (n.unsigned_abs() as i128 + p / 2) / p * p;
-    i64::try_from(if n < 0 { -q } else { q }).map(Value::Int).or_else(|_| fail(line, "integer overflow"))
+    // Said with the call (FEEDBACK108.md, Q-1637; branch feedback107-109).
+    i64::try_from(if n < 0 { -q } else { q })
+        .map(Value::Int)
+        .or_else(|_| fail(line, format!("integer overflow: `round({}, {})` is past the {} int; `round(float(n), {})` gives a float", n, digits, if n < 0 { "smallest" } else { "largest" }, digits)))
 }
 
 /// `round(x, digits)` of a float with `digits` below 0: to the nearest multiple of 10^-digits, a
@@ -5365,6 +5473,15 @@ fn sqrt(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     Ok(Value::Float(num_arg(&args, 0, "sqrt", line)?.sqrt()))
 }
 
+/// `pow(x, y)` of two ints past an int, said with the call and the two ways to have it
+/// (FEEDBACK108.md, Q-1637; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn pow_overflow(x: i64, y: i64) -> String {
+    let end = if x < 0 && y % 2 == 1 { "smallest" } else { "largest" };
+    format!("integer overflow: `pow({}, {})` is past the {} int: `pow({}.0, {})` gives a float, `pow(dec({}), {})` a dec", x, y, end, x, y, x, y)
+}
+
 /// `pow(x, y)`: an int when both are ints and y >= 0 (and it fits), else a float.
 fn pow(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // A decimal to an int's power, exactly (FEEDBACK50.md, Q-632; branch feedback50-fixes).
@@ -5380,7 +5497,7 @@ fn pow(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
         if let Ok(y) = u32::try_from(y) {
             return match x.checked_pow(y) {
                 Some(r) => Ok(Value::Int(r)),
-                None => fail(line, "integer overflow"),
+                None => fail(line, pow_overflow(x, y as i64)),
             };
         }
         // A power from 2^32 up: the int it is for -1, 0 and 1, the overflow for any other base;
@@ -5390,7 +5507,7 @@ fn pow(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
             return match x {
                 0 | 1 => Ok(Value::Int(x)),
                 -1 => Ok(Value::Int(if y % 2 == 0 { 1 } else { -1 })),
-                _ => fail(line, "integer overflow"),
+                _ => fail(line, pow_overflow(x, y)),
             };
         }
     }
@@ -5606,11 +5723,28 @@ fn index_of(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     })
 }
 
+/// `repeat` of a count below 0, or of more than 100,000,000 bytes: which, with its numbers
+/// (FEEDBACK108.md, Q-1643; branch feedback107-109). The text cut as values are.
+#[cold]
+#[inline(never)]
+fn repeat_refused(s: &str, n: i64) -> String {
+    if n < 0 {
+        return format!("`repeat` count is {}: it is 0 or more", n);
+    }
+    let bytes = (s.len() as i128) * n as i128;
+    format!(
+        "`repeat`: {} {} times is {} bytes, more than 100,000,000",
+        crate::interp::short(&Value::str(s)),
+        n,
+        crate::interp::grouped(bytes)
+    )
+}
+
 fn repeat(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let s = s_arg(&args, 0, "repeat", line)?;
     let n = i_arg(&args, 1, "repeat", line)?;
     if n < 0 || (s.len() as i64).saturating_mul(n) > 100_000_000 {
-        return fail(line, "`repeat` count is negative or too large");
+        return fail(line, repeat_refused(&s, n));
     }
     // Asked about first under `--max-memory` (FEEDBACK71.md, Q-977; branch security).
     made(s.len() * n as usize, line)?;
@@ -6457,7 +6591,9 @@ mod tests {
         // first call of a builtin may have taken one of these meanwhile.
         let kept: Vec<u64> = (0..MOST_PROBES).map(|k| MOST[(home + k) & (MOST.len() - 1)].load(Relaxed)).collect();
         for n in &same {
-            assert!(kept.contains(&((n.as_ptr() as u64) << 8 | 1)), "{:x?}", kept);
+            // Kept with the fewest it needs, 1, beside the most (FEEDBACK108.md, Q-1641; branch
+            // feedback107-109).
+            assert!(kept.contains(&((n.as_ptr() as u64) << 16 | 1 << 8 | 1)), "{:x?}", kept);
         }
         // A name the table does not have takes any number, kept too.
         let other: &'static str = Box::leak("no_such_builtin".to_string().into_boxed_str());

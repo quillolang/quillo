@@ -216,7 +216,8 @@ fn what_python_raises_is_an_error() {
         ("stats.mean([])", "at least one data point"),
         ("stats.stdev([1])", "at least 2 data points"),
         ("stats.mode([])", "no mode"),
-        ("stats.mean([1, \"2\"])", "item 1 is str"),
+        // The item named as `[1]`, the form of FEEDBACK108.md's Q-1607 (slice D; branch feedback107-109).
+        ("stats.mean([1, \"2\"])", "`stats.mean` expects a list of numbers, but `[1]` is str"),
         ("stats.correlation([1, 2, 3], [1, 1, 1])", "constant"),
         ("stats.correlation([1, 2], [1, 2, 3])", "same length"),
         ("stats.quantiles(d, 4, \"other\")", "unknown method"),

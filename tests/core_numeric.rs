@@ -134,7 +134,7 @@ fn the_functions_of_one_number() {
 #[test]
 fn rounding_to_an_int() {
     same(&[("math.floor(3)", "3"), ("math.ceil(2.1)", "3"), ("math.trunc(-2.9)", "-2")]);
-    refused(&[("math.floor(math.inf)", "`math.floor`: cannot convert inf to an int"), ("math.floor(1e19)", "integer overflow")]);
+    refused(&[("math.floor(math.inf)", "`math.floor`: cannot convert inf to an int"), ("math.floor(1e19)", "integer overflow: `math.floor` gives an int past what an int holds; use floats")]);
 }
 
 #[test]
@@ -147,7 +147,7 @@ fn whole_number_functions_at_their_ends() {
         ("math.isqrt(9223372030926249000)", "3037000498"),
         ("math.isqrt(9223372036854775807)", "3037000499"),
     ]);
-    refused(&[("math.gcd(-9223372036854775807 - 1, 2)", "integer overflow")]);
+    refused(&[("math.gcd(-9223372036854775807 - 1, 2)", "integer overflow: `math.gcd` gives an int past what an int holds; use floats")]);
 }
 
 #[test]
@@ -295,7 +295,7 @@ fn sort_keeps_zeros_of_either_sign_in_their_order() {
 fn sort_leaves_other_lists_to_the_general_sort() {
     assert_eq!(gives("let x = [1.5] + (for i in 0..70 => 70 - i)\nsort(x)[0]"), "1");
     let Err(e) = eval_str("let x = [math.nan] + (for i in 0..70 => 70.5 - i)\nsort(x)") else { panic!("sorted a NaN") };
-    assert_eq!(e.msg, "`sort` cannot compare float with float");
+    assert_eq!(e.msg, "`sort` cannot compare the float 70.5 at `[1]` with NaN at `[0]`: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN");
 }
 
 #[test]

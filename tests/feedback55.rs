@@ -1290,8 +1290,8 @@ type Pl = { xs: list<float> }
     same_on_both(defs, &[
         (r#"[v(2.0) - v(1.0), v(2.0) * v(3.0), v(2.0) + v(1.0), v(2.0) - v(0.5), v(4.0) * v(0.5), v(2.0) - v(3), v(2.0) * v(3), v(0.5) - v(2.0), v(3) * v(2.0)]"#, r#"[["float", "float", "float", "float", "float", "float", "float", "float", "float"], [1, 6, 3, 1.5, 2, -1, 6, -1.5, 6]]"#),
         (r#"[v(5.0) / v(0), v(1) / v(0.0), v(0.0) / v(0.0), v(-5.0) / v(0), v(5.5) % v(0), v(5.0) % v(0)]"#, r#"[["float", "float", "float", "float", "float", "float"], [inf, inf, NaN, -inf, NaN, NaN]]"#),
-        (r#"v(5) / v(0)"#, r#"ERROR: division by zero"#),
-        (r#"v(5) % v(0)"#, r#"ERROR: division by zero"#),
+        (r#"v(5) / v(0)"#, r#"ERROR: division by zero: `5 / 0`: an int `/` by 0 is an error, so test `d != 0` first"#),
+        (r#"v(5) % v(0)"#, r#"ERROR: division by zero: `5 % 0`: an int `%` by 0 is an error, so test `d != 0` first"#),
         (r#"[mt(v(2)), mt(v(2.0)), mt(v(2.5)), mt(v(-0.0)), mt(v(1e300)), mt(v(math.inf)), mt(v(math.nan)), mt(v(9007199254740993))]"#, r#"[["str", "str", "str", "str", "str", "str", "str", "str"], ["int", "float", "float", "float", "float", "float", "float", "int"]]"#),
         (r#"[ml(v(2)), ml(v(2.0)), ml(v(2.5))]"#, r#"[["str", "str", "str"], ["two", "two", "other"]]"#),
         (r#"[type_of(2.0), type_of(sqrt(4)), type_of(json.parse("1e2")), type_of(json.parse("2.0")), type_of(json.parse("2")), type_of(float(2)), type_of(int(2.0)), type_of(-0.0), type_of(1e300)]"#, r#"[["str", "str", "str", "str", "str", "str", "str", "str", "str"], ["float", "float", "float", "float", "int", "float", "int", "float", "float"]]"#),
@@ -1348,7 +1348,7 @@ fn loop_bad() {
 "#;
     same_on_both(defs, &[
         (r#"loop_big()"#, r#"[["int", "int", ["int", "int"], ["int", "int"]], [9007199254740994, 9007199254740995, [9007199254740991, 10], [9007199254740992, 20]]]"#),
-        (r#"loop_bad()"#, r#"ERROR: `..` needs two ints"#),
+        (r#"loop_bad()"#, r#"ERROR: `..` needs two ints, got float 1.5 on the left: `floor(x)` makes an int"#),
         (r#"vec.cumsum(v(["a", 1]))"#, r#"ERROR: `vec.cumsum` expects numbers, got str"#),
         (r#"vec.cumprod(v([dec("1"), 2]))"#, r#"ERROR: `vec.cumprod` expects numbers, got dec (this works on floats: convert a dec with float(x))"#),
         (r#"[v(9007199254740992) == v(9007199254740992.0), v(9007199254740993) == v(9007199254740993), v(9007199254740993) != v(9007199254740992)]"#, r#"[["bool", "bool", "bool"], [true, true, true]]"#),
@@ -1357,24 +1357,24 @@ fn loop_bad() {
         (r#"[sort([9007199254740995, 9007199254740993, 1, -9007199254740993]), min([9007199254740993, 9007199254740994]), max([-9007199254740993, -9007199254740994]), 9007199254740993 < 9007199254740994, 9007199254740993 > 1.5, -9007199254740993 < -1e300]"#, r#"[[["int", "int", "int", "int"], "int", "int", "bool", "bool", "bool"], [[-9007199254740993, 1, 9007199254740993, 9007199254740995], 9007199254740993, -9007199254740993, true, true, false]]"#),
         (r#"[sqrt(9007199254740993), floor(9007199254740993), ceil(9007199254740993), round(9007199254740993), abs(-9007199254740993), math.sqrt(9007199254740993), math.log(9007199254740993)]"#, r#"[["float", "int", "int", "int", "int", "float", "float"], [94906265.62425156, 9007199254740993, 9007199254740993, 9007199254740993, 9007199254740993, 94906265.62425156, 36.7368005696771]]"#),
         (r#"[math.isqrt(9007199254740993), math.gcd(9007199254740993, 3), math.lcm(9007199254740993, 2), math.floor(9007199254740993), math.trunc(1e17), math.ceil(-1e17)]"#, r#"[["int", "int", "int", "int", "int", "int"], [94906265, 3, 18014398509481986, 9007199254740993, 100000000000000000, -100000000000000000]]"#),
-        (r#"math.floor(1e19)"#, r#"ERROR: integer overflow"#),
+        (r#"math.floor(1e19)"#, r#"ERROR: integer overflow: `math.floor` gives an int past what an int holds; use floats"#),
         (r#"[stats.mean([9007199254740993, 1]), stats.median([9007199254740993, 1, 3]), stats.median([9007199254740993]), stats.describe([9007199254740993]).sum]"#, r#"[["float", "int", "float", "float"], [4503599627370496, 3, 9007199254740992, 9007199254740992]]"#),
         (r#"[vec.add([9007199254740993], [0]), vec.mul([9007199254740993], 2), vec.sub(9007199254740993, [1, 2]), vec.cumsum([9007199254740993, 1]), vec.cumsum([9007199254740991, 1, 1]), vec.diff([9007199254740993, 9007199254740995])]"#, r#"[[["int"], ["int"], ["int", "int"], ["int", "int"], ["int", "int", "int"], ["int"]], [[9007199254740993], [18014398509481986], [9007199254740992, 9007199254740991], [9007199254740993, 9007199254740994], [9007199254740991, 9007199254740992, 9007199254740993], [2]]]"#),
-        (r#"vec.cumprod([3037000500, 3037000500])"#, r#"ERROR: integer overflow"#),
-        (r#"vec.mul([3037000500], 3037000500)"#, r#"ERROR: integer overflow"#),
+        (r#"vec.cumprod([3037000500, 3037000500])"#, r#"ERROR: integer overflow: `vec.cumprod` gives an int past what an int holds; use floats"#),
+        (r#"vec.mul([3037000500], 3037000500)"#, r#"ERROR: integer overflow: `vec.mul` gives an int past what an int holds; use floats"#),
         (r#"[vec.arange(9007199254740990, 9007199254740993), vec.dot([9007199254740993], [1]), math.sumprod([4294967296], [2147483647])]"#, r#"[[["int", "int"], "int", "int"], [[9007199254740990, 9007199254740991], 9007199254740993, 9223372032559808512]]"#),
-        (r#"math.sumprod([4294967296], [4294967296])"#, r#"ERROR: integer overflow"#),
+        (r#"math.sumprod([4294967296], [4294967296])"#, r#"ERROR: integer overflow: `math.sumprod` gives an int past what an int holds; use floats"#),
         (r#"[range(9007199254740993, 9007199254740995), 9007199254740993..9007199254740995, len(range(9007199254740990, 9007199254740995))]"#, r#"[[["int", "int"], ["int", "int"], "int"], [[9007199254740993, 9007199254740994], [9007199254740993, 9007199254740994], 5]]"#),
         (r#"[math.factorial(19), math.factorial(20), math.comb(60, 30), math.comb(66, 33), math.perm(20, 19), math.prod([4294967296, 4194304]), math.prod([2, 3]), math.prod([2.0, 3])]"#, r#"[["int", "int", "int", "int", "int", "int", "int", "float"], [121645100408832000, 2432902008176640000, 118264581564861424, 7219428434016265740, 2432902008176640000, 18014398509481984, 6, 6]]"#),
-        (r#"math.comb(67, 33)"#, r#"ERROR: integer overflow"#),
-        (r#"math.factorial(21)"#, r#"ERROR: integer overflow"#),
-        (r#"math.comb(68, 34)"#, r#"ERROR: integer overflow"#),
-        (r#"math.perm(21, 21)"#, r#"ERROR: integer overflow"#),
-        (r#"math.prod([4294967296, 4294967296])"#, r#"ERROR: integer overflow"#),
-        (r#"math.lcm(9223372036854775807, 2)"#, r#"ERROR: integer overflow"#),
+        (r#"math.comb(67, 33)"#, r#"ERROR: integer overflow: `math.comb` gives an int past what an int holds; use floats"#),
+        (r#"math.factorial(21)"#, r#"ERROR: integer overflow: `math.factorial(21)` is past the largest int: 20 is the largest that fits"#),
+        (r#"math.comb(68, 34)"#, r#"ERROR: integer overflow: `math.comb` gives an int past what an int holds; use floats"#),
+        (r#"math.perm(21, 21)"#, r#"ERROR: integer overflow: `math.perm` gives an int past what an int holds; use floats"#),
+        (r#"math.prod([4294967296, 4294967296])"#, r#"ERROR: integer overflow: `math.prod` gives an int past what an int holds; use floats"#),
+        (r#"math.lcm(9223372036854775807, 2)"#, r#"ERROR: integer overflow: `math.lcm` gives an int past what an int holds; use floats"#),
         (r#"[v(3037000499) * v(3037000499), v(9007199254740991) + v(1), v(-9007199254740991) - v(1), 9223372036854775807 - 1, -9223372036854775807 - 1]"#, r#"[["int", "int", "int", "int", "int"], [9223372030926249001, 9007199254740992, -9007199254740992, 9223372036854775806, -9223372036854775808]]"#),
-        (r#"v(3037000500) * v(3037000500)"#, r#"ERROR: integer overflow"#),
-        (r#"9223372036854775807 + 1"#, r#"ERROR: integer overflow"#),
+        (r#"v(3037000500) * v(3037000500)"#, r#"ERROR: integer overflow: 3037000500 * 3037000500 is past the largest int; use a float (`float(a) * b`) or a dec"#),
+        (r#"9223372036854775807 + 1"#, r#"ERROR: integer overflow: 9223372036854775807 + 1 is past the largest int; use a float (`float(a) + b`) or a dec"#),
         (r#"[9007199254740993 + 1, 9007199254740993 - 1, 9007199254740993 * 1, 9007199254740993 / 1, 9007199254740993 % 2, -9007199254740993, 9007199254740993 / 2, 9007199254740993 + 0.5]"#, r#"[["int", "int", "int", "int", "int", "int", "float", "float"], [9007199254740994, 9007199254740992, 9007199254740993, 9007199254740993, 1, -9007199254740993, 4503599627370496, 9007199254740992]]"#),
         (r#"[int(-9.223372036854775808e18), json.parse("-9223372036854775808"), json.parse("9223372036854775807"), json.parse("9223372036854775808"), json.parse("-9223372036854775809"), json.parse("[9007199254740993]")]"#, r#"[["int", "int", "int", "float", "float", ["int"]], [-9223372036854775808, -9223372036854775808, 9223372036854775807, 9223372036854776000, -9223372036854776000, [9007199254740993]]]"#),
         (r#"[[1, 2, 3][9007199254740993], "abc"[9007199254740993], { a: 1 }[9007199254740993]]"#, r#"[["null", "null", "null"], [null, null, null]]"#),
@@ -1409,14 +1409,14 @@ fn text_orders_trims_and_replaces_as_on_the_server() {
 fn nan_cannot_be_put_in_order_in_the_browser_either() {
     let defs = "";
     same_on_both(defs, &[
-        (r#"sort([math.nan, 1])"#, r#"ERROR: `sort` cannot compare int with float"#),
-        (r#"max([math.nan, 1])"#, r#"ERROR: `max` cannot compare int with float"#),
-        (r#"min([1, math.nan])"#, r#"ERROR: `min` cannot compare float with int"#),
-        (r#"v(math.nan) < 1"#, r#"ERROR: cannot compare float with int"#),
-        (r#"v(1) >= v(math.nan)"#, r#"ERROR: cannot compare int with float"#),
-        (r#"sort_by([1, 2], (x) => math.nan)"#, r#"ERROR: `sort_by` cannot compare float with float"#),
+        (r#"sort([math.nan, 1])"#, r#"ERROR: `sort` cannot compare the int 1 at `[1]` with NaN at `[0]`: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN"#),
+        (r#"max([math.nan, 1])"#, r#"ERROR: `max` cannot compare the int 1 at `[1]` with NaN at `[0]`: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN"#),
+        (r#"min([1, math.nan])"#, r#"ERROR: `min` cannot compare NaN at `[1]` with the int 1 at `[0]`: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN"#),
+        (r#"v(math.nan) < 1"#, r#"ERROR: cannot compare NaN with 1: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN"#),
+        (r#"v(1) >= v(math.nan)"#, r#"ERROR: cannot compare 1 with NaN: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN"#),
+        (r#"sort_by([1, 2], (x) => math.nan)"#, r#"ERROR: `sort_by` cannot compare NaN at `[1]` with NaN at `[0]`: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN"#),
         (r#"stats.median([math.nan, 1])"#, r#"ERROR: `stats.median`: the data hold NaN at index 0: NaN and infinity cannot be counted or put in order"#),
-        (r#"sort([[math.nan], [1]])"#, r#"ERROR: `sort` cannot compare list with list"#),
+        (r#"sort([[math.nan], [1]])"#, r#"ERROR: `sort` cannot compare list with list: at `[0]` of each, int at `[1]` with NaN at `[0]`: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN"#),
         (r#"[vec.argsort([math.nan, 1]), vec.argsort([1, math.nan, 0], true), vec.argsort([2, math.nan, math.nan, 1]), math.nan == math.nan, math.nan != math.nan, contains([math.nan], math.nan)]"#, r#"[[["int", "int"], ["int", "int", "int"], ["int", "int", "int", "int"], "bool", "bool", "bool"], [[1, 0], [1, 0, 2], [3, 0, 1, 2], false, true, false]]"#),
         (r#"[sort([math.inf, 1, -math.inf]), max([math.inf, 1]), vec.argmin([math.nan, 3, 1]), vec.argmax([math.nan])]"#, r#"[[["float", "int", "float"], "float", "int", "null"], [[-inf, 1, inf], inf, 2, null]]"#),
     ]);
@@ -1828,8 +1828,8 @@ fn builtins_that_take_an_int_take_one_past_2_53() {
         // `round(1.25, -9007199254740993)` rounds to a power of ten past every float: 0 (slice 10:
         // FEEDBACK55.md, Q-789).
         (r#"[slice("abc", 1, 9007199254740993), slice([1, 2, 3], -9007199254740993), slice("abc", 9007199254740993), take("abc", 9007199254740993), take([1], -9007199254740993), drop([1, 2], 9007199254740993), drop("ab", -9007199254740993), round(1.5, 9007199254740993), round(1.25, -9007199254740993), cursor_index("abc", 9007199254740993)]"#, r#"[["str", ["int", "int", "int"], "str", "str", [], [], "str", "float", "float", "int"], ["bc", [1, 2, 3], "", "abc", [], [], "ab", 1.5, 0, 3]]"#),
-        (r#"repeat("a", 9007199254740993)"#, r#"ERROR: `repeat` count is negative or too large"#),
-        (r#"repeat("a", -9007199254740993)"#, r#"ERROR: `repeat` count is negative or too large"#),
+        (r#"repeat("a", 9007199254740993)"#, r#"ERROR: `repeat`: "a" 9007199254740993 times is 9,007,199,254,740,993 bytes, more than 100,000,000"#),
+        (r#"repeat("a", -9007199254740993)"#, r#"ERROR: `repeat` count is -9007199254740993: it is 0 or more"#),
         (r#"set([1, 2], 9007199254740993, 0)"#, r#"ERROR: `set`: index 9007199254740993 is outside a list of 2"#),
         (r#"set([1, 2], -9007199254740993, 0)"#, r#"ERROR: `set`: index -9007199254740993 is outside a list of 2"#),
         (r#"[set([1, 2], 1, 0), set([1, 2], -1, 0), take("abc", 2), repeat("ab", 2)]"#, r#"[[["int", "int"], ["int", "int"], "str", "str"], [[1, 0], [1, 0], "ab", "abab"]]"#),
@@ -3650,6 +3650,8 @@ for p in [".env::$DATA", ".env:x", "data/app.db.", "data/app.db:x", "data/app.db
 #[cfg(unix)]
 #[test]
 fn delete_file_keeps_the_folder_of_an_open_database() {
+    // `db.connect(...)?`: a method called on a connection that may be an error is warned of, and
+    // this program's output is only what it prints (FEEDBACK108.md, Q-1390; branch feedback107-109).
     let d = dir(
         "db-folder",
         r#"import lib/a.qwe use word
@@ -3657,7 +3659,7 @@ db.open("old/first.db")
 db.exec("create table if not exists t (x int)")
 db.open("data/app.db")
 db.exec("create table if not exists t (x int)")
-let other = db.connect("other/b.db")
+let other = db.connect("other/b.db")?
 other.exec("create table if not exists t (x int)")
 for p in ["data/app.db", "data", "data/", "data/.", "./data", "DATA", "dlink", "other", "lib", "data/notes.txt", "data2", "dat", "ünï", "old"] {
     print(`${p}: ${is_err(delete_file(p)) ? "refused" : "gone"}`)
@@ -9071,7 +9073,7 @@ fn an_int_and_a_float_compare_exactly() {
             ("[-9223372036854775808 == -9223372036854775808.0, -9223372036854775807 > -9223372036854775808.0, 1 == 1.0, 0 == -0.0, 2 < 2.5, -3 > -3.5]", "[[\"bool\", \"bool\", \"bool\", \"bool\", \"bool\", \"bool\"], [true, true, true, true, true, true]]"),
             ("[max([9007199254740993, 9007199254740992.0]), min([9007199254740992.0, 9007199254740993]), 5 < math.inf, -5 > -math.inf]", "[[\"int\", \"float\", \"bool\", \"bool\"], [9007199254740993, 9007199254740992, true, true]]"),
             ("[contains([9007199254740992.0], 9007199254740993), index_of([1.0, 9007199254740993], 9007199254740993)]", "[[\"bool\", \"int\"], [false, 1]]"),
-            ("1 < math.nan", "ERROR: cannot compare int with float"),
+            ("1 < math.nan", "ERROR: cannot compare 1 with NaN: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN"),
         ],
     );
 }
@@ -9142,7 +9144,7 @@ fn compiled_code_compares_an_int_and_a_float_exactly() {
         let src = format!("let xs = []\nlet c = 0\nlet z = 0.0\nfor i in 0..1000 {{\n    {}let lim = i < 500 ? 0.5 : z / z\n    if i < lim {{ c += 1 }}\n}}\nlet r = c\n", write);
         let Err(e) = it.load_source(&src, "main.qwe") else { panic!("no error: {}", src) };
         assert!(quillo::jitloop::compiled() > loops, "not compiled: {}", src);
-        assert!(e.to_string().contains("cannot compare int with float"), "{}", e);
+        assert!(e.to_string().contains("cannot compare 500 with NaN: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN"), "{}", e);
     }
 }
 
@@ -9163,8 +9165,8 @@ fn floor_of_an_int_division_is_exact() {
             ("[floor(-9223372036854775807 / 2), floor(-9223372036854775808 / 1), floor(9007199254740993 / 9007199254740993)]", "[[\"int\", \"int\", \"int\"], [-4611686018427387904, -9223372036854775808, 1]]"),
             ("[round(9223372036854775807 / 2), round(-9223372036854775807 / 2), round(9007199254740993 / 4), ceil(-9223372036854775807 / 2)]", "[[\"int\", \"int\", \"int\", \"int\"], [4611686018427387904, -4611686018427387904, 2251799813685248, -4611686018427387903]]"),
             ("[floor(7.5 / 2), floor(7 / 2.0), ceil(1 / 3.0), round(2.5 / 1)]", "[[\"int\", \"int\", \"int\", \"int\"], [3, 3, 1, 3]]"),
-            ("floor(1 / v2(0))", "ERROR: division by zero"),
-            ("floor(-9223372036854775808 / v2(-1))", "ERROR: integer overflow"),
+            ("floor(1 / v2(0))", "ERROR: division by zero: `floor(1 / 0)`: an int `/` by 0 is an error, so test `d != 0` first"),
+            ("floor(-9223372036854775808 / v2(-1))", "ERROR: integer overflow: `floor(-9223372036854775808 / (-1))` is past the largest int; use a float or a dec"),
             ("[floor(1.5), ceil(-1.5), round(2.5), floor(9007199254740993)]", "[[\"int\", \"int\", \"int\", \"int\"], [1, -1, 3, 9007199254740993]]"),
             ("[type_of(round(1e16)), round(1e16), floor(-9.2e18), ceil(9223372036854774784.0)]", "[[\"str\", \"int\", \"int\", \"int\"], [\"int\", 10000000000000000, -9200000000000000000, 9223372036854774784]]"),
             ("[round(1e19), floor(-math.inf), ceil(math.nan) == ceil(math.nan)]", "[[\"float\", \"float\", \"bool\"], [10000000000000000000, -inf, false]]"),
@@ -9185,8 +9187,8 @@ fn round_to_places_is_exact_for_ints_and_takes_fewer_than_none() {
             ("[round(1255, -1), round(1250, -2), round(-1250, -2), round(1249, -2), round(-4, -1), round(4, -1)]", "[[\"int\", \"int\", \"int\", \"int\", \"int\", \"int\"], [1260, 1300, -1300, 1200, 0, 0]]"),
             ("[round(9007199254740993, 2), round(9007199254740993, 0), round(5, 2), round(-7, 15), round(9007199254740995, -1)]", "[[\"int\", \"int\", \"int\", \"int\", \"int\"], [9007199254740993, 9007199254740993, 5, -7, 9007199254741000]]"),
             ("[round(4999999999999999999, -19), round(-9223372036854775808, -20), round(9223372036854775807, -400), round(1234.5m, -2)]", "[[\"int\", \"int\", \"int\", \"dec\"], [0, 0, 0, 1200m]]"),
-            ("round(9223372036854775807, -1)", "ERROR: integer overflow"),
-            ("round(5000000000000000000, -19)", "ERROR: integer overflow"),
+            ("round(9223372036854775807, -1)", "ERROR: integer overflow: `round(9223372036854775807, -1)` is past the largest int; `round(float(n), -1)` gives a float"),
+            ("round(5000000000000000000, -19)", "ERROR: integer overflow: `round(5000000000000000000, -19)` is past the largest int; `round(float(n), -19)` gives a float"),
             ("[round(1.5, -400), round(-1.5, -1), round(0.0, -3), round(1e300, -2) == 1e300, round(math.inf, -2)]", "[[\"float\", \"float\", \"float\", \"bool\", \"float\"], [0, 0, 0, true, inf]]"),
             ("[round(1e29, -29), round(4e28, -29), round(123456789012345678901234567890.0, -28)]", "[[\"float\", \"float\", \"float\"], [100000000000000000000000000000, 0, 120000000000000000000000000000]]"),
             // A decimal holds 7.5e28, not the 8e28 it rounds to: by floats then.
@@ -9208,10 +9210,10 @@ fn pow_of_ints_is_an_int_or_the_overflow() {
         &[
             ("[pow(-1, 9007199254740993), pow(-1, 9007199254740994), pow(0, 4294967296), pow(1, 4294967296), pow(-1, 4294967296), pow(-1, 4294967295)]", "[[\"int\", \"int\", \"int\", \"int\", \"int\", \"int\"], [-1, 1, 0, 1, 1, -1]]"),
             ("[pow(1, 9223372036854775807), pow(-1, 9223372036854775807), pow(0, 0), pow(-1, 0), pow(2, 62), pow(-2, 63)]", "[[\"int\", \"int\", \"int\", \"int\", \"int\", \"int\"], [1, -1, 1, 1, 4611686018427387904, -9223372036854775808]]"),
-            ("pow(2, 4294967296)", "ERROR: integer overflow"),
-            ("pow(-2, 9007199254740993)", "ERROR: integer overflow"),
-            ("pow(2, 4294967295)", "ERROR: integer overflow"),
-            ("pow(2, 63)", "ERROR: integer overflow"),
+            ("pow(2, 4294967296)", "ERROR: integer overflow: `pow(2, 4294967296)` is past the largest int: `pow(2.0, 4294967296)` gives a float, `pow(dec(2), 4294967296)` a dec"),
+            ("pow(-2, 9007199254740993)", "ERROR: integer overflow: `pow(-2, 9007199254740993)` is past the smallest int: `pow(-2.0, 9007199254740993)` gives a float, `pow(dec(-2), 9007199254740993)` a dec"),
+            ("pow(2, 4294967295)", "ERROR: integer overflow: `pow(2, 4294967295)` is past the largest int: `pow(2.0, 4294967295)` gives a float, `pow(dec(2), 4294967295)` a dec"),
+            ("pow(2, 63)", "ERROR: integer overflow: `pow(2, 63)` is past the largest int: `pow(2.0, 63)` gives a float, `pow(dec(2), 63)` a dec"),
             ("[pow(2, -1), pow(4, 0.5), pow(-1, -4294967297)]", "[[\"float\", \"float\", \"float\"], [0.5, 2, -1]]"),
         ],
     );
@@ -9293,9 +9295,9 @@ fn math_trunc_floor_and_ceil_reach_2_63() {
         "fn v2(x) = x",
         &[
             ("[math.trunc(9.2e18), math.floor(9223372036854774784.0), math.ceil(-9223372036854775808.0), math.trunc(-9.2e18), math.floor(1.5), math.ceil(-0.5)]", "[[\"int\", \"int\", \"int\", \"int\", \"int\", \"int\"], [9200000000000000000, 9223372036854774784, -9223372036854775808, -9200000000000000000, 1, 0]]"),
-            ("math.trunc(9223372036854775808.0)", "ERROR: integer overflow"),
-            ("math.ceil(9223372036854774784.5e0 + 2048.0)", "ERROR: integer overflow"),
-            ("math.floor(-9223372036854777856.0)", "ERROR: integer overflow"),
+            ("math.trunc(9223372036854775808.0)", "ERROR: integer overflow: `math.trunc` gives an int past what an int holds; use floats"),
+            ("math.ceil(9223372036854774784.5e0 + 2048.0)", "ERROR: integer overflow: `math.ceil` gives an int past what an int holds; use floats"),
+            ("math.floor(-9223372036854777856.0)", "ERROR: integer overflow: `math.floor` gives an int past what an int holds; use floats"),
             ("math.trunc(math.inf)", "ERROR: `math.trunc`: cannot convert inf to an int"),
             ("[int(9.2e18), math.trunc(9007199254740993)]", "[[\"int\", \"int\"], [9200000000000000000, 9007199254740993]]"),
         ],
@@ -9334,8 +9336,8 @@ fn the_smallest_int_can_be_written() {
         &[
             ("[-9223372036854775808, -9223372036854775807 - 1 == -9223372036854775808, - 9223372036854775808]", "[[\"int\", \"bool\", \"int\"], [-9223372036854775808, true, -9223372036854775808]]"),
             ("[m(-9223372036854775807 - 1), m(-9223372036854775807), m(0)]", "[[\"str\", \"str\", \"str\"], [\"smallest\", \"other\", \"other\"]]"),
-            ("-9223372036854775808 - 1", "ERROR: integer overflow"),
-            ("-(-9223372036854775808)", "ERROR: integer overflow"),
+            ("-9223372036854775808 - 1", "ERROR: integer overflow: -9223372036854775808 - 1 is past the smallest int; use a float (`float(a) - b`) or a dec"),
+            ("-(-9223372036854775808)", "ERROR: integer overflow: -(-9223372036854775808) is past the largest int; use a float (`-float(x)`) or a dec"),
         ],
     );
     for (src, msg) in [
@@ -9531,8 +9533,8 @@ fn floor_of_a_quotient_is_exact_however_floor_is_reached() {
             ("[(9007199254740995 / 2).floor(), (9007199254740995 / 2).ceil(), (-7 / 2).round(), (7 / 2.0).floor(), (6 / 3).floor()]", "[[\"int\", \"int\", \"int\", \"int\", \"int\"], [4503599627370497, 4503599627370498, -4, 3, 2]]"),
             ("[half(7 / 2), own().floor(7 / 2), 7 / 2 | half, 7.5 / 2 | floor, via(floor, 7.0, 2)]", "[[\"float\", \"float\", \"float\", \"int\", \"int\"], [3.5, 3.5, 3.5, 3, 3]]"),
             ("[(7 / 2).abs(), 9007199254740995 / 2 | str, 9007199254740995 / 2 | round(1)]", "[[\"float\", \"str\", \"float\"], [3.5, \"4503599627370498\", 4503599627370498]]"),
-            ("via(floor, 1, v2(0))", "ERROR: division by zero"),
-            ("(-9223372036854775808 / v2(-1)).floor()", "ERROR: integer overflow"),
+            ("via(floor, 1, v2(0))", "ERROR: division by zero: `floor(1 / 0)`: an int `/` by 0 is an error, so test `d != 0` first"),
+            ("(-9223372036854775808 / v2(-1)).floor()", "ERROR: integer overflow: `floor(-9223372036854775808 / (-1))` is past the largest int; use a float or a dec"),
         ],
     );
     // Kept first, a float: as `floor` of a float is.

@@ -277,17 +277,25 @@ fn sql_built_from_values_is_found_however_it_reaches_the_query() {
     one("fn f(n: str) with db {\n    let q = `select * from t where n = '${n}'`\n    db.query(q)\n}", "`db.query` with SQL built from values");
     one("fn f(n: str) with db {\n    let q = \"select * from t where n = '\" + n\n    let r = q + \"'\"\n    db.one(r)\n}", "SQL injection");
     one("fn f(n: str) with db {\n    let q = \"select * from t\"\n    q += \" where n = '\" + n + \"'\"\n    db.query(q)\n}", "SQL injection");
-    one("fn f(n: str) with db {\n    let a = db.connect(\"a.db\")\n    a.query(`select * from t where n = '${n}'`)\n}", "`a.query` with SQL built from values");
-    one("fn f(n: str) with db = db.connect(\"a.db\").exec(\"delete from t where n = \" + n)", "SQL injection");
+    // The connection taken with `?`: a method called on what may be an error is a warning of its own
+    // (FEEDBACK108.md, Q-1390; branch feedback107-109).
+    one("fn f(n: str) with db {\n    let a = db.connect(\"a.db\")?\n    a.query(`select * from t where n = '${n}'`)\n}", "`a.query` with SQL built from values");
+    one("fn f(n: str) with db = db.connect(\"a.db\")?.exec(\"delete from t where n = \" + n)", "SQL injection");
+    // Written plain, it gets both: the SQL built from values, and the connection that may be an
+    // error (FEEDBACK108.md, Q-1390; branch feedback107-109).
+    let d = diags("fn f(n: str) with db {\n    let a = db.connect(\"a.db\")\n    a.query(`select * from t where n = '${n}'`)\n}");
+    assert_eq!(d.len(), 2, "{:?}", d);
+    assert!(d[0].contains("`a.query` with SQL built from values"), "{:?}", d);
+    assert!(d[1].contains("`a` may hold the error `db.connect(...)` gives, and `.query()` is called on it as if it could not"), "{:?}", d);
     one("fn f(n: str) with db = `select * from t where n = '${n}'` | db.query", "`db.query` with SQL built from values");
-    one("fn f(n: str) with db {\n    let a = db.connect(\"a.db\")\n    `select * from t where n = '${n}'` | a.query\n}", "`a.query` with SQL built from values");
+    one("fn f(n: str) with db {\n    let a = db.connect(\"a.db\")?\n    `select * from t where n = '${n}'` | a.query\n}", "`a.query` with SQL built from values");
     one("fn f(n: str) with db = db.query(join([\"select * from t where n = '\", n, \"'\"], \"\"))", "SQL injection");
     one("fn f(n: str) with db = db.query([\"select * from t where n =\", n] | join(\" \"))", "SQL injection");
     // Text written in the program, kept in variables, joined or piped, and
     // names made with sql_name, are not values.
     clean("fn f(n: str) with db {\n    let cols = \"id, name\"\n    let q = `select ${cols} from t where n = ?`\n    db.query(q, n)\n}");
     clean("fn f(t: str, n: str) with db {\n    let q = join([\"select * from\", sql_name(t), \"where n = ?\"], \" \")\n    db.query(q, n)\n}");
-    clean("fn f(n: str) with db {\n    let a = db.connect(\"a.db\")\n    \"select * from t where n = ?\" | a.query(n)\n}");
+    clean("fn f(n: str) with db {\n    let a = db.connect(\"a.db\")?\n    \"select * from t where n = ?\" | a.query(n)\n}");
     clean("fn f(n: str) with db = `select * from t where n = ${\"?\"}` | db.query(n)");
     // A piped value is the SQL, not the argument after it.
     clean("fn f(n: str) with db = \"select * from t where n = ?\" | db.query(`${n}`)");

@@ -266,7 +266,7 @@ fn nothing_here() = db.query("select * from none").a.b
     says(call(&mut it, "refuses", "b"), 200, r#"{"err":"#);
     // Under `--watch` (as here) it says why, through `idempotent` too (FEEDBACK64.md, Q-933; branch
     // feedback64: it had said only "internal error in `fails`" here too).
-    says(call(&mut it, "fails", "c"), 500, "error has no field `a`\\n  in nothing_here, called at ");
+    says(call(&mut it, "fails", "c"), 500, "this value is an error, not a row, so it has no field `a`: db: no such table: none (made at app.qwe:10; take it with `?` or `??`)\\n  in nothing_here, called at ");
     says(call(&mut it, "answers", "d"), 201, "made");
     says(call(&mut it, "replies", "e"), 202, "early");
     // Each is given again.

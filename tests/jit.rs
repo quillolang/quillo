@@ -124,15 +124,15 @@ fn compiled_code_fails_as_the_interpreter_does() {
         DEFS,
         &[
             ("pow3(10)", "59049"),
-            ("pow3(50)", "ERROR 15: integer overflow"),
-            ("rem(7, 0)", "ERROR 19: division by zero"),
+            ("pow3(50)", "ERROR 15: integer overflow: 4052555153018976267 * 3 is past the largest int; use a float (`float(a) * b`) or a dec"),
+            ("rem(7, 0)", "ERROR 19: division by zero: `7 % 0`: an int `%` by 0 is an error, so test `d != 0` first"),
             ("rem(-9223372036854775807 - 1, -1)", "0"),
-            ("neg(-9223372036854775807 - 1)", "ERROR 52: integer overflow"),
-            ("less(0.0 / 0.0, 1.0)", "ERROR 20: cannot compare float with float"),
+            ("neg(-9223372036854775807 - 1)", "ERROR 52: integer overflow: -(-9223372036854775808) is past the largest int; use a float (`-float(x)`) or a dec"),
+            ("less(0.0 / 0.0, 1.0)", "ERROR 20: cannot compare NaN with 1.0: NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN"),
             // A loop that keeps no list has no list's limit (FEEDBACK29.md, Q-356; branch
             // feedback29-fixes): Python's answer, compiled or not. One that keeps its list has.
             ("work(20000000)", "926193"),
-            ("kept(20000000)", "ERROR 53: range is too large"),
+            ("kept(20000000)", "ERROR 53: range is too large: `range(20000000)` would hold 20,000,000 ints, and a range holds at most 10,000,000; `for i in a..b` loops without making the list"),
             ("down(20000)", "ERROR 51: too much recursion (more than 10000 nested calls) in `down`"),
         ],
     );

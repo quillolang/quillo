@@ -2627,16 +2627,54 @@ const BUILTINS: &[(&str, &str, &str)] = &[
 /// that takes any number (`print`) or is not in it. A call holds to it as it runs, in the browser
 /// too, where the rest were dropped (FEEDBACK55.md, Q-786; branch feedback55).
 pub fn most_args(name: &str) -> Option<usize> {
-    static MOST: std::sync::OnceLock<HashMap<&'static str, usize>> = std::sync::OnceLock::new();
-    MOST.get_or_init(|| {
+    arities().get(name).and_then(|(most, _)| *most)
+}
+
+/// The table above's counts, made in one pass on the first ask: the most each builtin takes (None
+/// for one that takes any number) and the fewest it needs (FEEDBACK108.md, Q-1641; one table, not
+/// two, at the first call of a builtin: slice G's speed review; branch feedback107-109).
+fn arities() -> &'static HashMap<&'static str, (Option<usize>, usize)> {
+    static ARITIES: std::sync::OnceLock<HashMap<&'static str, (Option<usize>, usize)>> = std::sync::OnceLock::new();
+    ARITIES.get_or_init(|| {
         BUILTINS
             .iter()
-            .filter(|(_, params, _)| !params.contains("..."))
-            .map(|(name, params, _)| (*name, params.split(',').filter(|p| !p.trim().is_empty()).count()))
+            .map(|(name, params, _)| {
+                // Both counts in one look at the parameters.
+                let (mut all, mut least, mut variadic) = (0, 0, false);
+                for p in params.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    all += 1;
+                    if p.contains("...") {
+                        variadic = true;
+                    } else if !p.ends_with('=') {
+                        least += 1;
+                    }
+                }
+                (*name, ((!variadic).then_some(all), least))
+            })
             .collect()
     })
-    .get(name)
-    .copied()
+}
+
+/// How many arguments the builtin `name` needs at least, as the table above has it: those with no
+/// `=` and not `...`; 0 for one not in it. A call through a variable, which `check` cannot see,
+/// is held to it as it runs, in the browser too, where it ran on nothing (FEEDBACK108.md, Q-1641;
+/// branch feedback107-109).
+pub fn fewest_args(name: &str) -> usize {
+    arities().get(name).map_or(0, |(_, least)| *least)
+}
+
+/// What a call of the builtin `name` with `got` arguments, fewer than it needs, is told: as a call
+/// written out with too many is (`too_many_args`), `` `split` takes 2 arguments, got 1: split(s, sep) ``
+/// (FEEDBACK108.md, Q-1641; branch feedback107-109).
+pub fn too_few_args(name: &str, got: usize) -> String {
+    let (least, most) = (fewest_args(name), most_args(name));
+    let takes = match most {
+        Some(m) if m == least => format!("{}", m),
+        Some(m) => format!("{} to {}", least, m),
+        None => format!("at least {}", least),
+    };
+    let one = most == Some(1) && least == 1;
+    format!("`{}` takes {} argument{}, got {}: {}", name, takes, if one { "" } else { "s" }, got, call_shape(name))
 }
 
 /// What a call of the builtin `name` with `got` arguments, more than it takes, is told, here and
@@ -13556,10 +13594,22 @@ impl Checker {
         match callee {
             Expr::Ident(f, _) => {
                 let v = self.scopes.iter().rev().find_map(|s| s.get(f.as_str())).or_else(|| self.globals.get(f.as_str()))?;
+                // A builtin that gives a row or an error, held in a `let` too (FEEDBACK89.md and
+                // FEEDBACK108.md, Q-1390; branch feedback107-109).
+                if &*v.file == "<builtin>" {
+                    return builtin_gives_error_row(f).then(|| (format!("{}(...)", f), false));
+                }
                 v.sig.as_ref().filter(|s| !s.builtin && s.native.is_none() && s.err.is_some()).map(|_| (format!("{}(...)", f), false))
             }
             Expr::Field(o, f, _) => match &**o {
                 Expr::Ident(s, _) if self.services.contains_key(s.as_str()) && !self.is_local(s) => Some((format!("{}.{}(...)", s, f), true)),
+                // `db.one(...)`, `db.connect(...)`: a module's builtin that gives a row or a
+                // connection, or an error (Q-1390).
+                Expr::Ident(m, _)
+                    if MODULES.contains(&m.as_str()) && !self.is_local(m) && self.globals.get(m.as_str()).is_none_or(|g| &*g.file == "<builtin>") && builtin_gives_error_row(&format!("{}.{}", m, f)) =>
+                {
+                    Some((format!("{}.{}(...)", m, f), false))
+                }
                 _ => None,
             },
             _ => None,
@@ -18167,8 +18217,9 @@ fn let_never(p: &Pattern, e: &Expr) -> String {
     }
 }
 
-/// An operator as it is written.
-fn binop_sym(op: BinOp) -> &'static str {
+/// An operator as it is written (run-time messages too: FEEDBACK108.md, Q-1637; branch
+/// feedback107-109).
+pub(crate) fn binop_sym(op: BinOp) -> &'static str {
     match op {
         BinOp::Add => "+", BinOp::Sub => "-", BinOp::Mul => "*", BinOp::Div => "/", BinOp::Mod => "%",
         BinOp::Eq => "==", BinOp::Ne => "!=", BinOp::Lt => "<", BinOp::Le => "<=", BinOp::Gt => ">",
@@ -21153,6 +21204,27 @@ fn type_typo(name: &str) -> Option<&'static str> {
         return None;
     }
     crate::parser::TYPE_NAMES.iter().copied().find(|t| osa_distance(name, t) == 1)
+}
+
+/// Whether the builtin `name` gives a connection or an error, whose failure is the usual case and
+/// not the program's own mistake: another database, down or refused, as a call to another service
+/// is. A method called on what it gave, held or not, reads the error as the connection when it
+/// failed (`read_past_error`; FEEDBACK89.md and FEEDBACK108.md, Q-1390; branch feedback107-109).
+/// Not `db.one` and the like on the program's own database, read as rows by 395 lines of the
+/// programs checked before this was made: what a failed one was is said as it runs instead
+/// (interp.rs `error_read`).
+fn builtin_gives_error_row(name: &str) -> bool {
+    name == "db.connect"
+}
+
+/// ` (did you mean `upper`?)` for a method no value has, as `check` says it, from the builtins'
+/// names: for the run-time message (FEEDBACK108.md, Q-1642; branch feedback107-109).
+pub(crate) fn method_near(name: &str) -> String {
+    let names: std::collections::BTreeSet<&str> = BUILTINS.iter().map(|(n, _, _)| *n).filter(|n| !n.contains('.') && !n.starts_with('_')).collect();
+    other_language(name)
+        .map(str::to_string)
+        .or_else(|| closest(name, names.into_iter()).filter(|n| osa_distance(name, n) == 1))
+        .map_or(String::new(), |n| format!(" (did you mean `{}`?)", n))
 }
 
 /// What another language calls something Quillo has (FEEDBACK45.md, Q-517).

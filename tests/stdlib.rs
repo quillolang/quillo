@@ -208,8 +208,8 @@ fn join_on_says_what_is_wrong() {
 #[test]
 fn small_refusals() {
     fails("random_int(5, 1)", "`random_int` needs lo <= hi, got 5 and 1");
-    fails("repeat(\"a\", -1)", "`repeat` count is negative or too large");
-    fails("repeat(\"ab\", 100000000)", "`repeat` count is negative or too large");
+    fails("repeat(\"a\", -1)", "`repeat` count is -1: it is 0 or more");
+    fails("repeat(\"ab\", 100000000)", "`repeat`: \"ab\" 100000000 times is 200,000,000 bytes, more than 100,000,000");
     fails("js(5)", "`js` takes the name of what it calls first");
     fails("js_new()", "`js` takes the name of what it calls first");
     fails("sql_name()", "`sql_name` takes a name");

@@ -147,14 +147,14 @@ fn what_operations_refuse() {
         ("[] - 2", 1, "cannot subtract list and int"),
         ("[] * 2", 1, "cannot multiply list and int"),
         ("[] / 2", 1, "cannot divide list and int"),
-        ("1.5..3", 1, "`..` needs two ints"),
+        ("1.5..3", 1, "`..` needs two ints, got float 1.5 on the left: `floor(x)` makes an int"),
         ("-\"a\"", 1, "cannot negate str"),
         ("5[1]", 1, "cannot index int with int"),
         ("[1][\"a\"]", 1, "cannot index list with str"),
         ("for x in 5 => x", 1, "cannot loop over int"),
         ("for [a] in [1] => a", 1, "`for [a]` does not match item 0, 1: it takes a list, but the value is an int"),
         ("reply 99", 1, "reply status must be an HTTP status code (200-599), got 99"),
-        ("for i in \"a\"..\"b\" { i }", 1, "`..` needs two ints"),
+        ("for i in \"a\"..\"b\" { i }", 1, "`..` needs two ints, got str \"a\" on the left: `int(s)` makes an int of text"),
     ];
     for (src, line, msg) in cases {
         assert_eq!(fails(src), (*line, msg.to_string()), "{}", src);
@@ -190,7 +190,7 @@ fn a_range_of_the_program_s_own_is_called() {
 #[test]
 fn parallel_with_one_function_just_calls_it() {
     assert_eq!(gives("parallel(() => 1)"), "[1]");
-    assert_eq!(fails("parallel(() => 1 / 0)").1, "division by zero");
+    assert_eq!(fails("parallel(() => 1 / 0)").1, "division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first");
 }
 
 #[test]
@@ -220,7 +220,7 @@ fn used_files_run_once_and_tell_their_own_errors() {
     let Ok(v) = load("let ran = 0\nuse once.qwe\nuse once.qwe\nuse \"once.qwe\"\nran") else { panic!("did not load") };
     assert_eq!(v.repr(), "1");
     let Err(e) = load("use bad.qwe\n") else { panic!("loaded") };
-    assert_eq!((e.line, e.msg.as_str()), (2, "division by zero"));
+    assert_eq!((e.line, e.msg.as_str()), (2, "division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first"));
     assert!(e.file.as_deref().is_some_and(|f| f.ends_with("bad.qwe")), "{:?}", e.file);
     std::fs::remove_dir_all(&d).unwrap();
 }
@@ -302,7 +302,7 @@ fn a_view_s_match_tries_its_guards_in_order() {
     let v = "view P(a) = match a {\n  n if n > 1 => <b/>\n  1 => <i/>\n}";
     assert_eq!(page(v, "<P a={2}/>"), "<b></b>");
     assert_eq!(page(v, "<P a={1}/>"), "<i></i>");
-    assert_eq!(fails(&format!("{}\n<P a={{0}}/>", v)).1, "no `match` arm matches 0");
+    assert_eq!(fails(&format!("{}\n<P a={{0}}/>", v)).1, "no `match` arm matches 0: add `_ => …` for the rest");
 }
 
 #[test]

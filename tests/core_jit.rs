@@ -116,7 +116,7 @@ fn code_after_a_return_is_not_run() {
 #[test]
 fn a_value_no_one_uses_is_still_worked_out() {
     compiles("fn f(x) {\n    x + 1\n    x\n}\nfn g(x) {\n    f(x)\n    x % 2\n    x\n}", &[("f(1)", "1"), ("g(2)", "2")]);
-    assert_eq!(run("fn f(x) {\n    x % 0\n    x\n}", &["f(1)"]), ["ERROR 2: division by zero"]);
+    assert_eq!(run("fn f(x) {\n    x % 0\n    x\n}", &["f(1)"]), ["ERROR 2: division by zero: `1 % 0`: an int `%` by 0 is an error, so test `d != 0` first"]);
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn what_compiled_code_does_not_do_is_interpreted() {
 #[test]
 fn a_parameter_called_as_a_function() {
     let got = run("fn f(g) = g(1)", &["f(2)"]);
-    assert_eq!(got, ["ERROR 1: cannot call int: it is not a function"]);
+    assert_eq!(got, ["ERROR 1: cannot call `g`: it is int 2, not a function"]);
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn conditions_must_be_bools_to_compile() {
 fn loops_over_ranges_of_other_kinds() {
     compiles("fn f(a, b) {\n    let t = 0\n    for i in range(a, b) {\n        t += i\n    }\n    t\n}", &[("f(1, 4)", "6")]);
     let got = run("fn f(a) {\n    let t = 0\n    for i in a..3 {\n        t += i\n    }\n    t\n}\nfn g(b) {\n    let t = 0\n    for i in 0..b {\n        t += i\n    }\n    t\n}", &["f(1.5)", "g(1.5)"]);
-    assert_eq!(got, ["ERROR 3: `..` needs two ints", "ERROR 10: `..` needs two ints"]);
+    assert_eq!(got, ["ERROR 3: `..` needs two ints, got float 1.5 on the left: `floor(x)` makes an int", "ERROR 10: `..` needs two ints, got float 1.5 on the right: `floor(x)` makes an int"]);
 }
 
 #[test]

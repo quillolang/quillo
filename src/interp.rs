@@ -116,6 +116,14 @@ pub(crate) fn changes_as_called(name: &str, args: &[Value]) -> bool {
     }
 }
 
+/// Whether a call of the builtin `name` with fewer arguments than its signature needs is refused
+/// as it runs (`Interp::builtin_too_few`): not one that changes something, which would have run
+/// first, nor `about` and `ask`, whose last argument a tool's call may leave out (FEEDBACK108.md,
+/// Q-1641; branch feedback107-109). The browser holds to the same (client.rs `most_js`).
+pub(crate) fn arity_refusable(name: &str) -> bool {
+    !CHANGES.contains(&name) && !matches!(name, "about" | "ask")
+}
+
 /// A run-time error, told the file it happened in (as the program was
 /// given it: relative to the folder it runs in, when it is inside it)
 /// unless it knows already.
@@ -138,7 +146,49 @@ fn refused_an_error(msg: &str) -> bool {
 /// What an error given to a builtin was: `it failed before: read_file: cannot read x.json`.
 fn earlier((inner, at): &(Arc<crate::value::Inner>, Place)) -> String {
     let text = crate::value::told(|| inner.display());
-    format!("it failed before this call, {}", at.before(&text))
+    format!("it failed before this call, {}", place_before(*at, &text))
+}
+
+/// Where an error value was made, as a message says it: `main.qwe:3`, or the file's name alone
+/// where its path is not under the folder Quillo runs in, never a server's absolute path
+/// (FEEDBACK108.md, Q-1634 and Q-1638; branch feedback107-109).
+#[cold]
+pub(crate) fn place_said(at: Place) -> String {
+    // A line of no file (a source given as text, not a file) says nothing the message's own line
+    // does not, and the browser, which knows no place, says the same.
+    let (Some(file), line) = at.file_line() else { return String::new() };
+    let shown = in_program(Path::new(&*file));
+    match line {
+        0 => shown,
+        l => format!("{}:{}", shown, l),
+    }
+}
+
+/// The program's folder, as the first interpreter of this process was given it: what a message's
+/// file is said relative to, whatever folder Quillo was started in (`place_said`; slice G's review).
+static PROGRAM_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// `file` relative to the program's folder, `lib/m.qwe`, or its name alone outside it: never a
+/// server's path, with or without its first `/` (FEEDBACK108.md, slice G's review; branch
+/// feedback107-109).
+#[cold]
+fn in_program(file: &Path) -> String {
+    let name = || file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let Some(base) = PROGRAM_DIR.get() else { return name() };
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let inside = file.strip_prefix(base).ok().map(Path::to_path_buf).or_else(|| real(file).strip_prefix(real(base)).ok().map(Path::to_path_buf));
+    match inside {
+        Some(r) if !r.as_os_str().is_empty() && r.is_relative() => r.display().to_string(),
+        _ => name(),
+    }
+}
+
+/// `text`, after where it was made (`Place::before`, said as `place_said` says it).
+fn place_before(at: Place, text: &str) -> String {
+    match place_said(at).as_str() {
+        "" => text.to_string(),
+        p => format!("{}: {}", p, text),
+    }
 }
 
 impl Interp {
@@ -2796,7 +2846,10 @@ fn const_value(e: &Expr) -> Option<Value> {
 }
 
 /// An int's text, as `str` and a map's key have it, written into `buf` with nothing made
-/// (FEEDBACK55.md, string speed; branch feedback55).
+/// (FEEDBACK55.md, string speed; branch feedback55). Written into its callers in any unit
+/// (`#[inline]`): where this file's code moved, a histogram's count took 15 instructions more
+/// (FEEDBACK108.md, slice G's speed review; branch feedback107-109).
+#[inline]
 pub(crate) fn int_text(i: i64, buf: &mut [u8; 20]) -> &str {
     let mut n = i.unsigned_abs();
     let mut at = buf.len();
@@ -2877,7 +2930,7 @@ fn type_named(obj: &Expr, recv: &Value) -> bool {
 /// outside the folder it runs in by its name alone (FEEDBACK108.md, Q-1633; branch
 /// feedback107-109).
 #[cold]
-fn sig_shown(def: &FnDef) -> String {
+fn sig_shown(def: &FnDef, base: &Path) -> String {
     let ps: Vec<String> = def
         .params
         .iter()
@@ -2892,20 +2945,66 @@ fn sig_shown(def: &FnDef) -> String {
             t
         })
         .collect();
-    let name = if def.name.starts_with('<') { String::new() } else { def.name.clone() };
-    let at = match (&def.file, def.line) {
+    // A lambda's place is in its name already (`fn_said`; FEEDBACK108.md, Q-1638; branch
+    // feedback107-109).
+    if def.name.starts_with('<') {
+        return format!(": ({})", ps.join(", "));
+    }
+    // Where only a file says it, as before.
+    let at = fn_place(def, base).filter(|_| def.file.is_some()).map_or(String::new(), |at| format!(", {}", at));
+    format!(": {}({}){}", def.name, ps.join(", "), at)
+}
+
+/// Where a function is written, `lib/m.qwe:15`: relative to the program's folder (`base`), or the
+/// file's name alone outside it, never a server's path, whatever folder Quillo was started in
+/// (FEEDBACK108.md, Q-1633 and Q-1638; branch feedback107-109). Only where a message is made.
+#[cold]
+#[inline(never)]
+fn fn_place(def: &FnDef, base: &Path) -> Option<String> {
+    match (&def.file, def.line) {
         (Some(f), l) if l > 0 => {
-            let shown = crate::error::shown_path(f);
-            let shown = if std::path::Path::new(&shown).is_absolute() || shown.starts_with("..") {
-                std::path::Path::new(&**f).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
-            } else {
-                shown
+            let file = Path::new(&**f);
+            let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            let inside = file.strip_prefix(base).ok().map(Path::to_path_buf).or_else(|| real(file).strip_prefix(real(base)).ok().map(Path::to_path_buf));
+            let shown = match inside {
+                Some(r) if !r.as_os_str().is_empty() && r.is_relative() => r.display().to_string(),
+                _ => file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
             };
-            if shown.is_empty() { String::new() } else { format!(", {}:{}", shown, l) }
+            if shown.is_empty() { None } else { Some(format!("{}:{}", shown, l)) }
         }
-        _ => String::new(),
-    };
-    format!(": {}({}){}", name, ps.join(", "), at)
+        (None, l) if l > 0 => Some(format!("line {}", l)),
+        _ => None,
+    }
+}
+
+/// A function as a message names it: `` `total` ``, or a lambda, whose name `<fn>` reads like a
+/// fault of Quillo's, by where it was made, `the function made at main.qwe:2` (FEEDBACK108.md,
+/// Q-1638; branch feedback107-109). Only where a message is made.
+#[cold]
+#[inline(never)]
+pub(crate) fn fn_said(def: &FnDef, base: &Path) -> String {
+    if !def.name.starts_with('<') {
+        return format!("`{}`", def.name);
+    }
+    match fn_place(def, base) {
+        Some(at) => format!("the function made at {}", at),
+        None => "a function".to_string(),
+    }
+}
+
+/// `fn_said`, with the name a lambda is held by where it was made, `h.go` or `f`, when it is held
+/// by one: `` `h.go` (the function made at main.qwe:2) `` (Q-1638).
+#[cold]
+#[inline(never)]
+fn closure_said(c: &Closure, base: &Path) -> String {
+    let said = fn_said(&c.def, base);
+    if !c.def.name.starts_with('<') {
+        return said;
+    }
+    match held_as(&c.env, &|v| matches!(v, Value::Func(f) if Arc::ptr_eq(&f.def, &c.def))) {
+        Some(n) => format!("`{}` ({})", n, said),
+        None => said,
+    }
 }
 
 /// A `let` or `for` pattern that does not match its value: the pattern as written, the value,
@@ -2953,6 +3052,261 @@ fn verb(op: BinOp) -> &'static str {
     }
 }
 
+/// What an error value given to an operator, an index or a call was: where it was made and its
+/// text, as a builtin given one says it (`earlier`), or None for any other value (FEEDBACK108.md,
+/// Q-1634; branch feedback107-109).
+#[cold]
+pub(crate) fn failed_before(v: &Value) -> Option<String> {
+    let Value::Err(inner, _, at) = v else { return None };
+    let text = crate::value::told(|| inner.display());
+    Some(place_before(*at, &text))
+}
+
+/// The way out, said after an error value's text (Q-1634).
+pub(crate) const PASS_ON: &str = " (pass it on with `?`, or give a value with `??`)";
+
+/// What null in arithmetic comes from, and the fix (FEEDBACK108.md, Q-1636; branch
+/// feedback107-109).
+const NIL_IN_ARITHMETIC: &str = ": a missing map key, a field of null and `xs[i]` past the end are null; give a default with `x ?? 0`";
+
+/// Said of NaN where it is ordered (FEEDBACK108.md, Q-1635; branch feedback107-109).
+pub(crate) const NAN_NO_ORDER: &str = "NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN";
+
+pub(crate) fn is_nan(v: &Value) -> bool {
+    matches!(v, Value::Float(f) if f.is_nan())
+}
+
+/// A value as a message names it: NaN by that name, any other cut as `short` cuts it (Q-1635).
+pub(crate) fn said_value(v: &Value) -> String {
+    if is_nan(v) {
+        "NaN".to_string()
+    } else {
+        short(v)
+    }
+}
+
+/// The error `a op b` gives where the two cannot go together, built once it failed: an error
+/// value's own text and where it was made (Q-1634), what null comes from (Q-1636), NaN named
+/// (Q-1635), booleans' lack of order and `..`'s operands (Q-1643), a decimal with a float
+/// (FEEDBACK108.md; branch feedback107-109). Out of `binop`'s way, which pays nothing for it.
+#[cold]
+#[inline(never)]
+fn op_failed(op: BinOp, a: &Value, b: &Value, line: u32) -> Ctrl {
+    let errs = match (failed_before(a), failed_before(b)) {
+        (Some(t), _) => Some(format!(": the left side failed before this, {}{}", t, PASS_ON)),
+        (None, Some(t)) => Some(format!(": the right side failed before this, {}{}", t, PASS_ON)),
+        _ => None,
+    };
+    let msg = match op {
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if errs.is_none() && (is_nan(a) || is_nan(b)) {
+                format!("cannot compare {} with {}: {}", said_value(a), said_value(b), NAN_NO_ORDER)
+            } else {
+                let hint = match (&errs, a, b) {
+                    (Some(t), ..) => t.clone(),
+                    (None, Value::Bool(_), Value::Bool(_)) => ": booleans have no order".to_string(),
+                    _ => compare_hint(a, b).to_string(),
+                };
+                format!("cannot compare {} with {}{}", a.type_name(), b.type_name(), hint)
+            }
+        }
+        BinOp::Range => {
+            let (side, v) = if matches!(a, Value::Int(_)) { ("right", b) } else { ("left", a) };
+            if let Some(t) = failed_before(v) {
+                format!("`..` needs two ints, got an error on the {}: it failed before this, {}{}", side, t, PASS_ON)
+            } else {
+                let kind = match v {
+                    Value::Nil => "null".to_string(),
+                    other => format!("{} {}", other.type_name(), said_value(other)),
+                };
+                let fix = match v {
+                    Value::Float(_) | Value::Dec(_) => ": `floor(x)` makes an int",
+                    Value::Str(_) => ": `int(s)` makes an int of text",
+                    Value::Nil => NIL_IN_ARITHMETIC,
+                    _ => "",
+                };
+                format!("`..` needs two ints, got {} on the {}{}", kind, side, fix)
+            }
+        }
+        _ => {
+            let hint = match &errs {
+                Some(t) => t.clone(),
+                None if matches!(a, Value::Nil) || matches!(b, Value::Nil) => NIL_IN_ARITHMETIC.to_string(),
+                None => dec_hint(a, b).to_string(),
+            };
+            format!("cannot {} {} and {}{}", verb(op), a.type_name(), b.type_name(), hint)
+        }
+    };
+    Ctrl::Error(Box::new(QuilloError::new(msg, line)))
+}
+
+/// An int operator's overflow, said with the numbers once it is known (FEEDBACK108.md, Q-1637;
+/// branch feedback107-109): `integer overflow: 9223372036854775807 + 1 is past the largest int`.
+#[cold]
+#[inline(never)]
+pub(crate) fn int_overflow(op: BinOp, x: i64, y: i64, line: u32) -> Ctrl {
+    let (sym, r) = match op {
+        BinOp::Add => ("+", x as i128 + y as i128),
+        BinOp::Sub => ("-", x as i128 - y as i128),
+        BinOp::Mul => ("*", x as i128 * y as i128),
+        BinOp::Div => ("/", x as i128 / y as i128),
+        _ => ("%", 0),
+    };
+    let end = if r < 0 { "smallest" } else { "largest" };
+    let y = if y < 0 { format!("({})", y) } else { y.to_string() };
+    Ctrl::Error(Box::new(QuilloError::new(
+        format!("integer overflow: {} {} {} is past the {} int; use a float (`float(a) {} b`) or a dec", x, sym, y, end, sym),
+        line,
+    )))
+}
+
+/// `-x` of the smallest int, which has no positive (Q-1637); the interpreter's and the compiled
+/// code's words (jitloop.rs `plain_failed`).
+pub(crate) const NEG_OVERFLOW: &str = "integer overflow: -(-9223372036854775808) is past the largest int; use a float (`-float(x)`) or a dec";
+
+/// An int `/` or `%` by 0, said with the numbers (FEEDBACK108.md, Q-1637; branch feedback107-109).
+#[cold]
+#[inline(never)]
+pub(crate) fn int_div_zero(op: BinOp, x: &dyn std::fmt::Display, line: u32) -> Ctrl {
+    let sym = if op == BinOp::Div { "/" } else { "%" };
+    Ctrl::Error(Box::new(QuilloError::new(
+        format!("division by zero: `{} {} 0`: an int `{}` by 0 is an error, so test `d != 0` first", x, sym, sym),
+        line,
+    )))
+}
+
+/// The name a value is held by where `env` reads it, found by what it is (`same`): a variable, or
+/// a map's key one level in, `h.go`. Only once something failed: a message's name for what the
+/// program calls it, at no cost to a run that does not fail (FEEDBACK108.md, Q-1638; FEEDBACK89.md,
+/// Q-1390; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn held_as(env: &Env, same: &dyn Fn(&Value) -> bool) -> Option<String> {
+    let mut cur = Some(env);
+    let mut scopes = 0;
+    while let Some(e) = cur {
+        let vars = crate::value::scope_vars(e);
+        if let Some((n, _)) = vars.iter().find(|(n, v)| !n.starts_with('_') && same(v)) {
+            return Some(n.clone());
+        }
+        for (n, v) in vars.iter().filter(|(n, _)| !n.starts_with('_')) {
+            if let Value::Map(m) = v {
+                if m.len() <= 64 {
+                    if let Some((k, _)) = m.iter().find(|(_, x)| same(x)) {
+                        return Some(format!("{}.{}", n, k));
+                    }
+                }
+            }
+        }
+        scopes += 1;
+        if scopes > 64 {
+            return None;
+        }
+        cur = crate::value::scope_parent(e);
+    }
+    None
+}
+
+/// `u.email` or `a.query(...)` where `u` is an error value: what the error was, where it was made,
+/// and the way out, not "error has no field" (FEEDBACK89.md, Q-1390; FEEDBACK108.md; branch
+/// feedback107-109). `held` names the variable read, when it is one.
+#[cold]
+#[inline(never)]
+fn error_read(held: Option<&str>, v: &Value, name: &str, method: bool) -> String {
+    let who = held.map_or("this value".to_string(), |n| format!("`{}`", n));
+    let what = if method { format!("no method `{}`", said_name(name)) } else { format!("no field `{}`", said_name(name)) };
+    let Value::Err(inner, _, at) = v else { return format!("{} has {}", who, what) };
+    let text = crate::value::told(|| inner.display());
+    let made = place_said(*at);
+    let made = if made.is_empty() { String::new() } else { format!("made at {}; ", made) };
+    format!("{} is an error, not a row, so it has {}: {} ({}take it with `?` or `??`)", who, what, text, made)
+}
+
+/// The name an error value is held by, for `error_read`.
+#[cold]
+#[inline(never)]
+fn error_held(env: &Env, v: &Value) -> Option<String> {
+    let Value::Err(inner, ..) = v else { return None };
+    held_as(env, &|x| matches!(x, Value::Err(i, ..) if Arc::ptr_eq(i, inner)))
+}
+
+/// `recv.name(...)` where nothing has that method: a near name (FEEDBACK108.md, Q-1642), and on an
+/// error value, the error (FEEDBACK89.md, Q-1390; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn no_method(obj: &Expr, recv: &Value, name: &str) -> String {
+    if matches!(recv, Value::Err(..)) {
+        let held = match obj {
+            Expr::Ident(n, _) => Some(n.as_str()),
+            _ => None,
+        };
+        return error_read(held, recv, name, true);
+    }
+    format!("{} has no method `{}`{}", recv.type_name(), said_name(name), crate::check::method_near(name))
+}
+
+/// `g(1)` where `g` is no function: the callee as written, when it is a name or a field, and the
+/// value with its kind; a null field is said to be a missing key, and an error value its own text
+/// (FEEDBACK108.md, Q-1639 and Q-1634; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn not_callable(callee: Option<&Expr>, v: &Value) -> String {
+    let written = callee.and_then(|e| match e {
+        Expr::Ident(..) | Expr::Field(..) => Some(crate::ast::written(e)).filter(|w| w.chars().count() <= 40),
+        _ => None,
+    });
+    let what = match v {
+        Value::Nil => "null".to_string(),
+        Value::Err(..) => "an error".to_string(),
+        other => format!("{} {}", other.type_name(), short(other)),
+    };
+    let tail = match (v, callee) {
+        (Value::Err(..), _) => format!(": it failed before this, {}{}", failed_before(v).unwrap_or_default(), PASS_ON),
+        (Value::Nil, Some(Expr::Field(..))) => " (a missing map key is null)".to_string(),
+        _ => String::new(),
+    };
+    match written {
+        Some(w) => format!("cannot call `{}`: it is {}, not a function{}", w, what, tail),
+        None => format!("cannot call {}: it is not a function{}", what, tail),
+    }
+}
+
+/// A `match` that no arm takes: its value, and the way to take the rest (FEEDBACK108.md, Q-1643;
+/// branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn no_arm(v: &Value) -> String {
+    match failed_before(v) {
+        Some(t) => format!("no `match` arm matches an error ({}): add `_ => …` for the rest", t),
+        None => format!("no `match` arm matches {}: add `_ => …` for the rest", short(v)),
+    }
+}
+
+/// `-x` of what is no number: an error value with its text and where it was made (FEEDBACK108.md,
+/// Q-1634; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn cannot_negate(v: &Value) -> String {
+    match failed_before(v) {
+        Some(t) => format!("cannot negate error: it failed before this, {}{}", t, PASS_ON),
+        None if matches!(v, Value::Nil) => format!("cannot negate null{}", NIL_IN_ARITHMETIC),
+        None => format!("cannot negate {}", v.type_name()),
+    }
+}
+
+/// `o[i]` that cannot be: an error value on either side with its text and where it was made
+/// (FEEDBACK108.md, Q-1634; branch feedback107-109).
+#[cold]
+#[inline(never)]
+pub(crate) fn cannot_index(o: &Value, i: &Value) -> String {
+    let head = format!("cannot index {} with {}", o.type_name(), i.type_name());
+    match (failed_before(o), failed_before(i)) {
+        (Some(t), _) => format!("{}: the value indexed failed before this, {}{}", head, t, PASS_ON),
+        (None, Some(t)) => format!("{}: the index failed before this, {}{}", head, t, PASS_ON),
+        _ => head,
+    }
+}
+
 /// Said after "expects a number, got dec" from what works on floats.
 pub const FLOAT_ONLY: &str = " (this works on floats: convert a dec with float(x))";
 
@@ -2985,7 +3339,7 @@ fn dec_op(op: BinOp, a: &Value, b: &Value, line: u32) -> Result<Value, Ctrl> {
         (Value::Dec(x), Value::Dec(y)) => (*x, *y),
         (Value::Dec(x), Value::Int(y)) => (*x, Dec::from_i64(*y)),
         (Value::Int(x), Value::Dec(y)) => (Dec::from_i64(*x), *y),
-        _ => return fail(line, format!("cannot {} {} and {}{}", verb(op), a.type_name(), b.type_name(), dec_hint(a, b))),
+        _ => return Err(op_failed(op, a, b, line)),
     };
     let r = match op {
         BinOp::Add => x.add(y),
@@ -2994,7 +3348,42 @@ fn dec_op(op: BinOp, a: &Value, b: &Value, line: u32) -> Result<Value, Ctrl> {
         BinOp::Div => x.div(y),
         _ => x.rem(y),
     };
-    r.map(Value::Dec).map_err(|e| Ctrl::Error(Box::new(QuilloError::new(e.message(), line))))
+    r.map(Value::Dec).map_err(|e| dec_failed(op, a, b, e, line))
+}
+
+/// A decimal operation's overflow or division by zero, said with its numbers (FEEDBACK108.md,
+/// Q-1637; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn dec_failed(op: BinOp, a: &Value, b: &Value, e: crate::decimal::DecError, line: u32) -> Ctrl {
+    let sym = crate::check::binop_sym(op);
+    let msg = match e {
+        crate::decimal::DecError::Overflow => {
+            format!("decimal overflow: {} {} {} is past the largest dec, 79228162514264337593543950335; a float holds numbers this large", short(a), sym, short(b))
+        }
+        crate::decimal::DecError::DivByZero => format!("division by zero: `{} {} 0`: a dec `{}` by 0 is an error, so test `d != 0` first", short(a), sym, sym),
+    };
+    Ctrl::Error(Box::new(QuilloError::new(msg, line)))
+}
+
+/// `a..b` of more ints than a range holds (FEEDBACK108.md, Q-1643; branch feedback107-109).
+#[cold]
+#[inline(never)]
+pub(crate) fn range_too_large(written: &str, count: i128) -> String {
+    format!("range is too large: `{}` would hold {} ints, and a range holds at most 10,000,000; `for i in a..b` loops without making the list", written, grouped(count))
+}
+
+/// A count with commas, `20,000,000`.
+pub(crate) fn grouped(n: i128) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{}", out) } else { out }
 }
 
 /// Two ints, for the operators where nothing can go otherwise: None for all else, which
@@ -3097,7 +3486,6 @@ fn map_plus(x: Arc<Map>, y: &Map, line: u32) -> Result<Value, Ctrl> {
 
 pub fn binop(op: BinOp, a: Value, b: Value, line: u32) -> Result<Value, Ctrl> {
     use Value::*;
-    let overflow = || Ctrl::Error(Box::new(QuilloError::new("integer overflow", line)));
     // Two money values add up, and subtract (FEEDBACK50.md, Q-620; branch feedback50-fixes).
     if matches!((op, &a, &b), (BinOp::Add | BinOp::Sub, Map(_), Map(_))) {
         if let Some(r) = crate::money::op(&a, &b, op == BinOp::Sub, line) {
@@ -3111,7 +3499,8 @@ pub fn binop(op: BinOp, a: Value, b: Value, line: u32) -> Result<Value, Ctrl> {
     // review: a `?` on the check here took a slot of the stack, and an instruction a call).
     match op {
         BinOp::Add => match (a, b) {
-            (Int(x), Int(y)) => x.checked_add(y).map(Int).ok_or_else(overflow),
+            // Its numbers said once it overflows (FEEDBACK108.md, Q-1637; branch feedback107-109).
+            (Int(x), Int(y)) => x.checked_add(y).map(Int).ok_or_else(|| int_overflow(BinOp::Add, x, y, line)),
             (Str(x), Str(y)) if x.len() + y.len() >= crate::httpd::LARGE => large_plus(Str(x), Str(y), line),
             (Str(x), Str(y)) => {
                 let mut s = String::with_capacity(x.len() + y.len());
@@ -3164,14 +3553,16 @@ pub fn binop(op: BinOp, a: Value, b: Value, line: u32) -> Result<Value, Ctrl> {
             (x, y) => match (x.as_f64(), y.as_f64()) {
                 (Some(p), Some(q)) => Ok(Float(p + q)),
                 _ if matches!(x, Css(_)) || matches!(y, Css(_)) => css_plus(x, y, line),
-                _ => fail(line, format!("cannot add {} and {}", x.type_name(), y.type_name())),
+                // What failed before, null's cause (FEEDBACK108.md, Q-1634 and Q-1636; branch
+                // feedback107-109).
+                _ => std::result::Result::Err(op_failed(op, &x, &y, line)),
             },
         },
         BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
             if let (Int(x), Int(y)) = (&a, &b) {
                 let (x, y) = (*x, *y);
                 if y == 0 && matches!(op, BinOp::Div | BinOp::Mod) {
-                    return fail(line, "division by zero");
+                    return std::result::Result::Err(int_div_zero(op, &x, line));
                 }
                 // `/` divides exactly, as in JavaScript: 6 / 2 is 3, 7 / 2 is 3.5.
                 // (The browser cannot tell 2 from 2.0, so this is also the
@@ -3188,12 +3579,11 @@ pub fn binop(op: BinOp, a: Value, b: Value, line: u32) -> Result<Value, Ctrl> {
                     // branch feedback20-fixes).
                     _ => Some(x.wrapping_rem(y)),
                 };
-                return r.map(Int).ok_or_else(overflow);
+                return r.map(Int).ok_or_else(|| int_overflow(op, x, y, line));
             }
             if matches!(a, Dec(_)) || matches!(b, Dec(_)) {
                 return dec_op(op, &a, &b, line);
             }
-            let verb = verb(op);
             match (a.as_f64(), b.as_f64()) {
                 (Some(x), Some(y)) => Ok(Float(match op {
                     BinOp::Sub => x - y,
@@ -3201,14 +3591,14 @@ pub fn binop(op: BinOp, a: Value, b: Value, line: u32) -> Result<Value, Ctrl> {
                     BinOp::Div => x / y,
                     _ => x % y,
                 })),
-                _ => fail(line, format!("cannot {} {} and {}", verb, a.type_name(), b.type_name())),
+                _ => std::result::Result::Err(op_failed(op, &a, &b, line)),
             }
         }
         BinOp::Eq => Ok(Bool(equal(&a, &b))),
         BinOp::Ne => Ok(Bool(!equal(&a, &b))),
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let Some(ord) = compare(&a, &b) else {
-                return fail(line, format!("cannot compare {} with {}{}", a.type_name(), b.type_name(), compare_hint(&a, &b)));
+                return std::result::Result::Err(op_failed(op, &a, &b, line));
             };
             Ok(Bool(match op {
                 BinOp::Lt => ord.is_lt(),
@@ -3220,8 +3610,8 @@ pub fn binop(op: BinOp, a: Value, b: Value, line: u32) -> Result<Value, Ctrl> {
         BinOp::Range => match (a, b) {
             (Int(x), Int(y)) if y.saturating_sub(x) > (crate::httpd::LARGE / std::mem::size_of::<Value>()) as i64 && y.saturating_sub(x) <= 10_000_000 => large_range(x, y, line),
             (Int(x), Int(y)) if y.saturating_sub(x) <= 10_000_000 => Ok(Value::list((x..y).map(Int).collect())),
-            (Int(_), Int(_)) => fail(line, "range is too large"),
-            _ => fail(line, "`..` needs two ints"),
+            (Int(x), Int(y)) => fail(line, range_too_large(&format!("{}..{}", x, y), y as i128 - x as i128)),
+            (a, b) => std::result::Result::Err(op_failed(op, &a, &b, line)),
         },
         BinOp::And | BinOp::Or => unreachable!("handled in eval"),
     }
@@ -3318,6 +3708,9 @@ impl Interp {
     /// A new interpreter using an existing lock, for reloading a program
     /// while other threads keep serving. The caller must hold the lock.
     pub fn with_shared(base_dir: impl Into<PathBuf>, shared: Arc<Shared>) -> Self {
+        let base_dir = base_dir.into();
+        // What messages name files relative to (`place_said`; slice G's review).
+        PROGRAM_DIR.get_or_init(|| base_dir.clone());
         let globals = Scope::root();
         crate::builtins::install(&globals);
         let db_default_ptr = match lookup(&globals, Sym::new("db")) {
@@ -3327,7 +3720,7 @@ impl Interp {
         Interp {
             globals,
             routes: Arc::new(Vec::new()),
-            base_dir: Arc::from(base_dir.into().as_path()),
+            base_dir: Arc::from(base_dir.as_path()),
             src_dir: Arc::from(Path::new("")),
             loaded: Arc::new(HashSet::new()),
             rust_whole: Arc::new(HashSet::new()),
@@ -5599,7 +5992,14 @@ impl Interp {
         };
         let count = crate::builtins::range_count(a, b, step);
         if count > 10_000_000 {
-            return Some(fail(range_line, "range is too large"));
+            // Its numbers (FEEDBACK108.md, Q-1643; branch feedback107-109).
+            let written = match range_args.map(|r| r.len()) {
+                Some(3) => format!("range({}, {}, {})", a, b, step),
+                Some(2) => format!("range({}, {})", a, b),
+                Some(_) => format!("range({})", b),
+                None => format!("{}..{}", a, b),
+            };
+            return Some(fail(range_line, range_too_large(&written, count as i128)));
         }
         // O(1) arithmetic series sum for `range(...) | sum()`.
         if steps.is_empty() {
@@ -5934,12 +6334,12 @@ impl Interp {
         match op {
             UnOp::Not => Ok(Value::Bool(!v.truthy())),
             UnOp::Neg => match v {
-                Value::Int(n) => {
-                    n.checked_neg().map(Value::Int).ok_or_else(|| Ctrl::Error(Box::new(QuilloError::new("integer overflow", line))))
-                }
+                // Said with its number, and an error value given with its text (FEEDBACK108.md,
+                // Q-1637 and Q-1634; branch feedback107-109).
+                Value::Int(n) => n.checked_neg().map(Value::Int).ok_or_else(|| Ctrl::Error(Box::new(QuilloError::new(NEG_OVERFLOW, line)))),
                 Value::Float(f) => Ok(Value::Float(-f)),
                 Value::Dec(d) => Ok(Value::Dec(d.neg())),
-                o => fail(line, format!("cannot negate {}", o.type_name())),
+                o => fail(line, cannot_negate(&o)),
             },
             // A component's `style` the parser marked: trusted CSS (FEEDBACK79.md, Q-1250, the
             // user's decision; branch feedback72-81). The program's wherever it runs: markup, and
@@ -6295,10 +6695,16 @@ impl Interp {
             (Value::Map(m), Value::Str(k) | Value::Css(k)) => Ok(m.get(&**k).cloned().unwrap_or(Value::Nil)),
             // Keys are text: a number is the key it is written as, as for
             // `set` and `get`.
-            (Value::Map(m), Value::Int(n)) => Ok(m.get(n.to_string().as_str()).cloned().unwrap_or(Value::Nil)),
+            // Its digits written on the stack, nothing made (FEEDBACK108.md, slice G's speed
+            // review: through `to_string` an int key's read took 19 instructions more once this
+            // file's code moved; branch feedback107-109).
+            (Value::Map(m), Value::Int(n)) => {
+                let mut digits = [0u8; 20];
+                Ok(m.get(int_text(*n, &mut digits)).cloned().unwrap_or(Value::Nil))
+            }
             (Value::Str(s) | Value::Css(s), Value::Int(n)) => Ok(self.char_at(s, *n)),
             (Value::Nil, _) => Ok(Value::Nil),
-            _ => fail(line, format!("cannot index {} with {}", o.type_name(), i.type_name())),
+            _ => fail(line, cannot_index(&o, &i)),
         }
     }
 
@@ -6330,7 +6736,7 @@ impl Interp {
             Scope::done(scope);
             return r;
         }
-        fail(line, format!("no `match` arm matches {}", short(&v)))
+        fail(line, no_arm(&v))
     }
 
     #[inline(never)]
@@ -6730,7 +7136,9 @@ impl Interp {
                         argv.push(recv);
                         f
                     }
-                    None => return fail(line, format!("{} has no method `{}`", recv.type_name(), said_name(name))),
+                    // A near name (FEEDBACK108.md, Q-1642), and an error value's own text
+                    // (FEEDBACK89.md, Q-1390; branch feedback107-109).
+                    None => return fail(line, no_method(obj, &recv, name)),
                 },
             }
         } else {
@@ -6827,10 +7235,16 @@ impl Interp {
             }
         }
         self.db_on = db_on;
-        if let Value::Func(c) = &f {
-            if c.def.component {
-                return fail(line, component_called(&c.def.name));
+        match &f {
+            Value::Func(c) => {
+                if c.def.component {
+                    return fail(line, component_called(&c.def.name));
+                }
             }
+            Value::Builtin(..) => {}
+            // What is no function, named as the call writes it, with its value (FEEDBACK108.md,
+            // Q-1639; branch feedback107-109).
+            other => return fail(line, not_callable(Some(callee), other)),
         }
         if let (Some(p), true) = (piped, args.is_empty()) {
             self.exact_div = Some(p);
@@ -6957,6 +7371,11 @@ impl Interp {
         if matches!(name, "error" | "message") && !matches!(v, Value::Err(..)) {
             return Ok(Value::Nil);
         }
+        // An error value read as a row: its own text, and where it was made (FEEDBACK89.md, Q-1390;
+        // FEEDBACK108.md; branch feedback107-109).
+        if matches!(v, Value::Err(..)) {
+            return fail(line, error_read(error_held(env, &v).as_deref(), &v, name, false));
+        }
         let hint = if name == "length" && matches!(v, Value::List(_) | Value::Str(_)) { ": `len(x)` is how many it holds" } else { "" };
         fail(line, format!("{} has no field `{}`{}", v.type_name(), said_name(name), hint))
     }
@@ -6986,11 +7405,16 @@ impl Interp {
         }
         match f {
             Value::Builtin(name, func) => {
-                let mut args = args;
+                let args = args;
                 // More than it takes: said, as `check` says it where it knows the function; the rest
                 // were dropped, and `xs.sort((a, b) => b - a)` sorted up (FEEDBACK55.md, Q-786;
                 // branch feedback55).
-                if args.len() > crate::builtins::most_args(name) {
+                // Fewer than it needs too, through a variable, which `check` cannot see (FEEDBACK108.md,
+                // Q-1641; branch feedback107-109): one compare for both.
+                if crate::builtins::args_refused(name, args.len()) {
+                    if args.len() <= crate::builtins::most_args(name) {
+                        return self.builtin_too_few(name, *func, args, line);
+                    }
                     // `ask` given choices and a default in a tool's call, where `quillo check`
                     // could not see it: told of `about`, and the call stops there, as at the
                     // page's `ask` (FEEDBACK56.md, the user's decision 2026-11-09; branch
@@ -7000,64 +7424,7 @@ impl Interp {
                     }
                     return fail(line, crate::check::too_many_args(name, args.len()));
                 }
-                // The quotient a pipe made of two ints, given by the pipe alone to `floor` or its
-                // kind: in ints (see `eval_pipe`). Set for this call alone, and taken by it.
-                if self.exact_div.is_some() {
-                    if let Some(r) = self.piped_rounder(name, &args) {
-                        return r;
-                    }
-                }
-                if self.allowed != ALL_EFFECTS {
-                    self.check_builtin_effect(name, &args, line)?;
-                }
-                // In a chain (a keyed `idempotent` run), what reaches past the program's own
-                // database marks the run, and its end is kept (FEEDBACK89.md, Q-1391; branch
-                // feedback86-89). In none, this one branch.
-                if self.chain.is_some() {
-                    crate::service::effect(self, name);
-                }
-                if self.writes_noted() && (CHANGES.contains(name) || changes_as_called(name, &args)) {
-                    self.no_writes(name, line)?;
-                }
-                // Another function of its `parallel` failed: not a write more (FEEDBACK55.md,
-                // Q-804; branch feedback55).
-                if self.stop.is_some() {
-                    self.stopped_here(line)?;
-                }
-                if self.in_run || !self.tracks.is_empty() {
-                    self.note_builtin(name);
-                }
-                // A tool's call that may ask its user: what changes something is noted, and
-                // nothing runs once it stopped to ask (FEEDBACK56.md, Part E; branch feedback56).
-                if self.asking.is_some() {
-                    crate::mcp::noted(self, name, line)?;
-                }
-                // Trusted CSS given to a builtin is the text it is, plain, to what the builtin reads,
-                // keeps or makes of it; `__css_value` sees it, and `push` and `set`, which hold it in
-                // a list or a map (FEEDBACK79.md, Q-1250, the user's decision; branch feedback72-81).
-                // The checks above take it by its name, or as a change.
-                if name.starts_with("native:") {
-                    plain_args(name, &mut args);
-                    return crate::native::call(self, name, args, line);
-                }
-                if self.fuel != u64::MAX {
-                    plain_args(name, &mut args);
-                    return self.script_builtin(name, *func, args, line);
-                }
-                // An error given to a builtin that cannot take one: what it was is said, as
-                // the builtin's own refusal names only its type (FEEDBACK27.md, Q-333; branch
-                // feedback27-35-fixes). Looked for with trusted CSS, made plain there (see above):
-                // the usual call has neither.
-                if !args.iter().any(|a| matches!(a, Value::Err(..) | Value::Css(_))) {
-                    // The usual call, given no error, takes the path it always took.
-                    return match func(self, args, line) {
-                        // All an error value is made by: `err` and the builtins that fail
-                        // (FEEDBACK21.md, Q-174; branch feedback20-fixes).
-                        Ok(Value::Err(e, own, Place::NONE)) => Ok(Value::Err(e, own, Place::new(self.cur_file.as_ref(), line))),
-                        r => r,
-                    };
-                }
-                self.call_given_odd(name, *func, args, line)
+                self.builtin_go(name, *func, args, line)
             }
             Value::Func(c) => {
                 // The pipe's quotient is no function's to take (see `eval_pipe`).
@@ -7069,7 +7436,7 @@ impl Interp {
             }
             other => {
                 self.exact_div = None;
-                fail(line, format!("cannot call {}: it is not a function", other.type_name()))
+                fail(line, not_callable(None, other))
             }
         }
     }
@@ -7283,6 +7650,85 @@ impl Interp {
                 Ok(Value::Err(Arc::new(Value::str(m).into()), own, at))
             }
             (_, r) => r,
+        }
+    }
+
+    /// A builtin's call once its arguments are counted: what `call` does with it, written into
+    /// `call` and into `builtin_too_few` (FEEDBACK108.md, Q-1641; branch feedback107-109).
+    #[inline(always)]
+    fn builtin_go(&mut self, name: &'static str, func: BuiltinFn, mut args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
+        // The quotient a pipe made of two ints, given by the pipe alone to `floor` or its
+        // kind: in ints (see `eval_pipe`). Set for this call alone, and taken by it.
+        if self.exact_div.is_some() {
+            if let Some(r) = self.piped_rounder(name, &args) {
+                return r;
+            }
+        }
+        if self.allowed != ALL_EFFECTS {
+            self.check_builtin_effect(name, &args, line)?;
+        }
+        // In a chain (a keyed `idempotent` run), what reaches past the program's own
+        // database marks the run, and its end is kept (FEEDBACK89.md, Q-1391; branch
+        // feedback86-89). In none, this one branch.
+        if self.chain.is_some() {
+            crate::service::effect(self, name);
+        }
+        if self.writes_noted() && (CHANGES.contains(&name) || changes_as_called(name, &args)) {
+            self.no_writes(name, line)?;
+        }
+        // Another function of its `parallel` failed: not a write more (FEEDBACK55.md,
+        // Q-804; branch feedback55).
+        if self.stop.is_some() {
+            self.stopped_here(line)?;
+        }
+        if self.in_run || !self.tracks.is_empty() {
+            self.note_builtin(name);
+        }
+        // A tool's call that may ask its user: what changes something is noted, and
+        // nothing runs once it stopped to ask (FEEDBACK56.md, Part E; branch feedback56).
+        if self.asking.is_some() {
+            crate::mcp::noted(self, name, line)?;
+        }
+        // Trusted CSS given to a builtin is the text it is, plain, to what the builtin reads,
+        // keeps or makes of it; `__css_value` sees it, and `push` and `set`, which hold it in
+        // a list or a map (FEEDBACK79.md, Q-1250, the user's decision; branch feedback72-81).
+        // The checks above take it by its name, or as a change.
+        if name.starts_with("native:") {
+            plain_args(name, &mut args);
+            return crate::native::call(self, name, args, line);
+        }
+        if self.fuel != u64::MAX {
+            plain_args(name, &mut args);
+            return self.script_builtin(name, func, args, line);
+        }
+        // An error given to a builtin that cannot take one: what it was is said, as
+        // the builtin's own refusal names only its type (FEEDBACK27.md, Q-333; branch
+        // feedback27-35-fixes). Looked for with trusted CSS, made plain there (see above):
+        // the usual call has neither.
+        if !args.iter().any(|a| matches!(a, Value::Err(..) | Value::Css(_))) {
+            // The usual call, given no error, takes the path it always took.
+            return match func(self, args, line) {
+                // All an error value is made by: `err` and the builtins that fail
+                // (FEEDBACK21.md, Q-174; branch feedback20-fixes).
+                Ok(Value::Err(e, own, Place::NONE)) => Ok(Value::Err(e, own, Place::new(self.cur_file.as_ref(), line))),
+                r => r,
+            };
+        }
+        self.call_given_odd(name, func, args, line)
+    }
+
+    /// A builtin given fewer arguments than it needs, which only a call through a value can be
+    /// (`check` refuses one written out): run as before, and its own error, if it gives one, is
+    /// what is said; one that ran on nothing, `len()` giving 0, is refused as a call with too many
+    /// is (FEEDBACK108.md, Q-1641; branch feedback107-109). One that changes something is never
+    /// counted (`builtins::arity_entry`), nor run on nothing here.
+    #[cold]
+    #[inline(never)]
+    fn builtin_too_few(&mut self, name: &'static str, func: BuiltinFn, args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
+        let n = args.len();
+        match self.builtin_go(name, func, args, line) {
+            Ok(v) if !matches!(v, Value::Err(..)) => fail(line, crate::check::too_few_args(name, n)),
+            r => r,
         }
     }
 
@@ -7501,8 +7947,8 @@ impl Interp {
                 return in_file(fail(
                     def.line,
                     format!(
-                        "`{}` declares errors as `! {}`, but returned err({})",
-                        def.name,
+                        "{} declares errors as `! {}`, but returned err({})",
+                        fn_said(&def, &self.base_dir),
                         ety.text(),
                         short(payload)
                     ),
@@ -7526,17 +7972,17 @@ impl Interp {
             return fail(
                 line,
                 format!(
-                    "`{}` takes {} argument{}, got {}{}",
-                    def.name,
+                    "{} takes {} argument{}, got {}{}",
+                    fn_said(def, &self.base_dir),
                     def.params.len(),
                     if def.params.len() == 1 { "" } else { "s" },
                     nargs,
-                    sig_shown(def)
+                    sig_shown(def, &self.base_dir)
                 ),
             );
         }
         if self.depth >= MAX_DEPTH {
-            return fail(line, format!("too much recursion (more than {} nested calls) in `{}`", MAX_DEPTH, def.name));
+            return fail(line, format!("too much recursion (more than {} nested calls) in {}", MAX_DEPTH, fn_said(def, &self.base_dir)));
         }
         // `with` narrows what the call may do; it cannot widen it.
         let saved = match &def.effects {
@@ -7576,7 +8022,9 @@ impl Interp {
             // feedback20-fixes).
             Err(Ctrl::Error(e)) => {
                 let caller = swapped.as_ref().map_or(&self.cur_file, |(c, _)| c);
-                Err(Ctrl::Error(Box::new(e.called(&def.name, caller.as_ref(), line))))
+                // A lambda by where it was made (FEEDBACK108.md, Q-1638; branch feedback107-109).
+                let e = if def.name.starts_with('<') { e.called(&fn_said(def, &self.base_dir), caller.as_ref(), line) } else { e.called(&def.name, caller.as_ref(), line) };
+                Err(Ctrl::Error(Box::new(e)))
             }
             r => r,
         };
@@ -7811,7 +8259,7 @@ impl Interp {
                 if let Err(why) = crate::record::fits(&self.types, ty, &r, false) {
                     return fail(
                         def.line,
-                        format!("`{}` must return {}, but returned {} {}{}", def.name, ty_text(ty), r.type_name(), short(&r), because(&why)),
+                        format!("{} must return {}, but returned {} {}{}", fn_said(def, &self.base_dir), ty_text(ty), r.type_name(), short(&r), because(&why)),
                     );
                 }
             }
@@ -7852,7 +8300,7 @@ impl Interp {
                 Some(v) => (v, true),
                 None => match &p.default {
                     Some(d) => (self.eval(d, &scope)?, false),
-                    None => return fail(line, format!("missing argument `{}` in call to `{}`{}", p.name, def.name, sig_shown(def))),
+                    None => return fail(line, format!("missing argument `{}` in call to {}{}", p.name, closure_said(c, &self.base_dir), sig_shown(def, &self.base_dir))),
                 },
             };
             if let (Some(ty), false) = (&p.ty, made && given) {
@@ -7860,9 +8308,9 @@ impl Interp {
                     return fail(
                         line,
                         format!(
-                            "argument `{}` of `{}` must be {}, got {} {}{}",
+                            "argument `{}` of {} must be {}, got {} {}{}",
                             p.name,
-                            def.name,
+                            closure_said(c, &self.base_dir),
                             ty_text(ty),
                             v.type_name(),
                             short(&v),
@@ -8191,7 +8639,7 @@ impl Interp {
                     Scope::done(scope);
                     return r;
                 }
-                fail(*line, format!("no `match` arm matches {}", short(&v)))
+                fail(*line, no_arm(&v))
             }
             Expr::Block(stmts) => match stmts.split_last() {
                 Some((end @ Stmt::Expr(last), rest)) => {

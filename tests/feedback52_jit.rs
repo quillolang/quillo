@@ -377,8 +377,8 @@ fn rem(a, b) {
         [
             "ERROR 3: too much recursion (more than 10000 nested calls) in `down`",
             "int 4611686018427387904",
-            "ERROR 9: integer overflow",
-            "ERROR 15: division by zero",
+            "ERROR 9: integer overflow: 4611686018427387905 * 2 is past the largest int; use a float (`float(a) * b`) or a dec",
+            "ERROR 15: division by zero: `7 % 0`: an int `%` by 0 is an error, so test `d != 0` first",
             "int 1",
             "int 0",
         ]
@@ -1068,7 +1068,7 @@ fn range_named_by_the_function_itself_is_not_the_builtin() {
         "fn g(n) {\n    let s = 0\n    for range in [1] {\n        for i in range(n) {\n            s += i\n        }\n    }\n    s\n}\nprint(g(4))\nprint(g(4))\n",
     ] {
         let got = both_ways(src);
-        assert!(got.trim_start().starts_with("FAILED") && got.contains("cannot call int"), "{}\n{}", got, src);
+        assert!(got.trim_start().starts_with("FAILED") && got.contains("cannot call `range`: it is int"), "{}\n{}", got, src);
     }
     // A function of its own given as `range`: the interpreter's, called.
     assert_eq!(both_ways("fn g(range, n) {\n    let s = 0\n    for i in range(n) {\n        s += i\n    }\n    s\n}\nprint(g((n) => [5, 6], 4))\nprint(g((n) => [5, 6], 4))\n"), "11\n11");
@@ -1076,7 +1076,7 @@ fn range_named_by_the_function_itself_is_not_the_builtin() {
     // being read as the program's function: `abs` given as a parameter, a function or an int.
     assert_eq!(both_ways("fn g(abs, n) = abs(n) * 2\nprint(g((x) => x + 1, 4))\nprint(g((x) => x + 1, 4))\n"), "10\n10");
     let got = both_ways("fn g(abs, n) = abs(n) * 2\nprint(g(3, 4))\nprint(g(3, 4))\n");
-    assert!(got.trim_start().starts_with("FAILED") && got.contains("cannot call int"), "{}", got);
+    assert!(got.trim_start().starts_with("FAILED") && got.contains("cannot call `abs`: it is int"), "{}", got);
 }
 
 // ---- the fourth review (FEEDBACK52.md, Q-677 review 4; branch feedback52) --------------------

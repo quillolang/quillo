@@ -27,15 +27,15 @@ fn refused(cases: &[(&str, &str)]) {
 
 #[test]
 fn the_absolute_value_of_the_smallest_int_does_not_fit() {
-    refused(&[(&format!("abs({})", MIN), "integer overflow")]);
+    refused(&[(&format!("abs({})", MIN), "integer overflow: `abs(-9223372036854775808)` has no positive int; `abs(float(x))` gives a float")]);
     assert_eq!(gives(&format!("abs({} + 1)", MIN)), MAX);
 }
 
 #[test]
 fn a_least_common_multiple_too_large_for_an_int_stops() {
     refused(&[
-        (&format!("math.lcm({})", MIN), "integer overflow"),
-        (&format!("math.lcm({}, 2)", MAX), "integer overflow"),
+        (&format!("math.lcm({})", MIN), "integer overflow: `math.lcm` gives an int past what an int holds; use floats"),
+        (&format!("math.lcm({}, 2)", MAX), "integer overflow: `math.lcm` gives an int past what an int holds; use floats"),
     ]);
     assert_eq!(gives(&format!("math.lcm({}, 1)", MAX)), MAX);
     assert_eq!(gives(&format!("math.lcm(0, {})", MIN)), "0");
@@ -51,12 +51,12 @@ fn a_zero_makes_a_least_common_multiple_zero_wherever_it_stands() {
 #[test]
 fn a_permutation_count_too_large_for_an_int_stops() {
     assert_eq!(gives("math.perm(20, 20)"), "2432902008176640000");
-    refused(&[("math.perm(21, 21)", "integer overflow"), ("math.perm(100, 50)", "integer overflow")]);
+    refused(&[("math.perm(21, 21)", "integer overflow: `math.perm` gives an int past what an int holds; use floats"), ("math.perm(100, 50)", "integer overflow: `math.perm` gives an int past what an int holds; use floats")]);
 }
 
 #[test]
 fn a_product_of_ints_too_large_stops_while_floats_go_on() {
-    refused(&[(&format!("math.prod([{}, 2])", MAX), "integer overflow")]);
+    refused(&[(&format!("math.prod([{}, 2])", MAX), "integer overflow: `math.prod` gives an int past what an int holds; use floats")]);
     assert_eq!(gives(&format!("math.prod([{}, 1])", MAX)), MAX);
     assert_eq!(gives(&format!("math.prod([{}, 2.0])", MAX)), "18446744073709552000");
 }
@@ -64,8 +64,8 @@ fn a_product_of_ints_too_large_stops_while_floats_go_on() {
 #[test]
 fn a_dot_product_stops_where_a_step_or_the_sum_overflows() {
     refused(&[
-        (&format!("vec.dot([{}], [2])", MAX), "integer overflow"),
-        (&format!("vec.dot([{}, 1], [1, 1])", MAX), "integer overflow"),
+        (&format!("vec.dot([{}], [2])", MAX), "integer overflow: `vec.dot` gives an int past what an int holds; use floats"),
+        (&format!("vec.dot([{}, 1], [1, 1])", MAX), "integer overflow: `vec.dot` gives an int past what an int holds; use floats"),
     ]);
     assert_eq!(gives(&format!("vec.dot([{}, 1], [1, 0])", MAX)), MAX);
 }
@@ -73,10 +73,10 @@ fn a_dot_product_stops_where_a_step_or_the_sum_overflows() {
 #[test]
 fn arithmetic_on_lists_stops_at_the_item_that_overflows() {
     refused(&[
-        (&format!("vec.add([{}], [1])", MAX), "integer overflow"),
-        (&format!("vec.add([{}], 1)", MAX), "integer overflow"),
-        (&format!("vec.sub([{}], [1])", MIN), "integer overflow"),
-        (&format!("vec.mul(2, [{}])", MAX), "integer overflow"),
+        (&format!("vec.add([{}], [1])", MAX), "integer overflow: `vec.add` gives an int past what an int holds; use floats"),
+        (&format!("vec.add([{}], 1)", MAX), "integer overflow: `vec.add` gives an int past what an int holds; use floats"),
+        (&format!("vec.sub([{}], [1])", MIN), "integer overflow: `vec.sub` gives an int past what an int holds; use floats"),
+        (&format!("vec.mul(2, [{}])", MAX), "integer overflow: `vec.mul` gives an int past what an int holds; use floats"),
     ]);
     // One past the largest int is a float, as an inexact division is.
     assert_eq!(gives(&format!("vec.div([{}], [-1])", MIN)), "[9223372036854776000]");
@@ -94,7 +94,7 @@ fn the_smallest_int_divides_by_minus_one_with_nothing_left_over() {
 fn when_many_items_fail_the_first_is_the_one_told() {
     // Each of these fails in words of its own, so the message says which won.
     refused(&[("vec.mod([1, 2, \"a\", \"b\"], [1, 0, 1, 0])", "`vec.mod`: division by zero")]);
-    refused(&[(&format!("vec.add([{}, \"a\"], [1, 1])", MAX), "integer overflow")]);
+    refused(&[(&format!("vec.add([{}, \"a\"], [1, 1])", MAX), "integer overflow: `vec.add` gives an int past what an int holds; use floats")]);
     // Long enough to be worked through on several threads, in either order.
     let long = |bad: usize, zero: usize| {
         format!("let a = for i in 0..50000 => if i == {} {{ \"a\" }} else {{ 1 }}\nlet b = for i in 0..50000 => if i == {} {{ 0 }} else {{ 1 }}\nvec.mod(a, b)", bad, zero)
@@ -107,8 +107,8 @@ fn when_many_items_fail_the_first_is_the_one_told() {
 #[test]
 fn running_totals_stop_at_the_step_that_overflows() {
     refused(&[
-        (&format!("vec.cumsum([{}, 1])", MAX), "integer overflow"),
-        (&format!("vec.cumprod([{}, 2])", MAX), "integer overflow"),
+        (&format!("vec.cumsum([{}, 1])", MAX), "integer overflow: `vec.cumsum` gives an int past what an int holds; use floats"),
+        (&format!("vec.cumprod([{}, 2])", MAX), "integer overflow: `vec.cumprod` gives an int past what an int holds; use floats"),
     ]);
     assert_eq!(gives(&format!("vec.cumsum([{}, 0])", MAX)), format!("[{}, {}]", MAX, MAX));
 }

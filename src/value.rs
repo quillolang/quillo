@@ -30,6 +30,11 @@ impl Key {
         }
     }
 
+    // Written into its callers in any unit, as the look-ups in a map that call it through `borrow`
+    // are (`#[inline]`): where other files' code grew, rustc placed this file apart from jitloop.rs,
+    // and a histogram's count, an int key's, took 14 instructions more for the calls
+    // (FEEDBACK108.md, slice G's speed review; branch feedback107-109).
+    #[inline]
     pub fn as_str(&self) -> &str {
         match &self.0 {
             // SAFETY: the bytes were copied from a `str`, whole.
@@ -69,18 +74,21 @@ fn same_short(a: &[u8], b: &[u8]) -> bool {
 
 impl std::ops::Deref for Key {
     type Target = str;
+    #[inline]
     fn deref(&self) -> &str {
         self.as_str()
     }
 }
 
 impl std::borrow::Borrow<str> for Key {
+    #[inline]
     fn borrow(&self) -> &str {
         self.as_str()
     }
 }
 
 impl AsRef<str> for Key {
+    #[inline]
     fn as_ref(&self) -> &str {
         self.as_str()
     }
@@ -93,6 +101,7 @@ impl std::hash::Hash for Key {
 }
 
 impl PartialEq for Key {
+    #[inline]
     fn eq(&self, other: &Key) -> bool {
         self.as_str() == other.as_str()
     }
@@ -806,6 +815,15 @@ impl Place {
             if at + 1 < 1 << FILE_BITS { at as u32 + 1 } else { 0 }
         });
         Place(file << LINE_BITS | line)
+    }
+
+    /// Its file, as the program gave it, and its line (0 for none): for a message that names the
+    /// file relative to the program's folder (interp.rs `place_said`; FEEDBACK108.md, slice G's
+    /// review; branch feedback107-109).
+    pub fn file_line(self) -> (Option<Arc<str>>, u32) {
+        let (file, line) = ((self.0 >> LINE_BITS) as usize, self.0 & ((1 << LINE_BITS) - 1));
+        let name = file.checked_sub(1).and_then(|i| PLACE_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(i).cloned());
+        (name, line)
     }
 
     /// `text`, after where it was made.

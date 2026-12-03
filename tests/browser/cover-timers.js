@@ -70,7 +70,7 @@
     out.bad = text("#bad");
     out.hits = await hits();
     out.listenError = errorsSince(n);
-    out.errors = window.__quilloErrors.filter((e) => e !== "division by zero");
+    out.errors = window.__quilloErrors.filter((e) => e !== "division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first");
   } catch (e) {
     out.exception = String((e && e.stack) || e);
   }

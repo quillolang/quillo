@@ -941,7 +941,7 @@ fn a_branch_that_failed_for_a_value_not_null_is_made_again() {
     };
     assert_eq!((&v["t"], &v["u"], &v["v"]), (&serde_json::json!(true), &serde_json::json!(true), &serde_json::json!(true)), "{}", v);
     // Three nulls (`v` loading too), then `v`'s error value, then the int.
-    assert_eq!(v["errors"], serde_json::json!([NULL_LEVEL, NULL_LEVEL, NULL_LEVEL, "error has no field `level`", "argument `level` of `Level` must be str, got int 5"]), "{}", v);
+    assert_eq!(v["errors"], serde_json::json!([NULL_LEVEL, NULL_LEVEL, NULL_LEVEL, "this value is an error, not a row, so it has no field `level`: nope (take it with `?` or `??`)", "argument `level` of `Level` must be str, got int 5"]), "{}", v);
 }
 
 /// A row of a list whose markup fails (a typed view given a field of a state still loading) shows

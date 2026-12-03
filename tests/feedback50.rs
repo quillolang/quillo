@@ -438,7 +438,7 @@ fn too_large_says_the_amount_as_it_was_given_on_both_sides() {
     same("money.to_minor({ amount: \"922337203685477.5808\", currency: \"CLF\" })", "ERROR: `money.to_minor`: 922337203685477.5808 CLF is too large an amount");
     same("money.add({ amount: 1, currency: \"BGN\" }, money.zero(\"BGN\")) + { amount: \"0.50\", currency: \"bgn\" }", "{ amount: 1.50m, currency: \"BGN\" }");
     same("money.minor_units(\"ZMK\")", "2");
-    same("money.of(1, \"XYZ\") + money.of(1, \"USD\")", "ERROR: cannot add error and map");
+    same("money.of(1, \"XYZ\") + money.of(1, \"USD\")", "ERROR: cannot add error and map: the left side failed before this, unknown currency \"XYZ\" (pass it on with `?`, or give a value with `??`)");
 }
 
 #[test]

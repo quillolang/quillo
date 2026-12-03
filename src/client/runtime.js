@@ -181,6 +181,35 @@ const DEC_FLOAT = ": a dec is exact and a float is not, so convert one with dec(
 const FLOAT_ONLY = " (this works on floats: convert a dec with float(x))";
 const decHint = (a, b) => ((a instanceof Dec && isFloat(b)) || (b instanceof Dec && isFloat(a)) ? DEC_FLOAT : "");
 const compareHint = (a, b) => (isNil(a) !== isNil(b) ? NIL_COMPARED : decHint(a, b));
+// The server's words where an operator, an index or a call fails: an error value's own text with
+// the way out (Q-1634), what null comes from (Q-1636), NaN named and booleans' lack of order
+// (Q-1635, Q-1643), the numbers of an overflow or a `/` by 0 (Q-1637), as `interp::op_failed` and
+// the rest say them (FEEDBACK108.md; branch feedback107-109). Built only once something failed.
+const PASS_ON = " (pass it on with `?`, or give a value with `??`)";
+const NIL_IN_ARITH = ": a missing map key, a field of null and `xs[i]` past the end are null; give a default with `x ?? 0`";
+const NAN_NO_ORDER = "NaN has no order (it comes from 0.0 / 0.0, or inf - inf): test it first: `x != x` is true only for NaN";
+// Hidden as `repr` and `errShown` hide it: a builtin's error is `internal error` unless the server
+// shows errors (FEEDBACK55.md, Q-773; slice G's review; branch feedback107-109).
+const errText = (v) => (v.own || ERRORS_SHOWN ? display(v.error) : "internal error");
+const isNaNv = (v) => (typeof v === "number" ? Number.isNaN(v) : v instanceof Fl && Number.isNaN(v.f));
+const saidValue = (v) => (isNaNv(v) ? "NaN" : short(v));
+const grouped = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+function opFailed(verb, a, b) {
+  const errs = a instanceof Err ? `: the left side failed before this, ${errText(a)}${PASS_ON}` : b instanceof Err ? `: the right side failed before this, ${errText(b)}${PASS_ON}` : null;
+  if (verb === null) {
+    if (errs === null && (isNaNv(a) || isNaNv(b))) fail(`cannot compare ${saidValue(a)} with ${saidValue(b)}: ${NAN_NO_ORDER}`);
+    fail(`cannot compare ${typeName(a)} with ${typeName(b)}${errs !== null ? errs : typeof a === "boolean" && typeof b === "boolean" ? ": booleans have no order" : compareHint(a, b)}`);
+  }
+  fail(`cannot ${verb} ${typeName(a)} and ${typeName(b)}${errs !== null ? errs : isNil(a) || isNil(b) ? NIL_IN_ARITH : decHint(a, b)}`);
+}
+// An int's overflow with its numbers; in a builtin (`f` names one, `vec.add`), its name.
+function intOverflow(x, sym, y, r, f) {
+  if (f && f.includes(".")) fail(`integer overflow: \`${f}\` gives an int past what an int holds; use floats`);
+  fail(`integer overflow: ${x} ${sym} ${y < 0 ? `(${y})` : y} is past the ${r < 0 ? "smallest" : "largest"} int; use a float (\`float(a) ${sym} b\`) or a dec`);
+}
+const NEG_OVERFLOW = "integer overflow: -(-9223372036854775808) is past the largest int; use a float (`-float(x)`) or a dec";
+const divZero = (x, sym) => fail(`division by zero: \`${x} ${sym} 0\`: an int \`${sym}\` by 0 is an error, so test \`d != 0\` first`);
+const rangeTooLarge = (written, n) => fail(`range is too large: \`${written}\` would hold ${grouped(n)} ints, and a range holds at most 10,000,000; \`for i in a..b\` loops without making the list`);
 // As on the server (FEEDBACK28.md, Q-347; branch feedback29-fixes).
 const NIL_COMPARED = ": what is not found is null, not -1, from `index_of`, `find` and `get` too, so ask `x == null` first";
 
@@ -329,14 +358,21 @@ function asDec(v) {
 function decArith(a, b, op, verb) {
   const x = a instanceof Dec ? a : isInt(a) || typeof a === "bigint" ? new Dec(BigInt(a), 0) : null;
   const y = b instanceof Dec ? b : isInt(b) || typeof b === "bigint" ? new Dec(BigInt(b), 0) : null;
-  if (x === null || y === null) fail(`cannot ${verb} ${typeName(a)} and ${typeName(b)}${decHint(a, b)}`);
-  switch (op) {
-    case "+": return decAdd(x, y);
-    case "-": return decAdd(x, new Dec(-y.m, y.s));
-    case "*": return decMul(x, y);
-    case "/": return decDiv(x, y);
+  if (x === null || y === null) opFailed(verb, a, b);
+  // With its numbers, as on the server's `dec_failed` (FEEDBACK108.md, Q-1637; branch feedback107-109).
+  if ((op === "/" || op === "%") && y.m === 0n) fail(`division by zero: \`${short(a)} ${op} 0\`: a dec \`${op}\` by 0 is an error, so test \`d != 0\` first`);
+  try {
+    switch (op) {
+      case "+": return decAdd(x, y);
+      case "-": return decAdd(x, new Dec(-y.m, y.s));
+      case "*": return decMul(x, y);
+      case "/": return decDiv(x, y);
+    }
+    return decRem(x, y);
+  } catch (err) {
+    if (err instanceof QuilloError && err.message === "decimal overflow") fail(`decimal overflow: ${short(a)} ${op} ${short(b)} is past the largest dec, 79228162514264337593543950335; a float holds numbers this large`);
+    throw err;
   }
-  return decRem(x, y);
 }
 function decCmpVal(a, b) {
   const x = a instanceof Dec ? a : isInt(a) || typeof a === "bigint" ? new Dec(BigInt(a), 0) : null;
@@ -354,10 +390,12 @@ function bigArith(a, b, op, verb) {
   const ai = isInt(a) || typeof a === "bigint", bi = isInt(b) || typeof b === "bigint";
   if (ai && bi) {
     const x = BigInt(a), y = BigInt(b);
-    if ((op === "/" || op === "%") && y === 0n) fail("division by zero");
+    if ((op === "/" || op === "%") && y === 0n) divZero(x, op);
     // Not exact: a float, whole too past 2^53 (FEEDBACK55.md, Q-775; branch feedback55).
-    if (op === "/") return x % y === 0n ? bigChecked(x / y) : fl(Number(x) / Number(y));
-    return bigChecked(op === "+" ? x + y : op === "-" ? x - y : op === "*" ? x * y : x % y);
+    if (op === "/" && x % y !== 0n) return fl(Number(x) / Number(y));
+    const r = op === "+" ? x + y : op === "-" ? x - y : op === "*" ? x * y : op === "/" ? x / y : x % y;
+    // With its numbers (FEEDBACK108.md, Q-1637; branch feedback107-109).
+    return r < I64_MIN || r > I64_MAX ? intOverflow(x, op, y, r, verb) : intOf(r);
   }
   return flArith(a, b, op, verb);
 }
@@ -365,7 +403,7 @@ function bigArith(a, b, op, verb) {
 // answer a float, an Fl when whole (FEEDBACK55.md, Q-775; branch feedback55).
 function flArith(a, b, op, verb) {
   const x = numOf(a), y = numOf(b);
-  if (x === null || y === null) fail(`cannot ${verb} ${typeName(a)} and ${typeName(b)}`);
+  if (x === null || y === null) opFailed(verb, a, b);
   return fl(op === "+" ? x + y : op === "-" ? x - y : op === "*" ? x * y : op === "/" ? x / y : x % y);
 }
 // What Quillo code does not reach on the page's objects: what runs text as
@@ -997,7 +1035,7 @@ function add(a, b) {
   if (HTML_FN && a instanceof Html && b instanceof Html) return HTML_FN.f([a, b]);
   if (Array.isArray(a) && Array.isArray(b)) return a.concat(b);
   if (isMap(a) && isMap(b)) return (MONEY && MONEY.op(a, b, false)) ?? mmerge(a, b);
-  fail(`cannot add ${typeName(a)} and ${typeName(b)}`);
+  opFailed("add", a, b);
 }
 
 // Numbers: the usual case first; anything else says what is wrong. Only two ints divide by zero
@@ -1007,8 +1045,8 @@ function arith(a, b, op, verb) {
   if (a instanceof Dec || b instanceof Dec) return DEC.arith(a, b, op, verb);
   if (a instanceof Fl || b instanceof Fl) return flArith(a, b, op, verb);
   if (typeof a === "bigint" || typeof b === "bigint") return bigArith(a, b, op, verb);
-  if (typeof a !== "number" || typeof b !== "number") fail(`cannot ${verb} ${typeName(a)} and ${typeName(b)}`);
-  if (isInt(a) && isInt(b) && b === 0) fail("division by zero");
+  if (typeof a !== "number" || typeof b !== "number") opFailed(verb, a, b);
+  if (isInt(a) && isInt(b) && b === 0) divZero(a, op);
   return fl(op === "/" ? a / b : a % b);
 }
 function sub(a, b) {
@@ -1040,7 +1078,7 @@ const mod = (a, b) => (typeof a === "number" && typeof b === "number" && b !== 0
 
 function order(a, b) {
   const c = cmp(a, b);
-  if (c === null) fail(`cannot compare ${typeName(a)} with ${typeName(b)}${compareHint(a, b)}`);
+  if (c === null) opFailed(null, a, b);
   return c;
 }
 // Two numbers (a whole float too) compared where they stand; NaN, and the rest, through `order`
@@ -1067,17 +1105,27 @@ function ge(a, b) {
   return order(a, b) >= 0;
 }
 
-function intRange(a, b) {
+// `a..b` of what is no int: which side, its value and the fix, as on the server (FEEDBACK108.md,
+// Q-1643; branch feedback107-109).
+function rangeRefused(a, b) {
+  const right = isInt(a) || typeof a === "bigint", v = right ? b : a, side = right ? "right" : "left";
+  if (v instanceof Err) fail(`\`..\` needs two ints, got an error on the ${side}: it failed before this, ${errText(v)}${PASS_ON}`);
+  const kind = isNil(v) ? "null" : `${typeName(v)} ${saidValue(v)}`;
+  const fix = isNil(v) ? NIL_IN_ARITH : isFloat(v) || v instanceof Dec ? ": `floor(x)` makes an int" : typeof v === "string" ? ": `int(s)` makes an int of text" : "";
+  fail(`\`..\` needs two ints, got ${kind} on the ${side}${fix}`);
+}
+
+function intRange(a, b, written) {
   // Past 2^53 too, each item exact (FEEDBACK55.md, Q-776; branch feedback55).
   if (typeof a === "bigint" || typeof b === "bigint") {
-    if (!(isInt(a) || typeof a === "bigint") || !(isInt(b) || typeof b === "bigint")) fail("`..` needs two ints");
+    if (!(isInt(a) || typeof a === "bigint") || !(isInt(b) || typeof b === "bigint")) rangeRefused(a, b);
     const x = BigInt(a), y = BigInt(b), out = [];
-    if (y - x > 10000000n) fail("range is too large");
+    if (y - x > 10000000n) rangeTooLarge(written || `${x}..${y}`, y - x);
     for (let i = x; i < y; i++) out.push(intOf(i));
     return out;
   }
-  if (!isInt(a) || !isInt(b)) fail("`..` needs two ints");
-  if (b - a > 10000000) fail("range is too large");
+  if (!isInt(a) || !isInt(b)) rangeRefused(a, b);
+  if (b - a > 10000000) rangeTooLarge(written || `${a}..${b}`, b - a);
   const out = [];
   for (let i = a; i < b; i++) out.push(i);
   return out;
@@ -1087,8 +1135,10 @@ function neg(v) {
   if (typeof v !== "number") {
     if (v instanceof Dec) return new Dec(-v.m, v.s);
     if (v instanceof Fl) return new Fl(-v.f);
-    if (typeof v === "bigint") return bigChecked(-v);
-    fail(`cannot negate ${typeName(v)}`);
+    if (typeof v === "bigint") return -v > I64_MAX ? fail(NEG_OVERFLOW) : intOf(-v);
+    // As the server's `cannot_negate` (FEEDBACK108.md, Q-1634; branch feedback107-109).
+    if (v instanceof Err) fail(`cannot negate error: it failed before this, ${errText(v)}${PASS_ON}`);
+    fail(isNil(v) ? `cannot negate null${NIL_IN_ARITH}` : `cannot negate ${typeName(v)}`);
   }
   return v === 0 ? 0 : -v;
 }
@@ -1173,6 +1223,7 @@ function field(v, name, fb) {
   if (typeof f === "function") return f(v);
   // As on the server (FEEDBACK26.md, Q-199; branch feedback26-fixes).
   if (name === "error" || name === "message") return null;
+  if (v instanceof Err) fail(errorRead(v, `no field \`${name}\``));
   fail(`${typeName(v)} has no field \`${name}\`${name === "length" && (Array.isArray(v) || typeof v === "string") ? ": `len(x)` is how many it holds" : ""}`);
 }
 
@@ -1202,17 +1253,24 @@ function index(o, i) {
   // An int past 2^53 is past any list's end, and a map's key by its digits; one counted as a
   // BigInt (`W.span`) is the int it is (FEEDBACK55.md, Q-776; branch feedback55).
   if (typeof i === "bigint") return Number.isSafeInteger(Number(i)) ? index(o, Number(i)) : Array.isArray(o) || typeof o === "string" ? null : isMap(o) ? (hasOwn(o, String(i)) ? o[String(i)] : null) : fail(`cannot index ${typeName(o)} with int`);
-  fail(`cannot index ${typeName(o)} with ${typeName(i)}`);
+  // As the server's `cannot_index` (FEEDBACK108.md, Q-1634; branch feedback107-109).
+  const head = `cannot index ${typeName(o)} with ${typeName(i)}`;
+  if (o instanceof Err) fail(`${head}: the value indexed failed before this, ${errText(o)}${PASS_ON}`);
+  if (i instanceof Err) fail(`${head}: the index failed before this, ${errText(i)}${PASS_ON}`);
+  fail(head);
 }
 let indexed = { text: "", chars: null };
 
 function callFn(f, args) {
-  if (typeof f !== "function") fail(`cannot call ${typeName(f)}: it is not a function`);
+  if (typeof f !== "function") notCallable(f);
   denied(f);
   // A builtin given more than it takes, as on the server (`most`; FEEDBACK55.md, Q-786; branch
-  // feedback55).
+  // feedback55), or fewer than it needs (FEEDBACK108.md, Q-1641; branch feedback107-109).
   if (args.length > f.$m) fail(tooMany(f, args.length));
   const call = pageFns.get(f);
+  // Fewer than it needs: its own error if it gives one, else refused, as the server's
+  // `builtin_too_few` (FEEDBACK108.md, Q-1641; branch feedback107-109).
+  if (args.length < f.$f) { const r = call !== undefined ? call(f, args) : f(...args); if (!(r instanceof Err)) fail(tooFew(f, args.length)); return r; }
   if (call !== undefined) return call(f, args);
   return f(...args);
 }
@@ -1221,10 +1279,18 @@ function callFn(f, args) {
 // many arguments it takes and its call as the docs write it: a call of it with more says so, as
 // the server's does. The rest were dropped (FEEDBACK55.md, Q-786; branch feedback55). A call
 // written out is held to it as the page is made (client.rs).
-function most(f, name, n, shape) {
-  if (f.$m === undefined) { f.$m = n; f.$mn = name; f.$ms = shape; }
+function most(f, name, n, shape, least) {
+  if (f.$m === undefined) { f.$m = n; f.$mn = name; f.$ms = shape; f.$f = least; }
   return f;
 }
+// What is no function, with its value, as the server's `not_callable` (FEEDBACK108.md, Q-1639 and
+// Q-1634; branch feedback107-109).
+function notCallable(f) {
+  if (f instanceof Err) fail(`cannot call an error: it is not a function: it failed before this, ${errText(f)}${PASS_ON}`);
+  fail(`cannot call ${isNil(f) ? "null" : `${typeName(f)} ${short(f)}`}: it is not a function`);
+}
+// The server's `check::too_few_args` (Q-1641).
+const tooFew = (f, got) => `\`${f.$mn}\` takes ${f.$m === f.$f ? f.$m : `${f.$f} to ${f.$m}`} argument${f.$m === 1 && f.$f === 1 ? "" : "s"}, got ${got}: ${f.$ms}`;
 // What the server's `check::too_many_args` says: `ask` given a third argument is told of `about`,
 // a tool's question (`mcp::ASK_OF_THREE`; FEEDBACK56.md, the user's decision 2026-11-09; branch
 // feedback56).
@@ -1235,7 +1301,9 @@ const tooMany = (f, got) => f.$mn === "ask" ? "`ask(message, options)` is the pa
 // past 2^53 (FEEDBACK55.md, Q-788; branch feedback55).
 function idiv(f, a, b, g) {
   if (!(isInt(a) || typeof a === "bigint") || !(isInt(b) || typeof b === "bigint")) return g(div(a, b));
-  if (b == 0) fail("division by zero");
+  // With the call and its numbers, as the server's `int_div_rounded` (FEEDBACK108.md, Q-1637; branch
+  // feedback107-109).
+  if (b == 0) fail(`division by zero: \`${f}(${a} / 0)\`: an int \`/\` by 0 is an error, so test \`d != 0\` first`);
   const down = f === "floor" || f === "math.floor", up = f === "ceil" || f === "math.ceil", half = f === "round";
   if (typeof a === "number" && typeof b === "number") {
     // Exact in floats: a less what is left over is a multiple of b.
@@ -1255,7 +1323,7 @@ function idiv(f, a, b, g) {
     else if (up && (r < 0n) === (y < 0n)) q += 1n;
     else if (half && 2n * babs(r) >= babs(y)) q += (x < 0n) === (y < 0n) ? 1n : -1n;
   }
-  return bigChecked(q);
+  return q < I64_MIN || q > I64_MAX ? fail(`integer overflow: \`${f}(${a} / ${b < 0 ? `(${b})` : b})\` is past the largest int; use a float or a dec`) : intOf(q);
 }
 
 // A builtin that makes a quotient of two ints whole in ints, `f(a / b)` however it is reached
@@ -1285,8 +1353,27 @@ function mcall(recv, name, fb, args) {
   if (typeof recv === "function" && recv.$page && typeof recv.$page[name] === "function") return foreignCall(recv.$page, name, args);
   if (isMap(recv) && hasOwn(recv, name)) return callFn(recv[name], args);
   if (typeof fb === "function") return fb(recv, ...args);
-  fail(`${typeName(recv)} has no method \`${name}\``);
+  // An error value's own text, and a near name, as the server's `no_method` (FEEDBACK89.md, Q-1390;
+  // FEEDBACK108.md, Q-1642; branch feedback107-109).
+  if (recv instanceof Err) fail(errorRead(recv, `no method \`${name}\``));
+  fail(`${typeName(recv)} has no method \`${name}\`${methodNear(name)}`);
 }
+
+const errorRead = (v, what) => `this value is an error, not a row, so it has ${what}: ${errText(v)} (take it with \`?\` or \`??\`)`;
+// One letter off or two swapped among the builtins' names (`check::method_near`).
+function osa1(a, b) {
+  if (a === b || Math.abs(a.length - b.length) > 1) return false;
+  if (a.length === b.length) {
+    const d = [];
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d.push(i);
+    return d.length === 1 || (d.length === 2 && d[1] === d[0] + 1 && a[d[0]] === b[d[1]] && a[d[1]] === b[d[0]]);
+  }
+  const [s, l] = a.length < b.length ? [a, b] : [b, a];
+  let i = 0;
+  while (i < s.length && s[i] === l[i]) i++;
+  return s.slice(i) === l.slice(i + 1);
+}
+const methodNear = (name) => { const n = Object.keys(B).filter((k) => !k.startsWith("_") && osa1(name, k)).sort()[0]; return n ? ` (did you mean \`${n}\`?)` : ""; };
 
 function tryv(v) {
   if (v instanceof Err) throw new Ret(v);
@@ -1466,22 +1553,42 @@ function sortValues(items, name) {
   let bad = null;
   const sorted = items.slice().sort((a, b) => {
     const c = cmp(a[0], b[0]);
-    if (c === null) { bad = [typeName(a[0]), typeName(b[0]), decHint(a[0], b[0])]; return 0; }
+    if (c === null) { if (bad === null) bad = [a, b]; return 0; }
     return c;
   });
-  if (bad) fail(`\`${name}\` cannot compare ${bad[0]} with ${bad[1]}${bad[2]}`);
+  if (bad) cannotOrder(name, items.map((x) => x[1]), bad[0], bad[1]);
   return sorted.map((x) => x[1]);
 }
 
 function extreme(l, name, want) {
   let best = null;
-  for (const x of L(l, name)) {
+  l = L(l, name);
+  for (const x of l) {
     if (best === null) { best = x; continue; }
     const c = cmp(x, best);
-    if (c === null) fail(`\`${name}\` cannot compare ${typeName(x)} with ${typeName(best)}${decHint(x, best)}`);
+    if (c === null) cannotOrder(name, l, [x, x], [best, best]);
     if (c === want) best = x;
   }
   return best;
+}
+
+// The server's `builtins::cannot_order`: each key by its value and its item's place, inside a list
+// key where they differ, and what null and NaN come from (FEEDBACK108.md, Q-1640; branch
+// feedback107-109).
+function cannotOrder(name, orig, a, b) {
+  const at = (item) => { const i = orig.findIndex((x) => (typeof x === "object" && x !== null ? x === item : isNaNv(x) && isNaNv(item) ? true : eq(x, item))); return i < 0 ? "" : ` at \`[${i}]\``; };
+  const said = (v) => (isNil(v) ? "null" : isNaNv(v) ? "NaN" : `the ${typeName(v)} ${short(v)}`);
+  const why = (x, y) => isNaNv(x) || isNaNv(y) ? `: ${NAN_NO_ORDER}` : isNil(x) || isNil(y) ? (name === "sort_by" ? ": an item without that field gives null; give one with `?? 0`" : ": null has no order among other values; leave it out first, `filter(xs, (x) => x != null)`") : decHint(x, y);
+  if (Array.isArray(a[0]) && Array.isArray(b[0])) {
+    const x = a[0], y = b[0];
+    for (let k = 0; k < Math.min(x.length, y.length); k++) {
+      if (cmp(x[k], y[k]) === null) {
+        const kind = (v) => (isNaNv(v) ? "NaN" : typeName(v));
+        fail(`\`${name}\` cannot compare list with list: at \`[${k}]\` of each, ${kind(x[k])}${at(a[1])} with ${kind(y[k])}${at(b[1])}${why(x[k], y[k])}`);
+      }
+    }
+  }
+  fail(`\`${name}\` cannot compare ${said(a[0])}${at(a[1])} with ${said(b[0])}${at(b[1])}${why(a[0], b[0])}`);
 }
 
 function coerce(t, s) {
@@ -2219,7 +2326,9 @@ B.any = meta((l, f) => { F(f, "any"); for (const x of L(l, "any")) { const r = c
 B.all = meta((l, f) => { F(f, "all"); for (const x of L(l, "all")) { const r = cb(f, "all", x); if (r instanceof Err) return r; if (!truthy(r)) return false; } return true; }, "all", null);
 B.reduce = meta((l, acc, f) => { F(f, "reduce", 3); for (const x of L(l, "reduce")) acc = cb(f, "reduce", acc, x); return acc; }, "reduce", null);
 // Text is no number: `+` joined it, "012.505.00" (FEEDBACK55.md, Q-783; branch feedback55).
-B.sum = meta((l) => { let a = 0, i = 0; for (const x of L(l, "sum")) { if (typeof x === "string" || x instanceof Css) fail(`\`sum\` adds numbers; got the str ${repr(x)} at item ${i}: use \`float(...)\` or \`dec(...)\` first`); a = add(a, x); i++; } return a; }, "sum", null);
+// An overflow said with its item, as on the server (FEEDBACK108.md, Q-1637; branch feedback107-109).
+const sumOverflow = (i, x) => fail(`integer overflow in \`sum\` at \`[${i}]\`: the total is past the ${x < 0 ? "smallest" : "largest"} int; use \`float(...)\` or \`dec(...)\` items`);
+B.sum = meta((l) => { let a = 0, i = 0; for (const x of L(l, "sum")) { if (typeof x === "string" || x instanceof Css) fail(`\`sum\` adds numbers; got the str ${repr(x)} at item ${i}: use \`float(...)\` or \`dec(...)\` first`); if (isWhole(a) && isWhole(x)) { const r = BigInt(a) + BigInt(x); if (r < I64_MIN || r > I64_MAX) sumOverflow(i, x); } a = add(a, x); i++; } return a; }, "sum", null);
 B.min = meta((l) => extreme(l, "min", -1), "min", null);
 B.max = meta((l) => extreme(l, "max", 1), "max", null);
 B.sort = meta((l) => sortValues(L(l, "sort").map((v) => [v, v]), "sort"), "sort", null);
@@ -2236,11 +2345,11 @@ B.push = meta((l, x = null) => L(l, "push").concat([x]), "push", null);
 B.range = meta((a, b, c) => {
   if (c !== undefined) {
     const [from, to, step] = W.stepped(a, b, c), out = [];
-    if ((to - from) / step > 10000000) fail("range is too large");
+    if ((to - from) / step > 10000000) rangeTooLarge(`range(${a}, ${b}, ${c})`, Math.ceil((to - from) / step));
     for (let i = from; step > 0 ? i < to : i > to; i += step) out.push(intOf(i));
     return out;
   }
-  return b === undefined ? intRange(0, II(a, "range")) : intRange(II(a, "range"), II(b, "range", 2));
+  return b === undefined ? intRange(0, II(a, "range"), `range(${a})`) : intRange(II(a, "range"), II(b, "range", 2), `range(${a}, ${b})`);
 }, "range", null);
 B.enumerate = meta((l) => L(l, "enumerate").map((v, i) => [i, v]), "enumerate", null);
 // In the order set, as the rest that read or make a map (FEEDBACK55.md, Q-875; branch feedback55).
@@ -2664,7 +2773,7 @@ B.random_int = meta((lo, hi) => {
 }, "random_int", null);
 B.uuid = meta(() => (typeof crypto !== "undefined" && crypto.randomUUID) ? crypto.randomUUID()
   : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => { const r = Math.random() * 16 | 0; return (c === "x" ? r : (r & 3 | 8)).toString(16); }), "uuid", null);
-B.abs = meta((x) => x instanceof Dec ? new Dec(babs(x.m), x.s) : typeof x === "bigint" ? bigChecked(babs(x)) : x instanceof Fl ? new Fl(Math.abs(x.f)) : Math.abs(N(x, "abs")), "abs", null);
+B.abs = meta((x) => x instanceof Dec ? new Dec(babs(x.m), x.s) : typeof x === "bigint" ? (x === I64_MIN ? fail(`integer overflow: \`abs(${x})\` has no positive int; \`abs(float(x))\` gives a float`) : intOf(babs(x))) : x instanceof Fl ? new Fl(Math.abs(x.f)) : Math.abs(N(x, "abs")), "abs", null);
 // Halves round away from zero, as on the server (Math.round(-2.5) is -2).
 const roundHalf = (x) => Math.sign(x) * Math.round(Math.abs(x));
 // What `round`, `floor` and `ceil` give: an int wherever one holds it (past 2^53 a BigInt), else
@@ -2703,8 +2812,9 @@ B.round = divides(meta((x, d, mode) => {
 // The server's `round_int` and `round_left`.
 function roundInt(n, d) {
   if (d >= 0) return n;
-  const p = 10n ** BigInt(Math.min(-d, 20)), m = BigInt(n), q = ((m < 0n ? -m : m) + p / 2n) / p * p;
-  return bigChecked(m < 0n ? -q : q);
+  const p = 10n ** BigInt(Math.min(-d, 20)), m = BigInt(n), q = ((m < 0n ? -m : m) + p / 2n) / p * p, r = m < 0n ? -q : q;
+  if (r < I64_MIN || r > I64_MAX) fail(`integer overflow: \`round(${n}, ${d})\` is past the ${m < 0n ? "smallest" : "largest"} int; \`round(float(n), ${d})\` gives a float`);
+  return intOf(r);
 }
 // The server's `round_left`: on the float's shortest digits, a half away from zero, made the float
 // nearest to it, at every `d`; past the largest float, an error (FEEDBACK55.md, Q-789; found
@@ -2756,8 +2866,11 @@ B.pow = meta((x, y) => {
   if ((isInt(x) || typeof x === "bigint") && (isInt(y) || typeof y === "bigint") && y >= 0) {
     if (x === -1) return (typeof y === "bigint" ? y % 2n : y % 2) ? -1 : 1;
     if (x === 0 || x === 1) return y == 0 ? 1 : x;
-    if (y > 64) fail("integer overflow");
-    return bigChecked(BigInt(x) ** BigInt(y));
+    // With the call and the two ways to have it (FEEDBACK108.md, Q-1637; branch feedback107-109).
+    const powOver = () => fail(`integer overflow: \`pow(${x}, ${y})\` is past the ${x < 0 && BigInt(y) % 2n === 1n ? "smallest" : "largest"} int: \`pow(${x}.0, ${y})\` gives a float, \`pow(dec(${x}), ${y})\` a dec`);
+    if (y > 64) powOver();
+    const r = BigInt(x) ** BigInt(y);
+    return r < I64_MIN || r > I64_MAX ? powOver() : intOf(r);
   }
   return fl(N(x, "pow") ** N(y, "pow", 2));
 }, "pow", null);
@@ -2894,7 +3007,9 @@ B.index_of = meta((c, x) => {
   if (typeof c === "string") { const i = c.indexOf(display(x)); return i < 0 ? null : Array.from(c.slice(0, i)).length; }
   fail(`\`index_of\` expects a list or str, got ${typeName(c)}`);
 }, "index_of", null);
-B.repeat = meta((s, n) => { S(s, "repeat"); n = IN(n, "repeat", 2); if (n < 0 || s.length * n > 1e8) fail("`repeat` count is negative or too large"); return s.repeat(n); }, "repeat", null);
+// Which limit, with its numbers, as the server's `repeat_refused` (FEEDBACK108.md, Q-1643; branch
+// feedback107-109).
+B.repeat = meta((s, n0) => { S(s, "repeat"); const n = IN(n0, "repeat", 2), said = typeof n0 === "bigint" ? n0 : n; if (n < 0) fail(`\`repeat\` count is ${said}: it is 0 or more`); if (s.length * n > 1e8) fail(`\`repeat\`: ${short(s)} ${said} times is ${grouped(BigInt(new TextEncoder().encode(s).length) * BigInt(said))} bytes, more than 100,000,000`); return s.repeat(n); }, "repeat", null);
 // What the program's ES modules give, by the program's name for it, or the error
 // value saying why not: here, where the page's scripts cannot reach them or
 // replace them (branch library-hints).
@@ -4572,7 +4687,7 @@ const toInt = (f, g) => (x) => {
   if (!Number.isFinite(x)) fail(`\`${f}\`: cannot convert ${display(x)} to an int`);
   const y = g(x) + 0;
   // Past an int from 2^63, not 9.2e18, below it (FEEDBACK55.md, Q-793; branch feedback55).
-  if (!(y >= -(2 ** 63) && y < 2 ** 63)) fail("integer overflow");
+  if (!(y >= -(2 ** 63) && y < 2 ** 63)) fail(`integer overflow: \`${f}\` gives an int past what an int holds; use floats`);
   return Number.isSafeInteger(y) ? y : BigInt(y);
 };
 const natural = (n, f, i = 1) => { n = NI(n, f, i); if (n < 0) fail(`\`${f}\` is not defined for negative numbers (${n})`); return n; };
@@ -4580,13 +4695,15 @@ const gcd2 = (a, b) => { a = a < 0n ? -a : a; b = b < 0n ? -b : b; while (b) [a,
 const intsOf = (args, f) => (args.length === 1 && Array.isArray(args[0]) ? args[0] : args).map((v, i) => BigInt(NI(v, f, i + 1)));
 // Ints multiplied (or added) exactly, as BigInts past 2^53, and refused past 64 bits as on the
 // server (FEEDBACK55.md, Q-776; branch feedback55).
-const imul = (a, b) => { if (typeof a === "number" && typeof b === "number") { const r = a * b; if (Number.isSafeInteger(r)) return r + 0; } return bigChecked(BigInt(a) * BigInt(b)); };
-const iadd = (a, b) => { if (typeof a === "number" && typeof b === "number") { const r = a + b; if (Number.isSafeInteger(r)) return r; } return bigChecked(BigInt(a) + BigInt(b)); };
+// `f` names the builtin an overflow is said of (FEEDBACK108.md, Q-1637; branch feedback107-109).
+const bigIn = (r, f) => (r < I64_MIN || r > I64_MAX ? fail(`integer overflow: \`${f}\` gives an int past what an int holds; use floats`) : intOf(r));
+const imul = (a, b, f) => { if (typeof a === "number" && typeof b === "number") { const r = a * b; if (Number.isSafeInteger(r)) return r + 0; } return bigIn(BigInt(a) * BigInt(b), f); };
+const iadd = (a, b, f) => { if (typeof a === "number" && typeof b === "number") { const r = a + b; if (Number.isSafeInteger(r)) return r; } return bigIn(BigInt(a) + BigInt(b), f); };
 const pairOf = (a, b, f) => { const [x, ix] = NSi(a, f), [y, iy] = NSi(b, f, 2); if (x.length !== y.length) fail(`\`${f}\` needs lists of the same length (${x.length} and ${y.length})`); return [x, y, ix && iy]; };
 // Ints multiplied and added exactly; else a float, as if in twice the precision.
 const dotOf = (a, b, f) => {
   const [x, y, ints] = pairOf(a, b, f);
-  if (ints) { let s = 0; for (let i = 0; i < x.length; i++) s = iadd(s, imul(a[i], b[i])); return s; }
+  if (ints) { let s = 0; for (let i = 0; i < x.length; i++) s = iadd(s, imul(a[i], b[i], f), f); return s; }
   return fl(cdot(x, y));
 };
 
@@ -4655,13 +4772,13 @@ B.math = {
   ldexp: (x, e) => { x = N(x, "math.ldexp"); e = Number(NI(e, "math.ldexp", 2)); e = Math.min(Math.max(e, -10000), 10000); let r = x; while (e > 1000) { r *= 2 ** 1000; e -= 1000; } while (e < -1000) { r *= 2 ** -1000; e += 1000; } return mathChecked("ldexp", x, r * 2 ** e, true); },
   // Exactly, in BigInts past 2^53, to what an int holds, as on the server: `math.factorial(19)`
   // and `math.comb(60, 30)` were overflows (FEEDBACK55.md, Q-776; branch feedback55).
-  factorial: (n) => { n = BigInt(natural(n, "math.factorial")); let r = 1n; for (let k = 2n; k <= n; k++) { r *= k; if (r > I64_MAX) fail("integer overflow"); } return intOf(r); },
-  gcd: (...args) => { const v = intsOf(args, "math.gcd"); if (v.includes(I64_MIN)) fail("integer overflow"); return intOf(v.reduce(gcd2, 0n)); },
+  factorial: (n) => { n = BigInt(natural(n, "math.factorial")); let r = 1n; for (let k = 2n; k <= n; k++) { r *= k; if (r > I64_MAX) fail(`integer overflow: \`math.factorial(${n})\` is past the largest int: 20 is the largest that fits`); } return intOf(r); },
+  gcd: (...args) => { const v = intsOf(args, "math.gcd"); if (v.includes(I64_MIN)) bigIn(-I64_MIN, "math.gcd"); return intOf(v.reduce(gcd2, 0n)); },
   lcm: (...args) => {
     const v = intsOf(args, "math.lcm");
     if (v.includes(0n)) return 0;
     let acc = 1n;
-    for (const n of v) { acc = acc / gcd2(acc, n) * babs(n); if (acc > I64_MAX) fail("integer overflow"); }
+    for (const n of v) { acc = acc / gcd2(acc, n) * babs(n); if (acc > I64_MAX) bigIn(acc, "math.lcm"); }
     return intOf(acc);
   },
   comb: (n, k) => {
@@ -4669,14 +4786,14 @@ B.math = {
     if (k > n) return 0;
     if (n - k < k) k = n - k;
     let r = 1n;
-    for (let i = 0n; i < k; i++) { r = r * (n - i) / (i + 1n); if (r > I64_MAX) fail("integer overflow"); }
+    for (let i = 0n; i < k; i++) { r = r * (n - i) / (i + 1n); if (r > I64_MAX) bigIn(r, "math.comb"); }
     return intOf(r);
   },
   perm: (n, k) => {
     n = BigInt(natural(n, "math.perm")); k = given(k) ? BigInt(natural(k, "math.perm", 2)) : n;
     if (k > n) return 0;
     let r = 1n;
-    for (let x = n - k + 1n; x <= n; x++) { r *= x; if (r > I64_MAX) fail("integer overflow"); }
+    for (let x = n - k + 1n; x <= n; x++) { r *= x; if (r > I64_MAX) bigIn(r, "math.perm"); }
     return intOf(r);
   },
   isqrt: (n) => { n = BigInt(natural(n, "math.isqrt")); let s = BigInt(Math.floor(Math.sqrt(Number(n)))); while (s * s > n) s--; while ((s + 1n) * (s + 1n) <= n) s++; return intOf(s); },
@@ -4696,7 +4813,7 @@ B.math = {
   prod: (l, start) => {
     let acc = given(start) ? start : 1;
     for (const x of L(l, "math.prod")) {
-      if (isWhole(acc) && isWhole(x)) { acc = imul(acc, x); continue; }
+      if (isWhole(acc) && isWhole(x)) { acc = imul(acc, x, "math.prod"); continue; }
       const a = numOf(acc), b = numOf(x);
       if (a === null || b === null) fail(`\`math.prod\` expects numbers, got ${typeName(x)}${decNote(x)}`);
       acc = fl(a * b);
@@ -11490,6 +11607,8 @@ W.imports = (mods) => Promise.all(mods.map(([name, exp, url]) => import(url).the
   (e) => { MODS.set(name, new Err(`${name}: ${url} did not load: ${e && e.message || e}`, true)); },
 )));
 W.fail = fail;
+// A `match` no arm takes, as the server's `no_arm` (FEEDBACK108.md, Q-1643; branch feedback107-109).
+W.noArm = (v) => fail(v instanceof Err ? `no \`match\` arm matches an error (${errText(v)}): add \`_ => …\` for the rest` : `no \`match\` arm matches ${short(v)}: add \`_ => …\` for the rest`);
 W.truthy = truthy;
 W.eq = eq;
 W.is = isNow;
@@ -11535,10 +11654,10 @@ W.span = (a, b, dots) => {
   // Past 2^53 counted as BigInts, which a number past it could not be counted by (FEEDBACK55.md,
   // Q-776; branch feedback55).
   if (typeof a === "bigint" || typeof b === "bigint") {
-    if (!(isInt(a) || typeof a === "bigint") || !(isInt(b) || typeof b === "bigint")) fail("`..` needs two ints");
+    if (!(isInt(a) || typeof a === "bigint") || !(isInt(b) || typeof b === "bigint")) rangeRefused(a, b);
     return [BigInt(a), BigInt(b)];
   }
-  if (!isInt(a) || !isInt(b)) fail("`..` needs two ints");
+  if (!isInt(a) || !isInt(b)) rangeRefused(a, b);
   return [a, b];
 };
 // `range(a, b, step)` (FEEDBACK29.md, Q-360; branch feedback29-fixes).

@@ -4416,7 +4416,8 @@ route GET /b = <html><head><title>t</title></head><body><Host now={false}/></bod
     return out;"##;
     let Some(rs) = in_pages("l2-key-fails", src, BOTH, body) else { return };
     for (r, path) in rs.iter().zip(BOTH) {
-        let zero = "division by zero";
+        // With its numbers (FEEDBACK108.md, Q-1637; branch feedback107-109).
+        let zero = "division by zero: `10 / 0`: an int `/` by 0 is an error, so test `d != 0` first";
         let want = serde_json::json!({
             "start": "1,0|1,0", "saidFirst": 2, "fix": "3,4|3,4", "bad": "5,0|5,0", "remade": 0, "errors": [zero, zero, zero, zero],
         });
@@ -4848,7 +4849,8 @@ route GET /b = <html><head><title>t</title></head><body><Host now={false}/></bod
     return out;"##;
     let Some(rs) = in_pages("key-always-fails", src, BOTH, body) else { return };
     let two = |s: &str| format!("{} | {}", s, s);
-    let zero = "division by zero";
+    // With its numbers (FEEDBACK108.md, Q-1637; branch feedback107-109).
+    let zero = "division by zero: `10 / 0`: an int `/` by 0 is an error, so test `d != 0` first";
     for (r, path) in rs.iter().zip(BOTH) {
         let want = serde_json::json!({
             "load": two("1=t,0=t,2=t"), "e0": 2, "add": two("1=t,0=,2=t,5="), "e1": 2, "drop": two("0=,2=t,5="), "fix": two("2=t,5="), "e2": 2,

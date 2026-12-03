@@ -60,9 +60,9 @@ fn a_script_calls_lambdas_and_reads_fields_through_them() {
 fn a_long_while_loop_that_declares_goes_on_in_machine_code() {
     assert_eq!(value("let i = 0\nlet t = 0\nwhile i < 5000 {\n  let y = i\n  t += y\n  i += 1\n}\nt"), "12497500");
     // One that fails there fails as it would have.
-    assert_eq!(error("let i = 0\nwhile i < 5000 {\n  let y = 10 / (100 - i)\n  i += 1\n}\ni"), "3 division by zero");
+    assert_eq!(error("let i = 0\nwhile i < 5000 {\n  let y = 10 / (100 - i)\n  i += 1\n}\ni"), "3 division by zero: `10 / 0`: an int `/` by 0 is an error, so test `d != 0` first");
     // And after it has gone on in machine code.
-    assert_eq!(error("let i = 0\nwhile i < 5000 {\n  let y = 10 / (1000 - i)\n  i += 1\n}\ni"), "3 division by zero");
+    assert_eq!(error("let i = 0\nwhile i < 5000 {\n  let y = 10 / (1000 - i)\n  i += 1\n}\ni"), "3 division by zero: `10 / 0`: an int `/` by 0 is an error, so test `d != 0` first");
 }
 
 #[test]
@@ -91,7 +91,7 @@ fn an_index_into_a_map_or_a_number() {
 #[test]
 fn a_for_with_an_arrow_body_runs_it_and_drops_its_value() {
     assert_eq!(value("let xs = [1, 2]\nfor x in xs => x * 2\nxs"), "[1, 2]");
-    assert_eq!(error("for x in [1, 0] => 1 / x\n1"), "1 division by zero");
+    assert_eq!(error("for x in [1, 0] => 1 / x\n1"), "1 division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first");
 }
 
 #[test]
@@ -192,6 +192,6 @@ fn an_index_into_a_parameter_that_holds_a_map_or_a_number() {
 
 #[test]
 fn a_long_loop_with_no_declaration_fails_in_machine_code_as_it_would_have() {
-    assert_eq!(error("let i = 0\nlet t = 0\nwhile i < 5000 {\n  t = t + 10 / (1000 - i)\n  i += 1\n}\nt"), "4 division by zero");
-    assert_eq!(error("fn f() {\n  let i = 0\n  let t = 0\n  while i < 5000 {\n    t = t + 10 / (1000 - i)\n    i += 1\n  }\n  t\n}\nf()"), "5 division by zero");
+    assert_eq!(error("let i = 0\nlet t = 0\nwhile i < 5000 {\n  t = t + 10 / (1000 - i)\n  i += 1\n}\nt"), "4 division by zero: `10 / 0`: an int `/` by 0 is an error, so test `d != 0` first");
+    assert_eq!(error("fn f() {\n  let i = 0\n  let t = 0\n  while i < 5000 {\n    t = t + 10 / (1000 - i)\n    i += 1\n  }\n  t\n}\nf()"), "5 division by zero: `10 / 0`: an int `/` by 0 is an error, so test `d != 0` first");
 }

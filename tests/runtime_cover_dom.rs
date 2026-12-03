@@ -162,19 +162,19 @@ fn timers_mounts_and_listen_survive_failures_and_components_leaving() {
     let r = run_page(&chrome, "cover-timers.qwe", "/", "cover-timers.js", &[]);
     let want = json!({
         "after": "ran",
-        "runAfterError": ["division by zero"],
+        "runAfterError": ["division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first"],
         "ticks": "5",
-        "everyError": ["division by zero"],
+        "everyError": ["division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first"],
         "pingsAfterHide": true,
         "afterNeverRan": true,
         "afterWhenKept": true,
         "mounted": "good-mount",
-        "mountError": ["division by zero"],
+        "mountError": ["division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first"],
         "flaky": "2",
         "flakyWaited": true,
         "bad": "1,2",
         "hits": { "flaky": 2, "bad": 1 },
-        "listenError": ["division by zero"],
+        "listenError": ["division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first"],
         "errors": []
     });
     assert_eq!(r, want);
@@ -302,7 +302,7 @@ fn channels_follow_components(args: &[&str], via: &str) {
         "bothGotOne": true,
         "boomBoth": true,
         "aHearsOn": true,
-        "boomErrors": ["division by zero"],
+        "boomErrors": ["division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first"],
         "peersWithB": "1",
         "bGotTwo": true,
         "left": true,

@@ -70,7 +70,7 @@ fn a_failed_program_says_how_it_got_there() {
     let d = folder("chain", &[("price.qwe", PRICE), ("main.qwe", &format!("{}\nprint(checkout(2))\nprint(split_bill(0))\n", CHECKOUT))]);
     let o = quillo(&d, &["run", "main.qwe"]);
     assert_eq!(o.status.code(), Some(1));
-    assert_eq!(stderr(&o), "quillo: price.qwe:2: division by zero\n  in share, called at main.qwe:4\n  in split_bill, called at main.qwe:7\n");
+    assert_eq!(stderr(&o), "quillo: price.qwe:2: division by zero: `200 / 0`: an int `/` by 0 is an error, so test `d != 0` first\n  in share, called at main.qwe:4\n  in split_bill, called at main.qwe:7\n");
 }
 
 /// Hot functions run in machine code, where no call is seen.
@@ -80,7 +80,7 @@ fn a_chain_comes_out_the_same_from_compiled_code() {
     let d = folder("chain-jit", &[("main.qwe", src)]);
     let o = quillo(&d, &["run", "main.qwe"]);
     assert_eq!(String::from_utf8_lossy(&o.stdout), "202\n102\n52\n");
-    assert_eq!(stderr(&o), "quillo: main.qwe:1: division by zero\n  in rate, called at main.qwe:2\n  in pay, called at main.qwe:3\n  in twice, called at main.qwe:7\n");
+    assert_eq!(stderr(&o), "quillo: main.qwe:1: division by zero: `100 / 0`: an int `/` by 0 is an error, so test `d != 0` first\n  in rate, called at main.qwe:2\n  in pay, called at main.qwe:3\n  in twice, called at main.qwe:7\n");
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn a_deep_recursion_keeps_its_first_and_last_calls() {
     let d = folder("chain-deep", &[("main.qwe", src)]);
     let text = stderr(&quillo(&d, &["run", "main.qwe"]));
     assert_eq!(text.lines().count(), 12, "{}", text);
-    assert!(text.starts_with("quillo: main.qwe:2: division by zero\n  in down, called at main.qwe:3\n"), "{}", text);
+    assert!(text.starts_with("quillo: main.qwe:2: division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first\n  in down, called at main.qwe:3\n"), "{}", text);
     assert!(text.contains("\n  ... 8991 more calls\n"), "{}", text);
     assert!(text.ends_with("  in down, called at main.qwe:5\n"), "{}", text);
 }
@@ -103,11 +103,11 @@ fn the_chain_is_for_the_log_and_not_for_a_visitor() {
     let a = send(port, "GET", "/pay", &[], "");
     assert_eq!((a.status, a.body.as_str()), (500, "internal error\n"));
     let text = logged(&log, "called at main.qwe:3");
-    assert!(text.contains("main.qwe:1: division by zero\n  in share, called at main.qwe:2\n  in checkout, called at main.qwe:3\n"), "{}", text);
+    assert!(text.contains("main.qwe:1: division by zero: `100 / 0`: an int `/` by 0 is an error, so test `d != 0` first\n  in share, called at main.qwe:2\n  in checkout, called at main.qwe:3\n"), "{}", text);
     let a = send(port, "POST", "/_quillo/rpc/pay", &[], "[]");
     assert_eq!(a.status, 500);
     assert!(!a.body.contains("qwe"), "{}", a.body);
-    logged(&log, "error in server fn `pay`: main.qwe:1: division by zero\n  in share, called at main.qwe:2\n");
+    logged(&log, "error in server fn `pay`: main.qwe:1: division by zero: `100 / 0`: an int `/` by 0 is an error, so test `d != 0` first\n  in share, called at main.qwe:2\n");
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn under_watch_the_page_has_the_chain() {
     let d = folder("chain-watch", &[("main.qwe", FAILS)]);
     let (_guard, port, _) = serving(&d, &["--watch"]);
     let a = send(port, "GET", "/pay", &[], "");
-    assert_eq!(a.body, "internal error: main.qwe:1: division by zero\n  in share, called at main.qwe:2\n  in checkout, called at main.qwe:3\n");
+    assert_eq!(a.body, "internal error: main.qwe:1: division by zero: `100 / 0`: an int `/` by 0 is an error, so test `d != 0` first\n  in share, called at main.qwe:2\n  in checkout, called at main.qwe:3\n");
 }
 
 #[test]
@@ -126,7 +126,7 @@ fn a_log_of_objects_has_the_calls_as_a_field() {
     let text = logged(&log, "division by zero");
     let line = text.lines().find(|l| l.contains("division by zero")).unwrap();
     let j: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{}: {}", e, line));
-    assert_eq!(j["error"], "main.qwe:1: division by zero");
+    assert_eq!(j["error"], "main.qwe:1: division by zero: `100 / 0`: an int `/` by 0 is an error, so test `d != 0` first");
     assert_eq!(j["calls"], serde_json::json!(["in share, called at main.qwe:2", "in checkout, called at main.qwe:3"]));
 }
 

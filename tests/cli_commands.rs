@@ -251,7 +251,8 @@ fn run_stops_at_a_programs_errors_unless_told_not_to_check() {
     let o = quillo(&dir, &["run", "broken.qwe"]);
     assert_eq!(o.status.code(), Some(1));
     assert_eq!(out(&o), "before\n");
-    assert_eq!(err(&o), "quillo: broken.qwe:3: division by zero\n");
+    // With its numbers (FEEDBACK108.md, Q-1637; branch feedback107-109).
+    assert_eq!(err(&o), "quillo: broken.qwe:3: division by zero: `1 / 0`: an int `/` by 0 is an error, so test `d != 0` first\n");
 }
 
 #[test]

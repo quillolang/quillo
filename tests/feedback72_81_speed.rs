@@ -247,7 +247,7 @@ fn a_typed_parameter_is_checked_and_a_component_is_refused() {
     // Neither is answered without a call: the type stops the program as a call's does, and a
     // component given to `map` is said to be one, whatever its body.
     let (ok, out) = run("typed", "print(map(json.parse(\"[1, \\\"b\\\"]\"), (x: int) => 5))\n");
-    assert!(!ok && out.contains("argument `x` of `<fn>` must be int, got str \"b\""), "{}", out);
+    assert!(!ok && out.contains("argument `x` of the function made at main.qwe:1 must be int, got str \"b\""), "{}", out);
     let (ok, out) = run("component", "component Tag(p) {\n    return <b>{p}</b>\n}\nprint(map([1], Tag))\n");
     assert!(!ok && out.contains("`Tag` is a component, which the page runs from its tag"), "{}", out);
 }

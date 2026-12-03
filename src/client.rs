@@ -4087,7 +4087,9 @@ fn too_many(name: &str, got: usize) -> Option<String> {
 /// docs write it (runtime.js's `most`): None for one that takes any number.
 fn most_js(name: &str, js: String) -> Option<String> {
     let m = crate::check::most_args(name)?;
-    Some(format!("W.most({}, {}, {}, {})", js, js_str(name), m, js_str(&crate::check::call_shape(name))))
+    // With the fewest it needs, held to as on the server (FEEDBACK108.md, Q-1641; branch
+    // feedback107-109).
+    Some(format!("W.most({}, {}, {}, {}, {})", js, js_str(name), m, js_str(&crate::check::call_shape(name)), if crate::interp::arity_refusable(name) { crate::check::fewest_args(name) } else { 0 }))
 }
 
 fn lit_js(l: &Lit) -> String {
@@ -6617,7 +6619,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
-                body.push_str("W.fail(\"no `match` arm matches \" + W.short($v));\n");
+                body.push_str("W.noArm($v);\n");
                 self.iife(&body)
             }
             Expr::For(pat, iter, body, line) => {
@@ -7711,7 +7713,7 @@ impl<'a> Compiler<'a> {
             self.pop_scope();
             branches.push(format!("() => {{ {}return {}; }}", pre, body?));
         }
-        which.push_str("W.fail(\"no `match` arm matches \" + W.short($v));\n");
+        which.push_str("W.noArm($v);\n");
         Ok(self.stamped(format!(
             "(() => {{ const {} = W.memo(() => ({})); return W.choose(() => {{\n{}}}, [{}]); }})()",
             v,

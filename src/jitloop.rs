@@ -679,6 +679,11 @@ unsafe extern "C" fn len2(list: *const Value, y: i64, cx: *mut Cx) -> u64 {
     found.unwrap_or_else(|| miss(cx))
 }
 
+// Out of its callers' way: written into `map_count`, this and the error it is given made that
+// function's frame 416 bytes and every count of an int key 14 instructions more (FEEDBACK108.md,
+// slice G's speed review; branch feedback107-109).
+#[cold]
+#[inline(never)]
 fn failed(cx: *mut Cx, e: Ctrl) -> u64 {
     // SAFETY: as `miss`.
     unsafe { (*cx).err = Some(e) };
@@ -988,10 +993,10 @@ unsafe extern "C" fn compare_failed(op: u64, a: i64, aptr: *const u8, alen: u64,
 unsafe extern "C" fn map_count(map: *mut Value, key: i64, op: u64, st: u64, sb: u64, mt: u64, mb: u64, line: u64, cx: *mut Cx) -> u64 {
     // SAFETY: `map` is one of the run's lists and maps, written by nothing else while it runs.
     let Value::Map(m) = (unsafe { &mut *map }) else {
-        return failed(cx, Ctrl::Error(Box::new(crate::error::QuilloError::new("a compiled loop's map is not a map", line as u32))));
+        return not_a_map(cx, line);
     };
     let mut digits = [0u8; 20];
-    let k = crate::interp::int_text(key, &mut digits);
+    let k = count_key(key, &mut digits);
     let at = map_index_of(m, k);
     let old = match at {
         Some(i) => m[i].clone(),
@@ -1027,6 +1032,12 @@ unsafe extern "C" fn map_count(map: *mut Value, key: i64, op: u64, st: u64, sb: 
         Ok(now) => {
             let m = value::sole(m);
             match at {
+                // A number in its place is written over with nothing to let go of, and no call
+                // made to let go of it (see `count_key`).
+                Some(i) if matches!(m[i], Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Nil) => {
+                    // SAFETY: what is overwritten owns nothing.
+                    unsafe { std::ptr::write(&mut m[i], now) }
+                }
                 Some(i) => m[i] = now,
                 None => map_insert(m, k, now),
             }
@@ -1034,6 +1045,38 @@ unsafe extern "C" fn map_count(map: *mut Value, key: i64, op: u64, st: u64, sb: 
         }
         Err(e) => failed(cx, e),
     }
+}
+
+/// An int key's digits for `map_count`, written in it rather than called (`interp::int_text`'s
+/// loop): with the map's search no longer written into `map_index_of` once other files' code grew
+/// (rustc's choice, not this file's), each count took 15 instructions more; this call and the one
+/// to let go of the number a count replaces (above) make them up (FEEDBACK108.md, slice G's speed
+/// review; branch feedback107-109).
+#[inline(always)]
+fn count_key(i: i64, buf: &mut [u8; 20]) -> &str {
+    let mut n = i.unsigned_abs();
+    let mut at = buf.len();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if i < 0 {
+        at -= 1;
+        buf[at] = b'-';
+    }
+    // SAFETY: ASCII digits and a sign, written just above.
+    unsafe { std::str::from_utf8_unchecked(&buf[at..]) }
+}
+
+/// `map_count` given what is no map, said apart from it (as `failed`; slice G's speed review).
+#[cold]
+#[inline(never)]
+fn not_a_map(cx: *mut Cx, line: u64) -> u64 {
+    failed(cx, Ctrl::Error(Box::new(crate::error::QuilloError::new("a compiled loop's map is not a map", line as u32))))
 }
 
 // `map_count`'s look-up and its insert, each a call of its own, as they were in 0.8.10: built
@@ -1046,6 +1089,7 @@ unsafe extern "C" fn map_count(map: *mut Value, key: i64, op: u64, st: u64, sb: 
 fn map_index_of(m: &value::Map, k: &str) -> Option<usize> {
     m.get_index_of(k)
 }
+
 
 #[inline(never)]
 fn map_insert(m: &mut value::Map, k: &str, now: Value) {
@@ -1067,7 +1111,9 @@ unsafe extern "C" fn arith_failed(op: u64, ta: u64, a: u64, tb: u64, b: u64, lin
 /// its `--timeout` (2, `Gen::stopped_inside`).
 unsafe extern "C" fn plain_failed(what: u64, line: u64, cx: *mut Cx) {
     let msg = match what {
-        0 => "integer overflow".to_string(),
+        // The interpreter's words for `-x` of the smallest int (FEEDBACK108.md, Q-1637; branch
+        // feedback107-109).
+        0 => crate::interp::NEG_OVERFLOW.to_string(),
         1 => "`range`: a step of 0 never gets anywhere".to_string(),
         _ => crate::httpd::over_compute(),
     };

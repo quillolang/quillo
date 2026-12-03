@@ -254,8 +254,12 @@ fn whole(x: f64) -> Value {
     back(x, true)
 }
 
-fn overflow(line: u32) -> Ctrl {
-    Ctrl::Error(Box::new(crate::QuilloError::new("integer overflow", line)))
+/// The builtin `f`'s int past an int, said with its name (FEEDBACK108.md, Q-1637; branch
+/// feedback107-109).
+#[cold]
+#[inline(never)]
+fn overflow(f: &str, line: u32) -> Ctrl {
+    Ctrl::Error(Box::new(crate::QuilloError::new(format!("integer overflow: `{}` gives an int past what an int holds; use floats", f), line)))
 }
 
 // ---- sums --------------------------------------------------------------
@@ -1070,7 +1074,7 @@ fn rounded(args: &[Value], f: &str, line: u32, r: fn(f64) -> f64) -> R {
     // Past an int: from 2^63 up, or below -2^63. The test was 9.2e18, below 2^63, so
     // `math.trunc(9.2e18)` overflowed, which `int` takes (FEEDBACK55.md, Q-793; branch feedback55).
     if !(-9223372036854775808.0..9223372036854775808.0).contains(&y) {
-        return Err(overflow(line));
+        return Err(overflow(f, line));
     }
     Ok(Value::Int(y as i64))
 }
@@ -1119,7 +1123,8 @@ fn natural(args: &[Value], i: usize, f: &str, line: u32) -> Result<i64, Ctrl> {
 
 fn m_factorial(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let n = natural(&args, 0, "math.factorial", line)?;
-    (1..=n).try_fold(1i64, |a, k| a.checked_mul(k)).map(Value::Int).ok_or_else(|| overflow(line))
+    // Its limit (FEEDBACK108.md, Q-1637; branch feedback107-109).
+    (1..=n).try_fold(1i64, |a, k| a.checked_mul(k)).map(Value::Int).ok_or_else(|| Ctrl::Error(Box::new(crate::QuilloError::new(format!("integer overflow: `math.factorial({})` is past the largest int: 20 is the largest that fits", n), line))))
 }
 
 fn gcd(mut a: i64, mut b: i64) -> i64 {
@@ -1140,7 +1145,7 @@ fn ints(args: &[Value], f: &str, line: u32) -> Result<Vec<i64>, Ctrl> {
 fn m_gcd(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let v = ints(&args, "math.gcd", line)?;
     if v.contains(&i64::MIN) {
-        return Err(overflow(line));
+        return Err(overflow("math.gcd", line));
     }
     Ok(Value::Int(v.into_iter().fold(0, gcd)))
 }
@@ -1154,8 +1159,8 @@ fn m_lcm(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     }
     let mut acc = 1i64;
     for n in v {
-        let n = n.checked_abs().ok_or_else(|| overflow(line))?;
-        acc = (acc / gcd(acc, n)).checked_mul(n).ok_or_else(|| overflow(line))?;
+        let n = n.checked_abs().ok_or_else(|| overflow("math.lcm", line))?;
+        acc = (acc / gcd(acc, n)).checked_mul(n).ok_or_else(|| overflow("math.lcm", line))?;
     }
     Ok(Value::Int(acc))
 }
@@ -1171,7 +1176,7 @@ fn m_comb(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     for i in 0..k as u128 {
         r = r * (n as u128 - i) / (i + 1);
         if r > i64::MAX as u128 {
-            return Err(overflow(line));
+            return Err(overflow("math.comb", line));
         }
     }
     Ok(Value::Int(r as i64))
@@ -1183,7 +1188,7 @@ fn m_perm(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if k > n {
         return Ok(Value::Int(0));
     }
-    ((n - k + 1)..=n).try_fold(1i64, |a, x| a.checked_mul(x)).map(Value::Int).ok_or_else(|| overflow(line))
+    ((n - k + 1)..=n).try_fold(1i64, |a, x| a.checked_mul(x)).map(Value::Int).ok_or_else(|| overflow("math.perm", line))
 }
 
 fn m_isqrt(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
@@ -1234,7 +1239,7 @@ fn m_prod(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let mut acc = given(&args, 1).cloned().unwrap_or(Value::Int(1));
     for x in l {
         acc = match (&acc, x) {
-            (Value::Int(a), Value::Int(b)) => Value::Int(a.checked_mul(*b).ok_or_else(|| overflow(line))?),
+            (Value::Int(a), Value::Int(b)) => Value::Int(a.checked_mul(*b).ok_or_else(|| overflow("math.prod", line))?),
             _ => match (acc.as_f64(), x.as_f64()) {
                 (Some(a), Some(b)) => Value::Float(a * b),
                 _ => return fail(line, format!("`math.prod` expects numbers, got {}", x.type_name())),
@@ -1274,7 +1279,7 @@ fn dot(args: &[Value], f: &str, line: u32) -> R {
         let mut acc = 0i64;
         for (x, y) in p.iter().zip(q) {
             if let (Value::Int(x), Value::Int(y)) = (x, y) {
-                acc = x.checked_mul(*y).and_then(|m| acc.checked_add(m)).ok_or_else(|| overflow(line))?;
+                acc = x.checked_mul(*y).and_then(|m| acc.checked_add(m)).ok_or_else(|| overflow(f, line))?;
             }
         }
         return Ok(Value::Int(acc));
@@ -2004,7 +2009,7 @@ fn arith(op: Op, a: &Value, b: &Value, f: &str, line: u32) -> R {
                     x.checked_div(y)
                 }
             };
-            r.map(Value::Int).ok_or_else(|| overflow(line))
+            r.map(Value::Int).ok_or_else(|| overflow(f, line))
         }
         _ => match (a.as_f64(), b.as_f64()) {
             (Some(x), Some(y)) => Ok(Value::Float(float_op(op, x, y))),
@@ -2127,7 +2132,7 @@ fn accumulate(args: &[Value], op: Op, f: &str, line: u32) -> R {
                     Op::Mul => acc.checked_mul(*n),
                     _ => acc.checked_add(*n),
                 }
-                .ok_or_else(|| overflow(line))?
+                .ok_or_else(|| overflow(f, line))?
             };
             t.push(acc);
         }

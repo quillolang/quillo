@@ -80,7 +80,7 @@ fn decimals_past_28_places_round_as_on_the_server() {
     same_is("", "dec(\"0.00000000000001\") * dec(\"0.000000000000035\")", "0.0000000000000000000000000004m");
     // Past 96 bits, too: what is kept is rounded, or there is no room at all.
     same_is("", "dec(\"7922816251426433759354395033.5\") * dec(\"10\")", "79228162514264337593543950335m");
-    same_error("dec(\"79228162514264337593543950335\") * dec(\"2\")", "decimal overflow");
+    same_error("dec(\"79228162514264337593543950335\") * dec(\"2\")", "decimal overflow: 79228162514264337593543950335m * 2m is past the largest dec, 79228162514264337593543950335; a float holds numbers this large");
     // Written with zeros past what a decimal holds, the zeros go and the value stays.
     same_is("", "dec(\"1.00000000000000000000000000000\")", "1.0000000000000000000000000000m");
     same_is("", "dec(\"-2.500000000000000000000000000000000\")", "-2.5000000000000000000000000000m");
@@ -106,7 +106,7 @@ fn ints_past_2_53_meet_floats_and_wrong_types() {
     same_error("9007199254740993 - \"x\"", "cannot subtract int and str");
     same_error("9007199254740993 * [1]", "cannot multiply int and list");
     same_error("\"2\" / 9007199254740993", "cannot divide str and int");
-    same_error("9007199254740993 % null", "cannot take the remainder of int and null");
+    same_error("9007199254740993 % null", "cannot take the remainder of int and null: a missing map key, a field of null and `xs[i]` past the end are null; give a default with `x ?? 0`");
 }
 
 #[test]
@@ -115,8 +115,8 @@ fn float_division_by_zero_is_infinite_and_int_division_stops() {
         return;
     }
     same_is("", "[1.5 / 0, -1.5 / 0, 1.5 % 0, 0.5 / 0 > 1000000]", "[inf, -inf, NaN, true]");
-    same_error("7 / 0", "division by zero");
-    same_error("-7 % 0", "division by zero");
+    same_error("7 / 0", "division by zero: `7 / 0`: an int `/` by 0 is an error, so test `d != 0` first");
+    same_error("-7 % 0", "division by zero: `-7 % 0`: an int `%` by 0 is an error, so test `d != 0` first");
 }
 
 #[test]
@@ -183,8 +183,8 @@ fn range_with_a_step_counts_either_way() {
         "[[0, 3, 6, 9], [10, 7, 4, 1], [], [], [0], [-3, -1, 1], [], []]",
     );
     same_error("range(0, 10, 0)", "`range`: a step of 0 never gets anywhere");
-    same_error("range(0, 100000000, 1)", "range is too large");
-    same_error("range(100000000, 0, -1)", "range is too large");
+    same_error("range(0, 100000000, 1)", "range is too large: `range(0, 100000000, 1)` would hold 100,000,000 ints, and a range holds at most 10,000,000; `for i in a..b` loops without making the list");
+    same_error("range(100000000, 0, -1)", "range is too large: `range(100000000, 0, -1)` would hold 100,000,000 ints, and a range holds at most 10,000,000; `for i in a..b` loops without making the list");
     same_error("range(0, 1.5, 1)", "`range` expects an int as argument 2, got float");
     same_error("range(0, 10, \"2\")", "`range` expects an int as argument 3, got str");
 }
