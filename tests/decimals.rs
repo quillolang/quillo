@@ -140,7 +140,7 @@ fn dec_converts_exactly() {
         "[12.50m, -0.05m, 0.001m, 42m, 0.1m, true, 1.5m, 2m]",
     );
     same("[dec(\"abc\"), dec(\"1.2.3\"), dec(true), dec(\"0.00000000000000000000000000001\")]",
-        "[err(\"not a decimal: \\\"abc\\\"\"), err(\"not a decimal: \\\"1.2.3\\\"\"), err(\"cannot convert bool to dec\"), err(\"not a decimal: \\\"0.00000000000000000000000000001\\\"\")]");
+        "[err(\"`dec`: \\\"abc\\\" is not a decimal\"), err(\"`dec`: \\\"1.2.3\\\" is not a decimal\"), err(\"cannot convert bool to dec\"), err(\"`dec`: \\\"0.00000000000000000000000000001\\\" is not a decimal\")]");
     assert_eq!(ev("dec(1e300)"), "err(\"cannot convert float to dec: it is too large, or not a number\")");
     // Zero, with more zeros after the point than a decimal keeps (the fuzz
     // target `decimal` found these refused).

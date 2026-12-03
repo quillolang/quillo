@@ -551,7 +551,8 @@ fn serving_no_instances_is_an_error() {
     let e = quillo::server::serve_many(Vec::new(), "127.0.0.1:0", 1).unwrap_err();
     assert_eq!(e, "no instances");
     let e = quillo::server::serve_many(Vec::new(), "256.0.0.1:1", 1).unwrap_err();
-    assert!(e.starts_with("cannot listen on 256.0.0.1:1"), "{}", e);
+    // In words (FEEDBACK108.md, Q-1654; branch feedback107-109).
+    assert_eq!(e, "--host 256.0.0.1 is not an address or a host name this machine knows");
 }
 
 #[test]

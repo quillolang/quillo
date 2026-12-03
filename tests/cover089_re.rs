@@ -257,13 +257,17 @@ fn a_pattern_that_does_not_compile_is_its_error_on_a_long_text() {
     std::fs::write(d.join("short.txt"), "aaa").unwrap();
     let list = words(3_000, 9).join("|");
     let (ends, odd) = (list.clone() + "\\", list.replacen('|', "\\q|", 1));
+    // Said with the pattern, cut, and the place (FEEDBACK108.md, Q-1651; branch feedback107-109).
+    let cut = |p: &str| format!("the pattern \"{}…\" ({} characters)", p.chars().take(40).collect::<String>(), p.chars().count());
+    let ends_said = format!("`re.find_all`: {}, at character {}: the pattern ends with `\\`", cut(&ends), ends.chars().count());
+    let odd_said = format!("`re.test`: {}, at character {}: `\\q` is not one of the escapes patterns have", cut(&odd), list.find('|').unwrap() + 1);
     // The pattern and flags from data, as `quillo check` would refuse them written out.
     for (f, p, flags, want) in [
-        ("re.test", "(ab", "", "`re.test`: `(` without its `)`"),
-        ("re.find", "a{2,1}", "", "`re.find`: in {n,m}, n is more than m"),
+        ("re.test", "(ab", "", "`re.test`: the pattern \"(ab\" has a `(` at character 1 without its `)`"),
+        ("re.find", "a{2,1}", "", "`re.find`: the pattern \"a{2,1}\", at character 2: in {n,m}, n is more than m"),
         ("re.find_all", "a", "x", "`re.find_all`: the flags are `i` (any case), `m` (^ and $ at each line) and `s` (. matches line breaks), each once; got \"x\""),
-        ("re.find_all", ends.as_str(), "", "`re.find_all`: the pattern ends with `\\`"),
-        ("re.test", odd.as_str(), "", "`re.test`: `\\q` is not one of the escapes patterns have"),
+        ("re.find_all", ends.as_str(), "", ends_said.as_str()),
+        ("re.test", odd.as_str(), "", odd_said.as_str()),
     ] {
         std::fs::write(d.join("p.txt"), p).unwrap();
         std::fs::write(d.join("f.txt"), flags).unwrap();

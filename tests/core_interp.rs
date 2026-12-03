@@ -184,7 +184,7 @@ fn arithmetic_on_the_rarer_kinds() {
 fn a_range_of_the_program_s_own_is_called() {
     assert_eq!(gives("fn range(a, b) = [a, b]\nfor i in range(1, 2) => i * 10"), "[10, 20]");
     assert_eq!(gives("let range = (a) => [a]\nfor i in range(1) => i"), "[1]");
-    assert_eq!(fails("for i in range(\"a\", 2) { i }").1, "`range` expects an int as argument 1, got str");
+    assert_eq!(fails("for i in range(\"a\", 2) { i }").1, "`range`'s `a` must be int, got str \"a\"");
 }
 
 #[test]

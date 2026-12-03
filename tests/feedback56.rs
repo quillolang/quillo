@@ -2746,7 +2746,7 @@ fn c1_what_a_tool_says_is_a_result() {
     assert_eq!(error(door.call("page", json!({ "which": 1 }))), "a tool answers with data, not a page");
     // A builtin's error and a failure: `internal error`, the real one on stderr.
     assert_eq!(error(door.call("boom", json!({ "n": 1 }))), "internal error");
-    door.says("not an int: \"x1\"");
+    door.says("`int`: \"x1\" is not an int");
     assert_eq!(error(door.call("crash", json!({}))), "internal error");
     door.says("error in tool `crash`");
     door.says("unwrap of an error: on purpose");

@@ -35,7 +35,8 @@ pub fn install(m: &mut Map) {
 fn text(args: &[Value], i: usize, f: &str, line: u32) -> Result<std::sync::Arc<str>, Ctrl> {
     match args.get(i) {
         Some(Value::Str(s) | Value::Css(s)) => Ok(s.clone()),
-        other => fail(line, format!("`crypto.{}` expects a str as argument {}, got {}", f, i + 1, other.map_or("nothing", |v| v.type_name()))),
+        // In `quillo check`'s words, with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).
+        other => fail(line, crate::builtins::arg_refused(&format!("crypto.{}", f), i, "a str", other)),
     }
 }
 

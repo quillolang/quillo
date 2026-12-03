@@ -108,11 +108,11 @@ fn list_functions_take_null_as_an_empty_list() {
     assert_eq!(ev("[sum(null), first(null), count(null), sort(null), reverse([])]"), "[0, null, 0, [], []]");
     assert_eq!(ev("count([1, 2, 3])"), "3");
     assert_eq!(ev("count([1, 2, 3], (x) => x > 1)"), "2");
-    fails("sum(5)", "`sum` expects a list as argument 1, got int");
+    fails("sum(5)", "`sum`'s `xs` must be list, got int 5");
     fails("slice(5, 0, 1)", "`slice` expects a list or str, got int");
     fails("reverse(5)", "`reverse` expects a list or str, got int");
     fails("index_of(5, 1)", "`index_of` expects a list or str, got int");
-    fails("keys(5)", "`keys` expects a map as argument 1, got int");
+    fails("keys(5)", "`keys`'s `m` must be map, got int 5");
     assert_eq!(ev("keys(null)"), "[]");
 }
 
@@ -165,8 +165,8 @@ fn sleep_takes_milliseconds() {
 fn rounding_a_dec_says_what_is_wrong() {
     assert_eq!(ev("round(1.25m, 1)"), "1.2m");
     assert_eq!(ev("round(1.25m, null, null)"), "1m");
-    fails("round(1.25m, \"x\")", "`round` expects an int as argument 2, got str");
-    fails("round(1.25m, 1, 5)", "`round` expects a str as argument 3, got int");
+    fails("round(1.25m, \"x\")", "`round`'s `digits` must be int, got str \"x\"");
+    fails("round(1.25m, 1, 5)", "`round`'s `mode` must be str, got int 5");
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn small_refusals() {
     fails("js_new()", "`js` takes the name of what it calls first");
     fails("sql_name()", "`sql_name` takes a name");
     fails("sql_param()", "`sql_param` takes a name");
-    fails("navigate(5)", "`navigate` expects a str as argument 1, got int");
+    fails("navigate(5)", "`navigate`'s `path` must be str, got int 5");
     fails("tenant_from(\"\")", "`tenant_from` needs a domain such as \"example.com\"");
     fails("tenant_from(\"a/b\")", "`tenant_from` needs a domain such as \"example.com\", got \"a/b\"");
     fails("tenant_from(5)", "`tenant_from` expects a domain or a function of the request, got int");
@@ -230,7 +230,9 @@ fn what_only_the_browser_does() {
     fails("notify(\"Saved\")", "`ask` and `notify` speak to someone in the browser");
     assert_eq!(ev("navigate(\"/next\")"), "null");
     assert_eq!(ev("waiting(1)"), "false");
-    assert_eq!(ev("js(\"Chart\", 1)"), "null");
+    // On the server, `js` is an error now, no null (FEEDBACK108.md, Q-1650, the user's decision; branch
+    // feedback107-109).
+    fails("js(\"Chart\", 1)", "`js` calls the browser's JavaScript, and the top level runs on the server: call it in a component's event handler or @mount");
 }
 
 #[test]
@@ -364,7 +366,7 @@ fn files_are_written_and_deleted_inside_the_program_folder() {
 
     std::fs::create_dir_all(d.join("dir")).unwrap();
     let e = run_in(&d, "write_file(\"dir\", \"x\")");
-    assert!(e.starts_with("err(\"write_file: dir: "), "{}", e);
+    assert_eq!(e, "err(\"write_file: dir is a folder, not a file\")");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -639,7 +641,8 @@ fn a_record_is_told_what_is_wrong_in_a_list_of_shapes() {
     assert_eq!(run("Line(null)"), "err(\"Line: `sku` is missing\")");
     assert_eq!(run("Tag(\"a\")"), "\"a\"");
     assert_eq!(run("Tag(\"c\")"), "err(\"Tag: must be \\\"a\\\" | \\\"b\\\", got str \\\"c\\\"\")");
-    assert_eq!(run("Tag()"), "err(\"Tag: must be \\\"a\\\" | \\\"b\\\", got null null\")");
+    // null said once (FEEDBACK108.md, Q-1605, found in review; branch feedback107-109).
+    assert_eq!(run("Tag()"), "err(\"Tag: must be \\\"a\\\" | \\\"b\\\", got null\")");
 }
 
 #[test]
@@ -693,8 +696,8 @@ fn a_record_with_no_such_name_cannot_be_made() {
 
 #[test]
 fn crypto_says_what_it_takes() {
-    fails("crypto.sha256(5)", "`crypto.sha256` expects a str as argument 1, got int");
-    fails("crypto.hmac(\"key\")", "`crypto.hmac` expects a str as argument 2, got nothing");
+    fails("crypto.sha256(5)", "`crypto.sha256`'s `text` must be str, got int 5");
+    fails("crypto.hmac(\"key\")", "`crypto.hmac`'s `text` must be str, got nothing");
     fails("crypto.token(0)", "`crypto.token` takes a number of bytes from 1 to 1024, got 0");
     fails("crypto.token(1025)", "`crypto.token` takes a number of bytes from 1 to 1024, got 1025");
     fails("crypto.token(\"x\")", "`crypto.token` takes a number of bytes from 1 to 1024, got \"x\"");

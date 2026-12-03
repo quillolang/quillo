@@ -1541,7 +1541,9 @@ fn a_plugin_that_does_nothing_is_not_the_servers_own() {
     };
     let said = run("let K = hi(\"ünï\")");
     assert!(said.contains("listening"), "{}", said);
-    let refused = "`K` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and would be sent to every browser";
+    // Said by the checker as the start reads the program, naming the component (FEEDBACK108.md,
+    // Q-1622; branch feedback107-109).
+    let refused = "main.qwe:6: error: `K` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and <Pay> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`";
     assert!(run("let K = home(\"x\")").contains(refused));
     assert!(run("let K = \"x\".home()").contains(refused));
 }

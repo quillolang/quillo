@@ -326,7 +326,8 @@ fn confirm_says_its_usage_and_stops_on_what_it_cannot_take() {
     assert!(out.contains("quillo confirm: no program: main.qwe is not a file (name the main .qwe file first)"), "{}", out);
     let (code, out) = quillo(&d, &["confirm", "app.QWE"]);
     assert_eq!(code, Some(2), "{}", out);
-    assert!(out.contains("no program: app.QWE is not a file"), "{}", out);
+    // Said as every command says it (FEEDBACK108.md, Q-1654; branch feedback107-109).
+    assert!(out.contains("quillo: there is no app.QWE here (in "), "{}", out);
     // A folder named like a program is not one.
     std::fs::create_dir_all(d.join("dir.qwe")).unwrap();
     assert_eq!(quillo(&d, &["confirm", "dir.qwe"]).0, Some(2));
@@ -1089,7 +1090,7 @@ fn a_path_past_a_link_is_held_where_the_system_takes_it() {
         assert!(out.contains(&format!("{}\n", line)), "{}: {}", line, out);
     }
     let real = shared.canonicalize().unwrap();
-    assert!(out.contains(&format!("err(\"image: {}/c.png is not confirmed for main.qwe (quillo confirm)\")", real.display())), "{}", out);
+    assert!(out.contains(&format!("err(\"image.convert: {}/c.png is not confirmed for main.qwe (quillo confirm)\")", real.display())), "{}", out);
     assert!(out.contains(&format!("quillo: main.qwe: the path {}/y.bin was refused: it is not confirmed for this file", real.display())), "{}", out);
     // Nothing written in shared/ but in the folder confirmed; what was there is as it was.
     assert_eq!(read(&shared.join("y.bin")), "secret");

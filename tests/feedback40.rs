@@ -190,7 +190,8 @@ fn an_app_without_the_services_file_asks_the_running_service_for_its_functions()
     let gone = format!("billing=http://127.0.0.1:{}", free_port());
     let (code, said) = to_the_end(&app, &["run", "main.qwe", "--port", "0", "--no-check", "--service-url", &gone], 30);
     assert_eq!(code, Some(1), "{}", said);
-    assert!(said.contains("billing.qwe is not here, and service billing did not give its functions"), "{}", said);
+    // The address said once, in words (FEEDBACK108.md, Q-1647; branch feedback107-109).
+    assert!(said.contains(&format!("main.qwe:1: service billing: billing.qwe is not here, and nothing answers at {} (connection refused) to give its functions", gone.trim_start_matches("billing="))), "{}", said);
 
     // With another secret, the service does not give them.
     let other = "not-the-secret-but-as-long-as-the-secret";

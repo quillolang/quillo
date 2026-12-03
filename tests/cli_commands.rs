@@ -351,7 +351,8 @@ fn docs_writes_the_programs_api_as_openapi() {
     assert!(err(&o).starts_with("quillo: bad.qwe:1: the `(` on line 1 is never closed: add `)` where it ends"), "{}", err(&o));
     let o = quillo(&dir, &["docs", "nope.qwe"]);
     assert_eq!(o.status.code(), Some(1));
-    assert!(err(&o).starts_with("quillo: cannot read nope.qwe"), "{}", err(&o));
+    // One way for every command (FEEDBACK108.md, Q-1654; branch feedback107-109).
+    assert!(err(&o).starts_with("quillo: there is no nope.qwe here (in "), "{}", err(&o));
 }
 
 #[test]
@@ -362,7 +363,7 @@ fn build_with_nothing_to_build_says_so() {
     assert_eq!(out(&o), "app.qwe uses no .qwer files: nothing to build\n");
     let o = quillo(&dir, &["build", "nope.qwe"]);
     assert_eq!(o.status.code(), Some(1));
-    assert!(err(&o).starts_with("quillo: cannot read nope.qwe"), "{}", err(&o));
+    assert!(err(&o).starts_with("quillo: there is no nope.qwe here (in "), "{}", err(&o));
 }
 
 /// What the prompt said, given these lines.
@@ -454,7 +455,7 @@ fn run_of_a_file_that_is_not_there_fails() {
     assert!(err(&o).starts_with("quillo: "), "{}", err(&o));
     let o = quillo(&dir, &["run", "nope.qwe", "--split"]);
     assert_eq!(o.status.code(), Some(1));
-    assert!(err(&o).starts_with("quillo: cannot read nope.qwe"), "{}", err(&o));
+    assert!(err(&o).starts_with("quillo: there is no nope.qwe here (in "), "{}", err(&o));
 }
 
 #[test]
@@ -462,7 +463,9 @@ fn a_command_beside_a_program_needs_the_programs_folder() {
     let dir = folder("with-nofolder", &[]);
     let (code, text) = refused(&dir, &["run", "gone/app.qwe", "--with", "echo hi"]);
     assert_eq!(code, 1);
-    assert!(text.starts_with("quillo: --with \"echo hi\": "), "{}", text);
+    // The program not there is said first, as every command says it (FEEDBACK108.md, Q-1654;
+    // branch feedback107-109).
+    assert!(text.starts_with("quillo: there is no gone/app.qwe here (in "), "{}", text);
 }
 
 #[test]

@@ -101,7 +101,8 @@ fn install(m: &mut Map, prefix: &str, fns: &[(&'static str, BuiltinFn)]) {
 /// work on floats, which a decimal becomes only when asked.
 fn fail<T>(line: u32, msg: impl Into<String>) -> Result<T, Ctrl> {
     let msg = msg.into();
-    if msg.ends_with(" dec") || msg.contains(" dec and ") {
+    // "…, got dec 2m", with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).
+    if msg.ends_with(" dec") || msg.contains(" dec and ") || msg.contains(", got dec ") {
         return crate::interp::fail(line, format!("{}{}", msg, crate::interp::FLOAT_ONLY));
     }
     crate::interp::fail(line, msg)
@@ -118,7 +119,8 @@ fn given(args: &[Value], i: usize) -> Option<&Value> {
 fn num(args: &[Value], i: usize, f: &str, line: u32) -> Result<f64, Ctrl> {
     match args.get(i).and_then(Value::as_f64) {
         Some(x) => Ok(x),
-        None => fail(line, format!("`{}` expects a number as argument {}, got {}", f, i + 1, tn(args.get(i)))),
+        // In `quillo check`'s words, with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).
+        None => fail(line, crate::builtins::arg_refused(f, i, "a number", args.get(i))),
     }
 }
 
@@ -133,7 +135,7 @@ fn int(args: &[Value], i: usize, f: &str, line: u32) -> Result<i64, Ctrl> {
     match args.get(i) {
         Some(Value::Int(n)) => Ok(*n),
         Some(Value::Float(x)) if x.fract() == 0.0 && x.abs() < 9.0e15 => Ok(*x as i64),
-        other => fail(line, format!("`{}` expects an int as argument {}, got {}", f, i + 1, tn(other))),
+        other => fail(line, crate::builtins::arg_refused(f, i, "an int", other)),
     }
 }
 
@@ -148,7 +150,7 @@ fn text_or<'a>(args: &'a [Value], i: usize, f: &str, line: u32, default: &'a str
     match given(args, i) {
         None => Ok(default),
         Some(Value::Str(s) | Value::Css(s)) => Ok(s),
-        other => fail(line, format!("`{}` expects a str as argument {}, got {}", f, i + 1, tn(other))),
+        other => fail(line, crate::builtins::arg_refused(f, i, "a str", other)),
     }
 }
 
@@ -156,7 +158,7 @@ fn list<'a>(args: &'a [Value], i: usize, f: &str, line: u32) -> Result<&'a [Valu
     match args.get(i) {
         Some(Value::List(l)) => Ok(l),
         Some(Value::Nil) => Ok(&[]),
-        other => fail(line, format!("`{}` expects a list as argument {}, got {}", f, i + 1, tn(other))),
+        other => fail(line, crate::builtins::arg_refused(f, i, "a list", other)),
     }
 }
 
@@ -2300,7 +2302,7 @@ fn v_arange(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
 fn arg_num(args: &[Value], i: usize, f: &str, line: u32) -> R {
     match args.get(i) {
         Some(v @ (Value::Int(_) | Value::Float(_))) => Ok(v.clone()),
-        other => fail(line, format!("`{}` expects a number as argument {}, got {}", f, i + 1, tn(other))),
+        other => fail(line, crate::builtins::arg_refused(f, i, "a number", other)),
     }
 }
 

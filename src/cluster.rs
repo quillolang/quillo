@@ -62,7 +62,8 @@ impl Membership {
     }
 
     fn post(&self, path_and_query: &str, body: Option<&str>) -> Result<(), String> {
-        let rq = ureq::post(&format!("{}{}", self.admin.trim_end_matches('/'), path_and_query))
+        let to = format!("{}{}", self.admin.trim_end_matches('/'), path_and_query);
+        let rq = ureq::post(&to)
             .timeout(Duration::from_secs(5))
             .set("authorization", &format!("Bearer {}", self.secret));
         let r = match body {
@@ -74,7 +75,8 @@ impl Membership {
             Err(ureq::Error::Status(code, resp)) => {
                 Err(format!("{} {}", code, resp.into_string().unwrap_or_default().trim()))
             }
-            Err(e) => Err(e.to_string()),
+            // In words, without the address again (FEEDBACK108.md, Q-1647; branch feedback107-109).
+            Err(e) => Err(crate::fetch::net_words(&to, &e.to_string(), false).unwrap_or_else(|| crate::fetch::scrub_credentials(&e.to_string()))),
         }
     }
 }
@@ -108,7 +110,7 @@ pub fn join(shared: Arc<Shared>, m: Membership) {
                     ok = Some(true);
                 }
                 Err(e) if ok != Some(false) => {
-                    eprintln!("quillo: cannot register with {}: {} (trying again)", heartbeat.admin, e);
+                    eprintln!("quillo: cannot register with limer at {}: {} (trying again)", crate::fetch::url_shown(&heartbeat.admin), e);
                     ok = Some(false);
                 }
                 _ => {}

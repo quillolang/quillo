@@ -145,7 +145,7 @@ fn image_convert_writes_the_format_its_target_names() {
     // A name that says no format it writes, and none said: an error value, nothing written.
     for name in ["out.gif", "noext", "out.png.bak"] {
         let r = ev(&format!("image.convert(\"in.png\", \"{}\")", name));
-        assert_eq!(r, format!("err(\"image: {}: its name says no format to write: end it in .jpg, .png or .webp, or give format: \\\"jpeg\\\", \\\"png\\\" or \\\"webp\\\"\")", name));
+        assert_eq!(r, format!("err(\"image.convert: {}: its name says no format to write: end it in .jpg, .png or .webp, or give format: \\\"jpeg\\\", \\\"png\\\" or \\\"webp\\\"\")", name));
         assert!(!d.join(name).exists(), "{}", name);
     }
 }

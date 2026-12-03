@@ -520,8 +520,8 @@ fn regular_expressions_match_the_same_in_the_browser() {
         ("a{2,1}", "n is more than m"),
         ("a{,3}", "`{` on its own"),
         ("a]", "`]` on its own"),
-        ("(a", "`(` without its `)`"),
-        ("a)", "`)` without its `(`"),
+        ("(a", "has a `(` at character 1 without its `)`"),
+        ("a)", "has a `)` at character 2 without its `(`"),
         ("[z-a]", "lower character"),
         ("[\\d-z]", "between two characters"),
         ("\\q", "not one of the escapes"),
@@ -539,7 +539,7 @@ fn regular_expressions_match_the_same_in_the_browser() {
     same_error("", "re.test(\"a\", \"a\", \"g\")", "the flags are");
     same_error("", "re.replace(\"a\", \"(a)\", \"$2\")", "the pattern has 1 group");
     same_error("", "re.replace(\"a\", \"a\", \"$<x>\")", "no group is named `x`");
-    same_error("", "re.find(\"a\", 1)", "expects a str as argument 2");
+    same_error("", "re.find(\"a\", 1)", "`re.find`'s `pattern` must be str, got int 1");
 }
 
 #[test]

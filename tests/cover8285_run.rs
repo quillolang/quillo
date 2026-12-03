@@ -485,7 +485,7 @@ fn save_cut_short_long_names_a_closed_folder_and_max_memory() {
     assert_eq!(lines[2], format!("cache/{}", four), "{}", out);
     assert_eq!(std::fs::read(d.path().join("cache").join(&four)).unwrap(), b"hello");
     if closed {
-        assert_eq!(lines[3], "err(\"http: save: ro/a.bin: Permission denied (os error 13)\")", "{}", out);
+        assert_eq!(lines[3], "err(\"http: save: cannot write ro/a.bin: permission denied\")", "{}", out);
         assert!(!ro.join("a.bin").exists());
     }
     assert!(parts_in(&d.path().join("cache")).is_empty() && parts_in(&ro).is_empty(), "{:?}", parts_in(&d.path().join("cache")));
@@ -529,12 +529,12 @@ fn a_held_save_or_conversion_writes_only_where_confirmed() {
     let printed: Vec<&str> = out.lines().filter(|l| !l.starts_with("quillo:")).collect();
     assert_eq!(
         printed,
-        ["5", "err(\"http.get: save: other/b.bin is not confirmed for main.qwe (quillo confirm)\")", "err(\"image: other/out.png is not confirmed for main.qwe (quillo confirm)\")"],
+        ["5", "err(\"http.get: save: other/b.bin is not confirmed for main.qwe (quillo confirm)\")", "err(\"image.convert: other/out.png is not confirmed for main.qwe (quillo confirm)\")"],
         "{}",
         out
     );
     assert!(out.contains("quillo: main.qwe: the path other/b.bin was refused: it is not confirmed for this file"), "{}", out);
-    assert!(out.contains("quillo: main.qwe:6: `image.convert` expects a path, got int"), "{}", out);
+    assert!(out.contains("quillo: main.qwe:6: `image.convert`'s `src` must be str, got int 5"), "{}", out);
     assert_eq!(read(&d.path().join("data/a.bin")), "hello");
     assert!(!d.path().join("other").exists());
 }

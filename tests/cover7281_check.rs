@@ -156,8 +156,22 @@ fn q1261_what_needs_the_effect_is_named_through_modules_and_sites() {
     );
     says(
         "let conn = db.connect(\"a.db\")\nserver fn rows() -> list = conn.query(\"select 1\")\ncomponent Rows() {\n    state rs = rows()\n    <p>{len(rs ?? [])}</p>\n}\nroute GET / with time = <html><body><Rows/></body></html>\n",
-        &["7 warning: `rows` needs the db effect (it calls `conn.query`), but `route GET /` is declared `with time`: <Rows> calls it in `state rs` (line 4), which the server runs while it makes the page"],
+        &[
+            // A call on a connection made without `?` (FEEDBACK108.md, Q-1390 narrowed to db.connect in
+            // slice G; branch feedback107-109).
+            &connect_warning(2, "conn", "query"),
+            "7 warning: `rows` needs the db effect (it calls `conn.query`), but `route GET /` is declared `with time`: <Rows> calls it in `state rs` (line 4), which the server runs while it makes the page",
+        ],
     );
+}
+
+/// Check's warning of a call on a connection made with `db.connect(...)` and no `?` (FEEDBACK108.md,
+/// Q-1390 narrowed to db.connect in slice G; branch feedback107-109).
+fn connect_warning(line: u32, name: &str, method: &str) -> String {
+    format!(
+        "{} warning: `{}` may hold the error `db.connect(...)` gives, and `.{}()` is called on it as if it could not: when it is one, this fails and the error's own message is lost. Write `let {} = db.connect(...)?` to pass it on, or `?? ...` after the call to give a value in its place, or test `is_err({})` first",
+        line, name, method, name, name
+    )
 }
 
 /// A connection's call is named wherever it is reached: through a plain function, with the
@@ -177,7 +191,7 @@ fn q1261_a_connections_call_is_named() {
     );
     says(
         &format!("let conn = db.connect(\"a.db\")\nserver fn rows() -> list = conn.query(\"select ?\", str(now()))\n{}", page("http")),
-        &[&warn(7, "the db, time effects (it calls `conn.query`, `now`)", "http")],
+        &[&connect_warning(2, "conn", "query"), &warn(7, "the db, time effects (it calls `conn.query`, `now`)", "http")],
     );
     says(
         &format!("let conn = db.connect(\"a.db\")\nserver fn rows() -> list = db.query(\"select 1\")\n{}", page("time")),
@@ -191,7 +205,7 @@ fn q1261_a_connections_call_is_named() {
     // A unicode name for the connection, and its `one` beside `query`: the first is named.
     says(
         &format!("let cönn = db.connect(\"a.db\")\nserver fn rows() -> list = [cönn.one(\"select 1\")] + cönn.query(\"select 2\")\n{}", page("time")),
-        &[&warn(7, "the db effect (it calls `cönn.one`)", "time")],
+        &[&connect_warning(2, "cönn", "one"), &connect_warning(2, "cönn", "query"), &warn(7, "the db effect (it calls `cönn.one`)", "time")],
     );
 }
 

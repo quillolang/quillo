@@ -139,7 +139,7 @@ pub fn install(env: &Env) {
         ("parallel", parallel),
         ("every", every),
         ("js", js),
-        ("js_new", js),
+        ("js_new", js_new),
         ("css", tag_text),
         ("__style", style_noop),
         ("ready", crate::ready::add_check),
@@ -236,15 +236,117 @@ fn arg(args: &[Value], i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Nil)
 }
 
-fn tn(v: Option<&Value>) -> &'static str {
-    v.map_or("nothing", |v| v.type_name())
-}
-
 fn want<T>(args: &[Value], i: usize, f: &str, what: &str, line: u32, get: impl Fn(&Value) -> Option<T>) -> Result<T, Ctrl> {
     match args.get(i).and_then(|v| get(v)) {
         Some(x) => Ok(x),
-        None => fail(line, format!("`{}` expects {} as argument {}, got {}", f, what, i + 1, tn(args.get(i)))),
+        None => fail(line, arg_refused(f, i, what, args.get(i))),
     }
+}
+
+/// A builtin's argument of the wrong kind, in `quillo check`'s words, with the value: "`join`'s
+/// `xs` must be list, got map { a: 5 }" (FEEDBACK108.md, Q-1653; branch feedback107-109). The
+/// parameter by its name where the builtin's documentation gives one, else "argument 2 of `f`";
+/// `what` as the callers said it ("a str", "an int", "a function"). Built once it failed.
+#[cold]
+#[inline(never)]
+pub(crate) fn arg_refused(f: &str, i: usize, what: &str, v: Option<&Value>) -> String {
+    let name = crate::builtin_docs::DOCS.iter().find(|(n, _, _)| *n == f).and_then(|(_, ps, _)| ps.split(", ").nth(i)).filter(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    let who = match name {
+        Some(p) => format!("`{}`'s `{}`", f, p),
+        None => format!("argument {} of `{}`", i + 1, f),
+    };
+    let ty = match what {
+        "a function" => "a function",
+        "a number" => "num",
+        w => w.strip_prefix("an ").or_else(|| w.strip_prefix("a ")).unwrap_or(w),
+    };
+    format!("{} must be {}, got {}", who, ty, got_said(v))
+}
+
+/// What a builtin was given, for its message: "nothing", "null", "fn", or the kind and the value
+/// cut at 40 characters, `map { a: 5 }` (Q-1653).
+pub(crate) fn got_said(v: Option<&Value>) -> String {
+    match v {
+        None => "nothing".to_string(),
+        Some(Value::Nil) => "null".to_string(),
+        // An error value: what it was is said after, where it was made (`earlier`).
+        Some(v @ (Value::Func(_) | Value::Builtin(..) | Value::Err(..))) => v.type_name().to_string(),
+        // A module, or a map of functions: its kind alone, which the browser holds in another
+        // order.
+        Some(v @ Value::Map(m)) if m.values().any(|x| matches!(x, Value::Func(_) | Value::Builtin(..))) => v.type_name().to_string(),
+        Some(v) => format!("{} {}", v.type_name(), crate::interp::short(v)),
+    }
+}
+
+/// An error of the file system in words, with no "(os error N)" (FEEDBACK108.md, Q-1654; branch
+/// feedback107-109): "no such file", "permission denied", "the disk is full", or the OS's text
+/// with its first letter small.
+#[cold]
+pub(crate) fn io_words(e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::NotFound => "no such file".into(),
+        K::PermissionDenied => "permission denied".into(),
+        K::IsADirectory => "it is a folder, not a file".into(),
+        K::NotADirectory => "a part of the path is a file, not a folder".into(),
+        K::StorageFull => "the disk is full".into(),
+        K::ReadOnlyFilesystem => "the disk is read-only".into(),
+        K::InvalidFilename => "the name is too long, or not one this system takes".into(),
+        K::DirectoryNotEmpty => "the folder is not empty".into(),
+        _ => {
+            let t = e.to_string();
+            let t = match t.rfind(" (os error ") {
+                Some(i) if t.ends_with(')') => t[..i].to_string(),
+                _ => t,
+            };
+            let mut c = t.chars();
+            c.next().map_or(String::new(), |f| f.to_lowercase().chain(c).collect())
+        }
+    }
+}
+
+/// What a file builtin says of the path `shown` (as the program named it; `full`, the path it
+/// was taken as, is looked at) that the system refused: "red.png/x.txt: red.png is a file, not a
+/// folder", ". is a folder, not a file", "nope.png: no such file" (FEEDBACK108.md, Q-1645 and
+/// Q-1654; branch feedback107-109). Only for one that failed.
+#[cold]
+#[inline(never)]
+pub(crate) fn io_said(e: &std::io::Error, shown: &str, full: &Path) -> String {
+    let why = io_reason(e, shown, full);
+    if why.starts_with(shown) && why[shown.len()..].starts_with(" is a folder") {
+        return why;
+    }
+    format!("{}: {}", shown, why)
+}
+
+/// `io_said`'s reason alone, for "cannot write red.png/x.png: red.png is a file, not a folder".
+#[cold]
+pub(crate) fn io_reason(e: &std::io::Error, shown: &str, full: &Path) -> String {
+    use std::io::ErrorKind as K;
+    if matches!(e.kind(), K::NotADirectory | K::AlreadyExists | K::NotFound) {
+        // The first part of the path, from the top, that is a file where a folder is needed.
+        let up: Vec<&Path> = full.ancestors().skip(1).collect();
+        if let Some(k) = up.iter().rposition(|a| std::fs::metadata(a).is_ok_and(|m| !m.is_dir())) {
+            let named = Path::new(shown).ancestors().nth(k + 1).filter(|a| !a.as_os_str().is_empty());
+            let file = named.map_or_else(|| up[k].file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), |a| a.display().to_string());
+            return format!("{} is a file, not a folder", file);
+        }
+    }
+    if e.kind() == K::IsADirectory || (e.kind() != K::NotFound && std::fs::metadata(full).is_ok_and(|m| m.is_dir())) {
+        return format!("{} is a folder, not a file", shown);
+    }
+    io_words(e)
+}
+
+/// A text a program was given, quoted and cut to its first 40 characters, and how long it was
+/// when it was cut: `"xxxx…" (300 characters)` (FEEDBACK108.md, Q-1644; branch feedback107-109).
+pub(crate) fn text_said(s: &str) -> String {
+    let n = s.chars().count();
+    if n <= 40 {
+        return format!("{:?}", s);
+    }
+    let q = format!("{:?}", s.chars().take(40).collect::<String>());
+    format!("{}…\" ({} characters)", &q[..q.len() - 1], n)
 }
 
 fn s_arg(args: &[Value], i: usize, f: &str, line: u32) -> Result<Arc<str>, Ctrl> {
@@ -298,7 +400,8 @@ fn no_page(_: &mut Interp, _: Vec<Value>, _: u32) -> R {
 
 /// `cursor_index(s, n)`: the character a field's cursor at `n` is before.
 fn cursor_index(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
-    let (Value::Str(s) | Value::Css(s)) = arg(&args, 0) else { return fail(line, "`cursor_index` expects a str as argument 1") };
+    // In `quillo check`'s words, with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).
+    let (Value::Str(s) | Value::Css(s)) = arg(&args, 0) else { return fail(line, arg_refused("cursor_index", 0, "a str", args.first())) };
     let n = i_arg(&args, 1, "cursor_index", line)?.max(0) as usize;
     let (mut units, mut chars) = (0, 0);
     for c in s.chars() {
@@ -469,9 +572,35 @@ fn to_int(_: &mut Interp, args: Vec<Value>, _: u32) -> R {
         Value::Bool(b) => Value::Int(b as i64),
         // The whole part (toward zero).
         Value::Dec(d) => d.trunc_i64().map_or_else(|| Value::err(Value::str(format!("{} is too large for an int", d))), Value::Int),
-        Value::Str(s) | Value::Css(s) => crate::interp::coerce_loose("int", &s).unwrap_or_else(|| Value::err(Value::str(format!("not an int: {:?}", &*s)))),
+        Value::Str(s) | Value::Css(s) => match crate::interp::coerce_loose("int", &s) {
+            Some(n) => n,
+            None => Value::err(Value::str(not_an_int(&s))),
+        },
         other => Value::err(Value::str(format!("cannot convert {} to int", other.type_name()))),
     })
+}
+
+/// Why `int(s)` refused a text: too many digits, a fraction, or no number, the text cut at 40
+/// characters (FEEDBACK108.md, Q-1644; branch feedback107-109). Built once it failed.
+#[cold]
+#[inline(never)]
+fn not_an_int(s: &str) -> String {
+    let t = s.trim();
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return if t.starts_with('-') {
+            format!("`int`: {} is too small for an int (at least -9223372036854775808): use `dec(...)`", text_said(s))
+        } else {
+            format!("`int`: {} is too large for an int (at most 9223372036854775807): use `dec(...)`", text_said(s))
+        };
+    }
+    match t.parse::<f64>() {
+        Ok(x) if x.is_finite() && x.fract() != 0.0 => {
+            format!("`int`: {} is not a whole number: `int(float(s))` drops the fraction, `round(float(s))` rounds it", text_said(s))
+        }
+        Ok(x) if x.is_finite() => format!("`int`: {} is written as a float: `int(float(s))` reads it", text_said(s)),
+        _ => format!("`int`: {} is not an int", text_said(s)),
+    }
 }
 
 fn to_float(_: &mut Interp, args: Vec<Value>, _: u32) -> R {
@@ -480,7 +609,12 @@ fn to_float(_: &mut Interp, args: Vec<Value>, _: u32) -> R {
         Value::Float(f) => Value::Float(f),
         Value::Dec(d) => Value::Float(d.to_f64()),
         Value::Str(s) | Value::Css(s) => {
-            crate::interp::coerce_loose("float", &s).unwrap_or_else(|| Value::err(Value::str(format!("not a number: {:?}", &*s))))
+            // The text cut at 40 characters, as `int` says it (FEEDBACK108.md, Q-1644; branch
+            // feedback107-109).
+            match crate::interp::coerce_loose("float", &s) {
+                Some(x) => x,
+                None => Value::err(Value::str(format!("`float`: {} is not a number", text_said(&s)))),
+            }
         }
         other => Value::err(Value::str(format!("cannot convert {} to float", other.type_name()))),
     })
@@ -499,7 +633,7 @@ fn to_dec(_: &mut Interp, args: Vec<Value>, _: u32) -> R {
         },
         Value::Str(s) | Value::Css(s) => match Dec::parse(s.trim()) {
             Some(d) => Value::Dec(d),
-            None => Value::err(Value::str(format!("not a decimal: {:?}", &*s))),
+            None => Value::err(Value::str(format!("`dec`: {} is not a decimal", text_said(&s)))),
         },
         other => Value::err(Value::str(format!("cannot convert {} to dec", other.type_name()))),
     })
@@ -2834,15 +2968,17 @@ fn save_upload(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if let Err(why) = crate::confirm::path_ok(it.cur_file.as_deref(), &it.base_dir, &dest, true) {
         return Ok(Value::err(Value::str(format!("save_upload: {}", why))));
     }
+    let to = full.clone();
     let written = it.unlocked(move || {
-        if let Some(dir) = full.parent() {
+        if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(&full, &body[range.0..range.0 + range.1])
+        std::fs::write(&to, &body[range.0..range.0 + range.1])
     });
     match written {
         Ok(()) => Ok(Value::Str(dest)),
-        Err(e) => Ok(Value::err(Value::str(format!("save_upload: {}", e)))),
+        // The target named, and why in words (FEEDBACK108.md, Q-1646; branch feedback107-109).
+        Err(e) => Ok(Value::err(Value::str(format!("save_upload: cannot write {}: {}", dest, io_reason(&e, &dest, &full))))),
     }
 }
 
@@ -3353,8 +3489,227 @@ fn json_parse(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     Ok(match Value::parse_json_held(&s).map_err(|o| o.at(line))? {
         Ok(v) => v,
         Err(e) if Value::is_json_budget_err(&e) => Value::err(Value::str(format!("too many values: {}", e))),
-        Err(e) => Value::err(Value::str(format!("invalid JSON: {}", e))),
+        // In words, with where (FEEDBACK108.md, Q-1657; branch feedback107-109).
+        Err(e) => Value::err(Value::str(format!("invalid JSON: {}", json_why(&s).unwrap_or_else(|| e.to_string())))),
     })
+}
+
+/// Where JSON text `t` first goes against JSON's grammar, and how, in words, as `json.parse` says
+/// it: "the text is empty", "the text ends inside a list, at line 1, column 4", "a key is written in
+/// double quotes, at line 1, column 2: {"bad": …}"; None where the grammar holds and something
+/// else stopped serde (a number past a float, a lone surrogate, the depth), which then says it
+/// (FEEDBACK108.md, Q-1657; branch feedback107-109). By bytes, the brackets it is in held on a list
+/// of its own: a long text or a deep one takes no stack, and only what failed pays for this. The
+/// browser's `jsonWhy` says the same.
+#[cold]
+#[inline(never)]
+pub(crate) fn json_why(t: &str) -> Option<String> {
+    #[derive(PartialEq, Clone, Copy)]
+    enum S {
+        Value,
+        FirstValue,
+        Key,
+        FirstKey,
+        Colon,
+        After,
+    }
+    if t.trim_matches([' ', '\t', '\n', '\r']).is_empty() {
+        return Some("the text is empty".into());
+    }
+    let b = t.as_bytes();
+    let n = b.len();
+    // The line and column (in characters, from 1) of the byte at `i`.
+    let place = |i: usize| -> (usize, usize) {
+        let mut i = i.min(n.saturating_sub(1));
+        while !t.is_char_boundary(i) {
+            i -= 1;
+        }
+        let line = b[..i].iter().filter(|&&c| c == b'\n').count() + 1;
+        let start = b[..i].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+        (line, t[start..i].chars().count() + 1)
+    };
+    let at = |what: &str, i: usize| -> Option<String> {
+        let (l, c) = place(i);
+        Some(format!("{}, at line {}, column {}", what, l, c))
+    };
+    // A run of what is neither space nor punctuation, from `i`, cut at 40 characters.
+    let word = |i: usize| -> String {
+        let w: String = t[i..].chars().take_while(|c| !c.is_whitespace() && !matches!(c, ':' | ',' | '}' | ']' | '"' | '{' | '[')).take(41).collect();
+        if w.chars().count() > 40 { format!("{}…", w.chars().take(40).collect::<String>()) } else { w }
+    };
+    let mut stack: Vec<u8> = Vec::new();
+    let mut st = S::Value;
+    // What came before a value or key was asked for: `,`, `:`, or nothing (found in review of
+    // slice H: `{"a":}` and a `]` alone were said as a comma before them).
+    let mut from = 0u8;
+    let mut i = 0;
+    loop {
+        while i < n && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i == n {
+            if st == S::After && stack.is_empty() {
+                return None;
+            }
+            let what = match (st, stack.last()) {
+                (_, Some(b'[')) => "the text ends inside a list",
+                (_, Some(_)) => "the text ends inside a map",
+                _ => "the text ends before a value",
+            };
+            return at(what, n - 1);
+        }
+        let c = b[i];
+        match st {
+            S::Value | S::FirstValue => {
+                if c == b']' && st == S::FirstValue {
+                    stack.pop();
+                    st = S::After;
+                    i += 1;
+                    continue;
+                }
+                match c {
+                    b']' | b'}' => {
+                        let closes = stack.last().is_some_and(|o| (*o == b'[') == (c == b']'));
+                        let what = match (from, closes) {
+                            (b':', _) => "a value is missing after `:`".to_string(),
+                            (b',', true) => format!("a comma before `{}` is not JSON", c as char),
+                            _ if c == b']' => "`]` with no list open".to_string(),
+                            _ => "`}` with no map open".to_string(),
+                        };
+                        return at(&what, i);
+                    }
+                    b'{' => {
+                        stack.push(b'{');
+                        st = S::FirstKey;
+                        from = 0;
+                        i += 1;
+                        continue;
+                    }
+                    b'[' => {
+                        stack.push(b'[');
+                        st = S::FirstValue;
+                        from = 0;
+                        i += 1;
+                        continue;
+                    }
+                    b'"' => match json_string_end(b, i) {
+                        Ok(end) => i = end,
+                        Err((why, j)) => return at(why, j),
+                    },
+                    b'-' | b'0'..=b'9' => {
+                        let mut j = i;
+                        while j < n && matches!(b[j], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+                            j += 1;
+                        }
+                        let num = &t[i..j];
+                        let ok = {
+                            let d = num.strip_prefix('-').unwrap_or(num);
+                            let (int, rest) = d.split_at(d.find(['.', 'e', 'E']).unwrap_or(d.len()));
+                            let (frac, exp) = match rest.strip_prefix('.') {
+                                Some(r) => r.split_at(r.find(['e', 'E']).unwrap_or(r.len())),
+                                None => ("x", rest),
+                            };
+                            let int_ok = int == "0" || (!int.is_empty() && !int.starts_with('0') && int.bytes().all(|c| c.is_ascii_digit()));
+                            let frac_ok = frac == "x" || (!frac.is_empty() && frac.bytes().all(|c| c.is_ascii_digit()));
+                            let exp_ok = exp.is_empty() || {
+                                let e = exp[1..].strip_prefix(['+', '-']).unwrap_or(&exp[1..]);
+                                !e.is_empty() && e.bytes().all(|c| c.is_ascii_digit())
+                            };
+                            int_ok && frac_ok && exp_ok
+                        };
+                        if !ok {
+                            return at(&format!("`{}` is not a number as JSON writes one", word(i)), i);
+                        }
+                        i = j;
+                    }
+                    b't' | b'f' | b'n' => {
+                        let w = word(i);
+                        if !matches!(w.as_str(), "true" | "false" | "null") {
+                            return at(&format!("`{}` is not a value: text is written in double quotes", w), i);
+                        }
+                        i += w.len();
+                    }
+                    b'\'' => return at("text is written in double quotes, not single", i),
+                    _ => {
+                        let w = word(i);
+                        let w = if w.is_empty() { t[i..].chars().next().map(String::from).unwrap_or_default() } else { w };
+                        return at(&format!("`{}` is not a value", w), i);
+                    }
+                }
+                st = S::After;
+            }
+            S::Key | S::FirstKey => {
+                if c == b'}' {
+                    if st == S::Key {
+                        return at("a comma before `}` is not JSON", i);
+                    }
+                    from = 0;
+                    stack.pop();
+                    st = S::After;
+                    i += 1;
+                    continue;
+                }
+                if c != b'"' {
+                    let w = word(i);
+                    let w = w.trim_matches('\'');
+                    return at("a key is written in double quotes", i).map(|m| if w.is_empty() { m } else { format!("{}: {{\"{}\": …}}", m, w) });
+                }
+                match json_string_end(b, i) {
+                    Ok(end) => i = end,
+                    Err((why, j)) => return at(why, j),
+                }
+                st = S::Colon;
+            }
+            S::Colon => {
+                if c != b':' {
+                    return at("a `:` goes between a key and its value", i);
+                }
+                i += 1;
+                st = S::Value;
+                from = b':';
+            }
+            S::After => {
+                match (stack.last(), c) {
+                    (None, _) => return at("more text after the value", i),
+                    (Some(b'['), b',') => {
+                        st = S::Value;
+                        from = b',';
+                    }
+                    (Some(b'{'), b',') => {
+                        st = S::Key;
+                        from = b',';
+                    }
+                    (Some(b'['), b']') | (Some(b'{'), b'}') => {
+                        stack.pop();
+                    }
+                    (Some(b'['), _) => return at("a `,` or `]` goes after an item of a list", i),
+                    (Some(_), _) => return at("a `,` or `}` goes after a value in a map", i),
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+/// The byte after the JSON string that starts at `i` (its `"`), or why it is not one and where.
+fn json_string_end(b: &[u8], i: usize) -> Result<usize, (&'static str, usize)> {
+    let mut j = i + 1;
+    while j < b.len() {
+        match b[j] {
+            b'"' => return Ok(j + 1),
+            b'\\' => {
+                match b.get(j + 1) {
+                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => j += 2,
+                    Some(b'u') if b.len() > j + 5 && b[j + 2..j + 6].iter().all(u8::is_ascii_hexdigit) => j += 6,
+                    None => return Err(("the text ends inside a string", b.len() - 1)),
+                    _ => return Err(("an escape JSON does not have: it has \\\", \\\\, \\/, \\b, \\f, \\n, \\r, \\t and \\uXXXX", j)),
+                }
+            }
+            0..=0x1f => return Err(("a line break or other control character inside a string: write it as \\n or \\uXXXX", j)),
+            _ => j += 1,
+        }
+    }
+    Err(("the text ends inside a string", b.len() - 1))
 }
 
 /// The most JSON `json.stringify` and an answer make, and how deep (FEEDBACK49.md, Q-606 and
@@ -4844,7 +5199,8 @@ fn read_file(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     Ok(match read {
         Ok(b) if most == usize::MAX => Value::str(String::from_utf8_lossy(&b)),
         Ok(b) => Value::str(crate::value::lossy_held(b).map_err(|o| o.at(line))?),
-        Err(e) => Value::err(Value::str(format!("read_file: {}: {}", p, e))),
+        // In words (FEEDBACK108.md, Q-1654; branch feedback107-109).
+        Err(e) => Value::err(Value::str(format!("read_file: {}", io_said(&e, &p, &full)))),
     })
 }
 
@@ -4869,7 +5225,8 @@ fn write_file(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     }
     Ok(match std::fs::write(&full, text) {
         Ok(()) => Value::Nil,
-        Err(e) => Value::err(Value::str(format!("write_file: {}: {}", p, e))),
+        // In words (FEEDBACK108.md, Q-1654; branch feedback107-109).
+        Err(e) => Value::err(Value::str(format!("write_file: {}", io_said(&e, &p, &full)))),
     })
 }
 
@@ -4943,14 +5300,15 @@ fn delete_file(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         match own_inside(it, &full) {
             Ok(None) => {}
             Ok(Some(why)) => return Ok(Value::err(Value::str(format!("delete_file: will not delete {}: {}", p, why)))),
-            Err(e) => return Ok(Value::err(Value::str(format!("delete_file: {}: {}", p, e)))),
+            // In words (FEEDBACK108.md, Q-1654; branch feedback107-109).
+            Err(e) => return Ok(Value::err(Value::str(format!("delete_file: {}: {}", p, io_words(&e))))),
         }
     }
     let r = if full.is_dir() { std::fs::remove_dir_all(&full) } else { std::fs::remove_file(&full) };
     Ok(match r {
         Ok(()) => Value::Nil,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Nil,
-        Err(e) => Value::err(Value::str(format!("delete_file: {}: {}", p, e))),
+        Err(e) => Value::err(Value::str(format!("delete_file: {}: {}", p, io_words(&e)))),
     })
 }
 
@@ -5169,7 +5527,8 @@ fn uuid(_: &mut Interp, _: Vec<Value>, line: u32) -> R {
 
 fn num_arg(args: &[Value], i: usize, f: &str, line: u32) -> Result<f64, Ctrl> {
     if let Some(Value::Dec(_)) = args.get(i) {
-        return fail(line, format!("`{}` expects a number as argument {}, got dec{}", f, i + 1, crate::interp::FLOAT_ONLY));
+        // In `quillo check`'s words, with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).
+        return fail(line, format!("{}{}", arg_refused(f, i, "a number", args.get(i)), crate::interp::FLOAT_ONLY));
     }
     want(args, i, f, "a number", line, |v| v.as_f64())
 }
@@ -5202,7 +5561,8 @@ fn round_dec(d: crate::decimal::Dec, args: &[Value], line: u32) -> R {
     let digits = match args.get(1) {
         None | Some(Value::Nil) => 0,
         Some(Value::Int(n)) => (*n).clamp(-28, 28) as i32,
-        Some(other) => return fail(line, format!("`round` expects an int as argument 2, got {}", other.type_name())),
+        // In `quillo check`'s words, with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).
+        Some(other) => return fail(line, arg_refused("round", 1, "an int", Some(other))),
     };
     let mode = match args.get(2) {
         None | Some(Value::Nil) => Rounding::HalfEven,
@@ -5210,7 +5570,7 @@ fn round_dec(d: crate::decimal::Dec, args: &[Value], line: u32) -> R {
             Some(m) => m,
             None => return fail(line, format!("`round`: unknown rounding {:?} (one of {})", &**s, Rounding::NAMES)),
         },
-        Some(other) => return fail(line, format!("`round` expects a str as argument 3, got {}", other.type_name())),
+        Some(other) => return fail(line, arg_refused("round", 2, "a str", Some(other))),
     };
     d.round(digits, mode).map(Value::Dec).map_err(|e| Ctrl::Error(Box::new(crate::QuilloError::new(e.message(), line))))
 }
@@ -5833,7 +6193,14 @@ pub(crate) fn markdown(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // marks as text ("• ", "1. ") (a headline, a caption).
     let (html_ok, inline) = match args.get(1) {
         None | Some(Value::Nil) => (false, false),
-        Some(Value::Map(m)) => (m.get("html").map_or(false, |v| v.truthy()), m.get("inline").map_or(false, |v| v.truthy())),
+        Some(Value::Map(m)) => {
+            // A key misspelled was taken as no option (FEEDBACK108.md, Q-1648; branch
+            // feedback107-109), as `markdown_page` refuses one.
+            if let Some(k) = m.keys().find(|k| !matches!(k.as_ref(), "html" | "inline")) {
+                return fail(line, format!("`markdown` has no option `{}`: it takes `html` and `inline`", k));
+            }
+            (m.get("html").map_or(false, |v| v.truthy()), m.get("inline").map_or(false, |v| v.truthy()))
+        }
         Some(v) => return fail(line, format!("`markdown` expects options as a map, got {}", v.type_name())),
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -6191,11 +6558,47 @@ fn every(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 
 /// `js("Chart", ...)` and `js_new(...)` in a component call the page's
 /// scripts, in the browser; rendering on the server, they give null.
-fn js(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
+/// Anywhere else they ran on the server only, and gave null without a word: an error, as
+/// `quillo check` says where it sees it (FEEDBACK108.md, Q-1650, the user's decision; branch
+/// feedback107-109).
+fn js(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    js_on_server(it, "js", args, line)
+}
+
+fn js_new(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    js_on_server(it, "js_new", args, line)
+}
+
+fn js_on_server(it: &mut Interp, f: &str, args: Vec<Value>, line: u32) -> R {
     match args.first() {
-        Some(Value::Str(_) | Value::Css(_)) => Ok(Value::Nil),
+        Some(Value::Str(_) | Value::Css(_)) if it.in_component => Ok(Value::Nil),
+        Some(Value::Str(_) | Value::Css(_)) => {
+            // Where it is, as the request or the start says (Q-1650).
+            let rpc = match (&it.current_request, &it.pending_request) {
+                (Some(Value::Map(m)), _) => match m.get("path") {
+                    Some(Value::Str(p)) => Some(p.starts_with("/_quillo/rpc/")),
+                    _ => Some(false),
+                },
+                (_, Some(p)) => Some(p.path().starts_with("/_quillo/rpc/")),
+                (Some(_), None) => Some(false),
+                (None, None) => None,
+            };
+            let place = match rpc {
+                Some(true) => "a `server fn`",
+                Some(false) => "a route",
+                None if crate::value::loading() => "the top level",
+                None => "this code",
+            };
+            fail(line, js_on_the_server(f, place))
+        }
         _ => fail(line, "`js` takes the name of what it calls first: js(\"Chart\", ...)"),
     }
+}
+
+/// What `js(...)` called on the server says, there and in `quillo check` (Q-1650): `place` is "a
+/// route", "a `server fn`", "the top level" and the like.
+pub(crate) fn js_on_the_server(f: &str, place: &str) -> String {
+    format!("`{}` calls the browser's JavaScript, and {} runs on the server: call it in a component's event handler or @mount", f, place)
 }
 
 /// A name from a browser library (`client "...js" use Chart`), called while the

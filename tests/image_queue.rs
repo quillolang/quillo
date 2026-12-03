@@ -36,7 +36,7 @@ fn past_those_who_may_wait_a_conversion_is_refused_at_once() {
         .collect();
     let answers: Vec<String> = threads.into_iter().map(|t| t.join().unwrap()).collect();
     let done = answers.iter().filter(|a| *a == "{ width: 100, height: 100 }").count();
-    let refused = answers.iter().filter(|a| *a == "err(\"image: too many images are being converted at once; try again shortly\")").count();
+    let refused = answers.iter().filter(|a| *a == "err(\"image.convert: too many images are being converted at once; try again shortly\")").count();
     assert_eq!(done + refused, n, "{:?}", answers.iter().find(|a| !a.contains("width") && !a.contains("too many")));
     assert!(refused > 0, "all {} waited", n);
     assert!(done >= 64, "only {} were done", done);

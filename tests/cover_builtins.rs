@@ -62,7 +62,7 @@ fn the_browser_s_own_functions_do_nothing_on_the_server() {
 fn cursor_index_counts_utf16_units_into_characters() {
     // `é` is one unit, the emoji two; past the end is the length; below zero is zero.
     assert_eq!(value("[cursor_index(\"h\u{e9}llo\", 2), cursor_index(\"a\u{1F600}b\", 3), cursor_index(\"ab\", -1), cursor_index(\"ab\", 10)]"), "[2, 2, 0, 2]");
-    assert_eq!(error("cursor_index(5, 1)"), "1 `cursor_index` expects a str as argument 1");
+    assert_eq!(error("cursor_index(5, 1)"), "1 `cursor_index`'s `s` must be str, got int 5");
 }
 
 #[test]

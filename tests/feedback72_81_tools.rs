@@ -300,7 +300,7 @@ fn a_scripts_histogram_is_held_to_what_a_script_may_make() {
     assert_eq!(bins("32766.0"), "32766");
     assert_eq!(bins("32767.0"), refused(TOO_BIG));
     assert_eq!(bins("1000000.0"), refused(TOO_BIG));
-    assert!(bins("2.5").contains("expects an int"), "{}", bins("2.5"));
+    assert!(bins("2.5").contains("`stats.histogram`'s `bins` must be int, got float 2.5"), "{}", bins("2.5"));
 }
 
 /// The 1 MB of a's and the shorter texts the `re` tests give their scripts.

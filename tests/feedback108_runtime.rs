@@ -162,7 +162,7 @@ mod q1634_error_values_say_what_failed {
         stops(
             "q1634-mul",
             "fn f(s) -> int = int(s)? + 1\nlet v = json.parse(\"[\\\"a\\\"]\")\nlet r = f(v[0])\nprint(r * 2)\n",
-            &format!("main.qwe:4: cannot multiply error and int: the left side failed before this, main.qwe:1: not an int: \"a\"{}", PASS_ON),
+            &format!("main.qwe:4: cannot multiply error and int: the left side failed before this, main.qwe:1: `int`: \"a\" is not an int{}", PASS_ON),
         );
     }
 
@@ -171,23 +171,23 @@ mod q1634_error_values_say_what_failed {
         let e = "let v = json.parse(\"[\\\"a\\\"]\")\n    let r = int(v[0])\n";
         each(
             &format!("{}    return 1 + r", e),
-            &format!("ERROR: cannot add int and error: the right side failed before this, not an int: \"a\"{}", PASS_ON),
-            &format!("ERROR: cannot add int and error: the right side failed before this, not an int: \"a\"{}", PASS_ON),
+            &format!("ERROR: cannot add int and error: the right side failed before this, `int`: \"a\" is not an int{}", PASS_ON),
+            &format!("ERROR: cannot add int and error: the right side failed before this, `int`: \"a\" is not an int{}", PASS_ON),
         );
         each(
             &format!("{}    return r < 1", e),
-            &format!("ERROR: cannot compare error with int: the left side failed before this, not an int: \"a\"{}", PASS_ON),
-            &format!("ERROR: cannot compare error with int: the left side failed before this, not an int: \"a\"{}", PASS_ON),
+            &format!("ERROR: cannot compare error with int: the left side failed before this, `int`: \"a\" is not an int{}", PASS_ON),
+            &format!("ERROR: cannot compare error with int: the left side failed before this, `int`: \"a\" is not an int{}", PASS_ON),
         );
         each(
             &format!("{}    return [1, 2][r]", e),
-            &format!("ERROR: cannot index list with error: the index failed before this, not an int: \"a\"{}", PASS_ON),
-            &format!("ERROR: cannot index list with error: the index failed before this, not an int: \"a\"{}", PASS_ON),
+            &format!("ERROR: cannot index list with error: the index failed before this, `int`: \"a\" is not an int{}", PASS_ON),
+            &format!("ERROR: cannot index list with error: the index failed before this, `int`: \"a\" is not an int{}", PASS_ON),
         );
         each(
             &format!("{}    return -r", e),
-            &format!("ERROR: cannot negate error: it failed before this, not an int: \"a\"{}", PASS_ON),
-            &format!("ERROR: cannot negate error: it failed before this, not an int: \"a\"{}", PASS_ON),
+            &format!("ERROR: cannot negate error: it failed before this, `int`: \"a\" is not an int{}", PASS_ON),
+            &format!("ERROR: cannot negate error: it failed before this, `int`: \"a\" is not an int{}", PASS_ON),
         );
     }
 
@@ -199,7 +199,7 @@ mod q1634_error_values_say_what_failed {
         let (_, out) = waited(c, "quillo run");
         let said = out.split("cannot multiply").nth(1).unwrap_or_else(|| panic!("{}", out));
         let said = said.lines().next().unwrap();
-        assert!(said.starts_with(" error and int: the left side failed before this, main.qwe:2: not an int: \"a\""), "{}", out);
+        assert!(said.starts_with(" error and int: the left side failed before this, main.qwe:2: `int`: \"a\" is not an int"), "{}", out);
         no_folder_named(said, &d.0);
     }
 
@@ -226,7 +226,7 @@ mod q1634_error_values_say_what_failed {
         assert!(hidden.contains(&format!("cannot add error and int: the left side failed before this, internal error{}", PASS_ON)), "{}", hidden);
         assert!(!hidden.contains("secret"), "{}", hidden);
         let shown = run_js(js(false));
-        assert!(shown.contains("the left side failed before this, not an int: \"secret\""), "{}", shown);
+        assert!(shown.contains("the left side failed before this, `int`: \"secret\" is not an int"), "{}", shown);
         // The program's own error is its own to show, in production too.
         let it = loaded("fn __t() {\n    let r = err(\"mine\")\n    return r + 1\n}\n");
         let own = run_js(quillo::value::hiding_here(true, || quillo::client::test_script(&it, "__t").unwrap()));
@@ -239,7 +239,7 @@ mod q1634_error_values_say_what_failed {
         stops(
             "q1634-unicode",
             "let v = json.parse(\"[\\\"é💥\\\"]\")\nlet r = int(v[0])\nprint(r - 1)\n",
-            &format!("main.qwe:3: cannot subtract error and int: the left side failed before this, main.qwe:2: not an int: \"é💥\"{}", PASS_ON),
+            &format!("main.qwe:3: cannot subtract error and int: the left side failed before this, main.qwe:2: `int`: \"é💥\" is not an int{}", PASS_ON),
         );
         same("let v = json.parse(\"[\\\"5\\\"]\")\n    return int(v[0]) * 2", "10");
         same("let v = json.parse(\"[\\\"5\\\"]\")\n    return (int(v[0]) ?? 0) + 1", "6");
@@ -435,8 +435,8 @@ mod q1641_a_builtin_given_too_few {
         same("let fs = [len, split]\n    return fs[0]()", "ERROR: `len` takes 1 argument, got 0: len(x)");
         same("let fs = [str, type_of]\n    return [fs[1](), 0]", "ERROR: `type_of` takes 1 argument, got 0: type_of(x)");
         // A builtin that refuses it itself says so in its own words.
-        same("let r = [range][0]\n    return r()", "ERROR: `range` expects an int as argument 1, got nothing");
-        same("let r = [replace][0]\n    return r(\"a\", \"b\")", "ERROR: `replace` expects a str as argument 3, got nothing");
+        same("let r = [range][0]\n    return r()", "ERROR: `range`'s `a` must be int, got nothing");
+        same("let r = [replace][0]\n    return r(\"a\", \"b\")", "ERROR: `replace`'s `to` must be str, got nothing");
         // An argument the builtin may go without is no error.
         same("let sp = [split][0]\n    return sp(\"a b\")", "[\"a\", \"b\"]");
         same("let r = [range][0]\n    return r(2)", "[0, 1]");
@@ -501,8 +501,8 @@ mod q1390_an_error_read_as_a_row {
         // In the browser, with no name or place.
         each(
             "let v = json.parse(\"[\\\"a\\\"]\")\n    let r = int(v[0])\n    return r.email",
-            "ERROR: `r` is an error, not a row, so it has no field `email`: not an int: \"a\" (take it with `?` or `??`)",
-            "ERROR: this value is an error, not a row, so it has no field `email`: not an int: \"a\" (take it with `?` or `??`)",
+            "ERROR: `r` is an error, not a row, so it has no field `email`: `int`: \"a\" is not an int (take it with `?` or `??`)",
+            "ERROR: this value is an error, not a row, so it has no field `email`: `int`: \"a\" is not an int (take it with `?` or `??`)",
         );
     }
 

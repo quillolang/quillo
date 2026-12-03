@@ -547,7 +547,7 @@ print(<svg>{[<g/>, gone()]}</svg>)
     assert_eq!(
         said,
         [
-            format!("quillo: error: main.qwe:7: an error no statement took, made at main.qwe:1, shown as nothing: not an int: \"zz\" {}", tail),
+            format!("quillo: error: main.qwe:7: an error no statement took, made at main.qwe:1, shown as nothing: `int`: \"zz\" is not an int {}", tail),
             format!("quillo: error: main.qwe:8: an error no statement took, made at main.qwe:6, shown as nothing: gone ✓ {}", tail),
             format!("quillo: error: main.qwe:9: an error no statement took, made at main.qwe:6, shown as nothing: gone ✓ {}", tail),
             format!("quillo: error: main.qwe:11: an error no statement took, made at main.qwe:6, shown as nothing: gone ✓ {}", tail),

@@ -134,8 +134,8 @@ fn a_decimal_too_large_for_an_int_becomes_an_error_value() {
 
 #[test]
 fn text_that_is_no_number_becomes_an_error_value() {
-    assert_eq!(gives("float(\"x\")"), "err(\"not a number: \\\"x\\\"\")");
-    assert_eq!(gives("float(\"\")"), "err(\"not a number: \\\"\\\"\")");
+    assert_eq!(gives("float(\"x\")"), "err(\"`float`: \\\"x\\\" is not a number\")");
+    assert_eq!(gives("float(\"\")"), "err(\"`float`: \\\"\\\" is not a number\")");
     assert_eq!(gives("float(\" 2.5 \")"), "2.5");
 }
 

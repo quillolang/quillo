@@ -879,8 +879,8 @@ fn max_memory_in_a_compiled_loop_an_events_stream_and_a_folder_read() {
         assert_eq!(get(p, "/dir"), (200, "not read".to_string()));
         // Its reason is the log's, not the visitor's.
         assert_eq!(get(p, "/why"), (200, "err(\"internal error\")".to_string()));
-        let text = log_holding(&d.join(log), "read_file: sub:");
-        assert!(text.contains("mem.qwe:27: read_file: sub: Is a directory"), "{}: {}", log, text);
+        let text = log_holding(&d.join(log), "read_file: sub");
+        assert!(text.contains("mem.qwe:27: read_file: sub is a folder, not a file"), "{}: {}", log, text);
     }
 }
 

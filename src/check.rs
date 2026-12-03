@@ -2680,6 +2680,52 @@ pub fn too_few_args(name: &str, got: usize) -> String {
 /// What a call of the builtin `name` with `got` arguments, more than it takes, is told, here and
 /// in the browser: how many it takes, and its call as the docs write it, `sort(xs)`. `sort` given
 /// a function to compare with, as in JavaScript, is told how to sort by a key.
+/// What `markdown`, `image.convert` and `http.stream` refuse in options written out, as they
+/// refuse it when they run: a key they do not take, a value written of another kind
+/// (FEEDBACK108.md, Q-1648; branch feedback107-109).
+fn literal_options_refused(f: &str, opts: &[(String, Expr)]) -> Option<String> {
+    use crate::value::Value;
+    let lit = |e: &Expr| -> Option<Value> {
+        Some(match e {
+            Expr::Lit(Lit::Int(n)) => Value::Int(*n),
+            Expr::Lit(Lit::Float(x)) => Value::Float(*x),
+            Expr::Lit(Lit::Str(s)) => Value::Str(s.clone()),
+            Expr::Lit(Lit::Bool(b)) => Value::Bool(*b),
+            _ => return None,
+        })
+    };
+    let takes: &[&str] = match f {
+        "markdown" => &["html", "inline"],
+        "image.convert" => &["width", "crop", "format", "quality"],
+        _ => &[],
+    };
+    for (k, v) in opts {
+        if !takes.is_empty() && !takes.contains(&k.as_str()) {
+            let list = takes.iter().map(|t| format!("`{}`", t)).collect::<Vec<_>>();
+            let said = match list.split_last() {
+                Some((last, [])) => last.clone(),
+                Some((last, rest)) => format!("{} and {}", rest.join(", "), last),
+                None => String::new(),
+            };
+            return Some(format!("`{}` has no option `{}`: it takes {}", f, k, said));
+        }
+        let Some(v) = lit(v) else { continue };
+        match (f, k.as_str(), &v) {
+            ("image.convert", "width", Value::Int(_) | Value::Float(_)) => {}
+            ("image.convert", "width", v) => return Some(format!("`image.convert`: `width` is a whole number of pixels, got {}", v.repr())),
+            ("image.convert", "quality", Value::Int(1..=100) | Value::Float(_)) => {}
+            ("image.convert", "quality", Value::Int(q)) => return Some(format!("`image.convert`: `quality` is from 1 to 100, got {}", q)),
+            ("image.convert", "quality", v) => return Some(format!("`image.convert`: `quality` is a whole number from 1 to 100, got {}", v.repr())),
+            ("http.stream", "headers", v) => return Some(format!("`http.stream`: `headers` is a map of header names to text, got {}", v.type_name())),
+            ("http.stream", "method", v @ (Value::Int(_) | Value::Float(_) | Value::Bool(_))) => {
+                return Some(format!("`http.stream`: `method` is text, as \"POST\", got {}", crate::builtins::got_said(Some(v))))
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn too_many_args(name: &str, got: usize) -> String {
     // `ask` with choices and a default: the page's dialog, and a tool's question is `about`
     // (FEEDBACK56.md, the user's decision 2026-11-09; branch feedback56).
@@ -4000,6 +4046,10 @@ struct Checker {
     /// feedback27-35-fixes). Each with where it is declared (`Var::decl`; FEEDBACK35.md, Q-431, found
     /// in review of FEEDBACK86-89; branch feedback86-89).
     page_lets: HashMap<usize, (String, Sym), BuildPtr>,
+    /// The texts of `translations({...})` written out, by key: each with its locale, for `t("key",
+    /// {...})` written out to be held to its placeholders (FEEDBACK108.md, Q-1656; branch
+    /// feedback107-109).
+    tr_texts: HashMap<String, Vec<(String, String)>>,
     /// Where a file wrote a name it took `as` another (`use inv as total`), which linking renames
     /// to the other file's (`inv`): each use by its node, each binding of the name by its
     /// declaration (`Var::decl`), with the name as written. What the check says of that use or
@@ -4491,6 +4541,7 @@ impl Checker {
             upper_locals: false,
             page_possible: false,
             js_calls: HashSet::default(),
+            tr_texts: HashMap::new(),
             js_locals: false,
             js_global: std::cell::Cell::new([None, None]),
             showing_conds: Vec::new(),
@@ -12968,8 +13019,13 @@ impl Checker {
             return;
         }
         let every = f == "every";
-        // A component's `every` is the browser's.
+        // A component's `every` is the browser's. Text there is said once too, in place of the
+        // argument's kind, which the arguments' check leaves to this (FEEDBACK108.md, Q-1652, found
+        // in review of slice H; branch feedback107-109).
         if every && self.in_component().is_some() {
+            if let Some(Expr::Lit(Lit::Str(s))) = args.first() {
+                self.error(crate::jobs::every_text(s, false));
+            }
             return;
         }
         let outer = self.fns.first().map(|c| c.name.clone());
@@ -13001,6 +13057,12 @@ impl Checker {
             }
         }
         // The options, when what they hold is written out.
+        // A key misspelled, as the start refuses it (FEEDBACK108.md, Q-1648; branch feedback107-109).
+        if let Some(Expr::Map(entries)) = args.get(2) {
+            if let Some((k, _)) = entries.iter().find(|(k, _)| k != "name") {
+                return self.error(format!("`{}` has no option `{}`: it takes `name`", f, k));
+            }
+        }
         let named = match args.get(2) {
             None => Ok(None),
             Some(Expr::Map(entries)) => match entries.iter().find(|(k, _)| k == "name") {
@@ -14945,6 +15007,18 @@ impl Checker {
             "request" => Some(4),
             _ => None,
         };
+        // Options written where the headers go (`http.get(url, { timeout: 5 })`): sent as headers,
+        // none applied (FEEDBACK108.md, Q-1649; branch feedback107-109).
+        if let (false, Some(Expr::Map(fields))) = (piped, opts_at.and_then(|i| args.get(i - 1))) {
+            if !fields.is_empty() && fields.iter().all(|(k, _)| crate::fetch::OPTION_NAMES.contains(&k.as_str())) {
+                let given: Vec<(String, String)> = fields.iter().map(|(k, v)| (k.clone(), crate::ast::written(v))).collect();
+                self.warn(crate::fetch::options_in_headers(&format!("http.{}", f), &given));
+                // Said here, not again as it runs (found in review of slice H).
+                if self.quiet == 0 {
+                    crate::fetch::headers_said_at(&self.file, self.line);
+                }
+            }
+        }
         if let (false, Some(Expr::Map(fields))) = (piped, opts_at.and_then(|i| args.get(i))) {
             for (k, _) in fields {
                 // And `save` with its `max_bytes` (FEEDBACK85.md, Q-1342; branch feedback82-85).
@@ -15877,6 +15951,11 @@ impl Checker {
                 self.error(format!("{}{}", m.given(&who(i), &top, &p.name), hides_as(&sig, name, said, said_at.as_deref())));
                 continue;
             }
+            // `every("5s", f)`: said once, by `every`'s own rule, with the milliseconds it means
+            // (FEEDBACK108.md, Q-1652; branch feedback107-109).
+            if sig.builtin && i == 0 && name == "every" && args.len() == arg_exprs.len() && matches!(arg_exprs.first(), Some(Expr::Lit(Lit::Str(_)))) {
+                continue;
+            }
             match args.get(i) {
                 None if !p.optional => {
                     let given_fn = i > 0 && args.get(i - 1).is_some_and(|a| a.bits == FN) && sig.params[i - 1].ty != FN;
@@ -16045,6 +16124,16 @@ impl Checker {
                 }
             }
         }
+        // Options written out that the call refuses as it runs: a key misspelled, a value of
+        // another kind (FEEDBACK108.md, Q-1648; branch feedback107-109).
+        if sig.builtin && matches!(sig.name.as_str(), "markdown" | "image.convert" | "http.stream") {
+            let at: usize = if sig.name == "markdown" { 1 } else { 2 };
+            if let Some(Expr::Map(opts)) = at.checked_sub(args.len() - arg_exprs.len()).and_then(|i| arg_exprs.get(i)) {
+                if let Some(e) = literal_options_refused(&sig.name, &opts[..]) {
+                    self.error(e);
+                }
+            }
+        }
         // Effects.
         let (allowed, restrictor) = match self.fns.last() {
             Some(f) => (f.allowed, f.restrictor.clone()),
@@ -16111,6 +16200,54 @@ impl Checker {
             let tool = self.fns.first().and_then(|f| self.bodies.get(&f.name)).is_some_and(|d| d.mcp);
             if let Some(place) = self.on_the_server().filter(|_| !(tool && sig.name == "ask")) {
                 self.error(format!("`{}` {} runs on the server; {}", sig.name, place, crate::builtins::IN_THE_BROWSER));
+            }
+        }
+        // The texts of a translation table written out, and `t` with its key and values written
+        // out held to the text's placeholders (FEEDBACK108.md, Q-1656; branch feedback107-109).
+        if sig.builtin && sig.name == "translations" && args.len() == arg_exprs.len() {
+            if let Some(Expr::Map(locales)) = arg_exprs.first() {
+                for (locale, keys) in locales {
+                    let mut todo = vec![(String::new(), keys)];
+                    while let Some((pre, e)) = todo.pop() {
+                        let Expr::Map(entries) = e else { continue };
+                        for (k, v) in entries {
+                            let key = if pre.is_empty() { k.clone() } else { format!("{}.{}", pre, k) };
+                            match v {
+                                Expr::Lit(Lit::Str(text)) => self.tr_texts.entry(key).or_default().push((locale.clone(), text.to_string())),
+                                Expr::Map(_) => todo.push((key, v)),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if sig.builtin && matches!(sig.name.as_str(), "t" | "t_html") && args.len() == arg_exprs.len() {
+            if let (Some(Expr::Lit(Lit::Str(key))), Some(Expr::Map(given))) = (arg_exprs.first(), arg_exprs.get(1)) {
+                let given: Vec<&str> = given.iter().map(|(k, _)| k.as_str()).collect();
+                let said = self.tr_texts.get(&**key).and_then(|texts| texts.iter().find_map(|(locale, text)| crate::i18n::placeholder_missing(key, locale, text, &given).map(|w| (w, locale.clone()))));
+                if let Some((w, locale)) = said {
+                    self.warn(w);
+                    // Said here, not again as it runs (found in review of slice H).
+                    if self.quiet == 0 {
+                        crate::i18n::missing_said(key, &locale);
+                    }
+                }
+            }
+        }
+        // `js(...)` where it surely runs on the server gave null without a word: an error, the same
+        // the run gives (FEEDBACK108.md, Q-1650, the user's decision; branch feedback107-109).
+        // Nothing where it may run in the browser: a component, a handler, a prop, a plain fn.
+        if sig.builtin && matches!(sig.name.as_str(), "js" | "js_new") && !too_many && !args.is_empty() {
+            if let Some(place) = self.on_the_server() {
+                let place = match place {
+                    "at the top level" => "the top level",
+                    p => match p.strip_prefix("in ") {
+                        Some(rest) => rest,
+                        None => p,
+                    },
+                };
+                self.error(crate::builtins::js_on_the_server(&sig.name, place));
             }
         }
         if sig.builtin && sig.name == "live" {

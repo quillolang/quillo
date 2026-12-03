@@ -1667,7 +1667,7 @@ fn a_live_state_of_failing_code_follows_its_arguments_once_drawn_and_loads_bound
     assert_eq!((&v["drawn"], &v["next"]), (&serde_json::json!(true), &serde_json::json!(true)), "{}", v);
     let at: Vec<i64> = v["at"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
     assert!(at[1] <= 3 && at[1] == at[0], "{}", v);
-    let up = "`upper` expects a str as argument 1, got null";
+    let up = "argument 1 of `upper` must be str, got null";
     assert_eq!(v["errors"], serde_json::json!([up, up]), "{}", v);
 }
 
@@ -1831,7 +1831,7 @@ fn a_timer_of_code_that_failed_goes_on_and_draws_it() {
         return;
     };
     assert_eq!((&v["c"], &v["intervals"], &v["text"]), (&serde_json::json!(true), &serde_json::json!(1), &serde_json::json!("HARD")), "{}", v);
-    assert_eq!(v["errors"], serde_json::json!(["`upper` expects a str as argument 1, got null"]), "{}", v);
+    assert_eq!(v["errors"], serde_json::json!(["argument 1 of `upper` must be str, got null"]), "{}", v);
 }
 
 /// A body made again whole (it changes its own variable) whose view fails: its `every` goes on
@@ -1975,7 +1975,7 @@ fn a_branch_given_a_let_that_threw_is_drawn_when_the_let_can_be_worked_out() {
         return;
     };
     assert_eq!((&v["during"], &v["p"]), (&serde_json::json!(false), &serde_json::json!(true)), "{}", v);
-    assert_eq!(v["errors"], serde_json::json!(["`upper` expects a str as argument 1, got null"]), "{}", v);
+    assert_eq!(v["errors"], serde_json::json!(["argument 1 of `upper` must be str, got null"]), "{}", v);
 }
 
 /// A `let` that starts throwing while markup reads it, and an expression in a view's argument that
@@ -2030,7 +2030,7 @@ fn a_let_that_starts_throwing_while_shown_stops_nothing_else() {
     assert_eq!(v["during"], serde_json::json!({ "p": false, "q": "" }), "{}", v);
     assert_eq!((&v["n"], &v["p"], &v["q"]), (&serde_json::json!("1"), &serde_json::json!(true), &serde_json::json!(true)), "{}", v);
     assert_eq!(v["unc"], serde_json::json!([]), "{}", v);
-    let up = "`upper` expects a str as argument 1, got null";
+    let up = "argument 1 of `upper` must be str, got null";
     assert_eq!(v["errors"], serde_json::json!([up, up]), "{}", v);
 }
 

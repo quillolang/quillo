@@ -172,7 +172,7 @@ static PROGRAM_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// server's path, with or without its first `/` (FEEDBACK108.md, slice G's review; branch
 /// feedback107-109).
 #[cold]
-fn in_program(file: &Path) -> String {
+pub(crate) fn in_program(file: &Path) -> String {
     let name = || file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let Some(base) = PROGRAM_DIR.get() else { return name() };
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());

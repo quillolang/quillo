@@ -87,8 +87,8 @@ fn decimals_past_28_places_round_as_on_the_server() {
     same_is("", "dec(\"79228162514264337593543950335.0\")", "79228162514264337593543950335m");
     same_is("", "dec(\"79228162514264337593543950335.000\") == dec(\"79228162514264337593543950335\")", "true");
     // Digits that are not zeros there, and a whole part past 96 bits, are not a decimal.
-    same_is("", "dec(\"79228162514264337593543950336.0\")", "err(\"not a decimal: \\\"79228162514264337593543950336.0\\\"\")");
-    same_is("", "dec(\"1.00000000000000000000000000001\")", "err(\"not a decimal: \\\"1.00000000000000000000000000001\\\"\")");
+    same_is("", "dec(\"79228162514264337593543950336.0\")", "err(\"`dec`: \\\"79228162514264337593543950336.0\\\" is not a decimal\")");
+    same_is("", "dec(\"1.00000000000000000000000000001\")", "err(\"`dec`: \\\"1.00000000000000000000000000001\\\" is not a decimal\")");
 }
 
 #[test]
@@ -166,10 +166,10 @@ fn contains_slice_reverse_index_of_and_pow_take_what_they_take() {
     same_is("", "[pow(2.0, 0.5), pow(2, -1), pow(4, -2), pow(0.5, 3), pow(-8, 1.0 / 3), pow(2.5, 2)]", "[1.4142135623730951, 0.5, 0.0625, 0.125, NaN, 6.25]");
     // A decimal to an int's power is a decimal (FEEDBACK50.md, Q-632; branch feedback50-fixes).
     same_is("", "pow(dec(\"1.5\"), 2)", "2.25m");
-    same_error("pow(2, dec(\"1.5\"))", "`pow` expects a number as argument 2, got dec (this works on floats: convert a dec with float(x))");
-    same_error("pow(\"a\", 2)", "`pow` expects a number as argument 1, got str");
-    same_error("pow(2, \"a\")", "`pow` expects a number as argument 2, got str");
-    same_error("pow(2.5, null)", "`pow` expects a number as argument 2, got null");
+    same_error("pow(2, dec(\"1.5\"))", "`pow`'s `y` must be num, got dec 1.5m (this works on floats: convert a dec with float(x))");
+    same_error("pow(\"a\", 2)", "`pow`'s `x` must be num, got str \"a\"");
+    same_error("pow(2, \"a\")", "`pow`'s `y` must be num, got str \"a\"");
+    same_error("pow(2.5, null)", "`pow`'s `y` must be num, got null");
 }
 
 #[test]
@@ -185,8 +185,8 @@ fn range_with_a_step_counts_either_way() {
     same_error("range(0, 10, 0)", "`range`: a step of 0 never gets anywhere");
     same_error("range(0, 100000000, 1)", "range is too large: `range(0, 100000000, 1)` would hold 100,000,000 ints, and a range holds at most 10,000,000; `for i in a..b` loops without making the list");
     same_error("range(100000000, 0, -1)", "range is too large: `range(100000000, 0, -1)` would hold 100,000,000 ints, and a range holds at most 10,000,000; `for i in a..b` loops without making the list");
-    same_error("range(0, 1.5, 1)", "`range` expects an int as argument 2, got float");
-    same_error("range(0, 10, \"2\")", "`range` expects an int as argument 3, got str");
+    same_error("range(0, 1.5, 1)", "`range`'s `b` must be int, got float 1.5");
+    same_error("range(0, 10, \"2\")", "`range`'s `step` must be int, got str \"2\"");
 }
 
 #[test]
@@ -231,11 +231,12 @@ fn pattern_escapes_are_checked_as_on_the_server() {
         "[true, true, true, { text: \"😀\", start: 1, end: 2, groups: [], named: {} }, false]",
     );
     for bad in ["\\\\xZ1", "\\\\x4", "\\\\x"] {
-        same_error(&format!("re.test(\"a\", \"{}\")", bad), "`re.test`: `\\x` takes two hex digits, as in \\x41");
+        // The pattern and the place, as it came as data (FEEDBACK108.md, Q-1651; branch feedback107-109).
+        same_error(&format!("re.test(\"a\", \"{}\")", bad), &format!("`re.test`: the pattern \"{}\", at character 1: `\\x` takes two hex digits, as in \\x41", bad.replace("\\\\", "\\")));
     }
     // Half a pair on its own: a low half, a high half at the end or before something else.
     for bad in ["\\\\udc00", "\\\\udfff", "\\\\ud83d", "\\\\ud83dx", "\\\\ud83d\\\\u0041"] {
-        same_error(&format!("re.test(\"a\", \"{}\")", bad), "`re.test`: half of a surrogate pair on its own");
+        same_error(&format!("re.test(\"a\", \"{}\")", bad), &format!("`re.test`: the pattern \"{}\", at character 1: half of a surrogate pair on its own", bad.replace("\\\\", "\\")));
     }
     same_is("", "[re.valid(\"\\\\xZZ\"), re.valid(\"\\\\udc00\"), re.valid(\"\\\\x41\")]", "[false, false, true]");
 }
@@ -296,7 +297,7 @@ fn vectors_of_floats_scalars_and_norms() {
         "[vec.norm([0.25, -1.5], 1), vec.norm([0.25, -1.5], 1.5 / 0), vec.norm([3, -4], 3), vec.norm([3, -4], 0.5), vec.norm([], 1) == 0, vec.norm([], 1.5 / 0) == 0, vec.norm([], 3) == 0, vec.norm([0.3, 0.4])]",
         "[1.75, 1.5, 4.497941445275415, 13.928203230275509, true, true, true, 0.5]",
     );
-    same_error("vec.norm([1], \"x\")", "`vec.norm` expects a number as argument 2, got str");
+    same_error("vec.norm([1], \"x\")", "`vec.norm`'s `p` must be num, got str \"x\"");
     // A column by position: rows too short, or not lists, have none.
     same_is(
         "",
@@ -655,7 +656,7 @@ fn markdown_that_cannot_reach_the_server_is_an_error_value() {
     assert_eq!(s, "<h1>Hi</h1>\n");
     let offline = "globalThis.fetch = async () => { throw new Error(\"offline\"); };";
     assert_eq!(browser(offline, "markdown(\"# Hi\")"), "err(\"markdown could not be made: offline\")");
-    assert_eq!(browser(offline, "is_err(markdown(\"\", { safe: true }))"), "true");
+    assert_eq!(browser(offline, "is_err(markdown(\"\", { html: true }))"), "true");
     same_error("markdown(\"# Hi\", 5)", "`markdown` expects options as a map, got int");
-    same_error("markdown(5)", "`markdown` expects a str as argument 1, got int");
+    same_error("markdown(5)", "`markdown`'s `text` must be str, got int 5");
 }

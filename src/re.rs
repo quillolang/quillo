@@ -70,7 +70,35 @@ const SCANS: u64 = 64;
 
 /// Checks `p` and writes it for the regex crate (`dot_all`: the `s` flag).
 pub fn translate(p: &str, dot_all: bool) -> Result<String, String> {
+    translate_at(p, dot_all).map_err(|(e, _)| e)
+}
+
+/// Why a pattern that came as data does not compile, with the pattern, cut at 40 characters, and
+/// the place, counted in characters from 1: "the pattern "^[a-z]+@(com|org" has a `(` at character
+/// 9 without its `)`" (FEEDBACK108.md, Q-1651; branch feedback107-109). None for what is not the
+/// pattern's writing (its size, the flags), said as before. Only for one that failed.
+#[cold]
+pub fn said_with_pattern(p: &str, dot_all: bool) -> Option<String> {
+    let (e, at) = translate_at(p, dot_all).err()?;
+    // As written, its backslashes single: `"\.(com"`, not `"\\.(com"`; a control character
+    // escaped. Cut at 40 characters, with how many it has.
+    let n = p.chars().count();
+    let raw: String = p.chars().take(40).flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] }).collect();
+    let shown = if n > 40 { format!("\"{}…\" ({} characters)", raw, n) } else { format!("\"{}\"", raw) };
+    let n = at + 1;
+    Some(match e.as_str() {
+        "`(` without its `)`" => format!("the pattern {} has a `(` at character {} without its `)`", shown, n),
+        "`)` without its `(`" => format!("the pattern {} has a `)` at character {} without its `(`", shown, n),
+        "`[` without its `]`" => format!("the pattern {} has a `[` at character {} without its `]`", shown, n),
+        _ => format!("the pattern {}, at character {}: {}", shown, n, e),
+    })
+}
+
+/// `translate`, and where it went wrong: the character (from 0) of what it says.
+fn translate_at(p: &str, dot_all: bool) -> Result<String, (String, usize)> {
     let cs: Vec<char> = p.chars().collect();
+    // Where each `(` still open is (Q-1651).
+    let mut open: Vec<usize> = Vec::new();
     let mut out = String::new();
     let mut names: Vec<String> = Vec::new();
     let mut i = 0;
@@ -81,18 +109,19 @@ pub fn translate(p: &str, dot_all: bool) -> Result<String, String> {
         let c = cs[i];
         match c {
             '\\' => {
-                let (s, n, assertion) = escape(&cs, i, false)?;
+                let (s, n, assertion) = escape(&cs, i, false).map_err(|e| (e, i))?;
                 out.push_str(&s);
                 i += n;
                 atom = !assertion;
             }
             '[' => {
-                let (s, n) = class(&cs, i)?;
+                let (s, n) = class(&cs, i).map_err(|e| (e, i))?;
                 out.push_str(&s);
                 i += n;
                 atom = true;
             }
             '(' => {
+                let i_open = i;
                 if cs.get(i + 1) == Some(&'?') {
                     match (cs.get(i + 2), cs.get(i + 3)) {
                         (Some(':'), _) => {
@@ -106,31 +135,33 @@ pub fn translate(p: &str, dot_all: bool) -> Result<String, String> {
                                 j += 1;
                             }
                             if j == start || cs[start].is_ascii_digit() || cs.get(j) != Some(&'>') {
-                                return Err("a group's name is letters, digits and `_`, as in (?<name>...)".into());
+                                return Err(("a group's name is letters, digits and `_`, as in (?<name>...)".into(), i));
                             }
                             let name: String = cs[start..j].iter().collect();
                             if names.contains(&name) {
-                                return Err(format!("two groups are named `{}`", name));
+                                return Err((format!("two groups are named `{}`", name), i));
                             }
                             out.push_str(&format!("(?<{}>", name));
                             names.push(name);
                             i = j + 1;
                         }
-                        (Some('=' | '!' | '<'), _) => return Err("lookahead and lookbehind ((?= (?! (?<= (?<!) are not supported".into()),
-                        _ => return Err("flags go in the last argument (\"i\", \"m\", \"s\"), not in the pattern".into()),
+                        (Some('=' | '!' | '<'), _) => return Err(("lookahead and lookbehind ((?= (?! (?<= (?<!) are not supported".into(), i)),
+                        _ => return Err(("flags go in the last argument (\"i\", \"m\", \"s\"), not in the pattern".into(), i)),
                     }
                 } else {
                     out.push('(');
                     i += 1;
                 }
                 depth += 1;
+                open.push(i_open);
                 atom = false;
             }
             ')' => {
                 if depth == 0 {
-                    return Err("`)` without its `(`".into());
+                    return Err(("`)` without its `(`".into(), i));
                 }
                 depth -= 1;
+                open.pop();
                 out.push(')');
                 i += 1;
                 atom = true;
@@ -146,9 +177,9 @@ pub fn translate(p: &str, dot_all: bool) -> Result<String, String> {
                 atom = true;
             }
             '*' | '+' | '?' | '{' => {
-                let n = quantifier(&cs, i)?;
+                let n = quantifier(&cs, i).map_err(|e| (e, i))?;
                 if !atom {
-                    return Err(format!("nothing to repeat before `{}`", c));
+                    return Err((format!("nothing to repeat before `{}`", c), i));
                 }
                 out.extend(&cs[i..i + n]);
                 i += n;
@@ -158,7 +189,7 @@ pub fn translate(p: &str, dot_all: bool) -> Result<String, String> {
                 }
                 atom = false;
             }
-            ']' | '}' => return Err(format!("`{}` on its own: write `\\{}`", c, c)),
+            ']' | '}' => return Err((format!("`{}` on its own: write `\\{}`", c, c), i)),
             c => {
                 out.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
                 i += 1;
@@ -167,7 +198,7 @@ pub fn translate(p: &str, dot_all: bool) -> Result<String, String> {
         }
     }
     if depth > 0 {
-        return Err("`(` without its `)`".into());
+        return Err(("`(` without its `)`".into(), open.last().copied().unwrap_or(0)));
     }
     Ok(out)
 }
@@ -394,12 +425,13 @@ impl Key<'_> {
 fn pattern(args: &[Value], flags_at: usize, f: &str, line: u32, len: usize, caps: bool) -> Result<Pat, Ctrl> {
     let p = match args.get(1) {
         Some(Value::Str(s) | Value::Css(s)) => s.to_string(),
-        other => return fail(line, format!("`{}` expects a str as argument 2, got {}", f, other.map_or("nothing", |v| v.type_name()))),
+        // In `quillo check`'s words, with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).
+        other => return fail(line, crate::builtins::arg_refused(f, 1, "a str", other)),
     };
     let flags = match args.get(flags_at) {
         None | Some(Value::Nil) => String::new(),
         Some(Value::Str(s) | Value::Css(s)) => s.to_string(),
-        Some(other) => return fail(line, format!("`{}` expects a str as argument {}, got {}", f, flags_at + 1, other.type_name())),
+        Some(other) => return fail(line, crate::builtins::arg_refused(f, flags_at, "a str", Some(other))),
     };
     let key = (p, flags);
     if let Some(pat) = CACHE.with(|c| c.borrow().map.get(&key).map(|(r, _, room)| Pat { r: r.clone(), room: *room })) {
@@ -417,7 +449,9 @@ fn compile_and_keep(key: (String, String), f: &str, line: u32, len: usize, caps:
             return Ok(pat);
         }
     }
-    let (r, step) = compile_stepped(&key.0, &key.1).or_else(|e| fail(line, format!("`{}`: {}", f, e)))?;
+    // A pattern from data that does not compile says itself and where (FEEDBACK108.md, Q-1651;
+    // branch feedback107-109).
+    let (r, step) = compile_stepped(&key.0, &key.1).or_else(|e| fail(line, format!("`{}`: {}", f, if full_pattern("", &key.1).is_ok() { said_with_pattern(&key.0, key.1.contains('s')).unwrap_or(e) } else { e })))?;
     // From the size it compiled within, which no NFA of it passes (see `Room`).
     let room = Room::of(step as u128 / STATE_BYTES, step as u128 / RANGE_BYTES, 2 * r.captures_len() as u128, false);
     store(&key, &r, step * 2, room);
@@ -2457,7 +2491,8 @@ fn match_value(names: Names, s: &str, m: &Found, chars: &mut (usize, usize)) -> 
 fn text_arg(args: &[Value], f: &str, line: u32) -> Result<std::sync::Arc<str>, Ctrl> {
     match args.first() {
         Some(Value::Str(s) | Value::Css(s)) => Ok(s.clone()),
-        other => fail(line, format!("`{}` expects a str as argument 1, got {}", f, other.map_or("nothing", |v| v.type_name()))),
+        // In `quillo check`'s words, with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).
+        other => fail(line, crate::builtins::arg_refused(f, 0, "a str", other)),
     }
 }
 

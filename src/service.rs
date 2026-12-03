@@ -2594,7 +2594,10 @@ fn remote_tries(
                 if !probe {
                     went_wrong(&url, &o);
                 }
-                why = format!("service {}: unreachable at {} ({})", name, url, e);
+                // Why, in words, the address said once (FEEDBACK108.md, Q-1647; branch
+                // feedback107-109).
+                let e = crate::fetch::net_words(&url, &e, false).unwrap_or_else(|| crate::fetch::scrub_credentials(&e));
+                why = format!("service {}: unreachable at {} ({})", name, crate::fetch::url_shown(&url), e);
                 tried.push(url);
             }
             Try::NoAnswer(e) => {
@@ -2604,9 +2607,9 @@ fn remote_tries(
                 *sent = true;
                 why = if e.contains("timed out") {
                     let secs = timeout.as_secs_f64();
-                    format!("service {}: took more than {} s ({}), at {}", name, (secs * 1000.0).round() / 1000.0, if theirs { "the time its caller had left" } else { "its timeout" }, url)
+                    format!("service {}: took more than {} s ({}), at {}", name, (secs * 1000.0).round() / 1000.0, if theirs { "the time its caller had left" } else { "its timeout" }, crate::fetch::url_shown(&url))
                 } else {
-                    format!("service {}: no answer from {} ({})", name, url, e)
+                    format!("service {}: no answer from {} ({})", name, crate::fetch::url_shown(&url), crate::fetch::net_words(&url, &e, false).unwrap_or_else(|| crate::fetch::scrub_credentials(&e)))
                 };
                 same = Some(url);
                 if theirs {
@@ -3971,7 +3974,15 @@ pub fn declare(it: &mut Interp, name: &str, prefix: Option<&str>, file: &str, op
     let (defs, given) = match offered(&full) {
         Ok(d) => (d, None),
         Err(_) if !full.exists() && !urls.is_empty() => {
-            let (d, c) = functions_of(it, name, &urls).map_err(|e| fail_at(format!("{} is not here, and service {} did not give its functions: {}", file, name, e)))?;
+            // Nothing answering said once, with the service first (FEEDBACK108.md, Q-1647; branch
+            // feedback107-109).
+            let (d, c) = functions_of(it, name, &urls).map_err(|e| {
+                let gone = format!("service {}: unreachable at ", name);
+                fail_at(match e.strip_prefix(&gone) {
+                    Some(rest) => format!("service {}: {} is not here, and nothing answers at {} to give its functions", name, file, rest),
+                    None => format!("{} is not here, and service {} did not give its functions: {}", file, name, e),
+                })
+            })?;
             (d, Some(c))
         }
         Err(e) => return Err(fail_at(e)),

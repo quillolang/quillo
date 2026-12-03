@@ -215,9 +215,13 @@ print({ "$db": b["$db"], one: upper }.one("select x from t"))
     .unwrap();
     let (code, out) = run(&d.0);
     assert_eq!(code, Some(0), "{out}");
+    // Check's warnings first, of each call on a connection made without `?` (FEEDBACK108.md,
+    // Q-1390 narrowed to db.connect in slice G; branch feedback107-109).
+    let warned = |line: u32, name: &str, method: &str| format!("main.qwe:{}: warning: `{}` {}\n", line, name, connect_warning(name, method));
+    let warnings: String = [(3, "a", "exec"), (4, "a", "exec"), (5, "b", "exec"), (6, "b", "exec"), (8, "a", "one"), (8, "b", "one")].iter().map(|(l, n, m)| warned(*l, n, m)).collect();
     assert_eq!(
         out,
-        "0 1\n{ x: 7 } { x: 8 }\n{ x: 8 } [{ y: 9 }]\n{ x: 7 }\n\
+        warnings + "0 1\n{ x: 7 } { x: 8 }\n{ x: 8 } [{ y: 9 }]\n{ x: 7 }\n\
          err(\"db: no such table: t\")\nerr(\"db: no such table: t\")\nerr(\"db: no such table: t\")\n\
          err(\"db: this connection is not one of this program's\")\nerr(\"db: this connection is not one of this program's\")\nerr(\"db: this connection is not one of this program's\")\n\
          its own: select x from t\nSELECT X FROM T\n"
@@ -769,9 +773,13 @@ fn a_folder_that_holds_the_programs_files_or_database_is_its_own_by_the_folder_i
          err(\"delete_file: will not delete {}: it holds the database the program has open\")\n\
          err(\"delete_file: will not delete {}: it holds the database the program has open\")\n\
          err(\"delete_file: will not delete {}: it holds the database the program has open\")\n\
-         err(\"delete_file: {}: Operation not permitted (os error 1)\")\n",
+         err(\"delete_file: {}: permission denied\")\n",
         deletes[0], deletes[1], deletes[2], deletes[3], deletes[4]
     );
+    // Check's warning of `c.exec` on a connection made without `?` comes first (FEEDBACK108.md,
+    // Q-1390 narrowed to db.connect in slice G; branch feedback107-109); the OS's error in words
+    // (FEEDBACK108.md, Q-1654; branch feedback107-109).
+    let want = format!("b.qwe:4: warning: `c` {}\n{}", connect_warning("c", "exec"), want);
     let (code, out) = sandboxed_at(&app, &profile, &["run", "b.qwe", "--allow-path", "/"], &[], &root.join("b.log"), 60);
     assert_eq!((code, out.as_str()), (Some(0), want.as_str()));
     assert!(app.join("data/app.db").exists() && ord.join("x.db").exists() && other.join("x.txt").exists());
@@ -969,7 +977,7 @@ fn a_fifo_beside_a_journals_name_is_no_database_and_is_never_opened() {
     let (code, out) = sandboxed_at(&app, &profile, &["run", "main.qwe"], &[], &d.0.join("a.log"), 30);
     assert_eq!(
         (code, out.as_str()),
-        (Some(0), "false\nfalse\nerr(\"delete_file: spool: Operation not permitted (os error 1)\")\nerr(\"delete_file: unpacked: Operation not permitted (os error 1)\")\n"),
+        (Some(0), "false\nfalse\nerr(\"delete_file: spool: permission denied\")\nerr(\"delete_file: unpacked: permission denied\")\n"),
         "it waited on the FIFO"
     );
 }
@@ -1049,7 +1057,7 @@ fn deleting_a_folder_judges_its_links_by_what_they_lead_to() {
         (
             Some(0),
             "err(\"delete_file: will not delete uses: it is one of the program's own files\")\nerr(\"delete_file: will not delete config: it is the program's settings (.env)\")\n\
-             err(\"delete_file: will not delete data: it holds the database the program has open\")\nerr(\"delete_file: plain: Operation not permitted (os error 1)\")\n"
+             err(\"delete_file: will not delete data: it holds the database the program has open\")\nerr(\"delete_file: plain: permission denied\")\n"
         )
     );
 }
@@ -1254,7 +1262,7 @@ fn deleting_a_folder_with_a_link_above_the_program_says_why() {
     std::fs::write(app.join("main.qwe"), "for f in [\"j_root\", \"j_up\", \"j_tmp\", \"j_none\"] {\n  print(delete_file(f))\n}\n").unwrap();
     let held = "it holds a link to a folder that holds the program's own files";
     let want = format!(
-        "err(\"delete_file: will not delete j_root: {held}\")\nerr(\"delete_file: will not delete j_up: {held}\")\nerr(\"delete_file: will not delete j_tmp: {held}\")\nerr(\"delete_file: j_none: Operation not permitted (os error 1)\")\n"
+        "err(\"delete_file: will not delete j_root: {held}\")\nerr(\"delete_file: will not delete j_up: {held}\")\nerr(\"delete_file: will not delete j_tmp: {held}\")\nerr(\"delete_file: j_none: permission denied\")\n"
     );
     let (code, out) = sandboxed_at(&app, &profile, &["run", "main.qwe"], &[], &d.0.join("a.log"), 60);
     assert_eq!((code, out.as_str()), (Some(0), want.as_str()));
@@ -2508,8 +2516,8 @@ fn a_path_named_through_a_quillo_in_an_allowed_folder_is_refused_to_every_writer
             Some(0),
             vec![
                 refused("http.get: save: ", "../other/.quillo/plugins.lock").as_str(),
-                refused("image: ", "../other/.quillo/native/libp-1.dylib").as_str(),
-                refused("image: ", "../other/.quillo/p.png").as_str(),
+                refused("image.convert: ", "../other/.quillo/native/libp-1.dylib").as_str(),
+                refused("image.convert: ", "../other/.quillo/p.png").as_str(),
                 refused("write_file: ", "../other/.quillo/plugins.lock").as_str(),
                 "lock",
                 "4",
@@ -2601,4 +2609,13 @@ fn a_reload_judges_the_layout_as_a_start_does() {
     assert!(said.contains(".quillo leads to") && said.contains("so it must be a folder of its own") && !said.contains("reloaded"), "{}", said);
     assert_eq!(send(port, "GET", "/v", &[], "").body, "1");
     drop(g);
+}
+
+/// Check's warning of a call on a connection made with `db.connect(...)` and no `?`, after the
+/// name (FEEDBACK108.md, Q-1390 narrowed to db.connect in slice G; branch feedback107-109).
+fn connect_warning(name: &str, method: &str) -> String {
+    format!(
+        "may hold the error `db.connect(...)` gives, and `.{}()` is called on it as if it could not: when it is one, this fails and the error's own message is lost. Write `let {} = db.connect(...)?` to pass it on, or `?? ...` after the call to give a value in its place, or test `is_err({})` first",
+        method, name, name
+    )
 }

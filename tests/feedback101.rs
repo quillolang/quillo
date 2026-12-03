@@ -77,13 +77,15 @@ route GET / = <html><body><Theme/></body></html>
     let js_u = quillo::client::test_script(&it_u, "__t").unwrap();
     assert_eq!(js_u, js_q);
 
-    // Server evaluation gives null without attempting to evaluate unquoted browser globals.
+    // Called on the server, outside a component, `js` is an error, without evaluating unquoted
+    // browser globals: it gave null without a word (FEEDBACK108.md, Q-1650, the user's decision;
+    // branch feedback107-109).
     let s_res = match it_u.call(&quillo::value::lookup(&it_u.globals, "__t").unwrap(), vec![], 0) {
-        Ok(v) | Err(quillo::interp::Ctrl::Return(v)) => v,
-        Err(quillo::interp::Ctrl::Error(e)) => panic!("unexpected server error: {}", e),
+        Err(quillo::interp::Ctrl::Error(e)) => e.to_string(),
+        Ok(v) | Err(quillo::interp::Ctrl::Return(v)) => panic!("no error: {}", v.repr()),
         Err(quillo::interp::Ctrl::Reply(_)) => panic!("unexpected reply"),
     };
-    assert_eq!(s_res.repr(), "[null, null, null, null]");
+    assert_eq!(s_res, "line 2: `js` calls the browser's JavaScript, and this code runs on the server: call it in a component's event handler or @mount");
 
     if node_available() {
         let prelude = "globalThis.window = { innerWidth: 1024 }; globalThis.logApi = { log: (x) => 'logged:' + x };";

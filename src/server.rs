@@ -598,6 +598,12 @@ pub(crate) struct PendingRequest {
 impl PendingRequest {
     /// A request as no route has taken it yet: its path and query, no parameters (the page's
     /// states, made before the routes; FEEDBACK68.md, Q-985; branch pwa).
+    /// The path asked for: what `js(...)` on the server says it ran in (FEEDBACK108.md, Q-1650;
+    /// branch feedback107-109).
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
     pub(crate) fn of_url(url: &str) -> PendingRequest {
         let (path, qs) = url.split_once('?').unwrap_or((url, ""));
         PendingRequest { path: path.to_string(), query: Value::map(parse_urlencoded(qs)), params: Value::map(Map::new()) }
@@ -7144,7 +7150,7 @@ pub fn serve_https(app: App, addr: &str, workers: usize, tls: Arc<tokio_rustls::
 /// `serve` with full TLS + HTTP/3 options.
 pub fn serve_tls(app: App, addr: &str, workers: usize, tls: ServeTls) -> Result<(), String> {
     take_descriptors();
-    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("cannot listen on {}: {}", addr, e))?;
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| listen_failed(addr, &e))?;
     serve_listener(app, listener, addr, workers, Some(tls), |_| {})
 }
 
@@ -7152,8 +7158,28 @@ pub fn serve_tls(app: App, addr: &str, workers: usize, tls: ServeTls) -> Result<
 /// port 0, the port the system chose).
 pub fn serve_with(app: App, addr: &str, workers: usize, listening: impl FnOnce(std::net::SocketAddr)) -> Result<(), String> {
     take_descriptors();
-    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("cannot listen on {}: {}", addr, e))?;
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| listen_failed(addr, &e))?;
     serve_listener(app, listener, addr, workers, None, listening)
+}
+
+/// Why the address could not be listened on, in words and with what to do (FEEDBACK108.md,
+/// Q-1654; branch feedback107-109): a port another program has, a port below 1024, a host this
+/// machine has no address for; else the system's words without "(os error N)".
+#[cold]
+pub fn listen_failed(addr: &str, e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    let (host, port) = match addr.rsplit_once(':') {
+        Some((h, p)) => (h.trim_start_matches('[').trim_end_matches(']'), p.parse::<u16>().ok()),
+        None => (addr, None),
+    };
+    let lookup = e.to_string().contains("lookup address") || e.to_string().contains("Name or service not known") || e.to_string().contains("nodename nor servname");
+    match e.kind() {
+        K::AddrInUse => format!("cannot listen on {}: another program has that port: give another with --port, or --port 0 for any free one", addr),
+        K::PermissionDenied if port.is_some_and(|p| p < 1024) => format!("cannot listen on {}: ports below 1024 need root here: use --port 8080 behind a proxy", addr),
+        K::AddrNotAvailable => format!("cannot listen on {}: {} is not an address of this machine", addr, host),
+        _ if lookup || e.kind() == K::InvalidInput => format!("--host {} is not an address or a host name this machine knows", host),
+        _ => format!("cannot listen on {}: {}", addr, crate::builtins::io_words(e)),
+    }
 }
 
 /// `serve_with`, over HTTPS (`--https`).
@@ -7165,7 +7191,7 @@ pub fn serve_https_with(
     listening: impl FnOnce(std::net::SocketAddr),
 ) -> Result<(), String> {
     take_descriptors();
-    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("cannot listen on {}: {}", addr, e))?;
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| listen_failed(addr, &e))?;
     serve_listener(app, listener, addr, workers, Some(ServeTls { tcp: Some(tls), h3: None }), listening)
 }
 
@@ -7623,7 +7649,7 @@ fn serve_many_with_tls(
     take_descriptors();
     crate::value::HIDING.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::value::SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
-    let listener = std::net::TcpListener::bind(addr).map_err(|e| format!("cannot listen on {}: {}", addr, e))?;
+    let listener = std::net::TcpListener::bind(addr).map_err(|e| listen_failed(addr, &e))?;
     if let Ok(b) = listener.local_addr() {
         crate::platform::set_listening(&b.ip().to_string(), b.port());
     }

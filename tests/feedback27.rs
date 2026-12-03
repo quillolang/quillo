@@ -250,7 +250,7 @@ fn a_builtin_given_an_error_says_what_it_was() {
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("cannot convert error to int (it failed before this call, ") && out.contains("main.qwe:1: read_file: missing.txt:"), "{}", out);
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("`json.parse` expects a str as argument 1, got error (it failed before this call, ") && err.contains("main.qwe:3: read_file: does-not-exist.json:"), "{}", err);
+    assert!(err.contains("`json.parse`'s `s` must be str, got error (it failed before this call, ") && err.contains("main.qwe:3: read_file: does-not-exist.json: no such file)"), "{}", err);
     assert!(!o.status.success());
     // A builtin that takes errors takes them as before, and one given no error says what it said.
     let d = dir("given-fine", &[("main.qwe", "print(is_err(int(read_file(\"x\"))), type_of(err(\"e\")), json.parse(3) ?? \"no\")\n")]);

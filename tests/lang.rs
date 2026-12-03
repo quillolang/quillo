@@ -104,8 +104,8 @@ fn ternary_and_the_try_operator() {
     assert_eq!(ev("let v = 5\nlet size = v > 3\n    ? \"big\"\n    : \"small\"\nsize"), "\"big\"");
     // `?` with no `:` after it still returns errors early.
     let src = "fn parse(s) = int(s)\nfn plus1(s) = parse(s)? + 1\nfn minus1(s) = parse(s)? - 1\n[plus1(\"4\"), minus1(\"4\"), plus1(\"x\")]";
-    assert_eq!(ev(src), "[5, 3, err(\"not an int: \\\"x\\\"\")]");
-    assert_eq!(ev("fn f(s) = { v: int(s)?, ok: true }\n[f(\"1\"), f(\"z\")]"), "[{ v: 1, ok: true }, err(\"not an int: \\\"z\\\"\")]");
+    assert_eq!(ev(src), "[5, 3, err(\"`int`: \\\"x\\\" is not an int\")]");
+    assert_eq!(ev("fn f(s) = { v: int(s)?, ok: true }\n[f(\"1\"), f(\"z\")]"), "[{ v: 1, ok: true }, err(\"`int`: \\\"z\\\" is not an int\")]");
 }
 
 #[test]

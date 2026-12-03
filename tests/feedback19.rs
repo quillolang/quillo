@@ -303,12 +303,13 @@ fn a_shift_is_0_to_63() {
 #[test]
 fn what_is_not_an_int_is_refused_at_each_argument() {
     for f in ["and", "or", "xor", "shl", "shr"] {
-        same(&format!("bit.{}(\"a\", 1)", f), &format!("ERROR: `bit.{}` expects an int as argument 1, got str", f));
-        same(&format!("bit.{}(1, \"a\")", f), &format!("ERROR: `bit.{}` expects an int as argument 2, got str", f));
-        same(&format!("bit.{}(1.5, 1)", f), &format!("ERROR: `bit.{}` expects an int as argument 1, got float", f));
+        same(&format!("bit.{}(\"a\", 1)", f), &format!("ERROR: `bit.{}`'s `a` must be int, got str \"a\"", f));
+        let second = if f.starts_with("sh") { "n" } else { "b" };
+        same(&format!("bit.{}(1, \"a\")", f), &format!("ERROR: `bit.{}`'s `{}` must be int, got str \"a\"", f, second));
+        same(&format!("bit.{}(1.5, 1)", f), &format!("ERROR: `bit.{}`'s `a` must be int, got float 1.5", f));
     }
-    same("bit.not(\"a\")", "ERROR: `bit.not` expects an int as argument 1, got str");
-    same("bit.not(null)", "ERROR: `bit.not` expects an int as argument 1, got null");
+    same("bit.not(\"a\")", "ERROR: `bit.not`'s `a` must be int, got str \"a\"");
+    same("bit.not(null)", "ERROR: `bit.not`'s `a` must be int, got null");
 }
 
 #[test]

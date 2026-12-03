@@ -406,3 +406,25 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("vec.transpose", "rows", "Rows turned into columns; all rows must have one length."),
     ("vec.column", "rows, key", "The field `key` of each map, or the item `key` of each list; null where a row has none."),
 ];
+
+/// Each builtin's parameter names, as `;name:a,b;...`, for the browser where it shows a builtin's
+/// errors (the development bundle, and the tests' scripts): it names the parameter as the server's
+/// `arg_refused` does (FEEDBACK108.md, Q-1653; branch feedback107-109). A production bundle has
+/// none, and hides those errors.
+pub fn params_table() -> &'static str {
+    static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut out = String::new();
+        for (name, ps, _) in DOCS {
+            let ps: Vec<&str> = ps.split(", ").collect();
+            if ps.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+                out.push(';');
+                out.push_str(name);
+                out.push(':');
+                out.push_str(&ps.join(","));
+            }
+        }
+        out.push(';');
+        out
+    })
+}

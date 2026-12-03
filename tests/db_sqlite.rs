@@ -96,7 +96,9 @@ fn a_failure_says_what_kind_it_is() {
     assert_eq!(eval(&mut it, "db.error_kind(err(\"unique constraint failed\"))"), "null");
     assert_eq!(eval(&mut it, "db.error_kind(err({ code: 1 }))"), "null");
     assert_eq!(eval(&mut it, "db.error_kind(\"db: unique constraint failed\")"), "null");
-    assert_eq!(eval(&mut it, "db.error_kind()"), "null");
+    // Called with no argument it is refused as it runs, as check refuses it (FEEDBACK108.md, Q-1641;
+    // branch feedback107-109).
+    assert_eq!(eval(&mut it, "db.error_kind()"), "ERROR: `db.error_kind` takes 1 argument, got 0: db.error_kind(e)");
 }
 
 #[test]

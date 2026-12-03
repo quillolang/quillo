@@ -49,14 +49,14 @@ fn negative_decimals_order_below_positive_ones() {
 fn text_with_more_digits_than_fit() {
     assert_eq!(ev("dec(\"1\" + repeat(\"0\", 28))"), "10000000000000000000000000000m");
     // A whole number past 77 digits, zeros or not.
-    assert_eq!(ev("dec(\"1\" + repeat(\"0\", 90))"), format!("err(\"not a decimal: \\\"1{}\\\"\")", "0".repeat(90)));
-    assert!(ev("dec(repeat(\"7\", 90))").starts_with("err(\"not a decimal"));
+    assert_eq!(ev("dec(\"1\" + repeat(\"0\", 90))"), format!("err(\"`dec`: \\\"1{}…\\\" (91 characters) is not a decimal\")", "0".repeat(39)));
+    assert!(ev("dec(repeat(\"7\", 90))").ends_with(" is not a decimal\")"));
     // A fraction past them: what cannot be held is not rounded away.
-    assert!(ev("dec(\"0.\" + repeat(\"1\", 90))").starts_with("err(\"not a decimal"));
-    assert!(ev("dec(\"0.\" + repeat(\"0\", 90) + \"1\")").starts_with("err(\"not a decimal"));
+    assert!(ev("dec(\"0.\" + repeat(\"1\", 90))").ends_with(" is not a decimal\")"));
+    assert!(ev("dec(\"0.\" + repeat(\"0\", 90) + \"1\")").ends_with(" is not a decimal\")"));
     // Zeros past them say nothing.
     assert_eq!(ev("dec(\"1.\" + repeat(\"0\", 90))"), "1.0000000000000000000000000000m");
-    assert!(ev("dec(\"1e-500\")").starts_with("err(\"not a decimal"));
+    assert!(ev("dec(\"1e-500\")").ends_with(" is not a decimal\")"));
     assert_eq!(ev("dec(\"0e-500\")"), "0.0000000000000000000000000000m");
 }
 

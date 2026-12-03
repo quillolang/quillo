@@ -101,9 +101,9 @@ fn with_locale_and_t_say_what_they_take() {
     let words = "translations({ en: { a: \"Hello\" }, fr: { a: \"Salut\" } })\n";
     refused(&format!("{}with_locale(5, () => 1)", words), "`with_locale` expects a locale name, got int");
     refused(&format!("{}with_locale()", words), "`with_locale` expects a locale name, got nothing");
-    refused(&format!("{}t(5)", words), "`t` expects a key, got int");
-    refused(&format!("{}t()", words), "`t` expects a key, got nothing");
-    refused(&format!("{}t(\"a\", 5)", words), "`t` expects its values as a map, got int");
+    refused(&format!("{}t(5)", words), "`t`'s `key` must be str, got int 5");
+    refused(&format!("{}t()", words), "`t`'s `key` must be str, got nothing");
+    refused(&format!("{}t(\"a\", 5)", words), "`t`'s `vars` must be map, got int 5");
     let mut it = app(&format!("{}route GET / = with_locale(\"\", () => t(\"a\"))\n", words));
     assert_eq!(get(&mut it, "/", &[]).text(), "Hello", "no name is the default");
 }

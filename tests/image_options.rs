@@ -41,17 +41,17 @@ fn a_gif_is_read_and_comes_out_as_something_else() {
 fn other_image_kinds_are_refused() {
     let d = folder("bmp");
     std::fs::write(d.join("a.bmp"), b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0").unwrap();
-    assert_eq!(run(&d, r#"image.info("a.bmp")"#), r#"err("image: not a JPEG, PNG, WebP or GIF image")"#);
-    assert_eq!(run(&d, r#"image.convert("a.bmp", "b.png")"#), r#"err("image: not a JPEG, PNG, WebP or GIF image")"#);
+    assert_eq!(run(&d, r#"image.info("a.bmp")"#), r#"err("image.info: a.bmp is not a JPEG, PNG, WebP or GIF image")"#);
+    assert_eq!(run(&d, r#"image.convert("a.bmp", "b.png")"#), r#"err("image.convert: the source, a.bmp is not a JPEG, PNG, WebP or GIF image")"#);
     let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn paths_are_strs_inside_the_folder() {
     let d = folder("paths");
-    refused(&d, "image.info(5)", "`image.info` expects a path, got int");
-    refused(&d, "image.info()", "`image.info` expects a path, got nothing");
-    refused(&d, "image.convert(\"a.png\")", "`image.convert` expects a path, got nothing");
+    refused(&d, "image.info(5)", "`image.info`'s `path` must be str, got int 5");
+    refused(&d, "image.info()", "`image.info`'s `path` must be str, got nothing");
+    refused(&d, "image.convert(\"a.png\")", "`image.convert`'s `dest` must be str, got nothing");
     refused(&d, "image.convert(\"a.png\", \"../b.png\")", "`image.convert`: \"../b.png\" is not a path inside the program's folder");
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -70,7 +70,7 @@ fn a_file_too_wide_to_read_says_so() {
     gif.extend_from_slice(&[0, 2, 0, 0, 0x3B]);
     std::fs::write(d.join("wide.gif"), gif).unwrap();
     let out = run(&d, r#"image.info("wide.gif")"#);
-    assert!(out.starts_with("err(\"image: "), "{}", out);
+    assert!(out.starts_with("err(\"image.info: wide.gif: "), "{}", out);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -115,8 +115,10 @@ fn a_wrong_option_is_a_mistake_in_the_program() {
 #[test]
 fn quality_is_kept_between_one_and_a_hundred() {
     let d = folder("quality");
-    assert_eq!(run(&d, r#"image.convert("a.png", "low.jpg", { quality: -5 })"#), "{ width: 40, height: 30 }");
-    assert_eq!(run(&d, r#"image.convert("a.png", "high.jpg", { quality: 500 })"#), "{ width: 40, height: 30 }");
+    // Past 1 to 100 is refused now, where it was taken as the nearest (FEEDBACK108.md, Q-1648;
+    // branch feedback107-109): the ends are what the clamp gave.
+    assert_eq!(run(&d, r#"image.convert("a.png", "low.jpg", { quality: 1 })"#), "{ width: 40, height: 30 }");
+    assert_eq!(run(&d, r#"image.convert("a.png", "high.jpg", { quality: 100 })"#), "{ width: 40, height: 30 }");
     let (low, high) = (std::fs::metadata(d.join("low.jpg")).unwrap().len(), std::fs::metadata(d.join("high.jpg")).unwrap().len());
     assert!(low < high, "{} {}", low, high);
     let _ = std::fs::remove_dir_all(&d);
@@ -127,7 +129,7 @@ fn nothing_is_left_behind_when_the_file_cannot_be_written() {
     let d = folder("nowhere");
     std::fs::write(d.join("taken"), "a file").unwrap();
     let out = run(&d, r#"image.convert("a.png", "taken/b.png", { format: "png" })"#);
-    assert!(out.starts_with("err(\"image: "), "{}", out);
+    assert_eq!(out, "err(\"image.convert: cannot write taken/b.png: taken is a file, not a folder\")");
     assert_eq!(std::fs::read_to_string(d.join("taken")).unwrap(), "a file");
     let _ = std::fs::remove_dir_all(&d);
 }

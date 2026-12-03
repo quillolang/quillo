@@ -563,7 +563,7 @@ fn an_image_wider_than_any_taken_is_refused_from_its_header() {
     image::GrayImage::new(13_000, 1).save(d.join("wide.png")).unwrap();
     let mut it = Interp::new(&d);
     let out = eval(&mut it, r#"image.info("wide.png")"#);
-    assert_eq!(out, "err(\"image: Image size exceeds limit\")");
+    assert_eq!(out, "err(\"image.info: wide.png: the image is larger than this reads (12000 pixels a side, and the memory one decode may take)\")");
 }
 
 #[test]
@@ -573,7 +573,7 @@ fn a_program_at_the_root_cannot_convert_onto_its_own_folder() {
     let from_root = d.canonicalize().unwrap().join("a.png").display().to_string();
     let mut it = Interp::new(Path::new("/"));
     let out = eval(&mut it, &format!("image.convert(\"{}\", \".\")", from_root.trim_start_matches('/')));
-    assert!(out.starts_with("err(\"image: ") && out.contains("directory"), "{}", out);
+    assert_eq!(out, "err(\"image.convert: cannot write .: . is a folder, not a file\")");
 }
 
 // ---- PostgreSQL --------------------------------------------------------------------------------

@@ -13,6 +13,9 @@ let DEV = false;
 // browser does as it does (see `repr`); the bundle sets it (FEEDBACK55.md, Q-773; branch
 // feedback55).
 let ERRORS_SHOWN = false;
+// Each builtin's parameter names (`;name:a,b;`), where errors are shown: what a builtin's argument
+// error names, as the server does (FEEDBACK108.md, Q-1653; branch feedback107-109).
+let PARAMS = "";
 const withBase = (u) => (BASE && typeof u === "string" && u[0] === "/" && u[1] !== "/" ? BASE + u : u);
 // In an app, the one way out the app's shell gives (FEEDBACK39.md, Q-465 and Q-470; branch
 // feedback36-39): the page comes from the app itself, through a scheme, and what a scheme cannot
@@ -1510,7 +1513,11 @@ function match(p, v) {
 
 // ---- the standard library (the parts that make sense in a browser) -----
 
-const want = (ok, f, what, i, v) => { if (!ok) fail(`\`${f}\` expects ${what} as argument ${i}, got ${isNil(v) && v === undefined ? "nothing" : typeName(v)}${v instanceof Dec && what === "a number" ? FLOAT_ONLY : ""}`); };
+// In `quillo check`'s words, with the value cut at 40 characters, as the server's `arg_refused`
+// (FEEDBACK108.md, Q-1653; branch feedback107-109).
+const gotSaid = (v) => v === undefined ? "nothing" : isNil(v) ? "null" : typeof v === "function" || v instanceof Err || (isMap(v) && Object.values(v).some((x) => typeof x === "function")) ? typeName(v) : typeName(v) + " " + short(v);
+const paramOf = (f, i) => { const at = PARAMS.indexOf(";" + f + ":"); return at < 0 ? null : PARAMS.slice(at + f.length + 2, PARAMS.indexOf(";", at + 1)).split(",")[i - 1] || null; };
+const want = (ok, f, what, i, v) => { if (!ok) fail(`${paramOf(f, i) ? `\`${f}\`'s \`${paramOf(f, i)}\`` : `argument ${i} of \`${f}\``} must be ${what === "a number" ? "num" : what === "a function" ? what : what.replace(/^an? /, "")}, got ${gotSaid(v)}${v instanceof Dec && what === "a number" ? FLOAT_ONLY : ""}`); };
 const S = (v, f, i = 1) => { if (v instanceof Css) return v.valueOf(); want(typeof v === "string", f, "a str", i, v); return v; };
 const L = (v, f, i = 1) => { if (isNil(v)) return []; want(Array.isArray(v), f, "a list", i, v); return v; };
 const I = (v, f, i = 1) => { want(isInt(v), f, "an int", i, v); return v; };
@@ -1843,10 +1850,22 @@ function bodyInit(init, body) {
 // is an error (FEEDBACK5.md, Q-049; branch stays-fixes).
 // `at`: the place of the URL among the call's arguments.
 const HTTP_OPTIONS = ["redirects", "public_only", "cache", "timeout"];
+// The server's options (src/fetch.rs `OPTION_NAMES`), and the calls told they gave them as headers.
+const HTTP_ALL_OPTIONS = ["redirects", "public_only", "cache", "timeout", "ca", "cert", "key", "save", "max_bytes", "http"];
+const httpSaid = new Set();
 async function httpCall(fname, method, url, body, headers, opts, at) {
   S(url, fname, at);
   headers = M(headers, fname, at + (fname === "http.get" || fname === "http.delete" ? 1 : 2));
   opts = M(opts, fname, at + (fname === "http.get" || fname === "http.delete" ? 2 : 3));
+  // Options where the headers go, said once a call as the server says it (FEEDBACK108.md,
+  // Q-1649; branch feedback107-109).
+  const hk = Object.keys(headers);
+  if (hk.length && hk.every((k) => HTTP_ALL_OPTIONS.includes(k)) && !httpSaid.has(fname + "\0" + hk.join("\0"))) {
+    httpSaid.add(fname + "\0" + hk.join("\0"));
+    const nth = fname === "http.get" || fname === "http.delete" ? ["second", "url, "] : fname === "http.request" ? ["fourth", "method, url, body, "] : ["third", "url, body, "];
+    const ns = hk.map((k) => `\`${k}\``), said = ns.length === 1 ? `${ns[0]} is an option` : `${ns.slice(0, -1).join(", ")} and ${ns[ns.length - 1]} are options`;
+    console.warn(`\`${fname}\`'s ${nth[0]} argument is the headers, and ${said}: ${fname}(${nth[1]}null, { ${hk.map((k) => `${k}: …`).join(", ")} })`);
+  }
   // The first one set named, as on the server (FEEDBACK55.md, Q-875; branch feedback55).
   for (const k of mkeys(opts)) if (!HTTP_OPTIONS.includes(k)) fail(`\`${fname}\`: unknown option \`${k}\` (the options are ${HTTP_OPTIONS.join(", ")})`);
   const secs = numOf(opts.timeout);
@@ -2198,12 +2217,26 @@ B.int = meta((v) => {
   if (typeof v === "string") {
     // By its digits: past 2^53 a number has lost them (FEEDBACK25.md, Q-301; branch feedback26-fixes).
     const t = v.trim();
-    if (!/^[+-]?\d+$/.test(t)) return new Err(`not an int: ${JSON.stringify(v)}`);
+    if (!/^[+-]?\d+$/.test(t)) return new Err(notAnInt(v));
     const b = BigInt(t);
-    return b < I64_MIN || b > I64_MAX ? new Err(`not an int: ${JSON.stringify(v)}`) : intOf(b);
+    return b < I64_MIN || b > I64_MAX ? new Err(notAnInt(v)) : intOf(b);
   }
   return new Err(`cannot convert ${typeName(v)} to int`);
 }, "int", null);
+// A text a program gave, quoted and cut to 40 characters, as the server's `text_said`; why `int`
+// refused one, as the server's `not_an_int` (FEEDBACK108.md, Q-1644; branch feedback107-109).
+const textSaid = (s) => {
+  const cs = Array.from(s);
+  if (cs.length <= 40) return JSON.stringify(s);
+  return JSON.stringify(cs.slice(0, 40).join("")).slice(0, -1) + `…" (${cs.length} characters)`;
+};
+const notAnInt = (s) => {
+  const t = s.trim();
+  if (/^[+-]?\d+$/.test(t)) return t[0] === "-" ? `\`int\`: ${textSaid(s)} is too small for an int (at least -9223372036854775808): use \`dec(...)\`` : `\`int\`: ${textSaid(s)} is too large for an int (at most 9223372036854775807): use \`dec(...)\``;
+  const x = coerce("float", t);
+  if (x !== null && isFinite(numOf(x))) return numOf(x) % 1 !== 0 ? `\`int\`: ${textSaid(s)} is not a whole number: \`int(float(s))\` drops the fraction, \`round(float(s))\` rounds it` : `\`int\`: ${textSaid(s)} is written as a float: \`int(float(s))\` reads it`;
+  return `\`int\`: ${textSaid(s)} is not an int`;
+};
 B.float = meta((v) => {
   v = un(v);
   // A float, whole too (FEEDBACK55.md, Q-775; branch feedback55).
@@ -2211,7 +2244,7 @@ B.float = meta((v) => {
   if (v instanceof Fl) return v;
   if (v instanceof Dec) return fl(Number(decText(v)));
   if (typeof v === "bigint") return fl(Number(v));
-  if (typeof v === "string") { const n = coerce("float", v); return n === null ? new Err(`not a number: ${JSON.stringify(v)}`) : n; }
+  if (typeof v === "string") { const n = coerce("float", v); return n === null ? new Err(`\`float\`: ${textSaid(v)} is not a number`) : n; }
   return new Err(`cannot convert ${typeName(v)} to float`);
 }, "float", null);
 B.len = meta((v) => {
@@ -2231,7 +2264,7 @@ B.dec = meta((v) => {
   if (v instanceof Dec) return v;
   if (Number.isSafeInteger(v) || typeof v === "bigint") return new Dec(BigInt(v), 0);
   if (typeof v === "number" || v instanceof Fl) return decFromFloat(numOf(v)) ?? new Err("cannot convert float to dec: it is too large, or not a number");
-  if (typeof v === "string") return decParse(v.trim(), false) ?? new Err(`not a decimal: ${JSON.stringify(v)}`);
+  if (typeof v === "string") return decParse(v.trim(), false) ?? new Err(`\`dec\`: ${textSaid(v)} is not a decimal`);
   return new Err(`cannot convert ${typeName(v)} to dec`);
 }, "dec", null);
 B.upper = meta((s) => S(s, "upper").toUpperCase(), "upper", null);
@@ -2418,6 +2451,8 @@ B.raw = meta((v) => textHtml(display(v)), "raw", null);
 B.markdown = meta(async (s, o) => {
   S(s, "markdown");
   if (!isNil(o) && !isMap(o)) fail(`\`markdown\` expects options as a map, got ${typeName(o)}`);
+  // As the server says it (FEEDBACK108.md, Q-1648; branch feedback107-109).
+  for (const k of isNil(o) ? [] : Object.keys(o)) if (k !== "html" && k !== "inline") fail(`\`markdown\` has no option \`${k}\`: it takes \`html\` and \`inline\``);
   let r, body = null;
   try {
     r = await wireFetch(BASE + "/_quillo/markdown", { method: "POST", headers: { "content-type": "application/json" }, body: jsonText([s, isNil(o) ? null : o]) });
@@ -3205,7 +3240,18 @@ const pluralCount = (c, shown) => {
 B.locale = meta(() => { const d = i18n(); return d ? d.locale : null; }, "locale", null);
 // `html`: for raw(t(...)), the values escaped and a key missing from every locale as escaped text
 // (FEEDBACK75.md, Q-1059; branch feedback75), as on the server.
+// A placeholder `t` was given no value for, said once a key and locale, as the server's log says
+// it (FEEDBACK108.md, Q-1656; branch feedback107-109).
+const trSaid = new Set();
+const trMissing = (k, locale, name, vars) => {
+  if (trSaid.has(locale + "\0" + k)) return;
+  trSaid.add(locale + "\0" + k);
+  const g = Object.keys(vars).map((x) => `\`${x}\``);
+  const gives = !g.length ? "none" : g.length === 1 ? g[0] : `${g.slice(0, -1).join(", ")} and ${g[g.length - 1]}`;
+  console.warn(`translation \`${k}\` (${locale}) uses {${name}}, and \`t(${JSON.stringify(k)}, …)\` gives no \`${name}\` (it gives ${gives})`);
+};
 const translate = (k, vars, html) => {
+  const given = !isNil(vars);
   S(k, "t"); vars = M(vars, "t", 2);
   const d = i18n();
   let table = !!d && hasOwn(d.t, k), e = table ? d.t[k] : html ? escText(k) : k, shown = null;
@@ -3219,7 +3265,12 @@ const translate = (k, vars, html) => {
   }
   table = table && typeof e === "string";
   const text = String(e), val = (name) => name === "count" && shown !== null ? shown : display(vars[name]);
-  if (!html) return text.replace(PLACEHOLDER, (m, name) => hasOwn(vars, name) ? val(name) : m);
+  if (!html) {
+    let missing = null;
+    const out = text.replace(PLACEHOLDER, (m, name) => hasOwn(vars, name) ? val(name) : (missing === null && (missing = name), m));
+    if (missing !== null && table && given) trMissing(k, d.locale, missing, vars);
+    return out;
+  }
   // The values put in, escaped (`raw` false), or as the browser reads the attribute value they are
   // in (values as they are, character references of the text decoded).
   const putIn = (t, raw) => {
@@ -3541,7 +3592,7 @@ B.json = {
   parse: (s) => { S(s, "json.parse"); try { return fromJSON(parseData(s, (k, v) => {
     if ((typeof v === "string" && !wellFormed(v)) || !wellFormed(k)) throw new Error("half of a character (a lone surrogate)");
     if (typeof v === "number" && !Number.isFinite(v)) throw new Error("number out of range");
-  }, null, true)); } catch (e) { return new Err("invalid JSON: " + e.message); } },
+  }, null, true)); } catch (e) { return new Err("invalid JSON: " + (jsonWhy(s) ?? e.message)); } },
   // A function has no JSON: said, and where it is, as on the server (FEEDBACK55.md, Q-792;
   // branch feedback55).
   stringify: (v, pretty) => {
@@ -3551,6 +3602,92 @@ B.json = {
     return jsonText(v, truthy(pretty) ? 2 : undefined);
   },
 };
+
+// Where JSON text `t` first goes against JSON's grammar, and how, in the server's words (its
+// `json_why`): null where the grammar holds and JSON.parse stopped for another reason
+// (FEEDBACK108.md, Q-1657; branch feedback107-109). Columns in characters, from 1.
+function jsonWhy(t) {
+  if (/^[ \t\n\r]*$/.test(t)) return "the text is empty";
+  const n = t.length;
+  const at = (what, i) => {
+    i = Math.min(i, n - 1);
+    if (i > 0 && t.charCodeAt(i) >= 0xdc00 && t.charCodeAt(i) < 0xe000 && t.charCodeAt(i - 1) >= 0xd800 && t.charCodeAt(i - 1) < 0xdc00) i--;
+    const start = t.lastIndexOf("\n", i - 1) + 1;
+    const line = t.slice(0, i).split("\n").length;
+    return `${what}, at line ${line}, column ${Array.from(t.slice(start, i)).length + 1}`;
+  };
+  const word = (i) => {
+    const w = Array.from(/^[^\s:,}\]"{[]*/u.exec(t.slice(i))[0]);
+    return w.length > 40 ? w.slice(0, 40).join("") + "…" : w.join("");
+  };
+  const strEnd = (i) => {
+    let j = i + 1;
+    while (j < n) {
+      const c = t[j];
+      if (c === '"') return j + 1;
+      if (c === "\\") {
+        const e = t[j + 1];
+        if (e === undefined) return ["the text ends inside a string", n - 1];
+        if ('"\\/bfnrt'.includes(e)) j += 2;
+        else if (e === "u" && /^[0-9a-fA-F]{4}$/.test(t.slice(j + 2, j + 6))) j += 6;
+        else return ["an escape JSON does not have: it has \\\", \\\\, \\/, \\b, \\f, \\n, \\r, \\t and \\uXXXX", j];
+      } else if (c.charCodeAt(0) < 0x20) return ["a line break or other control character inside a string: write it as \\n or \\uXXXX", j];
+      else j++;
+    }
+    return ["the text ends inside a string", n - 1];
+  };
+  const stack = [];
+  // What came before (`,`, `:` or nothing), as the server's `from` (found in review of slice H).
+  let st = "v", i = 0, from = "";
+  for (;;) {
+    while (i < n && " \t\n\r".includes(t[i])) i++;
+    if (i === n) {
+      if (st === "a" && !stack.length) return null;
+      return at(stack.length ? (stack[stack.length - 1] === "[" ? "the text ends inside a list" : "the text ends inside a map") : "the text ends before a value", n - 1);
+    }
+    const c = t[i];
+    if (st === "v" || st === "fv") {
+      if (c === "]" && st === "fv") { stack.pop(); st = "a"; i++; continue; }
+      if (c === "]" || c === "}") {
+        const closes = stack.length > 0 && (stack[stack.length - 1] === "[") === (c === "]");
+        return at(from === ":" ? "a value is missing after `:`" : from === "," && closes ? `a comma before \`${c}\` is not JSON` : c === "]" ? "`]` with no list open" : "`}` with no map open", i);
+      }
+      if (c === "{") { stack.push("{"); st = "fk"; from = ""; i++; continue; }
+      if (c === "[") { stack.push("["); st = "fv"; from = ""; i++; continue; }
+      if (c === '"') { const e = strEnd(i); if (Array.isArray(e)) return at(e[0], e[1]); i = e; }
+      else if (c === "-" || (c >= "0" && c <= "9")) {
+        const num = /^[0-9.eE+-]*/.exec(t.slice(i))[0];
+        if (!/^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/.test(num)) return at(`\`${word(i)}\` is not a number as JSON writes one`, i);
+        i += num.length;
+      } else if (c === "t" || c === "f" || c === "n") {
+        const w = word(i);
+        if (w !== "true" && w !== "false" && w !== "null") return at(`\`${w}\` is not a value: text is written in double quotes`, i);
+        i += w.length;
+      } else if (c === "'") return at("text is written in double quotes, not single", i);
+      else return at(`\`${word(i) || String.fromCodePoint(t.codePointAt(i))}\` is not a value`, i);
+      st = "a";
+    } else if (st === "k" || st === "fk") {
+      if (c === "}") { if (st === "k") return at("a comma before `}` is not JSON", i); stack.pop(); st = "a"; i++; continue; }
+      if (c !== '"') { const w = word(i).replace(/^'+|'+$/g, ""); const m = at("a key is written in double quotes", i); return w ? `${m}: {"${w}": …}` : m; }
+      const e = strEnd(i);
+      if (Array.isArray(e)) return at(e[0], e[1]);
+      i = e;
+      st = "c";
+    } else if (st === "c") {
+      if (c !== ":") return at("a `:` goes between a key and its value", i);
+      i++;
+      st = "v";
+      from = ":";
+    } else {
+      const top = stack[stack.length - 1];
+      if (top === undefined) return at("more text after the value", i);
+      if (c === ",") { st = top === "[" ? "v" : "k"; from = ","; }
+      else if ((top === "[" && c === "]") || (top === "{" && c === "}")) stack.pop();
+      else return at(top === "[" ? "a `,` or `]` goes after an item of a list" : "a `,` or `}` goes after a value in a map", i);
+      i++;
+    }
+  }
+}
 
 // Where in `v` the first function is (`.items[2].f`), as the server's `json_into_within` meets it:
 // null for none.
@@ -3887,10 +4024,15 @@ function reCheck(p) {
     if (hi !== null && hi < lo) throw "in {n,m}, n is more than m";
     return m[0].length;
   };
+  // Where it went wrong, by the construct it is in, and where each `(` still open is, as the
+  // server's `translate_at` (FEEDBACK108.md, Q-1651; branch feedback107-109).
+  let at = 0;
+  const open = [];
   try {
     let i = 0, atom = false, depth = 0;
     while (i < n) {
       const c = p[i];
+      at = i;
       if (c === "\\") { const [, len, assertion] = escape(i, false); i += len; atom = !assertion; }
       else if (c === "[") { i += cls(i); atom = true; }
       else if (c === "(") {
@@ -3906,9 +4048,10 @@ function reCheck(p) {
           } else if (a === "=" || a === "!" || a === "<") throw "lookahead and lookbehind ((?= (?! (?<= (?<!) are not supported";
           else throw "flags go in the last argument (\"i\", \"m\", \"s\"), not in the pattern";
         } else i++;
+        open.push(at);
         depth++;
         atom = false;
-      } else if (c === ")") { if (depth === 0) throw "`)` without its `(`"; depth--; i++; atom = true; }
+      } else if (c === ")") { if (depth === 0) throw "`)` without its `(`"; depth--; open.pop(); i++; atom = true; }
       else if (c === "|" || c === "^" || c === "$") { i++; atom = false; }
       else if ("*+?{".includes(c)) {
         const len = quantifier(i);
@@ -3919,13 +4062,24 @@ function reCheck(p) {
       } else if (c === "]" || c === "}") throw `\`${c}\` on its own: write \`\\${c}\``;
       else { i += p.codePointAt(i) > 0xffff ? 2 : 1; atom = true; }
     }
-    if (depth > 0) throw "`(` without its `)`";
+    if (depth > 0) { at = open[open.length - 1]; throw "`(` without its `)`"; }
   } catch (why) {
-    if (typeof why === "string") return why;
+    if (typeof why === "string") return [why, Array.from(p.slice(0, at)).length + 1];
     throw why;
   }
   return null;
 }
+
+// What the server's `said_with_pattern` says: the pattern, cut at 40 characters, and where (Q-1651).
+function reSaid(p, why) {
+  // As written, its backslashes single, as the server shows it.
+  const cs = Array.from(p), raw = cs.slice(0, 40).map((c) => /[\x00-\x1f\x7f-\x9f]/.test(c) ? JSON.stringify(c).slice(1, -1) : c).join("");
+  const [e, n] = why, shown = cs.length > 40 ? `"${raw}…" (${cs.length} characters)` : `"${raw}"`;
+  const pair = { "`(` without its `)`": "(", "`)` without its `(`": ")", "`[` without its `]`": "[" }[e];
+  if (pair) return `the pattern ${shown} has a \`${pair}\` at character ${n} without its \`${{ "(": ")", ")": "(", "[": "]" }[pair]}\``;
+  return `the pattern ${shown}, at character ${n}: ${e}`;
+}
+
 
 // `^` and `$` (outside a class, unescaped) as the server's multi-line ones.
 function reLines(p) {
@@ -3952,7 +4106,7 @@ function reOf(p, flags, f, at) {
       fail(`\`${f}\`: the flags are \`i\` (any case), \`m\` (^ and $ at each line) and \`s\` (. matches line breaks), each once; got "${flags}"`);
     }
     const why = reCheck(p);
-    if (why) fail(`\`${f}\`: ${why}`);
+    if (why) fail(`\`${f}\`: ${reSaid(p, why)}`);
     if (reCache.size >= 256) reCache.clear();
     // With `m`, a line ends at \n or \r, and \r\n is one end, as the server's regex has it
     // (`(?mR)`): JavaScript's `m` ended one at U+2028 and U+2029 too, and between \r and \n

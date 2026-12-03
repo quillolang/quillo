@@ -1300,11 +1300,11 @@ type Pl = { xs: list<float> }
         (r#"[ff(v(2.0)), ff(v(2.5)), fi(v(2)), fnum(v(2)), fnum(v(2.0)), fnum(v(2.5))]"#, r#"[["float", "float", "int", "int", "float", "float"], [2, 2.5, 2, 2, 2, 2.5]]"#),
         (r#"[Pt(v({ n: 2.0 })), Pt(v({ n: 2 })), Pf(v({ n: 2 })), Pf(v({ n: 2.0 })), Pu(v({ n: 2 })), Pu(v({ n: 2.0 })), Pl(v({ xs: [1, 2.5] }))]"#, r#"[["error", [["n", "int"]], [["n", "float"]], [["n", "float"]], [["n", "int"]], [["n", "float"]], [["xs", ["float", "float"]]]], [err("Pt: `n` must be int, got float 2"), { n: 2 }, { n: 2 }, { n: 2 }, { n: 2 }, { n: 2 }, { xs: [1, 2.5] }]]"#),
         (r#"[1, 2, 3][v(1.0)]"#, r#"ERROR: cannot index list with float"#),
-        (r#"slice("abcd", v(1.0), v(3.0))"#, r#"ERROR: `slice` expects an int as argument 2, got float"#),
-        (r#"range(v(3.0))"#, r#"ERROR: `range` expects an int as argument 1, got float"#),
-        (r#"repeat("a", v(2.0))"#, r#"ERROR: `repeat` expects an int as argument 2, got float"#),
-        (r#"take([1, 2, 3], v(2.0))"#, r#"ERROR: `take` expects an int as argument 2, got float"#),
-        (r#"round(1.2345, v(2.0))"#, r#"ERROR: `round` expects an int as argument 2, got float"#),
+        (r#"slice("abcd", v(1.0), v(3.0))"#, r#"ERROR: `slice`'s `start` must be int, got float 1"#),
+        (r#"range(v(3.0))"#, r#"ERROR: `range`'s `a` must be int, got float 3"#),
+        (r#"repeat("a", v(2.0))"#, r#"ERROR: `repeat`'s `n` must be int, got float 2"#),
+        (r#"take([1, 2, 3], v(2.0))"#, r#"ERROR: `take`'s `n` must be int, got float 2"#),
+        (r#"round(1.2345, v(2.0))"#, r#"ERROR: `round`'s `digits` must be int, got float 2"#),
         (r#"[v(9007199254740993) * v(1.0), v(9007199254740993) + v(0.0), v(9007199254740993) / v(1.0)]"#, r#"[["float", "float", "float"], [9007199254740992, 9007199254740992, 9007199254740992]]"#),
         (r#"[1.5 + 0.5, 2.0 * 3, 4.0 - 1, 6.0 / 2, 7.0 % 2, -v(2.0), 3 + 0.0, 0.5 * 4, 6 / 3, 7 / 2, 1e300 * 10]"#, r#"[["float", "float", "float", "float", "float", "float", "float", "float", "int", "float", "float"], [2, 6, 3, 3, 1, -2, 3, 2, 2, 3.5, 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000]]"#),
         (r#"[0 * -1, -3 * 0, -4 % 2, -(0), float(0 * -1), 1.5 / (0 * -1), -0.0 * 1, 1.0 / -0.0]"#, r#"[["int", "int", "int", "int", "float", "float", "float", "float"], [0, 0, 0, 0, 0, inf, 0, -inf]]"#),
@@ -1314,7 +1314,7 @@ type Pl = { xs: list<float> }
         // (slice 10: FEEDBACK55.md, Q-788 and Q-789).
         (r#"[sqrt(4), abs(-2.0), abs(-2), floor(2.5), floor(2.0), ceil(-0.5), round(2.5), round(-2.5), round(2.0), round(5, 2), floor(9.1e15), ceil(-9.1e15)]"#, r#"[["float", "float", "int", "int", "int", "int", "int", "int", "int", "int", "int", "int"], [2, 2, 2, 2, 2, 0, 3, -3, 2, 5, 9100000000000000, -9100000000000000]]"#),
         (r#"[float(2), float("2"), float("2.5"), float(" 7 "), float("1e3"), float(".5"), float("5."), float("+1.5"), float("-0"), float("1e400"), float("inf"), float("-Infinity"), float("nan")]"#, r#"[["float", "float", "float", "float", "float", "float", "float", "float", "float", "float", "float", "float", "float"], [2, 2, 2.5, 7, 1000, 0.5, 5, 1.5, 0, inf, inf, -inf, NaN]]"#),
-        (r#"[float("0x10"), float("0b11"), float("0o17"), float(" 0x10 "), float("1_000"), float(""), float("."), float("e5"), float("1e")]"#, r#"[["error", "error", "error", "error", "error", "error", "error", "error", "error"], [err("not a number: \"0x10\""), err("not a number: \"0b11\""), err("not a number: \"0o17\""), err("not a number: \" 0x10 \""), err("not a number: \"1_000\""), err("not a number: \"\""), err("not a number: \".\""), err("not a number: \"e5\""), err("not a number: \"1e\"")]]"#),
+        (r#"[float("0x10"), float("0b11"), float("0o17"), float(" 0x10 "), float("1_000"), float(""), float("."), float("e5"), float("1e")]"#, r#"[["error", "error", "error", "error", "error", "error", "error", "error", "error"], [err("`float`: \"0x10\" is not a number"), err("`float`: \"0b11\" is not a number"), err("`float`: \"0o17\" is not a number"), err("`float`: \" 0x10 \" is not a number"), err("`float`: \"1_000\" is not a number"), err("`float`: \"\" is not a number"), err("`float`: \".\" is not a number"), err("`float`: \"e5\" is not a number"), err("`float`: \"1e\" is not a number")]]"#),
         (r#"[int(2.0), int(2.9), int(-2.9), int(1e15), int(9007199254740993.0), int(-9.223372036854775808e18), int(9.223372036854775807e18), int(math.inf), int(-0.5)]"#, r#"[["int", "int", "int", "int", "int", "int", "error", "error", "int"], [2, 2, -2, 1000000000000000, 9007199254740992, -9223372036854775808, err("9223372036854776000 is too large for an int"), err("cannot convert float to int"), 0]]"#),
         (r#"[min([2.0, 3]), max([2, 3.0]), min([1, 1.0]), max([1.0, 1]), sum([1.0, 2]), sum([1, 2]), sum([0.5, 0.5]), sum([]), sum([2.0])]"#, r#"[["float", "float", "int", "float", "float", "int", "float", "int", "float"], [2, 3, 1, 1, 3, 3, 1, 0, 2]]"#),
         (r#"[pow(2, 2), pow(2.0, 2), pow(2, 0.5), pow(4, 0.5), pow(2, -1), pow(2, 64.0)]"#, r#"[["int", "float", "float", "float", "float", "float"], [4, 4, 1.4142135623730951, 2, 0.5, 18446744073709552000]]"#),
@@ -1451,7 +1451,7 @@ fn smaller_differences_between_the_sides_are_gone() {
         (r#"[is_err(json.parse("1e400")), is_err(json.parse("-1e400")), json.parse("1e308"), json.parse("1e-400"), is_err(json.parse("\"\\ud83d\"")), is_err(json.parse("\"\\udc00x\"")), json.parse("\"\\ud83d\\ude00\""), is_err(json.parse("{\"\\ud800\": 1}"))]"#, r#"[["bool", "bool", "float", "float", "bool", "bool", "str", "bool"], [true, true, 100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0, true, true, "😀", true]]"#),
         (r#"[v("abc").foo ?? "none", [1, 2][v(1.5)] ?? 10, v({ a: { b: 1 } }).a.b ?? 0, v({ a: 1 }).a.b ?? 7, v([[1]])[0][5] ?? 8, v({}).x ?? 9, v(null).foo ?? "n", v([1])[v("x")] ?? "i", v({ a: 1 }).a ?? 5]"#, r#"[["str", "int", "int", "int", "int", "int", "str", "str", "int"], ["none", 10, 1, 7, 8, 9, "n", "i", 1]]"#),
         (r#"str({ é: 1, Ω: 2, 日本: 3, a²: 4, ǅ: 5, _x: 6, a1: 7, "1a": 8, "a b": 9, "": 10, "x-y": 11, Ⅷ: 12, "٣": 13 })"#, r#"["str", "{ é: 1, Ω: 2, 日本: 3, a²: 4, ǅ: 5, _x: 6, a1: 7, \"1a\": 8, \"a b\": 9, \"\": 10, \"x-y\": 11, Ⅷ: 12, \"٣\": 13 }"]"#),
-        (r#"[float("0x10"), float(" 0x10 "), float("0b11"), float("0o17"), float("16"), float(" 16 ")]"#, r#"[["error", "error", "error", "error", "float", "float"], [err("not a number: \"0x10\""), err("not a number: \" 0x10 \""), err("not a number: \"0b11\""), err("not a number: \"0o17\""), 16, 16]]"#),
+        (r#"[float("0x10"), float(" 0x10 "), float("0b11"), float("0o17"), float("16"), float(" 16 ")]"#, r#"[["error", "error", "error", "error", "float", "float"], [err("`float`: \"0x10\" is not a number"), err("`float`: \" 0x10 \" is not a number"), err("`float`: \"0b11\" is not a number"), err("`float`: \"0o17\" is not a number"), 16, 16]]"#),
         (r#"[re.find_all("a\u2028b", "^.", "m") | map((m) => m.text), re.find_all("a\r\nb", "^", "m") | map((m) => m.start), re.find_all("a\r\nb", "$", "m") | map((m) => m.start), re.find_all("a\rb\nc", "^\\w", "m") | map((m) => m.text), re.test("x\u2029y", "x$", "m"), re.test("x\u2029y", "x$"), re.replace("a\nb", "^", ">", "m"), re.find_all("[$^]", "[$^]", "m") | map((m) => m.text), re.test("a\u2028", "a$", "m")]"#, r#"[[["str"], ["int", "int"], ["int", "int"], ["str", "str", "str"], "bool", "bool", "str", ["str", "str"], "bool"], [["a"], [0, 3], [1, 4], ["a", "b", "c"], false, false, ">a\n>b", ["$", "^"], false]]"#),
         (r#"[date.now("posixrules") ?? "refused", date.now("Factory") ?? "refused", date.now("Etc/Unknown") ?? "refused", date.now("US/Pacific-New") ?? "refused", date.now("Canada/East-Saskatchewan") ?? "refused", date.now("SystemV/AST4") ?? "refused", date.now("PST") ?? "refused", date.now("pst") ?? "refused"]"#, r#"[["str", "str", "str", "str", "str", "str", "str", "str"], ["refused", "refused", "refused", "refused", "refused", "refused", "refused", "refused"]]"#),
         (r#"[date.now("Europe/Paris") != null, date.now("europe/paris") != null, date.now("EST") != null, date.now("US/Pacific") != null, date.now("Asia/Calcutta") != null, date.now("UTC") != null]"#, r#"[["bool", "bool", "bool", "bool", "bool", "bool"], [true, true, true, true, true, true]]"#),
@@ -1778,7 +1778,7 @@ fn errors_hidden_for_one_test_stay_shown_for_the_others() {
     assert_eq!((hidden.as_str(), elsewhere), ("err(\"internal error\")", quillo::value::HIDING.load(std::sync::atomic::Ordering::Relaxed)));
     assert!(!script.contains("ERRORS_SHOWN=true"));
     let (shown, script) = quillo::value::hiding_here(false, || (call(&mut it), quillo::client::test_script(&it, "__t").unwrap()));
-    assert_eq!(shown, "err(\"not an int: \\\"x\\\"\")");
+    assert_eq!(shown, "err(\"`int`: \\\"x\\\" is not an int\")");
     assert!(script.contains("ERRORS_SHOWN=true"));
 }
 
@@ -2933,7 +2933,7 @@ fn a_builtins_error_reads_the_same_on_both_sides() {
         String::new(),
         format!("err({hidden})"),
         format!("[{hidden}, {{ k: {hidden} }}]"),
-        r#"not an int: "abc""#.into(),
+        r#"`int`: "abc" is not an int"#.into(),
         r#"err("Rec: `n` must be int, got str \"x\"")"#.into(),
         r#"[{"error":"internal error"},{"k":{"error":"internal error"},"m":{"error":"mine"}}]"#.into(),
         hidden.to_string(),
@@ -2950,7 +2950,7 @@ fn a_builtins_error_reads_the_same_on_both_sides() {
     let page = support::send(s.port, "GET", "/", &[], "").body;
     let server = server_texts(&page);
     assert_eq!(server, want_shown, "{}", page);
-    assert!(!page.contains("not an int: &quot;abc&quot;&quot;") && !page.contains("invalid JSON"), "{}", page);
+    assert!(!page.contains("`int`: &quot;abc&quot; is not an int&quot;") && !page.contains("invalid JSON"), "{}", page);
     let Some(chrome) = chrome() else {
         eprintln!("skipping the browser half: no Chrome");
         return;
@@ -2972,19 +2972,19 @@ fn a_builtins_error_reads_the_same_on_both_sides() {
     let s = support::serve_with(&d.join("main.qwe"), &["--watch"]);
     let page = support::send(s.port, "GET", "/", &[], "").body;
     let server = server_texts(&page);
-    let full = r#"err("not an int: \"abc\"")"#;
+    let full = r#"err("`int`: \"abc\" is not an int")"#;
     assert_eq!(server[0], full, "{}", page);
     assert_eq!(server[1], format!("could not read: {full}"), "{}", page);
     assert_eq!((server[2].as_str(), server[3].as_str()), (r#"err("x")"#, r#"err("mine")"#), "{}", page);
     assert_eq!((server[10].as_str(), server[12].as_str()), (full, r#"err("mine")"#), "{}", page);
-    assert_eq!(server[13], r#"[{"error":"not an int: \"abc\""},{"error":"mine"}]"#, "{}", page);
-    assert_eq!(server[15], r#"[{"error":"not an int: \"abc\""}]"#, "{}", page);
+    assert_eq!(server[13], r#"[{"error":"`int`: \"abc\" is not an int"},{"error":"mine"}]"#, "{}", page);
+    assert_eq!(server[15], r#"[{"error":"`int`: \"abc\" is not an int"}]"#, "{}", page);
     let r = in_chrome(&chrome, &format!("http://127.0.0.1:{}/", s.port), &script);
     assert_eq!((r["remade"].as_u64(), r["resumed"].as_u64()), (Some(0), Some(1)), "{}", r);
     assert_eq!(r["taken"], serde_json::json!(server), "{}", r);
     let after: Vec<String> = server.iter().enumerate().map(|(i, t)| if i == 10 { t.clone() } else { t.replace("abc", "xyz") }).collect();
     assert_eq!(r["after"], serde_json::json!(after), "{}", r);
-    assert_eq!(r["errors"], serde_json::json!([said("not an int: \"abc\""), said("not an int: \"xyz\"")]), "{}", r);
+    assert_eq!(r["errors"], serde_json::json!([said("`int`: \"abc\" is not an int"), said("`int`: \"xyz\" is not an int")]), "{}", r);
 }
 
 // Q-773, what reaches the page by other ways: a server fn's answer, a channel's message, and the
@@ -3051,9 +3051,9 @@ route GET / = <html><head><title>t</title></head><body><Calls own={err("mine")}/
     // Under --watch, whole.
     let s = support::serve_with(&d.join("main.qwe"), &["--watch"]);
     let r = in_chrome(&chrome, &format!("http://127.0.0.1:{}/", s.port), &script);
-    assert!(r["got"].as_str().unwrap().starts_with(r#"err("mine") | err("not an int: \"abc\"") | [err("mine"), err("not an int: \"abc\"")] | "#), "{}", r);
+    assert!(r["got"].as_str().unwrap().starts_with(r#"err("mine") | err("`int`: \"abc\" is not an int") | [err("mine"), err("`int`: \"abc\" is not an int")] | "#), "{}", r);
     let heard = r["heard"].to_string();
-    assert!(heard.contains(r#"not an int: \\\"abc\\\""#) && heard.contains("invalid JSON") && !heard.contains("internal error"), "{}", r);
+    assert!(heard.contains(r#"`int`: \\\"abc\\\" is not an int"#) && heard.contains("invalid JSON") && !heard.contains("internal error"), "{}", r);
 }
 
 // Q-773 in a script, which has no visitors: an attribute's JSON shows the error whole, as its
@@ -3079,11 +3079,11 @@ print(json.stringify([x]))
     }
     let o = child.wait_with_output().unwrap();
     let (out, log) = (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned());
-    let e = "{&quot;error&quot;:&quot;not an int: \\&quot;abc\\&quot;&quot;}";
+    let e = "{&quot;error&quot;:&quot;`int`: \\&quot;abc\\&quot; is not an int&quot;}";
     assert_eq!(
         out,
         format!(
-            "<p class=\"c\" data-x=\"[{e},{{&quot;error&quot;:&quot;mine&quot;}}]\" data-y=\"{{&quot;k&quot;:{e}}}\">err(&quot;not an int: \\&quot;abc\\&quot;&quot;)</p>\n<i data-x=\"[{e}]\">i</i>\n[{{\"error\":\"not an int: \\\"abc\\\"\"}}]\n"
+            "<p class=\"c\" data-x=\"[{e},{{&quot;error&quot;:&quot;mine&quot;}}]\" data-y=\"{{&quot;k&quot;:{e}}}\">err(&quot;`int`: \\&quot;abc\\&quot; is not an int&quot;)</p>\n<i data-x=\"[{e}]\">i</i>\n[{{\"error\":\"`int`: \\\"abc\\\" is not an int\"}}]\n"
         )
     );
     assert!(!log.contains("not an int") && !out.contains("internal error"), "{}", log);
@@ -3108,7 +3108,7 @@ fn the_browser_half_of_a_test_shows_errors_as_the_interpreter() {
         (server, String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
     let (s, b) = both();
-    assert_eq!(s, r#"[err("not an int: \"abc\""), err("mine"), err(err("not an int: \"x\"")), "{\"k\":{\"error\":\"not an int: \\\"y\\\"\"}}"]"#);
+    assert_eq!(s, r#"[err("`int`: \"abc\" is not an int"), err("mine"), err(err("`int`: \"x\" is not an int")), "{\"k\":{\"error\":\"`int`: \\\"y\\\" is not an int\"}}"]"#);
     assert_eq!(b, s);
     // Hidden on this test's thread alone: set for the process, the other tests' errors were hidden
     // while it ran (found in review of slice 9).
@@ -3573,7 +3573,7 @@ print(write_file("data/app.db2-journal", "x"))
     for (i, name) in [".env", ".ENV", ".Env", ".ENV.LOCAL", ".env.", "config/.ENV"].iter().enumerate() {
         assert_eq!(lines[i], format!("err(\"write_file: will not write {}: {}\")", name, settings), "{}", out);
     }
-    assert_eq!(lines[6], format!("err(\"image: will not write .ENV.PROD: {}\")", settings));
+    assert_eq!(lines[6], format!("err(\"image.convert: will not write .ENV.PROD: {}\")", settings));
     assert_eq!(lines[7], format!("err(\"delete_file: will not delete .ENV: {}\")", settings));
     // Not the settings: `.envrc` is direnv's, `x.env` and `.env-notes` other names.
     assert_eq!(&lines[8..11], &["null", "null", "null"], "{}", out);
@@ -6110,7 +6110,7 @@ fn an_error_given_as_a_value_is_given_back_on_every_database() {
         let mut it = on_db(url, "db.exec(\"create table people (name varchar(40), age int, meta text)\")\n");
         let got = ev(&mut it, "let age = int(\"4O\")\ndb.exec(\"insert into people (name, age) values (?, ?)\", \"ann\", age)");
         has(&got, "value 2 cannot be stored: got error (it failed before this call", kind);
-        has(&got, "not an int: \"4O\"", kind);
+        has(&got, "`int`: \"4O\" is not an int", kind);
         // By name, inside a list or a map, and a function.
         has(&ev(&mut it, "db.exec(\"insert into people (name, age) values (:n, :a)\", { n: \"bo\", a: int(\"x\") })"), "value :a cannot be stored: got error (it failed before this call", kind);
         has(&ev(&mut it, "db.exec(\"insert into people (meta) values (?)\", [1, err(\"no\")])"), "value 1 holds an error, which cannot be stored: got error (it failed before this call", kind);
@@ -8946,10 +8946,10 @@ fn an_error_is_given_back_not_made_text() {
     same_on_both(
         "fn bad(s) = int(s)\nfn v2(x) = x",
         &[
-            ("group_by([\"1\", \"x\"], (s) => bad(s))", "[\"error\", err(\"not an int: \\\"x\\\"\")]"),
+            ("group_by([\"1\", \"x\"], (s) => bad(s))", "[\"error\", err(\"`int`: \\\"x\\\" is not an int\")]"),
             ("group_by([\"1\", \"2\", \"1\"], (s) => bad(s))", "[[[\"1\", [\"str\", \"str\"]], [\"2\", [\"str\"]]], { \"1\": [\"1\", \"1\"], \"2\": [\"2\"] }]"),
             ("group_by([], (s) => bad(s))", "[[], {}]"),
-            ("set({}, bad(\"q\"), 1)", "[\"error\", err(\"not an int: \\\"q\\\"\")]"),
+            ("set({}, bad(\"q\"), 1)", "[\"error\", err(\"`int`: \\\"q\\\" is not an int\")]"),
             ("set({ a: 1 }, err(\"k\"), 1)", "[\"error\", err(\"k\")]"),
             ("get({ a: 1 }, err(\"k\"))", "[\"error\", err(\"k\")]"),
             ("get({ a: 1 }, err(\"k\"), 0)", "[\"error\", err(\"k\")]"),
@@ -9549,8 +9549,8 @@ fn an_error_as_a_key_is_given_back_in_place_too() {
     same_on_both(
         "fn bad(s) = int(s)",
         &[
-            ("{\n  let m = { a: {} }\n  let s = \"q\"\n  m = set(m, \"a\", set(m[\"a\"], bad(s), 1))\n  m\n}", "[[[\"a\", \"error\"]], { a: err(\"not an int: \\\"q\\\"\") }]"),
-            ("{\n  let m = {}\n  m = set(m, bad(\"q\"), 1)\n  m\n}", "[\"error\", err(\"not an int: \\\"q\\\"\")]"),
+            ("{\n  let m = { a: {} }\n  let s = \"q\"\n  m = set(m, \"a\", set(m[\"a\"], bad(s), 1))\n  m\n}", "[[[\"a\", \"error\"]], { a: err(\"`int`: \\\"q\\\" is not an int\") }]"),
+            ("{\n  let m = {}\n  m = set(m, bad(\"q\"), 1)\n  m\n}", "[\"error\", err(\"`int`: \\\"q\\\" is not an int\")]"),
             ("{\n  let m = { a: { b: 1 } }\n  m = set(m, \"a\", set(m[\"a\"], \"b\", 2))\n  m\n}", "[[[\"a\", [[\"b\", \"int\"]]]], { a: { b: 2 } }]"),
             ("{\n  let m = { k: [1] }\n  m = set(m, \"k\", get(m, \"k\", []) | push(2))\n  m\n}", "[[[\"k\", [\"int\", \"int\"]]], { k: [1, 2] }]"),
         ],
@@ -9559,9 +9559,9 @@ fn an_error_as_a_key_is_given_back_in_place_too() {
     it.load_source("fn bad(s) = int(s)\n", "case.qwe").unwrap();
     let nested = "{\n  let m = {}\n  let s = \"q\"\n  m = set(m, bad(s), get(m, bad(s), []) | push(1))\n  m\n}";
     let got = ev(&mut it, &format!("let x = {}\nx", nested));
-    assert!(got.starts_with("ERROR: `push` expects a list as argument 1, got error") && got.contains("not an int"), "{}", got);
+    assert!(got.starts_with("ERROR: `push`'s `xs` must be list, got error (it failed before this call, ") && got.contains("not an int"), "{}", got);
     if let Some(js) = s10_browser("", "fn bad(s) = int(s)", nested) {
-        assert!(js.starts_with("ERROR: `push` expects a list as argument 1, got error"), "{}", js);
+        assert!(js.starts_with("ERROR: `push`'s `xs` must be list, got error"), "{}", js);
     }
 }
 
@@ -10480,7 +10480,7 @@ fn check_reads_every_and_schedule_as_the_start_does() {
     }
     // What the start takes, check takes: the limits themselves, a job and a tick of one name, one
     // name each for two lambdas.
-    let fine = "fn run() = null\nevery(1, run)\nschedule(\"59 23 31 12 7\", run)\nschedule(1, () => 1)\nschedule(\"1s\", () => 2)\nevery(1.5, () => 3, { name: \"a-b.c_d\" })\nschedule(\"0-59/30 * * * *\", () => 4, { name: null, other: 1 })\n";
+    let fine = "fn run() = null\nevery(1, run)\nschedule(\"59 23 31 12 7\", run)\nschedule(1, () => 1)\nschedule(\"1s\", () => 2)\nevery(1.5, () => 3, { name: \"a-b.c_d\" })\nschedule(\"0-59/30 * * * *\", () => 4, { name: null })\n";
     let (ok, out) = s7_check("q803-fine", fine);
     assert!(ok, "{}", out);
     let mut it = quillo::Interp::new(".");
@@ -11327,7 +11327,7 @@ fn __t() {
   js("grow", m)
   js("swap", n)
   js("grow", p)
-  [keys(m), json.stringify(m), keys(n), values(n), keys(p), js("syms", m), js("syms", [m, { x: m }]), js("syms", deep), js("eq", m, { "1": 2, b: 1, a: 3 }), js("String", js_new("URLSearchParams", { page: "2", "10": "x" })), js("hdr", { "x-a": "1", "10": "x" }), js("callBack", mk), keys(js("prox")), error(json.parse("{\"1\": 1,}")) == "invalid JSON: " + js("said")]
+  [keys(m), json.stringify(m), keys(n), values(n), keys(p), js("syms", m), js("syms", [m, { x: m }]), js("syms", deep), js("eq", m, { "1": 2, b: 1, a: 3 }), js("String", js_new("URLSearchParams", { page: "2", "10": "x" })), js("hdr", { "x-a": "1", "10": "x" }), js("callBack", mk), keys(js("prox")), error(json.parse("{\"1\": 1,}"))]
 }
 "#;
     let (ok, out) = check(src);
@@ -11343,7 +11343,7 @@ globalThis.callBack = (f) => { const r = f(5); return Object.getOwnPropertySymbo
 globalThis.prox = () => new Proxy({ b: 1, "1": 2 }, { get(t, k) { if (typeof k === "symbol") throw new Error("no " + String(k)); return t[k]; } });
 globalThis.said = () => { try { JSON.parse('{"1": 1,}'); } catch (e) { return e.message; } };"#;
     let Some(got) = in_node(&format!("{}\n{}", prelude, quillo::client::test_script(&it, "__t").unwrap())) else { return };
-    assert_eq!(got, r#"[["b", "1", "a"], "{\"b\":1,\"1\":2,\"a\":3}", ["b", "1", "a"], [1, 2, 3], ["0", "b", "z"], 0, 0, 0, true, "10=x&page=2", "10=x;x-a=1", "0 1,b", ["1", "b"], true]"#);
+    assert_eq!(got, r#"[["b", "1", "a"], "{\"b\":1,\"1\":2,\"a\":3}", ["b", "1", "a"], [1, 2, 3], ["0", "b", "z"], 0, 0, 0, true, "10=x&page=2", "10=x;x-a=1", "0 1,b", ["1", "b"], "invalid JSON: a comma before `}` is not JSON, at line 1, column 9"]"#);
 }
 
 // In Chrome: a component listing a map by key shows the server's order, and is taken up as the

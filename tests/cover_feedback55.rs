@@ -166,7 +166,7 @@ fn every_written_out_is_judged_as_the_start_judges_it() {
     // Options with no name: named after the function, so twice is refused; options in a
     // variable: not followed.
     assert_eq!(
-        said("fn step() = null\nevery(100, step)\nevery(100, step, { other: 1 })\n"),
+        said("fn step() = null\nevery(100, step)\nevery(100, step, { name: null })\n"),
         ["3: `every`: there is already a tick named \"step\"; give this one another with { name: ... }"]
     );
     assert_eq!(said("fn step() = null\nlet opts = { name: \"x\" }\nevery(50, step, opts)\nevery(50, step, opts)\n"), Vec::<String>::new());
@@ -176,7 +176,7 @@ fn every_written_out_is_judged_as_the_start_judges_it() {
     assert_eq!(said("every(100, print)\nevery(100, print)\n"), Vec::<String>::new());
     assert_eq!(said("fn tock() = null\nlet jobs = { run: tock }\nevery(100, jobs.run)\nevery(100, jobs.run)\n"), Vec::<String>::new());
     // The same for `schedule`.
-    assert_eq!(said("fn job() = null\nschedule(\"5m\", job)\nschedule(\"10m\", job, { other: 1 })\n"), ["3: `schedule`: there is already a job named \"job\"; give this one another with { name: ... }"]);
+    assert_eq!(said("fn job() = null\nschedule(\"5m\", job)\nschedule(\"10m\", job, { name: null })\n"), ["3: `schedule`: there is already a job named \"job\"; give this one another with { name: ... }"]);
 }
 
 // A function called at the top level adds its ticks each time: those named in a way not written
@@ -435,10 +435,10 @@ fn the_hasher_of_made_keys_keeps_what_it_is_given() {
 fn an_error_as_a_key_in_a_variable_is_given_back_in_place() {
     use quillo::value::{update_inside, Map, Value};
     let mut it = Interp::new(".");
-    assert_eq!(ev(&mut it, "let e = int(\"q\")\nlet m = { a: {} }\nm = set(m, \"a\", set(m[\"a\"], e, 1))\nm"), "{ a: err(\"not an int: \\\"q\\\"\") }");
+    assert_eq!(ev(&mut it, "let e = int(\"q\")\nlet m = { a: {} }\nm = set(m, \"a\", set(m[\"a\"], e, 1))\nm"), "{ a: err(\"`int`: \\\"q\\\" is not an int\") }");
     assert_eq!(ev(&mut it, "let k = \"b\"\nlet m = { a: {} }\nm = set(m, \"a\", set(m[\"a\"], k, 1))\nm"), "{ a: { b: 1 } }");
     let got = ev(&mut it, "let e = int(\"q\")\nlet m = { a: {} }\nm = set(m, e, set(get(m, e, {}), \"x\", 1))\nm");
-    assert!(got.starts_with("ERROR: `set` expects a map as argument 1, got error"), "{}", got);
+    assert!(got.starts_with("ERROR: `set`'s `m` must be map, got error (it failed before this call, "), "{}", got);
     // In the library: no change made, for the long way to say what is wrong.
     let mut whole = Value::map(Map::new());
     assert!(!update_inside(&mut whole, &Value::err(Value::str("no")), Some(Value::map(Map::new())), vec![Value::str("x"), Value::Int(1)]));

@@ -1366,6 +1366,9 @@ mod dev {
         // feedback55). Made when first asked for, once the server has said which.
         if !crate::value::HIDING.load(std::sync::atomic::Ordering::Relaxed) {
             prelude.push_str("ERRORS_SHOWN = true;\n");
+            // A builtin's parameters named in its errors, as the server names them
+            // (FEEDBACK108.md, Q-1653; branch feedback107-109).
+            let _ = writeln!(prelude, "PARAMS = {};", js_str(crate::builtin_docs::params_table()));
         }
         if !it.base.is_empty() {
             let _ = writeln!(prelude, "BASE = {};", js_str(&it.base));
@@ -1851,6 +1854,8 @@ pub fn test_script(it: &Interp, name: &str) -> Result<String, QuilloError> {
     // test hides them for itself alone (found in review).
     if !crate::value::hiding() {
         program.push_str("ERRORS_SHOWN = true;\n");
+        // As the development bundle names a builtin's parameters (Q-1653).
+        let _ = writeln!(program, "PARAMS = {};", js_str(crate::builtin_docs::params_table()));
     }
     push_feature_inits(it, &mut program, c.uses_json_attr, true);
     let _ = writeln!(

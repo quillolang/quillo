@@ -29,14 +29,15 @@ fn run(dir: &Path, src: &str) -> String {
 }
 
 fn says(got: String, what: &str) {
-    assert!(got.starts_with("err(\"image: ") && got.contains(what), "wanted {:?} in: {}", what, got);
+    // Named by the call, and in words (FEEDBACK108.md, Q-1646; branch feedback107-109).
+    assert!((got.starts_with("err(\"image.info: ") || got.starts_with("err(\"image.convert: ")) && got.contains(what), "wanted {:?} in: {}", what, got);
 }
 
 #[test]
 fn a_file_that_is_not_there_says_so() {
     let d = folder("missing");
-    says(run(&d, r#"image.info("gone.png")"#), "No such file or directory");
-    says(run(&d, r#"image.convert("gone.png", "out.png")"#), "No such file or directory");
+    says(run(&d, r#"image.info("gone.png")"#), "image.info: gone.png: no such file");
+    says(run(&d, r#"image.convert("gone.png", "out.png")"#), "image.convert: the source, gone.png: no such file");
     assert!(!d.join("out.png").exists());
 }
 
@@ -44,7 +45,7 @@ fn a_file_that_is_not_there_says_so() {
 fn a_file_it_may_not_read_says_so() {
     let d = folder("shut");
     std::fs::set_permissions(d.join("small.png"), std::fs::Permissions::from_mode(0o000)).unwrap();
-    says(run(&d, r#"image.info("small.png")"#), "Permission denied");
+    says(run(&d, r#"image.info("small.png")"#), "image.info: small.png: permission denied");
     std::fs::set_permissions(d.join("small.png"), std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
@@ -52,8 +53,8 @@ fn a_file_it_may_not_read_says_so() {
 fn a_folder_is_not_an_image() {
     let d = folder("a-folder");
     std::fs::create_dir(d.join("uploads")).unwrap();
-    says(run(&d, r#"image.info("uploads")"#), "Is a directory");
-    says(run(&d, r#"image.convert("uploads", "out.png")"#), "Is a directory");
+    says(run(&d, r#"image.info("uploads")"#), "image.info: uploads is a folder, not a file");
+    says(run(&d, r#"image.convert("uploads", "out.png")"#), "image.convert: the source, uploads is a folder, not a file");
 }
 
 #[test]
@@ -63,7 +64,7 @@ fn a_folder_it_may_not_write_in_says_so() {
     std::fs::set_permissions(d.join("cache"), std::fs::Permissions::from_mode(0o555)).unwrap();
     let got = run(&d, r#"image.convert("small.png", "cache/out.png")"#);
     std::fs::set_permissions(d.join("cache"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    says(got, "Permission denied");
+    says(got, "image.convert: cannot write cache/out.png: permission denied");
     assert_eq!(std::fs::read_dir(d.join("cache")).unwrap().count(), 0);
 }
 
@@ -71,14 +72,14 @@ fn a_folder_it_may_not_write_in_says_so() {
 fn a_file_where_the_folder_should_be_says_so() {
     let d = folder("a-file");
     std::fs::write(d.join("cache"), "a file").unwrap();
-    says(run(&d, r#"image.convert("small.png", "cache/out.png")"#), "exists");
+    says(run(&d, r#"image.convert("small.png", "cache/out.png")"#), "image.convert: cannot write cache/out.png: cache is a file, not a folder");
 }
 
 #[test]
 fn a_finished_image_that_can_not_take_the_place_of_a_folder_says_so() {
     let d = folder("over-a-folder");
     std::fs::create_dir_all(d.join("out.png/inside")).unwrap();
-    says(run(&d, r#"image.convert("small.png", "out.png")"#), "Is a directory");
+    says(run(&d, r#"image.convert("small.png", "out.png")"#), "image.convert: cannot write out.png: out.png is a folder, not a file");
     assert!(d.join("out.png/inside").is_dir(), "the folder is left as it was");
 }
 
@@ -86,7 +87,7 @@ fn a_finished_image_that_can_not_take_the_place_of_a_folder_says_so() {
 fn a_finished_image_that_has_nowhere_to_go_leaves_nothing_behind() {
     let d = folder("tmp-left");
     std::fs::create_dir_all(d.join("out.png/inside")).unwrap();
-    says(run(&d, r#"image.convert("small.png", "out.png")"#), "Is a directory");
+    says(run(&d, r#"image.convert("small.png", "out.png")"#), "image.convert: cannot write out.png: out.png is a folder, not a file");
     let left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.contains("tmp")).collect();
     assert!(left.is_empty(), "{:?}", left);
 }
@@ -116,7 +117,7 @@ fn a_write_that_fails_ends_the_conversion(format: &str) {
     noisy(&d);
     std::fs::write(d.join("app.qwe"), format!("print(image.convert(\"noise.png\", \"out.{}\", {{ format: \"{}\" }}))\n", format, format)).unwrap();
     let got = run_with_a_full_disk(&d);
-    assert!(got.contains("image: ") && got.contains("too large"), "{}", got);
+    assert!(got.contains(&format!("image.convert: cannot write out.{}: file too large", format)), "{}", got);
     assert!(!d.join(format!("out.{}", format)).exists());
     let left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.contains("tmp")).collect();
     assert!(left.is_empty(), "{:?}", left);
@@ -152,7 +153,7 @@ fn an_image_cut_off_by_a_full_disk_is_not_a_success() {
     let script = format!("trap '' XFSZ; ulimit -f 1; exec '{}' run app.qwe", env!("CARGO_BIN_EXE_quillo"));
     let out = Command::new("sh").args(["-c", &script]).current_dir(&d).env_remove("LLVM_PROFILE_FILE").stdin(Stdio::null()).output().unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
-    assert!(said.contains("image: "), "{}\n{}", said, String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("image.convert: cannot write out.jpeg: file too large"), "{}\n{}", said, String::from_utf8_lossy(&out.stderr));
     assert!(!d.join("out.jpeg").exists(), "{} bytes", std::fs::metadata(d.join("out.jpeg")).unwrap().len());
     let left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.contains("tmp")).collect();
     assert!(left.is_empty(), "{:?}", left);

@@ -73,7 +73,15 @@ fn locale_name_ok(name: &str) -> bool {
 }
 
 fn load_dir(dir: &std::path::Path, judge: &dyn Fn(&std::path::Path, &str) -> Result<(), String>) -> Result<Vec<(String, Map)>, String> {
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))?;
+    // In words, a folder said as one (FEEDBACK108.md, Q-1654; branch feedback107-109).
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        let why = match e.kind() {
+            std::io::ErrorKind::NotFound => "no such folder".to_string(),
+            std::io::ErrorKind::NotADirectory => "it is a file, not a folder".to_string(),
+            _ => crate::builtins::io_words(&e),
+        };
+        format!("cannot read {}: {}", dir.display(), why)
+    })?;
     let mut out = Vec::new();
     for e in entries.flatten() {
         let path = e.path();
@@ -83,7 +91,7 @@ fn load_dir(dir: &std::path::Path, judge: &dyn Fn(&std::path::Path, &str) -> Res
         // Each file as the hold judges a read of it, a link in the folder where it leads.
         judge(&path, &e.file_name().to_string_lossy())?;
         let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {}", path.display(), crate::builtins::io_words(&e)))?;
         // A byte-order mark, as Windows' editors write one, is no part of the JSON: it was
         // "invalid JSON ... column 1" (FEEDBACK55.md, not counted; branch feedback55).
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -440,12 +448,13 @@ pub fn t_html(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 fn translate(it: &mut Interp, args: Vec<Value>, line: u32, html: bool) -> R {
     let key = match args.first() {
         Some(Value::Str(s) | Value::Css(s)) => s.clone(),
-        other => return fail(line, format!("`t` expects a key, got {}", other.map_or("nothing", |v| v.type_name()))),
+        // In `quillo check`'s words, with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).
+        other => return fail(line, crate::builtins::arg_refused(if html { "t_html" } else { "t" }, 0, "a str", other)),
     };
     let vars = match args.get(1) {
         None | Some(Value::Nil) => None,
         Some(Value::Map(m)) => Some(m.clone()),
-        Some(v) => return fail(line, format!("`t` expects its values as a map, got {}", v.type_name())),
+        Some(v) => return fail(line, crate::builtins::arg_refused(if html { "t_html" } else { "t" }, 1, "a map", Some(v))),
     };
     it.note_locale();
     let Some(l) = it.locale() else { return fail(line, "`t` needs `translations` first") };
@@ -484,7 +493,11 @@ fn translate(it: &mut Interp, args: Vec<Value>, line: u32, html: bool) -> R {
         // the reading's cache, 4 MB keys taking 1.5 GB (FEEDBACK75.md, Q-1083's review; branch
         // feedback75).
         _ if html => return Ok(Value::html(interpolate(&crate::interp::escape(&key), escaped_vars(vars).as_ref()))),
-        _ => key,
+        // Not the table's: nothing to say of its placeholders (Q-1656).
+        _ => {
+            table = false;
+            key.clone()
+        }
     };
     if html {
         // An attribute of the translation's markup that takes a URL and holds a value
@@ -509,7 +522,67 @@ fn translate(it: &mut Interp, args: Vec<Value>, line: u32, html: bool) -> R {
         }
         return Ok(Value::html(interpolate(&text, escaped_vars(vars).as_ref())));
     }
-    Ok(Value::str(interpolate(&text, vars.as_deref())))
+    let (out, missing) = interpolate_noting(&text, vars.as_deref());
+    // A placeholder with no value given stayed as `{name}` without a word: said once a key, in
+    // the log (FEEDBACK108.md, Q-1656; branch feedback107-109).
+    if missing && table {
+        missing_value(&key, &l, &text, vars.as_deref());
+    }
+    Ok(Value::str(out))
+}
+
+/// The keys and locales told of a missing value: by `quillo check`, where the table and the call
+/// are written out, and by the run, each once (Q-1656: the log is for what check cannot see; found
+/// in review of slice H).
+static SAID: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// `quillo check` told of the key in the locale: the run says nothing more of it.
+pub(crate) fn missing_said(key: &str, locale: &str) {
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !said.iter().any(|(k, l)| k == key && l == locale) {
+        said.push((key.to_string(), locale.to_string()));
+    }
+}
+
+/// The log line of a translation's placeholder that `t` was given no value for, once a key and
+/// locale (Q-1656): what the table holds bounds the keys kept.
+#[cold]
+#[inline(never)]
+fn missing_value(key: &str, locale: &str, text: &str, vars: Option<&Map>) {
+    let given: Vec<&str> = vars.map(|m| m.keys().map(|k| k.as_ref()).collect()).unwrap_or_default();
+    let Some(line) = placeholder_missing(key, locale, text, &given) else { return };
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.iter().any(|(k, l)| k == key && l == locale) {
+        return;
+    }
+    said.push((key.to_string(), locale.to_string()));
+    eprintln!("quillo: warning: {}", line);
+}
+
+/// "translation `hi` (en) uses {name}, and `t("hi", …)` gives no `name` (it gives `nam`)", for
+/// the first of `text`'s placeholders that `given` has no value for; None when it has them all
+/// (Q-1656). Also for `quillo check`, where the table and the call are written out.
+pub(crate) fn placeholder_missing(key: &str, locale: &str, text: &str, given: &[&str]) -> Option<String> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while let Some(at) = text[i..].find('{').map(|p| p + i) {
+        match placeholder_end(b, at) {
+            Some(end) => {
+                let name = &text[at + 1..end - 1];
+                if !given.contains(&name) {
+                    let gives = match given.split_last() {
+                        None => "none".to_string(),
+                        Some((last, [])) => format!("`{}`", last),
+                        Some((last, rest)) => format!("{} and `{}`", rest.iter().map(|g| format!("`{}`", g)).collect::<Vec<_>>().join(", "), last),
+                    };
+                    return Some(format!("translation `{}` ({}) uses {{{}}}, and `t({:?}, …)` gives no `{}` (it gives {})", key, locale, name, key, name, gives));
+                }
+                i = end;
+            }
+            None => i = at + 1,
+        }
+    }
+    None
 }
 
 /// The values for the HTML form, each escaped.
@@ -1050,7 +1123,13 @@ fn put_loose(text: &str, vars: &Map, out: &mut String) {
 
 /// `{name}` replaced by the value's text; other braces are left alone.
 pub fn interpolate(text: &str, vars: Option<&Map>) -> String {
-    let Some(vars) = vars else { return text.to_string() };
+    interpolate_noting(text, vars).0
+}
+
+/// `interpolate`, and whether a placeholder had no value given, which stays as written (Q-1656).
+fn interpolate_noting(text: &str, vars: Option<&Map>) -> (String, bool) {
+    let Some(vars) = vars else { return (text.to_string(), false) };
+    let mut missing = false;
     let mut out = String::with_capacity(text.len() + 16);
     let mut rest = text;
     while let Some(i) = rest.find('{') {
@@ -1062,14 +1141,15 @@ pub fn interpolate(text: &str, vars: Option<&Map>) -> String {
                 out.push_str(&v.display());
                 rest = &after[end + 1..];
             }
-            _ => {
+            (closed, _) => {
+                missing |= closed && end > 0;
                 out.push('{');
                 rest = after;
             }
         }
     }
     out.push_str(rest);
-    out
+    (out, missing)
 }
 
 /// A `count`'s operands, from the text `{count}` shows of it: a float as it is written where `t`

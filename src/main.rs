@@ -274,6 +274,35 @@ fn main() {
     std::process::exit(code);
 }
 
+/// The `.qwe` program a command names that is not there (Q-1654): `run`, `check`, `mcp`, `docs`,
+/// `build`, `confirm`, `test`, `fcgi` or the program alone, its word found past the options and
+/// their values.
+fn missing_program(args: &[String]) -> Option<&str> {
+    let cmd = args.get(1)?;
+    let from = match cmd.as_str() {
+        "run" | "check" | "mcp" | "docs" | "build" | "confirm" | "test" | "fcgi" => 2,
+        c if c.ends_with(".qwe") && !c.starts_with('-') => 1,
+        _ => return None,
+    };
+    let mut i = from;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a.starts_with('-') {
+            i += if VALUE_OPTIONS.contains(&a) || a == "--policy" { 2 } else { 1 };
+            continue;
+        }
+        if a.to_ascii_lowercase().ends_with(".qwe") {
+            let p = std::path::Path::new(a);
+            return (std::fs::symlink_metadata(p).is_err()).then_some(a);
+        }
+        return None;
+    }
+    None
+}
+
 /// Options of `run` and `app` that take a value: the word after one is its
 /// value, not the program.
 const VALUE_OPTIONS: &[&str] = &[
@@ -483,6 +512,14 @@ fn with_one_program(args: &[String], known: &[&str], f: impl FnOnce(&str, &[Stri
 }
 
 fn real_main(args: Vec<String>) -> i32 {
+    // A program file that is not there, said one way for every command, with the folder it was
+    // looked for in: four wordings, two with the OS's "(os error 2)" (FEEDBACK108.md, Q-1654;
+    // branch feedback107-109).
+    if let Some(p) = missing_program(&args) {
+        let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_else(|_| ".".into());
+        eprintln!("quillo: there is no {} here (in {})", p, cwd);
+        return if args.get(1).is_some_and(|c| c == "confirm") { 2 } else { 1 };
+    }
     match args.get(1).map(String::as_str) {
         Some("run") => with_program(&args[2..], run),
         // FastCGI (FEEDBACK41.md, Q-479; branch feedback40-43).
@@ -1190,7 +1227,7 @@ fn serve_beside(path: &Path, stem: String, tools: Vec<quillo::mcp::Tool>, mut o:
     let listener = match std::net::TcpListener::bind(format!("{}:{}", host, port)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("quillo: cannot listen on {}:{}: {}", host, port, e);
+            eprintln!("quillo: {}", quillo::server::listen_failed(&format!("{}:{}", host, port), &e));
             return 1;
         }
     };
@@ -2620,7 +2657,7 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
             let listener = match std::net::TcpListener::bind(format!("{}:{}", host, port)) {
                 Ok(l) => l,
                 Err(e) => {
-                    eprintln!("quillo: cannot listen on {}:{}: {}", host, port, e);
+                    eprintln!("quillo: {}", quillo::server::listen_failed(&format!("{}:{}", host, port), &e));
                     return 1;
                 }
             };
@@ -2720,7 +2757,7 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
     if fcgi {
         let source = match (&listen, &o.port) {
             (Some(sock), _) => quillo::server::fcgi_unix(sock, o.socket_mode),
-            (None, Some(_)) => std::net::TcpListener::bind(format!("{}:{}", host, port)).map(quillo::fcgi::Source::Tcp).map_err(|e| format!("cannot listen on {}:{}: {}", host, port, e)),
+            (None, Some(_)) => std::net::TcpListener::bind(format!("{}:{}", host, port)).map(quillo::fcgi::Source::Tcp).map_err(|e| quillo::server::listen_failed(&format!("{}:{}", host, port), &e)),
             (None, None) => quillo::fcgi::from_fd0(),
         };
         return match source.and_then(|s| quillo::server::serve_fcgi(app, s, listen.as_deref(), o.workers)) {

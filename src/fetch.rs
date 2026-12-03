@@ -229,7 +229,8 @@ fn client_tls_alpn(
             }
         }
         Some(path) => {
-            let certs = CertificateDer::pem_file_iter(path).and_then(|c| c.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("ca {}: {}", path, e))?;
+            // A file not there said in words (FEEDBACK108.md, Q-1647; branch feedback107-109).
+            let certs = CertificateDer::pem_file_iter(path).and_then(|c| c.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("ca {}: {}", path, pem_words(e)))?;
             if certs.is_empty() {
                 return Err(format!("ca {}: no certificate in it (a PEM file is wanted)", path));
             }
@@ -246,11 +247,11 @@ fn client_tls_alpn(
     let mut config = match (cert, key) {
         (None, None) => builder.with_no_client_auth(),
         (Some(cert), Some(key)) => {
-            let chain = CertificateDer::pem_file_iter(cert).and_then(|c| c.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("cert {}: {}", cert, e))?;
+            let chain = CertificateDer::pem_file_iter(cert).and_then(|c| c.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("cert {}: {}", cert, pem_words(e)))?;
             if chain.is_empty() {
                 return Err(format!("cert {}: no certificate in it (a PEM file is wanted)", cert));
             }
-            let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("key {}: {}", key, e))?;
+            let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("key {}: {}", key, pem_words(e)))?;
             builder.with_client_auth_cert(chain, key).map_err(|e| format!("cert and key: {}", e))?
         }
         _ => return Err("cert and key go together: a certificate, and its key".into()),
@@ -409,6 +410,62 @@ fn opts_of(v: Option<&Value>, fname: &str, line: u32, it: &Interp, saving: &mut 
         Some(other) => return fail(line, format!("`{}`: `http` is \"auto\", \"1\", \"2\", \"h2c\" or \"3\", got {}", fname, other.repr())),
     };
     Ok(Ok(Opts { redirects, public_only, cache, timeout_ms, tls: tls_number(ca, cert, key), same_origin: false, held: 0, http }))
+}
+
+/// What `http.get(url, { timeout: 5 })` is told, in `quillo check` and as it runs: the headers'
+/// place, which options were given there, and the call with them where options go (Q-1649).
+/// `given`: each option and its value as written.
+pub(crate) fn options_in_headers(fname: &str, given: &[(String, String)]) -> String {
+    let (nth, before) = match fname {
+        "http.get" | "http.delete" => ("second", "url, "),
+        "http.request" => ("fourth", "method, url, body, "),
+        _ => ("third", "url, body, "),
+    };
+    let names: Vec<String> = given.iter().map(|(k, _)| format!("`{}`", k)).collect();
+    let said = match names.split_last() {
+        Some((last, [])) => format!("{} is an option", last),
+        Some((last, rest)) => format!("{} and {} are options", rest.join(", "), last),
+        None => String::new(),
+    };
+    let fields: Vec<String> = given.iter().map(|(k, v)| format!("{}: {}", k, v)).collect();
+    format!("`{}`'s {} argument is the headers, and {}: {}({}null, {{ {} }})", fname, nth, said, fname, before, fields.join(", "))
+}
+
+/// The places told of options in the headers' place: by `quillo check` before the run, and by the
+/// run itself, each once (Q-1649, found in review of slice H: a place check told of was told again
+/// as it ran). By the file's real path and the line.
+static HEADERS_SAID: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+
+fn place_key(file: &str) -> String {
+    std::fs::canonicalize(file).map_or_else(|_| file.to_string(), |p| p.display().to_string())
+}
+
+/// `quillo check` told of the place: the run says nothing more of it.
+pub(crate) fn headers_said_at(file: &str, line: u32) {
+    let key = (place_key(file), line);
+    let mut said = HEADERS_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !said.contains(&key) && said.len() < 1024 {
+        said.push(key);
+    }
+}
+
+/// The warning of `options_in_headers` as a call runs, once for each place in the program, and
+/// not where `quillo check` told of it.
+#[cold]
+#[inline(never)]
+fn options_as_headers(it: &Interp, fname: &str, m: &Map, line: u32) {
+    let file = it.cur_file.as_deref().map(|f| crate::interp::in_program(std::path::Path::new(f))).unwrap_or_default();
+    let key = (it.cur_file.as_deref().map(place_key).unwrap_or_default(), line);
+    let mut said = HEADERS_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.contains(&key) || said.len() >= 1024 {
+        return;
+    }
+    said.push(key);
+    // Each value as `…`, never itself: what went as a header may be a key or a token (found in
+    // review of slice H).
+    let given: Vec<(String, String)> = m.keys().map(|k| (k.to_string(), "…".to_string())).collect();
+    let at = if file.is_empty() { format!("{}: ", line) } else { format!("{}:{}: ", file, line) };
+    eprintln!("quillo: warning: {}{}", at, options_in_headers(fname, &given));
 }
 
 /// The server's own network is not where a component's calls go (see the
@@ -1625,7 +1682,9 @@ fn stale_parts(dir: &std::path::Path, stem: &str) {
 /// file that was there stays as it was.
 fn write_answer(o: Opts, url: &str, mut reader: Body, to: &SaveTo) -> Result<u64, String> {
     use std::io::Write;
-    let said = |e: std::io::Error| format!("save: {}: {}", to.shown, e);
+    // In words, the part of the path that is a file named (FEEDBACK108.md, Q-1645; branch
+    // feedback107-109).
+    let said = |e: std::io::Error| format!("save: cannot write {}: {}", to.shown, crate::builtins::io_reason(&e, &to.shown, &to.full));
     let dir = to.full.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
     std::fs::create_dir_all(&dir).map_err(said)?;
     let name = to.full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1955,8 +2014,94 @@ impl Read for Dechunk {
     }
 }
 
+/// A PEM file's failure: the file system's in words, else the reader's (Q-1647).
+fn pem_words(e: rustls::pki_types::pem::Error) -> String {
+    match e {
+        rustls::pki_types::pem::Error::Io(io) => crate::builtins::io_words(&io),
+        e => e.to_string(),
+    }
+}
+
+/// A URL as a message may show it: without a `user:password@` (FEEDBACK108.md, Q-1647; branch
+/// feedback107-109).
+pub(crate) fn url_shown(url: &str) -> String {
+    scrub_credentials(url)
+}
+
+/// `text` with the `user:password@` of each URL in it taken out: a library's error repeats the URL
+/// it was given, and a message is printed and logged (Q-1647).
+pub(crate) fn scrub_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        out.push_str(&rest[..i + 3]);
+        rest = &rest[i + 3..];
+        let end = rest.find(|c: char| matches!(c, '/' | '?' | '#' | '\'' | '"' | ')' | '(' | ',' | '<' | '>') || c.is_whitespace()).unwrap_or(rest.len());
+        if let Some(at) = rest[..end].rfind('@') {
+            rest = &rest[at + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What a call's failure was, in words, said once here for `http.*`, services and the cluster
+/// (FEEDBACK108.md, Q-1647; branch feedback107-109), from what the HTTP and TLS libraries said
+/// (`e`): "connection refused", "no address found for the host x", a certificate no authority here
+/// signed, one that expired, with its date. `long`: with where nothing listens, for `http.*`.
+/// None for what has no words here, which is said as the library said it.
+pub(crate) fn net_words(url: &str, e: &str, long: bool) -> Option<String> {
+    let u = url::Url::parse(url).ok();
+    let host = u.as_ref().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+    let at = match u.as_ref().and_then(|u| u.port_or_known_default()) {
+        Some(p) => format!("{}:{}", host, p),
+        None => host.clone(),
+    };
+    if e.contains("Connection refused") || e.contains("connection refused") {
+        return Some(if long { format!("connection refused: nothing listens at {}", at) } else { "connection refused".into() });
+    }
+    if e.contains("Dns Failed") || e.contains("failed to lookup address") || e.contains("nodename nor servname") || e.contains("Name or service not known") || e.contains("No address associated") {
+        return Some(format!("no address found for the host {}", host));
+    }
+    if e.contains("UnknownIssuer") {
+        return Some("its certificate is not signed by an authority this machine trusts: give the issuer's PEM as `ca:`".into());
+    }
+    if let Some(i) = e.find("not valid after ") {
+        let secs: String = e[i + 16..].chars().take_while(char::is_ascii_digit).collect();
+        if let Ok(t) = secs.parse::<i64>() {
+            let (y, m, d) = crate::httpd::civil(t.div_euclid(86400));
+            let s = t.rem_euclid(86400);
+            return Some(format!("its certificate expired on {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC", y, m, d, s / 3600, s % 3600 / 60, s % 60));
+        }
+    }
+    if e.contains("Expired") || e.contains("certificate expired") {
+        return Some("its certificate has expired".into());
+    }
+    if e.contains("NotValidYet") {
+        return Some("its certificate is not valid yet: check this machine's clock".into());
+    }
+    if e.contains("NotValidForName") || e.contains("not valid for name") {
+        return Some(format!("its certificate is not for the host {}", host));
+    }
+    if e.contains("Connection reset") || e.contains("connection reset") {
+        return Some("the connection was reset".into());
+    }
+    if e.contains("Network is unreachable") {
+        return Some("the network is unreachable from here".into());
+    }
+    None
+}
+
 /// Formats a TLS/transport error with human advice and the target URL (F93-17).
 fn friendly_tls_err(url: &str, e: &str) -> String {
+    // In words, once, and never with the URL's password (FEEDBACK108.md, Q-1647; branch
+    // feedback107-109).
+    let shown = url_shown(url);
+    if let Some(w) = net_words(url, e, true) {
+        return format!("{}: {}", shown, w);
+    }
+    let e = &scrub_credentials(e);
+    let url = shown.as_str();
     if e.contains("CaUsedAsEndEntity") {
         return format!("{}: the server's certificate is a CA certificate (re-issue a leaf/end-entity certificate with Basic Constraints CA:FALSE)", url);
     }
@@ -1973,14 +2118,14 @@ fn friendly_tls_err(url: &str, e: &str) -> String {
 /// A call cut short by its `timeout` says so, in those words.
 fn timed_out(o: Opts, url: &str, e: String) -> String {
     if o.timeout_ms > 0 && e.contains("timed out") {
-        return format!("{}: took more than {} s (its timeout)", url, o.timeout_ms as f64 / 1000.0);
+        return format!("{}: took more than {} s (its timeout)", url_shown(url), o.timeout_ms as f64 / 1000.0);
     }
     // `public_only` refusing an address happens as the name is resolved, so
     // the client calls it a failed lookup: say what refused it (FEEDBACK5.md,
     // Q-052; branch feedback6-fixes).
     if let Some(at) = e.find(" is not an address on the public internet") {
         let host = e[..at].rsplit(": ").next().unwrap_or("").trim();
-        return format!("{}: refused by public_only: {} is not on the public internet", url, host);
+        return format!("{}: refused by public_only: {} is not on the public internet", url_shown(url), host);
     }
     friendly_tls_err(url, &e)
 }
@@ -2088,10 +2233,18 @@ fn do_request(it: &mut Interp, fname: &str, method: &str, url: &Value, body: &Va
         return fail(line, format!("`{}` expects a URL string, got {}", fname, url.type_name()));
     };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Ok(Value::err(Value::str(format!("http: not an http(s) URL: {}", url))));
+        return Ok(Value::err(Value::str(format!("http: not an http(s) URL: {}", url_shown(&url)))));
     }
     let hdrs: Vec<(String, String)> = match headers {
-        Value::Map(m) => m.iter().map(|(k, v)| (k.to_string(), v.display())).collect(),
+        Value::Map(m) => {
+            // Options in the headers' place, as `fetch` and axios take them there: sent as headers,
+            // and none applied. Said once a call site (FEEDBACK108.md, Q-1649; branch
+            // feedback107-109).
+            if !m.is_empty() && m.keys().all(|k| OPTION_NAMES.contains(&k.as_ref())) {
+                options_as_headers(it, fname, m, line);
+            }
+            m.iter().map(|(k, v)| (k.to_string(), v.display())).collect()
+        }
         Value::Nil => Vec::new(),
         other => return fail(line, format!("`{}` expects headers as a map, got {}", fname, other.type_name())),
     };
@@ -2119,7 +2272,7 @@ fn do_request(it: &mut Interp, fname: &str, method: &str, url: &Value, body: &Va
             let ((reply, bytes), shown) = match res {
                 Ok(r) => r,
                 Err(Unsent::OverMemory) => return Err(crate::httpd::OverMemory.at(line)),
-                Err(Unsent::Said(e)) => return Ok(Value::err(Value::str(format!("http: {}", e)))),
+                Err(Unsent::Said(e)) => return Ok(Value::err(Value::str(format!("http: {}", scrub_credentials(&e))))),
             };
             let mut m = Map::new();
             m.insert("status".into(), Value::Int(reply.status as i64));
@@ -2146,7 +2299,7 @@ fn do_request(it: &mut Interp, fname: &str, method: &str, url: &Value, body: &Va
                 Ok(r) => r,
                 // Past `--max-memory`: the request's stop, not an error value (FEEDBACK71.md, Q-977).
                 Err(Unsent::OverMemory) => return Err(crate::httpd::OverMemory.at(line)),
-                Err(Unsent::Said(e)) => return Ok(Value::err(Value::str(format!("http: {}", e)))),
+                Err(Unsent::Said(e)) => return Ok(Value::err(Value::str(format!("http: {}", scrub_credentials(&e))))),
             };
             if let Some(key) = key {
                 if (200..300).contains(&reply.status) {
@@ -2405,7 +2558,7 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         other => return fail(line, format!("`http.stream` takes options as a map, got {}", other.type_name())),
     };
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Ok(Value::err(Value::str(format!("http: not an http(s) URL: {}", url))));
+        return Ok(Value::err(Value::str(format!("http: not an http(s) URL: {}", url_shown(&url)))));
     }
     let mut o = match opts_of(Some(&Value::Map(opts.clone())), "http.stream", line, it, &mut false)? {
         Ok(o) => o,
@@ -2421,12 +2574,16 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             Some(e) => return Ok(e),
             None => m.to_ascii_uppercase(),
         },
+        // A method that is not text was taken as GET, and headers that are not a map dropped
+        // (FEEDBACK108.md, Q-1648; branch feedback107-109).
+        Some(v) if !matches!(v, Value::Nil) => return fail(line, format!("`http.stream`: `method` is text, as \"POST\", got {}", crate::builtins::got_said(Some(v)))),
         _ if !matches!(body, Value::Nil) => "POST".into(),
         _ => "GET".into(),
     };
     let hdrs: Vec<(String, String)> = match opts.get("headers") {
         Some(Value::Map(m)) => m.iter().map(|(k, v)| (k.to_string(), v.display())).collect(),
-        _ => Vec::new(),
+        None | Some(Value::Nil) => Vec::new(),
+        Some(v) => return fail(line, format!("`http.stream`: `headers` is a map of header names to text, got {}", v.type_name())),
     };
     let payload: Option<(String, Vec<u8>)> = match &body {
         Value::Nil => None,
@@ -2439,7 +2596,7 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let u = url.to_string();
     let (status, headers, cookies, mut reader, trailers) = match it.unlocked(move || open(o, &method, &u, &hdrs, payload)) {
         Ok(r) => r,
-        Err(e) => return Ok(Value::err(Value::str(format!("http: {}", e)))),
+        Err(e) => return Ok(Value::err(Value::str(format!("http: {}", scrub_credentials(&e))))),
     };
     let ok = (200..300).contains(&status);
     let mut m = Map::new();
@@ -2458,9 +2615,9 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         let bytes = match read {
             Ok(b) => b,
             Err(Unread::Longer) if most < MAX_BODY => return Err(crate::httpd::OverMemory.at(line)),
-            Err(Unread::Longer) => return Ok(Value::err(Value::str(format!("http: {}", too_long(&url))))),
-            Err(Unread::Io(e)) => return Ok(Value::err(Value::str(format!("http: {}: {}", url, e)))),
-            Err(Unread::Busy) => return Ok(Value::err(Value::str(format!("http: {}", too_busy(&url))))),
+            Err(Unread::Longer) => return Ok(Value::err(Value::str(format!("http: {}", scrub_credentials(&too_long(&url)))))),
+            Err(Unread::Io(e)) => return Ok(Value::err(Value::str(format!("http: {}: {}", url_shown(&url), e)))),
+            Err(Unread::Busy) => return Ok(Value::err(Value::str(format!("http: {}", scrub_credentials(&too_busy(&url)))))),
         };
         m.insert("trailers".into(), Value::map(take_trailers(&trailers).into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
         m.insert("body".into(), Value::str(crate::value::lossy_held(bytes).map_err(|o| o.at(line))?));
@@ -2496,7 +2653,7 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                 pending.buf.extend_from_slice(&c);
                 false
             }
-            Err(e) => return Ok(Value::err(Value::str(format!("http: {}", e)))),
+            Err(e) => return Ok(Value::err(Value::str(format!("http: {}", scrub_credentials(&e.to_string()))))),
         };
         let got = match pieces(&mut pending, kind, end) {
             Ok(g) => g,

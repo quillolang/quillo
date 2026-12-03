@@ -101,7 +101,22 @@ pub fn every_ms(v: &Value) -> Result<u64, String> {
     match v {
         Value::Int(n) if *n >= 1 => Ok(*n as u64),
         Value::Float(f) if *f >= 1.0 => Ok(*f as u64),
+        // A duration written as `schedule` takes it: what it is in milliseconds, and `schedule`
+        // (FEEDBACK108.md, Q-1652; branch feedback107-109). `quillo check` says it once, in place
+        // of the argument's kind.
+        Value::Str(s) | Value::Css(s) => Err(every_text(s, true)),
         _ => Err("`every` on the server takes at least 1 millisecond: every(50, step)".to_string()),
+    }
+}
+
+/// What `every` given text says (Q-1652): the milliseconds it means, and on the server `schedule`,
+/// which takes durations; a component's `every` is the browser's, where there is no `schedule`.
+pub fn every_text(s: &str, server: bool) -> String {
+    let v = Value::str(s);
+    match crate::builtins::duration_seconds(&v).filter(|n| *n > 0).and_then(|n| n.checked_mul(1000)) {
+        Some(ms) if server => format!("`every` takes milliseconds as a number, got {}: every({}, step), or schedule({}, f)", crate::builtins::text_said(s), ms, crate::builtins::text_said(s)),
+        Some(ms) => format!("`every` takes milliseconds as a number, got {}: every({}, step)", crate::builtins::text_said(s), ms),
+        None => format!("`every` takes milliseconds as a number, got {}: every(50, step)", crate::builtins::text_said(s)),
     }
 }
 
@@ -109,6 +124,9 @@ pub fn every_ms(v: &Value) -> Result<u64, String> {
 /// (or a tab) or starts with `@`; anything else is a duration.
 pub fn when_of(v: &Value) -> Result<When, String> {
     match v {
+        // Words that are no cron line, as "5 minutes": neither, and what each is written as
+        // (FEEDBACK108.md, Q-1652; branch feedback107-109).
+        Value::Str(s) | Value::Css(s) if !s.trim().starts_with('@') && s.split_whitespace().count() != 5 && s.split_whitespace().count() > 1 && s.split_whitespace().any(|w| w.chars().any(|c| c.is_alphabetic())) => Err(neither(s)),
         Value::Str(s) | Value::Css(s) if s.contains(char::is_whitespace) || s.starts_with('@') => Cron::parse(s).map(When::Cron).map_err(|e| format!("`schedule`: {}", e)),
         Value::Str(_) | Value::Css(_) | Value::Int(_) => match crate::builtins::duration_seconds(v) {
             Some(n) if n > 0 => Ok(When::Every(n)),
@@ -118,9 +136,44 @@ pub fn when_of(v: &Value) -> Result<When, String> {
     }
 }
 
+/// What `schedule` says of text that is neither a duration nor a cron line (Q-1652): "5 minutes"
+/// as "5m", where its words say the unit.
+fn neither(s: &str) -> String {
+    let words: Vec<&str> = s.split_whitespace().collect();
+    let unit = |w: &str| -> Option<char> {
+        let w = w.to_ascii_lowercase();
+        if matches!(w.as_str(), "ms" | "msec" | "msecs" | "millisecond" | "milliseconds") {
+            return None;
+        }
+        let w = w.trim_end_matches('s');
+        Some(match w {
+            "" | "sec" | "second" => 's',
+            "m" | "min" | "minute" => 'm',
+            "h" | "hr" | "hour" => 'h',
+            "d" | "day" => 'd',
+            "w" | "wk" | "week" => 'w',
+            "y" | "yr" | "year" => 'y',
+            _ => return None,
+        })
+    };
+    let fix = match words.as_slice() {
+        [n, w] if n.parse::<u64>().is_ok() => unit(w).map(|u| format!("{}{}", n, u)),
+        _ => None,
+    };
+    format!(
+        "`schedule`: {} is neither a duration nor a cron line: write {:?} (s, m, h, d, w, y), or 5 fields, \"*/5 * * * *\"",
+        crate::builtins::text_said(s),
+        fix.as_deref().unwrap_or("5m")
+    )
+}
+
 /// The `{ name }` of `every`'s or `schedule`'s options, as the start and `quillo check` read it.
 pub fn name_opt(f: &str, o: Option<&Value>) -> Result<Option<String>, String> {
     match o {
+        // A key misspelled was taken as no name (FEEDBACK108.md, Q-1648; branch feedback107-109).
+        Some(Value::Map(o)) if o.keys().any(|k| k.as_ref() != "name") => {
+            Err(format!("`{}` has no option `{}`: it takes `name`", f, o.keys().find(|k| k.as_ref() != "name").map_or("", |k| k.as_ref())))
+        }
         Some(Value::Map(o)) => match o.get("name") {
             Some(Value::Str(n) | Value::Css(n)) => Ok(Some(n.to_string())),
             None | Some(Value::Nil) => Ok(None),
@@ -212,7 +265,7 @@ impl Cron {
             return Err(format!("a cron line has 5 fields (minute hour day month weekday), got {:?}", s));
         }
         let weekdays = field(f[4], 0, 7, "weekday")?;
-        Ok(Cron {
+        let cron = Cron {
             minutes: field(f[0], 0, 59, "minute")?,
             hours: field(f[1], 0, 23, "hour")?,
             days: field(f[2], 1, 31, "day")?,
@@ -220,7 +273,26 @@ impl Cron {
             // 7 is Sunday too.
             weekdays: (weekdays | (weekdays >> 7)) & 0x7f,
             either_day: f[2] != "*" && f[4] != "*",
-        })
+        };
+        // Days no month it names has, as "31 2": the job never ran, without a word
+        // (FEEDBACK108.md, Q-1655; branch feedback107-109). February has a 29th in a leap year.
+        // With a weekday too, either may match, and it runs.
+        if !cron.either_day {
+            const NAMES: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+            const LAST: [u32; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+            let first_day = (1..=31).find(|d| cron.days & (1 << d) != 0).unwrap_or(1);
+            let months: Vec<usize> = (1..=12).filter(|m| cron.months & (1 << m) != 0).collect();
+            if months.iter().all(|m| LAST[m - 1] < first_day) {
+                let named: Vec<&str> = months.iter().map(|m| NAMES[m - 1]).collect();
+                let (list, verb) = match named.split_last() {
+                    Some((last, [])) => (last.to_string(), "has"),
+                    Some((last, rest)) => (format!("{} and {}", rest.join(", "), last), "have"),
+                    None => (String::new(), "has"),
+                };
+                return Err(format!("{:?} never runs: {} {} no day {}", s, list, verb, first_day));
+            }
+        }
+        Ok(cron)
     }
 
     /// Whether the minute starting at `secs` (since 1970, UTC) matches.

@@ -164,12 +164,12 @@ fn a_brace_is_a_repeat_or_refused() {
 
 #[test]
 fn each_function_says_what_it_takes() {
-    fails("re.test(5, \"a\")", "`re.test` expects a str as argument 1, got int");
-    fails("re.test()", "`re.test` expects a str as argument 1, got nothing");
-    fails("re.find(null, \"a\")", "`re.find` expects a str as argument 1, got null");
-    fails("re.test(\"a\", 5)", "`re.test` expects a str as argument 2, got int");
-    fails("re.test(\"a\", \"a\", 5)", "`re.test` expects a str as argument 3, got int");
-    fails("re.replace(\"a\", \"a\", \"b\", 5)", "`re.replace` expects a str as argument 4, got int");
+    fails("re.test(5, \"a\")", "`re.test`'s `text` must be str, got int 5");
+    fails("re.test()", "`re.test`'s `text` must be str, got nothing");
+    fails("re.find(null, \"a\")", "`re.find`'s `text` must be str, got null");
+    fails("re.test(\"a\", 5)", "`re.test`'s `pattern` must be str, got int 5");
+    fails("re.test(\"a\", \"a\", 5)", "`re.test`'s `flags` must be str, got int 5");
+    fails("re.replace(\"a\", \"a\", \"b\", 5)", "`re.replace`'s `flags` must be str, got int 5");
     fails("re.replace(\"a\", \"a\", 5)", "`re.replace` expects what to put in (a str or a function) as argument 3, got int");
     fails("re.replace(\"a\", \"a\")", "as argument 3, got null");
     assert_eq!(ev("re.test(\"A\", \"a\", null)"), "false");

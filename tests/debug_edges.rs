@@ -342,7 +342,7 @@ fn an_error_in_a_body_of_one_expression_stops_there() {
     assert_eq!(s["reason"], "exception");
     let info = d.call("exceptionInfo", json!({ "threadId": 1 }));
     assert_eq!(info["exceptionId"], "runtime error");
-    assert_eq!(info["description"], "cannot add int and error: the right side failed before this, main.qwe:1: invalid JSON: EOF while parsing an object at line 1 column 1 (pass it on with `?`, or give a value with `??`)");
+    assert_eq!(info["description"], "cannot add int and error: the right side failed before this, main.qwe:1: invalid JSON: the text ends inside a map, at line 1, column 1 (pass it on with `?`, or give a value with `??`)");
     assert_eq!(d.stack()[0].1, 1);
     d.call("continue", json!({ "threadId": 1 }));
     assert!(page.join().unwrap().contains("500"));
@@ -472,7 +472,7 @@ fn an_error_at_the_top_level_stops_there() {
     let (mut d, _) = launch(&dir, port, &[], json!({}));
     assert_eq!(d.stopped()["reason"], "exception");
     assert_eq!(d.stack(), vec![("<main>".to_string(), 2)]);
-    assert_eq!(d.call("exceptionInfo", json!({ "threadId": 1 }))["description"], "cannot add int and error: the right side failed before this, main.qwe:2: invalid JSON: EOF while parsing an object at line 1 column 1 (pass it on with `?`, or give a value with `??`)");
+    assert_eq!(d.call("exceptionInfo", json!({ "threadId": 1 }))["description"], "cannot add int and error: the right side failed before this, main.qwe:2: invalid JSON: the text ends inside a map, at line 1, column 1 (pass it on with `?`, or give a value with `??`)");
 }
 
 #[test]

@@ -36,11 +36,11 @@ fn refused(cases: &[(&str, &str)]) {
 fn arguments_of_the_wrong_kind() {
     same(&[("math.factorial(3.0)", "6"), ("math.comb(5.0, 2)", "10"), ("stats.multimode(null)", "[]")]);
     refused(&[
-        ("math.factorial(2.5)", "`math.factorial` expects an int as argument 1, got float"),
-        ("stats.quantiles([1, 2], 4, 1)", "`stats.quantiles` expects a str as argument 3, got int"),
-        ("stats.multimode(1)", "`stats.multimode` expects a list as argument 1, got int"),
+        ("math.factorial(2.5)", "`math.factorial`'s `n` must be int, got float 2.5"),
+        ("stats.quantiles([1, 2], 4, 1)", "`stats.quantiles`'s `method` must be str, got int 1"),
+        ("stats.multimode(1)", "`stats.multimode`'s `data` must be list, got int 1"),
         ("math.prod([1, \"a\"])", "`math.prod` expects numbers, got str"),
-        ("vec.arange(\"a\")", "`vec.arange` expects a number as argument 1, got str"),
+        ("vec.arange(\"a\")", "`vec.arange`'s `start` must be num, got str \"a\""),
         ("vec.zeros(-1)", "`vec.zeros`: -1 is not a count from 0 to 10000000"),
         ("vec.clip([\"a\"], 0, 1)", "`vec.clip` expects a list of numbers, but `[0]` is str"),
         ("vec.column([1], 1.5)", "`vec.column` expects a str or int key as argument 2, got float"),
