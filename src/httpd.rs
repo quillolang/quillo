@@ -165,6 +165,11 @@ pub fn is_compute_stop(msg: &str) -> bool {
 
 /// Why a request was ended for computing too long: the option, or the policy file, that set it.
 pub fn over_compute() -> String {
+    // A test's deadline, said as such where a service's log says it (FEEDBACK107.md, Q-1597,
+    // found in review; branch feedback107-109).
+    if crate::testing::TEST_STOPPED.load(SeqCst) {
+        return format!("{}the test's --timeout allows", COMPUTE_STOP);
+    }
     match COMPUTE_FROM.get() {
         Some(f) => format!("{}the policy {} allows (max_compute)", COMPUTE_STOP, f),
         None => format!("{}--max-compute allows", COMPUTE_STOP),
@@ -199,6 +204,11 @@ pub fn compute_limited() -> bool {
 
 /// Whether the request running here has passed `--max-compute`; it asks once.
 pub fn over_time() -> bool {
+    // A test past its `--timeout`, in whichever handle it runs (FEEDBACK107.md, Q-1597; branch
+    // feedback107-109).
+    if crate::testing::TEST_STOPPED.load(SeqCst) {
+        return true;
+    }
     let over = OWN_BUSY.with(|b| b.borrow().as_ref().is_some_and(|b| b.over.swap(false, SeqCst)));
     OVER_TIME.store(lock(&LOOPS_BUSY).iter().any(|b| b.over.load(SeqCst)), SeqCst);
     over

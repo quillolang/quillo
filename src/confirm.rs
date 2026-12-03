@@ -3845,6 +3845,16 @@ pub fn page_policy() -> Option<&'static str> {
     HOLD.get().and_then(|h| h.page_policy.as_deref())
 }
 
+/// The test files `quillo test` runs beside the program, by their names from its folder: held as
+/// its main file (`Hold::id`; FEEDBACK107.md, Q-1577; branch feedback107-109).
+static AS_MAIN: OnceLock<HashSet<String>> = OnceLock::new();
+
+/// Holds `files`, `quillo test`'s files in a `tests` folder, as the main file of the program in
+/// `dir` is held, before any of them runs.
+pub fn hold_as_main(dir: &Path, files: &[PathBuf]) {
+    let _ = AS_MAIN.set(files.iter().map(|f| rel_name(dir, f)).collect());
+}
+
 /// Whether a run is held at all.
 #[inline]
 pub fn held() -> bool {
@@ -3873,7 +3883,15 @@ impl Hold {
         // A file the start did not read is one, whatever its block says (`unread`; FEEDBACK83.md,
         // Q-1301, found by the coverage tests of 0038a97; branch feedback82-85). Asked once a
         // name, as the rest of this is.
-        let i = self.by_name.get(&rel).copied().filter(|i| !self.unread.contains(i)).unwrap_or(0);
+        let i = self.by_name.get(&rel).copied().filter(|i| !self.unread.contains(i)).unwrap_or_else(|| {
+            // A test file of `quillo test`, held as the main file is: a test does what the
+            // program could, no more (FEEDBACK107.md, Q-1577; branch feedback107-109).
+            if AS_MAIN.get().is_some_and(|m| m.contains(&rel)) {
+                self.by_name.get(&self.main).copied().filter(|i| !self.unread.contains(i)).unwrap_or(0)
+            } else {
+                0
+            }
+        });
         self.seen.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_string(), i);
         i
     }

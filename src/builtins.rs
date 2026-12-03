@@ -394,6 +394,13 @@ pub static PRINT_TO_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::A
 
 pub(crate) fn print_line(line: &str) {
     use std::io::Write;
+    // What a test prints, under `quillo test`: indented, a terminal's controls escaped, so that no
+    // line of it reads as the runner's own (`test result: ok`) (FEEDBACK107.md, Q-1592; branch
+    // feedback107-109).
+    if crate::testing::PRINTING.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = writeln!(std::io::stdout().lock(), "{}", crate::testing::shown(line, crate::testing::PRINTED));
+        return;
+    }
     if PRINT_TO_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
         let _ = writeln!(std::io::stderr().lock(), "{}", line);
         return;
@@ -1466,6 +1473,11 @@ fn url_encode(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
 
 fn env_var(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let name = s_arg(&args, 0, "env", line)?;
+    // In `quillo test`, as if not set unless `--allow env`: a test reads no CI secret, and a top
+    // level's `env("API_KEY") ?? "dev"` still runs (FEEDBACK107.md, Q-1581; branch feedback107-109).
+    if it.test_mode && !crate::testing::allows(crate::testing::ALLOW_ENV) {
+        return Ok(arg(&args, 1));
+    }
     // A name the policy does not give: as if not set (FEEDBACK41.md, Q-478; branch feedback40-43).
     if crate::policy::get().env_name(&name).is_err() {
         return Ok(arg(&args, 1));
@@ -1506,8 +1518,13 @@ fn sleep(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // A `parallel` function ends its sleep once another has failed (FEEDBACK55.md, Q-804; branch
     // feedback55).
     let stop = it.stop.clone();
-    let slice = std::time::Duration::from_millis(if stop.is_some() { 20 } else { 50 });
+    // A test's, ended at its `--timeout` (FEEDBACK107.md, Q-1597; branch feedback107-109).
+    let test = it.test_mode;
+    let slice = std::time::Duration::from_millis(if stop.is_some() || test { 20 } else { 50 });
     let why = move || {
+        if test && crate::testing::TEST_STOPPED.load(std::sync::atomic::Ordering::Relaxed) {
+            return Some(crate::testing::STOPPED);
+        }
         if (in_job || streaming) && crate::httpd::stopping() {
             return Some("the server is stopping");
         }
@@ -1519,7 +1536,7 @@ fn sleep(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         }
         None
     };
-    let sliced = in_job || it.stop.is_some();
+    let sliced = in_job || it.stop.is_some() || test;
     // A request waits on a timer, which wakes it: it held one of the threads that wait for
     // requests for the whole sleep, and 65 sleeping in a stream's loop held up every other
     // request that waited for anything (FEEDBACK55.md, Q-802; branch feedback55). A sleep of a
@@ -1569,7 +1586,7 @@ fn sleep(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     };
     match ended {
         None => Ok(Value::Nil),
-        Some(why) if why == crate::interp::PARALLEL_STOPPED => fail(line, why),
+        Some(why) if why == crate::interp::PARALLEL_STOPPED || why == crate::testing::STOPPED => fail(line, why),
         Some(why) if streaming && crate::httpd::stopping() => crate::stream::ended_by_stop(it, line).unwrap_or_else(|| fail(line, why)),
         Some(why) => Err(Ctrl::Reply(Arc::new(Response {
             status: 503,
@@ -1700,6 +1717,10 @@ fn file_once(it: &mut Interp, args: &[Value], line: u32, hosted: Option<&Path>, 
         return Ok(Some(not_found()));
     }
     let Some((full, led)) = inside_led(it, it.base_dir.join(rel)) else { return Ok(Some(not_found())) };
+    // Nor, in a test, a repository's `.git` (FEEDBACK107.md, Q-1581; branch feedback107-109).
+    if test_refused(it, &full).is_some() {
+        return Ok(Some(not_found()));
+    }
     // What Quillo keeps for the process is no file to serve, by the path asked for or where it
     // leads: with `.quillo -> qstore`, `files(".", p)` served `/qstore/plugins.lock`, a site's
     // cookie jar and a library's name (FEEDBACK85.md, Q-1340, found by the final review of a6cee54;
@@ -3544,8 +3565,46 @@ pub(crate) fn own_file(it: &Interp, full: &Path, upload: bool) -> Option<&'stati
     own_target(it, full, upload, false)
 }
 
+/// The builtins that write a file, which `quillo test` runs only with `--allow fs`
+/// (FEEDBACK107.md, Q-1581; branch feedback107-109).
+pub(crate) fn test_write(name: &str) -> bool {
+    matches!(name, "write_file" | "delete_file" | "image.convert" | "save_upload")
+}
+
+/// Why a test may not read or write `full`, if it may not, by the path as given or as it resolves:
+/// a repository's `.git` folder (its config and hooks run on the developer's next `git`), and the
+/// secrets beside the program, its settings (`.env`, `.env.*`) and its `.quillo` (session key).
+/// Under `quillo test` only: a program's own `repos/x/.git/...` is its data under `quillo run`,
+/// and its `.env` its own to read (FEEDBACK107.md, Q-1581; branch feedback107-109).
+pub(crate) fn test_refused(it: &Interp, full: &Path) -> Option<&'static str> {
+    if !it.test_mode {
+        return None;
+    }
+    let names = |p: &Path| p.components().filter_map(|c| if let Component::Normal(n) = c { Some(fold_name(&n.to_string_lossy())) } else { None }).collect::<Vec<_>>();
+    let (given, real) = (names(full), names(&real_as_made(full)));
+    let any = |f: &dyn Fn(&str) -> bool| given.iter().chain(&real).any(|n| f(n));
+    if any(&|n| n == ".git") {
+        return Some("it is in a repository's .git folder, which `quillo test` never reads or writes");
+    }
+    // And what else the repository or the shell runs: CI's workflows, the submodules' list, direnv's
+    // `.envrc` (found in review).
+    if any(&|n| n == ".github") || [given.last(), real.last()].into_iter().flatten().any(|n| n == ".gitmodules" || n == ".envrc") {
+        return Some("it is the repository's own (.github, .gitmodules, .envrc), which `quillo test` never reads or writes");
+    }
+    if [given.last(), real.last()].into_iter().flatten().any(|n| n == ".env" || n.starts_with(".env.")) {
+        return Some("it is the program's settings (.env), which `quillo test` never reads or writes");
+    }
+    if any(&|n| n == ".quillo") {
+        return Some("it is in the program's .quillo folder, which holds its keys and built plugins, and which `quillo test` never reads or writes");
+    }
+    None
+}
+
 /// `own_file`, and for `deleting`, a folder judged for what it holds, as it would go with it.
 fn own_target(it: &Interp, full: &Path, upload: bool, deleting: bool) -> Option<&'static str> {
+    if let Some(why) = test_refused(it, full) {
+        return Some(why);
+    }
     let real = real_as_made(full);
     let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // The name as Windows takes it: `.env::$DATA` is `.env` (FEEDBACK55.md, Q-704; branch
@@ -4648,6 +4707,9 @@ fn read_file(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let Some(full) = local_path(it, &p) else {
         return Ok(Value::err(Value::str(format!("read_file: path must stay inside the program's folder: {}{}", p, why_out(it, &p, "read")))));
     };
+    if let Some(why) = test_refused(it, &full) {
+        return Ok(Value::err(Value::str(format!("read_file: will not read {}: {}", p, why))));
+    }
     // The paths its file was confirmed for (FEEDBACK83.md, Q-1300; branch feedback82-85).
     if let Err(why) = crate::confirm::path_ok(it.cur_file.as_deref(), &it.base_dir, &p, false) {
         return Ok(Value::err(Value::str(format!("read_file: {}", why))));

@@ -191,7 +191,9 @@ pub fn builtin_effect(name: &str) -> Effects {
     let e = if name.starts_with("db.") || name == "idempotent" || name == "later.status" {
         "db"
     // A site's function is a request to it (FEEDBACK51.md, Q-640; branch feedback51-fixes).
-    } else if name.starts_with("http.") || name == "__service" || name == "__service_later" || name == "__site_call" {
+    // A push is an outbound POST to the endpoint a subscription names (FEEDBACK107.md, Q-1579;
+    // branch feedback107-109).
+    } else if name.starts_with("http.") || name == "__service" || name == "__service_later" || name == "__site_call" || name == "notification.send" {
         "http"
     } else {
         match name {

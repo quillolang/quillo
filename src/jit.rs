@@ -1583,6 +1583,20 @@ impl Gen<'_, '_> {
         self.ended = true;
     }
 
+    /// Gives up when a test is past its `--timeout` (`testing::TEST_STOPPED`): the interpreter
+    /// runs the call again, and its first step stops. One load a round of a loop (FEEDBACK107.md,
+    /// Q-1597, found in review; branch feedback107-109).
+    fn stopped(&mut self) {
+        // Only in `quillo test`'s machine code: elsewhere a round costs what it did.
+        if !crate::testing::RUNNING.load(Relaxed) {
+            return;
+        }
+        let ptr = self.module.target_config().pointer_type();
+        let at = self.b.ins().iconst(ptr, &crate::testing::TEST_STOPPED as *const std::sync::atomic::AtomicBool as i64);
+        let now = self.b.ins().load(types::I8, MemFlagsData::trusted(), at, 0);
+        self.check(now);
+    }
+
     /// Gives up when `cond` holds.
     fn check(&mut self, cond: V) {
         let go = self.b.create_block();
@@ -1929,6 +1943,7 @@ impl Gen<'_, '_> {
                 let more = self.b.ins().icmp(IntCC::SignedLessThan, kv, end);
                 self.b.ins().brif(more, step, &[], exit, &[]);
                 self.b.switch_to_block(step);
+                self.stopped();
                 self.sc.stack.push(Vec::new());
                 if let Pattern::Bind(n) = pat {
                     // Each step's own variable, from the count.
@@ -1952,6 +1967,7 @@ impl Gen<'_, '_> {
                 let (head, step, exit) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
+                self.stopped();
                 let cv = self.value(c, ret)?;
                 self.b.ins().brif(cv, step, &[], exit, &[]);
                 self.b.switch_to_block(step);

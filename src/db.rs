@@ -1081,6 +1081,10 @@ fn sqlite_released<T>(it: &mut Interp, m: &Mutex<Connection>, mut f: impl FnMut(
     sqlite_again(it, m, f, r, busy)
 }
 
+/// Running under `quillo test`: SQLite attaches no file, `:memory:` alone (`authorize`;
+/// FEEDBACK107.md, Q-1580; branch feedback107-109).
+pub static TESTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 thread_local! {
     static SQLITE_EXEC_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static SQLITE_BASE: std::cell::RefCell<Option<Arc<Path>>> = const { std::cell::RefCell::new(None) };
@@ -1130,6 +1134,13 @@ impl Drop for SqliteRunGuard {
 }
 
 unsafe extern "C" fn sqlite_progress(_: *mut std::ffi::c_void) -> std::ffi::c_int {
+    // A test past its `--timeout`: its SQL stops too, a recursive query's with it, whether a
+    // compute limit is set or not (FEEDBACK107.md, Q-1597; branch feedback107-109). Asked every
+    // 10,000 of SQLite's steps.
+    if crate::testing::TEST_STOPPED.load(std::sync::atomic::Ordering::Relaxed) {
+        DB_PROGRESS_HIT.with(|h| h.set(true));
+        return 1;
+    }
     let Some(until) = DB_PROGRESS_UNTIL.with(|u| u.get()) else {
         return 0;
     };
@@ -3269,6 +3280,20 @@ unsafe extern "C" fn authorize(_: *mut std::ffi::c_void, action: std::ffi::c_int
     }
     // A name worked out in the SQL (`attach ? as x`) is given as none: under `quillo.confirmed` it is refused.
     let name = text(a1).map(|n| n.to_string_lossy().into_owned());
+    // In `quillo test`, only `:memory:` (or a temporary database, no name): `db.open` of the
+    // program's file goes to memory, and `attach 'app.db'` or `vacuum into 'copy.db'` reached the
+    // developer's real data (FEEDBACK107.md, Q-1580; branch feedback107-109).
+    if TESTING.load(std::sync::atomic::Ordering::Relaxed) && !matches!(name.as_deref(), Some("" | ":memory:")) {
+        STATEMENTS_OF.with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut() {
+                s.refused = Some(format!(
+                    "{}: a test attaches no database file, nor copies one with `vacuum into`: `quillo test` keeps the program's databases out of reach (attach ':memory:' instead)",
+                    name.as_deref().map_or_else(|| "a database the SQL names by an expression".to_string(), |n| crate::confirm::escaped(n).into_owned())
+                ));
+            }
+        });
+        return ffi::SQLITE_DENY;
+    }
     if crate::confirm::held() {
         let judged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             STATEMENTS_OF.with(|s| match s.try_borrow() {
@@ -4914,9 +4939,9 @@ fn tenants(it: &mut Interp, _: Vec<Value>, line: u32) -> R {
 /// tenant (a `{tenant}` template, or a function), or one opened now.
 /// `open_backend`, held first to what the code `held` (`confirm::held_id`) was confirmed for.
 fn open_held(it: &mut Interp, target: &str, held: u32) -> Result<Arc<Backend>, String> {
-    if !it.test_mode {
-        crate::confirm::db_ok(held, &it.base_dir, target)?;
-    }
+    // In `quillo test` too, though the file opened there is `:memory:`: a test can do only what
+    // the program could under `quillo run` (FEEDBACK107.md, Q-1577; branch feedback107-109).
+    crate::confirm::db_ok(held, &it.base_dir, target)?;
     open_backend(it, target)
 }
 

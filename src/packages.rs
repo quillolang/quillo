@@ -760,6 +760,12 @@ pub fn use_qwep(
 ) -> Result<(), Ctrl> {
     let base_dir = it.base_dir.to_path_buf();
     let fname = qwep.display().to_string();
+    // A paid package asks its catalog, `quillo.lock`'s URL and its vendor's lease over the
+    // network: not from a test unless allowed (FEEDBACK107.md, Q-1597; branch feedback107-109).
+    if it.test_mode && !crate::testing::allows(crate::testing::ALLOW_PACKAGES) {
+        let shown = qwep.file_name().map_or_else(|| fname.clone(), |n| n.to_string_lossy().into_owned());
+        return Err(Ctrl::Error(Box::new(QuilloError::new(format!("`{}` is a paid package, which asks its vendor over the network: `quillo test` loads one only with `--allow packages`", shown), line).in_file(&fname))));
+    }
     enum UnlockedKind {
         Ast { stmts: std::sync::Arc<Vec<crate::ast::Stmt>>, symbols: Vec<String> },
         RustSource(String),

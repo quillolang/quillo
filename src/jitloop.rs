@@ -1140,6 +1140,21 @@ fn compile(node: &Expr, shape: &Shape, kinds: &[Kind], iter_item: Option<T>) -> 
 }
 
 impl Gen<'_> {
+    /// A test past its `--timeout` (`testing::TEST_STOPPED`): the round given back as it began,
+    /// for the interpreter, whose next step stops. One load a round (FEEDBACK107.md, Q-1597, found
+    /// in review; branch feedback107-109).
+    fn stopped(&mut self) {
+        // Only in `quillo test`'s machine code: elsewhere a round costs what it did.
+        if !crate::testing::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let at = self.b.ins().iconst(self.ptr, &crate::testing::TEST_STOPPED as *const std::sync::atomic::AtomicBool as i64);
+        let now = self.b.ins().load(types::I8, MemFlagsData::trusted(), at, 0);
+        let go = self.b.create_block();
+        self.b.ins().brif(now, self.bail, &[], go, &[]);
+        self.b.switch_to_block(go);
+    }
+
     fn function(&mut self, node: &Expr, shape: &Shape, kinds: &[Kind], iter_item: Option<T>) -> Option<()> {
         let entry = self.b.create_block();
         self.b.append_block_params_for_function_params(entry);
@@ -1234,6 +1249,7 @@ impl Gen<'_> {
                 let cur_k = self.b.ins().iadd(at_v, jv);
                 self.b.def_var(k, cur_k);
                 snapshot(self);
+                self.stopped();
                 self.written = false;
                 let off = self.b.ins().ishl_imm_u(jv, 3);
                 let eaddr = self.b.ins().iadd(chunk_ptr, off);
@@ -1267,6 +1283,7 @@ impl Gen<'_> {
                 self.b.ins().brif(more, body, &[], done, &[]);
                 self.b.switch_to_block(body);
                 snapshot(self);
+                self.stopped();
                 self.written = false;
                 self.sc.push(Vec::new());
                 if let Pattern::Bind(n) = pat {
@@ -1282,6 +1299,7 @@ impl Gen<'_> {
                 self.b.ins().jump(head, &[]);
                 self.b.switch_to_block(head);
                 snapshot(self);
+                self.stopped();
                 self.written = false;
                 let (cv, t) = self.value(c)?;
                 if t != T::B {

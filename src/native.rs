@@ -1635,6 +1635,11 @@ static BUILDING: Mutex<()> = Mutex::new(());
 /// runs on the server (FEEDBACK41.md, Q-477; branch feedback40-43).
 pub static NO_BUILD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `quillo test` without `--build`: no Rust plugin is built or loaded, a library a repository
+/// brought in its `.quillo/native` neither (FEEDBACK107.md, Q-1576, found in review; branch
+/// feedback107-109).
+pub static NONE_IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn no_build() -> bool {
     NO_BUILD.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -3886,6 +3891,12 @@ fn record_put(record: &Path, key: &str, hash: &str) {
 /// from elsewhere wins (src/modules.rs; FEEDBACK55.md, Q-816).
 pub fn use_file(it: &mut Interp, qwer: &Path, only: Option<&[(String, String)]>, renames: Option<&HashMap<String, Option<String>>>, line: u32) -> Result<(), Ctrl> {
     let path = qwer.to_path_buf();
+    if it.test_mode && NONE_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Ctrl::Error(Box::new(crate::error::QuilloError::new(
+            format!("{} is a Rust plugin, which `quillo test` neither builds nor loads unless it is given `--build` (its code, and its crate's build, run natively): pass `--build`", qwer.display()),
+            line,
+        ))));
+    }
     // A plugin the policy names, at a version it names (FEEDBACK41.md, Q-478; branch feedback40-43).
     let here = plugin_check(qwer).map_err(|e| Ctrl::Error(Box::new(crate::error::QuilloError::new(e, line))))?;
     // Only the file confirmed, by its SHA-256, where the program has a `quillo.confirmed`

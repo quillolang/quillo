@@ -685,6 +685,30 @@ impl Stop {
     }
 }
 
+/// A test's deadline (`Interp::test_deadline`), ended as it drops: its watchdog stops waiting
+/// (FEEDBACK107.md, Q-1597; branch feedback107-109).
+pub struct TestDeadline {
+    done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    timed_out: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl TestDeadline {
+    /// Whether the test ran past its deadline, and was stopped.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for TestDeadline {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.done;
+        *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cv.notify_all();
+        crate::testing::TEST_STOPPED.store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::httpd::OVER_TIME.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// A source file's absolute path, as the parser records it on what it
 /// parses (see `FnDef::file`).
 /// Programs parsed, by file, with a hash of the text each was parsed from: a
@@ -3143,8 +3167,54 @@ impl Interp {
     pub fn new_for_test(base_dir: impl Into<PathBuf>) -> Self {
         let mut it = Self::new(base_dir);
         it.test_mode = true;
-        it.allowed = crate::ast::ALL_EFFECTS & !(crate::ast::effect_bit("http") | crate::ast::effect_bit("net")) & crate::policy::ceiling();
+        // `run_script`'s effects (`testing::effects`; FEEDBACK107.md, Q-1581; branch
+        // feedback107-109).
+        it.allowed = crate::testing::effects();
+        // Its SQLite attaches no file (`db::authorize`; FEEDBACK107.md, Q-1580; branch
+        // feedback107-109).
+        crate::db::TESTING.store(true, std::sync::atomic::Ordering::Relaxed);
         it
+    }
+
+    /// A deadline for the test, from now: past it, the test stops at its next step, in any handle
+    /// on the program (a local service's too), its `sleep`, its SQL and its loops in machine code
+    /// with it (`testing::TEST_STOPPED`), and `timed_out` says so. Past it by `grace` more, a test
+    /// that has still not stopped (a builtin that waits on nothing it can be woken from) ends the
+    /// whole run with `said` (FEEDBACK107.md, Q-1597; branch feedback107-109).
+    pub fn test_deadline(limit: std::time::Duration, grace: std::time::Duration, said: String) -> TestDeadline {
+        let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (d, t) = (done.clone(), timed_out.clone());
+        std::thread::spawn(move || {
+            let (lock, cv) = &*d;
+            let mut over = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let until = std::time::Instant::now() + limit;
+            while !*over {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                over = cv.wait_timeout(over, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            }
+            if *over {
+                return;
+            }
+            t.store(true, std::sync::atomic::Ordering::SeqCst);
+            crate::testing::TEST_STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+            crate::httpd::OVER_TIME.store(true, std::sync::atomic::Ordering::SeqCst);
+            let until = std::time::Instant::now() + grace;
+            while !*over {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    use std::io::Write;
+                    let _ = std::io::stdout().lock().write_all(said.as_bytes());
+                    let _ = std::io::stdout().lock().flush();
+                    std::process::exit(1);
+                }
+                over = cv.wait_timeout(over, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            }
+        });
+        TestDeadline { done, timed_out }
     }
 
     /// Runs a single `test fn` closure inside this interpreter, failing if it hits a runtime error,
@@ -3359,7 +3429,10 @@ impl Interp {
             cur_file: None,
             caller_file: None,
             fuel: u64::MAX,
-            allowed: crate::policy::ceiling(),
+            // A test's handle, a local service's a test calls among them, keeps a test's effects:
+            // it had the policy's all, and a service's server fn wrote and fetched with no
+            // `--allow` (FEEDBACK107.md, Q-1581, found in review; branch feedback107-109).
+            allowed: if self.test_mode { crate::testing::effects() } else { crate::policy::ceiling() },
             script: None,
             script_runs: Vec::new(),
             in_helper: false,
@@ -7578,6 +7651,23 @@ impl Interp {
         // refused cleanly inside `service::remote_hop` (FEEDBACK106, Q-1574).
         if self.test_mode && self.restrictor.is_none() && matches!(name, "__service" | "__service_later") {
             need &= !crate::ast::effect_bit("http");
+        }
+        // In `quillo test`, `fs` reads the program's files; a write needs `--allow fs`
+        // (FEEDBACK107.md, Q-1581; branch feedback107-109).
+        if self.test_mode && crate::builtins::test_write(name) && !crate::testing::allows(crate::testing::ALLOW_FS) {
+            return fail(line, format!("`{}` writes files, which tests do not by default: pass `--allow fs` to `quillo test`", name));
+        }
+        // A Rust plugin's `fs` or `env` is all of it, not `read_file`'s alone: given in a test only
+        // by `--allow` (FEEDBACK107.md, Q-1576, found in review; branch feedback107-109).
+        if self.test_mode && need != ALL_EFFECTS && name.starts_with("native:") {
+            let over = [("fs", crate::testing::ALLOW_FS), ("env", crate::testing::ALLOW_ENV)]
+                .into_iter()
+                .filter(|(e, a)| need & crate::ast::effect_bit(e) != 0 && !crate::testing::allows(*a))
+                .map(|(e, _)| e)
+                .collect::<Vec<_>>();
+            if !over.is_empty() {
+                return fail(line, format!("`{}` (a Rust plugin) needs the {} effect, which tests give it only with `--allow {}`", crate::native::display_name(name), over.join(", "), over.join(",")));
+            }
         }
         // An answer saved to a file writes one (FEEDBACK85.md, Q-1342; branch feedback82-85).
         if name.starts_with("http.") && crate::fetch::saves(name, args) {
