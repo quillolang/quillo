@@ -695,7 +695,8 @@ pub struct TestDeadline {
 impl TestDeadline {
     /// Whether the test ran past its deadline, and was stopped.
     pub fn timed_out(&self) -> bool {
-        self.timed_out.load(std::sync::atomic::Ordering::SeqCst)
+        // And stopped by it: a test that returned as the watchdog fired is its own result.
+        self.timed_out.load(std::sync::atomic::Ordering::SeqCst) && crate::testing::STOP_SEEN.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -705,6 +706,7 @@ impl Drop for TestDeadline {
         *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         cv.notify_all();
         crate::testing::TEST_STOPPED.store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::testing::STOP_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
         crate::httpd::OVER_TIME.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }

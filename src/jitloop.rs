@@ -1063,9 +1063,14 @@ unsafe extern "C" fn arith_failed(op: u64, ta: u64, a: u64, tb: u64, b: u64, lin
     failed(cx, e);
 }
 
-/// An error of the interpreter's own words: an int's overflow (0), a step of 0 (1).
+/// An error of the interpreter's own words: an int's overflow (0), a step of 0 (1), a test past
+/// its `--timeout` (2, `Gen::stopped_inside`).
 unsafe extern "C" fn plain_failed(what: u64, line: u64, cx: *mut Cx) {
-    let msg = if what == 0 { "integer overflow" } else { "`range`: a step of 0 never gets anywhere" };
+    let msg = match what {
+        0 => "integer overflow".to_string(),
+        1 => "`range`: a step of 0 never gets anywhere".to_string(),
+        _ => crate::httpd::over_compute(),
+    };
     failed(cx, Ctrl::Error(Box::new(crate::error::QuilloError::new(msg, line as u32))));
 }
 
@@ -1149,10 +1154,27 @@ impl Gen<'_> {
             return;
         }
         let at = self.b.ins().iconst(self.ptr, &crate::testing::TEST_STOPPED as *const std::sync::atomic::AtomicBool as i64);
-        let now = self.b.ins().load(types::I8, MemFlagsData::trusted(), at, 0);
+        // An atomic load, which Cranelift never folds into an earlier one: a plain load in a loop was
+        // taken for the one at the function's entry, and never saw the flag set.
+        let now = self.b.ins().atomic_load(types::I8, MemFlagsData::trusted(), at);
         let go = self.b.create_block();
         self.b.ins().brif(now, self.bail, &[], go, &[]);
         self.b.switch_to_block(go);
+    }
+
+    /// `stopped`, in a loop inside the round: no round to give back there (the round may have
+    /// written its lists), so the loop fails with the stop, its variables as they are, as the
+    /// interpreter's would at that step (FEEDBACK107.md, Q-1597, found in the second review;
+    /// branch feedback107-109).
+    fn stopped_inside(&mut self, line: u32) {
+        if !crate::testing::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let at = self.b.ins().iconst(self.ptr, &crate::testing::TEST_STOPPED as *const std::sync::atomic::AtomicBool as i64);
+        // An atomic load, which Cranelift never folds into an earlier one: a plain load in a loop was
+        // taken for the one at the function's entry, and never saw the flag set.
+        let now = self.b.ins().atomic_load(types::I8, MemFlagsData::trusted(), at);
+        self.plain_check(now, 2, line);
     }
 
     fn function(&mut self, node: &Expr, shape: &Shape, kinds: &[Kind], iter_item: Option<T>) -> Option<()> {
@@ -2153,6 +2175,7 @@ impl Gen<'_> {
                 let more = self.counting(kv, end, step);
                 self.b.ins().brif(more, step_blk, &[], exit, &[]);
                 self.b.switch_to_block(step_blk);
+                self.stopped_inside(*line);
                 self.sc.push(Vec::new());
                 if let Pattern::Bind(n) = pat {
                     let var = self.b.declare_var(types::I64);
@@ -2166,7 +2189,7 @@ impl Gen<'_> {
                 self.written = after;
                 Some(())
             }
-            Expr::While(c, body, _) => {
+            Expr::While(c, body, line) => {
                 let after = self.written || self.writes(body);
                 self.written = after;
                 let (head, step_blk, exit) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
@@ -2178,6 +2201,7 @@ impl Gen<'_> {
                 }
                 self.b.ins().brif(cv, step_blk, &[], exit, &[]);
                 self.b.switch_to_block(step_blk);
+                self.stopped_inside(*line);
                 self.sc.push(Vec::new());
                 self.stmt_expr(body)?;
                 self.sc.pop();

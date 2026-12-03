@@ -426,6 +426,38 @@ test fn writes() {
     }
 }
 
+mod q1581_tenant_and_migrations {
+    use super::*;
+
+    // FEEDBACK107 Q-1581 (second review): `new_tenant` makes no file in a test (a tenant's database
+    // is in memory there), not even in `.git/hooks`; a migration that is a link to `.env` is not
+    // run, and its secret is not quoted.
+    #[cfg(unix)]
+    #[test]
+    fn q1581_new_tenant_and_linked_migration() {
+        let d = folder(
+            "q1581t",
+            &[
+                (
+                    "main.qwe",
+                    "db.open((t) => \".git/hooks/\" + t)\ntest fn tenant() {\n    print(new_tenant(\"pre-commit\", () => null))\n}\ntest fn mig() {\n    db.open(\"app.db\")\n    print(db.migrate(\"mig\"))\n}\n",
+                ),
+                (".env", "SECRET=hunter2\n"),
+            ],
+        );
+        std::fs::create_dir_all(d.join("mig")).unwrap();
+        std::os::unix::fs::symlink("../.env", d.join("mig/001_a.sql")).unwrap();
+        check_ok(&d, "main.qwe");
+        let r = quillo(&d, &["test", "."]);
+        assert_eq!(r.code, Some(1), "{}{}", r.out, r.err);
+        assert!(r.out.contains("  | null\nok   main.qwe :: tenant"), "stdout:\n{}", r.out);
+        assert!(!d.join(".git").exists(), "new_tenant made a file");
+        assert!(r.out.contains("db.migrate: mig/001_a.sql: will not run it: it is the program's settings (.env), which `quillo test` never reads or writes"), "stdout:\n{}", r.out);
+        assert!(!r.out.contains("hunter2") && !r.err.contains("hunter2"), "{}{}", r.out, r.err);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 mod q1592_output {
     use super::*;
 
@@ -600,6 +632,28 @@ test fn quick() {
         assert_eq!(r.code, Some(1), "{}{}", r.out, r.err);
         assert!(r.out.contains("FAIL main.qwe :: forever\n     timed out after 1s (`--timeout` sets the limit)\nFAIL main.qwe :: forever_fn\n     timed out after 1s (`--timeout` sets the limit)\n"), "stdout:\n{}", r.out);
         assert!(!r.out.contains("did not stop"), "stdout:\n{}", r.out);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // FEEDBACK107 Q-1597 (second review): a recursion with no loop in machine code (fib(48)) and
+    // an inner loop of a loop in machine code stop at the deadline; the run goes on to the next test
+    // (no "did not stop" ending the run).
+    #[test]
+    fn q1597_jit_recursion_and_inner_loops_stop() {
+        let d = folder(
+            "q1597r",
+            &[(
+                "main.qwe",
+                "fn fib(n: int) -> int {\n    if n < 2 {\n        return n\n    }\n    return fib(n - 1) + fib(n - 2)\n}\ntest fn deep_fib() {\n    print(fib(48))\n}\ntest fn nested() {\n    let i = 0\n    while true {\n        let j = 0\n        while j < 10 || i > 400 {\n            j = (j + 1) % 1000\n        }\n        i = i + 1\n    }\n}\ntest fn after() {\n    assert_eq(1, 1)\n}\n",
+            )],
+        );
+        let r = quillo_in(&d, &["test", ".", "--timeout", "1s"], &[], Duration::from_secs(300));
+        assert_eq!(r.code, Some(1), "{}{}", r.out, r.err);
+        assert!(
+            r.out.contains("FAIL main.qwe :: deep_fib\n     timed out after 1s (`--timeout` sets the limit)\nFAIL main.qwe :: nested\n     timed out after 1s (`--timeout` sets the limit)\nok   main.qwe :: after\n\ntest result: FAILED. 1 passed; 2 failed"),
+            "stdout:\n{}",
+            r.out
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

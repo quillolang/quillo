@@ -1522,7 +1522,7 @@ fn sleep(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let test = it.test_mode;
     let slice = std::time::Duration::from_millis(if stop.is_some() || test { 20 } else { 50 });
     let why = move || {
-        if test && crate::testing::TEST_STOPPED.load(std::sync::atomic::Ordering::Relaxed) {
+        if test && crate::testing::stopped() {
             return Some(crate::testing::STOPPED);
         }
         if (in_job || streaming) && crate::httpd::stopping() {
@@ -3580,6 +3580,12 @@ pub(crate) fn test_refused(it: &Interp, full: &Path) -> Option<&'static str> {
     if !it.test_mode {
         return None;
     }
+    test_refused_path(full)
+}
+
+/// `test_refused` of `full`, in a test (the caller knows it is one): a migration's file too
+/// (`db::migration_judge`).
+pub(crate) fn test_refused_path(full: &Path) -> Option<&'static str> {
     let names = |p: &Path| p.components().filter_map(|c| if let Component::Normal(n) = c { Some(fold_name(&n.to_string_lossy())) } else { None }).collect::<Vec<_>>();
     let (given, real) = (names(full), names(&real_as_made(full)));
     let any = |f: &dyn Fn(&str) -> bool| given.iter().chain(&real).any(|n| f(n));

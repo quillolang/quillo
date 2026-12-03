@@ -25,8 +25,8 @@ options:
                      (`env`) or load paid packages (`packages`); comma-separated
   --timeout TIME     stop a test that runs longer (`500ms`, `30s`, `2m`; `0` for
                      no limit); default 60s
-  --build            build the program's Rust plugins (`.qwer`) if they are not
-                     built; without it a test loads only plugins built already
+  --build            build and load the program's Rust plugins (`.qwer`);
+                     without it a test neither builds nor loads any
   -h, --help         show this help";
 
 /// What `--allow` lets tests do beyond the sandbox (FEEDBACK107.md, Q-1581 and Q-1597; branch
@@ -54,6 +54,20 @@ const SAID: &str = "     ";
 /// and its loops in machine code (`jit`, `jitloop`, at each round) (FEEDBACK107.md, Q-1597;
 /// branch feedback107-109).
 pub static TEST_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The test met its deadline's stop (`stopped`): one that returned before it did is reported by
+/// its own result, though the watchdog fired as it returned (found in the second review).
+pub static STOP_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the test is past its deadline, noting that it met the stop.
+#[inline]
+pub fn stopped() -> bool {
+    let now = TEST_STOPPED.load(std::sync::atomic::Ordering::SeqCst);
+    if now {
+        STOP_SEEN.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    now
+}
+
 /// This process is `quillo test`'s: machine code made in it looks at `TEST_STOPPED` each round of
 /// a loop (`jit`, `jitloop`); made in any other process, it never does, and costs nothing more.
 pub static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -560,7 +574,8 @@ pub fn run(args: &[String]) -> i32 {
             continue;
         };
         let r = interp.run_test_case(&closure);
-        // Past its deadline, whatever it ended with: the stop is the failure (Q-1597).
+        // Stopped at its deadline, whatever it ended with: the stop is the failure; one that returned
+        // as the watchdog fired, unstopped, is its own result (Q-1597).
         let r = if timed_out(&deadline) { Err(over(timeout.unwrap_or_default())) } else { r };
         drop(deadline);
         match r {

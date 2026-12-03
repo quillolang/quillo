@@ -1137,7 +1137,7 @@ unsafe extern "C" fn sqlite_progress(_: *mut std::ffi::c_void) -> std::ffi::c_in
     // A test past its `--timeout`: its SQL stops too, a recursive query's with it, whether a
     // compute limit is set or not (FEEDBACK107.md, Q-1597; branch feedback107-109). Asked every
     // 10,000 of SQLite's steps.
-    if crate::testing::TEST_STOPPED.load(std::sync::atomic::Ordering::Relaxed) {
+    if crate::testing::TEST_STOPPED.load(std::sync::atomic::Ordering::Relaxed) && crate::testing::stopped() {
         DB_PROGRESS_HIT.with(|h| h.set(true));
         return 1;
     }
@@ -4253,7 +4253,10 @@ pub(crate) fn claim_tenant(it: &mut Interp, name: &str, line: u32) -> Result<boo
         #[cfg(not(feature = "mysql"))]
         let r = Err("this Quillo was built without MySQL (cargo build --features mysql)".to_string());
         r
-    } else if target == ":memory:" {
+    // In `quillo test`, a tenant's database is in memory, as every database is there: no file is
+    // made for it (`.git/hooks/pre-commit` was, by `db.open((t) => ".git/hooks/" + t)`)
+    // (FEEDBACK107.md, Q-1581, found in the second review; branch feedback107-109).
+    } else if target == ":memory:" || it.test_mode {
         Ok(true)
     } else {
         let full = if Path::new(&target).is_absolute() { Path::new(&target).to_path_buf() } else { it.base_dir.join(&target) };
@@ -5419,6 +5422,14 @@ fn migration_prefix(file: Option<&str>, base: &Path, dir: &Path) -> String {
 /// feedback82-85).
 fn migration_judge(code: (Option<Arc<str>>, Arc<Path>), d: crate::sql::Dialect, folder: String) -> impl Fn(&Path, &Path, &str) -> Result<(), String> + Sync + Send {
     move |listed: &Path, real: &Path, text: &str| {
+        // In `quillo test`, no migration is a link to `.env` (or `.git`, `.quillo`): its text was
+        // quoted in the syntax error (FEEDBACK107.md, Q-1581, found in the second review; branch
+        // feedback107-109).
+        if crate::testing::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(why) = crate::builtins::test_refused_path(listed).or_else(|| crate::builtins::test_refused_path(real)) {
+                return Err(format!("{}{}: will not run it: {}", folder, listed.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()), why));
+            }
+        }
         if !crate::confirm::held() {
             return Ok(());
         }

@@ -1550,6 +1550,10 @@ impl Gen<'_, '_> {
         let go = self.b.create_block();
         self.b.ins().brif(over, self.bail_depth, &[], go, &[]);
         self.b.switch_to_block(go);
+        // And at each call, in `quillo test`'s machine code: a recursion with no loop (`fib(48)`)
+        // stops at the deadline too (FEEDBACK107.md, Q-1597, found in the second review; branch
+        // feedback107-109).
+        self.stopped();
         let mut ret = None;
         let v = self.value(&def.body, &mut ret)?;
         if !self.ended {
@@ -1593,7 +1597,9 @@ impl Gen<'_, '_> {
         }
         let ptr = self.module.target_config().pointer_type();
         let at = self.b.ins().iconst(ptr, &crate::testing::TEST_STOPPED as *const std::sync::atomic::AtomicBool as i64);
-        let now = self.b.ins().load(types::I8, MemFlagsData::trusted(), at, 0);
+        // An atomic load, which Cranelift never folds into an earlier one: a plain load in a loop was
+        // taken for the one at the function's entry, and never saw the flag set.
+        let now = self.b.ins().atomic_load(types::I8, MemFlagsData::trusted(), at);
         self.check(now);
     }
 
