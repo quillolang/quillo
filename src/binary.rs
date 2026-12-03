@@ -2396,6 +2396,10 @@ pub fn maybe_run_embedded(args: &mut Vec<String>) -> Result<Option<i32>, String>
         args.remove(1);
         let data_dir = child_marker_ok(&meta, &marker, args)?;
         let _ = VERIFIED.set((data_dir, meta.archive_sha256.clone()));
+        // What the payload holds, by its hash: a `.quillo/client` this binary carries is trusted
+        // as the payload's own, as no key of the machine that built it is here (FEEDBACK107.md,
+        // Q-1578; branch feedback107-109).
+        let _ = PACKED.set(meta.entries.iter().map(|e| (e.path.clone(), e.sha256.clone())).collect());
         return Ok(None);
     }
 
@@ -2473,6 +2477,17 @@ pub fn maybe_run_embedded(args: &mut Vec<String>) -> Result<Option<i32>, String>
 /// The data folder and payload hash of a `quillo run` started by this binary's launcher, once
 /// its marker is checked: what `spawn_marker` issues markers from.
 static VERIFIED: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
+
+/// The SHA-256 of each file the verified payload holds, by its path in the data folder.
+static PACKED: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+
+/// The SHA-256 the payload of this embedded program holds for `rel` (a path in its data folder,
+/// with `/`), and that data folder: None unless this process is a verified embedded `quillo run`
+/// (FEEDBACK107.md, Q-1578; branch feedback107-109).
+pub(crate) fn packed_sha256(rel: &str) -> Option<(&'static Path, &'static str)> {
+    let (data_dir, _) = VERIFIED.get()?;
+    PACKED.get()?.get(rel).map(|h| (data_dir.as_path(), h.as_str()))
+}
 
 /// A new one-time marker for a `quillo run` of this payload in `data_dir`, and its token file.
 fn issue_marker(data_dir: &Path, archive_sha256: &str) -> Result<(String, PathBuf), String> {

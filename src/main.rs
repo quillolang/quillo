@@ -854,7 +854,12 @@ fn build_cmd(args: &[String]) -> i32 {
             let mut interp = Interp::new(dir);
             if let Err(e) = interp.load_file(main) {
                 if !binary && max_js.is_none() && !libs.is_empty() {
-                    let _ = std::fs::remove_dir_all(dir.join(".quillo").join("client"));
+                    // Not through a link `.quillo` or `.quillo/client` is (FEEDBACK107.md, Q-1583;
+                    // branch feedback107-109).
+                    if let Err(why) = quillo::client_cache::remove_cache(dir) {
+                        eprintln!("quillo: {}", why);
+                        return 1;
+                    }
                     eprintln!("quillo: skipping .quillo/client cache: {:#}", e);
                     return 0;
                 }

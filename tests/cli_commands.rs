@@ -532,8 +532,14 @@ fn an_empty_lc_all_leaves_the_locale_to_lang() {
 #[test]
 fn build_writes_client_cache_enforces_max_js_and_serves_cached() {
     use std::io::Read;
-    let quillo_prod = |dir: &Path, args: &[&str]| {
+    // The user's cache folder, which holds the cache's key, outside the program's folder (HOME is
+    // the program's here): a key inside it is no key (FEEDBACK107.md, Q-1578's review; branch
+    // feedback107-109).
+    let keys = std::env::temp_dir().join(format!("quillo-client-cache-keys-{}", std::process::id()));
+    let keys_env = keys.clone();
+    let quillo_prod = move |dir: &Path, args: &[&str]| {
         command(dir, args)
+            .env("XDG_CACHE_HOME", &keys_env)
             .env_remove("QUILLO_RUNTIME_COVERAGE")
             .output()
             .expect("run quillo")
@@ -568,6 +574,7 @@ fn build_writes_client_cache_enforces_max_js_and_serves_cached() {
         l.local_addr().unwrap().port()
     };
     let mut srv = command(&dir, &["run", "app.qwe", "--no-build", "--port", &port.to_string()])
+        .env("XDG_CACHE_HOME", &keys)
         .env_remove("QUILLO_RUNTIME_COVERAGE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -611,6 +618,7 @@ fn build_writes_client_cache_enforces_max_js_and_serves_cached() {
         l.local_addr().unwrap().port()
     };
     let mut srv2 = command(&dir, &["run", "app.qwe", "--no-build", "--port", &port2.to_string()])
+        .env("XDG_CACHE_HOME", &keys)
         .env_remove("QUILLO_RUNTIME_COVERAGE")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -628,4 +636,5 @@ fn build_writes_client_cache_enforces_max_js_and_serves_cached() {
     let _ = srv2.kill();
     let _ = srv2.wait();
     assert!(ok2);
+    let _ = std::fs::remove_dir_all(&keys);
 }

@@ -8,13 +8,15 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-const MANIFEST_VERSION: u32 = 1;
+// 2: the manifest holds each file's SHA-256 and the `PUBLIC_...` values written, and is signed
+// with this user's key (`manifest.mac`; FEEDBACK107.md, Q-1578, Q-1584; branch feedback107-109).
+const MANIFEST_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct ClientManifest {
@@ -30,6 +32,12 @@ struct ClientManifest {
     chunks: HashMap<String, String>,
     bundles: Vec<CachedBundle>,
     all_states: Vec<String>,
+    /// Each file written, by its path in `.quillo/client`, and the SHA-256 of what it holds.
+    #[serde(default)]
+    files: BTreeMap<String, String>,
+    /// Each `PUBLIC_...` variable the bundles hold, and the SHA-256 of its value (None: unset).
+    #[serde(default)]
+    public_env: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -122,10 +130,15 @@ fn format_route_path(segs: &[crate::ast::Seg]) -> String {
 
 /// Computes the deterministic cache key from Quillo version, runtime SHA-256, `--base`,
 /// and every loaded source file's relative path + content SHA-256.
+/// The files of the programs it mounts or calls as services, and those reached through a link,
+/// count too, each once by where it is (FEEDBACK107.md, Q-1584; branch feedback107-109).
 pub fn source_hash(it: &Interp) -> String {
     let canon_base = std::fs::canonicalize(it.src_dir()).unwrap_or_else(|_| it.src_dir().to_path_buf());
-    let mut entries: Vec<(String, String)> = it
-        .loaded
+    let mut files: Vec<PathBuf> = it.loaded.iter().cloned().collect();
+    files.extend(it.watched.iter().chain(it.via_links.iter()).map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
+    files.sort();
+    files.dedup();
+    let mut entries: Vec<(String, String)> = files
         .iter()
         .map(|p| {
             let rel = p
@@ -160,23 +173,281 @@ pub fn cache_dir(it: &Interp) -> PathBuf {
     it.src_dir().join(".quillo/client")
 }
 
+/// Where `p` (`.quillo`, or `.quillo/client` in `within`) is, as the system names it, if it is
+/// there: a folder, or a link to a folder inside the program's folder `program` (Q-1340's
+/// `.quillo -> qstore`), not that folder or one above it, nor one that holds `within`. Asked of
+/// the link's end, never followed out: with `.quillo -> ../victim`, `quillo build` deleted
+/// `../victim/client` and wrote there (FEEDBACK107.md, Q-1583; branch feedback107-109).
+/// `shown`: its name as the program's (for what is said).
+fn own_place(p: &Path, shown: &Path, program: &Path, within: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let m = match std::fs::symlink_metadata(p) {
+        Err(_) => return Ok(None),
+        Ok(m) => m,
+    };
+    if !m.file_type().is_symlink() {
+        if !m.is_dir() {
+            return Err(format!("{} is not a folder", shown.display()));
+        }
+        return std::fs::canonicalize(p).map(Some).map_err(|e| format!("cannot read {}: {}", shown.display(), e));
+    }
+    let outside = || {
+        format!(
+            "{} is a symbolic link that leads out of the program's folder: Quillo writes and reads its client cache only in a folder of the program's own",
+            shown.display()
+        )
+    };
+    let to = std::fs::canonicalize(p).map_err(|_| outside())?;
+    let inside = to != program && crate::statics::holds(program, &to) && !crate::statics::holds(&to, program);
+    if !inside || within.is_some_and(|w| crate::statics::holds(&to, w)) || !to.is_dir() {
+        return Err(outside());
+    }
+    Ok(Some(to))
+}
+
+/// The real path of the cache folder `dir` (`<program>/.quillo/client`), there or where it is
+/// to be made, each part judged by `own_place` (FEEDBACK107.md, Q-1583; branch feedback107-109).
+fn cache_place(dir: &Path) -> Result<PathBuf, String> {
+    let q = dir.parent().unwrap_or(dir);
+    let program = q.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let program = std::fs::canonicalize(program).map_err(|e| format!("cannot read {}: {}", program.display(), e))?;
+    let Some(real_q) = own_place(q, q, &program, None)? else {
+        return Ok(program.join(".quillo").join("client"));
+    };
+    let c = real_q.join("client");
+    Ok(own_place(&c, dir, &program, Some(&real_q))?.unwrap_or(c))
+}
+
+/// Removes `<dir>/.quillo/client`, where `cache_place` says it is, what `quillo build` does when
+/// the program does not load (FEEDBACK107.md, Q-1583; branch feedback107-109).
+pub fn remove_cache(dir: &Path) -> Result<(), String> {
+    let c = cache_place(&dir.join(".quillo").join("client"))?;
+    match std::fs::remove_dir_all(&c) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("cannot remove {}: {}", c.display(), e)),
+        _ => Ok(()),
+    }
+}
+
+/// A new name beside `p`'s: `client.<what>-<pid>-<random>`.
+fn beside(p: &Path, what: &str) -> Result<PathBuf, String> {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b).map_err(|e| format!("no random bytes: {e}"))?;
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(p.with_file_name(format!("{}.{}-{}-{}", name, what, std::process::id(), crate::crypto::hex(&b))))
+}
+
+/// Removes what builds that stopped half way left beside the cache folder `dir`: any
+/// `client.old-*`, and a `client.new-*` of a process that is gone (FEEDBACK107.md, Q-1583's
+/// review; branch feedback107-109).
+fn clear_leftovers(dir: &Path) {
+    let (Some(q), Some(name)) = (dir.parent(), dir.file_name().map(|n| n.to_string_lossy().into_owned())) else { return };
+    let Ok(rd) = std::fs::read_dir(q) else { return };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = n.strip_prefix(&name) else { continue };
+        let gone = if rest.starts_with(".old-") {
+            true
+        } else if let Some(r) = rest.strip_prefix(".new-") {
+            #[cfg(unix)]
+            {
+                r.split('-').next().and_then(|p| p.parse::<i32>().ok()).is_some_and(|pid| {
+                    // SAFETY: kill with signal 0 only asks whether the process is there.
+                    pid > 0 && unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                })
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = r;
+                false
+            }
+        } else {
+            false
+        };
+        if gone && e.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// The cache as it is written: a new folder beside `.quillo/client`, each file made new in it
+/// (no link followed) and its SHA-256 noted; removed unless `finish` puts it in place
+/// (FEEDBACK107.md, Q-1583; branch feedback107-109).
+struct Writer {
+    tmp: PathBuf,
+    files: BTreeMap<String, String>,
+    done: bool,
+}
+
+impl Writer {
+    /// `dir` as `cache_place` gives it.
+    fn new(dir: &Path) -> Result<Writer, String> {
+        let q = dir.parent().unwrap_or(dir);
+        if std::fs::symlink_metadata(q).is_err() {
+            std::fs::create_dir(q).map_err(|e| format!("cannot create {}: {}", q.display(), e))?;
+        }
+        clear_leftovers(dir);
+        let tmp = beside(dir, "new")?;
+        std::fs::create_dir(&tmp).map_err(|e| format!("cannot create {}: {}", tmp.display(), e))?;
+        let w = Writer { tmp, files: BTreeMap::new(), done: false };
+        for sub in ["r", "d", "b", "c"] {
+            std::fs::create_dir(w.tmp.join(sub)).map_err(|e| format!("cannot create {}/{}: {}", w.tmp.display(), sub, e))?;
+        }
+        Ok(w)
+    }
+
+    fn put(&mut self, rel: &str, bytes: &[u8]) -> Result<(), String> {
+        let path = self.tmp.join(rel);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(bytes))
+            .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+        self.files.insert(rel.to_string(), sha256_hex(bytes));
+        Ok(())
+    }
+
+    /// Puts the new folder at `dir`, the one there before moved aside first and then removed.
+    fn finish(mut self, dir: &Path) -> Result<(), String> {
+        if std::fs::symlink_metadata(dir).is_ok_and(|m| !m.is_dir()) {
+            return Err(format!("{} is not a folder", dir.display()));
+        }
+        let old = if std::fs::symlink_metadata(dir).is_ok() {
+            let old = beside(dir, "old")?;
+            std::fs::rename(dir, &old).map_err(|e| format!("cannot move {} aside: {}", dir.display(), e))?;
+            Some(old)
+        } else {
+            None
+        };
+        std::fs::rename(&self.tmp, dir).map_err(|e| format!("cannot put the new client cache at {}: {}", dir.display(), e))?;
+        self.done = true;
+        if let Some(old) = old {
+            let _ = std::fs::remove_dir_all(old);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+}
+
+/// This user's key for the client cache, made once: 32 random bytes in the user's own cache
+/// folder (`$XDG_CACHE_HOME/quillo`, else `~/.cache/quillo`, on Windows else `%LOCALAPPDATA%\quillo`,
+/// as the environment says, never a
+/// `.env`), which a repository or an archive cannot bring. A `.quillo/client` signed with
+/// another key, or none, is not this user's build, and is not served (FEEDBACK107.md, Q-1578;
+/// branch feedback107-109). None where there is no such folder, or it or the key is a link,
+/// another user's, or others may write in it (the key: read it).
+/// Made only by `quillo build` (`make`); a run reads one there is. Not in the program's folder or
+/// one its file builtins reach (`--allow-path`), where an archive could bring it with a manifest
+/// signed under it, as the record of built libraries is not (FEEDBACK107.md, Q-1578's review).
+fn user_key(program: &Path, make: bool) -> Option<[u8; 32]> {
+    {
+        let real = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty() && !crate::dotenv::set_by_file(k)).map(PathBuf::from);
+        let dir = real("XDG_CACHE_HOME")
+            .map(|c| c.join("quillo"))
+            .or_else(|| real("HOME").map(|h| h.join(".cache").join("quillo")))
+            .or_else(|| if cfg!(windows) { real("LOCALAPPDATA").map(|h| h.join("quillo")) } else { None })?;
+        let dir = std::path::absolute(&dir).ok()?;
+        // Judged before anything is made there.
+        let canon = crate::builtins::real_as_made(&dir);
+        let mut reach = crate::builtins::allowed_paths();
+        reach.extend(std::fs::canonicalize(program).ok());
+        if reach.iter().filter(|r| r.parent().is_some()).any(|r| crate::statics::holds(r, &canon)) {
+            return None;
+        }
+        if make {
+            let mut made = std::fs::DirBuilder::new();
+            made.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+            made.create(&dir).ok()?;
+        }
+        if !private(&dir, 0o022) {
+            return None;
+        }
+        let file = dir.join("client-cache.key");
+        if make && std::fs::symlink_metadata(&file).is_err() {
+            let mut key = [0u8; 32];
+            getrandom::getrandom(&mut key).ok()?;
+            let tmp = beside(&file, "new").ok()?;
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+            let wrote = o.open(&tmp).and_then(|mut f| f.write_all(&key));
+            // Put in place only where none is: two first builds keep the one made first.
+            if wrote.is_ok() {
+                let _ = std::fs::hard_link(&tmp, &file);
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+        if !private(&file, 0o077) {
+            return None;
+        }
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut o.open(&file).ok()?, &mut bytes).ok()?;
+        bytes.try_into().ok()
+    }
+}
+
+/// Whether `p` is this user's, no link, with none of `mode`'s bits.
+fn private(p: &Path, mode: u32) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return false };
+    if m.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        m.uid() == unsafe { libc::geteuid() } && m.mode() & mode == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        true
+    }
+}
+
+/// The signature of a manifest's text under this user's key.
+fn manifest_mac(key: &[u8; 32], manifest: &[u8]) -> String {
+    let mut msg = b"quillo client cache\0".to_vec();
+    msg.extend_from_slice(manifest);
+    crate::crypto::hex(&crate::crypto::hmac_sha256(key, &msg))
+}
+
+/// The `PUBLIC_...` variables the program's bundles hold, each with the SHA-256 of its value
+/// now (FEEDBACK107.md, Q-1584; branch feedback107-109).
+fn public_env_now(names: impl Iterator<Item = String>) -> BTreeMap<String, Option<String>> {
+    names.map(|n| {
+        let v = std::env::var(&n).ok().map(|v| sha256_hex(v.as_bytes()));
+        (n, v)
+    }).collect()
+}
+
 /// Writes `.quillo/client/` for a loaded program, prints the per-route size table,
 /// and enforces `--max-js` if specified.
+/// Written in a new folder beside it and put in place whole, signed with this user's key
+/// (FEEDBACK107.md, Q-1578, Q-1583; branch feedback107-109).
 pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String> {
     let dir = cache_dir(it);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("cannot clean {}: {}", dir.display(), e))?;
-    }
-    for sub in ["r", "d", "b", "c"] {
-        std::fs::create_dir_all(dir.join(sub)).map_err(|e| format!("cannot create {}/{}: {}", dir.display(), sub, e))?;
-    }
+    let place = cache_place(&dir)?;
+    let mut out = Writer::new(&place)?;
 
     let whole_js = it.client_js();
     let rt_opt = it.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).runtime.clone();
     let all_states = client::all_states(it);
 
-    std::fs::write(dir.join("quillo.js"), whole_js.as_bytes())
-        .map_err(|e| format!("cannot write {}/quillo.js: {}", dir.display(), e))?;
+    out.put("quillo.js", whole_js.as_bytes())?;
 
     let mut cached_runtime = None;
     let mut cached_recovery = None;
@@ -188,15 +459,13 @@ pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String>
 
     if let Some(rt) = &rt_opt {
         let rt_rel = format!("r/{}.js", rt.hash);
-        std::fs::write(dir.join(&rt_rel), rt.js.as_bytes())
-            .map_err(|e| format!("cannot write {}/{}: {}", dir.display(), rt_rel, e))?;
+        out.put(&rt_rel, rt.js.as_bytes())?;
         rt_raw = rt.js.len();
         rt_str = Some(rt.js.clone());
         let mut cached_parts = Vec::with_capacity(rt.parts.len());
         for p in &rt.parts {
             let p_rel = format!("r/{}.js", p.hash);
-            std::fs::write(dir.join(&p_rel), p.js.as_bytes())
-                .map_err(|e| format!("cannot write {}/{}: {}", dir.display(), p_rel, e))?;
+            out.put(&p_rel, p.js.as_bytes())?;
             rt_part_strs.insert(p.hash.clone(), p.js.clone());
             let unit_indices: Vec<usize> = p.units.iter().enumerate().filter_map(|(i, &u)| u.then_some(i)).collect();
             cached_parts.push(CachedRuntimePart { hash: p.hash.clone(), file: p_rel, units: unit_indices });
@@ -210,14 +479,12 @@ pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String>
         });
         if let Some((rec_hash, rec_js)) = &rt.rec {
             let rec_rel = format!("r/{}.js", rec_hash);
-            std::fs::write(dir.join(&rec_rel), rec_js.as_bytes())
-                .map_err(|e| format!("cannot write {}/{}: {}", dir.display(), rec_rel, e))?;
+            out.put(&rec_rel, rec_js.as_bytes())?;
             cached_recovery = Some(CachedFile { hash: rec_hash.clone(), file: rec_rel });
         }
         if let Some((tools_hash, tools_js)) = &rt.tools {
             let tools_rel = format!("d/{}.js", tools_hash);
-            std::fs::write(dir.join(&tools_rel), tools_js.as_bytes())
-                .map_err(|e| format!("cannot write {}/{}: {}", dir.display(), tools_rel, e))?;
+            out.put(&tools_rel, tools_js.as_bytes())?;
             cached_devtools = Some(CachedFile { hash: tools_hash.clone(), file: tools_rel });
         }
     }
@@ -260,15 +527,13 @@ pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String>
             for (ch_hash, ch_js) in chunks {
                 if !chunks_map.contains_key(&ch_hash) {
                     let ch_rel = format!("c/{}.js", ch_hash);
-                    std::fs::write(dir.join(&ch_rel), ch_js.as_bytes())
-                        .map_err(|e| format!("cannot write {}/{}: {}", dir.display(), ch_rel, e))?;
+                    out.put(&ch_rel, ch_js.as_bytes())?;
                     chunks_map.insert(ch_hash, ch_rel);
                 }
             }
             let b_hash = hash_text(&bundle.js);
             let b_rel = format!("b/{}.js", b_hash);
-            std::fs::write(dir.join(&b_rel), bundle.js.as_bytes())
-                .map_err(|e| format!("cannot write {}/{}: {}", dir.display(), b_rel, e))?;
+            out.put(&b_rel, bundle.js.as_bytes())?;
             let part_refs: Vec<&str> = bundle
                 .rt_parts
                 .iter()
@@ -328,11 +593,20 @@ pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String>
         chunks: chunks_map.clone(),
         bundles: bundles_out,
         all_states: (*all_states).clone(),
+        files: out.files.clone(),
+        public_env: public_env_now(client::PUBLIC_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned()),
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("cannot encode manifest: {e}"))?;
-    std::fs::write(dir.join("manifest.json"), manifest_json)
-        .map_err(|e| format!("cannot write {}/manifest.json: {}", dir.display(), e))?;
+    out.put("manifest.json", manifest_json.as_bytes())?;
+    match user_key(it.src_dir(), true) {
+        Some(key) => out.put("manifest.mac", manifest_mac(&key, manifest_json.as_bytes()).as_bytes())?,
+        None => eprintln!(
+            "quillo: no key of this user's alone for the client cache (in $XDG_CACHE_HOME/quillo or ~/.cache/quillo); `quillo run` compiles the client at start instead of using {}",
+            dir.display()
+        ),
+    }
+    out.finish(&place)?;
 
     let whole_gz = gzip_size(&[whole_js.as_str()]);
     println!("client bundles in {}:", dir.display());
@@ -381,6 +655,11 @@ pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String>
 /// Attempts to load `.quillo/client/` into `it` if present and matching the current program.
 /// Returns `Ok(true)` if loaded, `Ok(false)` to fall back to in-memory compilation, or `Err`
 /// when `--no-build` is set and an existing `.quillo/client/` cache is stale or incomplete.
+/// Only a cache this user's `quillo build` wrote on this machine (signed with its key), or one
+/// the verified payload of this binary holds, is served; its files are named by their hashes,
+/// none by a path from the manifest, and each must hold what the manifest says. One brought by
+/// a repository or an archive is compiled again in memory, said once (FEEDBACK107.md, Q-1578;
+/// branch feedback107-109).
 pub fn try_load_cached(it: &mut Interp) -> Result<bool, QuilloError> {
     if client::DEV.load(Ordering::Relaxed)
         || client::covering()
@@ -388,10 +667,52 @@ pub fn try_load_cached(it: &mut Interp) -> Result<bool, QuilloError> {
     {
         return Ok(false);
     }
-    let dir = cache_dir(it);
-    if !dir.exists() {
+    let shown = cache_dir(it);
+    let quillo_dir = shown.parent().unwrap_or(&shown).to_path_buf();
+    if std::fs::symlink_metadata(&quillo_dir).is_err() || std::fs::symlink_metadata(&shown).is_err() {
         return Ok(false);
     }
+    let dir = match cache_place(&shown) {
+        Ok(d) => d,
+        Err(why) => {
+            not_served(&why);
+            return Ok(false);
+        }
+    };
+    try_load_as(it, &shown, &dir, root_owner())
+}
+
+/// The owner whose `.quillo/client` this process serves without its own key: root's, built as
+/// root and served by another user (a release built by `sudo quillo build`, run by a service's
+/// user), which a repository an ordinary user cloned cannot hold. None when this is root, and
+/// on Windows (FEEDBACK107.md, Q-1578's review; branch feedback107-109).
+fn root_owner() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        (unsafe { libc::geteuid() } != 0).then_some(0)
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// Whether `m` is a folder or file of `owner`'s, no link, that no one else may write.
+fn owned_by(m: &std::fs::Metadata, owner: Option<u32>) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        owner.is_some_and(|o| !m.file_type().is_symlink() && m.uid() == o && m.mode() & 0o022 == 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (m, owner);
+        false
+    }
+}
+
+/// `try_load_cached` of the cache at `dir` (where `shown` leads), trusting one wholly of
+/// `owner`'s besides this user's own.
+fn try_load_as(it: &mut Interp, shown: &Path, dir: &Path, owner: Option<u32>) -> Result<bool, QuilloError> {
     let no_build = crate::native::NO_BUILD.load(Ordering::Relaxed);
     let stale = |why: &str| -> Result<bool, QuilloError> {
         if no_build {
@@ -403,9 +724,9 @@ pub fn try_load_cached(it: &mut Interp) -> Result<bool, QuilloError> {
             Ok(false)
         }
     };
-    let manifest_bytes = match std::fs::read(dir.join("manifest.json")) {
-        Ok(b) => b,
-        Err(_) => return stale("missing manifest.json"),
+    let manifest_bytes = match read_own(dir, "manifest.json", None) {
+        Some(b) => b,
+        None => return stale("missing manifest.json"),
     };
     let manifest: ClientManifest = match serde_json::from_slice(&manifest_bytes) {
         Ok(m) => m,
@@ -419,45 +740,142 @@ pub fn try_load_cached(it: &mut Interp) -> Result<bool, QuilloError> {
     {
         return stale("source or build version mismatch");
     }
-    let whole_js = match std::fs::read_to_string(dir.join(&manifest.whole_bundle)) {
-        Ok(s) => s,
-        Err(_) => return stale("missing quillo.js"),
+    // Whose it is first: a manifest from elsewhere stops nothing (Q-1578's review).
+    let Some(by_owner) = signed_here(dir, &manifest_bytes, it.src_dir(), owner) else {
+        not_served(&format!(
+            "{} was not written by `quillo build` as this user on this machine",
+            shown.display()
+        ));
+        return Ok(false);
     };
+    // A `PUBLIC_...` value the bundles hold that is not the environment's now (FEEDBACK107.md,
+    // Q-1584; branch feedback107-109).
+    if manifest.public_env != public_env_now(manifest.public_env.keys().cloned()) {
+        return stale("a PUBLIC_ variable it was built with has changed");
+    }
+    match load_files(it, dir, manifest, by_owner) {
+        Ok(()) => Ok(true),
+        Err(why) => stale(&why),
+    }
+}
+
+/// Says once that a `.quillo/client` there is not served, and why.
+fn not_served(why: &str) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        eprintln!("quillo: {why}; the client is compiled at start instead (`quillo build` here makes a cache that is served)");
+    }
+}
+
+/// `name` in the cache folder `dir`, a plain file read without following a link; `owner`'s alone
+/// where one is given, the folder it is in too.
+fn read_own(dir: &Path, name: &str, owner: Option<u32>) -> Option<Vec<u8>> {
+    let path = dir.join(name);
+    if owner.is_some() && !std::fs::symlink_metadata(path.parent()?).is_ok_and(|m| owned_by(&m, owner)) {
+        return None;
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW);
+    let mut f = o.open(path).ok()?;
+    let m = f.metadata().ok()?;
+    if !m.is_file() || owner.is_some() && !owned_by(&m, owner) {
+        return None;
+    }
+    let mut b = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut b).ok()?;
+    Some(b)
+}
+
+/// Whether the manifest `bytes` in `dir` is this user's (`manifest.mac` under its key), the one
+/// the verified payload of this binary holds at its own `.quillo/client`, or, with the folder,
+/// the manifest and its signature `owner`'s alone, `owner`'s: Some(the owner its files must have
+/// too), None when it is none of these.
+fn signed_here(dir: &Path, bytes: &[u8], program: &Path, owner: Option<u32>) -> Option<Option<u32>> {
+    if let Some((data_dir, sha)) = crate::binary::packed_sha256(".quillo/client/manifest.json") {
+        let same_dir = match (std::fs::canonicalize(dir), std::fs::canonicalize(data_dir.join(".quillo/client"))) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if same_dir && sha256_hex(bytes) == sha {
+            return Some(None);
+        }
+    }
+    if let (Some(key), Some(mac)) = (user_key(program, false), read_own(dir, "manifest.mac", None)) {
+        if crate::crypto::same(manifest_mac(&key, bytes).as_bytes(), &mac) {
+            return Some(None);
+        }
+    }
+    let mine = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| owned_by(&m, owner));
+    let mac_ok = std::fs::symlink_metadata(dir.join("manifest.mac")).is_err() || mine("manifest.mac");
+    (owner.is_some() && std::fs::symlink_metadata(dir).is_ok_and(|m| owned_by(&m, owner)) && mine("manifest.json") && mac_ok).then_some(owner)
+}
+
+/// Whether `h` is a hash a cached file is named by: 16 hex digits, 17 with a lazy module's first.
+fn is_hash(h: &str) -> bool {
+    (h.len() == 16 || h.len() == 17) && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A name the browser code may carry: a page state's or a runtime unit's.
+fn is_name(n: &str) -> bool {
+    !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Loads the files a trusted manifest names into `it`, each at the path its hash gives, holding
+/// what the manifest says, and every field checked against what this program and this runtime
+/// can give (FEEDBACK107.md, Q-1578; branch feedback107-109).
+/// `owner`: whose each file and folder must be, for a cache trusted for its owner.
+fn load_files(it: &mut Interp, dir: &Path, manifest: ClientManifest, owner: Option<u32>) -> Result<(), String> {
+    let read = |rel: &str, hash: Option<&str>| -> Result<Arc<String>, String> {
+        let want = manifest.files.get(rel).ok_or_else(|| format!("{rel} is not one it wrote"))?;
+        let bytes = read_own(dir, rel, owner).ok_or_else(|| format!("missing {rel}"))?;
+        if sha256_hex(&bytes) != *want {
+            return Err(format!("{rel} changed since it was written"));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| format!("{rel} changed since it was written"))?;
+        if let Some(h) = hash {
+            // Its name is its text's hash, a lazy module's with one letter before it.
+            let own = client::hash_text(&text);
+            if h != own && h.get(1..) != Some(own.as_str()) {
+                return Err(format!("{rel} changed since it was written"));
+            }
+        }
+        Ok(Arc::new(text))
+    };
+    let named = |kind: &str, h: &str, file: &str| -> Result<String, String> {
+        let rel = format!("{kind}/{h}.js");
+        if !is_hash(h) || file != rel {
+            return Err(format!("its manifest names `{file}`"));
+        }
+        Ok(rel)
+    };
+    if manifest.whole_bundle != "quillo.js" {
+        return Err("its manifest names another whole bundle".into());
+    }
+    let whole_js = read("quillo.js", None)?;
+    let units = client::runtime_unit_count();
     let runtime = if let Some(rt) = &manifest.runtime {
-        let rt_js = match std::fs::read_to_string(dir.join(&rt.file)) {
-            Ok(s) => Arc::new(s),
-            Err(_) => return stale("missing cached runtime file"),
+        if rt.keep.len() != units || !rt.exported.iter().all(|n| is_name(n) && client::runtime_has_unit(n)) {
+            return Err("its runtime is not this Quillo's".into());
+        }
+        let rt_js = read(&named("r", &rt.hash, &rt.file)?, Some(&rt.hash))?;
+        let rec = match &manifest.recovery {
+            Some(f) => Some((f.hash.clone(), read(&named("r", &f.hash, &f.file)?, Some(&f.hash))?)),
+            None => None,
         };
-        let rec = if let Some(f) = &manifest.recovery {
-            match std::fs::read_to_string(dir.join(&f.file)) {
-                Ok(s) => Some((f.hash.clone(), Arc::new(s))),
-                Err(_) => return stale("missing cached recovery file"),
-            }
-        } else {
-            None
-        };
-        let tools = if let Some(f) = &manifest.devtools {
-            match std::fs::read_to_string(dir.join(&f.file)) {
-                Ok(s) => Some((f.hash.clone(), Arc::new(s))),
-                Err(_) => return stale("missing cached devtools file"),
-            }
-        } else {
-            None
+        let tools = match &manifest.devtools {
+            Some(f) => Some((f.hash.clone(), read(&named("d", &f.hash, &f.file)?, Some(&f.hash))?)),
+            None => None,
         };
         let mut loaded_parts = Vec::with_capacity(rt.parts.len());
-        let unit_len = rt.keep.len();
         for p in &rt.parts {
-            let p_js = match std::fs::read_to_string(dir.join(&p.file)) {
-                Ok(s) => Arc::new(s),
-                Err(_) => return stale("missing cached runtime part"),
-            };
-            let mut units = vec![false; unit_len];
+            let p_js = read(&named("r", &p.hash, &p.file)?, Some(&p.hash))?;
+            let mut part_units = vec![false; units];
             for &idx in &p.units {
-                if idx < unit_len {
-                    units[idx] = true;
-                }
+                *part_units.get_mut(idx).ok_or("its runtime is not this Quillo's")? = true;
             }
-            loaded_parts.push(RuntimePart { hash: p.hash.clone(), js: p_js, units });
+            loaded_parts.push(RuntimePart { hash: p.hash.clone(), js: p_js, units: part_units });
         }
         Some(Arc::new(RuntimeFile::from_cached(
             rt.hash.clone(),
@@ -471,22 +889,27 @@ pub fn try_load_cached(it: &mut Interp) -> Result<bool, QuilloError> {
     } else {
         None
     };
-
+    if !manifest.all_states.iter().all(|n| is_name(n)) {
+        return Err("its manifest names a page state no program has".into());
+    }
+    // What a page's head and loader carry: the program's own libraries and hints, styles by
+    // their ids.
+    let libs = client::all_libs(it);
+    let hints = client::all_hints(it);
     let mut bundles = client::Bundles::default();
     bundles.runtime = runtime;
-    bundles.set_all_states(Arc::new(manifest.all_states));
-    for (ch_hash, ch_rel) in &manifest.chunks {
-        let ch_js = match std::fs::read_to_string(dir.join(ch_rel)) {
-            Ok(s) => Arc::new(s),
-            Err(_) => return stale("missing cached lazy chunk"),
-        };
+    for (ch_hash, ch_file) in &manifest.chunks {
+        let ch_js = read(&named("c", ch_hash, ch_file)?, Some(ch_hash))?;
         bundles.insert_chunk(ch_hash.clone(), ch_js);
     }
     for b in manifest.bundles {
-        let b_js = match std::fs::read_to_string(dir.join(&b.file)) {
-            Ok(s) => Arc::new(s),
-            Err(_) => return stale("missing cached page bundle"),
-        };
+        let b_js = read(&named("b", &b.hash, &b.file)?, Some(&b.hash))?;
+        let rt_ok = b.rt_parts.iter().all(|h| manifest.runtime.as_ref().is_some_and(|rt| rt.parts.iter().any(|p| &p.hash == h)));
+        let styles_ok = b.styles.iter().all(|id| id.len() == 8 && id.bytes().all(|c| c.is_ascii_hexdigit()));
+        let hints_ok = b.hints.split("<link").filter(|h| !h.is_empty()).all(|h| hints.contains(&format!("<link{h}")));
+        if !rt_ok || !styles_ok || !hints_ok || !b.libs.iter().all(|l| libs.contains(l)) || !b.states.iter().all(|n| manifest.all_states.contains(n)) {
+            return Err("its manifest names what this program does not have".into());
+        }
         let page = PageRef {
             hash: b.hash,
             split: b.split,
@@ -499,9 +922,10 @@ pub fn try_load_cached(it: &mut Interp) -> Result<bool, QuilloError> {
         };
         bundles.restore_cached(b.set_key, b.roots_key, page, b_js);
     }
-    it.client_js = Arc::new(whole_js);
+    bundles.set_all_states(Arc::new(manifest.all_states));
+    it.client_js = whole_js;
     it.bundles = Arc::new(std::sync::Mutex::new(bundles));
-    Ok(true)
+    Ok(())
 }
 
 /// Parses `--max-js` size (plain bytes or `KB` / `MB` / `K` / `M` suffix).
@@ -526,4 +950,67 @@ pub fn parse_byte_budget(s: &str) -> Result<usize, String> {
     };
     let base: usize = num.trim().parse().map_err(|_| format!("invalid --max-js byte size `{s}`"))?;
     base.checked_mul(mult).ok_or_else(|| format!("--max-js size `{s}` is too large"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A cache wholly of the trusted owner's (root's, where a release is built as root and served by
+    // a service's user) is served without this user's key; one file or folder of anyone else's, or
+    // that others may write, and it is not. Tests cannot make files root's, so the owner here is
+    // this user, given as root would be (FEEDBACK107.md, Q-1578's review; branch feedback107-109).
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_wholly_of_the_owners_is_served() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = std::env::temp_dir().join(format!("quillo-cc-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let main = d.join("app.qwe");
+        std::fs::write(&main, "component Counter() {\n    state n = 0\n    return <button onclick={() => { n += 1 }}>{str(n)}</button>\n}\nroute GET / = <html><body><Counter/></body></html>\n").unwrap();
+        let mut it = Interp::new(&d);
+        it.load_file(&main).unwrap();
+        build_and_write(&it, None).unwrap();
+        let dir = cache_dir(&it);
+        // Not under this user's key: as root's build is to the service's user.
+        std::fs::write(dir.join("manifest.mac"), "0".repeat(64)).unwrap();
+        let set = |p: &Path, mode: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        let mut all = vec![dir.clone()];
+        for sub in ["r", "b", "c", "d"] {
+            all.push(dir.join(sub));
+            for e in std::fs::read_dir(dir.join(sub)).unwrap() {
+                set(&e.unwrap().path(), 0o644);
+            }
+        }
+        for p in &all {
+            set(p, 0o755);
+        }
+        for f in ["manifest.json", "manifest.mac", "quillo.js"] {
+            set(&dir.join(f), 0o644);
+        }
+        let me = std::fs::metadata(&dir).unwrap().uid();
+        let real = cache_place(&dir).unwrap();
+        let mut it = Interp::new(&d);
+        it.load_file(&main).unwrap();
+        assert!(try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        assert!(!try_load_as(&mut it, &dir, &real, Some(me + 1)).unwrap());
+        assert!(!try_load_as(&mut it, &dir, &real, None).unwrap());
+        // A bundle others may write; then a folder.
+        let b = std::fs::read_dir(dir.join("b")).unwrap().next().unwrap().unwrap().path();
+        set(&b, 0o664);
+        assert!(!try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        set(&b, 0o644);
+        assert!(try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        set(&dir.join("r"), 0o775);
+        assert!(!try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        set(&dir.join("r"), 0o755);
+        set(&dir.join("manifest.mac"), 0o666);
+        assert!(!try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        std::fs::remove_file(dir.join("manifest.mac")).unwrap();
+        assert!(try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        set(&dir, 0o775);
+        assert!(!try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

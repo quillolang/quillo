@@ -410,6 +410,10 @@ let deniedFns = null;
 // in the arguments of the page's functions that make and set them.
 let makers = null;
 let setters = null;
+// The same by the method's name, for a function not found by what it is. An attribute set by its
+// node (`createAttribute`'s) is judged by the node's name, -2 (FEEDBACK107.md, Q-1586; branch
+// feedback107-109).
+const SETTER_NAMES = new Map([["setAttribute", 0], ["setAttributeNS", 1], ["setAttributeNode", -2], ["setAttributeNodeNS", -2], ["setNamedItem", -2], ["setNamedItemNS", -2]]);
 function guarded() {
   if (deniedFns !== null) return deniedFns;
   const g = globalThis, out = new Set();
@@ -437,7 +441,8 @@ function guarded() {
     return m;
   };
   makers = places(g.Document, [["createElement", 0], ["createElementNS", 1]]);
-  setters = places(g.Element, [["setAttribute", 0], ["setAttributeNS", 1]]);
+  setters = places(g.Element, [["setAttribute", 0], ["setAttributeNS", 1], ["setAttributeNode", -2], ["setAttributeNodeNS", -2]]);
+  for (const [f, i] of places(g.NamedNodeMap, [["setNamedItem", -2], ["setNamedItemNS", -2]])) setters.set(f, i);
   return (deniedFns = out);
 }
 function denied(f) {
@@ -510,9 +515,10 @@ function guardCall(what, f, args, name) {
     const tag = String(args[makers.get(f)]).split(":").pop().trim().toLowerCase();
     if (tag === "script") fail(`${what} does not make a script element: it runs text as code`);
   }
-  const at = setters.has(f) ? setters.get(f) : name === "setAttribute" ? 0 : name === "setAttributeNS" ? 1 : -1;
-  if (at >= 0) {
-    const k = String(args[at]).toLowerCase();
+  const at = setters.has(f) ? setters.get(f) : SETTER_NAMES.has(name) ? SETTER_NAMES.get(name) : -1;
+  if (at !== -1) {
+    // By its node's name, set by its node (FEEDBACK107.md, Q-1586; branch feedback107-109).
+    const k = at === -2 ? attrName(args[0]) : String(args[at]).toLowerCase();
     if (k.startsWith("on") || k === "srcdoc") fail(`${what} does not set ${k}: it runs text as code`);
   }
   guardArgs(what, args, 0);
@@ -598,8 +604,16 @@ function guardArgs(what, args, depth) {
     } else if (a !== null && typeof a === "object" && depth < 16) {
       if (Array.isArray(a)) guardArgs(what, a, depth + 1);
       else if (foreign(a)) {
-        if (typeof document !== "undefined" && typeof a.nodeType === "number" && (a.nodeType === 9 ? a : a.ownerDocument) !== document)
-          fail(`${what} is not given a node of another document: markup parsed from text runs its handlers on the page`);
+        if (typeof a.nodeType === "number") {
+          if (typeof document !== "undefined" && (a.nodeType === 9 ? a : a.ownerDocument) !== document)
+            fail(`${what} is not given a node of another document: markup parsed from text runs its handlers on the page`);
+        } else if (typeof URL === "function" && a instanceof URL || typeof Location === "function" && a instanceof Location) {
+          // A URL as an object (a `URL`, `location`) is taken by its text, checked as a string is
+          // (FEEDBACK107.md, Q-1587; branch feedback107-109). Not a node: a link the page made is
+          // given to its functions as before.
+          const h = a.href;
+          if (scriptURL(h)) fail(`${what} is not given a ${scriptScheme(h)} URL`);
+        }
       } else if (isMap(a)) {
         if (typeof a.toString === "function" && hasOwn(a, "toString") || typeof a.valueOf === "function" && hasOwn(a, "valueOf"))
           fail(`${what} is not given a map with its own toString or valueOf`);
@@ -627,7 +641,20 @@ function setField(o, name, v, op) {
   if (Probe !== null) return;
   if (op) v = (op === "+" ? add : sub)(field(o, name, null), v);
   guardArgs(`setting \`${name}\``, [v], 0);
+  // A URL's scheme set on its own (`u.protocol = "javascript"`, no colon), and the text of an
+  // attribute's node, which is the attribute's: checked as the whole URL and the attribute
+  // are (FEEDBACK107.md, Q-1586, Q-1587; branch feedback107-109).
+  if (name === "protocol" && v !== null && scriptURL(String(v) + ":"))
+    fail(`setting \`protocol\` is not given a ${scriptScheme(String(v) + ":")} URL`);
+  if ((name === "value" || name === "nodeValue" || name === "textContent") && o.nodeType === 2) {
+    const k = attrName(o);
+    if (k.startsWith("on") || k === "srcdoc") fail(`\`${name}\` of the ${k} attribute is not set from Quillo code: it runs text as code`);
+  }
   o[name] = forPage(v, 0);
+}
+// An attribute node's name, lower case ("" for anything else).
+function attrName(a) {
+  return a !== null && typeof a === "object" && typeof a.name === "string" ? a.name.toLowerCase() : "";
 }
 
 function typeName(v) {

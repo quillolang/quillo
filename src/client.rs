@@ -208,11 +208,17 @@ pub(crate) fn js_path_problem(f: &str, path: &str) -> Option<String> {
         return Some(format!("`{}` does not call {}: it runs text as code{}", f, path, instead));
     }
     // Normalize nested global/window aliases (`document.defaultView` too) before matching AROUND (FEEDBACK104, Q-1566).
+    // `frames`, and on a page not in a frame `top`, `parent` and `opener`'s own, are `window` too
+    // (FEEDBACK107.md, Q-1593; branch feedback107-109).
     let mut bare: &str = path;
-    while let Some(rest) = ["window.", "globalThis.", "self.", "document.defaultView."].iter().find_map(|p| bare.strip_prefix(p)) {
+    while let Some(rest) = ["window.", "globalThis.", "self.", "document.defaultView.", "frames.", "top.", "parent.", "opener."].iter().find_map(|p| bare.strip_prefix(p)) {
         bare = rest;
     }
-    if AROUND.contains(&bare) {
+    // `call`, `apply` and `bind` of a prototype's function (`Function.prototype.call.call`) are
+    // the ones the runtime refuses, which call a function with any `this` (Q-1593).
+    let segs: Vec<&str> = bare.split('.').collect();
+    let around_call = segs.iter().position(|s| *s == "prototype").is_some_and(|at| segs[at + 1..].iter().any(|s| matches!(*s, "call" | "apply" | "bind")));
+    if AROUND.contains(&bare) || around_call {
         return Some(format!("`{}` does not call {}: it steps around the checks on the page's functions", f, path));
     }
     None
@@ -2095,6 +2101,16 @@ fn apply_runtime_min(rt: &mut Runtime, min: &'static str) {
     assert_eq!(seen_units, n, "runtime.min.js missing units; run `node scripts/runtime-graph.mjs`");
 }
 
+/// How many units runtime.js has, and whether `name` is one: what a cached runtime's `keep` and
+/// `exported` are checked against (FEEDBACK107.md, Q-1578; branch feedback107-109).
+pub(crate) fn runtime_unit_count() -> usize {
+    runtime_units().units.len()
+}
+
+pub(crate) fn runtime_has_unit(name: &str) -> bool {
+    runtime_units().by_name.contains_key(name)
+}
+
 fn runtime_units() -> &'static Runtime {
     static RT: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
     RT.get_or_init(|| {
@@ -3822,6 +3838,11 @@ fn has_markup(e: &Expr) -> bool {
         _ => false,
     }
 }
+
+/// The `PUBLIC_...` variables a compile in this process wrote into a bundle, by name: what a
+/// `.quillo/client` cache holds of the environment (FEEDBACK107.md, Q-1584; branch
+/// feedback107-109).
+pub(crate) static PUBLIC_READ: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// What variables named `PUBLIC_...` hold may be sent to the browser:
 /// `env("PUBLIC_MAP_TOKEN")`, with the name written out, gives that name.
@@ -6953,6 +6974,9 @@ impl<'a> Compiler<'a> {
         if let Some(name) = public_env(callee, args).filter(|_| !self.is_local("env")) {
             // Written into the bundle as it is now: the name says it is for
             // everyone to see.
+            // Noted, for `quillo build` to key its cache by what it wrote (FEEDBACK107.md, Q-1584;
+            // branch feedback107-109).
+            PUBLIC_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_string());
             return Ok(match std::env::var(name) {
                 Ok(v) => js_str(&v),
                 Err(_) => match args.get(1) {
