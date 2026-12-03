@@ -348,17 +348,32 @@ mod q1578_cache_is_this_users {
         std::fs::set_permissions(&k, std::fs::Permissions::from_mode(0o640)).unwrap();
         let b = quillo(&d, &keys, &["build", "app.qwe"], &[]);
         assert!(b.status.success(), "{}", err(&b));
-        assert!(err(&b).contains("quillo: no key of this user's alone for the client cache (in $XDG_CACHE_HOME/quillo or ~/.cache/quillo); `quillo run` compiles the client at start instead of using ./.quillo/client"), "{}", err(&b));
+        assert!(
+            err(&b).contains(&format!(
+                "quillo: no key for the client cache: {} is not this user's alone (another user's, a link, or others may write it; `sudo quillo build` with this HOME makes it root's); `quillo run` compiles the client at start instead of using ./.quillo/client",
+                k.display()
+            )),
+            "{}",
+            err(&b)
+        );
         assert!(!d.join(".quillo/client/manifest.mac").exists());
         let (_, said) = served_bundle(&d, &keys, &["--no-build"], &[]);
-        assert!(said.contains("was not written by `quillo build` as this user"), "{said}");
+        // The run says why this user's key is none (Q-1578's second review).
+        assert!(said.contains(&format!("was not written by `quillo build` as this user on this machine (and {} is not this user's alone", k.display())), "{said}");
         // A key that is a link to one of the repository's is none either.
         std::fs::remove_file(&k).unwrap();
         std::fs::write(d.join("planted.key"), [7u8; 32]).unwrap();
         std::fs::set_permissions(d.join("planted.key"), std::fs::Permissions::from_mode(0o600)).unwrap();
         std::os::unix::fs::symlink(d.join("planted.key"), &k).unwrap();
         let b = quillo(&d, &keys, &["build", "app.qwe"], &[]);
-        assert!(err(&b).contains("quillo: no key of this user's alone for the client cache"), "{}", err(&b));
+        assert!(err(&b).contains(&format!("quillo: no key for the client cache: {} is not this user's alone", k.display())), "{}", err(&b));
+        // The key's folder others may write (made root's or another's by `sudo`, as far as a test
+        // can): said by name.
+        std::fs::remove_file(&k).unwrap();
+        std::fs::set_permissions(keys.join("quillo"), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let b = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+        assert!(err(&b).contains(&format!("quillo: no key for the client cache: {} is not this user's alone", keys.join("quillo").display())), "{}", err(&b));
+        std::fs::set_permissions(keys.join("quillo"), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     // `quillo run` reads a key, never makes one: a service's user gets no key file as a side effect.
@@ -376,7 +391,7 @@ mod q1578_cache_is_this_users {
         // The key's folder in the program's: no key, said at the build, and nothing made there.
         let b = quillo(&d, &d.join("cache-in-app"), &["build", "app.qwe"], &[]);
         assert!(b.status.success(), "{}", err(&b));
-        assert!(err(&b).contains("quillo: no key of this user's alone for the client cache"), "{}", err(&b));
+        assert!(err(&b).contains(&format!("quillo: no key for the client cache: {} is in the program's folder, where a repository or an archive could bring one", d.join("cache-in-app/quillo").display())), "{}", err(&b));
         assert!(!d.join("cache-in-app/quillo/client-cache.key").exists());
         assert!(!d.join(".quillo/client/manifest.mac").exists());
     }
@@ -451,18 +466,20 @@ mod q1583_no_link_on_the_cache_path {
         std::os::unix::fs::symlink("../../victim/client", d.join(".quillo/client")).unwrap();
         let o = quillo(&d, &keys_dir("link"), &["build", "app.qwe"], &[]);
         assert_eq!(o.status.code(), Some(1), "{}", err(&o));
-        assert!(err(&o).contains("quillo: ./.quillo/client is a symbolic link that leads out of the program's folder"), "{}", err(&o));
+        assert!(err(&o).contains("quillo: ./.quillo/client is a symbolic link: Quillo writes its client cache only in a folder of its own (`.quillo` itself may be a link to one)"), "{}", err(&o));
         assert_eq!(std::fs::read_dir(root.join("victim/client")).unwrap().count(), 1);
         assert!(d.join(".quillo/client").symlink_metadata().unwrap().file_type().is_symlink());
         // A run does not read a cache through it: compiled at start, said.
         let (body, said) = served_bundle(&d, &keys_dir("link"), &[], &[]);
         assert!(body.contains("\"use strict\""));
-        assert!(said.contains("./.quillo/client is a symbolic link that leads out of the program's folder"), "{said}");
+        assert!(said.contains("./.quillo/client is a symbolic link: Quillo writes its client cache only in a folder of its own"), "{said}");
     }
 
     // What keeps working (Q-1340's layout): `.quillo -> qstore`, a folder of the program's own,
-    // and `.quillo/client -> ../cache`, built through and served from; the links stay links.
-    // A link to the program's folder itself, or above, is refused.
+    // built through and served from; the link stays a link. `.quillo/client` is never a link, even
+    // to a folder inside the program: what it led to was replaced whole (`-> ../.git` lost the
+    // repository's history, `-> ../src` the sources; Q-1583's second review). A `.quillo` link to
+    // the program's folder itself, or above, is refused by Q-1340's own check.
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_folder_inside_the_program_is_followed() {
@@ -476,22 +493,33 @@ mod q1583_no_link_on_the_cache_path {
         assert!(d.join(".quillo").symlink_metadata().unwrap().file_type().is_symlink());
         let (_, said) = served_bundle(&d, &keys, &["--no-build"], &[]);
         assert!(!said.contains("compiled at start"), "{said}");
-        std::fs::create_dir(d.join("cache")).unwrap();
-        std::fs::remove_dir_all(d.join("qstore/client")).unwrap();
-        std::os::unix::fs::symlink("../cache", d.join("qstore/client")).unwrap();
-        let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
-        assert!(o.status.success(), "{}", err(&o));
-        assert!(d.join("cache/manifest.mac").is_file());
-        assert!(d.join("qstore/client").symlink_metadata().unwrap().file_type().is_symlink());
-        let (_, said) = served_bundle(&d, &keys, &["--no-build"], &[]);
-        assert!(!said.contains("compiled at start"), "{said}");
-        // `.quillo/client` leading to `.quillo` itself, or to the program's folder.
-        for to in [".", ".."] {
-            std::fs::remove_file(d.join("qstore/client")).unwrap();
+        // `.quillo/client` a link to `.git`, `src`, `.quillo` itself or the program's folder: refused,
+        // and what each holds is left as it was.
+        for (folder, file) in [(".git", "HEAD"), ("src", "main.rs")] {
+            std::fs::create_dir_all(d.join(folder).join("objects")).unwrap();
+            std::fs::write(d.join(folder).join(file), "precious").unwrap();
+        }
+        for to in ["../.git", "../src", ".", ".."] {
+            let _ = std::fs::remove_dir_all(d.join("qstore/client"));
+            let _ = std::fs::remove_file(d.join("qstore/client"));
             std::os::unix::fs::symlink(to, d.join("qstore/client")).unwrap();
             let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
             assert_eq!(o.status.code(), Some(1), "{to}");
-            assert!(err(&o).contains("quillo: ./.quillo/client is a symbolic link that leads out of the program's folder"), "{to}: {}", err(&o));
+            assert!(err(&o).contains("quillo: ./.quillo/client is a symbolic link: Quillo writes its client cache only in a folder of its own"), "{to}: {}", err(&o));
+            assert_eq!(std::fs::read_to_string(d.join(".git/HEAD")).unwrap(), "precious");
+            assert_eq!(std::fs::read_to_string(d.join("src/main.rs")).unwrap(), "precious");
+            assert!(d.join(".git/objects").is_dir() && d.join("src/objects").is_dir());
+        }
+        std::fs::remove_file(d.join("qstore/client")).unwrap();
+        // `.quillo` a link to `.git`, or to a folder in it: refused, the history left.
+        for to in [".git", ".git/objects"] {
+            std::fs::remove_file(d.join(".quillo")).unwrap();
+            std::os::unix::fs::symlink(to, d.join(".quillo")).unwrap();
+            let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+            assert_eq!(o.status.code(), Some(1), "{to}");
+            assert!(err(&o).contains("quillo: ./.quillo is a symbolic link to a git repository's folder: Quillo writes its client cache only in a folder of its own"), "{to}: {}", err(&o));
+            assert_eq!(std::fs::read_dir(d.join(".git")).unwrap().count(), 2, "{to}");
+            assert_eq!(std::fs::read_dir(d.join(".git/objects")).unwrap().count(), 0, "{to}");
         }
         // `.quillo` leading to the program's folder or above: Q-1340's own check says so first.
         for to in [".", ".."] {
@@ -503,6 +531,46 @@ mod q1583_no_link_on_the_cache_path {
         }
     }
 
+    // `.quillo -> app`, where the program keeps its own `app/client`: the build does not replace it
+    // (nor a failed load delete it), whatever it holds; an empty one, or one the cache wrote, is
+    // the cache's (Q-1583's second review).
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_cache_did_not_write_is_never_replaced() {
+        let d = app("appclient", COUNTER);
+        let keys = keys_dir("appclient");
+        std::fs::create_dir_all(d.join("app/client/b")).unwrap();
+        std::fs::write(d.join("app/client/index.js"), "mine").unwrap();
+        std::fs::write(d.join("app/client/manifest.json"), "{\"name\": \"my pwa\"}").unwrap();
+        std::os::unix::fs::symlink("app", d.join(".quillo")).unwrap();
+        let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+        assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+        assert!(err(&o).contains("quillo: ./.quillo/client holds files Quillo's client cache did not write; Quillo replaces only a cache of its own there: move them elsewhere"), "{}", err(&o));
+        assert_eq!(std::fs::read_to_string(d.join("app/client/index.js")).unwrap(), "mine");
+        assert_eq!(std::fs::read_dir(d.join("app")).unwrap().count(), 1);
+        // Only cache names, but a manifest that is not the cache's; and a stray file in `b/`.
+        std::fs::remove_file(d.join("app/client/index.js")).unwrap();
+        let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+        assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+        std::fs::remove_file(d.join("app/client/manifest.json")).unwrap();
+        std::fs::write(d.join("app/client/b/notes.txt"), "mine").unwrap();
+        let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+        assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+        assert_eq!(std::fs::read_to_string(d.join("app/client/b/notes.txt")).unwrap(), "mine");
+        // Empty: the cache's to fill; then rebuilt over its own.
+        std::fs::remove_dir_all(d.join("app/client")).unwrap();
+        std::fs::create_dir(d.join("app/client")).unwrap();
+        assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
+        let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+        assert!(o.status.success(), "{}", err(&o));
+        assert!(d.join("app/client/manifest.mac").is_file());
+        // A leftover of another's beside it is not removed either.
+        std::fs::create_dir_all(d.join("app/client.old-1-0")).unwrap();
+        std::fs::write(d.join("app/client.old-1-0/mine.txt"), "mine").unwrap();
+        assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
+        assert_eq!(std::fs::read_to_string(d.join("app/client.old-1-0/mine.txt")).unwrap(), "mine");
+    }
+
     // Built into a new folder and put in place: what was there is replaced whole, no folder is
     // left beside it, and a build that fails (`--max-js`) still leaves a whole cache.
     #[test]
@@ -510,9 +578,10 @@ mod q1583_no_link_on_the_cache_path {
         let d = app("swap", COUNTER);
         let keys = keys_dir("k");
         assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
-        std::fs::write(d.join(".quillo/client/b/stray.js"), "stray").unwrap();
+        // A bundle of an earlier build (a name the cache gives) goes with the rest.
+        std::fs::write(d.join(".quillo/client/b/0123456789abcdef.js"), "stray").unwrap();
         assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
-        assert!(!d.join(".quillo/client/b/stray.js").exists());
+        assert!(!d.join(".quillo/client/b/0123456789abcdef.js").exists());
         let names: Vec<String> = std::fs::read_dir(d.join(".quillo")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["client".to_string()]);
         let o = quillo(&d, &keys, &["build", "app.qwe", "--max-js", "500"], &[]);

@@ -201,7 +201,62 @@ fn own_place(p: &Path, shown: &Path, program: &Path, within: Option<&Path>) -> R
     if !inside || within.is_some_and(|w| crate::statics::holds(&to, w)) || !to.is_dir() {
         return Err(outside());
     }
+    // Not the repository's own, nor one that holds it: with `.quillo -> .git`, its history would
+    // be where the cache is written (FEEDBACK107.md, Q-1583's second review; branch feedback107-109).
+    let in_git = to.strip_prefix(program).is_ok_and(|r| r.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git")));
+    if in_git || std::fs::symlink_metadata(to.join(".git")).is_ok() {
+        return Err(format!(
+            "{} is a symbolic link to a git repository's folder: Quillo writes its client cache only in a folder of its own",
+            shown.display()
+        ));
+    }
     Ok(Some(to))
+}
+
+/// The names a `.quillo/client` Quillo writes holds, and its folders' files.
+const CACHE_NAMES: &[&str] = &["r", "b", "c", "d", "manifest.json", "manifest.mac", "quillo.js"];
+
+/// Whether `p` is a folder only the client cache could have made: nothing but `CACHE_NAMES`, its
+/// folders holding only `<hash>.js` files, and, with `whole`, empty or holding a manifest of the
+/// cache's. A build replaces, and a failed one deletes, only such a folder: with `.quillo -> app`,
+/// a folder `app/client` of the program's was deleted (FEEDBACK107.md, Q-1583's second review;
+/// branch feedback107-109).
+fn cache_made(p: &Path, whole: bool) -> bool {
+    if !std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(p) else { return false };
+    let mut names = Vec::new();
+    for e in rd {
+        let Ok(e) = e else { return false };
+        let n = e.file_name().to_string_lossy().into_owned();
+        if !CACHE_NAMES.contains(&n.as_str()) {
+            return false;
+        }
+        if n.len() == 1 {
+            let ok = std::fs::read_dir(e.path()).is_ok_and(|rd| {
+                rd.flatten().all(|f| {
+                    let fname = f.file_name().to_string_lossy().into_owned();
+                    f.file_type().is_ok_and(|t| t.is_file()) && fname.strip_suffix(".js").is_some_and(is_hash)
+                })
+            });
+            if !ok || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                return false;
+            }
+        }
+        names.push(n);
+    }
+    !whole || names.is_empty() || std::fs::read(p.join("manifest.json")).is_ok_and(|b| serde_json::from_slice::<ClientManifest>(&b).is_ok())
+}
+
+/// Why the folder at `dir` is not replaced or deleted, if it is not the cache's (`cache_made`).
+fn not_the_caches(dir: &Path, shown: &Path) -> Option<String> {
+    (std::fs::symlink_metadata(dir).is_ok() && !cache_made(dir, true)).then(|| {
+        format!(
+            "{} holds files Quillo's client cache did not write; Quillo replaces only a cache of its own there: move them elsewhere",
+            shown.display()
+        )
+    })
 }
 
 /// The real path of the cache folder `dir` (`<program>/.quillo/client`), there or where it is
@@ -214,13 +269,24 @@ fn cache_place(dir: &Path) -> Result<PathBuf, String> {
         return Ok(program.join(".quillo").join("client"));
     };
     let c = real_q.join("client");
+    // `.quillo/client` is never a link: what it led to was replaced whole (Q-1583's second review).
+    if std::fs::symlink_metadata(&c).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "{} is a symbolic link: Quillo writes its client cache only in a folder of its own (`.quillo` itself may be a link to one)",
+            dir.display()
+        ));
+    }
     Ok(own_place(&c, dir, &program, Some(&real_q))?.unwrap_or(c))
 }
 
 /// Removes `<dir>/.quillo/client`, where `cache_place` says it is, what `quillo build` does when
 /// the program does not load (FEEDBACK107.md, Q-1583; branch feedback107-109).
 pub fn remove_cache(dir: &Path) -> Result<(), String> {
-    let c = cache_place(&dir.join(".quillo").join("client"))?;
+    let shown = dir.join(".quillo").join("client");
+    let c = cache_place(&shown)?;
+    if let Some(why) = not_the_caches(&c, &shown) {
+        return Err(why);
+    }
     match std::fs::remove_dir_all(&c) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("cannot remove {}: {}", c.display(), e)),
         _ => Ok(()),
@@ -262,7 +328,7 @@ fn clear_leftovers(dir: &Path) {
         } else {
             false
         };
-        if gone && e.file_type().is_ok_and(|t| t.is_dir()) {
+        if gone && e.file_type().is_ok_and(|t| t.is_dir()) && cache_made(&e.path(), false) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
@@ -311,6 +377,9 @@ impl Writer {
         if std::fs::symlink_metadata(dir).is_ok_and(|m| !m.is_dir()) {
             return Err(format!("{} is not a folder", dir.display()));
         }
+        if let Some(why) = not_the_caches(dir, dir) {
+            return Err(why);
+        }
         let old = if std::fs::symlink_metadata(dir).is_ok() {
             let old = beside(dir, "old")?;
             std::fs::rename(dir, &old).map_err(|e| format!("cannot move {} aside: {}", dir.display(), e))?;
@@ -335,68 +404,176 @@ impl Drop for Writer {
     }
 }
 
+/// Why there is no key for the client cache: none there (or no place for one), or one there that
+/// is not this user's alone, which is said (FEEDBACK107.md, Q-1578's second review).
+enum NoKey {
+    Absent(String),
+    NotOwn(String),
+}
+
+impl NoKey {
+    fn why(&self) -> &str {
+        match self {
+            NoKey::Absent(w) | NoKey::NotOwn(w) => w,
+        }
+    }
+}
+
 /// This user's key for the client cache, made once: 32 random bytes in the user's own cache
 /// folder (`$XDG_CACHE_HOME/quillo`, else `~/.cache/quillo`, on Windows else `%LOCALAPPDATA%\quillo`,
-/// as the environment says, never a
-/// `.env`), which a repository or an archive cannot bring. A `.quillo/client` signed with
-/// another key, or none, is not this user's build, and is not served (FEEDBACK107.md, Q-1578;
-/// branch feedback107-109). None where there is no such folder, or it or the key is a link,
-/// another user's, or others may write in it (the key: read it).
+/// as the environment says, never a `.env`), which a repository or an archive cannot bring. A
+/// `.quillo/client` signed with another key, or none, is not this user's build, and is not served
+/// (FEEDBACK107.md, Q-1578; branch feedback107-109). None where there is no such folder, or it or
+/// the key is a link, another user's, or others may write in it (the key: read it).
 /// Made only by `quillo build` (`make`); a run reads one there is. Not in the program's folder or
 /// one its file builtins reach (`--allow-path`), where an archive could bring it with a manifest
 /// signed under it, as the record of built libraries is not (FEEDBACK107.md, Q-1578's review).
-fn user_key(program: &Path, make: bool) -> Option<[u8; 32]> {
+fn user_key(program: &Path, make: bool) -> Result<[u8; 32], NoKey> {
+    let real = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty() && !crate::dotenv::set_by_file(k)).map(PathBuf::from);
+    let dir = real("XDG_CACHE_HOME")
+        .map(|c| c.join("quillo"))
+        .or_else(|| real("HOME").map(|h| h.join(".cache").join("quillo")))
+        .or_else(|| if cfg!(windows) { real("LOCALAPPDATA").map(|h| h.join("quillo")) } else { None })
+        .ok_or_else(|| NoKey::Absent("there is no folder for it (HOME or XDG_CACHE_HOME is not set)".into()))?;
+    let dir = std::path::absolute(&dir).map_err(|e| NoKey::Absent(e.to_string()))?;
+    // Judged before anything is made there.
+    let canon = crate::builtins::real_as_made(&dir);
+    let mut reach = crate::builtins::allowed_paths();
+    reach.extend(std::fs::canonicalize(program).ok());
+    if reach.iter().filter(|r| r.parent().is_some()).any(|r| crate::statics::holds(r, &canon)) {
+        return Err(NoKey::Absent(format!("{} is in the program's folder, where a repository or an archive could bring one", dir.display())));
+    }
+    if make {
+        let mut made = std::fs::DirBuilder::new();
+        made.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+        made.create(&dir).map_err(|e| NoKey::Absent(format!("cannot make {}: {}", dir.display(), e)))?;
+    } else if std::fs::symlink_metadata(&dir).is_err() {
+        return Err(NoKey::Absent(format!("{} is not there", dir.display())));
+    }
+    let not_own = |p: &Path| {
+        NoKey::NotOwn(format!(
+            "{} is not this user's alone (another user's, a link, or others may write it; `sudo quillo build` with this HOME makes it root's)",
+            p.display()
+        ))
+    };
+    if !private(&dir, 0o022) {
+        return Err(not_own(&dir));
+    }
+    let file = dir.join("client-cache.key");
+    if make && std::fs::symlink_metadata(&file).is_err() {
+        new_key(&file, 0o600).map_err(|e| NoKey::Absent(format!("cannot make {}: {}", file.display(), e)))?;
+    }
+    if std::fs::symlink_metadata(&file).is_err() {
+        return Err(NoKey::Absent(format!("{} is not there", file.display())));
+    }
+    if !private(&file, 0o077) {
+        return Err(not_own(&file));
+    }
+    read_key(&file).ok_or_else(|| not_own(&file))
+}
+
+/// The folder of the machine's key: what root's `quillo build` signs a cache with, outside any
+/// program, which another user's `quillo run` reads to serve a cache wholly root's (built as
+/// root, run by a service's user). `/var/lib/quillo/client-cache.key`, root's, 0644, in a folder
+/// root's, 0755, on every Unix (on macOS too, where root may make `/var/lib`). A repository cannot
+/// know it, nor may an ordinary user make root's files: a `.quillo/client` that `sudo git clone`,
+/// `sudo tar x` or `sudo unzip` brings is not signed with it (FEEDBACK107.md, Q-1578's second
+/// review; branch feedback107-109).
+const MACHINE_KEY_DIR: &str = "/var/lib/quillo";
+
+/// The machine's key in `dir`, of `owner`'s (root's) alone, no link, none of it writable by others;
+/// made by `make` (root's build) where none is.
+fn machine_key(dir: &Path, owner: u32, make: bool) -> Result<[u8; 32], NoKey> {
+    #[cfg(unix)]
     {
-        let real = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty() && !crate::dotenv::set_by_file(k)).map(PathBuf::from);
-        let dir = real("XDG_CACHE_HOME")
-            .map(|c| c.join("quillo"))
-            .or_else(|| real("HOME").map(|h| h.join(".cache").join("quillo")))
-            .or_else(|| if cfg!(windows) { real("LOCALAPPDATA").map(|h| h.join("quillo")) } else { None })?;
-        let dir = std::path::absolute(&dir).ok()?;
-        // Judged before anything is made there.
-        let canon = crate::builtins::real_as_made(&dir);
-        let mut reach = crate::builtins::allowed_paths();
-        reach.extend(std::fs::canonicalize(program).ok());
-        if reach.iter().filter(|r| r.parent().is_some()).any(|r| crate::statics::holds(r, &canon)) {
-            return None;
-        }
+        use std::os::unix::fs::MetadataExt;
+        let file = dir.join("client-cache.key");
         if make {
             let mut made = std::fs::DirBuilder::new();
             made.recursive(true);
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
-            made.create(&dir).ok()?;
-        }
-        if !private(&dir, 0o022) {
-            return None;
-        }
-        let file = dir.join("client-cache.key");
-        if make && std::fs::symlink_metadata(&file).is_err() {
-            let mut key = [0u8; 32];
-            getrandom::getrandom(&mut key).ok()?;
-            let tmp = beside(&file, "new").ok()?;
-            let mut o = std::fs::OpenOptions::new();
-            o.write(true).create_new(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-            let wrote = o.open(&tmp).and_then(|mut f| f.write_all(&key));
-            // Put in place only where none is: two first builds keep the one made first.
-            if wrote.is_ok() {
-                let _ = std::fs::hard_link(&tmp, &file);
+            std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o755);
+            made.create(dir).map_err(|e| NoKey::Absent(format!("cannot make {}: {}", dir.display(), e)))?;
+            if std::fs::symlink_metadata(&file).is_err() {
+                new_key(&file, 0o644).map_err(|e| NoKey::Absent(format!("cannot make {}: {}", file.display(), e)))?;
             }
-            let _ = std::fs::remove_file(&tmp);
         }
-        if !private(&file, 0o077) {
-            return None;
+        let theirs = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.uid() == owner && m.mode() & 0o022 == 0);
+        for p in [dir, file.as_path()] {
+            if std::fs::symlink_metadata(p).is_err() {
+                return Err(NoKey::Absent(format!("{} is not there", p.display())));
+            }
+            if !theirs(p) {
+                return Err(NoKey::NotOwn(format!("{} is not root's alone (a link, another user's, or others may write it)", p.display())));
+            }
         }
-        let mut o = std::fs::OpenOptions::new();
-        o.read(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW);
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut o.open(&file).ok()?, &mut bytes).ok()?;
-        bytes.try_into().ok()
+        read_key(&file).ok_or_else(|| NoKey::Absent(format!("{} is not a key", file.display())))
     }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, owner, make);
+        Err(NoKey::Absent("no machine key on this system".into()))
+    }
+}
+
+/// Whether this process is root's (whose builds sign with the machine's key, never one in a HOME
+/// that `sudo` kept: Q-1578's second review).
+fn is_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    false
+}
+
+/// The key this process's builds sign with and its runs check first: root's the machine's, any
+/// other user's their own.
+fn own_key(program: &Path, make: bool) -> Result<[u8; 32], NoKey> {
+    if is_root() {
+        machine_key(Path::new(MACHINE_KEY_DIR), 0, make)
+    } else {
+        user_key(program, make)
+    }
+}
+
+/// 32 random bytes, a new file at `file` with `mode`, put in place only where none is: two first
+/// builds keep the one made first.
+fn new_key(file: &Path, mode: u32) -> std::io::Result<()> {
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let tmp = beside(file, "new").map_err(std::io::Error::other)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
+    let wrote = o.open(&tmp).and_then(|mut f| f.write_all(&key));
+    #[cfg(unix)]
+    if wrote.is_ok() {
+        // As asked, whatever the umask.
+        let _ = std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(mode));
+    }
+    let linked = wrote.and_then(|_| std::fs::hard_link(&tmp, file));
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A key file's 32 bytes, read without following a link.
+fn read_key(file: &Path) -> Option<[u8; 32]> {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW);
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut o.open(file).ok()?, &mut bytes).ok()?;
+    bytes.try_into().ok()
 }
 
 /// Whether `p` is this user's, no link, with none of `mode`'s bits.
@@ -441,6 +618,9 @@ fn public_env_now(names: impl Iterator<Item = String>) -> BTreeMap<String, Optio
 pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String> {
     let dir = cache_dir(it);
     let place = cache_place(&dir)?;
+    if let Some(why) = not_the_caches(&place, &dir) {
+        return Err(why);
+    }
     let mut out = Writer::new(&place)?;
 
     let whole_js = it.client_js();
@@ -599,10 +779,11 @@ pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String>
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("cannot encode manifest: {e}"))?;
     out.put("manifest.json", manifest_json.as_bytes())?;
-    match user_key(it.src_dir(), true) {
-        Some(key) => out.put("manifest.mac", manifest_mac(&key, manifest_json.as_bytes()).as_bytes())?,
-        None => eprintln!(
-            "quillo: no key of this user's alone for the client cache (in $XDG_CACHE_HOME/quillo or ~/.cache/quillo); `quillo run` compiles the client at start instead of using {}",
+    match own_key(it.src_dir(), true) {
+        Ok(key) => out.put("manifest.mac", manifest_mac(&key, manifest_json.as_bytes()).as_bytes())?,
+        Err(no) => eprintln!(
+            "quillo: no key for the client cache: {}; `quillo run` compiles the client at start instead of using {}",
+            no.why(),
             dir.display()
         ),
     }
@@ -679,7 +860,7 @@ pub fn try_load_cached(it: &mut Interp) -> Result<bool, QuilloError> {
             return Ok(false);
         }
     };
-    try_load_as(it, &shown, &dir, root_owner())
+    try_load_as(it, &shown, &dir, root_owner(), Path::new(MACHINE_KEY_DIR))
 }
 
 /// The owner whose `.quillo/client` this process serves without its own key: root's, built as
@@ -711,8 +892,8 @@ fn owned_by(m: &std::fs::Metadata, owner: Option<u32>) -> bool {
 }
 
 /// `try_load_cached` of the cache at `dir` (where `shown` leads), trusting one wholly of
-/// `owner`'s besides this user's own.
-fn try_load_as(it: &mut Interp, shown: &Path, dir: &Path, owner: Option<u32>) -> Result<bool, QuilloError> {
+/// `owner`'s, signed with `owner`'s key in `machine`, besides this user's own.
+fn try_load_as(it: &mut Interp, shown: &Path, dir: &Path, owner: Option<u32>, machine: &Path) -> Result<bool, QuilloError> {
     let no_build = crate::native::NO_BUILD.load(Ordering::Relaxed);
     let stale = |why: &str| -> Result<bool, QuilloError> {
         if no_build {
@@ -741,10 +922,17 @@ fn try_load_as(it: &mut Interp, shown: &Path, dir: &Path, owner: Option<u32>) ->
         return stale("source or build version mismatch");
     }
     // Whose it is first: a manifest from elsewhere stops nothing (Q-1578's review).
-    let Some(by_owner) = signed_here(dir, &manifest_bytes, it.src_dir(), owner) else {
+    let Some(by_owner) = signed_here(dir, &manifest_bytes, it.src_dir(), owner, machine) else {
+        // Why this user's key is none, where it is not theirs (`sudo quillo build` with their
+        // HOME; Q-1578's second review).
+        let why = match own_key(it.src_dir(), false) {
+            Err(NoKey::NotOwn(w)) => format!(" (and {w})"),
+            _ => String::new(),
+        };
         not_served(&format!(
-            "{} was not written by `quillo build` as this user on this machine",
-            shown.display()
+            "{} was not written by `quillo build` as this user on this machine{}",
+            shown.display(),
+            why
         ));
         return Ok(false);
     };
@@ -792,7 +980,9 @@ fn read_own(dir: &Path, name: &str, owner: Option<u32>) -> Option<Vec<u8>> {
 /// the verified payload of this binary holds at its own `.quillo/client`, or, with the folder,
 /// the manifest and its signature `owner`'s alone, `owner`'s: Some(the owner its files must have
 /// too), None when it is none of these.
-fn signed_here(dir: &Path, bytes: &[u8], program: &Path, owner: Option<u32>) -> Option<Option<u32>> {
+/// `owner`'s must be signed with its key in `machine` too: root's files alone are what `sudo git
+/// clone` makes as well (FEEDBACK107.md, Q-1578's second review; branch feedback107-109).
+fn signed_here(dir: &Path, bytes: &[u8], program: &Path, owner: Option<u32>, machine: &Path) -> Option<Option<u32>> {
     if let Some((data_dir, sha)) = crate::binary::packed_sha256(".quillo/client/manifest.json") {
         let same_dir = match (std::fs::canonicalize(dir), std::fs::canonicalize(data_dir.join(".quillo/client"))) {
             (Ok(a), Ok(b)) => a == b,
@@ -802,14 +992,14 @@ fn signed_here(dir: &Path, bytes: &[u8], program: &Path, owner: Option<u32>) -> 
             return Some(None);
         }
     }
-    if let (Some(key), Some(mac)) = (user_key(program, false), read_own(dir, "manifest.mac", None)) {
-        if crate::crypto::same(manifest_mac(&key, bytes).as_bytes(), &mac) {
-            return Some(None);
-        }
+    let signed = |key: &[u8; 32], owner: Option<u32>| read_own(dir, "manifest.mac", owner).is_some_and(|mac| crate::crypto::same(manifest_mac(key, bytes).as_bytes(), &mac));
+    if own_key(program, false).is_ok_and(|key| signed(&key, None)) {
+        return Some(None);
     }
+    let o = owner?;
     let mine = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| owned_by(&m, owner));
-    let mac_ok = std::fs::symlink_metadata(dir.join("manifest.mac")).is_err() || mine("manifest.mac");
-    (owner.is_some() && std::fs::symlink_metadata(dir).is_ok_and(|m| owned_by(&m, owner)) && mine("manifest.json") && mac_ok).then_some(owner)
+    let whole = std::fs::symlink_metadata(dir).is_ok_and(|m| owned_by(&m, owner)) && mine("manifest.json");
+    (whole && machine_key(machine, o, false).is_ok_and(|key| signed(&key, owner))).then_some(owner)
 }
 
 /// Whether `h` is a hash a cached file is named by: 16 hex digits, 17 with a lazy module's first.
@@ -957,25 +1147,34 @@ mod tests {
     use super::*;
 
     // A cache wholly of the trusted owner's (root's, where a release is built as root and served by
-    // a service's user) is served without this user's key; one file or folder of anyone else's, or
-    // that others may write, and it is not. Tests cannot make files root's, so the owner here is
-    // this user, given as root would be (FEEDBACK107.md, Q-1578's review; branch feedback107-109).
+    // a service's user), signed with the owner's machine key, is served without this user's key;
+    // unsigned (what `sudo git clone` brings), one file or folder of anyone else's or that others
+    // may write, or a machine key that is not the owner's alone, and it is not. Tests cannot make
+    // files root's, so the owner here is this user, given as root would be, and the machine key's
+    // folder a temporary one (FEEDBACK107.md, Q-1578's reviews; branch feedback107-109).
     #[cfg(unix)]
     #[test]
     fn a_cache_wholly_of_the_owners_is_served() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let d = std::env::temp_dir().join(format!("quillo-cc-owner-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let main = d.join("app.qwe");
+        std::fs::create_dir_all(d.join("app")).unwrap();
+        let main = d.join("app/app.qwe");
         std::fs::write(&main, "component Counter() {\n    state n = 0\n    return <button onclick={() => { n += 1 }}>{str(n)}</button>\n}\nroute GET / = <html><body><Counter/></body></html>\n").unwrap();
-        let mut it = Interp::new(&d);
+        let mut it = Interp::new(&d.join("app"));
         it.load_file(&main).unwrap();
         build_and_write(&it, None).unwrap();
         let dir = cache_dir(&it);
-        // Not under this user's key: as root's build is to the service's user.
-        std::fs::write(dir.join("manifest.mac"), "0".repeat(64)).unwrap();
         let set = |p: &Path, mode: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        let me = std::fs::metadata(&dir).unwrap().uid();
+        // The machine's key, as root's build makes it (0644 in a 0755 folder).
+        let machine = d.join("machine");
+        let key = machine_key(&machine, me, true).ok().unwrap();
+        assert_eq!(std::fs::metadata(machine.join("client-cache.key")).unwrap().permissions().mode() & 0o777, 0o644);
+        assert_eq!(std::fs::metadata(&machine).unwrap().permissions().mode() & 0o777, 0o755);
+        let manifest = std::fs::read(dir.join("manifest.json")).unwrap();
+        let mac = dir.join("manifest.mac");
+        std::fs::write(&mac, manifest_mac(&key, &manifest)).unwrap();
         let mut all = vec![dir.clone()];
         for sub in ["r", "b", "c", "d"] {
             all.push(dir.join(sub));
@@ -989,28 +1188,50 @@ mod tests {
         for f in ["manifest.json", "manifest.mac", "quillo.js"] {
             set(&dir.join(f), 0o644);
         }
-        let me = std::fs::metadata(&dir).unwrap().uid();
         let real = cache_place(&dir).unwrap();
-        let mut it = Interp::new(&d);
+        let mut it = Interp::new(&d.join("app"));
         it.load_file(&main).unwrap();
-        assert!(try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
-        assert!(!try_load_as(&mut it, &dir, &real, Some(me + 1)).unwrap());
-        assert!(!try_load_as(&mut it, &dir, &real, None).unwrap());
-        // A bundle others may write; then a folder.
+        let mut load = |owner: Option<u32>| try_load_as(&mut it, &dir, &real, owner, &machine).unwrap();
+        assert!(load(Some(me)));
+        assert!(!load(Some(me + 1)));
+        assert!(!load(None));
+        // Not signed with the machine's key: brought, not built (`sudo git clone`).
+        std::fs::write(&mac, "0".repeat(64)).unwrap();
+        assert!(!load(Some(me)));
+        std::fs::remove_file(&mac).unwrap();
+        assert!(!load(Some(me)));
+        std::fs::write(&mac, manifest_mac(&key, &manifest)).unwrap();
+        set(&mac, 0o644);
+        assert!(load(Some(me)));
+        // A bundle others may write; then a folder; then the signature.
         let b = std::fs::read_dir(dir.join("b")).unwrap().next().unwrap().unwrap().path();
         set(&b, 0o664);
-        assert!(!try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        assert!(!load(Some(me)));
         set(&b, 0o644);
-        assert!(try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        assert!(load(Some(me)));
         set(&dir.join("r"), 0o775);
-        assert!(!try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        assert!(!load(Some(me)));
         set(&dir.join("r"), 0o755);
-        set(&dir.join("manifest.mac"), 0o666);
-        assert!(!try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
-        std::fs::remove_file(dir.join("manifest.mac")).unwrap();
-        assert!(try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        set(&mac, 0o666);
+        assert!(!load(Some(me)));
+        set(&mac, 0o644);
         set(&dir, 0o775);
-        assert!(!try_load_as(&mut it, &dir, &real, Some(me)).unwrap());
+        assert!(!load(Some(me)));
+        set(&dir, 0o755);
+        assert!(load(Some(me)));
+        // The machine's key others may write, its folder too, or a link to one.
+        let kf = machine.join("client-cache.key");
+        set(&kf, 0o664);
+        assert!(!load(Some(me)));
+        set(&kf, 0o644);
+        set(&machine, 0o775);
+        assert!(!load(Some(me)));
+        set(&machine, 0o755);
+        std::fs::rename(&kf, d.join("elsewhere.key")).unwrap();
+        std::os::unix::fs::symlink(d.join("elsewhere.key"), &kf).unwrap();
+        assert!(!load(Some(me)));
+        assert!(matches!(machine_key(&machine, me, false), Err(NoKey::NotOwn(_))));
+        assert!(matches!(machine_key(&d.join("none"), me, false), Err(NoKey::Absent(_))));
         let _ = std::fs::remove_dir_all(&d);
     }
 }
