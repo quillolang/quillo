@@ -2865,6 +2865,75 @@ pub(crate) fn said_name(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// `str` in `str.upper("a")`: the builtin a type's name holds, called as a module
+/// (FEEDBACK108.md, Q-1626; branch feedback107-109).
+#[inline]
+fn type_named(obj: &Expr, recv: &Value) -> bool {
+    matches!((obj, recv), (Expr::Ident(m, _), Value::Builtin(b, _)) if matches!(*b, "str" | "int" | "float" | "dec") && *b == m.as_str())
+}
+
+/// `: two(a: int, b: int), lib/m.qwe:15`: a function as it is declared and where, for an arity
+/// error, as `quillo check` says it. The file as the run shows files, never an absolute path: one
+/// outside the folder it runs in by its name alone (FEEDBACK108.md, Q-1633; branch
+/// feedback107-109).
+#[cold]
+fn sig_shown(def: &FnDef) -> String {
+    let ps: Vec<String> = def
+        .params
+        .iter()
+        .map(|p| {
+            let mut t = p.name.to_string();
+            if let Some(ty) = &p.ty {
+                t.push_str(&format!(": {}", ty.text()));
+            }
+            if let Some(e) = &p.default {
+                t.push_str(&format!(" = {}", crate::ast::written(e)));
+            }
+            t
+        })
+        .collect();
+    let name = if def.name.starts_with('<') { String::new() } else { def.name.clone() };
+    let at = match (&def.file, def.line) {
+        (Some(f), l) if l > 0 => {
+            let shown = crate::error::shown_path(f);
+            let shown = if std::path::Path::new(&shown).is_absolute() || shown.starts_with("..") {
+                std::path::Path::new(&**f).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+            } else {
+                shown
+            };
+            if shown.is_empty() { String::new() } else { format!(", {}:{}", shown, l) }
+        }
+        _ => String::new(),
+    };
+    format!(": {}({}){}", name, ps.join(", "), at)
+}
+
+/// A `let` or `for` pattern that does not match its value: the pattern as written, the value,
+/// and which part does not fit (`ast::pattern_miss`), with the item's place for a loop
+/// (FEEDBACK108.md, Q-1630; branch feedback107-109).
+#[cold]
+fn pattern_failed(word: &str, pat: &Pattern, v: &Value, item: Option<usize>) -> String {
+    let kind = match v {
+        Value::Nil => "null".to_string(),
+        other => {
+            let n = other.type_name();
+            format!("{} {}", crate::ast::article(n), n)
+        }
+    };
+    let items = match v {
+        Value::List(l) => Some(l.len()),
+        _ => None,
+    };
+    let has = |k: &str| matches!(v, Value::Map(m) if m.get(k).is_some());
+    let at = item.map_or(String::new(), |i| format!("item {}, ", i));
+    let head = format!("`{} {}` does not match {}{}", word, crate::ast::pattern_written(pat), at, short(v));
+    match crate::ast::pattern_miss(pat, &kind, items, &has) {
+        Some(why) if why.starts_with("takes") => format!("{}: it {}", head, why),
+        Some(why) => format!("{}: {}", head, why),
+        None => head,
+    }
+}
+
 pub(crate) fn short(v: &Value) -> String {
     let r = v.repr();
     if r.chars().count() > 40 {
@@ -4394,7 +4463,7 @@ impl Interp {
                 let v = self.eval(e, env)?;
                 let mut binds = Vec::new();
                 if self.match_pat(p, &v, Mode::Strict, env, &mut binds)?.is_none() {
-                    return fail(*line, format!("`let` pattern does not match {}", short(&v)));
+                    return fail(*line, pattern_failed("let", p, &v, None));
                 }
                 for (n, v) in binds {
                     define(env, &n, v);
@@ -6303,7 +6372,7 @@ impl Interp {
                 rounds += 1;
                 // Left by an error or `return`, its scope is ended first (FEEDBACK65.md, Q-941;
                 // branch feedback65).
-                let v = match self.for_step(pat, Value::Int(i), body, env, &mut scope, &mut outside, line, keep) {
+                let v = match self.for_step(pat, Value::Int(i), body, env, &mut scope, &mut outside, line, keep, rounds.saturating_sub(1) as usize) {
                     Ok(v) => v,
                     Err(x) => return Err(ended(scope, x)),
                 };
@@ -6355,7 +6424,7 @@ impl Interp {
                     }
                 }
                 let item = &items[idx];
-                let v = match self.for_step(pat, item.clone(), body, env, &mut scope, &mut outside, line, keep) {
+                let v = match self.for_step(pat, item.clone(), body, env, &mut scope, &mut outside, line, keep, idx) {
                     Ok(v) => v,
                     Err(x) => return Err(ended(scope, x)),
                 };
@@ -6378,7 +6447,7 @@ impl Interp {
     /// One step of a loop: `item` bound by `pat` in a scope of its own (the
     /// last step's again, when nothing kept it), and the body's value.
     #[allow(clippy::too_many_arguments)]
-    fn for_step(&mut self, pat: &Pattern, item: Value, body: &Expr, env: &Env, scope: &mut Option<Env>, outside: &mut bool, line: u32, keep: bool) -> Result<Value, Ctrl> {
+    fn for_step(&mut self, pat: &Pattern, item: Value, body: &Expr, env: &Env, scope: &mut Option<Env>, outside: &mut bool, line: u32, keep: bool, idx: usize) -> Result<Value, Ctrl> {
         self.within_limit(line)?;
         if self.fuel != u64::MAX {
             self.burn(line)?;
@@ -6399,7 +6468,7 @@ impl Interp {
             } else {
                 let mut binds = Vec::new();
                 if self.match_pat(pat, &item, Mode::Strict, env, &mut binds)?.is_none() {
-                    return fail(line, format!("`for` pattern does not match {}", short(&item)));
+                    return fail(line, pattern_failed("for", pat, &item, Some(idx)));
                 }
                 for (n, x) in binds {
                     define(sc, &n, x);
@@ -6609,7 +6678,19 @@ impl Interp {
                 return Ok(Value::Nil);
             }
             // A name by `eval_receiver`; anything else is a value already.
-            let recv = if let Expr::Ident(..) = &**obj { self.eval_receiver(obj, name, env)? } else { self.eval(obj, env)? };
+            let recv = if let Expr::Ident(m, _) = &**obj {
+                match self.eval_receiver(obj, name, env) {
+                    Ok(v) => v,
+                    // `list.len([1])`: a type's name, which is no value (FEEDBACK108.md, Q-1626;
+                    // branch feedback107-109).
+                    Err(e) => match crate::check::type_as_module(m, name, args, matches!(lookup(env, name), Some(Value::Builtin(..)))) {
+                        Some(msg) if lookup(env, m).is_none() => return fail(line, msg),
+                        _ => return Err(e),
+                    },
+                }
+            } else {
+                self.eval(obj, env)?
+            };
             // `json.stringify(...)` where a variable named `json` hides the
             // module (FEEDBACK9.md, Q-069; branch feedback9-fixes).
             if let Expr::Ident(m, _) = &**obj {
@@ -6638,6 +6719,13 @@ impl Interp {
                     Value::Builtin("__site_call", crate::sites::call)
                 }
                 None => match lookup(env, name).filter(|f| matches!(f, Value::Func(_) | Value::Builtin(..))) {
+                    // `str.upper("a")`, `int.parse("5")`: the builtin of a type's name, used as a
+                    // module (FEEDBACK108.md, Q-1626; branch feedback107-109).
+                    found if type_named(obj, &recv) => {
+                        let Expr::Ident(m, _) = &**obj else { return fail(line, String::new()) };
+                        let builtin = matches!(found, Some(Value::Builtin(..)));
+                        return fail(line, crate::check::type_as_module(m, name, args, builtin).unwrap_or_default());
+                    }
                     Some(f) => {
                         argv.push(recv);
                         f
@@ -7438,11 +7526,12 @@ impl Interp {
             return fail(
                 line,
                 format!(
-                    "`{}` takes {} argument{}, got {}",
+                    "`{}` takes {} argument{}, got {}{}",
                     def.name,
                     def.params.len(),
                     if def.params.len() == 1 { "" } else { "s" },
-                    nargs
+                    nargs,
+                    sig_shown(def)
                 ),
             );
         }
@@ -7763,7 +7852,7 @@ impl Interp {
                 Some(v) => (v, true),
                 None => match &p.default {
                     Some(d) => (self.eval(d, &scope)?, false),
-                    None => return fail(line, format!("missing argument `{}` in call to `{}`", p.name, def.name)),
+                    None => return fail(line, format!("missing argument `{}` in call to `{}`{}", p.name, def.name, sig_shown(def))),
                 },
             };
             if let (Some(ty), false) = (&p.ty, made && given) {
@@ -8156,7 +8245,12 @@ impl Interp {
         let it = self.eval(iter, env)?;
         // One scope for the rows, emptied for each, unless a row kept it.
         let mut scope: Option<Env> = None;
+        // The item's place, for a pattern that does not match it (FEEDBACK108.md, Q-1630; branch
+        // feedback107-109).
+        let mut k: usize = 0;
         let mut each = |this: &mut Self, item: &Value| -> Result<(), Ctrl> {
+            k += 1;
+            let k = k - 1;
             if !scope.as_mut().map_or(false, Scope::reuse) {
                 scope = Some(Scope::child(env));
             }
@@ -8168,7 +8262,7 @@ impl Interp {
             } else {
                 let mut binds = Vec::new();
                 if this.match_pat(pat, item, Mode::Strict, env, &mut binds)?.is_none() {
-                    return fail(line, format!("`for` pattern does not match {}", short(item)));
+                    return fail(line, pattern_failed("for", pat, item, Some(k)));
                 }
                 for (n, x) in binds {
                     define(scope, &n, x);

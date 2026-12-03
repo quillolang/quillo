@@ -365,7 +365,8 @@ print([both2(false), explicit(false), validate(1), early_null(1), bare(1), effec
     let d = diags(src);
     assert_eq!(said(src), Vec::<String>::new());
     // A typed function has its own, stronger check.
-    assert!(d.contains(&"20 `typed` must return int, but this returns null".to_string()), "{:?}", d);
+    // Where the null comes from (FEEDBACK108.md, Q-1625; branch feedback107-109).
+    assert!(d.contains(&"20 `typed` must return int, but it can reach its end after the `if` on line 20 and give null: add a `return` after it".to_string()), "{:?}", d);
 }
 
 #[test]

@@ -375,15 +375,15 @@ fn data_tables_keep_their_mistakes_said() {
     let d = dir("tables");
     let _gone = Gone(d.clone());
     let (said, _) = check_in(&d, &users, false);
-    assert_eq!(said, vec!["error: cannot multiply str and int".to_string(), "error: this map has no field `nosuch` (it has admin, age, city, email, id, name, score, tags)".to_string()]);
+    assert_eq!(said, vec!["error: cannot multiply str and int".to_string(), "error: `users.u7` has no field `nosuch` (it has admin, age, city, email, id, name, score, tags)".to_string()]);
     let (said, _) = check_in(&d, &i18n, false);
     assert_eq!(
         said,
         vec![
             "error: cannot multiply str and int".to_string(),
-            "error: this map has no field `nosuch` (it has k0, k1, k10, k100, k101, k102, k103, k104)".to_string(),
+            "error: `t.fr` has no field `nosuch` (it has k0, k1, k10, k100, k101, k102, k103, k104)".to_string(),
             "error: cannot subtract str and int".to_string(),
-            "error: this map has no field `xx` (did you mean `bg`?)".to_string(),
+            "error: `t` has no field `xx` (did you mean `bg`?)".to_string(),
         ]
     );
     let (said, _) = check_in(&d, &users, true);

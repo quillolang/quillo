@@ -187,7 +187,11 @@ fn patterns_say_what_they_cannot_do() {
     // A name that is used, a guard, and `_`: nothing said.
     assert!(diags("fn f(v) = match v {\n    n if n > 1 => n\n    data => len(data)\n}\nfn g(v) = match v { 1 => 1, _ => 2 }\n").is_empty());
     let d = diags("let [a, b] = [1]\nlet { name } = 5\nlet 1 = 2\nlet [c, e] = [1, 2]\nprint(a, b, name, c, e)\n");
-    assert_eq!(d.iter().filter(|w| w.contains("this `let` never matches")).count(), 3, "{:?}", d);
+    // Each said with the part that does not fit (FEEDBACK108.md, Q-1630; branch feedback107-109).
+    assert!(has(&d, 1, "`let [a, b]` does not match [1]: the list has 1 item, and the pattern takes 2"), "{:?}", d);
+    assert!(has(&d, 2, "`let { name }` takes a map, but the value is an int, 5"), "{:?}", d);
+    assert!(has(&d, 3, "this `let` never matches the value it is given, so it fails every time it runs"), "{:?}", d);
+    assert_eq!(d.len(), 3, "{:?}", d);
     // Route patterns: a name for a type, and a type the program does not have.
     let d = diags("route GET /d ? { page: itn } = `page ${itn}`\nroute POST /a { json: Usr } = json\nroute GET /e ? { page: int, data: str } = page\n");
     assert!(has(&d, 1, "`itn` here is a name") && has(&d, 2, "there is no type `Usr`"), "{:?}", d);
@@ -233,7 +237,7 @@ fn misspelt_markup_is_said() {
 // Q-511: `request` has the fields the server gives it.
 #[test]
 fn a_typo_in_requests_fields_is_said() {
-    assert_eq!(diags("route GET /e = request.qurey.name ?? \"none\"\n"), ["1 this map has no field `qurey` (did you mean `query`?)"]);
+    assert_eq!(diags("route GET /e = request.qurey.name ?? \"none\"\n"), ["1 `request` has no field `qurey` (did you mean `query`?)"]);
     assert!(diags("route POST /f = [request.method, request.path, request.query, request.query_string, request.params, request.headers, request.cookies, request.body, request.json, request.form, request.files, request.ip, request.id, request.call, request.caller, request.user, request.forwarded]\n").is_empty());
 }
 
@@ -270,12 +274,12 @@ fn a_call_before_what_it_reads_is_defined_is_said() {
 fn a_lambdas_arguments_are_counted() {
     let d = diags("let f = (a, b) => a + b\nprint(f(1))\nprint(f(1, 2, 3))\nprint(map([1, 2], (a, b) => a + b))\nprint(reduce([1, 2], 0, (x) => x))\nprint(filter([1], () => true))\nprint(sort_by([1], (a, b) => a))\n");
     assert_eq!(d, [
-        "2 missing argument `b` in call to `f`",
-        "3 `f` takes 2 arguments, got 3",
+        "2 missing argument `b` in call to `f`: f(a, b), t.qwe:1",
+        "3 `f` takes 2 arguments, got 3: f(a, b), t.qwe:1",
         "4 `map` passes its function one item, but this one takes 2: for the index, `for [i, x] in enumerate(xs) => ...`, which gives a list too",
         "5 `reduce` passes the total so far and an item: `reduce(xs, 0, (total, x) => total + x)`",
         "6 `filter` passes its function one item, but this one takes 0",
-        "7 `sort_by` passes one item, not two to compare: give what to sort by, `sort_by(xs, (x) => x.n)`",
+        "7 `sort_by` gives its function one item, not two to compare: say what to sort by, `sort_by(xs, (x) => x.n)`",
     ]);
     // Defaults may be left out; a reassigned variable is not held to its first lambda.
     assert!(diags("print(map([1, 2], (x, y = 0) => x + y))\nprint(reduce([1, 2], 0, (t, x) => t + x))\nlet k = (x) => x\nk = (x, y) => x\nprint(k(1, 2))\n").is_empty());
@@ -508,12 +512,13 @@ fn builtin_calls_say_what_they_take() {
         ("print(upper(\"a\", \"b\"))\n", "1 `upper` takes 1 argument, got 2: upper(s)"),
         ("fn f(a) = a\nprint(f(a: 1))\n", "2 there are no named arguments: give the value alone, `f(...)`, or pass a map with the names, `f({ a: ... })`"),
         ("let n = 1\nn -= \"a\"\n", "2 cannot subtract int and str"),
-        ("let xs = [1]\nxs += 2\n", "2 cannot add list and int"),
+        ("let xs = [1]\nxs += 2\n", "2 cannot add list and int: `xs += [2]` adds an item"),
     ] {
         assert_eq!(diags(src), [want], "{}", src);
     }
-    // A program's own function keeps its parameters' names, and no shape.
-    assert_eq!(diags("fn f(a, b) = a\nprint(f(1))\n"), ["2 missing argument `b` in call to `f`"]);
+    // A program's own function keeps its parameters' names, and shows how it is declared and
+    // where (FEEDBACK108.md, Q-1633; branch feedback107-109).
+    assert_eq!(diags("fn f(a, b) = a\nprint(f(1))\n"), ["2 missing argument `b` in call to `f`: f(a, b), t.qwe:1"]);
     // What `+=` and `-=` may do stays allowed: a float added to an int, text to text, a list to
     // a list, and any once `=` gives the variable another value.
     assert!(diags("let n = 1\nn += 0.5\nlet s = \"\"\ns += \"a\"\nlet xs = []\nxs += [1]\nlet m = 1\nm = \"x\"\nm += \"y\"\nprint(n, s, xs, m, str(1), max([1, 2]), reduce([1], 0, (a, x) => a + x))\n").is_empty());

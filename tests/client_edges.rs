@@ -137,7 +137,7 @@ fn enumerate_and_ranges_in_a_loop() {
     same_is("", "let out = []\nfor [i, { n }] in enumerate([{ n: 5 }]) { out = out + [i + n] }\nout", "[5]");
     same_is("", "let out = []\nfor [0, x] in enumerate([\"a\"]) { out = out + [x] }\nout", "[\"a\"]");
     same_is("", "let out = []\nfor x in enumerate([\"a\"]) { out = out + [x] }\nout", "[[0, \"a\"]]");
-    same_is("", "let out = []\nfor [i, x, y] in enumerate([[1, 2]]) { out = out + [i] }\nout", "ERROR: `for` pattern does not match [0, [1, 2]]");
+    same_is("", "let out = []\nfor [i, x, y] in enumerate([[1, 2]]) { out = out + [i] }\nout", "ERROR: `for [i, x, y]` does not match item 0, [0, [1, 2]]: the list has 2 items, and the pattern takes 3");
     same_is("", "let out = []\nfor i in 1..3 { out = out + [i] }\nout", "[1, 2]");
     same_is("", "let out = []\nfor i in range(2, 4) { out = out + [i] }\nout", "[2, 3]");
     same_is("", "let out = []\nfor [a, b] in [[1, 2]] { out = out + [a + b] }\nout", "[3]");

@@ -4065,6 +4065,25 @@ struct Checker {
     /// a use reads each against the types there, where those names still mean what they meant
     /// (found in review: a `let` of four others, each of four more, was read 4^k times; a `let`
     /// that rebinds a name read itself again; a big test was copied into each `let` that named it).
+    /// What came before a call's parentheses, for the call `apply` is told next: a value piped
+    /// in, or the value it is called on, as written when short (FEEDBACK108.md, Q-1628 and
+    /// Q-1629; branch feedback107-109).
+    call_lead: Option<Lead>,
+    /// Top-level variables whose value is the server's (`client::collect_private`), the `let`s
+    /// that hold functions (made in the browser from their definitions), and why each function
+    /// of the program cannot be compiled for the browser, once asked (`browser_reach`;
+    /// FEEDBACK108.md, Q-1622; branch feedback107-109).
+    private_from: Option<*const Vec<Item>>,
+    private_lets: Option<HashMap<String, LetAt>>,
+    private_sources: HashSet<String>,
+    private_env: bool,
+    private_memo: HashMap<String, bool>,
+    private_fn_memo: HashMap<String, bool>,
+    fn_lets: HashMap<String, Option<(Arc<str>, u32, Expr)>>,
+    reach_memo: HashMap<String, Option<std::rc::Rc<Reach>>>,
+    reach_busy: HashSet<String>,
+    reach_said: HashSet<(Arc<str>, u32, String)>,
+    styling: u32,
     aliases: HashMap<BKey, std::rc::Rc<(Vec<usize>, Vec<usize>)>>,
     held_tests: Vec<HeldTest>,
     held_index: HashMap<String, usize>,
@@ -4450,6 +4469,18 @@ impl Checker {
             fallback_left: 0,
             truth_later: Vec::new(),
             aliases: HashMap::new(),
+            call_lead: None,
+            private_from: None,
+            private_lets: None,
+            private_sources: HashSet::new(),
+            private_env: false,
+            private_memo: HashMap::new(),
+            private_fn_memo: HashMap::new(),
+            fn_lets: HashMap::new(),
+            reach_memo: HashMap::new(),
+            reach_busy: HashSet::new(),
+            reach_said: HashSet::new(),
+            styling: 0,
             held_tests: Vec::new(),
             held_index: HashMap::new(),
             binds: HashMap::default(),
@@ -5278,6 +5309,90 @@ impl Checker {
     }
 
     /// `lib/a.qwe:1`: a place in the program, from the main file's folder.
+    /// `: two(a: int, b: int), lib/m.qwe:15`: a function of the program's as it is declared, and
+    /// where, always with its file (FEEDBACK108.md, Q-1633; branch feedback107-109).
+    fn sig_shown(&self, sig: &Sig, said: &str) -> String {
+        let Some(d) = &sig.def else { return String::new() };
+        let ps: Vec<String> = d
+            .params
+            .iter()
+            .map(|p| {
+                let mut t = p.name.to_string();
+                if let Some(ty) = &p.ty {
+                    t.push_str(&format!(": {}", written_text(ty)));
+                }
+                if let Some(e) = &p.default {
+                    t.push_str(&format!(" = {}", crate::ast::written(e)));
+                }
+                t
+            })
+            .collect();
+        // Where it is: the program's top-level name, or, for one made in place (a lambda), its
+        // file as the parser was told, else the file being read.
+        let file = self.globals.get(sig.name.as_str()).filter(|g| &*g.file != "<builtin>" && g.line == d.line).map(|g| g.file.to_string()).or_else(|| d.file.as_deref().map(str::to_string)).unwrap_or_else(|| self.file.to_string());
+        let at = if d.line > 0 { format!(", {}", self.place(&file, d.line)) } else { String::new() };
+        format!(": {}({}){}", said, ps.join(", "), at)
+    }
+
+    /// `shown_at`, but a file outside the program's folder by its name alone: what a new message
+    /// says of a place may reach a page (the --watch overlay), which shows no absolute path
+    /// (FEEDBACK108.md, Q-1622 and Q-1633; branch feedback107-109).
+    fn place(&self, f: &str, l: u32) -> String {
+        let at = self.shown_at(f, l);
+        // Outside the program's folder, `../shared/h.qwe` too: its name, as `run` says it.
+        if Path::new(&at).is_absolute() || at.starts_with("..") {
+            let name = Path::new(f).file_name().map_or_else(|| f.to_string(), |n| n.to_string_lossy().into_owned());
+            format!("{}:{}", name, l)
+        } else {
+            at
+        }
+    }
+
+    /// The map a field is read of, as a message names it: `` `u` (a User) ``, `` `w.a` ``, `` a User
+    /// (from `k()`) ``, or "this map" when it is neither written short nor of a type declared
+    /// (FEEDBACK108.md, Q-1624; branch feedback107-109).
+    fn map_named(&self, obj: &Expr) -> String {
+        let named = self.declared_name(obj);
+        match (expr_shown(obj), named) {
+            (Some(x), Some(n)) if matches!(obj, Expr::Ident(..) | Expr::Field(..) | Expr::Index(..)) => format!("`{}` ({} {})", x, crate::ast::article(&n), n),
+            (Some(x), None) if matches!(obj, Expr::Ident(..) | Expr::Field(..) | Expr::Index(..)) => format!("`{}`", x),
+            (Some(x), Some(n)) => format!("{} {} (from `{}`)", crate::ast::article(&n), n, x),
+            (Some(x), None) => format!("the map from `{}`", x),
+            (None, Some(n)) => format!("this {}", n),
+            (None, None) => "this map".to_string(),
+        }
+    }
+
+    /// The record type the code declares a value to be, by its name: a parameter's annotation,
+    /// what a function says it returns, a record made by its type's name. Never guessed from the
+    /// fields, which two types may share (found in review; FEEDBACK108.md, Q-1624; branch
+    /// feedback107-109).
+    fn declared_name(&self, obj: &Expr) -> Option<String> {
+        let named = |ty: &Ty| -> Option<String> {
+            match (ty.names.as_slice(), &ty.fields) {
+                ([n], None) if record(n).is_some() => Some(n.clone()),
+                _ => None,
+            }
+        };
+        match obj {
+            Expr::Ident(n, _) if self.binding(n).is_some_and(|v| v.kind == Kind::Param) => {
+                let p = self.fns.iter().rev().filter_map(|f| f.def.as_ref()).find_map(|d| d.params.iter().find(|p| p.name == *n))?;
+                named(p.ty.as_ref()?)
+            }
+            Expr::Call(f, _, _) => match &**f {
+                // `Invoice({ id: 1 })`: the type's own maker, not a function of that name.
+                Expr::Ident(n, _) if record(n).is_some() && !self.binding(n).is_some_and(|v| v.sig.as_ref().is_some_and(|s| s.def.is_some() && !s.builtin)) => Some(n.to_string()),
+                Expr::Ident(n, _) => {
+                    let sig = self.binding(n)?.sig.clone()?;
+                    let d = sig.def.as_ref().filter(|_| !sig.builtin)?;
+                    named(d.ret.as_ref()?)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn shown_at(&self, f: &str, l: u32) -> String {
         let dir = Path::new(&*self.main).parent().unwrap_or(Path::new(""));
         let short = Path::new(f).strip_prefix(dir).unwrap_or(Path::new(f));
@@ -5407,6 +5522,14 @@ impl Checker {
             let detail = format!("{}  (JavaScript, in the browser: {})", name, src);
             self.out.symbols.push(Symbol { name: name.clone(), kind: SymbolKind::Variable, file: file.to_string(), line, detail });
             self.globals.insert(name, Var { t: T::of(ANY), sig: None, file, line, kind: Kind::Global, used: true, ready: true, decl: 0 });
+        }
+        // What browser code may not read or call, through the program's own functions and values
+        // too: asked only of a program with a component (FEEDBACK108.md, Q-1622; branch
+        // feedback107-109).
+        if order.iter().any(|it| matches!(&it.stmt, Stmt::Fn(d) if d.component)) {
+            // Which values are the server's is worked out when browser code first reads one
+            // (`is_private`): `order` lives until the end of this walk.
+            self.private_from = Some(&order as *const Vec<Item>);
         }
         // The types that name themselves with nothing between (`type Ab = Ab | int`): a value of
         // one could be anything, so each is an error, found once over the definitions; the
@@ -5567,7 +5690,7 @@ impl Checker {
                     self.line = *line;
                     self.scopes.clear();
                     if self.literal_mismatch(p, e) {
-                        self.error("this `let` never matches the value it is given, so it fails every time it runs");
+                        self.error(let_never(p, e));
                     }
                     self.capital_let(p, e);
                     // A map written with `=` or `=>` (FEEDBACK108.md, Q-1616; branch feedback107-109).
@@ -5752,6 +5875,9 @@ impl Checker {
             self.diag_at(file, line, Severity::Error, msg);
         }
         self.out.walked = self.walked.get();
+        // `order` ends here (`is_private`).
+        self.private_from = None;
+        self.private_lets = None;
     }
 
     // ---- what a tool does (FEEDBACK56.md, Q-858 and B.3; branch feedback56) --------------
@@ -8006,7 +8132,33 @@ impl Checker {
     }
 
     fn browser_global(&mut self, name: &str, v: &Var) {
-        if self.in_component().is_none() || v.sig.is_some() {
+        if self.in_component().is_none() {
+            return;
+        }
+        // In a `server fn` written in the component (itself an error, said apart), nothing runs in
+        // the browser (found in review; FEEDBACK108.md, Q-1622; branch feedback107-109).
+        let on_server = self.fns.iter().rev().take_while(|f| f.component.is_none() || f.server).any(|f| f.server);
+        // A function of the program's, or a `let` holding functions, is compiled for the browser
+        // with what it reads and calls (FEEDBACK108.md, Q-1622; branch feedback107-109).
+        if self.quiet == 0 && self.styling == 0 && !on_server && (v.sig.as_ref().is_some_and(|s| !s.builtin && !s.server && !s.component && s.native.is_none()) || (v.sig.is_none() && self.fn_let(name).is_some())) {
+            if !self.assigned_globals.contains(name) && !(v.sig.is_none() && self.is_private(name)) {
+                self.browser_reach_said(name);
+            }
+        }
+        if v.sig.is_some() {
+            return;
+        }
+        // A value made of the server's own (`env`, a file, `uuid()`), which would be sent to every
+        // browser (Q-1622).
+        // A site's or a service's calls are said where they are made.
+        let called_away = self.sites.contains(name) || self.services.contains_key(name);
+        if self.quiet == 0 && self.styling == 0 && !on_server && !called_away && !self.assigned_globals.contains(name) && self.is_private(name) {
+            let c = self.in_component().unwrap();
+            let said = self.cur_written.clone().unwrap_or_else(|| name.to_string());
+            self.error(format!(
+                "`{}` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and <{}> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`",
+                said, c
+            ));
             return;
         }
         // Not for a parameter or a local of that name, in the program or a kit it uses
@@ -8021,6 +8173,333 @@ impl Checker {
                 c, said, said
             ));
         }
+    }
+
+    /// The definition of the top-level `let name = ...` when it holds functions written in it
+    /// (`{ check: (x) => ... }`), which the browser makes from it; found when first asked
+    /// (FEEDBACK108.md, Q-1622; branch feedback107-109).
+    fn fn_let(&mut self, name: &str) -> Option<(Arc<str>, u32, Expr)> {
+        if let Some(found) = self.fn_lets.get(name) {
+            return found.clone();
+        }
+        if !self.globals.get(name).is_some_and(|g| g.kind == Kind::Global && g.sig.is_none() && &*g.file != "<builtin>") {
+            return None;
+        }
+        // From the index of the program's `let`s, made once: a look through every statement for
+        // each name read was quadratic (found in review).
+        self.private_index();
+        let at = self.private_lets.as_ref().and_then(|l| l.get(name)).filter(|at| at.alone && !at.twice).map(|at| (at.file.clone(), at.line, at.e));
+        // SAFETY: as in `private_index`.
+        let found = at.and_then(|(file, line, e)| {
+            let e: &Expr = unsafe { &*e };
+            (!matches!(e, Expr::Lambda(_)) && holds_lambda(e)).then(|| (file, line, e.clone()))
+        });
+        self.fn_lets.insert(name.to_string(), found.clone());
+        found
+    }
+
+    /// Whether the top-level variable `name` holds what the server has of its own, as
+    /// `client::collect_private` finds it for `quillo run`: made, directly or through other such
+    /// variables and the program's functions, of `client::PRIVATE_SOURCES`, a plugin's function or
+    /// a service. Asked of one name, it reads only what that name's definition reaches, once each
+    /// (a walk of the whole program to the end took 8% of a large program's check; FEEDBACK108.md,
+    /// Q-1622; branch feedback107-109).
+    fn is_private(&mut self, name: &str) -> bool {
+        if !self.globals.get(name).is_some_and(|g| g.kind == Kind::Global && g.sig.is_none() && &*g.file != "<builtin>") {
+            return false;
+        }
+        self.private_var(name)
+    }
+
+    /// The top-level `let`s by the names they bind, and the sources and plugin functions a
+    /// private value is made of, the first time they are asked for.
+    fn private_index(&mut self) {
+        if self.private_lets.is_some() {
+            return;
+        }
+        let mut lets: HashMap<String, LetAt> = HashMap::new();
+        if let Some(order) = self.private_from {
+            // SAFETY: set by `run` to its own `order`, which outlives the walk this is asked in,
+            // and cleared before `run` returns.
+            let order: &Vec<Item> = unsafe { &*order };
+            for it in order {
+                if let Stmt::Let(p, e, line) = &it.stmt {
+                    let mut names = Vec::new();
+                    pattern_names(p, &mut names);
+                    let alone = matches!(p, Pattern::Bind(_));
+                    for n in names {
+                        let twice = lets.contains_key(&n);
+                        lets.insert(n, LetAt { e: e as *const Expr, file: it.file.clone(), line: *line, alone, twice });
+                    }
+                }
+            }
+        }
+        let own = |n: &str| self.globals.get(n).is_some_and(|g| &*g.file != "<builtin>" && g.sig.as_ref().map_or(true, |s| s.native.is_none()));
+        let mut sources: HashSet<String> = crate::client::PRIVATE_SOURCES.iter().filter(|s| !own(s)).map(|s| s.to_string()).collect();
+        sources.extend(self.globals.iter().filter(|(_, g)| g.sig.as_ref().is_some_and(|s| s.native.is_some() && s.effects != Some(0))).map(|(k, _)| k.clone()));
+        self.private_env = !own("env");
+        self.private_sources = sources;
+        self.private_lets = Some(lets);
+    }
+
+    fn private_var(&mut self, name: &str) -> bool {
+        if let Some(&known) = self.private_memo.get(name) {
+            return known;
+        }
+        self.private_index();
+        let Some(e) = self.private_lets.as_ref().and_then(|l| l.get(name)).map(|at| at.e) else { return false };
+        // A loop of definitions is not private by itself.
+        self.private_memo.insert(name.to_string(), false);
+        // SAFETY: as in `private_index`.
+        let e: &Expr = unsafe { &*e };
+        // A chain of `let`s as long as the program: the stack grows with it (found in review).
+        let found = crate::stack::maybe_grow(256 << 10, 4 << 20, || self.uses_private(e, false, Vec::new(), true) || self.uses_private(e, true, Vec::new(), false));
+        self.private_memo.insert(name.to_string(), found);
+        found
+    }
+
+    fn private_fn(&mut self, name: &str) -> bool {
+        if let Some(&known) = self.private_fn_memo.get(name) {
+            return known;
+        }
+        self.private_index();
+        let program = self.bodies.get(name).cloned().filter(|_| self.globals.get(name).is_some_and(|g| &*g.file != "<builtin>"));
+        let found = match program {
+            Some(d) => {
+                self.private_fn_memo.insert(name.to_string(), false);
+                let params = d.params.iter().map(|p| p.name.to_string()).collect();
+                crate::stack::maybe_grow(256 << 10, 4 << 20, || self.uses_private(&d.body, true, params, true))
+            }
+            // `env` and `read_file`, called as methods too, where the program has no own.
+            None => (name == "env" || name == "read_file") && self.private_sources.contains(name),
+        };
+        self.private_fn_memo.insert(name.to_string(), found);
+        found
+    }
+
+    /// `collect_private`'s `uses` (with `fns`) and `uses_in_fns` (without): whether `e` reads a
+    /// private source, variable or (with `fns`) function, past the names bound in it. `inside`
+    /// reads the functions written in it too.
+    fn uses_private(&mut self, e: &Expr, inside: bool, params: Vec<String>, fns: bool) -> bool {
+        enum Ev {
+            Name(String),
+            Field(String),
+        }
+        let sources = std::mem::take(&mut self.private_sources);
+        let env_builtin = self.private_env;
+        let (mut envs, mut public, mut direct) = (0usize, 0usize, false);
+        let mut seen: Vec<Ev> = Vec::new();
+        crate::client::each_free(e, inside, &mut crate::client::Bound::of(params), &mut |m, bound| {
+            let crate::client::Met::Expr(x) = m else { return };
+            // A source called as a method, or on a value that is no map.
+            let method = match x {
+                Expr::Call(c, _, _) => match &**c {
+                    Expr::Field(_, n, _) => Some(n),
+                    _ => None,
+                },
+                Expr::Field(recv, n, _) if matches!(&**recv, Expr::Lit(_) | Expr::Template(_) | Expr::List(_)) => Some(n),
+                _ => None,
+            };
+            if method.is_some_and(|n| sources.contains(n.as_str()) && !bound.has(n)) {
+                direct = true;
+            }
+            match x {
+                Expr::Ident(n, _) if env_builtin && n == "env" => envs += 1,
+                Expr::Ident(n, _) if sources.contains(n.as_str()) => direct = true,
+                Expr::Ident(n, _) => seen.push(Ev::Name(n.to_string())),
+                Expr::Field(_, n, _) if fns => seen.push(Ev::Field(n.clone())),
+                Expr::Call(f, args, _) if crate::client::public_env(f, args).is_some() => public += 1,
+                _ => {}
+            }
+        });
+        self.private_sources = sources;
+        if direct || envs > public {
+            return true;
+        }
+        for ev in seen {
+            let found = match ev {
+                Ev::Name(n) => (fns && self.services.contains_key(n.as_str())) || self.private_var(&n) || (fns && self.private_fn(&n)),
+                Ev::Field(n) => self.private_fn(&n),
+            };
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `name`, read or called by a component's code, said where what the browser cannot do is,
+    /// with the way there: ``rows.qwe:1: `db` is not available in the browser, where `rows` runs
+    /// for <C> (called at main.qwe:4): make `rows` a `server fn` `` (FEEDBACK108.md, Q-1622;
+    /// branch feedback107-109). Once for each place and component.
+    fn browser_reach_said(&mut self, name: &str) {
+        let Some(r) = self.browser_reach(name) else { return };
+        let Some(c) = self.in_component() else { return };
+        if !self.reach_said.insert((r.file.clone(), r.line, c.clone())) {
+            return;
+        }
+        // The calls from the component's code to the function where it is, said from the inside
+        // out as `path` keeps them: `called at a.qwe:2 by `mid`, called at a.qwe:3 by `top`, which
+        // <C> calls at a.qwe:6`. A long way shows its first three and its last (found in review).
+        let here = self.place(&self.file.clone(), self.line);
+        let mut way: Vec<String> = Vec::new();
+        for (i, (caller, file, line)) in r.path.head.iter().chain(r.path.last.iter()).enumerate() {
+            if i == 3 && r.path.count > 4 {
+                way.push(format!("… {} more", r.path.count - 4));
+            }
+            way.push(format!("called at {} by `{}`", self.place(file, *line), caller));
+        }
+        let called = if way.is_empty() { format!("called at {}", here) } else { format!("{}, which <{}> calls at {}", way.join(", "), c, here) };
+        let inner = &r.inner;
+        let msg = match &r.why {
+            Why::Reply => format!("`reply` answers a request, and `{}` runs in the browser for <{}> ({}): make `{}` a `server fn`, or return a value and let <{}> show it", inner, c, called, inner, c),
+            Why::With(effects) => format!("`{}` declares `with {}`, which the browser cannot do, and it runs there for <{}> ({}): make it a `server fn`", inner, effects, c, called),
+            Why::Missing(what) if r.value => format!("{}, where `{}`'s functions run for <{}> ({}): call them from a `server fn`", what, inner, c, called),
+            Why::Missing(what) => format!("{}, where `{}` runs for <{}> ({}): make `{}` a `server fn`", what, inner, c, called, inner),
+            Why::Changed(v) => format!("`{}` is a server variable that the program changes, and `{}` runs in the browser for <{}> ({}): make `{}` a `server fn`, or, for one each page has of its own, write `state {} = ...` at the top", v, inner, c, called, inner, v),
+            Why::Other(what) if r.value => format!("{}, and `{}`'s functions run in the browser for <{}> ({}): call them from a `server fn`", what, inner, c, called),
+            Why::Other(what) => format!("{}, and `{}` runs in the browser for <{}> ({}): make `{}` a `server fn`", what, inner, c, called, inner),
+        };
+        self.diag_at(r.file.clone(), r.line, Severity::Error, msg);
+    }
+
+    /// Why the function (or the `let` holding functions) `name` cannot be compiled for the browser,
+    /// as `quillo run` and `build` refuse it (src/client.rs: `global_inner`, `function`, `reply`):
+    /// a server builtin, `db`, `reply`, `with db`, a server variable the program changes, one made
+    /// of the server's own, or one of these in a function it calls. None for a `server fn` or a
+    /// component, which are not compiled into it (FEEDBACK108.md, Q-1622; branch feedback107-109).
+    fn browser_reach(&mut self, name: &str) -> Option<std::rc::Rc<Reach>> {
+        if let Some(r) = self.reach_memo.get(name) {
+            return r.clone();
+        }
+        // Busy: a function on the way already, a loop of calls. However long the way, the stack
+        // grows with it (found in review).
+        if !self.reach_busy.insert(name.to_string()) {
+            return None;
+        }
+        let r = crate::stack::maybe_grow(256 << 10, 4 << 20, || self.browser_reach_of(name)).map(std::rc::Rc::new);
+        self.reach_busy.remove(name);
+        self.reach_memo.insert(name.to_string(), r.clone());
+        r
+    }
+
+    fn browser_reach_of(&mut self, name: &str) -> Option<Reach> {
+        // The function's body read where it is (an `Arc`), not copied.
+        let (file, def, made, params, value): (Arc<str>, Option<Arc<FnDef>>, Option<Expr>, Vec<String>, bool) = match (self.bodies.get(name).cloned(), self.fn_let(name)) {
+            (Some(d), _) => {
+                if d.server || d.component || d.test {
+                    return None;
+                }
+                let file = self.globals.get(name).map(|g| g.file.clone()).filter(|f| &**f != "<builtin>")?;
+                if let Some(es) = d.effects.as_ref().filter(|e| e.iter().any(|x| x != "time" && x != "random" && x != "http")) {
+                    return Some(Reach { file, line: d.line, inner: name.to_string(), why: Why::With(es.join(", ")), path: Way::default(), value: false });
+                }
+                let params = d.params.iter().map(|p| p.name.to_string()).collect();
+                (file, Some(d), None, params, false)
+            }
+            (None, Some((file, _, e))) => (file, None, Some(e), Vec::new(), true),
+            _ => return None,
+        };
+        let body: &Expr = match (&def, &made) {
+            (Some(d), _) => &d.body,
+            (None, Some(e)) => e,
+            _ => return None,
+        };
+        // What it reads, calls and changes, in order, past the names it binds itself.
+        enum Met2<'a> {
+            Name(&'a str, u32),
+            Set(&'a str, u32),
+            Reply(u32),
+            Env(u32),
+            PublicEnv,
+            /// `js`, `js_new` or `live` not called: the browser takes them only called, their
+            /// target written out (src/client.rs; found in review).
+            Uncalled(&'a str, u32),
+        }
+        let mut seen: Vec<Met2> = Vec::new();
+        let mut last = 0u32;
+        let mut called: HashSet<*const Expr> = HashSet::new();
+        crate::client::each_free(body, true, &mut crate::client::Bound::of(params), &mut |m, _| match m {
+            crate::client::Met::Expr(x) => {
+                let l = crate::debug::expr_line(x);
+                if l > 0 {
+                    last = l;
+                }
+                if let Expr::Call(f, _, _) = x {
+                    called.insert(&**f as *const Expr);
+                }
+                match x {
+                    Expr::Ident(n, l) if n == "env" => seen.push(Met2::Env(*l)),
+                    Expr::Ident(n, l) if matches!(n.as_str(), "js" | "js_new" | "live") && !called.contains(&(x as *const Expr)) => seen.push(Met2::Uncalled(n.as_str(), *l)),
+                    Expr::Ident(n, l) => seen.push(Met2::Name(n.as_str(), *l)),
+                    Expr::Reply(_, _, l) => seen.push(Met2::Reply(*l)),
+                    Expr::Call(f, args, _) if crate::client::public_env(f, args).is_some() => seen.push(Met2::PublicEnv),
+                    _ => {}
+                }
+            }
+            crate::client::Met::Assigned(n, l) => seen.push(Met2::Set(n, if l > 0 { l } else { last })),
+            crate::client::Met::Tag(_) => {}
+        });
+        let publics = seen.iter().filter(|m| matches!(m, Met2::PublicEnv)).count();
+        let envs = seen.iter().filter(|m| matches!(m, Met2::Env(_))).count();
+        let found = |line: u32, why: Why| Some(Reach { file: file.clone(), line, inner: name.to_string(), why, path: Way::default(), value });
+        for m in &seen {
+            match m {
+                Met2::Reply(l) => return found(*l, Why::Reply),
+                Met2::Uncalled(n, l) if self.globals.get(*n).is_some_and(|g| &*g.file == "<builtin>") => {
+                    return found(*l, Why::Other(format!("`{}` can only be called, with the name of what it calls written out", n)));
+                }
+                Met2::Env(l) if envs > publics && !self.globals.get("env").is_some_and(|g| &*g.file != "<builtin>") => {
+                    return found(*l, Why::Missing("`env` is not available in the browser (except `env(\"PUBLIC_…\")` written out)".into()));
+                }
+                Met2::Set(n, l) if self.globals.get(*n).is_some_and(|g| g.kind == Kind::Global && &*g.file != "<builtin>") => {
+                    return found(*l, Why::Changed(n.to_string()));
+                }
+                Met2::Name(n, l) => {
+                    let n: &str = n;
+                    let Some(g) = self.globals.get(n) else { continue };
+                    if &*g.file == "<builtin>" {
+                        static IN_BROWSER: std::sync::OnceLock<HashSet<&'static str>> = std::sync::OnceLock::new();
+                        let in_browser = IN_BROWSER.get_or_init(|| crate::client::CLIENT_BUILTINS.iter().copied().collect());
+                        let refused = if MODULES.contains(&n) {
+                            !matches!(n, "json" | "math" | "bit" | "stats" | "vec" | "re" | "money" | "channel" | "http" | "date" | "notification")
+                        } else {
+                            g.sig.as_ref().is_some_and(|s| s.builtin)
+                                && !in_browser.contains(n)
+                                && !n.starts_with("__")
+                                && !matches!(n, "t_html" | "live" | "class" | "money")
+                        };
+                        if refused {
+                            return found(*l, Why::Missing(format!("`{}` is not available in the browser", n)));
+                        }
+                        continue;
+                    }
+                    if g.kind != Kind::Global {
+                        continue;
+                    }
+                    let (has_sig, native, program_fn) = (g.sig.is_some(), g.sig.as_ref().is_some_and(|s| s.native.is_some()), g.sig.as_ref().is_some_and(|s| !s.builtin && !s.server && !s.component));
+                    if native {
+                        return found(*l, Why::Other(format!("`{}` is Rust, which runs on the server", n)));
+                    }
+                    if !has_sig && self.assigned_globals.contains(n) {
+                        return found(*l, Why::Changed(n.to_string()));
+                    }
+                    if !has_sig && self.is_private(n) {
+                        return found(*l, Why::Other(format!("`{}` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, which would be sent to every browser", n)));
+                    }
+                    let callee = program_fn || (!has_sig && self.fn_let(n).is_some());
+                    if callee && n != name {
+                        if let Some(inner) = self.browser_reach(n) {
+                            let mut r = (*inner).clone();
+                            r.path.push(name, &file, *l);
+                            return Some(r);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     // ---- statements and functions -------------------------------------
@@ -8602,8 +9081,13 @@ impl Checker {
         if ret.is_none() && err.is_none() {
             return;
         }
+        // Where the null comes from, when the type said takes none: the `if` with no `else`, the
+        // path past the `if` that returns, the loop it ends with (FEEDBACK108.md, Q-1625; branch
+        // feedback107-109).
+        let wants = ret.filter(|r| !r.is_any() && r.bits & NIL == 0);
+        let written = |s: &Self| s.fns.last().and_then(|f| f.def.as_ref()).and_then(|d| d.ret.as_ref()).map_or_else(|| ret.map_or_else(String::new, |r| bits_text(r.bits)), written_text);
         match e {
-            Expr::If(_, a, b) => {
+            Expr::If(c, a, b) => {
                 let ta = self.quiet_expr_type(a);
                 self.check_return_expr(a, ta);
                 match b {
@@ -8611,8 +9095,37 @@ impl Checker {
                         let tb = self.quiet_expr_type(b);
                         self.check_return_expr(b, tb);
                     }
+                    None if wants.is_some() => {
+                        let when = expr_shown(c).map_or_else(|| "when its test is false".to_string(), |c| format!("when `{}` is false", c));
+                        let line = crate::debug::expr_line(c);
+                        if line > 0 {
+                            self.line = line;
+                        }
+                        self.error(format!("`{}` must return {}, but this `if` has no `else`, so it gives null {}: add `else {{ … }}`", name, written(self), when));
+                    }
                     None => self.check_return_value(T::of(NIL), ret, err, &name),
                 }
+            }
+            Expr::Block(stmts) if wants.is_some() && t.bits & !ERR == NIL => match stmts.last() {
+                Some(Stmt::Expr(Expr::If(c, a, None))) if exits(a) => {
+                    let at = crate::debug::expr_line(c);
+                    let after = if at > 0 { format!("the `if` on line {}", at) } else { "its last `if`".to_string() };
+                    if at > 0 {
+                        self.line = at;
+                    }
+                    self.error(format!("`{}` must return {}, but it can reach its end after {} and give null: add a `return` after it", name, written(self), after));
+                }
+                Some(Stmt::Expr(Expr::While(_, _, l))) => {
+                    self.line = *l;
+                    self.error(format!("`{}` must return {}, but it ends with a `while`, whose value is null: add a `return` after the loop", name, written(self)));
+                }
+                _ => self.check_return_value(t, ret, err, &name),
+            },
+            Expr::Block(stmts) if wants.is_some_and(|r| r.bits & LIST == 0) && matches!(stmts.last(), Some(Stmt::Expr(Expr::For(..)))) => {
+                if let Some(Stmt::Expr(Expr::For(_, _, _, l))) = stmts.last() {
+                    self.line = *l;
+                }
+                self.error(format!("`{}` must return {}, but it ends with a `for`, whose value is a list: add a `return` after the loop", name, written(self)));
             }
             Expr::Block(_) | Expr::Match(..) => self.check_return_value(t, ret, err, &name),
             _ => {
@@ -9178,7 +9691,7 @@ impl Checker {
                 // `let 1 = 2`, `let [a, b] = [1]`: it fails every time it runs (FEEDBACK45.md,
                 // Q-516; branch feedback40-43).
                 if self.literal_mismatch(p, e) {
-                    self.error("this `let` never matches the value it is given, so it fails every time it runs");
+                    self.error(let_never(p, e));
                 }
                 self.capital_let(p, e);
                 // `let m = {a = 1}` and `let m = {a => 1}`: a map written with `=` or `=>`, which
@@ -9407,11 +9920,14 @@ impl Checker {
                             // first value's kind (Q-525).
                             let left = self.first_t.get(&(v.file.clone(), v.line, name.to_string())).copied().filter(|_| v.t.vague()).unwrap_or(v.t);
                             if binop_t(bop, left, rhs).is_none() {
+                                // The usual fix (FEEDBACK108.md, Q-1632; branch feedback107-109).
+                                let fix = if matches!(op, AssignOp::Add) { add_fix(left, rhs, &Expr::Ident(name.clone(), *line), e, "+=") } else { String::new() };
                                 self.error(format!(
-                                    "cannot {} {} and {}",
+                                    "cannot {} {} and {}{}",
                                     if matches!(op, AssignOp::Add) { "add" } else { "subtract" },
                                     bits_text(left.bits),
-                                    bits_text(rhs.bits)
+                                    bits_text(rhs.bits),
+                                    fix
                                 ));
                             }
                         }
@@ -10670,22 +11186,29 @@ impl Checker {
     /// (FEEDBACK45.md, Q-515; branch feedback40-43).
     /// `xs.map(f)` too, whose `args` start after `xs` (`skipped` 1), where only `map(xs, f)` was
     /// checked (FEEDBACK48.md, Q-574; branch main).
-    fn lambda_arity(&mut self, name: &str, args: &[Expr], skipped: usize) {
-        let (at, passes) = match name {
+    /// The piped form too, `xs | sort_by((p, q) => ...)`, which `lead` and `how` say, with its
+    /// example in that form (FEEDBACK108.md, Q-1628; branch feedback107-109).
+    fn lambda_arity(&mut self, name: &str, args: &[Expr], skipped: usize, how: Option<&Lead>) {
+        let (at, passes): (usize, usize) = match name {
             "map" | "filter" | "find" | "any" | "all" | "sort_by" | "group_by" | "count" => (1, 1),
             "reduce" => (2, 2),
             _ => return,
         };
-        let Some(Expr::Lambda(d)) = args.get(at - skipped) else { return };
+        let Some(Expr::Lambda(d)) = at.checked_sub(skipped).and_then(|i| args.get(i)) else { return };
         let most = d.params.len();
         let least = d.params.iter().filter(|p| p.default.is_none()).count();
         if passes >= least && passes <= most {
             return;
         }
+        let form = |rest: &str| match how {
+            Some(Lead::Piped) => format!("{}({})", name, rest),
+            Some(l @ Lead::Receiver(_)) => format!("{}.{}({})", l.text().as_deref().unwrap_or("xs"), name, rest),
+            None => format!("{}(xs, {})", name, rest),
+        };
         if name == "sort_by" && most == 2 {
-            self.error("`sort_by` passes one item, not two to compare: give what to sort by, `sort_by(xs, (x) => x.n)`");
+            self.error(format!("`sort_by` gives its function one item, not two to compare: say what to sort by, `{}`", form("(x) => x.n")));
         } else if name == "reduce" && most == 1 {
-            self.error("`reduce` passes the total so far and an item: `reduce(xs, 0, (total, x) => total + x)`");
+            self.error(format!("`reduce` passes the total so far and an item: `{}`", form("0, (total, x) => total + x")));
         } else {
             let what = if passes == 1 { "one item" } else { "the total so far and an item" };
             let takes = if least == most { format!("{}", most) } else { format!("{} to {}", least, most) };
@@ -10924,7 +11447,7 @@ impl Checker {
                 match binop_t(*op, x, y) {
                     Some(t) => {
                         if self.strict_null {
-                            self.null_operands(*op, x, y);
+                            self.null_operands(*op, x, y, a, b);
                         }
                         match op {
                             BinOp::Add if x.bits == LIST && y.bits == LIST => x.union(y),
@@ -10944,7 +11467,9 @@ impl Checker {
                             _ => "compare",
                         };
                         let join = if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) { "with" } else { "and" };
-                        self.error(format!("cannot {} {} {} {}{}", verb, bits_text(x.bits), join, bits_text(y.bits), dec_hint(x, y)));
+                        // The usual fix (FEEDBACK108.md, Q-1632; branch feedback107-109).
+                        let fix = if matches!(op, BinOp::Add) { add_fix(x, y, a, b, "+") } else { String::new() };
+                        self.error(format!("cannot {} {} {} {}{}{}", verb, bits_text(x.bits), join, bits_text(y.bits), dec_hint(x, y), fix));
                         T::ANY
                     }
                 }
@@ -11004,6 +11529,24 @@ impl Checker {
                     other => {
                         let (ft, sig) = self.callee(other);
                         self.note_local_call(other);
+                        // `5 | 3`: no function on the right; what `|` does, and the bits and the or
+                        // other languages mean by it (FEEDBACK108.md, Q-1627; branch
+                        // feedback107-109). A variable hiding a builtin is said by `apply`.
+                        let hides = matches!(other, Expr::Ident(n, _) if BUILTINS.iter().any(|(b, _, _)| *b == n.as_str()));
+                        if ft.bits != 0 && ft.bits & FN == 0 && !hides {
+                            let kind = bits_text(ft.bits);
+                            let what = match expr_shown(other) {
+                                Some(x) => format!("`{}` is {} {}", x, crate::ast::article(&kind), kind),
+                                None => format!("this is {} {}", crate::ast::article(&kind), kind),
+                            };
+                            let bits = match (expr_shown(lhs), expr_shown(other)) {
+                                (Some(a), Some(b)) if v.bits & !INT == 0 && v.bits != 0 && ft.bits == INT => format!(": for bits, `bit.or({}, {})`; for or, `||`", a, b),
+                                _ if v.bits & !BOOL == 0 && v.bits != 0 && ft.bits == BOOL => ": for or, `||`".to_string(),
+                                _ => String::new(),
+                            };
+                            self.error(format!("`|` passes a value into a function, `x | f`, and {}{}", what, bits));
+                            return T::ANY;
+                        }
                         self.apply(ft, sig, vec![v], &[], &callee_name(other))
                     }
                 }
@@ -11083,7 +11626,12 @@ impl Checker {
                 if matches!(callee.as_ref(), Expr::Field(o, _, _) if matches!(&**o, Expr::Ident(m, _) if m == "http")) {
                     self.http_verdict(e, callee, None, args);
                 }
+                // A component's `style x` is read on the server, as the page is made: not compiled
+                // for the browser (`browser_global`; FEEDBACK108.md, Q-1622; branch feedback107-109).
+                let styling = matches!(&**callee, Expr::Ident(n, _) if n == "__style");
+                self.styling += u32::from(styling);
                 let t = self.call(callee, args, None);
+                self.styling -= u32::from(styling);
                 if job.is_some() {
                     self.job_arg = None;
                 }
@@ -11114,7 +11662,18 @@ impl Checker {
                     .iter()
                     .any(|(a, b)| o.bits & a != 0 && i.bits & b != 0);
                 if !ok && o.bits != 0 && i.bits != 0 {
-                    self.error(format!("cannot index {} with {}", bits_text(o.bits), bits_text(i.bits)));
+                    // What each takes (FEEDBACK108.md, Q-1632; branch feedback107-109).
+                    let xs = expr_shown(obj).unwrap_or_else(|| "xs".into());
+                    let fix = if o.bits & !NIL == LIST {
+                        format!(": a list takes a place, `{}[0]`; a map takes a key", xs)
+                    } else if o.bits & !NIL == STR {
+                        format!(": text takes a place, `{}[0]`", xs)
+                    } else if o.bits & !NIL == MAP {
+                        format!(": a map takes a key, `{}[\"k\"]`", xs)
+                    } else {
+                        String::new()
+                    };
+                    self.error(format!("cannot index {} with {}{}", bits_text(o.bits), bits_text(i.bits), fix));
                 }
                 // An item (as in TypeScript: not "or null" past the end, which
                 // would make every `parts[1]` a warning under --strict-null).
@@ -11264,7 +11823,15 @@ impl Checker {
                 let it = self.expr(iter);
                 self.line = *line;
                 if it.bits != 0 && it.bits & (LIST | MAP | STR | NIL) == 0 {
-                    self.error(format!("cannot loop over {}", bits_text(it.bits)));
+                    // The value named, and the loop meant (FEEDBACK108.md, Q-1632; branch
+                    // feedback107-109).
+                    let kind = bits_text(it.bits);
+                    let what = match expr_shown(iter) {
+                        Some(x) => format!("`{}`, {} {}", x, crate::ast::article(&kind), kind),
+                        None => kind.clone(),
+                    };
+                    let fix = if it.bits & !NIL == INT { format!(": `for i in range(0, {})`", expr_shown(iter).unwrap_or_else(|| "n".into())) } else { String::new() };
+                    self.error(format!("cannot loop over {}{}", what, fix));
                 }
                 self.push();
                 let item = match it.items() {
@@ -13492,6 +14059,20 @@ impl Checker {
                     }
                 }
             }
+            // `str.upper("a")`, `list.len([1])`: no module of that name (FEEDBACK108.md, Q-1626;
+            // branch feedback107-109).
+            if let (Expr::Ident(m, l), true) = (&**obj, matches!(obj.as_ref(), Expr::Ident(m, _) if matches!(m.as_str(), "str" | "int" | "float" | "dec" | "list" | "bool" | "any" | "num"))) {
+                let own = self.is_local(m) || self.globals.get(m.as_str()).is_some_and(|g| &*g.file != "<builtin>");
+                let builtin = self.globals.get(name.as_str()).is_some_and(|g| &*g.file == "<builtin>" && g.t.bits & FN != 0);
+                if let Some(msg) = type_as_module(m, name, args, builtin).filter(|_| !own) {
+                    self.line = *l;
+                    self.error(msg);
+                    for a in args {
+                        self.expr(a);
+                    }
+                    return T::ANY;
+                }
+            }
             // `conn.query(sql)` on a connection from `db.connect`.
             if pre.is_none() {
                 if let (Some(what), Some(sql)) = (self.sql_target(callee), args.first()) {
@@ -13542,8 +14123,9 @@ impl Checker {
             match found {
                 Some(v) if v.t.bits & FN != 0 => {
                     self.record(name, &v);
-                    if pre.is_none() && v.sig.as_ref().is_some_and(|s| s.builtin) {
-                        self.lambda_arity(name, args, 1);
+                    // The lambda's arity is held by `apply`, told what came before.
+                    if pre.is_none() {
+                        self.call_lead = Some(Lead::Receiver(&**obj as *const Expr));
                     }
                     return self.apply(v.t, v.sig.clone(), all, args, name);
                 }
@@ -13613,6 +14195,9 @@ impl Checker {
         // Said as the file wrote it, where it took the function `as` another (`written_exprs`).
         if !self.written_exprs.is_empty() {
             self.said_name = self.written_exprs.get(&(callee as *const Expr as usize)).cloned();
+        }
+        if pre.is_some() && !js_pipe_reordered {
+            self.call_lead = Some(Lead::Piped);
         }
         self.apply(ft, sig, argts, args, &callee_name(callee))
     }
@@ -13762,16 +14347,42 @@ impl Checker {
 
     /// `--strict-null`: an operand that may be null where null does not work
     /// (`count + 1` with `count: int | null`).
-    fn null_operands(&mut self, op: BinOp, x: T, y: T) {
+    /// Said with the operand, the operator and the fix: `(m.a ?? 0) * 2` (FEEDBACK108.md, Q-1631;
+    /// branch feedback107-109).
+    fn null_operands(&mut self, op: BinOp, x: T, y: T, a: &Expr, b: &Expr) {
         if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::And | BinOp::Or) {
             return;
         }
         let maybe = |t: T| !t.vague() && t.bits & NIL != 0 && t.bits != NIL;
-        if maybe(x) && binop_t(op, T::of(NIL), y.without(NIL)).is_none() {
-            self.warn(format!("the left side may be null here (it is {})", t_text(x)));
-        } else if maybe(y) && binop_t(op, x.without(NIL), T::of(NIL)).is_none() {
-            self.warn(format!("the right side may be null here (it is {})", t_text(y)));
+        let left = maybe(x) && binop_t(op, T::of(NIL), y.without(NIL)).is_none();
+        if !left && !(maybe(y) && binop_t(op, x.without(NIL), T::of(NIL)).is_none()) {
+            return;
         }
+        let (t, e) = if left { (x, a) } else { (y, b) };
+        let sym = binop_sym(op);
+        // `int?` for one kind or null, as a type is written.
+        let rest = t.without(NIL);
+        let kind = if rest.bits.count_ones() == 1 || rest.bits == NUM { format!("{}?", t_text(rest)) } else { t_text(t) };
+        let zero = match rest.bits {
+            INT | NUM => Some("0"),
+            FLOAT => Some("0.0"),
+            DEC => Some("0m"),
+            STR => Some("\"\""),
+            LIST => Some("[]"),
+            _ => None,
+        };
+        let msg = match expr_shown(e) {
+            Some(n) => {
+                let fix = match (zero, expr_shown(if left { b } else { a })) {
+                    (Some(z), Some(o)) if left => format!("`({} ?? {}) {} {}`, or ", n, z, sym, o),
+                    (Some(z), Some(o)) => format!("`{} {} ({} ?? {})`, or ", o, sym, n, z),
+                    _ => String::new(),
+                };
+                format!("`{}` may be null here (it is {}), and `{}` does not take null: {}test `{} != null` first", n, kind, sym, fix, n)
+            }
+            None => format!("the {} side of `{}` may be null here (it is {}), and `{}` does not take null: give a value for null with `??`, or test it first", if left { "left" } else { "right" }, sym, kind, sym),
+        };
+        self.warn(msg);
     }
 
     /// What some builtins give back, from what they are given: `map` a list
@@ -15074,6 +15685,9 @@ impl Checker {
     /// A call of something of type `ft`: arguments, effects, browser rules
     /// and the result type.
     fn apply(&mut self, ft: T, sig: Option<Arc<Sig>>, args: Vec<T>, arg_exprs: &[Expr], name: &str) -> T {
+        // What came before the parentheses, when one value did: arguments are counted among those
+        // written (FEEDBACK108.md, Q-1628 and Q-1629; branch feedback107-109).
+        let lead_how = self.call_lead.take().filter(|_| args.len() == arg_exprs.len() + 1);
         // The function as the call names it, in what is said of the call (`said_name`).
         let said_owned = self.said_name.take();
         let said: &str = said_owned.as_deref().unwrap_or(name);
@@ -15111,10 +15725,48 @@ impl Checker {
         // `live(load, ...args)`, as `live(load, args)` read as a list (FEEDBACK73.md, Q-1024;
         // branch feedback72-81).
         let spread_last = sig.builtin && sig.variadic && crate::builtin_docs::DOCS.iter().any(|(n, p, _)| *n == name && p.trim_end().ends_with("..."));
-        let shape = || {
+        // As it was called: `xs | join(sep)`, `s.split(sep)` (FEEDBACK108.md, Q-1629; branch
+        // feedback107-109). `lambda` writes a function where one is taken.
+        let lead_how = lead_how.filter(|_| n >= 1);
+        let shape_with = |lambda: bool| {
             let last = sig.params.len().saturating_sub(1);
-            let ps: Vec<String> = sig.params.iter().enumerate().map(|(i, p)| if spread_last && i == last { format!("...{}", p.name) } else { p.name.clone() }).collect();
-            format!("{}({})", said, ps.join(", "))
+            let ps: Vec<String> = sig
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| match () {
+                    _ if spread_last && i == last => format!("...{}", p.name),
+                    _ if lambda && p.ty == FN => if name == "reduce" { "(total, x) => …".to_string() } else { "(x) => …".to_string() },
+                    _ => p.name.clone(),
+                })
+                .collect();
+            match &lead_how {
+                // A function written for a piped call, as the call's parentheses take it.
+                Some(Lead::Piped) if lambda => format!("{}({})", said, ps[1..].join(", ")),
+                Some(Lead::Piped) => format!("{} | {}({})", ps[0], said, ps[1..].join(", ")),
+                Some(Lead::Receiver(_)) => format!("{}.{}({})", ps[0], said, ps[1..].join(", ")),
+                None => format!("{}({})", said, ps.join(", ")),
+            }
+        };
+        let shape = || shape_with(false);
+        // A builtin's parameter by its name; one the docs do not name by its place among those
+        // written (Q-1629).
+        let lead = if lead_how.is_some() { 1 } else { 0 };
+        let who = |i: usize| -> String {
+            let p = &sig.params[i];
+            if !sig.builtin {
+                return format!("argument `{}` of `{}`", p.name, said);
+            }
+            match (&lead_how, i) {
+                (Some(Lead::Piped), 0) => format!("the value piped into `{}`", said),
+                (Some(l @ Lead::Receiver(_)), 0) => match l.text() {
+                    Some(x) => format!("`{}`, which `{}` is called on,", x, said),
+                    None => format!("the value `{}` is called on", said),
+                },
+                _ if p.name.starts_with("arg") && p.name[3..].chars().all(|c| c.is_ascii_digit()) => format!("argument {} of `{}`", i + 1 - lead, said),
+                // The name alone, as the docs write it before a default: `options=`.
+                _ => format!("`{}`'s `{}`", said, p.name.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or(&p.name)),
+            }
         };
         let too_many = args.len() > n && !sig.variadic;
         if too_many {
@@ -15129,8 +15781,19 @@ impl Checker {
                 // branch feedback56).
                 self.error(crate::mcp::ASK_OF_THREE);
             } else {
-                let shown = if sig.builtin { format!(": {}", shape()) } else { String::new() };
-                self.error(format!("`{}` takes {} argument{}, got {}{}{}", said, n, if n == 1 { "" } else { "s" }, args.len(), shown, hides_as(&sig, name, said, said_at.as_deref())));
+                // A function of the program's: its parameters and where it is (FEEDBACK108.md,
+                // Q-1633; branch feedback107-109).
+                let shown = if sig.builtin { format!(": {}", shape()) } else { self.sig_shown(&sig, said) };
+                // A program's function is counted as its declaration, shown after it, reads.
+                let lead = if sig.builtin { lead } else { 0 };
+                let (takes, got) = (n - lead, args.len() - lead);
+                let after = match (&lead_how.as_ref().filter(|_| sig.builtin), sig.params.first().map(|p| p.ty & !NIL)) {
+                    (Some(Lead::Piped), Some(LIST)) => " after the piped list",
+                    (Some(Lead::Piped), Some(STR)) => " after the piped text",
+                    (Some(Lead::Piped), _) => " after the piped value",
+                    _ => "",
+                };
+                self.error(format!("`{}` takes {} argument{}{}, got {}{}{}", said, takes, if takes == 1 { "" } else { "s" }, after, got, shown, hides_as(&sig, name, said, said_at.as_deref())));
             }
         }
         // `set(xs, [0], v)`: on a list the index is the item's place, an int, as it runs; a map
@@ -15145,7 +15808,6 @@ impl Checker {
             }
         }
         for (i, p) in sig.params.iter().enumerate() {
-            let what = || if sig.builtin { format!("argument {}", i + 1) } else { format!("argument `{}`", p.name) };
             // A function of the program's: the value held to its parameter's type as written, all
             // the way down, and told with that type and the path to what is wrong (FEEDBACK108.md,
             // Q-1601, Q-1602, Q-1606 and Q-1607; branch feedback107-109).
@@ -15162,8 +15824,7 @@ impl Checker {
             // Given up past its depth: the kinds' check says it, as before.
             let written_ty = written_ty.filter(|_| !std::mem::take(&mut self.written_gave_up));
             if let Some((m, top)) = miss {
-                let who = format!("{} of `{}`", what(), said);
-                self.error(format!("{}{}", m.given(&who, &top, &p.name), hides_as(&sig, name, said, said_at.as_deref())));
+                self.error(format!("{}{}", m.given(&who(i), &top, &p.name), hides_as(&sig, name, said, said_at.as_deref())));
                 continue;
             }
             match args.get(i) {
@@ -15176,7 +15837,10 @@ impl Checker {
                         let kind = if p.ty == FN { ", a function," } else { "" };
                         self.error(format!("missing argument `{}`{} in call to `{}`: {}", p.name, kind, said, shape()));
                     } else {
-                        self.error(format!("missing argument `{}` in call to `{}`{}", p.name, said, hides_as(&sig, name, said, said_at.as_deref())));
+                        // Its parameters and where it is (FEEDBACK108.md, Q-1633; branch
+                        // feedback107-109).
+                        let shown = self.sig_shown(&sig, said);
+                        self.error(format!("missing argument `{}` in call to `{}`{}{}", p.name, said, shown, hides_as(&sig, name, said, said_at.as_deref())));
                     }
                     break;
                 }
@@ -15185,8 +15849,33 @@ impl Checker {
                     let (form, of) = if name == "__merge" { ("{...x}", "a map") } else { ("[...x]", "a list") };
                     self.error(format!("`{}` spreads {} (or null), but x is {}", form, of, bits_text(a.bits)));
                 }
+                // What it works on, before the dot: `str(n).split(",")` (FEEDBACK108.md, Q-1629;
+                // branch feedback107-109).
+                Some(a) if p.annotated && a.bits != 0 && a.bits & p.ty == 0 && sig.builtin && i == 0 && lead_how.is_some() => {
+                    let on = match p.ty & !NIL {
+                        STR => "text".to_string(),
+                        LIST => "a list".to_string(),
+                        MAP => "a map".to_string(),
+                        FN => "a function".to_string(),
+                        k => bits_text(k),
+                    };
+                    let rest: Vec<String> = arg_exprs.iter().map(crate::ast::written).collect();
+                    let (value, fix) = match (&lead_how, lead_how.as_ref().and_then(Lead::text)) {
+                        (Some(Lead::Receiver(_)), Some(x)) => {
+                            let fix = if p.ty & !NIL == STR && a.bits & !NIL & (NUM | DEC | BOOL) != 0 { format!(": `str({}).{}({})`", x, said, rest.join(", ")) } else { String::new() };
+                            (format!("`{}`", x), fix)
+                        }
+                        (Some(Lead::Piped), _) => ("the piped value".to_string(), String::new()),
+                        _ => ("the value before the dot".to_string(), String::new()),
+                    };
+                    self.error(format!("`{}` works on {}, but {} is {}{}{}", said, on, value, bits_text(a.bits), fix, hides_as(&sig, name, said, said_at.as_deref())));
+                }
+                // A function where one is taken: one written out (Q-1629).
+                Some(a) if p.annotated && a.bits != 0 && a.bits & p.ty == 0 && sig.builtin && p.ty & !NIL == FN => {
+                    self.error(format!("{} must be a function, got {}: `{}`", who(i), bits_text(a.bits), shape_with(true)));
+                }
                 Some(a) if p.annotated && a.bits != 0 && a.bits & p.ty == 0 => {
-                    self.error(format!("{} of `{}` must be {}, got {}{}", what(), said, bits_text(p.ty), bits_text(a.bits), hides_as(&sig, name, said, said_at.as_deref())));
+                    self.error(format!("{} must be {}, got {}{}", who(i), bits_text(p.ty), bits_text(a.bits), hides_as(&sig, name, said, said_at.as_deref())));
                 }
                 Some(a) if p.annotated => {
                     // `range(0, n / 4)`: a whole number only when `/` divides
@@ -15219,18 +15908,18 @@ impl Checker {
                         _ => None,
                     };
                     if let Some(why) = mismatch(*a, p.full).filter(|_| written_ty.is_none()) {
-                        self.error(format!("{} of `{}` {}{}", what(), said, why, hides_as(&sig, name, said, said_at.as_deref())));
+                        self.error(format!("{} {}{}", who(i), why, hides_as(&sig, name, said, said_at.as_deref())));
                     } else if let Some((k, it, we)) = bad_item {
-                        self.error(format!("{} of `{}` must be {}, but its item {} is {}, not {}{}", what(), said, t_text(p.full), k, t_text(it), t_text(we), hides_as(&sig, name, said, said_at.as_deref())));
+                        self.error(format!("{} must be {}, but its item {} is {}, not {}{}", who(i), t_text(p.full), k, t_text(it), t_text(we), hides_as(&sig, name, said, said_at.as_deref())));
                     // A parameter that takes decimals takes what `/` gives: rounding
                     // it would lose the cents (FEEDBACK25.md, Q-321; branch feedback26-fixes).
                     } else if divided && p.ty & INT != 0 && p.ty & FLOAT == 0 && p.ty & DEC == 0 && a.bits & FLOAT != 0 {
                         self.warn(format!(
-                            "{} of `{}` must be an int, and `/` gives one only when it divides evenly (`7 / 2` is 3.5): write `floor(...)` or `round(...)`",
-                            what(), said
+                            "{} must be an int, and `/` gives one only when it divides evenly (`7 / 2` is 3.5): write `floor(...)` or `round(...)`",
+                            who(i)
                         ));
                     } else if self.strict_null && !a.vague() && a.bits & NIL != 0 && a.bits != NIL && p.ty & NIL == 0 {
-                        self.warn(format!("{} of `{}` may be null here (it is {}), but it must be {}", what(), said, t_text(*a), bits_text(p.ty)));
+                        self.warn(format!("{} may be null here (it is {}), but it must be {}", who(i), t_text(*a), bits_text(p.ty)));
                     }
                 }
                 _ => {}
@@ -15238,7 +15927,7 @@ impl Checker {
         }
         // A piped value is the SQL: the pipe looks at it (see `Expr::Pipe`).
         if sig.builtin {
-            self.lambda_arity(name, arg_exprs, 0);
+            self.lambda_arity(name, arg_exprs, lead, lead_how.as_ref());
         }
         // A group's middleware that can give neither the request back, nor null, nor an answer
         // stops every request: a predicate's `true` is a 500 (FEEDBACK47.md, Q-534).
@@ -15429,7 +16118,6 @@ impl Checker {
     }
 
     fn field(&mut self, t: T, obj: &Expr, name: &str) -> T {
-        let _ = obj;
         // A map whose fields are known: one it has, or a mistake (a missing
         // key reads as null, so nothing would fail).
         if let Some(fs) = t.fields() {
@@ -15437,8 +16125,10 @@ impl Checker {
                 return ft.union(T::of(t.bits & NIL));
             }
             if !matches!(name, "len" | "keys" | "values") {
-                self.error(format!("this map has no field `{}`{}", name, field_hint(name, &fs)));
-                return T::of(NIL);
+                // The map named, and the read is `any` after it, so only this is said, not a
+                // null it would give (FEEDBACK108.md, Q-1623 and Q-1624; branch feedback107-109).
+                self.error(format!("{} has no field `{}`{}", self.map_named(obj), name, field_hint(name, &fs)));
+                return T::ANY;
             }
         }
         // A field of a map whose shape is known, where the value may also be an error: the
@@ -15454,8 +16144,9 @@ impl Checker {
                     return ft.union(T::of(t.bits & NIL));
                 }
                 if !matches!(name, "len" | "keys" | "values" | "error" | "message") {
-                    self.error(format!("this map has no field `{}`{}", name, field_hint(name, &fs)));
-                    return T::of(NIL);
+                    // (FEEDBACK108.md, Q-1623 and Q-1624; branch feedback107-109).
+                    self.error(format!("{} has no field `{}`{}", self.map_named(obj), name, field_hint(name, &fs)));
+                    return T::ANY;
                 }
             }
         }
@@ -17283,6 +17974,208 @@ fn found_text(x: Option<&Expr>, a: T) -> String {
     }
 }
 
+/// A short expression as the code wrote it, for a message: a name, a value, `a.b`, `a[0]`, `f(x)`,
+/// `xs.f(1)`; none when it is long or of another kind (FEEDBACK108.md, Q-1624, Q-1627; branch
+/// feedback107-109).
+fn expr_shown(e: &Expr) -> Option<String> {
+    fn go(e: &Expr, depth: u32) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
+        match e {
+            Expr::Ident(..) | Expr::Lit(_) | Expr::Unary(UnOp::Neg, ..) => Some(crate::ast::written(e)).filter(|w| w != "..."),
+            Expr::Field(o, f, _) => Some(format!("{}.{}", go(o, depth + 1)?, f)),
+            Expr::Index(o, i, _) => Some(format!("{}[{}]", go(o, depth + 1)?, go(i, depth + 1)?)),
+            Expr::Call(f, args, _) => {
+                let args: Option<Vec<String>> = args.iter().map(|a| go(a, depth + 1)).collect();
+                Some(format!("{}({})", go(f, depth + 1)?, args?.join(", ")))
+            }
+            // A short list or map written out: `[1, 2]`, `{ a: 1 }`.
+            Expr::List(xs) if xs.len() <= 4 => {
+                let items: Option<Vec<String>> = xs.iter().map(|x| go(x, depth + 1)).collect();
+                Some(format!("[{}]", items?.join(", ")))
+            }
+            Expr::Map(fs) if !fs.is_empty() && fs.len() <= 4 => {
+                let items: Option<Vec<String>> = fs.iter().map(|(k, x)| Some(format!("{}: {}", crate::ast::key_written(k)?, go(x, depth + 1)?))).collect();
+                Some(format!("{{ {} }}", items?.join(", ")))
+            }
+            // One operator between short sides: `x > 1`, `a + b`.
+            Expr::Binary(op, a, b, _) if !matches!(&**a, Expr::Binary(..)) && !matches!(&**b, Expr::Binary(..)) => {
+                Some(format!("{} {} {}", go(a, depth + 1)?, binop_sym(*op), go(b, depth + 1)?))
+            }
+            Expr::Unary(UnOp::Not, x, _) if !matches!(&**x, Expr::Binary(..)) => Some(format!("!{}", go(x, depth + 1)?)),
+            _ => None,
+        }
+    }
+    go(e, 0).filter(|s| s.chars().count() <= 60)
+}
+
+/// `str.upper("a")`, `int.parse("5")`, `list.len([1])`: a type's name used as a module's, which
+/// Quillo has not; what to write instead. `builtin` says whether `f` is a builtin function. The
+/// run-time says the same (FEEDBACK108.md, Q-1626; branch feedback107-109).
+pub(crate) fn type_as_module(m: &str, f: &str, args: &[Expr], builtin: bool) -> Option<String> {
+    let is_fn = matches!(m, "str" | "int" | "float" | "dec");
+    if !is_fn && !matches!(m, "list" | "bool" | "any" | "num") {
+        return None;
+    }
+    let shown: Vec<String> = args.iter().map(|a| expr_shown(a).unwrap_or_else(|| "...".into())).collect();
+    let all = shown.join(", ");
+    let reads = matches!(f, "parse" | "from" | "of" | "new" | "from_str" | "from_string" | "parse_int" | "parse_float" | "value_of" | "to_string" | "convert");
+    let hint = if is_fn && reads {
+        let what = if m == "str" { "makes text of a value" } else { "reads a number from text" };
+        format!(": `{}({})` {}", m, all, what)
+    } else if builtin && is_fn && !shown.is_empty() && shown[0] != "..." {
+        format!(": `{}({})` or `{}.{}({})`", f, all, shown[0], f, shown[1..].join(", "))
+    } else if builtin {
+        format!(": `{}({})`", f, all)
+    } else {
+        String::new()
+    };
+    Some(if is_fn { format!("`{}` is a function, not a module{}", m, hint) } else { format!("`{}` is a type, not a value{}", m, hint) })
+}
+
+/// Why a function of the program cannot be compiled for the browser, and where (`browser_reach`;
+/// FEEDBACK108.md, Q-1622; branch feedback107-109). `inner` is the function or `let` it is in
+/// (`value`: a `let` holding functions); `path` the calls to it, from the innermost caller out.
+#[derive(Clone, Debug)]
+struct Reach {
+    file: Arc<str>,
+    line: u32,
+    inner: String,
+    why: Why,
+    path: Way,
+    value: bool,
+}
+
+/// The calls on the way to a function, from the innermost caller out, as a message says them:
+/// the first three and the last, and how many in all. Kept whole, each level of a chain of 20,000
+/// copied all those below it (found in review; FEEDBACK108.md, Q-1622; branch feedback107-109).
+#[derive(Clone, Debug, Default)]
+struct Way {
+    head: Vec<(String, Arc<str>, u32)>,
+    last: Option<(String, Arc<str>, u32)>,
+    count: usize,
+}
+
+impl Way {
+    fn push(&mut self, caller: &str, file: &Arc<str>, line: u32) {
+        let step = (caller.to_string(), file.clone(), line);
+        if self.head.len() < 3 {
+            self.head.push(step);
+        } else {
+            self.last = Some(step);
+        }
+        self.count += 1;
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Why {
+    Reply,
+    With(String),
+    /// What the browser has not, said whole: "`db` is not available in the browser".
+    Missing(String),
+    /// A server variable the program changes.
+    Changed(String),
+    Other(String),
+}
+
+/// Whether a value's definition holds a function written in it: `{ check: (x) => ... }`.
+fn holds_lambda(e: &Expr) -> bool {
+    let mut found = false;
+    walk_expr(e, &mut |x| found |= matches!(x, Expr::Lambda(_)));
+    found
+}
+
+/// A top-level `let`, by a name it binds (`Checker::private_index`): its value, where it is,
+/// whether it binds that name alone, and whether another `let` binds it too.
+struct LetAt {
+    e: *const Expr,
+    file: Arc<str>,
+    line: u32,
+    alone: bool,
+    twice: bool,
+}
+
+/// What came before a call's parentheses (`Checker::call_lead`).
+#[derive(Clone, Debug)]
+enum Lead {
+    Piped,
+    /// The value before the dot, as written: read for its text only when a message says it.
+    Receiver(*const Expr),
+}
+
+impl Lead {
+    /// The value before the dot as the code wrote it, when short.
+    fn text(&self) -> Option<String> {
+        match self {
+            // SAFETY: the call's own receiver, set just before `apply` is told of the call and
+            // read only while it runs, as long as the call's expression lives.
+            Lead::Receiver(e) => expr_shown(unsafe { &**e }),
+            Lead::Piped => None,
+        }
+    }
+}
+
+/// How to add what `+` cannot: an item to a list, `xs + [1]`; a field to a map, `m + { k: v }`
+/// (FEEDBACK108.md, Q-1632; branch feedback107-109). `sym` is `+` or `+=`.
+fn add_fix(x: T, y: T, a: &Expr, b: &Expr, sym: &str) -> String {
+    let (xa, yb) = (expr_shown(a).unwrap_or_else(|| "...".into()), expr_shown(b).unwrap_or_else(|| "...".into()));
+    if x.bits & !NIL == LIST && y.bits & LIST == 0 {
+        format!(": `{} {} [{}]` adds an item", xa, sym, yb)
+    } else if y.bits & !NIL == LIST && x.bits & LIST == 0 && sym == "+" {
+        format!(": `[{}] + {}` puts an item first", xa, yb)
+    } else if x.bits & !NIL == MAP && y.bits & MAP == 0 {
+        format!(": a map adds a map's fields, `{} {} {{ k: {} }}`", xa, sym, yb)
+    } else {
+        String::new()
+    }
+}
+
+/// What a `let` that never matches is told: which part of its pattern does not fit the value
+/// written, and the form that takes it (FEEDBACK108.md, Q-1630; branch feedback107-109). The
+/// literal and type tests keep the general wording.
+fn let_never(p: &Pattern, e: &Expr) -> String {
+    let pat = crate::ast::pattern_written(p);
+    let items_shown = |xs: &[Expr]| -> String {
+        let ws: Vec<String> = xs.iter().map(crate::ast::written).collect();
+        let s = format!("[{}]", ws.join(", "));
+        if s.chars().count() > 40 || ws.iter().any(|w| w == "...") { "the list".into() } else { s }
+    };
+    match (p, e) {
+        (Pattern::List(..), Expr::Map(fs)) => {
+            let keys: Vec<String> = fs.iter().take(4).filter_map(|(k, _)| crate::ast::key_written(k)).collect();
+            let form = if keys.is_empty() || keys.len() < fs.len().min(4) { "{ … }".to_string() } else { format!("{{ {}{} }}", keys.join(", "), if fs.len() > 4 { ", …" } else { "" }) };
+            format!("`let {}` takes a list, but the value is a map: `let {} = …` takes its fields", pat, form)
+        }
+        (Pattern::Record(_), Expr::List(xs)) => {
+            let names = ["a", "b", "c", "d"];
+            let form = if xs.is_empty() || xs.len() > 4 { "[a, ..rest]".to_string() } else { format!("[{}]", names[..xs.len()].join(", ")) };
+            format!("`let {}` takes a map, but the value is a list: `let {} = …` takes its items", pat, form)
+        }
+        (Pattern::List(ps, None), Expr::List(xs)) => {
+            let n = xs.len();
+            format!("`let {}` does not match {}: the list has {} item{}, and the pattern takes {}", pat, items_shown(xs), n, if n == 1 { "" } else { "s" }, ps.len())
+        }
+        (Pattern::List(..) | Pattern::Record(_), Expr::Lit(l)) => {
+            let kind = bits_text(lit_t(l).bits);
+            let what = if matches!(p, Pattern::List(..)) { "a list" } else { "a map" };
+            let value = if matches!(l, Lit::Nil) { "null".to_string() } else { format!("{} {}, {}", crate::ast::article(&kind), kind, lit_shown(l)) };
+            format!("`let {}` takes {}, but the value is {}", pat, what, value)
+        }
+        _ => "this `let` never matches the value it is given, so it fails every time it runs".to_string(),
+    }
+}
+
+/// An operator as it is written.
+fn binop_sym(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+", BinOp::Sub => "-", BinOp::Mul => "*", BinOp::Div => "/", BinOp::Mod => "%",
+        BinOp::Eq => "==", BinOp::Ne => "!=", BinOp::Lt => "<", BinOp::Le => "<=", BinOp::Gt => ">",
+        BinOp::Ge => ">=", BinOp::And => "&&", BinOp::Or => "||", BinOp::Range => "..",
+    }
+}
+
 /// `(did you mean `title`?)`, or the fields the map has.
 fn field_hint(name: &str, fs: &Shape) -> String {
     let close = fs.iter().map(|(k, _)| (edit_distance(name, k), k)).filter(|(d, _)| *d <= 2).min_by_key(|(d, _)| *d);
@@ -17995,7 +18888,9 @@ fn callee_name(e: &Expr) -> String {
     match e {
         Expr::Ident(n, _) => n.to_string(),
         Expr::Field(_, n, _) => n.clone(),
-        _ => "this value".into(),
+        // The expression's own text where it is short (FEEDBACK108.md, Q-1627; branch
+        // feedback107-109).
+        _ => expr_shown(e).unwrap_or_else(|| "this value".into()),
     }
 }
 
@@ -18826,7 +19721,7 @@ impl<'a> CallGraph<'a> {
             crate::client::free_fn(d, &mut crate::client::Bound::new(), &mut |m, _| {
                 let (n, reading) = match m {
                     Met::Expr(Expr::Ident(n, _)) => (n.as_str(), true),
-                    Met::Assigned(n) => (n, false),
+                    Met::Assigned(n, _) => (n, false),
                     Met::Tag(t) if t.starts_with(|c: char| c.is_ascii_uppercase()) => return calls.push(t.to_string()),
                     Met::Tag(_) | Met::Expr(_) => return,
                 };

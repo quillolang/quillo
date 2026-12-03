@@ -11604,6 +11604,27 @@ W.Html = Html;
 W.display = display;
 W.repr = repr;
 W.short = short;
+// A `let` or `for` pattern that does not match its value, said as the server says it: the pattern,
+// the item's place in a loop, and which part does not fit. `d` is the pattern's outer form,
+// `{ l: 2, r: 0 }` for a list (`r`: a rest), `{ m: ["a", "b"] }` for a map's names (FEEDBACK108.md,
+// Q-1630; branch feedback107-109).
+W.nomatch = (word, pat, d, v, i) => {
+  const t = typeName(v), kind = isNil(v) ? "null" : `${/^[aeiou]/.test(t) ? "an" : "a"} ${t}`;
+  let why = "";
+  if (d && d.l !== undefined) {
+    const n = Array.isArray(v) ? v.length : -1, s = n === 1 ? "" : "s";
+    if (n < 0) why = `it takes a list, but the value is ${kind}`;
+    else if (!d.r && n !== d.l) why = `the list has ${n} item${s}, and the pattern takes ${d.l}`;
+    else if (n < d.l) why = `the list has ${n} item${s}, and the pattern takes at least ${d.l}`;
+  } else if (d && d.m) {
+    if (!isMap(v)) why = `it takes a map, but the value is ${kind}`;
+    else {
+      const miss = d.m.filter((k) => !Object.prototype.hasOwnProperty.call(v, k)).map((k) => `\`${k}\``);
+      if (miss.length) why = `${miss.join(", ")} ${miss.length === 1 ? "is" : "are"} missing`;
+    }
+  }
+  fail(`\`${word} ${pat}\` does not match ${i === undefined ? "" : `item ${i}, `}${short(v)}${why ? ": " + why : ""}`);
+};
 W.cls = (xs) => { const out = []; clsWords(xs, out); return out.join(" "); };
 W.cls1 = (x) => (typeof x === "string" ? x : W.cls([x]));
 // css`...` as the parser writes it: trusted CSS (`Css`; FEEDBACK79.md, Q-1250; branch

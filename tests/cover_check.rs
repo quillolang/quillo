@@ -55,8 +55,9 @@ const NEVER_MATCHES: &str = "this `let` never matches the value it is given, so 
 #[test]
 fn a_let_of_a_decimal_another_number_or_the_wrong_shape_never_matches() {
     says("let 1.5 = 2.5m\n", &[&format!("1 {}", NEVER_MATCHES)]);
-    says("let { a } = [1]\n", &[&format!("1 {}", NEVER_MATCHES)]);
-    says("let [a, b] = { a: 1 }\n", &[&format!("1 {}", NEVER_MATCHES)]);
+    // The part that does not fit, said (FEEDBACK108.md, Q-1630; branch feedback107-109).
+    says("let { a } = [1]\n", &["1 `let { a }` takes a map, but the value is a list: `let [a] = …` takes its items"]);
+    says("let [a, b] = { a: 1 }\n", &["1 `let [a, b]` takes a list, but the value is a map: `let { a } = …` takes its fields"]);
     // The same number either way matches.
     says("let 2.5 = 2.5m\n", &[]);
 }

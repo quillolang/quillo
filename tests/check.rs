@@ -41,10 +41,10 @@ fn calls() {
     one("fn add(a, b) = a + b\nadd(1)", "missing argument `b` in call to `add`");
     one("fn add(a, b) = a + b\nadd(1, 2, 3)", "`add` takes 2 arguments, got 3");
     one("fn f(x: int) = x\nf(\"a\")", "argument `x` of `f` must be int, got str");
-    one("upper(1)", "argument 1 of `upper` must be str, got int");
+    one("upper(1)", "`upper`'s `s` must be str, got int");
     one("let s = \"x\"\ns(1)", "cannot call `s`: it is str, not a function");
-    one("[1, 2] | map(1)", "argument 2 of `map` must be fn, got int");
-    one("5.sort()", "argument 1 of `sort` must be list | null, got int");
+    one("[1, 2] | map(1)", "`map`'s `f` must be a function, got int: `map((x) => …)`");
+    one("5.sort()", "`sort` works on a list, but `5` is int");
     one("let n = 5\nn.nonsense", "int has no field `nonsense`");
     one("json.nope(1)", "`json` has no function `nope`");
     one("fn f(x: int = \"a\") = x", "the default of `x` is str, but it must be int");
@@ -52,7 +52,7 @@ fn calls() {
     clean("let xs = [3, 1]\nxs.sort().first()\nxs.len\n[1, 2] | map((x) => x * 2) | sum");
     clean("let m = { greet: (n) => n }\nm.greet(1)\nm.greet");
     // A map whose fields are known has no others: a misspelled key would read as null.
-    one("let m = { greet: (n) => n }\nm.anything", "this map has no field `anything` (it has greet)");
+    one("let m = { greet: (n) => n }\nm.anything", "`m` has no field `anything` (it has greet)");
     clean("print(1, 2, 3)\njson.stringify({ a: 1 }, true)\nlet d = db.query(\"select ?\", 1)");
 }
 
@@ -63,7 +63,7 @@ fn operators() {
     one("let x = {} < 1", "cannot compare map with int");
     one("let x = -\"a\"", "cannot negate str");
     one("let x = 10 / 0", "division by zero");
-    one("for x in 5 => x", "cannot loop over int");
+    one("for x in 5 => x", "cannot loop over `5`, an int: `for i in range(0, 5)`");
     clean("let a = 1 + 2.5\nlet b = \"n\" + 1\nlet c = [1] + [2]\nlet d = { a: 1 } + { b: 2 }\nlet e = 1 < 2.5\nlet f = \"a\" < \"b\"\nprint(a, b, c, d, e, f)");
     // Unknown types never produce operator errors.
     clean("fn f(a, b) = a + b * a - b / a\nprint(f(1, 2))");
@@ -205,7 +205,7 @@ fn a_line_starting_with_minus_is_its_own_statement() {
 #[test]
 fn record_patterns_with_a_union_bind_the_field() {
     clean("match { page: 3 } {\n { page: int | null } => print(page + 1)\n _ => print(0)\n}");
-    one("match { page: 3 } {\n { page: int | null } => upper(page)\n _ => print(0)\n}", "argument 1 of `upper` must be str, got int | null");
+    one("match { page: 3 } {\n { page: int | null } => upper(page)\n _ => print(0)\n}", "`upper`'s `s` must be str, got int | null");
 }
 
 #[test]
@@ -328,7 +328,7 @@ fn lists_know_what_they_hold() {
 
 #[test]
 fn maps_know_their_fields() {
-    one("fn f() {\n let p = { title: \"x\" }\n p.titel\n}", "3 this map has no field `titel` (did you mean `title`?)");
+    one("fn f() {\n let p = { title: \"x\" }\n p.titel\n}", "3 `p` has no field `titel` (did you mean `title`?)");
     one("fn f() = merge({ a: 1 }, { b: 2 }).c", "has no field `c`");
     one("fn f() = set({ a: 1 }, \"b\", 2).c", "has no field `c`");
     one("fn f() = [{ id: 1 }] | map((r) => r.idd)", "did you mean `id`?");
@@ -345,8 +345,8 @@ fn annotations_say_what_lists_and_maps_hold() {
     one("fn total(xs: list<int>) = sum(xs)\nfn f() = total([\"a\"])", "argument `xs` of `total` must be list<int>, but `xs[0]` is str \"a\"");
     one("fn tl(p: { title: str }) = p.title\nfn f() = tl({ name: \"x\" })", "argument `p` of `tl` is missing `title`, which { title: str } needs");
     one("fn tl(p: { title: str }) = p.title\nfn f() = tl({ title: 1 })", "argument `p` of `tl` has `p.title` as int 1, but it must be str");
-    one("fn tl(p: { title: str }) = p.titel", "this map has no field `titel`");
-    one("fn tl(ps: list<{ id: int }>) = ps | map((p) => p.di)", "this map has no field `di`");
+    one("fn tl(p: { title: str }) = p.titel", "`p` has no field `titel`");
+    one("fn tl(ps: list<{ id: int }>) = ps | map((p) => p.di)", "`p` has no field `di`");
     // Optional fields may be missing; extra ones are fine.
     clean("fn tl(p: { title: str, note: str? }) = p.title\nfn f() = tl({ title: \"x\", extra: 1 })");
     clean("fn tl(p: { title: str }) -> { title: str, n: int } = merge(p, { n: 1 })");
@@ -376,7 +376,7 @@ fn strict_null_warns_where_null_does_not_work() {
         assert!(d.is_empty(), "{:?} for {}", d, body);
     };
     warn("fn f() = shout(maybe(2))", "argument `s` of `shout` may be null here (it is str | null), but it must be str");
-    warn("fn f(n: int?) = n + 1", "the left side may be null here (it is int | null)");
+    warn("fn f(n: int?) = n + 1", "`n` may be null here (it is int?), and `+` does not take null: `(n ?? 0) + 1`, or test `n != null` first");
     warn("fn f(x: int) -> str = maybe(x)", "`f` must return str, but this may be null");
     // Checks narrow the type.
     ok("fn f() {\n let m = maybe(2)\n m != null ? shout(m) : \"\"\n}");
@@ -641,8 +641,8 @@ fn a_wildcard_route_is_not_a_comment() {
 /// (FEEDBACK4.md, Q-044; branch bank-fixes).
 #[test]
 fn a_division_where_an_int_is_taken_is_warned_about() {
-    one("fn g(s: str) -> list = range(0, (len(s) + 3) / 4)", "1 warning: argument 2 of `range` must be an int, and `/` gives one only when it divides evenly");
-    one("fn g(xs: list) = xs | take(len(xs) / 2)", "argument 2 of `take` must be an int");
+    one("fn g(s: str) -> list = range(0, (len(s) + 3) / 4)", "1 warning: `range`'s `b` must be an int, and `/` gives one only when it divides evenly");
+    one("fn g(xs: list) = xs | take(len(xs) / 2)", "`take`'s `n` must be an int");
     clean("fn g(s: str) -> list = range(0, floor((len(s) + 3) / 4))");
     clean("fn g(n: int) -> list = range(0, n * 2)");
     clean("print(slice(\"abcdef\", 0, 6 / 2))");

@@ -98,7 +98,7 @@ pub(crate) fn route_component_roots(it: &Interp, body: &Expr) -> Vec<String> {
 }
 
 /// Builtins that also exist in the browser.
-const CLIENT_BUILTINS: &[&str] = &[
+pub(crate) const CLIENT_BUILTINS: &[&str] = &[
     "print", "str", "int", "float", "dec", "len", "type_of", "upper", "lower", "normalize", "local_path", "trim", "filled", "split", "join", "contains",
     "starts_with", "ends_with", "replace", "slice", "map", "filter", "find", "any", "all", "reduce", "sum", "min",
     "max", "sort", "sort_by", "reverse", "first", "last", "push", "range", "enumerate", "keys", "values", "get", "has",
@@ -3182,7 +3182,9 @@ fn each_html_expr(el: &HtmlEl, f: &mut dyn FnMut(&Expr), fns: bool) {
 /// name), a name assigned that nothing binds, or an element's tag.
 pub(crate) enum Met<'a> {
     Expr(&'a Expr),
-    Assigned(&'a str),
+    /// A name assigned, and the line of its assignment (FEEDBACK108.md, Q-1622, found in review;
+    /// branch feedback107-109).
+    Assigned(&'a str, u32),
     Tag(&'a str),
 }
 
@@ -3378,9 +3380,9 @@ fn free_stmts<'a>(ss: &'a [Stmt], fns: bool, bound: &mut Bound, f: &mut dyn FnMu
                 each_free(x, fns, bound, f);
                 bound.push(n.clone());
             }
-            Stmt::Assign(n, _, x, _) => {
+            Stmt::Assign(n, _, x, line) => {
                 if !bound.has(n.as_str()) {
-                    f(Met::Assigned(n.as_str()), bound)
+                    f(Met::Assigned(n.as_str(), *line), bound)
                 }
                 each_free(x, fns, bound, f)
             }
@@ -3814,7 +3816,7 @@ fn draw_scan(body: &Expr, params: &[String], globals: &Env, own: &[String], draw
                 inner.push((&**d, draws && props.contains(&p)));
             }
         }
-        Met::Assigned(n) => {
+        Met::Assigned(n, _) => {
             if draws && crate::value::page_state_named(globals, n) {
                 *writes = true;
             }
@@ -3861,7 +3863,7 @@ pub fn public_env<'a>(callee: &Expr, args: &'a [Expr]) -> Option<&'a str> {
 /// public bundle: a vault's or a `.env` file's through a plugin, a generated signing key, a secret
 /// on the command line (FEEDBACK75.md, Q-1063; branch feedback75).
 /// And `uuid`, which makes a session id or a token as `crypto` does (Q-1063, review).
-const PRIVATE_SOURCES: &[&str] = &["env", "read_file", "file", "db", "http", "args", "read_line", "stdin", "run_script", "crypto", "__site", "uuid"];
+pub(crate) const PRIVATE_SOURCES: &[&str] = &["env", "read_file", "file", "db", "http", "args", "read_line", "stdin", "run_script", "crypto", "__site", "uuid"];
 
 /// Top-level variables whose value comes, directly or through other such
 /// variables, from `PRIVATE_SOURCES`, a service, or a function that uses
@@ -5668,8 +5670,8 @@ impl<'a> Compiler<'a> {
                         let b = self.fresh("b");
                         let _ = writeln!(
                             body,
-                            "const {} = W.memo(() => {{ const $v = {}, $b = W.match({}, $v); if ($b === null) W.fail(\"`let` pattern does not match \" + W.short($v)); return $b; }});",
-                            b, v, pat
+                            "const {} = W.memo(() => {{ const $v = {}, $b = W.match({}, $v); if ($b === null) {}; return $b; }});",
+                            b, v, pat, Self::nomatch_js("let", p, "$v", None)
                         );
                         let mut names = Vec::new();
                         pattern_names(p, &mut names);
@@ -5798,7 +5800,12 @@ impl<'a> Compiler<'a> {
                         if let Some(cond) = simple_pattern(p, &t, &mut names) {
                             let _ = writeln!(body, "{} = {};", t, v);
                             if !cond.is_empty() {
-                                let _ = writeln!(body, "if (!({})) W.fail(\"`let` pattern does not match \" + W.short({}));", cond, t);
+                                let _ = writeln!(
+                                    body,
+                                    "if (!({})) {};",
+                                    cond,
+                                    Self::nomatch_js("let", p, &t, None)
+                                );
                             }
                             for (n, at) in names {
                                 let js = self.declare(&n, None);
@@ -5808,7 +5815,12 @@ impl<'a> Compiler<'a> {
                         } else {
                             let pat = self.pattern(p)?;
                             let _ = writeln!(body, "{} = W.match({}, {});", t, pat, v);
-                            let _ = writeln!(body, "if ({} === null) W.fail(\"`let` pattern does not match \" + W.short({}));", t, v);
+                            let _ = writeln!(
+                                body,
+                                "if ({} === null) {};",
+                                t,
+                                Self::nomatch_js("let", p, &v, None)
+                            );
                             let mut all = Vec::new();
                             pattern_names(p, &mut all);
                             for n in all {
@@ -6614,7 +6626,7 @@ impl<'a> Compiler<'a> {
                 let before = self.ctx().marks.len();
                 let r = self.loop_head(pat, iter).and_then(|(head, pre, pat, elem)| {
                     let answer = self.answer_in(iter, before);
-                    let binds = self.bind_pattern(pat, &elem, "`for` pattern does not match ")?;
+                    let binds = self.bind_pattern(pat, &elem, "for", Some("$at"))?;
                     self.bound_answer(pat, answer);
                     let b = self.deciding(answer, |s| s.expr(body))?;
                     self.may_have_left(answer, may_leave(body));
@@ -6622,7 +6634,10 @@ impl<'a> Compiler<'a> {
                 });
                 self.pop_scope();
                 let (head, binds, b) = r?;
-                let inner = format!("const $out = [];\n{} {{ {}$out.push({}); }}\nreturn $out;\n", head, binds, b);
+                // The item's place, counted only where a pattern can fail to match it (FEEDBACK108.md,
+                // Q-1630; branch feedback107-109).
+                let (count, step) = if binds.contains("$at") { ("let $at = -1;\n", "$at++; ") } else { ("", "") };
+                let inner = format!("const $out = [];\n{}{} {{ {}{}$out.push({}); }}\nreturn $out;\n", count, head, step, binds, b);
                 self.iife(&inner)
             }
             Expr::While(c, body, line) => {
@@ -6707,14 +6722,54 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Binds `p`'s names to what `v` (a JS variable) holds, failing with
-    /// `what` when it does not match.
-    fn bind_pattern(&mut self, p: &Pattern, v: &str, what: &str) -> Result<String, QuilloError> {
+    /// `W.nomatch(...)`, the browser's failure of a `let` or `for` pattern `p` on what `v` holds,
+    /// with the pattern as written and its outer form, as the server says it; `at` the item's place
+    /// in a loop (FEEDBACK108.md, Q-1630; branch feedback107-109).
+    fn nomatch_js(word: &str, p: &Pattern, v: &str, at: Option<&str>) -> String {
+        let form = match p {
+            Pattern::List(ps, rest) => {
+                format!("{{ l: {}, r: {} }}", ps.len(), u8::from(rest.is_some()))
+            }
+            Pattern::Record(fs) => {
+                let names: Vec<String> = fs
+                    .iter()
+                    .filter(|f| f.default.is_none() && f.path.len() == 1 && !f.pat.is_type_test())
+                    .map(|f| js_str(&f.path[0]))
+                    .collect();
+                format!("{{ m: [{}] }}", names.join(", "))
+            }
+            _ => "null".into(),
+        };
+        let at = at.map_or(String::new(), |a| format!(", {}", a));
+        format!(
+            "W.nomatch({}, {}, {}, {}{})",
+            js_str(word),
+            js_str(&crate::ast::pattern_written(p)),
+            form,
+            v,
+            at
+        )
+    }
+
+    /// Binds `p`'s names to what `v` (a JS variable) holds, failing with `W.nomatch` (`word` is
+    /// `let` or `for`, `at` the loop's item place) when it does not match.
+    fn bind_pattern(
+        &mut self,
+        p: &Pattern,
+        v: &str,
+        word: &str,
+        at: Option<&str>,
+    ) -> Result<String, QuilloError> {
         let mut names = Vec::new();
         let mut out = String::new();
         if let Some(cond) = simple_pattern(p, v, &mut names) {
             if !cond.is_empty() {
-                let _ = write!(out, "if (!({})) W.fail({} + W.short({})); ", cond, js_str(what), v);
+                let _ = write!(
+                    out,
+                    "if (!({})) {}; ",
+                    cond,
+                    Self::nomatch_js(word, p, v, at)
+                );
             }
             for (n, at) in names {
                 let js = self.declare(&n, None);
@@ -6723,7 +6778,13 @@ impl<'a> Compiler<'a> {
             return Ok(out);
         }
         let pj = self.pattern(p)?;
-        let _ = write!(out, "const $b = W.match({}, {}); if ($b === null) W.fail({} + W.short({})); ", pj, v, js_str(what), v);
+        let _ = write!(
+            out,
+            "const $b = W.match({}, {}); if ($b === null) {}; ",
+            pj,
+            v,
+            Self::nomatch_js(word, p, v, at)
+        );
         let mut all = Vec::new();
         pattern_names(p, &mut all);
         for n in all {
@@ -7462,7 +7523,7 @@ impl<'a> Compiler<'a> {
                 // A hidden row's key (see `row_key`; FEEDBACK61.md, Q-897's review of 06cda99; branch
                 // feedback61).
                 self.declare_as(HIDDEN, Local::Var("W.hidden".into(), None));
-                let k = self.bind_pattern(pat, "$x", "`for` pattern does not match ").and_then(|binds| Ok((binds, self.reactive_expr(k)?)));
+                let k = self.bind_pattern(pat, "$x", "for", None).and_then(|binds| Ok((binds, self.reactive_expr(k)?)));
                 self.pop_scope();
                 let (binds, (k, reads)) = k?;
                 key_reads = reads;
@@ -7505,8 +7566,8 @@ impl<'a> Compiler<'a> {
                 let b = self.fresh("b");
                 let _ = write!(
                     binds,
-                    "const {} = W.memo(() => {{ const $v = {}.v, $b = W.match({}, $v); if ($b === null) W.fail(\"`for` pattern does not match \" + W.short($v)); return $b; }}); ",
-                    b, x, pj
+                    "const {} = W.memo(() => {{ const $v = {}.v, $b = W.match({}, $v); if ($b === null) {}; return $b; }}); ",
+                    b, x, pj, Self::nomatch_js("for", pat, "$v", None)
                 );
                 for n in &names {
                     let m = self.fresh(n);

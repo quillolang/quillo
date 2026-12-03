@@ -134,7 +134,7 @@ fn control_flow_and_patterns() {
     same("", "let [a, b] = [1, 2]\nlet { name, age: int as years } = { name: \"Ada\", age: 36 }\n[a, b, name, years]");
     same("", "if 1 > 2 { \"a\" } else if 2 > 1 { \"b\" } else { \"c\" }");
     same_error("", "match 5 { \"x\" => 1 }", "no `match` arm matches 5");
-    same_error("", "let [a] = [1, 2]\na", "`let` pattern does not match");
+    same_error("", "let [a] = [1, 2]\na", "`let [a]` does not match [1, 2]: the list has 2 items, and the pattern takes 1");
 }
 
 #[test]

@@ -160,6 +160,78 @@ pub fn written(e: &Expr) -> String {
     }
 }
 
+/// A pattern as it is written, for a message that names it: `[a, b]`, `{ a, b: int }`, `[x, ..rest]`
+/// (FEEDBACK108.md, Q-1630; branch feedback107-109). Past a depth or a length, `...`.
+pub fn pattern_written(p: &Pattern) -> String {
+    fn go(p: &Pattern, depth: u32) -> String {
+        if depth > 6 {
+            return "...".into();
+        }
+        match p {
+            Pattern::Wild => "_".into(),
+            Pattern::Bind(n) => n.to_string(),
+            Pattern::Lit(l) => written(&Expr::Lit(l.clone())),
+            Pattern::Type(t) => t.clone(),
+            Pattern::Alt(ps) => ps.iter().map(|q| go(q, depth + 1)).collect::<Vec<_>>().join(" | "),
+            Pattern::As(q, n) => format!("{} as {}", go(q, depth + 1), n),
+            Pattern::List(items, rest) => {
+                let mut parts: Vec<String> = items.iter().map(|q| go(q, depth + 1)).collect();
+                match rest {
+                    Some(Some(n)) => parts.push(format!("..{}", n)),
+                    Some(None) => parts.push("..".into()),
+                    None => {}
+                }
+                format!("[{}]", parts.join(", "))
+            }
+            Pattern::Record(fs) => {
+                let parts: Vec<String> = fs
+                    .iter()
+                    .map(|f| {
+                        let key = f.path.join(".");
+                        let bare = matches!(&f.pat, Pattern::Bind(n) if f.path.last().is_some_and(|l| l == n.as_str()));
+                        let mut t = if bare { key } else { format!("{}: {}", key, go(&f.pat, depth + 1)) };
+                        if f.default.is_some() {
+                            t.push_str(" = ...");
+                        }
+                        t
+                    })
+                    .collect();
+                if parts.is_empty() { "{}".into() } else { format!("{{ {} }}", parts.join(", ")) }
+            }
+        }
+    }
+    let s = go(p, 0);
+    if s.chars().count() > 60 { format!("{}...", s.chars().take(57).collect::<String>()) } else { s }
+}
+
+/// Why a pattern's outer form does not fit a value of kind `kind` (`"a map"`) with `items` items
+/// when it is a list, or the fields `has` tells of when it is a map: `takes a list, but the value
+/// is a map`, `the list has 1 item, and the pattern takes 2`, `` `b` is missing ``. None when
+/// the form fits and the difference is deeper (FEEDBACK108.md, Q-1630; branch feedback107-109).
+pub fn pattern_miss(p: &Pattern, kind: &str, items: Option<usize>, has: &dyn Fn(&str) -> bool) -> Option<String> {
+    match p {
+        Pattern::List(ps, rest) => match items {
+            None => Some(format!("takes a list, but the value is {}", kind)),
+            Some(n) if rest.is_none() && n != ps.len() => Some(format!("the list has {} item{}, and the pattern takes {}", n, if n == 1 { "" } else { "s" }, ps.len())),
+            Some(n) if n < ps.len() => Some(format!("the list has {} item{}, and the pattern takes at least {}", n, if n == 1 { "" } else { "s" }, ps.len())),
+            _ => None,
+        },
+        Pattern::Record(fs) if kind != "a map" => {
+            let _ = fs;
+            Some(format!("takes a map, but the value is {}", kind))
+        }
+        Pattern::Record(fs) => {
+            let missing: Vec<String> = fs.iter().filter(|f| f.default.is_none() && f.path.len() == 1 && !f.pat.is_type_test() && !has(&f.path[0])).map(|f| format!("`{}`", f.path[0])).collect();
+            match missing.len() {
+                0 => None,
+                1 => Some(format!("{} is missing", missing[0])),
+                _ => Some(format!("{} are missing", missing.join(", "))),
+            }
+        }
+        _ => None,
+    }
+}
+
 /// A map key as a literal map writes it: `k` when it is a name, else in quotes; none when quotes
 /// alone cannot hold it (a quote, a backslash, a line break: found in review).
 pub fn key_written(k: &str) -> Option<String> {

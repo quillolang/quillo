@@ -152,7 +152,7 @@ fn what_operations_refuse() {
         ("5[1]", 1, "cannot index int with int"),
         ("[1][\"a\"]", 1, "cannot index list with str"),
         ("for x in 5 => x", 1, "cannot loop over int"),
-        ("for [a] in [1] => a", 1, "`for` pattern does not match 1"),
+        ("for [a] in [1] => a", 1, "`for [a]` does not match item 0, 1: it takes a list, but the value is an int"),
         ("reply 99", 1, "reply status must be an HTTP status code (200-599), got 99"),
         ("for i in \"a\"..\"b\" { i }", 1, "`..` needs two ints"),
     ];
@@ -316,7 +316,7 @@ fn a_view_loops_over_what_for_can() {
     assert_eq!(page("view P() = for c in \"ab\" => <i>{c}</i>", "<P/>"), "<i>a</i><i>b</i>");
     assert_eq!(page("view P() = for c in null => <i>{c}</i>", "<P/>"), "");
     assert_eq!(fails("view P() = for c in 5 => <i>{c}</i>\n<P/>").1, "cannot loop over int");
-    assert_eq!(fails("view P() = for [a] in [1] => <i>{a}</i>\n<P/>").1, "`for` pattern does not match 1");
+    assert_eq!(fails("view P() = for [a] in [1] => <i>{a}</i>\n<P/>").1, "`for [a]` does not match item 0, 1: it takes a list, but the value is an int");
 }
 
 #[test]

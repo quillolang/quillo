@@ -143,7 +143,7 @@ fn a_service_inside_a_function_is_refused() {
 fn compound_assignment_needs_values_that_add() {
     says("fn f() {\n let x = 1\n x -= \"a\"\n x\n}", &["3 cannot subtract int and str"]);
     // `[1] + 1` fails as it runs: by `+=` too (FEEDBACK45.md, Q-525).
-    says("fn f() {\n let x = [1]\n x += 1\n x\n}", &["3 cannot add list and int"]);
+    says("fn f() {\n let x = [1]\n x += 1\n x\n}", &["3 cannot add list and int: `x += [1]` adds an item"]);
     says("fn f() {\n let x = [1]\n x += [2]\n x\n}", &[]);
 }
 
@@ -227,7 +227,7 @@ fn patterns_bind_what_they_match() {
 #[test]
 fn indexing_needs_something_with_items() {
     says("let x = 5\nprint(x[0])", &["2 cannot index int with int"]);
-    says("print(\"abc\"[\"a\"])", &["1 cannot index str with str"]);
+    says("print(\"abc\"[\"a\"])", &["1 cannot index str with str: text takes a place, `\"abc\"[0]`"]);
     clean("print({ a: 1 }[\"a\"], { a: 1 }[\"b\"])");
     says("print({ a: 1 }[\"a\"].name)", &["1 int has no field `name`"]);
     clean("print({ a: 1 }[\"b\"] ?? 2)");
@@ -248,8 +248,8 @@ fn a_pipe_binds_looser_than_an_operator() {
     }
     // `..` is left alone: it says what the right side is.
     says("print(1 | abs .. 3)", &["1 cannot make a range from fn and int"]);
-    says("print(1 | \"x\")", &["1 cannot call `this value`: it is str, not a function"]);
-    says("print(1 | (2 + 3))", &["1 cannot call `this value`: it is int, not a function"]);
+    says("print(1 | \"x\")", &["1 `|` passes a value into a function, `x | f`, and `\"x\"` is a str"]);
+    says("print(1 | (2 + 3))", &["1 `|` passes a value into a function, `x | f`, and `2 + 3` is an int: for bits, `bit.or(1, 2 + 3)`; for or, `||`"]);
 }
 
 #[test]
@@ -289,14 +289,14 @@ fn a_local_function_called_as_a_method_is_used() {
 
 #[test]
 fn strict_null_looks_at_the_right_side_too() {
-    assert_eq!(strict("fn f(n: int?) = 1 + n"), ["1 warning: the right side may be null here (it is int | null)"]);
-    assert_eq!(strict("fn f(n: int?) = n + 1"), ["1 warning: the left side may be null here (it is int | null)"]);
+    assert_eq!(strict("fn f(n: int?) = 1 + n"), ["1 warning: `n` may be null here (it is int?), and `+` does not take null: `1 + (n ?? 0)`, or test `n != null` first"]);
+    assert_eq!(strict("fn f(n: int?) = n + 1"), ["1 warning: `n` may be null here (it is int?), and `+` does not take null: `(n ?? 0) + 1`, or test `n != null` first"]);
 }
 
 #[test]
 fn removing_a_key_leaves_the_others() {
     clean("print(remove({ a: 1, b: 2 }, \"a\").b)");
-    says("print(remove({ a: 1, b: 2 }, \"a\").a)", &["1 this map has no field `a` (did you mean `b`?)"]);
+    says("print(remove({ a: 1, b: 2 }, \"a\").a)", &["1 the map from `remove({ a: 1, b: 2 }, \"a\")` has no field `a` (did you mean `b`?)"]);
     clean("print(remove({ a: 1 }, \"a\").anything)");
     clean("fn f(k) = remove({ a: 1, b: 2 }, k).c");
     clean("fn f(m: map?) = remove(m, \"a\").c");
@@ -630,7 +630,7 @@ fn a_top_level_return_or_try_is_checked_too() {
 
 #[test]
 fn a_branch_with_no_value_is_null() {
-    says("fn f(on) -> int = if on { 1 }", &["1 `f` must return int, but this returns null"]);
+    says("fn f(on) -> int = if on { 1 }", &["1 `f` must return int, but this `if` has no `else`, so it gives null when `on` is false: add `else { … }`"]);
 }
 
 #[test]

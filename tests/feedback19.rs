@@ -316,7 +316,7 @@ fn the_checker_knows_the_module() {
     clean("print(bit.and(1, 2), bit.or(1, 2), bit.xor(1, 2), bit.not(1), bit.shl(1, 2), bit.shr(1, 2))");
     one("bit.nope(1)", "`bit` has no function `nope`");
     one("bit.and(1)", "missing argument `b` in call to `bit.and`: bit.and(a, b)");
-    one("bit.and(\"a\", 1)", "argument 1 of `bit.and` must be int, got str");
+    one("bit.and(\"a\", 1)", "`bit.and`'s `a` must be int, got str");
     clean("component C(n: int) = <p>{bit.and(n, 0xFF)} {bit.shl(1, n)}</p>\nroute GET / = <C n={3}/>");
 }
 

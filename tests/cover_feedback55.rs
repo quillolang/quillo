@@ -156,7 +156,7 @@ fn a_set_cookie_of_the_programs_own_has_any_options() {
 #[test]
 fn every_written_out_is_judged_as_the_start_judges_it() {
     let refused = "2: `every` on the server takes at least 1 millisecond: every(50, step)";
-    assert_eq!(said("fn step() = null\nevery(true, step)\n"), [refused.to_string(), "2: argument 1 of `every` must be num, got bool".to_string()]);
+    assert_eq!(said("fn step() = null\nevery(true, step)\n"), [refused.to_string(), "2: `every`'s `ms` must be num, got bool".to_string()]);
     assert_eq!(said("fn step() = null\nevery(-1.5, step)\n"), [refused]);
     assert_eq!(said("fn step() = null\nevery(-0.5, step)\n").len(), 1);
     assert_eq!(said("fn step() = null\nevery(1.5, step)\n"), Vec::<String>::new());
@@ -187,10 +187,10 @@ fn a_helpers_ticks_are_followed_as_far_as_they_are_written() {
     let src = "fn tick() = null\nfn named() = \"n\"\nfn tické() = null\nfn local() = null\nfn setup() {\n    every(1000, tick, { name: named() })\n    every(1000, tick, 5)\n    every(1000, (x) => x)\n    every(1000, tické)\n    every(1000, local, {})\n}\nsetup()\nsetup()\n";
     assert_eq!(
         said(src),
-        ["7: argument 3 of `every` must be map | null, got int", "13: `every`: there is already a tick named \"local\"; give this one another with { name: ... }"]
+        ["7: `every`'s `options` must be map | null, got int", "13: `every`: there is already a tick named \"local\"; give this one another with { name: ... }"]
     );
     // Called once: nothing twice.
-    assert_eq!(said(&src.replace("setup()\nsetup()\n", "setup()\n")), ["7: argument 3 of `every` must be map | null, got int"]);
+    assert_eq!(said(&src.replace("setup()\nsetup()\n", "setup()\n")), ["7: `every`'s `options` must be map | null, got int"]);
     // A tick added the same way twice by one call is one call: nothing said for it.
     let twice = "fn tick() = null\nfn setup() = [every(1000, tick)]\nsetup()\n";
     assert_eq!(said(twice), Vec::<String>::new());
@@ -207,7 +207,7 @@ fn sql_joined_from_what_is_not_safe_is_warned_of() {
     for (sql, more) in [
         ("join()", Some("4: missing argument `xs` in call to `join`: join(xs, sep)")),
         ("join(map(cols), \", \")", Some("4: missing argument `f`, a function, in call to `map`: map(xs, f)")),
-        ("cols | map(sql_name, 1) | join(\", \")", Some("4: `map` takes 2 arguments, got 3: map(xs, f)")),
+        ("cols | map(sql_name, 1) | join(\", \")", Some("4: `map` takes 1 argument after the piped list, got 2: xs | map(f)")),
         ("join(cols, \", \")", None),
         ("join(map(cols, fs[0]), \", \")", None),
         ("join(map(cols, (c) => {\n    fn q(x) = x\n    sql_name(c)\n}), \", \")", None),

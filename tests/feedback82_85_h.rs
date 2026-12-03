@@ -342,7 +342,7 @@ route GET /c = <p>{navigate("/x", { replace: "yes" })}</p>
     }
     // Options that are no map are the checker's to refuse.
     let (ok, out) = quillo_on("check", "route GET /d = <p>{navigate(\"/d\", \"replace\")}</p>\n");
-    assert!(!ok && out.contains("argument 2 of `navigate` must be map | null"), "{}", out);
+    assert!(!ok && out.contains("`navigate`'s `options` must be map | null, got str"), "{}", out);
 }
 
 // ---- Q-1323: moves_in_place, the server's side ---------------------------------------------------

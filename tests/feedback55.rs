@@ -13051,7 +13051,7 @@ await tick(30);
 // A failed run frees the timer, and is reported.
 const before = window.__quilloErrors.length;
 $("stops").click(); await until(() => $("tries") && Number($("tries").textContent) >= 3);
-out.stops = [Number($("tries").textContent) >= 3, window.__quilloErrors.length > before, String(window.__quilloErrors.at(-1)).includes("pattern does not match")];
+out.stops = [Number($("tries").textContent) >= 3, window.__quilloErrors.length > before, String(window.__quilloErrors.at(-1)).includes("`let [a]` does not match")];
 $("off").click(); await tick(30); await quiet();
 window.__quilloErrors.length = before;
 // One call at a time, the next tick after the answer; another timer goes on meanwhile.

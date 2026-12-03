@@ -447,8 +447,9 @@ fn q1370_the_repro() {
     assert_eq!(
         errors(&src, "no field"),
         [
-            format!("{} error: this map has no field `wats` (did you mean `watts`?)", line_of(&src, "${desk.wats}")),
-            format!("{} error: this map has no field `wats` (did you mean `watts`?)", line_of(&src, "${make().wats}")),
+            // A `let`'s type is not guessed from its fields (FEEDBACK108.md, Q-1624, review).
+            format!("{} error: `desk` has no field `wats` (did you mean `watts`?)", line_of(&src, "${desk.wats}")),
+            format!("{} error: a Lamp (from `make()`) has no field `wats` (did you mean `watts`?)", line_of(&src, "${make().wats}")),
         ]
     );
 }
@@ -466,7 +467,7 @@ fn failed() -> str {
 }
 route GET / = label() + failed()
 ";
-    assert_eq!(errors(src, ""), ["4 error: this map has no field `nmae` (did you mean `name`?)"]);
+    assert_eq!(errors(src, ""), ["4 error: `l` has no field `nmae` (did you mean `name`?)"]);
 }
 
 #[test]
@@ -479,7 +480,7 @@ route GET /b = `${money.of(\"1.50\", \"EUR\").amont}`
 ";
     assert_eq!(
         errors(src, ""),
-        ["2 error: this map has no field `idd` (did you mean `id`?)", "3 error: this map has no field `amont` (did you mean `amount`?)"]
+        ["2 error: the map from `inv(\"a\")` has no field `idd` (did you mean `id`?)", "3 error: the map from `money.of(\"1.50\", \"EUR\")` has no field `amont` (did you mean `amount`?)"]
     );
 }
 
@@ -508,9 +509,9 @@ route GET /e = str(Invoice({ id: 1 }).total)
     assert_eq!(
         errors,
         [
-            "main.qwe:5 error: this map has no field `totl` (did you mean `total`?)",
+            "main.qwe:5 error: the map from `billing.invoice(\"y\")` has no field `totl` (did you mean `total`?)",
             "main.qwe:6 error: argument `i` of `billing.take` has no field `total`, which { id: int, total: int } needs",
-            "main.qwe:7 error: this map has no field `total` (it has id)",
+            "main.qwe:7 error: an Invoice (from `Invoice({ id: 1 })`) has no field `total` (it has id)",
         ]
     );
 }
@@ -1364,7 +1365,9 @@ fn q1393_a_service_that_calls_back_reads_its_callers_types() {
         ],
     );
     let errors: Vec<String> = app.check().into_iter().filter(|d| d.contains(" error:")).collect();
-    assert_eq!(errors, ["b.qwe:4 error: this map has no field `nope` (it has id, total)", "b.qwe:4 error: `x` must return int, but this returns null"]);
+    // One error: the read is `any` after it, no null to return (FEEDBACK108.md, Q-1623; branch
+    // feedback107-109).
+    assert_eq!(errors, ["b.qwe:4 error: `inv` has no field `nope` (it has id, total)"]);
 }
 
 // ---- Round 4 (found in review): each walk linear, bindings read where they are bound ------------
@@ -1595,7 +1598,7 @@ fn round4_a_use_after_the_service_line_in_a_cycle() {
         ],
     );
     let errors: Vec<String> = app.check().into_iter().filter(|d| d.contains("no field")).collect();
-    assert_eq!(errors, ["b.qwe:4 error: this map has no field `amount` (it has id, total)"]);
+    assert_eq!(errors, ["b.qwe:4 error: `z` has no field `amount` (it has id, total)"]);
 }
 
 // ---- Round 5 (found in review) ------------------------------------------------------------------

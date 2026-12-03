@@ -227,7 +227,7 @@ fn q523_a_call_through_the_alias_says_the_alias_and_the_old_name_says_both() {
     let said = app.check();
     for want in [
         "main.qwe:6 error: argument `n` of `p` must be int, got str",
-        "main.qwe:8 error: `p` takes 1 argument, got 2",
+        "main.qwe:8 error: `p` takes 1 argument, got 2: p(n: int), lib.qwe:6",
         // The module's name where the program wrote it.
         "main.qwe:8 warning: this file takes `price` as `p`: write `p`, or take `price` too",
     ] {
@@ -260,7 +260,7 @@ fn q523_unbound_alias_calls_say_the_alias_and_the_old_name_says_price() {
     let said = app.check();
     for want in [
         "main.qwe:3 error: argument `n` of `p` must be int, got str",
-        "main.qwe:5 error: `p` takes 1 argument, got 2",
+        "main.qwe:5 error: `p` takes 1 argument, got 2: p(n: int), lib.qwe:6",
         "main.qwe:5 warning: this file takes `price` as `p`: write `p`, or take `price` too",
     ] {
         assert!(said.iter().any(|d| d == want), "no {:?} in {:#?}", want, said);
@@ -275,7 +275,7 @@ fn q523_two_unbound_aliases_of_one_function_each_said_as_written() {
     let main = "import lib.qwe use price as p, price as q\nroute GET / = str([p(1, 2), q(\"x\")])\n";
     let app = App::new("unbound2", &[("lib.qwe", LIB), ("main.qwe", main)]);
     let said = app.check();
-    for want in ["main.qwe:2 error: `p` takes 1 argument, got 2", "main.qwe:2 error: argument `n` of `q` must be int, got str"] {
+    for want in ["main.qwe:2 error: `p` takes 1 argument, got 2: p(n: int), lib.qwe:6", "main.qwe:2 error: argument `n` of `q` must be int, got str"] {
         assert!(said.iter().any(|d| d == want), "no {:?} in {:#?}", want, said);
     }
 }
@@ -479,8 +479,8 @@ fn q523_review_f1_a_field_named_as_the_function_is_suggested_as_the_field() {
     let lib = "public type Item = { price: int, name: str }\npublic fn price(n: int) -> int {\n    return n * 2\n}\npublic fn make() -> Item {\n    return { price: 1, name: \"a\" }\n}\n";
     let main = "import lib.qwe use price as p, Item, make\nfn f(i: Item) -> int {\n    return i.prise + p(1)\n}\nfn g() -> int {\n    return make().prise\n}\nroute GET / = str(f(make()) + g())\n";
     let said = App::new("f1", &[("lib.qwe", lib), ("main.qwe", main)]).check();
-    for line in [3, 6] {
-        assert!(said.iter().any(|d| d == &format!("main.qwe:{} error: this map has no field `prise` (did you mean `price`?)", line)), "{:#?}", said);
+    for (line, map) in [(3, "`i` (an Item)"), (6, "an Item (from `make()`)")] {
+        assert!(said.iter().any(|d| d == &format!("main.qwe:{} error: {} has no field `prise` (did you mean `price`?)", line, map)), "{:#?}", said);
     }
     assert!(!said.iter().any(|d| d.contains("`p`")), "{:#?}", said);
 }
@@ -625,7 +625,7 @@ fn q523_review_s1_s3_t1_another_files_alias_never_names_this_files_calls() {
     let a = "import lib.qwe use price as p\n\nlet a0 = p(\"a\")\n";
     let b = "import lib.qwe use price as q\n\nfn zed(x: int) -> int {\n    return q(x, 1)\n}\nlet b0 = zed(zed(1, 2))\n";
     let said = App::new("t1", &[("lib.qwe", lib), ("a.qwe", a), ("b.qwe", b), ("main.qwe", "import a.qwe use a0\nimport b.qwe use b0\n\nprint(a0, b0)\n")]).check();
-    for want in ["a.qwe:3 error: argument `n` of `p` must be int, got str", "b.qwe:4 error: `q` takes 1 argument, got 2", "b.qwe:6 error: `zed` takes 1 argument, got 2"] {
+    for want in ["a.qwe:3 error: argument `n` of `p` must be int, got str", "b.qwe:4 error: `q` takes 1 argument, got 2: q(n: int), lib.qwe:1", "b.qwe:6 error: `zed` takes 1 argument, got 2: zed(x: int), b.qwe:3"] {
         assert!(said.iter().any(|d| d == want), "no {:?} in {:#?}", want, said);
     }
 }
