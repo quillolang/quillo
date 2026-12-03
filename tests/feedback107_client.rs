@@ -545,17 +545,20 @@ mod q1583_no_link_on_the_cache_path {
         std::os::unix::fs::symlink("app", d.join(".quillo")).unwrap();
         let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
         assert_eq!(o.status.code(), Some(1), "{}", err(&o));
-        assert!(err(&o).contains("quillo: ./.quillo/client holds files Quillo's client cache did not write; Quillo replaces only a cache of its own there: move them elsewhere"), "{}", err(&o));
+        // The first thing found that the cache did not write is named (Q-1583's third review).
+        assert!(err(&o).contains("quillo: `.quillo/client/index.js` was not written by Quillo's client cache, so the build will not replace the folder; move it out or delete `.quillo/client`"), "{}", err(&o));
         assert_eq!(std::fs::read_to_string(d.join("app/client/index.js")).unwrap(), "mine");
         assert_eq!(std::fs::read_dir(d.join("app")).unwrap().count(), 1);
         // Only cache names, but a manifest that is not the cache's; and a stray file in `b/`.
         std::fs::remove_file(d.join("app/client/index.js")).unwrap();
         let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
         assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+        assert!(err(&o).contains("quillo: `.quillo/client/manifest.json` was not written by Quillo's client cache"), "{}", err(&o));
         std::fs::remove_file(d.join("app/client/manifest.json")).unwrap();
         std::fs::write(d.join("app/client/b/notes.txt"), "mine").unwrap();
         let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
         assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+        assert!(err(&o).contains("quillo: `.quillo/client/b/notes.txt` was not written by Quillo's client cache, so the build will not replace the folder; move it out or delete `.quillo/client`"), "{}", err(&o));
         assert_eq!(std::fs::read_to_string(d.join("app/client/b/notes.txt")).unwrap(), "mine");
         // Empty: the cache's to fill; then rebuilt over its own.
         std::fs::remove_dir_all(d.join("app/client")).unwrap();
@@ -590,16 +593,26 @@ mod q1583_no_link_on_the_cache_path {
         let names: Vec<String> = std::fs::read_dir(d.join(".quillo")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec!["client".to_string()]);
         // What a build that stopped half way left is cleared by the next: an old folder, and a new
-        // one of a process that is gone; one of a running process is left (Q-1583's review).
+        // one of a process that is gone, last changed over an hour ago. One of a running process
+        // is left, and so is a recent one whatever its PID, which may be another PID namespace's
+        // (Q-1583's reviews).
         let live = format!("client.new-{}-0", std::process::id());
-        for n in ["client.old-1-0", "client.new-999999-0", &live] {
+        for n in ["client.old-1-0", "client.new-999999-0", "client.new-999998-0", &live] {
             std::fs::create_dir_all(d.join(".quillo").join(n).join("b")).unwrap();
+        }
+        #[cfg(unix)]
+        for n in ["client.new-999999-0", &live] {
+            let t = Command::new("touch").args(["-t", "202001010000"]).arg(d.join(".quillo").join(n)).status().unwrap();
+            assert!(t.success());
         }
         assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
         let mut names: Vec<String> = std::fs::read_dir(d.join(".quillo")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
-        assert_eq!(names, vec!["client".to_string(), live.clone()]);
+        let mut want = vec!["client".to_string(), "client.new-999998-0".to_string(), live.clone()];
+        want.sort();
+        assert_eq!(names, want);
         std::fs::remove_dir_all(d.join(".quillo").join(&live)).unwrap();
+        std::fs::remove_dir_all(d.join(".quillo/client.new-999998-0")).unwrap();
         // A file where the folder is: said, and left.
         std::fs::remove_dir_all(d.join(".quillo/client")).unwrap();
         std::fs::write(d.join(".quillo/client"), "mine").unwrap();
@@ -607,6 +620,75 @@ mod q1583_no_link_on_the_cache_path {
         assert_eq!(o.status.code(), Some(1));
         assert!(err(&o).contains("quillo: ./.quillo/client is not a folder"), "{}", err(&o));
         assert_eq!(std::fs::read_to_string(d.join(".quillo/client")).unwrap(), "mine");
+    }
+
+    // A program with a plugin that does not load: the build skips the cache, as it always did
+    // (exit 0), and says which file kept it from removing the old one, which it leaves (Q-1583's
+    // third review). Builds a real plugin: needs cargo.
+    #[test]
+    fn a_failed_load_keeps_a_folder_it_did_not_write_and_exits_0() {
+        if !Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into())).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            support::require("cargo");
+            eprintln!("skipped: cargo is not there to build a plugin");
+            return;
+        }
+        let d = app("failedload", "use \"one.qwer\"\ncomponent C() {\n    return <p>{str(one())}</p>\n}\nroute GET / = <html><body><C/></body></html>\nlet z = 0\nlet a = 1 / z\n");
+        std::fs::write(d.join("one.qwer"), "pub fn one() -> i64 { 1 }\n").unwrap();
+        std::fs::create_dir_all(d.join(".quillo/client")).unwrap();
+        std::fs::write(d.join(".quillo/client/notes.txt"), "mine").unwrap();
+        let o = quillo(&d, &keys_dir("failedload"), &["build", "app.qwe"], &[]);
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        assert!(err(&o).contains("quillo: `.quillo/client/notes.txt` was not written by Quillo's client cache, so the build will not replace the folder; move it out or delete `.quillo/client`"), "{}", err(&o));
+        assert!(err(&o).contains("quillo: skipping .quillo/client cache: "), "{}", err(&o));
+        assert_eq!(std::fs::read_to_string(d.join(".quillo/client/notes.txt")).unwrap(), "mine");
+    }
+
+    // What Finder and Windows Explorer leave in a folder they show (`.DS_Store`, `._*`,
+    // `Thumbs.db`, `desktop.ini`), in the cache or its folders, never stops a build, and goes with
+    // the folder it replaces (Q-1583's third review).
+    #[test]
+    fn a_file_browsers_litter_does_not_stop_the_build() {
+        let d = app("litter", COUNTER);
+        let keys = keys_dir("litter");
+        assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
+        for f in [".DS_Store", "._quillo.js", "Thumbs.db", "desktop.ini", "b/.DS_Store", "r/._x.js", "c/Thumbs.db", "d/desktop.ini"] {
+            std::fs::write(d.join(".quillo/client").join(f), "litter").unwrap();
+        }
+        let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+        assert!(o.status.success(), "{}", err(&o));
+        assert!(!d.join(".quillo/client/.DS_Store").exists() && !d.join(".quillo/client/b/.DS_Store").exists());
+        // Litter beside a file of the program's: the program's file is what is named.
+        std::fs::write(d.join(".quillo/client/.DS_Store"), "litter").unwrap();
+        std::fs::write(d.join(".quillo/client/notes.txt"), "mine").unwrap();
+        let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(err(&o).contains("quillo: `.quillo/client/notes.txt` was not written by Quillo's client cache, so the build will not replace the folder; move it out or delete `.quillo/client`"), "{}", err(&o));
+        assert_eq!(std::fs::read_to_string(d.join(".quillo/client/notes.txt")).unwrap(), "mine");
+    }
+
+    // A cache whose build stopped before it wrote a manifest (as one before 0.8.24 could): only
+    // the cache's folders of hash-named files and `quillo.js`. It is the cache's, and replaced;
+    // a folder of only `r/` with a file of another name is not (Q-1583's third review).
+    #[test]
+    fn an_interrupted_cache_without_a_manifest_is_replaced() {
+        let d = app("interrupted", COUNTER);
+        let keys = keys_dir("interrupted");
+        for f in ["r/0123456789abcdef.js", "b/fedcba9876543210.js", "d/d0123456789abcdef.js", "quillo.js"] {
+            let p = d.join(".quillo/client").join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "old").unwrap();
+        }
+        std::fs::create_dir_all(d.join(".quillo/client/c")).unwrap();
+        let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+        assert!(o.status.success(), "{}", err(&o));
+        assert!(d.join(".quillo/client/manifest.mac").is_file());
+        assert!(!d.join(".quillo/client/r/0123456789abcdef.js").exists());
+        std::fs::remove_dir_all(d.join(".quillo/client")).unwrap();
+        std::fs::create_dir_all(d.join(".quillo/client/r")).unwrap();
+        std::fs::write(d.join(".quillo/client/r/runtime.js"), "mine").unwrap();
+        let o = quillo(&d, &keys, &["build", "app.qwe"], &[]);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(err(&o).contains("quillo: `.quillo/client/r/runtime.js` was not written by Quillo's client cache"), "{}", err(&o));
     }
 }
 

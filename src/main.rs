@@ -856,9 +856,10 @@ fn build_cmd(args: &[String]) -> i32 {
                 if !binary && max_js.is_none() && !libs.is_empty() {
                     // Not through a link `.quillo` or `.quillo/client` is (FEEDBACK107.md, Q-1583;
                     // branch feedback107-109).
+                    // Said, but not a failure: the build skips the cache as before (Q-1583's
+                    // third review).
                     if let Err(why) = quillo::client_cache::remove_cache(dir) {
                         eprintln!("quillo: {}", why);
-                        return 1;
                     }
                     eprintln!("quillo: skipping .quillo/client cache: {:#}", e);
                     return 0;
