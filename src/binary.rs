@@ -2014,9 +2014,23 @@ fn check_data_ancestors(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let canon = fs::canonicalize(dir)
         .map_err(|e| format!("cannot resolve data directory `{}`: {}", dir.display(), e))?;
+    // Run as root (or by sudo), each folder above must be root's or this user's, as OpenSSH's
+    // StrictModes asks: another user owning one could swap the data folder between its check
+    // and its read. An ordinary run keeps group deploy folders working (final review).
+    let euid = unsafe { libc::geteuid() };
+    let strict = euid == 0 || std::env::var_os("SUDO_UID").is_some();
     let mut cur = canon.parent();
     while let Some(a) = cur {
         if let Ok(m) = fs::metadata(a) {
+            if strict && m.uid() != 0 && m.uid() != euid {
+                return Err(format!(
+                    "refusing data directory `{}`: the folder `{}` above it belongs to uid {}, who could replace it; run as root (or by sudo), every folder above the data folder must be root's or uid {}'s",
+                    dir.display(),
+                    a.display(),
+                    m.uid(),
+                    euid
+                ));
+            }
             let mode = m.mode();
             if mode & 0o002 != 0 && mode & 0o1000 == 0 {
                 return Err(format!(
@@ -2302,12 +2316,19 @@ fn ensure_unpacked(data_dir: &Path, meta: &PayloadMeta, compressed: &[u8]) -> Re
 /// set when the binary is built, so that one allowed to run it (a sudoers rule for /opt/app)
 /// cannot widen what it does. After `--`, all is the program's (FEEDBACK107.md, Q-1595, second
 /// review; branch feedback107-109).
+/// Those af1a85c's binaries took at start that the hosting chapter shows (`--socket-mode`,
+/// `--instances`, `--base`, TLS and HTTP/3, `--split`, ...) stay (final review); `-h`/`--help`
+/// prints the usage.
 const FORWARDED_VALUE_OPTIONS: &[&str] = &[
-    "--port", "--host", "--listen", "--workers", "--max-body", "--max-compute", "--max-memory",
-    "--max-connections", "--connections-per-client", "--live-per-client", "--max-tool-calls",
-    "--log", "--drain", "--trust-proxy", "--allowed-hosts",
+    "--port", "--host", "--listen", "--socket-mode", "--workers", "--instances", "--base",
+    "--max-body", "--max-compute", "--max-memory", "--max-connections", "--connections-per-client",
+    "--live-per-client", "--max-tool-calls", "--log", "--drain", "--trust-proxy", "--allowed-hosts",
+    "--tls-cert", "--tls-key", "--wt-port", "--h3-port",
 ];
-const FORWARDED_FLAGS: &[&str] = &["--metrics", "--no-wt", "--http3", "--no-http3", "--no-prefetch", "--no-view-cache"];
+const FORWARDED_FLAGS: &[&str] = &[
+    "--metrics", "--query-stats", "--no-wt", "--https", "--plain-http", "--http3", "--no-http3",
+    "--no-prefetch", "--no-view-cache", "--split", "--no-jobs", "-h", "--help",
+];
 
 fn forwarded_options(args: Vec<String>) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(args.len());
@@ -2434,6 +2455,21 @@ pub fn maybe_run_embedded(args: &mut Vec<String>) -> Result<Option<i32>, String>
         exe_dir.join(format!("{}.data", stem))
     };
     let data_dir = std::path::absolute(&data_dir).unwrap_or(data_dir);
+
+    // A folder that is there, holds files and is no unpack of a binary is someone's own (under
+    // sudo, `/etc` or the caller's working folder with a baked `--data .`): its files would be
+    // replaced and the program run among them. Refused, never unpacked into (FEEDBACK107.md,
+    // Q-1589, final review; branch feedback107-109).
+    if fs::symlink_metadata(&data_dir).is_ok_and(|m| m.is_dir())
+        && !data_dir.join(MARKER_SHA).is_file()
+        && fs::read_dir(&data_dir).is_ok_and(|mut d| d.next().is_some())
+    {
+        return Err(format!(
+            "refusing data directory `{}`: it holds files and is not a folder this binary unpacked into (no `{}`); name an empty or new folder with `--data`",
+            data_dir.display(),
+            MARKER_SHA
+        ));
+    }
 
     ensure_unpacked(&data_dir, &meta, compressed)?;
     remove_stale_tokens(&data_dir);

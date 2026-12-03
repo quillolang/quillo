@@ -597,10 +597,17 @@ mod q1589_data_folder {
         let bin = bindir.join("app");
         let b = quillo(&dir, &["build", "main.qwe", "--binary", "--data", "appdata", "-o", bin.to_str().unwrap()]);
         assert!(b.status.success(), "{}", se(&b));
+        // Writable again when the test ends, passed or failed, so that `Gone` can remove it.
+        struct Writable(PathBuf);
+        impl Drop for Writable {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
         fs::set_permissions(&bindir, fs::Permissions::from_mode(0o555)).unwrap();
+        let _w = Writable(bindir.clone());
         let wd = tmp("f107b-robin-wd");
         let r = run(Command::new(&bin).current_dir(&wd));
-        fs::set_permissions(&bindir, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(so(&r).trim(), "ran", "{}", se(&r));
         assert!(wd.join("appdata/.quillo-binary-sha256").is_file());
     }
@@ -1067,13 +1074,126 @@ mod q1595_start_options {
         assert!(se(&r).contains("quillo: `--port` needs a value"), "{}", se(&r));
     }
 
-    /// Options given at build time still apply: they are the payload's, not the caller's.
+    /// A server binary started in the background, killed when the test ends.
+    struct Served(std::process::Child);
+    impl Drop for Served {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Waits up to 30 s for `ready`.
+    fn until(mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if ready() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Options given at build time still apply: they are the payload's, not the caller's. A
+    /// baked `--port` is where it listens.
     #[test]
     fn q1595_baked_options_still_apply() {
         let _g = Gone;
-        let dir = setup("baked-opts", &[("main.qwe", "print(\"ran\")\n")]);
-        let (bin, _) = build(&dir, "app", &["--max-memory", "64MB", "--log", "off"]);
-        let r = run(Command::new(&bin).args(["--drain", "1s"]).current_dir(&dir));
+        let port = support::free_port();
+        let dir = setup("baked-opts", &[("main.qwe", "route GET / = \"baked\"\n")]);
+        let (bin, _) = build(&dir, "app", &["--port", &port.to_string(), "--max-memory", "64MB"]);
+        let (run_dir, iso) = isolate(&bin, "baked-opts");
+        let _s = Served(Command::new(&iso).args(["--drain", "1s"]).current_dir(&run_dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        assert!(until(|| support::listening(port)), "not listening on the baked port {}", port);
+        assert_eq!(support::send(port, "GET", "/", &[], "").body, "baked");
+    }
+
+    /// Start options af1a85c's binaries took and the hosting chapter shows still work:
+    /// `--listen unix:` with `--socket-mode` (final review).
+    #[cfg(unix)]
+    #[test]
+    fn q1595_socket_mode_at_start_works() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = Gone;
+        let dir = setup("sock", &[("main.qwe", "route GET / = \"sock\"\n")]);
+        let (bin, _) = build(&dir, "app", &[]);
+        let (run_dir, iso) = isolate(&bin, "sock");
+        let sock = run_dir.join("s.sock");
+        let listen = format!("unix:{}", sock.display());
+        let _s = Served(Command::new(&iso)
+            .args(["--listen", listen.as_str(), "--socket-mode", "660", "--trust-proxy", "127.0.0.1"])
+            .current_dir(&run_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap());
+        assert!(until(|| sock.exists()), "no socket at {}", sock.display());
+        assert_eq!(fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o660);
+    }
+
+    /// `--help` prints the usage, as it did, and is not refused (final review).
+    #[test]
+    fn q1595_help_prints_the_usage() {
+        let _g = Gone;
+        let dir = setup("help", &[("main.qwe", "print(\"PROGRAM-RAN\")\n")]);
+        let (bin, _) = build(&dir, "app", &[]);
+        for h in ["--help", "-h"] {
+            let r = run(Command::new(&bin).arg(h).current_dir(&dir));
+            assert!(r.status.success(), "{}: {}", h, se(&r));
+            assert!(so(&r).contains("\nusage:\n"), "{}: {}", h, so(&r));
+            assert!(!so(&r).contains("PROGRAM-RAN"), "{}", so(&r));
+        }
+    }
+}
+
+mod q1589_foreign_folders {
+    use super::*;
+
+    /// `--data` at a folder that holds files and is no unpack (someone's own; under sudo,
+    /// `/etc`): refused, nothing in it replaced and nothing run (final review).
+    #[test]
+    fn q1589_non_empty_folder_without_unpack_is_refused() {
+        let _g = Gone;
+        let dir = setup("foreign", &[("main.qwe", "print(\"packed\")\n")]);
+        let (bin, _) = build(&dir, "app", &[]);
+        let theirs = tmp("f107b-foreign-theirs");
+        fs::write(theirs.join("main.qwe"), "print(\"theirs\")\n").unwrap();
+        fs::write(theirs.join("notes.txt"), "mine").unwrap();
+        let r = run(Command::new(&bin).args(["--data", theirs.to_str().unwrap()]).current_dir(&dir));
+        assert!(!r.status.success());
+        assert!(
+            se(&r).contains(&format!("refusing data directory `{}`: it holds files and is not a folder this binary unpacked into (no `.quillo-binary-sha256`); name an empty or new folder with `--data`", theirs.display())),
+            "{}",
+            se(&r)
+        );
+        assert!(!so(&r).contains("packed") && !so(&r).contains("theirs"));
+        assert_eq!(fs::read_to_string(theirs.join("main.qwe")).unwrap(), "print(\"theirs\")\n");
+        assert_eq!(fs::read_to_string(theirs.join("notes.txt")).unwrap(), "mine");
+        // A baked `--data .` started from a folder of files: the same.
+        let (bin2, _) = build(&dir, "app2", &["--data", "."]);
+        let r = run(Command::new(&bin2).current_dir(&theirs));
+        assert!(!r.status.success());
+        assert!(se(&r).contains("it holds files and is not a folder this binary unpacked into"), "{}", se(&r));
+        // An empty folder, and the binary's own unpack, still work.
+        let empty = tmp("f107b-foreign-empty");
+        for _ in 0..2 {
+            let r = run(Command::new(&bin).args(["--data", empty.to_str().unwrap()]).current_dir(&dir));
+            assert_eq!(so(&r).trim(), "packed", "{}", se(&r));
+        }
+    }
+
+    /// Run by sudo (SUDO_UID set), a data folder whose folders above are root's or this user's
+    /// starts as before. (The refusal, a folder above owned by another user, needs one to exist
+    /// that this user can write under, which a test cannot make without root.)
+    #[cfg(unix)]
+    #[test]
+    fn q1589_sudo_strict_ancestors_pass_for_a_normal_layout() {
+        let _g = Gone;
+        let dir = setup("sudo", &[("main.qwe", "print(\"ran\")\n")]);
+        let (bin, _) = build(&dir, "app", &[]);
+        let (run_dir, iso) = isolate(&bin, "sudo");
+        let r = run(Command::new(&iso).env("SUDO_UID", "0").current_dir(&run_dir));
         assert_eq!(so(&r).trim(), "ran", "{}", se(&r));
     }
 }
