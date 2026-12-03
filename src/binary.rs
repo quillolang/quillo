@@ -8,7 +8,8 @@
 //! At startup, [`maybe_run_embedded`] unpacks or verifies the payload into
 //! `<exe_dir>/<exe_stem>.data/` (or `--data DIR`), creates `writes` folders
 //! empty (`0o700`), preserves `data/` entries across upgrades (copy-if-missing),
-//! and re-execs as `quillo run <data>/<main>` with `QUILLO_BINARY_CHILD` set.
+//! and re-execs as `quillo run <data>/<main>` with a one-time launch marker (see
+//! `CHILD_ARG`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -24,7 +25,17 @@ use sha2::{Digest, Sha256};
 use crate::ast::{Expr, Lit, Stmt, TPart};
 
 pub const SECTION_NAME: &str = "__quillo_app";
-pub const CHILD_ENV: &str = "QUILLO_BINARY_CHILD";
+/// The launcher's marker to the `quillo run` it starts: `--quillo-binary-child=<token><data>`,
+/// first in argv, taken out of the arguments before anything reads them. It is good once, and
+/// only with the file `<data>/.quillo-binary-child-<token>` the launcher wrote there, owned by the
+/// same user, holding the payload's hash; and for a program file the payload holds. A process so
+/// started issues the same to the services it starts apart (`--split`; `spawn_marker`). An environment variable was inherited and visible to the
+/// program as `env(...)`, and its value (the payload's hash) is readable in the binary, so
+/// `QUILLO_BINARY_CHILD=<hash> ./app run evil.qwe` ran any program; a PID compared on Windows,
+/// where the launcher spawns rather than execs, never matched (FEEDBACK107.md, Q-1595; branch
+/// feedback107-109).
+const CHILD_ARG: &str = "--quillo-binary-child=";
+const CHILD_TOKEN_FILE: &str = ".quillo-binary-child-";
 pub const RELEASE_URL_ENV: &str = "QUILLO_RELEASE_URL";
 pub const CACHE_ENV: &str = "QUILLO_RUNNER_CACHE";
 
@@ -183,6 +194,11 @@ pub struct BinaryBuildOptions {
     pub target: Option<String>,
     pub run_opts: Vec<String>,
     pub has_client: bool,
+    /// `--seed PATH`s: what the program writes that ships as its starting copy (FEEDBACK107.md,
+    /// Q-1582; branch feedback107-109).
+    pub seeds: Vec<String>,
+    /// `--no-seed PATH`s: a database the program opens that is here, left out on purpose.
+    pub no_seeds: Vec<String>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -206,12 +222,150 @@ fn slash_rel(p: &Path) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-fn is_env_secret_name(rel: &str) -> bool {
-    let file = Path::new(rel)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("");
-    file == ".env" || file.starts_with(".env.") || file == "site.env"
+/// A path that looks like a credential, compared case-folded (APFS and NTFS fold case, and so
+/// does the runtime's own check): `.env*`, `.envrc`, `site.env`, `.netrc`, `.npmrc`, `.pypirc`,
+/// `.yarnrc(.yml)`, `.pgpass`, `.htpasswd`, `.vault-token`, `credentials.json`, `secrets.json`
+/// (`.yml`, `.yaml`), `.gitconfig`, `.git-credentials`, SSH private keys by their names,
+/// `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.ppk`, `*.kdbx`, `*.tfstate`, each
+/// of these with a backup ending (`.bak`, `.old`, `.orig`, `.backup`, `.save`, `.swp`, `.tmp`,
+/// `~`), anything in `.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.docker/` or `.kube/`, and
+/// `.cargo/credentials*`. Names only, so `id_badge.svg`, `travel-journal.md`, `.gitkeep` and
+/// `.github/` are packed (FEEDBACK107.md, Q-1591, and its review; branch feedback107-109).
+fn is_secret_rel(rel: &str) -> bool {
+    let lower = rel.replace('\\', "/").to_lowercase();
+    let parts: Vec<&str> = lower.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let Some(file) = parts.last().copied() else {
+        return false;
+    };
+    let dirs = &parts[..parts.len() - 1];
+    if parts
+        .iter()
+        .any(|p| matches!(*p, ".git" | ".ssh" | ".aws" | ".gnupg" | ".docker" | ".kube"))
+    {
+        return true;
+    }
+    if dirs.last() == Some(&".cargo") && file.starts_with("credentials") {
+        return true;
+    }
+    let mut name = file;
+    loop {
+        if is_secret_name(name) {
+            return true;
+        }
+        match [".bak", ".old", ".orig", ".backup", ".save", ".swp", ".tmp", "~"]
+            .iter()
+            .find_map(|suf| name.strip_suffix(suf))
+        {
+            Some(base) if !base.is_empty() => name = base,
+            _ => return false,
+        }
+    }
+}
+
+/// A `.env` file: never packed, even named (its values are the deployment's, read at start).
+fn is_env_file(rel: &str) -> bool {
+    let file = rel.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+    file == ".env" || file.starts_with(".env.") || file == ".envrc" || file == "site.env"
+}
+
+/// A file name (lowercased) that looks like a credential: see `is_secret_rel`.
+fn is_secret_name(file: &str) -> bool {
+    if file == ".env"
+        || file.starts_with(".env.")
+        || matches!(
+            file,
+            ".envrc"
+                | "site.env"
+                | ".netrc"
+                | "_netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | ".yarnrc"
+                | ".yarnrc.yml"
+                | ".pgpass"
+                | ".htpasswd"
+                | ".vault-token"
+                | ".gitconfig"
+                | ".git-credentials"
+                | "credentials.json"
+                | "secrets.json"
+                | "secrets.yml"
+                | "secrets.yaml"
+                | "id_rsa"
+                | "id_dsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+                | "id_ecdsa_sk"
+                | "id_ed25519_sk"
+        )
+    {
+        return true;
+    }
+    matches!(
+        Path::new(file).extension().and_then(|e| e.to_str()),
+        Some("pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "ppk" | "kdbx" | "tfstate")
+    )
+}
+
+/// A database's `-wal`, `-shm` or `-journal` file: never packed, a seed is the database file
+/// alone (FEEDBACK107.md, Q-1582; branch feedback107-109).
+fn is_db_sidecar(rel: &str) -> bool {
+    let file = rel.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+    ["-wal", "-shm", "-journal"].iter().any(|suf| {
+        file.strip_suffix(suf).is_some_and(|base| {
+            [".db", ".db3", ".sqlite", ".sqlite3"].iter().any(|x| base.ends_with(x))
+        })
+    })
+}
+
+/// What a build left out, said once it is done (FEEDBACK107.md, Q-1582, Q-1591, Q-1594; branch
+/// feedback107-109).
+#[derive(Default)]
+struct BuildNotes {
+    secrets: BTreeSet<String>,
+    written: BTreeSet<String>,
+    test_fns: usize,
+    /// What the program writes, as `quillo.confirmed` and the scan list it.
+    write_patterns: Vec<String>,
+    /// Databases the program opens that are here, neither `--seed` nor `--no-seed`.
+    unseeded_dbs: Vec<String>,
+}
+
+/// A new file, made here (`O_CREAT|O_EXCL`, so never through a planted file or symlink) with
+/// `mode` (FEEDBACK107.md, Q-1585, Q-1590, Q-1598; branch feedback107-109).
+fn create_new_file(path: &Path, mode: u32) -> std::io::Result<File> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(mode).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    o.open(path)
+}
+
+/// A file opened for reading without following a symlink at its last part, and what its
+/// descriptor says it is (FEEDBACK107.md, Q-1585, Q-1598; branch feedback107-109).
+fn open_no_follow(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = o.open(path)?;
+    let m = f.metadata()?;
+    Ok((f, m))
+}
+
+/// 16 random bytes as hex: a temp file's name, a launch token.
+fn random_hex() -> Result<String, String> {
+    let mut b = [0u8; 16];
+    getrandom::getrandom(&mut b).map_err(|e| format!("no random bytes: {}", e))?;
+    Ok(crate::crypto::hex(&b))
 }
 
 fn is_data_rel(rel: &str) -> bool {
@@ -263,18 +417,35 @@ fn check_safe_file(root_canon: &Path, path: &Path, rel: &str) -> Result<Vec<u8>,
     if !meta.is_file() {
         return Err(format!("`{}` is not a regular file", path.display()));
     }
+    // Read from a descriptor opened without following a symlink, and checked to be the file
+    // just looked at: a swap between the checks and the read is refused, not packed
+    // (FEEDBACK107.md, Q-1598; branch feedback107-109).
+    let (mut f, fmeta) = open_no_follow(&canon)
+        .map_err(|e| format!("cannot read `{}`: {}", path.display(), e))?;
+    if !fmeta.is_file() {
+        return Err(format!("`{}` is not a regular file", path.display()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.nlink() > 1 {
+        if (fmeta.dev(), fmeta.ino()) != (meta.dev(), meta.ino()) {
+            return Err(format!(
+                "`{}` changed while `quillo build --binary` read it; build again",
+                path.display()
+            ));
+        }
+        if fmeta.nlink() > 1 {
             return Err(format!(
                 "refusing hard-linked file `{}` (`nlink` = {}) inside `--binary` package",
                 path.display(),
-                meta.nlink()
+                fmeta.nlink()
             ));
         }
     }
-    fs::read(&canon).map_err(|e| format!("cannot read `{}`: {}", path.display(), e))
+    let mut bytes = Vec::with_capacity(fmeta.len() as usize);
+    f.read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read `{}`: {}", path.display(), e))?;
+    Ok(bytes)
 }
 
 fn is_fixed_str_expr(e: &Expr) -> bool {
@@ -362,6 +533,8 @@ fn collect_dir_files(
     dir_abs: &Path,
     rel_prefix: &str,
     write_patterns: &[String],
+    seed: bool,
+    notes: &mut BuildNotes,
     entries: &mut BTreeMap<String, (EntryKind, Vec<u8>, bool)>,
 ) -> Result<(), String> {
     let mut stack = vec![(dir_abs.to_path_buf(), rel_prefix.trim_end_matches('/').to_string())];
@@ -389,7 +562,11 @@ fn collect_dir_files(
             } else {
                 format!("{}/{}", cur_rel, name)
             };
-            if is_env_secret_name(&child_rel) {
+            if is_secret_rel(&child_rel) {
+                notes.secrets.insert(child_rel);
+                continue;
+            }
+            if is_db_sidecar(&child_rel) {
                 continue;
             }
             let ft = ent.file_type().map_err(|e| e.to_string())?;
@@ -399,8 +576,10 @@ fn collect_dir_files(
                     child_abs.display()
                 ));
             }
-            let in_data = is_data_rel(&child_rel);
-            if !in_data && path_covered_by_writes(&child_rel, write_patterns) {
+            // What the program writes is its own at run time, `data/` too: packed only as a
+            // `--seed` (FEEDBACK107.md, Q-1582; branch feedback107-109).
+            let in_data = seed || is_data_rel(&child_rel);
+            if path_covered_by_writes(&child_rel, write_patterns) {
                 continue;
             }
             if ft.is_dir() {
@@ -456,6 +635,9 @@ fn collect_confirmed_and_assets(
     root_canon: &Path,
     target: TargetSpec,
     has_client: bool,
+    seeds: &[String],
+    no_seeds: &[String],
+    notes: &mut BuildNotes,
     write_dirs_out: &mut BTreeSet<String>,
     entries: &mut BTreeMap<String, (EntryKind, Vec<u8>, bool)>,
 ) -> Result<(String, bool), String> {
@@ -551,6 +733,7 @@ fn collect_confirmed_and_assets(
             if crate::native::is_rust(rel_name) {
                 qwer_files.push(abs);
             }
+            let bytes = without_test_fns(rel_name, bytes, notes);
             entries.insert(rel_name.clone(), (EntryKind::Code, bytes, false));
         }
     }
@@ -558,6 +741,7 @@ fn collect_confirmed_and_assets(
     // Ensure main file is present even if scan didn't insert it.
     if !entries.contains_key(&main_rel) {
         let bytes = check_safe_file(root_canon, &main_canon, &main_rel)?;
+        let bytes = without_test_fns(&main_rel, bytes, notes);
         entries.insert(main_rel.clone(), (EntryKind::Code, bytes, false));
     }
 
@@ -608,6 +792,7 @@ fn collect_confirmed_and_assets(
         }
     }
 
+    notes.write_patterns = write_patterns.clone();
     for wp in &write_patterns {
         let trimmed = wp.trim();
         if trimmed.is_empty() || trimmed == "." || trimmed == ":memory:" {
@@ -635,15 +820,26 @@ fn collect_confirmed_and_assets(
         if !dir_part.is_empty() {
             write_dirs_out.insert(dir_part.clone());
         }
-        // If write path lives inside `data/`, preserve any shipped seed files as `Data` (copy-if-missing).
-        if is_data_rel(trimmed) {
-            if let Some((canon, rel)) = validate_ref_path(dir, root_canon, trimmed)? {
-                if canon.is_dir() {
-                    collect_dir_files(root_canon, &canon, &rel, &[], entries)?;
-                } else if canon.is_file() {
-                    let bytes = check_safe_file(root_canon, &canon, &rel)?;
-                    entries.insert(rel, (EntryKind::Data, bytes, false));
-                }
+        // What the program writes, a database or a `data/` folder included, is the developer's
+        // working copy: never packed unless named with `--seed`, and said at the end of the build
+        // (FEEDBACK107.md, Q-1582; branch feedback107-109).
+        let on_disk = dir.join(trimmed);
+        let has_content = match fs::symlink_metadata(&on_disk) {
+            Ok(m) if m.is_file() => true,
+            Ok(m) if m.is_dir() => fs::read_dir(&on_disk).is_ok_and(|mut d| d.next().is_some()),
+            _ => false,
+        };
+        if has_content && !path_covered_by_writes(trimmed, seeds) {
+            // A database file here that the program opens may be one it only reads (a reference
+            // table): left out silently, the binary fails at its first query. The build asks
+            // which (Q-1582, review).
+            let is_db = fs::symlink_metadata(&on_disk).is_ok_and(|m| m.is_file())
+                && crate::mobile::is_data(Path::new(trimmed))
+                && !is_db_sidecar(trimmed);
+            if is_db && !no_seeds.iter().any(|n| crate::confirm::normal(n) == crate::confirm::normal(trimmed)) {
+                notes.unseeded_dbs.push(trimmed.to_string());
+            } else {
+                notes.written.insert(trimmed.to_string());
             }
         }
     }
@@ -658,14 +854,32 @@ fn collect_confirmed_and_assets(
         let Some((canon, rel)) = validate_ref_path(dir, root_canon, fp)? else {
             continue;
         };
-        if is_env_secret_name(&rel) {
+        // The repository is never packed, whatever its case (FEEDBACK107.md, Q-1591; branch
+        // feedback107-109).
+        if rel.split('/').any(|p| p.eq_ignore_ascii_case(".git")) {
+            return Err(format!(
+                "refusing `{}` in `quillo.confirmed`: a `.git` folder is never packed into a `--binary`",
+                fp
+            ));
+        }
+        // A file `quillo.confirmed` names by itself (a certificate the program reads, a Keynote
+        // `talk.key`) ships with a warning; in a confirmed folder it is left out and said so
+        // (Q-1591, review).
+        if is_secret_rel(&rel) && (canon.is_dir() || is_env_file(&rel)) {
+            notes.secrets.insert(rel);
             continue;
         }
-        if !is_data_rel(&rel) && path_covered_by_writes(&rel, &write_patterns) {
+        if is_secret_rel(&rel) {
+            eprintln!("quillo: packed although it looks like a secret, as `quillo.confirmed` names it: {}", rel);
+        }
+        if is_db_sidecar(&rel) {
+            continue;
+        }
+        if path_covered_by_writes(&rel, &write_patterns) {
             continue;
         }
         if canon.is_dir() {
-            collect_dir_files(root_canon, &canon, &rel, &write_patterns, entries)?;
+            collect_dir_files(root_canon, &canon, &rel, &write_patterns, false, notes, entries)?;
         } else if canon.is_file() {
             let bytes = check_safe_file(root_canon, &canon, &rel)?;
             let kind = if is_data_rel(&rel) {
@@ -682,7 +896,45 @@ fn collect_confirmed_and_assets(
     if has_client {
         let client_dir = dir.join(".quillo").join("client");
         if client_dir.is_dir() {
-            collect_dir_files(root_canon, &client_dir, ".quillo/client", &[], entries)?;
+            collect_dir_files(root_canon, &client_dir, ".quillo/client", &[], false, notes, entries)?;
+        }
+    }
+
+    // `--seed PATH`: a file or folder the program starts from, packed as data (copied only where
+    // missing at unpack), a written database included; its `-wal`/`-shm` are not (FEEDBACK107.md,
+    // Q-1582; branch feedback107-109).
+    for seed in seeds {
+        let Some((canon, rel)) = validate_ref_path(dir, root_canon, seed)? else {
+            return Err(format!(
+                "`--seed {}`: no such file or folder in `{}`",
+                seed,
+                dir.display()
+            ));
+        };
+        if rel.split('/').any(|p| p.eq_ignore_ascii_case(".git")) || is_env_file(&rel) || is_db_sidecar(&rel) {
+            return Err(format!(
+                "`--seed {}`: refusing a repository, `.env` or database journal file",
+                seed
+            ));
+        }
+        if canon.is_file() && is_secret_rel(&rel) {
+            eprintln!("quillo: packed although it looks like a secret, as `--seed` names it: {}", rel);
+        }
+        if canon.is_dir() {
+            collect_dir_files(root_canon, &canon, &rel, &[], true, notes, entries)?;
+        } else if canon.is_file() {
+            let wal = canon.with_file_name(format!(
+                "{}-wal",
+                canon.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            ));
+            if fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+                eprintln!(
+                    "quillo: `{}-wal` holds writes not yet in `{}`, and is not packed; stop the program (or checkpoint the database) and build again to ship them",
+                    rel, rel
+                );
+            }
+            let bytes = check_safe_file(root_canon, &canon, &rel)?;
+            entries.insert(rel, (EntryKind::Data, bytes, false));
         }
     }
 
@@ -760,6 +1012,34 @@ fn collect_confirmed_and_assets(
     }
 
     Ok((main_rel, has_qwer))
+}
+
+/// A packed `.qwe` with its `test fn`s blanked out, every other line where it was: a test's
+/// fixtures and literal credentials stay out of the binary (FEEDBACK107.md, Q-1594; branch
+/// feedback107-109). The staged copy is checked after, so a blanking that broke the file fails
+/// the build.
+fn without_test_fns(rel: &str, bytes: Vec<u8>, notes: &mut BuildNotes) -> Vec<u8> {
+    if !rel.to_ascii_lowercase().ends_with(".qwe") || !bytes.windows(4).any(|w| w == b"test") {
+        return bytes;
+    }
+    let Ok(src) = std::str::from_utf8(&bytes) else {
+        return bytes;
+    };
+    match crate::parser::blank_test_fns(src) {
+        Ok(Some((text, n))) => {
+            notes.test_fns += n;
+            text.into_bytes()
+        }
+        Ok(None) => bytes,
+        // Said, not shipped silently with its tests.
+        Err(e) => {
+            eprintln!(
+                "quillo: note: `{}` ships as written, its `test fn`s too: it could not be read for them ({})",
+                rel, e
+            );
+            bytes
+        }
+    }
 }
 
 fn check_program_copy(main: &Path, label: &str) -> Result<(), String> {
@@ -856,8 +1136,11 @@ fn decompress_entries<'a>(meta: &'a PayloadMeta, compressed: &[u8]) -> Result<Ve
         .try_fold(0usize, |acc, e| acc.checked_add(usize::try_from(e.len).ok()?))
         .ok_or_else(|| "embedded payload size overflow".to_string())?;
     let mut raw = Vec::with_capacity(total.min(64 * 1024 * 1024));
-    let mut dec = GzDecoder::new(compressed);
-    dec.read_to_end(&mut raw)
+    // At most what the entries add up to, and one byte more to tell a longer stream
+    // (FEEDBACK107.md, Q-1598; branch feedback107-109).
+    let dec = GzDecoder::new(compressed);
+    dec.take(total as u64 + 1)
+        .read_to_end(&mut raw)
         .map_err(|e| format!("failed to decompress embedded payload: {}", e))?;
     if raw.len() != total {
         return Err("embedded payload size mismatch".into());
@@ -1118,29 +1401,46 @@ fn obtain_runner(target: TargetSpec) -> Result<Vec<u8>, String> {
     }
 
     let version = env!("CARGO_PKG_VERSION");
-    let cache_root = runner_cache_root()?;
-    let target_dir = cache_root.join(version).join(target.triple);
-    let bin_name = format!("quillo{}", target.exe_ext);
-    let cached_bin = target_dir.join(&bin_name);
-    let cached_sha = target_dir.join(format!("{}.sha256", bin_name));
+    let asset = format!("quillo-v{}-{}.{}", version, target.triple, target.archive_ext);
+    let base = match std::env::var(RELEASE_URL_ENV) {
+        Ok(u) if !u.trim().is_empty() => {
+            let u = u.trim().trim_end_matches('/').to_string();
+            check_release_url(&u)?;
+            u
+        }
+        _ => format!("{}/v{}", DEFAULT_RELEASE_BASE, version),
+    };
 
-    if cached_bin.is_file() && cached_sha.is_file() {
-        let expected = fs::read_to_string(&cached_sha)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let bytes = fs::read(&cached_bin)
-            .map_err(|e| format!("cannot read cached runner `{}`: {}", cached_bin.display(), e))?;
-        if expected.len() == 64 && sha256_hex(&bytes) == expected && verify_target_magic(&bytes, target) {
-            return Ok(bytes);
+    // The cache keeps the archive and the hash it was downloaded against, in a folder of this
+    // user's only (0700, checked, not a symlink), each file read without following a symlink and
+    // only when this user owns it and no one else can write it, and written as a new file
+    // renamed into place. A cache that fails the checks is not used, and said so
+    // (FEEDBACK107.md, Q-1585; branch feedback107-109).
+    let target_dir = runner_cache_root()?.join(version).join(target.triple);
+    let cache_ok = match ensure_dir_0700(&target_dir) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("quillo: not using the runner cache: {}", e);
+            false
+        }
+    };
+    let cached_archive = target_dir.join(&asset);
+    let cached_sha = target_dir.join(format!("{}.sha256", asset));
+    if cache_ok {
+        if let (Some(archive_bytes), Some(sha_text)) =
+            (read_cache_file(&cached_archive), read_cache_file(&cached_sha))
+        {
+            let expected = parse_sha_text(&String::from_utf8_lossy(&sha_text));
+            if expected.as_deref() == Some(sha256_hex(&archive_bytes).as_str()) {
+                if let Ok(runner) = runner_from_archive(&archive_bytes, target) {
+                    if verify_target_magic(&runner, target) {
+                        return Ok(runner);
+                    }
+                }
+            }
         }
     }
 
-    let asset = format!("quillo-v{}-{}.{}", version, target.triple, target.archive_ext);
-    let base = match std::env::var(RELEASE_URL_ENV) {
-        Ok(u) if !u.trim().is_empty() => u.trim().trim_end_matches('/').to_string(),
-        _ => format!("{}/v{}", DEFAULT_RELEASE_BASE, version),
-    };
     let archive_url = format!("{}/{}", base, asset);
     let sha_url = format!("{}/{}.sha256", base, asset);
 
@@ -1150,41 +1450,28 @@ fn obtain_runner(target: TargetSpec) -> Result<Vec<u8>, String> {
         .user_agent(concat!("quillo/", env!("CARGO_PKG_VERSION"), " (binary-runner)"))
         .build();
 
-    let sha_resp = agent.get(&sha_url).call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => format!("downloading {}: HTTP {}", sha_url, code),
-        e => format!("downloading {}: {}", sha_url, e),
-    })?;
+    // Said without a user, password or query (Q-1585, review).
+    let (sha_shown, archive_shown) = (shown_url(&sha_url), shown_url(&archive_url));
+    let sha_resp = agent.get(&sha_url).call().map_err(|e| download_error(&sha_shown, e))?;
     let mut sha_text = String::new();
     sha_resp
         .into_reader()
         .take(4096)
         .read_to_string(&mut sha_text)
-        .map_err(|e| format!("reading {}: {}", sha_url, e))?;
-    let expected_archive_sha = sha_text
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if expected_archive_sha.len() != 64
-        || !expected_archive_sha
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(format!("invalid checksum file at {}", sha_url));
-    }
+        .map_err(|e| format!("reading {}: {}", sha_shown, e))?;
+    let Some(expected_archive_sha) = parse_sha_text(&sha_text) else {
+        return Err(format!("invalid checksum file at {}", sha_shown));
+    };
 
-    let arch_resp = agent.get(&archive_url).call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => format!("downloading {}: HTTP {}", archive_url, code),
-        e => format!("downloading {}: {}", archive_url, e),
-    })?;
+    let arch_resp = agent.get(&archive_url).call().map_err(|e| download_error(&archive_shown, e))?;
     let mut archive_bytes = Vec::new();
     arch_resp
         .into_reader()
         .take(MAX_RUNNER_BYTES + 1)
         .read_to_end(&mut archive_bytes)
-        .map_err(|e| format!("reading {}: {}", archive_url, e))?;
+        .map_err(|e| format!("reading {}: {}", archive_shown, e))?;
     if archive_bytes.len() as u64 > MAX_RUNNER_BYTES {
-        return Err(format!("{} exceeds runner size limit", archive_url));
+        return Err(format!("{} exceeds runner size limit", archive_shown));
     }
     let actual_sha = sha256_hex(&archive_bytes);
     if actual_sha != expected_archive_sha {
@@ -1194,11 +1481,7 @@ fn obtain_runner(target: TargetSpec) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let runner = if target.archive_ext == "zip" {
-        extract_zip_runner(&archive_bytes, target)?
-    } else {
-        extract_tar_gz_runner(&archive_bytes, target)?
-    };
+    let runner = runner_from_archive(&archive_bytes, target)?;
     if !verify_target_magic(&runner, target) {
         return Err(format!(
             "downloaded runner `{}` is not a valid binary for `{}`",
@@ -1206,14 +1489,104 @@ fn obtain_runner(target: TargetSpec) -> Result<Vec<u8>, String> {
         ));
     }
 
-    // Best-effort cache write in 0700 folders.
-    if ensure_dir_0700(&target_dir).is_ok() {
-        let bin_sha = sha256_hex(&runner);
-        let _ = fs::write(&cached_bin, &runner);
-        let _ = fs::write(&cached_sha, format!("{}\n", bin_sha));
+    if cache_ok {
+        let _ = write_cache_file(&target_dir, &asset, &archive_bytes);
+        let _ = write_cache_file(&target_dir, &format!("{}.sha256", asset), format!("{}\n", expected_archive_sha).as_bytes());
     }
 
     Ok(runner)
+}
+
+fn runner_from_archive(archive_bytes: &[u8], target: TargetSpec) -> Result<Vec<u8>, String> {
+    if target.archive_ext == "zip" {
+        extract_zip_runner(archive_bytes, target)
+    } else {
+        extract_tar_gz_runner(archive_bytes, target)
+    }
+}
+
+/// The first word of a `.sha256` file, when it is 64 hex digits, lowercased.
+fn parse_sha_text(text: &str) -> Option<String> {
+    let s = text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
+}
+
+/// `QUILLO_RELEASE_URL` is https; plain http only for a mirror on this machine. The address is
+/// not echoed: it may carry a password (FEEDBACK107.md, Q-1585; branch feedback107-109).
+fn check_release_url(u: &str) -> Result<(), String> {
+    // Read as an HTTP client reads it, not by text: `http://x\\@localhost/` is host `x` to
+    // one and `localhost` to a split at `@` (Q-1585, review).
+    let refused = || {
+        format!(
+            "`{}` must start with https:// (plain http:// is taken only for a mirror on this machine: 127.0.0.1, [::1] or localhost)",
+            RELEASE_URL_ENV
+        )
+    };
+    let url = url::Url::parse(u).map_err(|_| refused())?;
+    match url.scheme() {
+        "https" if url.host_str().is_some() => Ok(()),
+        "http" => match url.host() {
+            Some(url::Host::Domain(d)) if d.eq_ignore_ascii_case("localhost") => Ok(()),
+            Some(url::Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST => Ok(()),
+            Some(url::Host::Ipv6(ip)) if ip == std::net::Ipv6Addr::LOCALHOST => Ok(()),
+            _ => Err(refused()),
+        },
+        _ => Err(refused()),
+    }
+}
+
+/// An address as a message shows it: without a user, password, query or fragment.
+fn shown_url(u: &str) -> String {
+    match url::Url::parse(u) {
+        Ok(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => "the release address".into(),
+    }
+}
+
+/// A download's failure, its address shown as `shown_url` does, not as ureq's message has it.
+fn download_error(what: &str, e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, _) => format!("downloading {}: HTTP {}", what, code),
+        ureq::Error::Transport(t) => format!("downloading {}: {}", what, t.kind()),
+    }
+}
+
+/// A cached file's bytes, when it is a regular file (not a symlink), this user's, and not
+/// writable by group or others (FEEDBACK107.md, Q-1585; branch feedback107-109).
+fn read_cache_file(path: &Path) -> Option<Vec<u8>> {
+    let (mut f, m) = open_no_follow(path).ok()?;
+    if !m.is_file() || m.len() > MAX_RUNNER_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Writes `dir/name` as a new 0600 file renamed into place: a symlink planted at `name` is
+/// replaced, never written through (FEEDBACK107.md, Q-1585; branch feedback107-109).
+fn write_cache_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let tmp = dir.join(format!(".{}.{}", name, random_hex()?));
+    let res = create_new_file(&tmp, 0o600)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&tmp, dir.join(name)));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.map_err(|e| e.to_string())
 }
 
 pub fn build_binary(main: &Path, opts: BinaryBuildOptions) -> Result<PathBuf, String> {
@@ -1228,6 +1601,7 @@ pub fn build_binary(main: &Path, opts: BinaryBuildOptions) -> Result<PathBuf, St
     check_program_copy(main, "source")?;
 
     let mut write_dirs = BTreeSet::new();
+    let mut notes = BuildNotes::default();
     let mut collected: BTreeMap<String, (EntryKind, Vec<u8>, bool)> = BTreeMap::new();
     let (main_rel, has_qwer) = collect_confirmed_and_assets(
         main,
@@ -1235,9 +1609,52 @@ pub fn build_binary(main: &Path, opts: BinaryBuildOptions) -> Result<PathBuf, St
         &root_canon,
         target,
         opts.has_client,
+        &opts.seeds,
+        &opts.no_seeds,
+        &mut notes,
         &mut write_dirs,
         &mut collected,
     )?;
+    if let Some(db) = notes.unseeded_dbs.first() {
+        return Err(format!(
+            "`{}` is a database the program opens, and a copy of it is here: `--binary` packs it only when told. Pass `--seed {}` to ship this copy as the starting one (copied only where missing), or `--no-seed {}` to start without it",
+            db, db, db
+        ));
+    }
+    for s in &notes.secrets {
+        if is_env_file(s) {
+            eprintln!("quillo: not packed, looks like a secret: {}", s);
+        } else {
+            eprintln!(
+                "quillo: not packed, looks like a secret: {} (name the file itself in `quillo.confirmed`, or pass `--seed {}`, to ship it)",
+                s, s
+            );
+        }
+    }
+
+    // Where the binary goes, settled before anything is written: never over a source or setting
+    // of the program, or over a file it packs, compared as the file system compares names (a
+    // case-folding one too); the default name steps aside from a folder (FEEDBACK107.md, Q-1590;
+    // branch feedback107-109).
+    let out_path = match opts.output {
+        Some(p) => p,
+        None => {
+            let stem = main
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "main")
+                .or_else(|| root_canon.file_name().and_then(|s| s.to_str()))
+                .unwrap_or("app")
+                .to_string();
+            let plain = PathBuf::from(format!("{}{}", stem, target.exe_ext));
+            if plain.is_dir() {
+                PathBuf::from(format!("{}.bin{}", stem, target.exe_ext))
+            } else {
+                plain
+            }
+        }
+    };
+    check_output_path(&out_path, &root_canon, &collected, &notes.write_patterns)?;
 
     // Build and check staged copy independently.
     let stage = make_staging_dir()?;
@@ -1296,30 +1713,10 @@ pub fn build_binary(main: &Path, opts: BinaryBuildOptions) -> Result<PathBuf, St
     let runner_bytes = obtain_runner(target)?;
     let output_bytes = inject_section(runner_bytes, payload, target)?;
 
-    let out_path = opts.output.unwrap_or_else(|| {
-        let stem = main
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && *s != "main")
-            .or_else(|| root_canon.file_name().and_then(|s| s.to_str()))
-            .unwrap_or("app");
-        let name = format!("{}{}", stem, target.exe_ext);
-        PathBuf::from(name)
-    });
     if let Some(p) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(p).map_err(|e| format!("{}: {}", p.display(), e))?;
     }
-    let tmp_out = out_path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp_out, &output_bytes)
-        .map_err(|e| format!("writing `{}`: {}", out_path.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod `{}`: {}", out_path.display(), e))?;
-    }
-    fs::rename(&tmp_out, &out_path)
-        .map_err(|e| format!("writing `{}`: {}", out_path.display(), e))?;
+    write_output(&out_path, &output_bytes)?;
 
     println!(
         "built binary {} ({}, {} bytes, {} packed files)",
@@ -1328,7 +1725,151 @@ pub fn build_binary(main: &Path, opts: BinaryBuildOptions) -> Result<PathBuf, St
         output_bytes.len(),
         meta.entries.len()
     );
+    // What ships as data, and what the program writes that stays behind (FEEDBACK107.md,
+    // Q-1582, Q-1594; branch feedback107-109).
+    for e in meta.entries.iter().filter(|e| e.kind == EntryKind::Data) {
+        println!("  data, copied only where missing: {}", e.path);
+    }
+    for w in &notes.written {
+        println!(
+            "  not packed, the program writes it: {} (`--seed {}` ships it as a starting copy)",
+            w, w
+        );
+    }
+    if notes.test_fns > 0 {
+        println!(
+            "  left out of the packed sources: {} `test fn`{}",
+            notes.test_fns,
+            if notes.test_fns == 1 { "" } else { "s" }
+        );
+    }
     Ok(out_path)
+}
+
+/// Refuses an output that would replace the program's own source or settings, or a file the
+/// binary packs, or that is a folder (FEEDBACK107.md, Q-1590; branch feedback107-109).
+fn check_output_path(
+    out: &Path,
+    root_canon: &Path,
+    collected: &BTreeMap<String, (EntryKind, Vec<u8>, bool)>,
+    write_patterns: &[String],
+) -> Result<(), String> {
+    let name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return Err(format!("`-o {}` names no file", out.display()));
+    }
+    let source = [".qwe", ".qwer", ".qwep"].iter().any(|x| name.ends_with(x))
+        || name == ".env"
+        || name.starts_with(".env.")
+        || matches!(
+            name.as_str(),
+            ".envrc" | "site.env" | "quillo.confirmed" | "quillo.policy" | "quillo.lock" | "app.toml"
+        );
+    if source {
+        return Err(format!(
+            "refusing `-o {}`: the binary would replace a program source or setting; name another file",
+            out.display()
+        ));
+    }
+    // Where the program writes (its database, its uploads), compared case-folded (Q-1590,
+    // review: `-o app.db` replaced the working database).
+    let abs = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+    let parent = abs.parent().map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    if let Some(rel) = parent
+        .and_then(|p| p.join(out.file_name().unwrap_or_default()).strip_prefix(root_canon).ok().map(Path::to_path_buf))
+        .and_then(|r| slash_rel(&r).ok())
+    {
+        let lower: Vec<String> = write_patterns.iter().map(|w| w.to_lowercase()).collect();
+        if path_covered_by_writes(&rel.to_lowercase(), &lower) {
+            return Err(format!(
+                "refusing `-o {}`: the program writes `{}`; name another file",
+                out.display(),
+                rel
+            ));
+        }
+    }
+    let Ok(m) = fs::metadata(out) else {
+        return Ok(());
+    };
+    if m.is_dir() {
+        return Err(format!(
+            "`-o {}` is a folder; name the file to write, as `-o {}`",
+            out.display(),
+            out.join("app").display()
+        ));
+    }
+    for rel in collected.keys() {
+        if same_file(&root_canon.join(rel), out) {
+            return Err(format!(
+                "refusing `-o {}`: it is `{}`, which the binary packs; name another file",
+                out.display(),
+                rel
+            ));
+        }
+    }
+    // Only an earlier build (or a quillo) is replaced: an executable that holds the payload's
+    // magic (Q-1590, review).
+    let earlier = fs::read(out).is_ok_and(|b| {
+        (is_macho_bytes(&b) || is_elf_bytes(&b) || is_pe_bytes(&b)) && b.windows(MAGIC.len()).any(|w| w == MAGIC)
+    });
+    if !earlier {
+        return Err(format!(
+            "refusing `-o {}`: it is a file that is not a Quillo binary; name another file, or remove it first",
+            out.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `a` and `b` are one file, as the file system finds them (so `MAIN.qwe` is `main.qwe`
+/// on a case-folding one).
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
+            _ => false,
+        }
+    }
+}
+
+/// Writes the binary through a new temp file beside it (random name, `O_EXCL`, never through a
+/// symlink, 0755), renamed into place, and removed if anything fails (FEEDBACK107.md, Q-1590;
+/// branch feedback107-109).
+fn write_output(out: &Path, bytes: &[u8]) -> Result<(), String> {
+    let file = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "app".into());
+    let tmp = out.with_file_name(format!(".{}.tmp-{}-{}", file, std::process::id(), random_hex()?));
+    let res = create_new_file(&tmp, 0o755)
+        .and_then(|mut f| {
+            // As before, 0755 whatever the umask; on the descriptor, not the name.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(0o755))?;
+            }
+            f.write_all(bytes)?;
+            f.sync_all()
+        })
+        .and_then(|()| fs::rename(&tmp, out));
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("writing `{}`: {}", out.display(), e));
+    }
+    Ok(())
 }
 
 fn ensure_dir_0700(dir: &Path) -> Result<(), String> {
@@ -1457,6 +1998,36 @@ fn check_safe_data_dir(dir: &Path) -> Result<(), String> {
                 dir.display()
             ));
         }
+        check_data_ancestors(dir)?;
+    }
+    Ok(())
+}
+
+/// Every folder above the data folder, checked each start and not only when the folder is made:
+/// one anybody can write to without the sticky bit lets another user rename the data folder away
+/// and put their own in its place. A folder a group shares (`/srv/app` 2775, `/opt/homebrew`
+/// 0775) is the admin's choice and passes; inside a sticky shared folder such as `/tmp`, the
+/// data folder's own checks (this user's, 0700, no symlink) are what keep others out
+/// (FEEDBACK107.md, Q-1589; branch feedback107-109).
+#[cfg(unix)]
+fn check_data_ancestors(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let canon = fs::canonicalize(dir)
+        .map_err(|e| format!("cannot resolve data directory `{}`: {}", dir.display(), e))?;
+    let mut cur = canon.parent();
+    while let Some(a) = cur {
+        if let Ok(m) = fs::metadata(a) {
+            let mode = m.mode();
+            if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+                return Err(format!(
+                    "refusing data directory `{}`: the folder `{}` above it is writable by everyone without the sticky bit (mode {:04o}), so another user could replace it; use a folder under one only its owner can change",
+                    dir.display(),
+                    a.display(),
+                    mode & 0o7777
+                ));
+            }
+        }
+        cur = a.parent();
     }
     Ok(())
 }
@@ -1555,6 +2126,49 @@ fn set_unpacked_file_mode(path: &Path, kind: EntryKind, executable: bool) {
     }
 }
 
+/// A line of the previous unpack's file list as a path to delete: plain parts only, every folder
+/// on the way real (not a symlink), and not the unpack's own markers or lock.
+fn stale_entry_path(data_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let comps: Vec<_> = Path::new(rel).components().collect();
+    if comps.is_empty() || !comps.iter().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    if comps.len() == 1 {
+        let n = rel.to_ascii_lowercase();
+        if n == MARKER_SHA || n == MARKER_FILES || n == ".lock" || n.starts_with(CHILD_TOKEN_FILE) {
+            return None;
+        }
+    }
+    let mut cur = data_dir.to_path_buf();
+    for (i, c) in comps.iter().enumerate() {
+        cur.push(c.as_os_str());
+        if i + 1 < comps.len() {
+            let m = fs::symlink_metadata(&cur).ok()?;
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return None;
+            }
+        }
+    }
+    Some(cur)
+}
+
+/// Every code entry (sources, settings, native libraries) is in `data_dir` as packed: a plain
+/// file, not a symlink, with the packed hash.
+fn code_matches(data_dir: &Path, meta: &PayloadMeta) -> bool {
+    meta.entries.iter().filter(|e| e.kind == EntryKind::Code).all(|e| {
+        let Some(path) = stale_entry_path(data_dir, &e.path) else {
+            return false;
+        };
+        match open_no_follow(&path) {
+            Ok((mut f, m)) if m.is_file() && m.len() == e.len => {
+                let mut b = Vec::with_capacity(e.len as usize);
+                f.read_to_end(&mut b).is_ok() && sha256_hex(&b) == e.sha256
+            }
+            _ => false,
+        }
+    })
+}
+
 fn verify_unpacked(data_dir: &Path, meta: &PayloadMeta) -> Option<String> {
     let sha_file = data_dir.join(MARKER_SHA);
     let recorded = fs::read_to_string(&sha_file).ok()?;
@@ -1607,7 +2221,12 @@ fn ensure_unpacked(data_dir: &Path, meta: &PayloadMeta, compressed: &[u8]) -> Re
             let next_set: BTreeSet<&str> = meta.entries.iter().map(|e| e.path.as_str()).collect();
             for old_rel in prev_list.lines().filter(|l| !l.is_empty()) {
                 if !next_set.contains(old_rel) {
-                    let p = data_dir.join(old_rel);
+                    // Only a plain path inside the data folder, through real folders, and not
+                    // one of the unpack's own files: an edited list deletes nothing else
+                    // (FEEDBACK107.md, Q-1588; branch feedback107-109).
+                    let Some(p) = stale_entry_path(data_dir, old_rel) else {
+                        continue;
+                    };
                     if let Ok(m) = fs::symlink_metadata(&p) {
                         if !m.file_type().is_symlink() && m.is_file() {
                             let mut perms = m.permissions();
@@ -1646,12 +2265,20 @@ fn ensure_unpacked(data_dir: &Path, meta: &PayloadMeta, compressed: &[u8]) -> Re
                     let _ = fs::remove_file(&dst);
                 }
             }
-            let tmp = dst.with_extension(format!("unpack.{}", std::process::id()));
-            fs::write(&tmp, &bytes)
-                .map_err(|e| format!("cannot unpack `{}`: {}", dst.display(), e))?;
+            // A temp name of this file's own (`main.qwe` and `main.css` no longer share one),
+            // made new, never through a symlink (FEEDBACK107.md, Q-1598; branch feedback107-109).
+            let file = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let tmp = dst.with_file_name(format!(".{}.unpack-{}-{}", file, std::process::id(), random_hex()?));
+            let written = create_new_file(&tmp, 0o600).and_then(|mut f| f.write_all(&bytes));
+            if let Err(e) = written {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("cannot unpack `{}`: {}", dst.display(), e));
+            }
             set_unpacked_file_mode(&tmp, ent.kind, ent.executable);
-            fs::rename(&tmp, &dst)
-                .map_err(|e| format!("cannot install `{}`: {}", dst.display(), e))?;
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("cannot install `{}`: {}", dst.display(), e));
+            }
         }
         fs::write(&prev_files_path, tracked.join("\n") + "\n")
             .map_err(|e| format!("writing {}: {}", prev_files_path.display(), e))?;
@@ -1660,7 +2287,8 @@ fn ensure_unpacked(data_dir: &Path, meta: &PayloadMeta, compressed: &[u8]) -> Re
     }
 
     for wd in &meta.write_dirs {
-        let _ = validate_entry_path_components(data_dir, &format!("{}/.keep_dir_check", wd));
+        // Its result is the answer, not a hint (FEEDBACK107.md, Q-1598; branch feedback107-109).
+        validate_entry_path_components(data_dir, &format!("{}/.keep_dir_check", wd))?;
         let full = data_dir.join(wd);
         ensure_dir_0700(&full)?;
     }
@@ -1703,28 +2331,39 @@ fn split_data_arg(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), Str
 
 /// Checks if the running binary embeds a packaged Quillo app section (`__quillo_app`).
 ///
-/// Returns `Ok(None)` when running plain `quillo`, or when already inside the
-/// unpacked child (`QUILLO_BINARY_CHILD=<archive_sha256>`). Otherwise unpacks/verifies
-/// the embedded program into `<data>` and runs it as `quillo run <data>/<main>`.
-pub fn maybe_run_embedded(raw_args: &[String]) -> Result<Option<i32>, String> {
+/// Returns `Ok(None)` when running plain `quillo`, or when this is the `quillo run` the launcher
+/// started (its one-time marker, taken out of `args`). Otherwise unpacks/verifies the embedded
+/// program into `<data>` and runs it as `quillo run <data>/<main>`.
+pub fn maybe_run_embedded(args: &mut Vec<String>) -> Result<Option<i32>, String> {
     let Ok(Some(section)) = libsui::find_section(SECTION_NAME) else {
         return Ok(None);
     };
     let (meta, compressed) = parse_payload_header(section)?;
-    if std::env::var(CHILD_ENV).ok().as_deref() == Some(meta.archive_sha256.as_str()) {
+    if let Some(marker) = args.get(1).and_then(|a| a.strip_prefix(CHILD_ARG)).map(str::to_string) {
+        args.remove(1);
+        let data_dir = child_marker_ok(&meta, &marker, args)?;
+        let _ = VERIFIED.set((data_dir, meta.archive_sha256.clone()));
         return Ok(None);
+    }
+
+    // The program to run is one the payload holds, as a plain relative path (FEEDBACK107.md,
+    // Q-1598; branch feedback107-109).
+    if slash_rel(Path::new(&meta.main)).ok().as_deref() != Some(meta.main.as_str())
+        || !meta.entries.iter().any(|e| e.path == meta.main && e.kind == EntryKind::Code)
+    {
+        return Err("corrupt embedded payload: its main file is not one it holds".into());
     }
 
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate running executable: {}", e))?;
-    let (cli_data, runtime_args) = split_data_arg(raw_args.get(1..).unwrap_or(&[]))?;
+    let exe_dir = exe.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let (cli_data, runtime_args) = split_data_arg(args.get(1..).unwrap_or(&[]))?;
 
     let data_dir = if let Some(d) = cli_data {
         d
     } else if let Some(ref baked) = meta.default_data {
-        PathBuf::from(baked)
+        baked_data_dir(&exe_dir, Path::new(baked))?
     } else {
-        let exe_dir = exe.parent().unwrap_or_else(|| Path::new("."));
         let stem = exe
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1735,9 +2374,15 @@ pub fn maybe_run_embedded(raw_args: &[String]) -> Result<Option<i32>, String> {
     let data_dir = std::path::absolute(&data_dir).unwrap_or(data_dir);
 
     ensure_unpacked(&data_dir, &meta, compressed)?;
+    remove_stale_tokens(&data_dir);
 
     let main_file = data_dir.join(&meta.main);
+    // The one-time token: a new file in the data folder (this user's, 0700) that the child
+    // checks and deletes before the program starts (FEEDBACK107.md, Q-1595; branch
+    // feedback107-109).
+    let (marker, token_file) = issue_marker(&data_dir, &meta.archive_sha256)?;
     let mut cmd_args: Vec<String> = vec![
+        marker,
         "run".into(),
         main_file.to_string_lossy().into_owned(),
     ];
@@ -1749,20 +2394,173 @@ pub fn maybe_run_embedded(raw_args: &[String]) -> Result<Option<i32>, String> {
 
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(&cmd_args);
-    cmd.env(CHILD_ENV, &meta.archive_sha256);
     cmd.current_dir(&data_dir);
 
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
+        let _ = fs::remove_file(&token_file);
         return Err(format!("cannot exec embedded program: {}", err));
     }
     #[cfg(not(unix))]
     {
-        let status = cmd
-            .status()
-            .map_err(|e| format!("cannot start embedded program: {}", e))?;
+        let status = cmd.status();
+        let _ = fs::remove_file(&token_file);
+        let status = status.map_err(|e| format!("cannot start embedded program: {}", e))?;
         return Ok(Some(status.code().unwrap_or(1)));
     }
+}
+
+/// The data folder and payload hash of a `quillo run` started by this binary's launcher, once
+/// its marker is checked: what `spawn_marker` issues markers from.
+static VERIFIED: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
+
+/// A new one-time marker for a `quillo run` of this payload in `data_dir`, and its token file.
+fn issue_marker(data_dir: &Path, archive_sha256: &str) -> Result<(String, PathBuf), String> {
+    let token = random_hex()?;
+    let token_file = data_dir.join(format!("{}{}", CHILD_TOKEN_FILE, token));
+    create_new_file(&token_file, 0o600)
+        .and_then(|mut f| f.write_all(archive_sha256.as_bytes()))
+        .map_err(|e| format!("cannot write `{}`: {}", token_file.display(), e))?;
+    Ok((format!("{}{}{}", CHILD_ARG, token, data_dir.display()), token_file))
+}
+
+/// The marker to put first in the arguments of a `quillo run` this process starts of itself (a
+/// `--split` service), when this process is an embedded program's: None otherwise. Without it,
+/// the binary would take the service for a launch of its own (FEEDBACK107.md, Q-1595; branch
+/// feedback107-109).
+pub fn spawn_marker() -> Option<(String, PathBuf)> {
+    let (data_dir, sha) = VERIFIED.get()?;
+    issue_marker(data_dir, sha).ok()
+}
+
+/// Removes the tokens of starts that never came to check theirs (a child killed first, a
+/// service that did not start): any older than five minutes, as a token is checked within
+/// moments of being written (Q-1595, review).
+fn remove_stale_tokens(data_dir: &Path) {
+    let Ok(rd) = fs::read_dir(data_dir) else {
+        return;
+    };
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+    for e in rd.flatten() {
+        if !e.file_name().to_string_lossy().starts_with(CHILD_TOKEN_FILE) {
+            continue;
+        }
+        if let Ok(m) = fs::symlink_metadata(e.path()) {
+            if m.is_file() && m.modified().is_ok_and(|t| t < old) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// Whether the `quillo run` this process is was started by this binary's launcher (or by a
+/// process it started, for a service): argv is `run <file> ...` with the file one the payload
+/// holds as code, inside the data folder the marker names; that folder passes the launcher's
+/// checks and holds this payload's unpack; and the token's file is there, a plain file of this
+/// user's naming this payload. The file is deleted, so a token works once. Works the same where
+/// the launcher execs (Unix: the child is the launcher's own process) and where it spawns
+/// (Windows), with no PID compared (FEEDBACK107.md, Q-1595; branch feedback107-109).
+fn child_marker_ok(meta: &PayloadMeta, marker: &str, args: &[String]) -> Result<PathBuf, String> {
+    let refused = || "this binary was started with a launch marker it did not issue; run it without one".to_string();
+    let (token, data) = (marker.get(..32).ok_or_else(refused)?, marker.get(32..).unwrap_or(""));
+    if !token.bytes().all(|b| b.is_ascii_hexdigit()) || data.is_empty() {
+        return Err(refused());
+    }
+    let data_dir = PathBuf::from(data);
+    if !data_dir.is_absolute() || args.get(1).map(String::as_str) != Some("run") {
+        return Err(refused());
+    }
+    check_safe_data_dir(&data_dir).map_err(|_| refused())?;
+    let data_canon = fs::canonicalize(&data_dir).map_err(|_| refused())?;
+    let file = fs::canonicalize(args.get(2).ok_or_else(refused)?).map_err(|_| refused())?;
+    let rel = file
+        .strip_prefix(&data_canon)
+        .ok()
+        .and_then(|r| slash_rel(r).ok())
+        .ok_or_else(refused)?;
+    if !meta.entries.iter().any(|e| e.path == rel && e.kind == EntryKind::Code) {
+        return Err(refused());
+    }
+    let token_file = data_dir.join(format!("{}{}", CHILD_TOKEN_FILE, token));
+    let (mut f, m) = open_no_follow(&token_file).map_err(|_| refused())?;
+    if !m.is_file() {
+        return Err(refused());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.uid() != unsafe { libc::geteuid() } {
+            return Err(refused());
+        }
+    }
+    let mut held = String::new();
+    f.read_to_string(&mut held).map_err(|_| refused())?;
+    drop(f);
+    let _ = fs::remove_file(&token_file);
+    let unpacked = fs::read_to_string(data_dir.join(MARKER_SHA)).unwrap_or_default();
+    if held != meta.archive_sha256 || unpacked.trim() != meta.archive_sha256 {
+        return Err(refused());
+    }
+    // The code it will run is the payload's, byte for byte: a folder the same user made, with
+    // the hash file copied and a token of their own, runs nothing else (Q-1595, review).
+    if !code_matches(&data_dir, meta) {
+        return Err(refused());
+    }
+    Ok(data_dir)
+}
+
+/// A relative `--data` given at build time is found beside the binary, as the default
+/// `<name>.data` is, not in whatever folder the service was started from. A deployment that
+/// already unpacked into the old place (the working folder) keeps it, and is told how to move;
+/// when both places hold an unpack, the binary stops and names both rather than pick one
+/// silently (FEEDBACK107.md, Q-1589, and its review; branch feedback107-109).
+fn baked_data_dir(exe_dir: &Path, baked: &Path) -> Result<PathBuf, String> {
+    if baked.is_absolute() {
+        return Ok(baked.to_path_buf());
+    }
+    // The binary's folder as it was started, without resolving a symlink (a `current` link
+    // into releases/<id>/ stays `current`) or adding Windows' `\\?\` form.
+    let beside = lexical(&exe_dir.join(baked));
+    let Ok(from_cwd) = std::path::absolute(baked).map(|p| lexical(&p)) else {
+        return Ok(beside);
+    };
+    if from_cwd == beside {
+        return Ok(beside);
+    }
+    match (beside.join(MARKER_SHA).is_file(), from_cwd.join(MARKER_SHA).is_file()) {
+        (true, true) => Err(format!(
+            "two data folders hold this program: `{}` beside the binary and `{}` in the working folder, where earlier builds unpacked; start with `--data` naming the one to use, and move or remove the other",
+            beside.display(),
+            from_cwd.display()
+        )),
+        (false, true) => {
+            eprintln!(
+                "quillo: using the data folder `{}`, found from the working folder as earlier builds did; a relative `--data` is now found beside the binary (`{}`): move the folder there, or start with `--data {}`",
+                from_cwd.display(),
+                beside.display(),
+                from_cwd.display()
+            );
+            Ok(from_cwd)
+        }
+        _ => Ok(beside),
+    }
+}
+
+/// `p` with its `.` and `..` parts taken away by their text, no symlink resolved.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }

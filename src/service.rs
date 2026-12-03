@@ -4456,6 +4456,12 @@ pub const APP_MAIN: &str = "QUILLO_APP_MAIN";
 /// Starts a service's process, its log lines marked with its name.
 fn start_service(exe: &Path, args: &[String], name: &str) -> Result<std::process::Child, String> {
     let mut command = std::process::Command::new(exe);
+    // In a `--binary`, a one-time marker of its own, each start (FEEDBACK107.md, Q-1595; branch
+    // feedback107-109).
+    let marker = crate::binary::spawn_marker();
+    if let Some((m, _)) = &marker {
+        command.arg(m);
+    }
     // Where the app listens, for the service's channels (FEEDBACK12.md, Q-087;
     // branch open-fixes).
     if let Some(u) = APP_URL.get() {
@@ -4489,7 +4495,13 @@ fn start_service(exe: &Path, args: &[String], name: &str) -> Result<std::process
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("cannot start service {}: {}", name, e))?;
+        .map_err(|e| {
+            // Its token is not left behind (FEEDBACK107.md, Q-1595, review; branch feedback107-109).
+            if let Some((_, token)) = &marker {
+                let _ = std::fs::remove_file(token);
+            }
+            format!("cannot start service {}: {}", name, e)
+        })?;
     pids.push(child.id());
     drop(pids);
     for out in [child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>)].into_iter().flatten() {

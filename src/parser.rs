@@ -380,6 +380,12 @@ pub struct Parser {
     notes: u32,
     /// The fix of the last error made with one, to be judged if that error leaves `parse_program`.
     pending: std::cell::RefCell<Option<Box<Pending>>>,
+    /// Where the peeked token ends and where the last token taken ends, as character indexes,
+    /// and where each top-level `test fn` starts and ends: what `blank_test_fns` blanks out of a
+    /// `--binary`'s packed sources (FEEDBACK107.md, Q-1594; branch feedback107-109).
+    peeked_end: usize,
+    last_end: usize,
+    test_spans: Vec<(usize, usize)>,
 }
 
 /// An element whose end tag has not been read yet.
@@ -411,6 +417,63 @@ pub fn open_tags_at_end(src: &str) -> Option<Vec<OpenTag>> {
         Ok(_) => None,
         Err(_) => p.unclosed_at_end.filter(|o| !o.is_empty()),
     }
+}
+
+/// `src` with each top-level `test fn` blanked out, its line breaks kept so that every other
+/// line keeps its number, and how many there were: `Ok(None)` when it has none, `Err` with the
+/// parser's message when it does not parse. Only the spans are blanked, in the text as written,
+/// so its line endings, a byte-order mark and a `#!` line stay as they were. A `test` that is a
+/// name or inside a string is the parser's to tell, not a search's (FEEDBACK107.md, Q-1594;
+/// branch feedback107-109).
+pub fn blank_test_fns(src: &str) -> Result<Option<(String, usize)>, String> {
+    let mut p = Parser::new(src);
+    p.trial = true;
+    p.parse_program().map_err(|e| e.msg.to_string())?;
+    let mut spans = std::mem::take(&mut p.test_spans);
+    spans.sort_unstable();
+    spans.dedup();
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    // Where each of the lexer's characters is in `src`: it drops a byte-order mark, reads a
+    // `#!` line as one line break, and a `\r\n` as one `\n` (`Lexer::new`).
+    let mut at: Vec<usize> = Vec::with_capacity(src.len());
+    let body = src.strip_prefix('\u{FEFF}').map_or(0, |_| '\u{FEFF}'.len_utf8());
+    let mut it = src[body..].char_indices().map(|(i, c)| (i + body, c)).peekable();
+    if src[body..].starts_with("#!") {
+        for (i, c) in it.by_ref() {
+            if c == '\n' || c == '\r' {
+                at.push(i);
+                if c == '\r' && it.peek().is_some_and(|&(_, n)| n == '\n') {
+                    it.next();
+                }
+                break;
+            }
+        }
+    }
+    while let Some((i, c)) = it.next() {
+        at.push(i);
+        if c == '\r' && it.peek().is_some_and(|&(_, n)| n == '\n') {
+            it.next();
+        }
+    }
+    if at.len() != p.lx.text().len() {
+        return Err("its text could not be matched to the parser's".into());
+    }
+    let ranges: Vec<(usize, usize)> = spans
+        .iter()
+        .filter(|&&(a, b)| a < b && b <= at.len())
+        .map(|&(a, b)| (at[a], at.get(b).copied().unwrap_or(src.len())))
+        .collect();
+    let mut out = String::with_capacity(src.len());
+    for (i, c) in src.char_indices() {
+        if c != '\n' && c != '\r' && ranges.iter().any(|&(a, b)| i >= a && i < b) {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(Some((out, spans.len())))
 }
 
 /// The column of `pos` on its line, in characters.
@@ -700,7 +763,8 @@ impl Parser {
     pub fn with_line(src: &str, line: u32) -> Self {
         Parser { lx: Lexer::new(src, line), peeked: None, in_typedef: false, no_bare_arrow: 0, depth: 0, deepest: 0, ternaries: Default::default(), file: None, styling: None, file_style: None, file_styles: 0, components: 0, callers_ok: false, callers: None, view_next: false, open: Vec::new(), unclosed_at_end: None, top: false, more: Vec::new(),
                  privates: Default::default(), privacy_tag: crate::privacy::tag(None, src), implied_ext: false, block_of: "",
-                 arrow_at: NO_ARROW, arrow_block: None, after_arrow: None, brace_wanted: None, trial: false, notes: 0, pending: Default::default() }
+                 arrow_at: NO_ARROW, arrow_block: None, after_arrow: None, brace_wanted: None, trial: false, notes: 0, pending: Default::default(),
+                 peeked_end: 0, last_end: 0, test_spans: Vec::new() }
     }
 
     /// Records `file` on the functions and routes parsed (see `FnDef::file`).
@@ -727,6 +791,7 @@ impl Parser {
     fn peek_ref(&mut self) -> PResult<&Token> {
         if self.peeked.is_none() {
             self.peeked = Some(self.lx.next_token()?);
+            self.peeked_end = self.lx.pos;
         }
         Ok(self.peeked.as_ref().unwrap())
     }
@@ -737,8 +802,15 @@ impl Parser {
 
     fn next(&mut self) -> PResult<Token> {
         match self.peeked.take() {
-            Some(t) => Ok(t),
-            None => self.lx.next_token(),
+            Some(t) => {
+                self.last_end = self.peeked_end;
+                Ok(t)
+            }
+            None => {
+                let t = self.lx.next_token();
+                self.last_end = self.lx.pos;
+                t
+            }
         }
     }
 
@@ -845,14 +917,15 @@ impl Parser {
     /// What is read again after a look ahead, with how many notes of a `>` after a handler's block
     /// had been made: one made in the look ahead is dropped (Q-1371, found in review; branch
     /// feedback86-89).
-    fn save(&self) -> (Lexer, Option<Token>, u32, u32) {
-        (self.lx.clone(), self.peeked.clone(), self.depth, self.notes)
+    fn save(&self) -> (Lexer, Option<Token>, u32, u32, usize) {
+        (self.lx.clone(), self.peeked.clone(), self.depth, self.notes, self.peeked_end)
     }
 
-    fn restore(&mut self, s: (Lexer, Option<Token>, u32, u32)) {
+    fn restore(&mut self, s: (Lexer, Option<Token>, u32, u32, usize)) {
         self.lx = s.0;
         self.peeked = s.1;
         self.depth = s.2;
+        self.peeked_end = s.4;
         if self.notes != s.3 {
             self.after_arrow = None;
         }
@@ -1411,6 +1484,8 @@ impl Parser {
                 // a test case; otherwise `test` is an ordinary name (FEEDBACK106, Q-1570).
                 "test" => {
                     let saved = self.save();
+                    // Where `test` starts: it is peeked, and four characters long.
+                    let start = self.peeked_end.saturating_sub(4);
                     self.next()?;
                     if self.line()? == line && self.at_kw("server")? {
                         let s2 = self.save();
@@ -1439,6 +1514,7 @@ impl Parser {
                         };
                         let mut def = self.parse_fn_rest(name, line)?;
                         def.test = true;
+                        self.test_spans.push((start, self.last_end));
                         return Ok(Stmt::Fn(Arc::new(def)));
                     }
                     self.restore(saved);

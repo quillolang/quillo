@@ -54,6 +54,9 @@ usage:
                [--binary] [-o FILE] .quillo/client/, printing route sizes;
                [--data DIR]         --binary seals everything into one executable
                [--target TRIPLE]    (default output `<name>`; unpacks to `<name>.data`)
+               [--seed PATH]        --seed ships a file the program writes (a
+               [--no-seed PATH]     database) as its starting copy; --no-seed
+                                    starts without the copy that is here
   quillo install <plugin>...        download Rust plugins (.qwer) from
                                     quillolang.org/plugins into this folder,
                                     their version and hash checked; --example,
@@ -219,7 +222,7 @@ static ALLOC: quillo::alloc::Mi = quillo::alloc::Mi;
 
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
-    match quillo::binary::maybe_run_embedded(&args) {
+    match quillo::binary::maybe_run_embedded(&mut args) {
         Ok(Some(code)) => std::process::exit(code),
         Ok(None) => {}
         Err(e) => {
@@ -276,7 +279,7 @@ fn main() {
 const VALUE_OPTIONS: &[&str] = &[
     "--host", "--port", "--listen", "--socket-mode", "--policy", "--workers", "--register", "--service", "--service-url", "--service-name", "--base",
     "--max-body", "--max-compute", "--max-memory", "--drain", "--max-tool-calls", "--allow-path", "--trust-proxy", "--live-per-client", "--max-connections", "--connections-per-client", "--allowed-hosts", "--instances", "--wt-port", "--h3-port", "--tls-cert", "--tls-key", "--log", "--open", "--env-file",
-    "--scale", "--join", "--with", "--allow-join", "--join-as", "--client-cert-header", "--user-header", "--program-root", "--max-js", "-o", "--output", "--data", "--target",
+    "--scale", "--join", "--with", "--allow-join", "--join-as", "--client-cert-header", "--user-header", "--program-root", "--max-js", "-o", "--output", "--data", "--target", "--seed", "--no-seed",
 ];
 
 /// Options of `run`, `app` and `check` that take no value.
@@ -656,7 +659,7 @@ fn real_main(args: Vec<String>) -> i32 {
 }
 
 /// The options of `quillo build`.
-const BUILD_OPTIONS: &[&str] = &["--max-js", "--binary", "-o", "--output", "--data", "--target"];
+const BUILD_OPTIONS: &[&str] = &["--max-js", "--binary", "-o", "--output", "--data", "--target", "--seed", "--no-seed"];
 
 fn build_cmd(args: &[String]) -> i32 {
     if args[2..].iter().any(|a| a == "-h" || a == "--help") {
@@ -669,6 +672,8 @@ fn build_cmd(args: &[String]) -> i32 {
         let mut output: Option<PathBuf> = None;
         let mut data_dir: Option<String> = None;
         let mut target: Option<String> = None;
+        let mut seeds: Vec<String> = Vec::new();
+        let mut no_seeds: Vec<String> = Vec::new();
         let mut extra_run_opts: Vec<String> = Vec::new();
         let mut i = 0;
         while i < flags.len() {
@@ -716,6 +721,24 @@ fn build_cmd(args: &[String]) -> i32 {
                     eprintln!("quillo: `--target` needs a platform (such as `linux-x86_64`)");
                     return 2;
                 }
+                // What the program writes ships only when named (FEEDBACK107.md, Q-1582; branch
+                // feedback107-109).
+                ("--seed", Some(v)) => {
+                    seeds.push(v.clone());
+                    i += 2;
+                }
+                ("--seed", None) => {
+                    eprintln!("quillo: `--seed` needs a file or folder of the program");
+                    return 2;
+                }
+                ("--no-seed", Some(v)) => {
+                    no_seeds.push(v.clone());
+                    i += 2;
+                }
+                ("--no-seed", None) => {
+                    eprintln!("quillo: `--no-seed` needs a database file of the program");
+                    return 2;
+                }
                 _ if VALUE_OPTIONS.contains(&a) => {
                     if matches!(a, "--policy" | "--allow-path") {
                         // accepted for `build --binary`
@@ -747,8 +770,8 @@ fn build_cmd(args: &[String]) -> i32 {
             eprintln!("quillo: unknown option `{}` for `build`{}", opt, nearest(opt, BUILD_OPTIONS.iter()));
             return 2;
         }
-        if !binary && (output.is_some() || data_dir.is_some() || target.is_some()) {
-            eprintln!("quillo: `-o`/`--output`, `--data`, and `--target` require `--binary`");
+        if !binary && (output.is_some() || data_dir.is_some() || target.is_some() || !seeds.is_empty() || !no_seeds.is_empty()) {
+            eprintln!("quillo: `-o`/`--output`, `--data`, `--target`, `--seed` and `--no-seed` require `--binary`");
             return 2;
         }
         if !binary {
@@ -856,6 +879,8 @@ fn build_cmd(args: &[String]) -> i32 {
                     target,
                     run_opts: extra_run_opts,
                     has_client,
+                    seeds,
+                    no_seeds,
                 },
             ) {
                 eprintln!("quillo: {}", e);
@@ -1732,7 +1757,7 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
                 eprintln!("quillo: --open is for `quillo app`, which opens a window on that page");
                 return Err(2);
             }
-            ("--binary" | "-o" | "--output" | "--data" | "--target", _) => {
+            ("--binary" | "-o" | "--output" | "--data" | "--target" | "--seed" | "--no-seed", _) => {
                 eprintln!("quillo: `{}` is for `quillo build --binary`", flags[i]);
                 return Err(2);
             }
