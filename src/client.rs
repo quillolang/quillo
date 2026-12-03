@@ -4325,6 +4325,16 @@ impl<'a> Compiler<'a> {
         Ok(format!("{{n: [{}], o: {}, e: {}, f: {}, t: {}}}", t.names.iter().map(|n| js_str(n)).collect::<Vec<_>>().join(", "), t.optional, e, f, js_str(&t.text())))
     }
 
+    /// A `list<T>` or map shape for `W.argshape` and `W.retshape` to check to the end, in the
+    /// development bundle alone (`--watch`), as the server checks it there (FEEDBACK108.md,
+    /// Q-1605; branch feedback107-109).
+    fn dev_shape(&mut self, ty: &Ty) -> Result<Option<String>, QuilloError> {
+        if !DEV.load(std::sync::atomic::Ordering::Relaxed) || !crate::interp::shaped(&self.it.types, ty) {
+            return Ok(None);
+        }
+        self.ty_shape(ty).map(Some)
+    }
+
     /// The shapes of the types an annotation names.
     fn need_types_in(&mut self, t: &Ty) -> Result<(), QuilloError> {
         for n in &t.names {
@@ -4876,6 +4886,9 @@ impl<'a> Compiler<'a> {
                         let _ = writeln!(out, "{}", call);
                     }
                 }
+                if let Some(shape) = self.dev_shape(ty)? {
+                    let _ = writeln!(out, "W.argshape({}, {}, {}, {});", js, shape, js_str(&p.name), fname);
+                }
             }
             names.push(js);
         }
@@ -4935,10 +4948,14 @@ impl<'a> Compiler<'a> {
         } else {
             format!("{}{}", temps, body)
         };
+        let ret_shape = match &def.ret {
+            Some(t) => self.dev_shape(t)?,
+            None => None,
+        };
         let inner = if checked {
             let call = if is_async { waited_arrow(&run) } else { format!("(() => {{\n{}}})()", run) };
-            format!(
-                "return W.retty({}, {}, {}, {});\n",
+            let checked = format!(
+                "W.retty({}, {}, {}, {})",
                 call,
                 ty_js(&def.ret),
                 js_str(&def.name),
@@ -4946,7 +4963,11 @@ impl<'a> Compiler<'a> {
                     Some(t) => ty_js(&Some(t.clone())),
                     None => "null, false".into(),
                 }
-            )
+            );
+            match ret_shape {
+                Some(shape) => format!("return W.retshape({}, {}, {});\n", checked, shape, js_str(&def.name)),
+                None => format!("return {};\n", checked),
+            }
         } else {
             run
         };
@@ -5491,6 +5512,9 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = &p.ty {
                 self.need_types_in(ty)?;
                 let _ = writeln!(pre, "W.argty($p.{}, {}, {}, {});", p.name, ty_js(&Some(ty.clone())), js_str(&p.name), fname);
+                if let Some(shape) = self.dev_shape(ty)? {
+                    let _ = writeln!(pre, "W.argshape($p.{}, {}, {}, {});", p.name, shape, js_str(&p.name), fname);
+                }
             }
         }
         let Expr::Block(stmts) = &def.body else { unreachable!() };
@@ -5571,6 +5595,9 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = &p.ty {
                 self.need_types_in(ty)?;
                 let _ = writeln!(out, "W.argty($p.{}, {}, {}, {});", p.name, ty_js(&Some(ty.clone())), js_str(&p.name), fname);
+                if let Some(shape) = self.dev_shape(ty)? {
+                    let _ = writeln!(out, "W.argshape($p.{}, {}, {}, {});", p.name, shape, js_str(&p.name), fname);
+                }
             }
         }
         // A body that can return early, or changes its own variables as it

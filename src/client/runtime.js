@@ -11675,6 +11675,42 @@ W.arity = arity;
 W.missing = missing;
 W.argty = argty;
 W.retty = retty;
+// A `list<T>` or map shape checked to the end, in the development bundle alone (`--watch`), as
+// the server checks it there and under `quillo test`: "argument `x` of `f` must be list<Uu>, but
+// `x[1].n` is str "x", not int" (FEEDBACK108.md, Q-1605; branch feedback107-109).
+// "must be T, got G" as [T, G], as the server's `shape_parts`: the first ", got " outside T's
+// quoted texts. Taken apart here, in the development bundle's code alone, so that the records'
+// code in production's stays as it was.
+const shapeParts = (what) => {
+  if (!what.startsWith("must be ")) return null;
+  const r = what.slice(8);
+  let quoted = false, escaped = false;
+  for (let i = 0; i < r.length; i++) {
+    const c = r[i];
+    if (escaped) escaped = false;
+    else if (c === "\\" && quoted) escaped = true;
+    else if (c === '"') quoted = !quoted;
+    else if (!quoted && r.startsWith(", got ", i)) return [r.slice(0, i), r.slice(i + 6)];
+  }
+  return null;
+};
+const shapeSaid = (w, p) => {
+  const path = p === null ? w.path || "this" : w.path === "" || w.path[0] === "[" ? p + w.path : p + "." + w.path;
+  const t = shapeParts(w.what);
+  if (!t) return `\`${path}\` ${w.what}`;
+  // null once (FEEDBACK108.md, Q-1605, found in review; branch feedback107-109).
+  const got = t[1] === "null null" ? "null" : t[1];
+  return `\`${path}\` is ${got}${p === null ? "" : `, not ${t[0]}`}`;
+};
+W.argshape = (v, t, p, name) => {
+  const w = ownFits(t, v, true);
+  if (w) fail(`argument \`${p}\` of \`${name}\` must be ${t.t}, but ${shapeSaid(w, p)}`);
+};
+W.retshape = (v, t, name) => {
+  const w = v instanceof Err ? null : ownFits(t, v, true);
+  if (w) fail(`\`${name}\` must return ${t.t}, but ${shapeSaid(w, null)}`);
+  return v;
+};
 W.meta = meta;
 W.block = block;
 W.t = tmpl;

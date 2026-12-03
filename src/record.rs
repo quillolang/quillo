@@ -67,13 +67,43 @@ impl Why {
     /// Says what was wanted here, if nothing deeper did.
     fn here(mut self, ty: &Ty, v: &Value) -> Why {
         if self.what.is_empty() {
-            self.what = format!("must be {}, got {} {}", ty.text(), v.type_name(), short(v));
+            // null once, not "null null" (FEEDBACK108.md, Q-1605, found in review; branch
+            // feedback107-109).
+            self.what = match v {
+                Value::Nil => format!("must be {}, got null", ty.text()),
+                _ => format!("must be {}, got {} {}", ty.text(), v.type_name(), short(v)),
+            };
         }
         self
     }
 
     fn missing(field: &str) -> Why {
         Why { path: field.to_string(), what: "is missing".into() }
+    }
+
+    /// What a `list<T>` or map shape holds that is wrong, as a function's argument (`name`) or its
+    /// result says it: "`x[1].n` is str \"x\", not int" ("`[0]` is str \"1\"" for a result,
+    /// whose type is said just before). Checked so only under `--watch` and `quillo test`
+    /// (FEEDBACK108.md, Q-1605, the user's decision; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    pub fn shape_text(&self, name: Option<&str>) -> String {
+        let path = match name {
+            Some(n) if !self.path.starts_with('…') => {
+                if self.path.starts_with('[') || self.path.is_empty() {
+                    format!("{}{}", n, self.path)
+                } else {
+                    format!("{}.{}", n, self.path)
+                }
+            }
+            _ if self.path.is_empty() => "this".to_string(),
+            _ => self.path.clone(),
+        };
+        match (shape_parts(&self.what), name.is_some()) {
+            (Some((want, got)), true) => format!("`{}` is {}, not {}", path, got, want),
+            (Some((_, got)), false) => format!("`{}` is {}", path, got),
+            (None, _) => format!("`{}` {}", path, self.what),
+        }
     }
 
     /// "`address.city` must be str, got int 5"; None for a plain mismatch.
@@ -84,6 +114,25 @@ impl Why {
             (false, false) => Some(format!("`{}` {}", self.path, self.what)),
         }
     }
+}
+
+/// `here`'s "must be T, got G" as (T, G): the first ", got " outside T's quoted texts, which a
+/// type's text has nowhere else (`"a, got b" | int`). Taken apart where it is said, not kept apart
+/// in `Why`: a field more made a typed call's check of a record slower (FEEDBACK108.md, Q-1605;
+/// branch feedback107-109).
+fn shape_parts(what: &str) -> Option<(&str, &str)> {
+    let rest = what.strip_prefix("must be ")?;
+    let (mut quoted, mut escaped) = (false, false);
+    for (i, c) in rest.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted && rest[i..].starts_with(", got ") => return Some((&rest[..i], &rest[i + 6..])),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn short(v: &Value) -> String {

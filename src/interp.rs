@@ -851,6 +851,78 @@ pub fn type_matches(ty: &Ty, v: &Value) -> bool {
     (ty.optional && matches!(v, Value::Nil)) || ty.names.iter().any(|n| type_name_matches(n, v))
 }
 
+/// `list<T>` and map shapes in a function's parameters and result are checked to the end as it
+/// runs, as a record's fields are: under `--watch` (set with `platform::DEV`) and `quillo test`
+/// (`Interp::new_for_test`) alone, so that a plain run pays a test of this for each typed
+/// parameter and result. A flag of the process's, as `platform::DEV` and `db::TESTING` are: one
+/// more field of `Interp`'s made every call slower (FEEDBACK108.md, Q-1605, the user's decision;
+/// branch feedback107-109).
+pub static SHAPES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `ty` holds a `list<T>` or a map shape that `fits` takes as any list or map at the top
+/// of an annotation (through the names it gives other types, not into records, which are checked
+/// whole already): those `fits(.., true)` checks too, under `--watch` and `quillo test`
+/// (FEEDBACK108.md, Q-1605; branch feedback107-109).
+#[cold]
+pub(crate) fn shaped(types: &crate::record::Types, ty: &Ty) -> bool {
+    fn at(types: &crate::record::Types, ty: &Ty, depth: usize) -> bool {
+        ty.elem.is_some()
+            || ty.fields.is_some()
+            || (depth < 8 && ty.names.iter().any(|n| types.get(n).map_or(false, |td| !td.is_record() && at(types, &td.ty, depth + 1))))
+    }
+    at(types, ty, 0)
+}
+
+/// A list or map a function's annotation was checked against to the end (`SHAPES`), known by
+/// where it is held: the same list given again to the same parameter, or given back unchanged as
+/// the same result, is not walked again. A loop calling `fn at(xs: list<Row>, i: int)` over 20,000
+/// rows walked them at each call, 38 s where a plain run took 0.01 s (FEEDBACK108.md, Q-1605,
+/// found in review; branch feedback107-109).
+///
+/// Held weakly, the list, the function and the type table alike: kept, 16 lists of 200,000 rows
+/// stayed in memory (91 MB became 1.1 GB, found in the second review). A weak hold keeps the
+/// place, so no other list is made there while it is here; a list freed is a miss (`alive`). And
+/// a list is never changed in place while one is held: `Arc::get_mut` gives none, and
+/// `Arc::make_mut` moves the list to a new place, which is checked again.
+struct Shaped {
+    value: Weakly,
+    ty: *const Ty,
+    def: std::sync::Weak<FnDef>,
+    types: std::sync::Weak<crate::record::Types>,
+}
+
+/// A list or a map, held weakly (`Shaped`).
+enum Weakly {
+    List(std::sync::Weak<Items>),
+    Map(std::sync::Weak<Map>),
+}
+
+impl Shaped {
+    fn alive(&self) -> bool {
+        let value = match &self.value {
+            Weakly::List(w) => w.strong_count(),
+            Weakly::Map(w) => w.strong_count(),
+        };
+        value > 0 && self.def.strong_count() > 0 && self.types.strong_count() > 0
+    }
+
+    fn is(&self, v: &Value, ty: &Ty, def: &Arc<FnDef>, types: &Arc<crate::record::Types>) -> bool {
+        let same = match (&self.value, v) {
+            (Weakly::List(w), Value::List(l)) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(l)),
+            (Weakly::Map(w), Value::Map(m)) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(m)),
+            _ => false,
+        };
+        same && std::ptr::eq(self.ty, ty) && std::ptr::eq(self.def.as_ptr(), Arc::as_ptr(def)) && std::ptr::eq(self.types.as_ptr(), Arc::as_ptr(types)) && self.alive()
+    }
+}
+
+/// How many `Shaped` a thread keeps, the newest first.
+const SHAPED_KEPT: usize = 16;
+
+thread_local! {
+    static SHAPED: std::cell::RefCell<Vec<Shaped>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// " (`email` is missing)": what a record lacks, after a mismatch.
 pub(crate) fn because(why: &crate::record::Why) -> String {
     why.text().map_or(String::new(), |t| format!(" ({})", t))
@@ -3628,6 +3700,9 @@ impl Interp {
     pub fn new_for_test(base_dir: impl Into<PathBuf>) -> Self {
         let mut it = Self::new(base_dir);
         it.test_mode = true;
+        // Its functions' `list<T>` and map shapes checked (FEEDBACK108.md, Q-1605; branch
+        // feedback107-109).
+        SHAPES.store(true, std::sync::atomic::Ordering::Relaxed);
         // `run_script`'s effects (`testing::effects`; FEEDBACK107.md, Q-1581; branch
         // feedback107-109).
         it.allowed = crate::testing::effects();
@@ -8262,9 +8337,65 @@ impl Interp {
                         format!("{} must return {}, but returned {} {}{}", fn_said(def, &self.base_dir), ty_text(ty), r.type_name(), short(&r), because(&why)),
                     );
                 }
+                if SHAPES.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.result_shape(c, &r)?;
+                }
             }
         }
         Ok(r)
+    }
+
+    /// `v` checked against `ty`'s `list<T>` and map shapes to the end, unless it was already
+    /// (`Shaped`). `def` holds `ty`, kept with it so that its address is no other type's.
+    fn shape_fits(&self, def: &Arc<FnDef>, ty: &Ty, v: &Value) -> Result<(), crate::record::Why> {
+        if !shaped(&self.types, ty) {
+            return Ok(());
+        }
+        let held = match v {
+            Value::List(l) => Some(Weakly::List(Arc::downgrade(l))),
+            Value::Map(m) => Some(Weakly::Map(Arc::downgrade(m))),
+            _ => None,
+        };
+        if held.is_some() && SHAPED.with(|k| k.borrow().iter().any(|e| e.is(v, ty, def, &self.types))) {
+            return Ok(());
+        }
+        crate::record::fits(&self.types, ty, v, true)?;
+        if let Some(value) = held {
+            SHAPED.with(|k| {
+                let mut k = k.borrow_mut();
+                // Those freed first, then the oldest.
+                k.retain(Shaped::alive);
+                k.truncate(SHAPED_KEPT - 1);
+                k.insert(0, Shaped { value, ty, def: Arc::downgrade(def), types: Arc::downgrade(&self.types) });
+            });
+        }
+        Ok(())
+    }
+
+    /// An argument's `list<T>` or map shape, checked to the end under `--watch`, the debugger and
+    /// `quillo test` (`SHAPES`), once it is bound, a default too: "argument `x` of `f` must be
+    /// list<Uu>, but `x[1].n` is str \"x\", not int" (FEEDBACK108.md, Q-1605; branch
+    /// feedback107-109). Only a typed parameter's check comes here: an untyped call pays nothing.
+    #[cold]
+    #[inline(never)]
+    fn arg_shape(&self, c: &Closure, name: &str, ty: &Ty, v: &Value, line: u32) -> Result<(), Ctrl> {
+        match self.shape_fits(&c.def, ty, v) {
+            Ok(()) => Ok(()),
+            Err(why) => fail(line, format!("argument `{}` of {} must be {}, but {}", name, closure_said(c, &self.base_dir), ty_text(ty), why.shape_text(Some(name)))),
+        }
+    }
+
+    /// A result's `list<T>` or map shape, as `arg_shape` checks an argument's: "`f` must return
+    /// list<int>, but `[0]` is str \"1\"" (FEEDBACK108.md, Q-1605; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    fn result_shape(&self, c: &Closure, r: &Value) -> Result<(), Ctrl> {
+        let def = &c.def;
+        let Some(ty) = &def.ret else { return Ok(()) };
+        match self.shape_fits(def, ty, r) {
+            Ok(()) => Ok(()),
+            Err(why) => fail(def.line, format!("{} must return {}, but {}", fn_said(def, &self.base_dir), ty_text(ty), why.shape_text(None))),
+        }
     }
 
     /// A scope for a call of `c` with its parameters set from `args` (and
@@ -8317,6 +8448,9 @@ impl Interp {
                             because(&why)
                         ),
                     );
+                }
+                if SHAPES.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.arg_shape(c, p.name.as_str(), ty, &v, line)?;
                 }
             }
             define(&scope, p.name, v);
