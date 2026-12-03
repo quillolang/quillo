@@ -456,6 +456,54 @@ mod q1581_tenant_and_migrations {
         assert!(!r.out.contains("hunter2") && !r.err.contains("hunter2"), "{}{}", r.out, r.err);
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    // FEEDBACK107 Q-1581 (third review): a second `new_tenant` of a name is refused in a test, as on
+    // disk, and still no file is made.
+    #[test]
+    fn q1581_new_tenant_twice_refused_without_a_file() {
+        let d = folder(
+            "q1581dup",
+            &[(
+                "main.qwe",
+                "db.open((t) => \"tenants/\" + t + \".db\")\ntest fn dup() {\n    print(new_tenant(\"acme\", () => db.exec(\"create table t(x int)\")))\n    print(new_tenant(\"acme\", () => db.exec(\"insert into t values (1)\")))\n    print(new_tenant(\"other\", () => db.exec(\"create table t(x int)\")))\n}\n",
+            )],
+        );
+        check_ok(&d, "main.qwe");
+        let r = quillo(&d, &["test", "."]);
+        assert_eq!(r.code, Some(0), "{}{}", r.out, r.err);
+        assert!(
+            r.out.contains("  | { changes: 0, last_id: null }\n  | err(\"there is already a tenant \\\"acme\\\"\")\n  | { changes: 0, last_id: null }\nok   main.qwe :: dup"),
+            "stdout:\n{}",
+            r.out
+        );
+        assert!(!d.join("tenants").exists(), "new_tenant made a file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // FEEDBACK107 Q-1581 (third review): a program that is itself inside a folder named `.git`
+    // reads its fixtures and runs its migrations in tests; a link from it to its
+    // `.env` is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn q1581_program_inside_a_git_folder() {
+        let root = temp_dir("fb107-q1581g");
+        let d = root.join(".git/wip/proj");
+        std::fs::create_dir_all(d.join("mig")).unwrap();
+        std::fs::write(d.join("mig/001_a.sql"), "create table a(x int);\n").unwrap();
+        std::fs::write(d.join("fx.json"), "{\"a\":1}\n").unwrap();
+        std::fs::write(d.join(".env"), "S=1\n").unwrap();
+        std::os::unix::fs::symlink(".env", d.join("lnk.txt")).unwrap();
+        std::fs::write(d.join("main.qwe"), "test fn reads() {\n    db.open(\"app.db\")\n    print(db.migrate(\"mig\"))\n    print(read_file(\"fx.json\"))\n    print(read_file(\"lnk.txt\"))\n}\n").unwrap();
+        check_ok(&d, "main.qwe");
+        let r = quillo(&d, &["test", "."]);
+        assert_eq!(r.code, Some(0), "{}{}", r.out, r.err);
+        assert!(
+            r.out.contains("  | [\"001_a.sql\"]\n  | {\"a\":1}\n  | err(\"read_file: will not read lnk.txt: it is the program's settings (.env), which `quillo test` never reads or writes\")"),
+            "stdout:\n{}",
+            r.out
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 mod q1592_output {

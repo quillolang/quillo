@@ -330,6 +330,10 @@ pub struct TenantDbs {
     /// tenant's connection is held to that file's confirmed hosts and paths (FEEDBACK83.md, Q-1300,
     /// found in review 2; branch feedback82-85).
     held: u32,
+    /// In `quillo test`, the tenants `new_tenant` made, whose databases are in memory: a second
+    /// claim of a name is refused as on disk, and no file is made (FEEDBACK107.md, Q-1581, found in
+    /// the third review; branch feedback107-109).
+    claimed: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Where a tenant's database is: `{tenant}` in a path or URL, or what a
@@ -345,7 +349,7 @@ impl TenantDbs {
             Target::Text(t) => t.split_once('?').and_then(|(_, q)| q.split('&').find_map(|p| p.strip_prefix("open_tenants=")?.parse().ok())),
             Target::Fn(_) => None,
         };
-        TenantDbs { target, open: Mutex::new(Default::default()), migrations: Mutex::new(None), most_open, held: 0 }
+        TenantDbs { target, open: Mutex::new(Default::default()), migrations: Mutex::new(None), most_open, held: 0, claimed: Mutex::new(Default::default()) }
     }
 
     fn template(&self) -> Option<&str> {
@@ -4256,7 +4260,9 @@ pub(crate) fn claim_tenant(it: &mut Interp, name: &str, line: u32) -> Result<boo
     // In `quillo test`, a tenant's database is in memory, as every database is there: no file is
     // made for it (`.git/hooks/pre-commit` was, by `db.open((t) => ".git/hooks/" + t)`)
     // (FEEDBACK107.md, Q-1581, found in the second review; branch feedback107-109).
-    } else if target == ":memory:" || it.test_mode {
+    } else if it.test_mode {
+        Ok(dbs.claimed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_string()))
+    } else if target == ":memory:" {
         Ok(true)
     } else {
         let full = if Path::new(&target).is_absolute() { Path::new(&target).to_path_buf() } else { it.base_dir.join(&target) };
@@ -5426,7 +5432,7 @@ fn migration_judge(code: (Option<Arc<str>>, Arc<Path>), d: crate::sql::Dialect, 
         // quoted in the syntax error (FEEDBACK107.md, Q-1581, found in the second review; branch
         // feedback107-109).
         if crate::testing::RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(why) = crate::builtins::test_refused_path(listed).or_else(|| crate::builtins::test_refused_path(real)) {
+            if let Some(why) = crate::builtins::test_refused_path(&code.1, listed).or_else(|| crate::builtins::test_refused_path(&code.1, real)) {
                 return Err(format!("{}{}: will not run it: {}", folder, listed.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()), why));
             }
         }

@@ -3580,14 +3580,19 @@ pub(crate) fn test_refused(it: &Interp, full: &Path) -> Option<&'static str> {
     if !it.test_mode {
         return None;
     }
-    test_refused_path(full)
+    test_refused_path(&it.base_dir, full)
 }
 
 /// `test_refused` of `full`, in a test (the caller knows it is one): a migration's file too
-/// (`db::migration_judge`).
-pub(crate) fn test_refused_path(full: &Path) -> Option<&'static str> {
+/// (`db::migration_judge`). Judged by its names inside the program's folder `base`, as given and
+/// as it resolves (a link into `.git` or to `.env`): a program that is itself in a folder named
+/// `.git` or `.quillo` (`~/x/.git/wip/app`) had every read refused (found in the third review).
+/// A path outside the folder is judged whole.
+pub(crate) fn test_refused_path(base: &Path, full: &Path) -> Option<&'static str> {
     let names = |p: &Path| p.components().filter_map(|c| if let Component::Normal(n) = c { Some(fold_name(&n.to_string_lossy())) } else { None }).collect::<Vec<_>>();
-    let (given, real) = (names(full), names(&real_as_made(full)));
+    let real_base = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    let inside = |p: &Path| p.strip_prefix(base).or_else(|_| p.strip_prefix(&real_base)).map_or_else(|_| p.to_path_buf(), Path::to_path_buf);
+    let (given, real) = (names(&inside(full)), names(&inside(&real_as_made(full))));
     let any = |f: &dyn Fn(&str) -> bool| given.iter().chain(&real).any(|n| f(n));
     if any(&|n| n == ".git") {
         return Some("it is in a repository's .git folder, which `quillo test` never reads or writes");
