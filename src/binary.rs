@@ -1810,8 +1810,8 @@ fn check_output_path(
             ));
         }
     }
-    // Only an earlier build (or a quillo) is replaced: an executable that holds the payload's
-    // magic (Q-1590, review).
+    // Only an earlier `--binary` build is replaced: an executable that holds a payload's magic.
+    // A plain quillo does not, and is refused like any other file (Q-1590, review).
     let earlier = fs::read(out).is_ok_and(|b| {
         (is_macho_bytes(&b) || is_elf_bytes(&b) || is_pe_bytes(&b)) && b.windows(MAGIC.len()).any(|w| w == MAGIC)
     });
@@ -2296,6 +2296,59 @@ fn ensure_unpacked(data_dir: &Path, meta: &PayloadMeta, compressed: &[u8]) -> Re
     Ok(())
 }
 
+/// The `quillo run` options a binary takes at start, with or without `=value`: where and how it
+/// listens, its limits and its log. Anything else (`--with`, which runs a command; `--env-file`,
+/// `--policy`, `--allow-path`, `--join`, `--register`, `--program-root`, `--as-service`, ...) is
+/// set when the binary is built, so that one allowed to run it (a sudoers rule for /opt/app)
+/// cannot widen what it does. After `--`, all is the program's (FEEDBACK107.md, Q-1595, second
+/// review; branch feedback107-109).
+const FORWARDED_VALUE_OPTIONS: &[&str] = &[
+    "--port", "--host", "--listen", "--workers", "--max-body", "--max-compute", "--max-memory",
+    "--max-connections", "--connections-per-client", "--live-per-client", "--max-tool-calls",
+    "--log", "--drain", "--trust-proxy", "--allowed-hosts",
+];
+const FORWARDED_FLAGS: &[&str] = &["--metrics", "--no-wt", "--http3", "--no-http3", "--no-prefetch", "--no-view-cache"];
+
+fn forwarded_options(args: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            out.push(a);
+            out.extend(it);
+            break;
+        }
+        let name = a.split_once('=').map_or(a.as_str(), |(n, _)| n).to_string();
+        let name = name.as_str();
+        if FORWARDED_FLAGS.contains(&name) && !a.contains('=') {
+            out.push(a);
+        } else if FORWARDED_VALUE_OPTIONS.contains(&name) {
+            let has_value = a.contains('=');
+            out.push(a);
+            if !has_value {
+                match it.next() {
+                    Some(v) => out.push(v),
+                    None => return Err(format!("`{}` needs a value", name)),
+                }
+            }
+        } else if a.starts_with('-') {
+            return Err(format!(
+                "this binary does not take `{}` at start: it takes --data and {}, {}; other options of `quillo run` are given when it is built (`quillo build --binary {} ...`)",
+                name,
+                FORWARDED_VALUE_OPTIONS.join(", "),
+                FORWARDED_FLAGS.join(", "),
+                name
+            ));
+        } else {
+            return Err(format!(
+                "this binary does not take `{}` at start: the program's own arguments go after `--`, as `-- {}`",
+                a, a
+            ));
+        }
+    }
+    Ok(out)
+}
+
 fn split_data_arg(args: &[String]) -> Result<(Option<PathBuf>, Vec<String>), String> {
     let mut data_dir: Option<PathBuf> = None;
     let mut forwarded = Vec::with_capacity(args.len());
@@ -2358,11 +2411,16 @@ pub fn maybe_run_embedded(args: &mut Vec<String>) -> Result<Option<i32>, String>
         .map_err(|e| format!("cannot locate running executable: {}", e))?;
     let exe_dir = exe.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
     let (cli_data, runtime_args) = split_data_arg(args.get(1..).unwrap_or(&[]))?;
+    let runtime_args = forwarded_options(runtime_args)?;
 
+    // A relative `--data` given at build time is found from the working folder, as it always
+    // was: a service's folder is where it is started, a `current -> releases/<id>` link or a
+    // read-only binary folder changes nothing, and one binary can serve several folders (the
+    // coordinator's decision on FEEDBACK107.md, Q-1589, second review; branch feedback107-109).
     let data_dir = if let Some(d) = cli_data {
         d
     } else if let Some(ref baked) = meta.default_data {
-        baked_data_dir(&exe_dir, Path::new(baked))?
+        PathBuf::from(baked)
     } else {
         let stem = exe
             .file_stem()
@@ -2509,58 +2567,4 @@ fn child_marker_ok(meta: &PayloadMeta, marker: &str, args: &[String]) -> Result<
         return Err(refused());
     }
     Ok(data_dir)
-}
-
-/// A relative `--data` given at build time is found beside the binary, as the default
-/// `<name>.data` is, not in whatever folder the service was started from. A deployment that
-/// already unpacked into the old place (the working folder) keeps it, and is told how to move;
-/// when both places hold an unpack, the binary stops and names both rather than pick one
-/// silently (FEEDBACK107.md, Q-1589, and its review; branch feedback107-109).
-fn baked_data_dir(exe_dir: &Path, baked: &Path) -> Result<PathBuf, String> {
-    if baked.is_absolute() {
-        return Ok(baked.to_path_buf());
-    }
-    // The binary's folder as it was started, without resolving a symlink (a `current` link
-    // into releases/<id>/ stays `current`) or adding Windows' `\\?\` form.
-    let beside = lexical(&exe_dir.join(baked));
-    let Ok(from_cwd) = std::path::absolute(baked).map(|p| lexical(&p)) else {
-        return Ok(beside);
-    };
-    if from_cwd == beside {
-        return Ok(beside);
-    }
-    match (beside.join(MARKER_SHA).is_file(), from_cwd.join(MARKER_SHA).is_file()) {
-        (true, true) => Err(format!(
-            "two data folders hold this program: `{}` beside the binary and `{}` in the working folder, where earlier builds unpacked; start with `--data` naming the one to use, and move or remove the other",
-            beside.display(),
-            from_cwd.display()
-        )),
-        (false, true) => {
-            eprintln!(
-                "quillo: using the data folder `{}`, found from the working folder as earlier builds did; a relative `--data` is now found beside the binary (`{}`): move the folder there, or start with `--data {}`",
-                from_cwd.display(),
-                beside.display(),
-                from_cwd.display()
-            );
-            Ok(from_cwd)
-        }
-        _ => Ok(beside),
-    }
-}
-
-/// `p` with its `.` and `..` parts taken away by their text, no symlink resolved.
-fn lexical(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }

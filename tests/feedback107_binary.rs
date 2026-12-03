@@ -530,73 +530,98 @@ mod q1589_data_folder {
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// A relative `--data` given at build time is found from the working folder, as af1a85c
+    /// found it (the coordinator's decision, second review): an upgrade keeps the data of the
+    /// folder it was started from, and nothing is made beside the binary.
     #[test]
-    fn q1589_baked_relative_data_is_beside_the_binary() {
+    fn q1589_baked_relative_data_upgrade_keeps_the_working_folder() {
         let _g = Gone;
-        let dir = setup("baked", &[("main.qwe", "print(\"ran\")\n")]);
-        let (bin, _) = build(&dir, "app", &["--data", "appdata"]);
-        let elsewhere = tmp("f107b-baked-cwd");
-        let r = run(Command::new(&bin).current_dir(&elsewhere));
-        assert_eq!(so(&r).trim(), "ran", "{}", se(&r));
-        assert!(dir.join("appdata/.quillo-binary-sha256").is_file(), "unpacked beside the binary");
-        assert!(!elsewhere.join("appdata").exists(), "not in the working folder");
-    }
-
-    #[test]
-    fn q1589_existing_deployment_in_working_folder_is_kept_and_told() {
-        let _g = Gone;
-        let dir = setup("baked-old", &[("main.qwe", "print(\"ran\")\n")]);
-        let (bin, _) = build(&dir, "app", &["--data", "appdata"]);
-        let cwd = tmp("f107b-baked-old-cwd");
-        // As an earlier build left it: unpacked in the working folder.
-        let old = cwd.join("appdata");
-        let r = run(Command::new(&bin).args(["--data", old.to_str().unwrap()]).current_dir(&cwd));
-        assert_eq!(so(&r).trim(), "ran", "{}", se(&r));
-        let r = run(Command::new(&bin).current_dir(&cwd));
-        assert_eq!(so(&r).trim(), "ran", "{}", se(&r));
-        assert!(
-            se(&r).contains("found from the working folder as earlier builds did; a relative `--data` is now found beside the binary"),
-            "{}",
-            se(&r)
-        );
-        assert!(!dir.join("appdata").exists(), "the old place is kept, not a new empty one");
-    }
-
-    /// Both places hold an unpack (an earlier build's in the working folder, a later run's
-    /// beside the binary): stop and name both, never switch silently (review).
-    #[test]
-    fn q1589_two_unpacks_are_named_not_switched() {
-        let _g = Gone;
-        let dir = setup("baked-two", &[("main.qwe", "print(\"ran\")\n")]);
-        let (bin, _) = build(&dir, "app", &["--data", "appdata"]);
-        let cwd = tmp("f107b-baked-two-cwd");
-        let r = run(Command::new(&bin).args(["--data", cwd.join("appdata").to_str().unwrap()]).current_dir(&cwd));
-        assert_eq!(so(&r).trim(), "ran", "{}", se(&r));
-        let r = run(Command::new(&bin).current_dir(&dir));
-        assert_eq!(so(&r).trim(), "ran", "{}", se(&r));
-        let r = run(Command::new(&bin).current_dir(&cwd));
-        assert!(!r.status.success());
-        assert!(se(&r).contains("two data folders hold this program: `"), "{}", se(&r));
-        assert!(se(&r).contains("start with `--data` naming the one to use"), "{}", se(&r));
-    }
-
-    /// A deployment through a `current` link: a baked `--data ../shared` is found from the link's
-    /// folder as written, not from the release folder it points to (review). macOS gives the
-    /// path the binary was started by; Linux's /proc/self/exe has the link resolved already.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn q1589_current_link_is_not_resolved() {
-        let _g = Gone;
-        let dir = setup("link", &[("main.qwe", "print(\"ran\")\n")]);
-        let root = tmp("f107b-link-root");
-        fs::create_dir_all(root.join("releases/r1")).unwrap();
-        let b = quillo(&dir, &["build", "main.qwe", "--binary", "--data", "../shared", "-o", root.join("releases/r1/app").to_str().unwrap()]);
+        let dir = setup("baked", &[("main.qwe", "print(read_file(\"data/seed.txt\"))\n"), ("data/seed.txt", "seed-v1")]);
+        let c = quillo(&dir, &["confirm", "main.qwe", "--yes"]);
+        assert!(c.status.success(), "{}", se(&c));
+        let bindir = tmp("f107b-baked-bin");
+        let bin = bindir.join("app");
+        let b = quillo(&dir, &["build", "main.qwe", "--binary", "--data", "appdata", "-o", bin.to_str().unwrap()]);
         assert!(b.status.success(), "{}", se(&b));
-        std::os::unix::fs::symlink(root.join("releases/r1"), root.join("current")).unwrap();
-        let r = run(Command::new(root.join("current/app")).current_dir(&root));
+        let wd = tmp("f107b-baked-wd");
+        let r = run(Command::new(&bin).current_dir(&wd));
+        assert_eq!(so(&r).trim(), "seed-v1", "{}", se(&r));
+        fs::write(wd.join("appdata/data/seed.txt"), "user-data").unwrap();
+        // The upgrade.
+        let b = quillo(&dir, &["build", "main.qwe", "--binary", "--data", "appdata", "-o", bin.to_str().unwrap()]);
+        assert!(b.status.success(), "{}", se(&b));
+        let r = run(Command::new(&bin).current_dir(&wd));
+        assert_eq!(so(&r).trim(), "user-data", "{}", se(&r));
+        assert!(se(&r).is_empty(), "nothing to say: {}", se(&r));
+        assert!(!bindir.join("appdata").exists(), "nothing made beside the binary");
+    }
+
+    /// A `current -> releases/<id>` layout: each release keeps the service's one folder.
+    #[cfg(unix)]
+    #[test]
+    fn q1589_current_link_layout_keeps_one_data_folder() {
+        let _g = Gone;
+        let dir = setup("link", &[("main.qwe", "print(read_file(\"data/n.txt\"))\n"), ("data/n.txt", "first")]);
+        let c = quillo(&dir, &["confirm", "main.qwe", "--yes"]);
+        assert!(c.status.success(), "{}", se(&c));
+        let root = tmp("f107b-link-root");
+        let srv = root.join("srv");
+        fs::create_dir_all(&srv).unwrap();
+        for rel in ["r1", "r2"] {
+            fs::create_dir_all(root.join("releases").join(rel)).unwrap();
+            let out = root.join("releases").join(rel).join("app");
+            let b = quillo(&dir, &["build", "main.qwe", "--binary", "--data", "appdata", "-o", out.to_str().unwrap()]);
+            assert!(b.status.success(), "{}", se(&b));
+            let _ = fs::remove_file(root.join("current"));
+            std::os::unix::fs::symlink(root.join("releases").join(rel), root.join("current")).unwrap();
+            let r = run(Command::new(root.join("current/app")).current_dir(&srv));
+            // r2 ships "second" as its seed: the service's own "kept" must win.
+            assert_eq!(so(&r).trim(), if rel == "r1" { "first" } else { "kept" }, "{}: {}", rel, se(&r));
+            assert!(se(&r).is_empty(), "{}: {}", rel, se(&r));
+            if rel == "r1" {
+                fs::write(srv.join("appdata/data/n.txt"), "kept").unwrap();
+                fs::write(dir.join("data/n.txt"), "second").unwrap();
+            }
+        }
+        assert!(!root.join("releases/r1/appdata").exists() && !root.join("releases/r2/appdata").exists());
+    }
+
+    /// A binary in a folder it cannot write, started from its service's folder, starts.
+    #[cfg(unix)]
+    #[test]
+    fn q1589_read_only_binary_folder_starts() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = Gone;
+        let dir = setup("robin", &[("main.qwe", "print(\"ran\")\n")]);
+        let bindir = tmp("f107b-robin-bin");
+        let bin = bindir.join("app");
+        let b = quillo(&dir, &["build", "main.qwe", "--binary", "--data", "appdata", "-o", bin.to_str().unwrap()]);
+        assert!(b.status.success(), "{}", se(&b));
+        fs::set_permissions(&bindir, fs::Permissions::from_mode(0o555)).unwrap();
+        let wd = tmp("f107b-robin-wd");
+        let r = run(Command::new(&bin).current_dir(&wd));
+        fs::set_permissions(&bindir, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(so(&r).trim(), "ran", "{}", se(&r));
-        assert!(root.join("shared/.quillo-binary-sha256").is_file(), "beside `current`, as written");
-        assert!(!root.join("releases/shared").exists());
+        assert!(wd.join("appdata/.quillo-binary-sha256").is_file());
+    }
+
+    /// A health check run from the binary's own folder makes a folder there, and the service
+    /// started from its folder goes on as before.
+    #[test]
+    fn q1589_a_run_from_the_binary_folder_leaves_the_service_alone() {
+        let _g = Gone;
+        let dir = setup("health", &[("main.qwe", "print(\"ran\")\n")]);
+        let bindir = tmp("f107b-health-bin");
+        let bin = bindir.join("app");
+        let b = quillo(&dir, &["build", "main.qwe", "--binary", "--data", "appdata", "-o", bin.to_str().unwrap()]);
+        assert!(b.status.success(), "{}", se(&b));
+        let wd = tmp("f107b-health-wd");
+        for cwd in [&wd, &bindir, &wd] {
+            let r = run(Command::new(&bin).current_dir(cwd));
+            assert_eq!(so(&r).trim(), "ran", "{}: {}", cwd.display(), se(&r));
+            assert!(se(&r).is_empty(), "{}", se(&r));
+        }
+        assert!(wd.join("appdata").is_dir() && bindir.join("appdata").is_dir());
     }
 
     #[test]
@@ -989,6 +1014,67 @@ mod q1595_forged_folder {
         assert_eq!(so(&r).trim(), "main", "{}", se(&r));
         assert!(!old.exists(), "an hour-old token is removed");
         assert!(fresh.exists(), "a token being used now is not");
+    }
+}
+
+mod q1595_start_options {
+    use super::*;
+
+    /// Only the options of where and how it listens, its limits and its log are taken at start;
+    /// `--with` ran a shell command, and `--env-file`, `--policy` and the rest widened what a
+    /// binary someone may only run does (second review).
+    #[test]
+    fn q1595_start_options_are_an_allowlist() {
+        let _g = Gone;
+        let dir = setup("opts", &[("main.qwe", "print(\"args=\" + str(args()))\n")]);
+        let (bin, _) = build(&dir, "app", &[]);
+        let (run_dir, iso) = isolate(&bin, "opts");
+        let pwned = run_dir.join("pwned");
+        let with = format!("touch {}", pwned.display());
+        for args in [
+            vec!["--with", with.as_str()],
+            vec!["--env-file", "x.env"],
+            vec!["--policy", "p.policy"],
+            vec!["--allow-path", "/"],
+            vec!["--program-root", "/"],
+            vec!["--as-service"],
+            vec!["--register", "http://127.0.0.1:1"],
+            vec!["--join", "http://127.0.0.1:1"],
+            vec!["--watch"],
+            vec!["--policy=p.policy"],
+        ] {
+            let r = run(Command::new(&iso).args(&args).current_dir(&run_dir));
+            assert!(!r.status.success(), "{:?}", args);
+            let name = args[0].split('=').next().unwrap();
+            assert!(
+                se(&r).contains(&format!("quillo: this binary does not take `{}` at start: it takes --data and --port, --host,", name)),
+                "{:?}: {}",
+                args,
+                se(&r)
+            );
+            assert!(!so(&r).contains("args="), "{:?}", args);
+        }
+        assert!(!pwned.exists(), "--with must not run");
+        let r = run(Command::new(&iso).args(["run", "evil.qwe"]).current_dir(&run_dir));
+        assert!(se(&r).contains("this binary does not take `run` at start: the program's own arguments go after `--`, as `-- run`"), "{}", se(&r));
+        // What it takes: listening, limits and log options, and the program's own after `--`,
+        // `--with` among them.
+        let r = run(Command::new(&iso)
+            .args(["--log", "off", "--max-memory=64MB", "--drain", "1s", "--workers", "2", "--", "a", "--with", "b"])
+            .current_dir(&run_dir));
+        assert_eq!(so(&r).trim(), "args=[\"a\", \"--with\", \"b\"]", "{}", se(&r));
+        let r = run(Command::new(&iso).args(["--port"]).current_dir(&run_dir));
+        assert!(se(&r).contains("quillo: `--port` needs a value"), "{}", se(&r));
+    }
+
+    /// Options given at build time still apply: they are the payload's, not the caller's.
+    #[test]
+    fn q1595_baked_options_still_apply() {
+        let _g = Gone;
+        let dir = setup("baked-opts", &[("main.qwe", "print(\"ran\")\n")]);
+        let (bin, _) = build(&dir, "app", &["--max-memory", "64MB", "--log", "off"]);
+        let r = run(Command::new(&bin).args(["--drain", "1s"]).current_dir(&dir));
+        assert_eq!(so(&r).trim(), "ran", "{}", se(&r));
     }
 }
 
