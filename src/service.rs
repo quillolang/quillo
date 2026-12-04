@@ -3952,7 +3952,36 @@ pub fn tools_unsigned(name: &str, how: &str) -> String {
 /// the name stands for the service's functions; the service is loaded here
 /// (once per process) unless it runs elsewhere; under its prefix, its
 /// routes are served (here, or passed on to it).
+/// Why a service's file is an address, `service risk = "http://127.0.0.1:47997"`: the string names
+/// its file, and the address is given apart; `check` and `run` say the same (FEEDBACK108.md,
+/// Q-1674; branch feedback107-109). Its `user:password@` is never said.
+pub fn file_is_address(name: &str, file: &str) -> Option<String> {
+    let lower = file.trim_start().to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    let url = crate::fetch::url_shown(file.trim());
+    Some(format!(
+        "`service {}` names its file, not its address: write `service {} = \"{}.qwe\"`, and give the address with `--service-url {}={}` (or {})",
+        name, name, name, name, url, env_name(name)
+    ))
+}
+
+/// What `run` says of a service whose file is not here and whose address is not given (Q-1674):
+/// where to put it, or how to say where it runs. `file` is where it was looked for; `beside`, the
+/// file that names it, where that is the same folder.
+pub fn file_missing(name: &str, file: &str, beside: Option<&str>) -> String {
+    let put = match beside {
+        Some(b) => format!("put it beside {}", b),
+        None => "put it there".to_string(),
+    };
+    format!("service {}: {} is not here: {}, or say where it runs with --service-url {}=http://host:port", name, file, put, name)
+}
+
 pub fn declare(it: &mut Interp, name: &str, prefix: Option<&str>, file: &str, options: Option<&Value>, line: u32) -> R {
+    if let Some(why) = file_is_address(name, file) {
+        return fail(line, why);
+    }
     if !it.declared_services.iter().any(|n| n == name) {
         Arc::make_mut(&mut it.declared_services).push(name.to_string());
     }
@@ -3984,6 +4013,15 @@ pub fn declare(it: &mut Interp, name: &str, prefix: Option<&str>, file: &str, op
                 })
             })?;
             (d, Some(c))
+        }
+        // Not here, and no address given: where to put it (FEEDBACK108.md, Q-1674; branch
+        // feedback107-109).
+        Err(_) if !full.exists() => {
+            // Where it was looked for, as it was said before: from a main file that is a link, the
+            // real file's folder (`../real/billing.qwe`).
+            let shown = full.strip_prefix(".").unwrap_or(&full).display().to_string();
+            let beside = it.cur_file.as_deref().and_then(|f| Path::new(f).file_name()).map(|n| n.to_string_lossy().into_owned()).filter(|_| shown == file.trim_start_matches("./"));
+            return Err(fail_at(file_missing(name, &shown, beside.as_deref())));
         }
         Err(e) => return Err(fail_at(e)),
     };

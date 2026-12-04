@@ -389,7 +389,7 @@ fn the_limit_needs_a_length_of_time() {
     for bad in ["soon", "0s", "5", "5h", "s"] {
         let o = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", f.to_str().unwrap(), "--max-compute", bad]).current_dir(&d).output().unwrap();
         assert_eq!(o.status.code(), Some(2), "{}", bad);
-        assert!(String::from_utf8_lossy(&o.stderr).contains("--max-compute needs a length of time"), "{}", bad);
+        assert!(String::from_utf8_lossy(&o.stderr).contains(&format!("--max-compute is a length of time such as 500ms, 2s or 1m, got {:?}", bad)), "{}", bad);
     }
     for good in ["250ms", "2s", "1m"] {
         let (mut c, port, _) = started("limit-good", &["--max-compute", good]);

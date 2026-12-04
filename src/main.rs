@@ -1421,6 +1421,8 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
     let mut tls: (Option<PathBuf>, Option<PathBuf>) = (None, None);
     // `--client-cert-header`, `--client-cert-subject`, and whether either identity header is named.
     let (mut cert_header, mut cert_subject, mut identity_named): (Option<String>, bool, bool) = (None, false, false);
+    // The first `--trust-proxy` and whether `--user-header` was given, for one given twice (Q-1683).
+    let (mut trust_given, mut user_header_given): (Option<String>, bool) = (None, false);
     let mut i = 0;
     while i < flags.len() {
         let value = flags.get(i + 1);
@@ -1474,7 +1476,7 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
                     o.service_urls.push((name.to_string(), url.to_string()))
                 }
                 _ => {
-                    eprintln!("quillo: --service-url is name=http://host:port (billing=http://10.0.0.5:8081)");
+                    eprintln!("quillo: --service-url is name=http://host:port (billing=http://10.0.0.5:8081), {}", got_said(v));
                     return Err(2);
                 }
             },
@@ -1485,19 +1487,19 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             ("--scale", Some(v)) => match v.split_once('=').map(|(n, c)| (n, c.parse::<usize>())) {
                 Some((name, Ok(n))) if !name.is_empty() && (1..=64).contains(&n) => o.scale.push((name.to_string(), n)),
                 _ => {
-                    eprintln!("quillo: --scale is a service and how many copies of it, 1 to 64: --scale risk=3");
+                    eprintln!("quillo: --scale is a service and how many copies of it, 1 to 64: --scale risk=3, {}", got_said(v));
                     return Err(2);
                 }
             },
             ("--join", Some(v)) if v.starts_with("http://") || v.starts_with("https://") => o.join = Some(v.trim_end_matches('/').to_string()),
-            ("--join", Some(_)) => {
-                eprintln!("quillo: --join is the address of the app to join: --join http://app:8080");
+            ("--join", Some(v)) => {
+                eprintln!("quillo: --join is the address of the app to join: --join http://app:8080, {}", got_said(v));
                 return Err(2);
             }
             ("--base", Some(v)) => {
                 let b = v.trim_end_matches('/');
                 if !b.starts_with('/') || b.contains("//") || b.contains('?') {
-                    eprintln!("quillo: --base is a path such as /shop");
+                    eprintln!("quillo: --base is a path such as /shop, {}", got_said(v));
                     return Err(2);
                 }
                 o.base = Some(b.to_string());
@@ -1515,14 +1517,14 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
                     quillo::wt::PORT.store(n, std::sync::atomic::Ordering::Relaxed);
                 }
                 _ => {
-                    eprintln!("quillo: --wt-port needs a port number");
+                    eprintln!("quillo: --wt-port is a port number from 1 to 65535, {}", got_said(v));
                     return Err(2);
                 }
             },
             ("--h3-port", Some(v)) => match v.parse::<u16>() {
                 Ok(p) => o.h3_port = Some(p),
                 Err(_) => {
-                    eprintln!("quillo: --h3-port needs a port number");
+                    eprintln!("quillo: --h3-port is a port number from 0 to 65535, {}", got_said(v));
                     return Err(2);
                 }
             },
@@ -1591,7 +1593,7 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
                     "json" => quillo::metrics::JSON,
                     "off" => quillo::metrics::OFF,
                     _ => {
-                        eprintln!("quillo: --log is text, json or off");
+                        eprintln!("quillo: --log is text, json or off, {}", got_said(v));
                         return Err(2);
                     }
                 };
@@ -1651,7 +1653,7 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             ("--max-compute", Some(v)) => match compute_limit(v) {
                 Some(ms) => quillo::httpd::limit_compute(ms),
                 None => {
-                    eprintln!("quillo: --max-compute needs a length of time: 500ms, 2s or 1m");
+                    eprintln!("quillo: --max-compute is a length of time such as 500ms, 2s or 1m, {}", got_said(v));
                     return Err(2);
                 }
             },
@@ -1670,7 +1672,7 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             ("--drain", Some(v)) => match compute_limit(v) {
                 Some(ms) => quillo::httpd::limit_drain(ms),
                 None => {
-                    eprintln!("quillo: --drain needs a length of time: 500ms, 30s or 2m");
+                    eprintln!("quillo: --drain is a length of time such as 500ms, 30s or 2m, {}", got_said(v));
                     return Err(2);
                 }
             },
@@ -1684,22 +1686,31 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             ("--allow-join", Some(v)) => {
                 let names: Vec<String> = v.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
                 if names.is_empty() {
-                    eprintln!("quillo: --allow-join names the services whose copies may join: --allow-join billing,risk");
+                    eprintln!("quillo: --allow-join names the services whose copies may join: --allow-join billing,risk, {}", got_said(v));
                     return Err(2);
                 }
                 quillo::service::set_join_policy(Some(names));
             }
             ("--join-as", Some(v)) if v.starts_with("http://") || v.starts_with("https://") => quillo::service::join_as(v),
-            ("--join-as", Some(_)) => {
-                eprintln!("quillo: --join-as is the address this copy is called at: --join-as https://billing-3.internal:8443");
+            ("--join-as", Some(v)) => {
+                eprintln!("quillo: --join-as is the address this copy is called at: --join-as https://billing-3.internal:8443, {}", got_said(v));
                 return Err(2);
             }
             // Once, as before; held to the policy's `[run] trust_proxy` before it is believed
             // (FEEDBACK82.md, Q-1280; branch feedback82-85).
-            ("--trust-proxy", Some(v)) => match quillo::policy::nets(v) {
-                Some(nets) if o.trust_proxy.is_none() => o.trust_proxy = Some(nets),
-                _ => {
-                    eprintln!("quillo: --trust-proxy needs addresses or networks, as 127.0.0.1 or 10.0.0.0/8,192.168.0.0/16");
+            // Given twice, it says so, with the two joined, rather than that good addresses were
+            // none (FEEDBACK108.md, Q-1683; branch feedback107-109).
+            ("--trust-proxy", Some(v)) => match (quillo::policy::nets(v), &trust_given) {
+                (Some(nets), None) => {
+                    o.trust_proxy = Some(nets);
+                    trust_given = Some(v.clone());
+                }
+                (Some(_), Some(first)) => {
+                    eprintln!("quillo: --trust-proxy is given twice: give it once, with the addresses joined by commas: --trust-proxy {},{}", first, v);
+                    return Err(2);
+                }
+                (None, _) => {
+                    eprintln!("quillo: --trust-proxy is addresses or networks, as 127.0.0.1 or 10.0.0.0/8,192.168.0.0/16, {}", got_said(v));
                     return Err(2);
                 }
             },
@@ -1710,16 +1721,21 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             // coverage, Q-1128; branch feedback75).
             ("--client-cert-header", Some(v)) => {
                 if cert_header.is_some() {
-                    eprintln!("quillo: --client-cert-header needs a header's name, as x-forwarded-client-cert, once");
+                    eprintln!("quillo: --client-cert-header is given twice: give it once");
                     return Err(2);
                 }
                 cert_header = Some(v.to_string())
             }
             ("--user-header", Some(v)) => {
-                if !quillo::httpd::user_header(v) {
-                    eprintln!("quillo: --user-header needs a header's name, as x-remote-user, once");
+                if user_header_given {
+                    eprintln!("quillo: --user-header is given twice: give it once");
                     return Err(2);
                 }
+                if !quillo::httpd::user_header(v) {
+                    eprintln!("quillo: --user-header is a header's name, as x-remote-user, {}", got_said(v));
+                    return Err(2);
+                }
+                user_header_given = true;
                 identity_named = true;
             }
             ("--client-cert-subject", _) => {
@@ -1732,35 +1748,39 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             ("--max-tool-calls", Some(v)) => match v.parse::<usize>() {
                 Ok(n) if n > 0 => quillo::mcp::MAX_TOOL_CALLS.store(n, std::sync::atomic::Ordering::Relaxed),
                 _ => {
-                    eprintln!("quillo: --max-tool-calls needs a positive number: the tool calls a minute each caller may make at /_quillo/mcp");
+                    eprintln!("quillo: --max-tool-calls is a positive number, the tool calls a minute each caller may make at /_quillo/mcp, {}", got_said(v));
                     return Err(2);
                 }
             },
             ("--live-per-client", Some(v)) => match v.parse::<usize>() {
                 Ok(n) if n > 0 => quillo::server::LIVE_PER_CLIENT.store(n, std::sync::atomic::Ordering::Relaxed),
                 _ => {
-                    eprintln!("quillo: --live-per-client needs a positive number");
+                    eprintln!("quillo: --live-per-client is a positive number, {}", got_said(v));
                     return Err(2);
                 }
             },
             ("--allowed-hosts", Some(v)) => {
                 let names: Vec<String> = v.split(',').map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase()).filter(|h| !h.is_empty()).collect();
-                if names.is_empty() || quillo::server::ALLOWED_HOSTS.set(names).is_err() {
-                    eprintln!("quillo: --allowed-hosts needs host names, as myapp.test or .myapp.test, once");
+                if names.is_empty() {
+                    eprintln!("quillo: --allowed-hosts is host names, as myapp.test or .myapp.test, {}", got_said(v));
+                    return Err(2);
+                }
+                if quillo::server::ALLOWED_HOSTS.set(names).is_err() {
+                    eprintln!("quillo: --allowed-hosts is given twice: give it once, with the names joined by commas");
                     return Err(2);
                 }
             }
             ("--max-connections", Some(v)) => match v.parse::<usize>() {
                 Ok(n) if n > 0 => quillo::httpd::MAX_CONNECTIONS.store(n, std::sync::atomic::Ordering::SeqCst),
                 _ => {
-                    eprintln!("quillo: --max-connections needs a positive number");
+                    eprintln!("quillo: --max-connections is a positive number, {}", got_said(v));
                     return Err(2);
                 }
             },
             ("--connections-per-client", Some(v)) => match v.parse::<usize>() {
                 Ok(n) if n > 0 => quillo::httpd::CONNECTIONS_PER_CLIENT.store(n, std::sync::atomic::Ordering::SeqCst),
                 _ => {
-                    eprintln!("quillo: --connections-per-client needs a positive number");
+                    eprintln!("quillo: --connections-per-client is a positive number, {}", got_said(v));
                     return Err(2);
                 }
             },
@@ -1775,14 +1795,14 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
                     o.instances = n
                 }
                 _ => {
-                    eprintln!("quillo: --instances needs a positive number");
+                    eprintln!("quillo: --instances is a positive number, {}", got_said(v));
                     return Err(2);
                 }
             },
             ("--workers", Some(v)) => match v.parse::<usize>() {
                 Ok(n) if n > 0 => o.workers = n,
                 _ => {
-                    eprintln!("quillo: --workers needs a positive number");
+                    eprintln!("quillo: --workers is a positive number, {}", got_said(v));
                     return Err(2);
                 }
             },
@@ -1795,8 +1815,8 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
                 eprintln!("quillo: `{}` needs a value", other);
                 return Err(2);
             }
-            ("--with", Some(_)) => {
-                eprintln!("quillo: --with needs a command to run");
+            ("--with", Some(v)) => {
+                eprintln!("quillo: --with is a command to run, {}", got_said(v));
                 return Err(2);
             }
             ("--open", Some(_)) => {
@@ -1831,7 +1851,7 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
     match cert_header {
         Some(h) => {
             if !quillo::httpd::client_cert_header(&h, cert_subject) {
-                eprintln!("quillo: --client-cert-header needs a header's name, as x-forwarded-client-cert, once");
+                eprintln!("quillo: --client-cert-header is a header's name, as x-forwarded-client-cert, {}", got_said(&h));
                 return Err(2);
             }
             identity_named = true;
@@ -1869,6 +1889,13 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
         eprintln!("quillo: --http3 and --no-http3 cannot both be set");
         return Err(2);
     }
+    // An option that needs another: said, where it was taken without a word and did nothing
+    // (FEEDBACK108.md, Q-1676; branch feedback107-109).
+    if o.h3_port.is_some() && !(o.https || o.http3) {
+        eprintln!("quillo: --h3-port goes with --http3 or --https: quillo run app.qwe --https --h3-port {}", o.h3_port.unwrap_or(8443));
+        return Err(2);
+    }
+
     if (o.http3 || o.h3_port.is_some()) && cfg!(not(feature = "realtime")) {
         eprintln!("quillo: HTTP/3 is not built into this binary (`realtime` feature is disabled)");
         return Err(2);
@@ -1883,6 +1910,35 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
         quillo::querystats::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(o)
+}
+
+/// TLS files without --https serve WebTransport alone, which is a way to run: said as a warning,
+/// not refused, once the program is loaded and serves, with the files' PEM checked now, as
+/// --https checks them, rather than when WebTransport starts (FEEDBACK108.md, Q-1676; branch
+/// feedback107-109).
+fn warn_tls_alone(o: &RunOptions) {
+    let (Some(c), Some(k), false) = (quillo::wt::TLS_CERT.get(), quillo::wt::TLS_KEY.get(), o.https || o.http3) else { return };
+    if quillo::wt::DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("quillo: warning: --tls-cert and --tls-key are used for nothing here, with --no-wt: add --https to serve pages over TLS");
+        return;
+    }
+    eprintln!("quillo: warning: --tls-cert and --tls-key are used for WebTransport only here: add --https to serve pages over TLS");
+    if let Some(why) = quillo::h2srv::pem_problem("--tls-cert", c).or_else(|| quillo::h2srv::pem_problem("--tls-key", k)) {
+        eprintln!("quillo: warning: {}: WebTransport is off, and pages use a WebSocket", why);
+    }
+}
+
+/// What an option was given, for a message that refuses it: `got "0"`, quoted, cut at 40
+/// characters, and a URL's `user:password@` left out (FEEDBACK108.md, Q-1683; branch
+/// feedback107-109).
+fn got_said(v: &str) -> String {
+    let v = quillo::fetch::url_shown(v);
+    let n = v.chars().count();
+    if n <= 40 {
+        return format!("got {:?}", v);
+    }
+    let q = format!("{:?}", v.chars().take(40).collect::<String>());
+    format!("got {}…\" ({} characters)", &q[..q.len() - 1], n)
 }
 
 /// Whether `before_the_program` judged the layout of the program's folder (`quillo_layout_dir`)
@@ -2315,6 +2371,7 @@ fn run_instances(path: &Path, mut o: RunOptions, addr: &str) -> i32 {
             o.static_check = false;
         }
     }
+    warn_tls_alone(&o);
     let shared: Vec<_> = apps.iter().map(|a| a.shared()).collect();
     quillo::shared::Shared::link(&shared);
     stop_on_signal(None);
@@ -2720,6 +2777,7 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
         Ok(None) => return 0,
         Err(code) => return code,
     };
+    warn_tls_alone(&o);
     let mut member = None;
     if let Some(admin) = o.register {
         let Ok(port) = port.parse::<u16>() else {

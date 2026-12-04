@@ -71,7 +71,9 @@ fn what_a_browser_function_cannot_declare() {
 #[test]
 fn what_cannot_run_in_a_browser() {
     assert_eq!(refused("fn f() = read_file(\"x\")\ncomponent C() = <p>{f()}</p>"), "case.qwe:1: `f` (compiled for the browser): `read_file` is not available in the browser; call it from a `server fn`");
-    assert_eq!(refused("fn f() with db = 1\ncomponent C() = <p>{f()}</p>"), "case.qwe:2: `f` (compiled for the browser): `f` declares `with db`, which the browser cannot do; make it a `server fn`");
+    // At its own line, 1, not the larger of it and the line that calls it (FEEDBACK18.md, Q-101, seen
+    // again in FEEDBACK108.md).
+    assert_eq!(refused("fn f() with db = 1\ncomponent C() = <p>{f()}</p>"), "case.qwe:1: `f` (compiled for the browser): `f` declares `with db`, which the browser cannot do; make it a `server fn`");
     assert_eq!(refused("fn f() = http.nope(\"u\")\ncomponent C() = <p>{f()}</p>"), "case.qwe:1: `f` (compiled for the browser): `http` has no function `nope`");
 }
 

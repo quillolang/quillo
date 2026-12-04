@@ -2722,15 +2722,18 @@ mod quic {
             Some((cert, key)) => {
                 let cert_buf = cert.clone();
                 let key_buf = key.clone();
-                let id = block_on_pg(async move { Identity::load_pemfiles(&cert_buf, &key_buf).await })
-                    .map_err(|e| format!("cannot read the certificate: {}", e))?;
+                // The files named, and what is wrong with them in words (FEEDBACK108.md, Q-1675;
+                // branch feedback107-109).
+                let id = block_on_pg(async move { Identity::load_pemfiles(&cert_buf, &key_buf).await }).map_err(|e| {
+                    crate::h2srv::pem_problem("--tls-cert", cert)
+                        .or_else(|| crate::h2srv::pem_problem("--tls-key", key))
+                        .unwrap_or_else(|| format!("cannot read --tls-cert {} or --tls-key {}: {}", cert.display(), key.display(), e))
+                })?;
                 // A file with no certificate in it reads, and wtransport then panics on it: said
                 // here instead (FEEDBACK31.md, Q-381; branch feedback27-35-fixes).
                 if id.certificate_chain().as_slice().is_empty() {
-                    return Err(format!(
-                        "cannot read the certificate: {} holds none",
-                        cert.display()
-                    ));
+                    // In the words `--https` uses (FEEDBACK108.md, Q-1675; branch feedback107-109).
+                    return Err(crate::h2srv::pem_problem("--tls-cert", cert).unwrap_or_else(|| format!("--tls-cert {} holds no certificate", cert.display())));
                 }
                 (id, false)
             }

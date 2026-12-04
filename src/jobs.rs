@@ -51,6 +51,10 @@ pub struct Job {
     pub name: String,
     pub when: When,
     pub f: Value,
+    /// The call that added it and where, `schedule("5m", clean) (t.qwe:3)`: what its errors are
+    /// logged as, in place of the request that runs it (FEEDBACK108.md, Q-1681; branch
+    /// feedback107-109).
+    pub said: String,
 }
 
 /// What `every(ms, f)` at the top of a program set to run (see the top).
@@ -58,6 +62,18 @@ pub struct Tick {
     pub name: String,
     pub ms: u64,
     pub f: Value,
+    /// `every(300, tick) (t4.qwe:5)`, as a job's `said` (FEEDBACK108.md, Q-1681; branch
+    /// feedback107-109).
+    pub said: String,
+}
+
+/// The call that added a tick or a job, and where, for its errors in the log (Q-1681).
+#[cold]
+fn said_at(it: &Interp, call: String, line: u32) -> String {
+    match crate::interp::place_said(Place::new(it.cur_file.as_ref(), line)) {
+        p if p.is_empty() => format!("{} (line {})", call, line),
+        p => format!("{} ({})", call, p),
+    }
 }
 
 /// `every(ms, f, { name })` at the top of a program, outside any request:
@@ -80,11 +96,12 @@ pub(crate) fn every_at_top(it: &mut Interp, args: &[Value], line: u32) -> R {
     if let Some(why) = name_problem("every", &name) {
         return fail(line, why);
     }
-    let site = Arc::make_mut(&mut it.site);
-    if site.ticks.iter().any(|t| t.name == name) {
+    if it.site.ticks.iter().any(|t| t.name == name) {
         return fail(line, named_twice("every", &name));
     }
-    site.ticks.push(Arc::new(Tick { name, ms, f }));
+    let said = said_at(it, format!("every({}, {})", ms, name), line);
+    let site = Arc::make_mut(&mut it.site);
+    site.ticks.push(Arc::new(Tick { name, ms, f, said }));
     Ok(Value::Nil)
 }
 
@@ -228,11 +245,12 @@ fn schedule(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if let Some(why) = name_problem("schedule", &name) {
         return fail(line, why);
     }
-    let site = Arc::make_mut(&mut it.site);
-    if site.jobs.iter().any(|j| j.name == name) {
+    if it.site.jobs.iter().any(|j| j.name == name) {
         return fail(line, named_twice("schedule", &name));
     }
-    site.jobs.push(Arc::new(Job { name, when, f }));
+    let said = said_at(it, format!("schedule({}, {})", args[0].repr(), name), line);
+    let site = Arc::make_mut(&mut it.site);
+    site.jobs.push(Arc::new(Job { name, when, f, said }));
     Ok(Value::Nil)
 }
 

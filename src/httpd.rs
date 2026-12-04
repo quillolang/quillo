@@ -170,9 +170,44 @@ pub fn over_compute() -> String {
     if crate::testing::stopped() {
         return format!("{}the test's --timeout allows", COMPUTE_STOP);
     }
+    // The limit as it was set, `(300ms)` (FEEDBACK108.md, Q-1685; branch feedback107-109).
+    let limit = time_said(MAX_COMPUTE.load(SeqCst));
     match COMPUTE_FROM.get() {
-        Some(f) => format!("{}the policy {} allows (max_compute)", COMPUTE_STOP, f),
-        None => format!("{}--max-compute allows", COMPUTE_STOP),
+        Some(f) => format!("{}the policy {} allows (max_compute, {})", COMPUTE_STOP, f, limit),
+        None => format!("{}--max-compute allows ({})", COMPUTE_STOP, limit),
+    }
+}
+
+/// Milliseconds as `--max-compute` takes them: `300ms`, `2s`, `1m` (Q-1685).
+pub fn time_said(ms: u64) -> String {
+    match ms {
+        0 => "0ms".to_string(),
+        m if m % 60_000 == 0 => format!("{}m", m / 60_000),
+        m if m % 1000 == 0 => format!("{}s", m / 1000),
+        m => format!("{}ms", m),
+    }
+}
+
+/// Bytes as `--max-memory` and `--max-body` take them: `1MB`, `512KB`, `2GB`, `1000 bytes`
+/// (FEEDBACK108.md, Q-1685; branch feedback107-109).
+pub fn size_said(n: u64) -> String {
+    match n {
+        0 => "0 bytes".to_string(),
+        n if n % (1 << 30) == 0 => format!("{}GB", n >> 30),
+        n if n % (1 << 20) == 0 => format!("{}MB", n >> 20),
+        n if n % (1 << 10) == 0 => format!("{}KB", n >> 10),
+        1 => "1 byte".to_string(),
+        n => format!("{} bytes", n),
+    }
+}
+
+/// Why a body is refused at `--max-body` (`most`): `a body of 5000 bytes, over --max-body, 1KB`
+/// (Q-1685). `size` is what came, or None where only that it passed is known.
+#[cold]
+pub fn body_over(size: Option<usize>, most: usize, how: &str) -> String {
+    match size {
+        Some(n) => format!("a body of {} bytes{}, over --max-body, {}", n, how, size_said(most as u64)),
+        None => format!("a body{} over --max-body, {}", how, size_said(most as u64)),
     }
 }
 
@@ -310,15 +345,16 @@ pub const MEMORY_STOP: &str = "this request's value would be bigger than ";
 pub fn over_memory() -> String {
     let most = memory_limit();
     match MEMORY_FROM.get() {
-        Some(f) => format!("{}the policy {} allows (max_memory, {} bytes)", MEMORY_STOP, f, most),
-        None => format!("{}--max-memory allows ({} bytes)", MEMORY_STOP, most),
+        // As it was set, `(1MB)` (FEEDBACK108.md, Q-1685; branch feedback107-109).
+        Some(f) => format!("{}the policy {} allows (max_memory, {})", MEMORY_STOP, f, size_said(most)),
+        None => format!("{}--max-memory allows ({})", MEMORY_STOP, size_said(most)),
     }
 }
 
 /// `over_memory()` as a page is told it: the policy's file is said in the log only.
 pub fn over_memory_said_to_pages() -> String {
     match MEMORY_FROM.get() {
-        Some(_) => format!("{}the server's policy allows (max_memory, {} bytes)", MEMORY_STOP, memory_limit()),
+        Some(_) => format!("{}the server's policy allows (max_memory, {})", MEMORY_STOP, size_said(memory_limit())),
         None => over_memory(),
     }
 }
@@ -436,7 +472,13 @@ pub fn warning_line(text: &str) {
 }
 
 pub fn error_line_with(text: &str, calls: &[String]) {
-    let what = own_running();
+    error_line_as(own_running(), text, calls);
+}
+
+/// `error_line_with` for what runs for no request, named by `what`: a tick, `every(300, tick)
+/// (t4.qwe:5)`, or a job, whose requests to the server itself are no one's (FEEDBACK108.md,
+/// Q-1681; branch feedback107-109).
+pub fn error_line_as(what: Option<String>, text: &str, calls: &[String]) {
     if crate::metrics::LOG.load(SeqCst) == crate::metrics::JSON {
         // The calls it came through, as a field and not in the text (FEEDBACK21.md, Q-174; branch
         // feedback20-fixes).
@@ -926,7 +968,10 @@ enum Fate {
 /// A complete request, or one that cannot be answered.
 enum Item {
     Request { req: HttpRequest, keep_alive: bool, http10: bool },
-    Bad(u16, &'static str, String),
+    /// Its status, what the client is told, the request's line, and for a body over `--max-body`
+    /// what the log says of it: its size and the limit (FEEDBACK108.md, Q-1685, and its review;
+    /// branch feedback107-109).
+    Bad(u16, &'static str, String, Option<Box<str>>),
 }
 
 thread_local! {
@@ -2266,6 +2311,43 @@ fn request_line(input: &[u8]) -> String {
     }
 }
 
+/// What the client is told of a body over `--max-body`, as before; its size and the limit are the
+/// log's only (`body_over_said`) (FEEDBACK108.md, Q-1685, and its review; branch feedback107-109).
+pub(crate) const BODY_TOO_LARGE: &str = "request body too large";
+pub(crate) const DECOMPRESSED_TOO_LARGE: &str = "request body too large (once decompressed)";
+
+/// What the log says of a body over `--max-body` (`why`, one of the two above), read again from
+/// the request's head in `input` where it was refused: "a body of 5000 bytes, over --max-body,
+/// 1KB", or sent in chunks, or once decompressed. Made only for a refusal, never for a request
+/// taken (Q-1685's review).
+#[cold]
+#[inline(never)]
+fn body_over_said(why: &str, input: &[u8], max_body: usize) -> Option<Box<str>> {
+    if why == DECOMPRESSED_TOO_LARGE {
+        return Some(body_over(None, max_body, " once decompressed").into());
+    }
+    if why != BODY_TOO_LARGE {
+        return None;
+    }
+    let head = &input[..input.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(input.len())];
+    let length = head.split(|&b| b == b'\n').skip(1).find_map(|l| {
+        let l = std::str::from_utf8(l).ok()?;
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+    });
+    Some(match length {
+        Some(n) => body_over(Some(n), max_body, ""),
+        None => body_over(None, max_body, " sent in chunks"),
+    }.into())
+}
+
+/// A body over `--max-body` on HTTP/2 or HTTP/3: logged as HTTP/1.1's is, `POST /up HTTP/2.0 -> 413
+/// (a body over --max-body, 1KB)` (FEEDBACK108.md, Q-1685; branch feedback107-109).
+#[cold]
+pub(crate) fn log_refused_stream(method: &str, url: &str, proto: &str, status: u16, why: &str) {
+    log_refused(&format!("{} {} {}", method, crate::server::log_url(url), proto), status, why);
+}
+
 /// Logs a request refused before it reached the program.
 fn log_refused(line: &str, status: u16, why: &str) {
     // As it came, but for what would reach a terminal; an object where the log is
@@ -2298,9 +2380,10 @@ fn take_one_with(input: &mut Vec<u8>, chunked: &mut Option<Dechunk>, peer: &str,
         }
         Parsed::Bad(status, why) => {
             let line = request_line(input);
+            let detail = if status == 413 { body_over_said(why, input, max_body) } else { None };
             input.clear();
             *chunked = None;
-            Taken::Item(Item::Bad(status, why, line))
+            Taken::Item(Item::Bad(status, why, line, detail))
         }
         Parsed::Done { req, len, keep_alive, http10 } => {
             *chunked = None;
@@ -2373,8 +2456,8 @@ fn answer(app: &Arc<App>, worker: &mut Worker, c: &mut Conn, items: Vec<Item>) -
             return Fate::Keep;
         }
         match item {
-            Item::Bad(status, why, line) => {
-                log_refused(&line, status, why);
+            Item::Bad(status, why, line, detail) => {
+                log_refused(&line, status, detail.as_deref().unwrap_or(why));
                 write_response(&mut c.output, &crate::server::plain_response(status, &format!("{}\n", why)), false, true);
                 c.closing = true;
                 return Fate::Keep;
@@ -3059,14 +3142,14 @@ fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<De
         }
         match dechunk(d, &buf[head..], max_body) {
             Chunked::Need => return Parsed::Need { expects_continue, body: true },
-            Chunked::TooLarge => return Parsed::Bad(413, "request body too large"),
+            Chunked::TooLarge => return Parsed::Bad(413, BODY_TOO_LARGE),
             Chunked::Bad => return Parsed::Bad(400, "bad chunked body"),
             Chunked::Done(body, used) => (body, head + used),
         }
     } else {
         let n = length.unwrap_or(0);
         if n > max_body {
-            return Parsed::Bad(413, "request body too large");
+            return Parsed::Bad(413, BODY_TOO_LARGE);
         }
         if buf.len() < head + n {
             return Parsed::Need { expects_continue, body: true };
@@ -3142,7 +3225,8 @@ pub(crate) fn decode_gzip_body(hs: &mut Vec<(String, String)>, mut body: Vec<u8>
                 let read = flate2::read::MultiGzDecoder::new(&body[..]).take(most as u64 + 1).read_to_end(&mut out);
                 match read {
                     Err(_) => return Err((400, "the body is not gzip, as its content-encoding says")),
-                    Ok(_) if out.len() > max_body => return Err((413, "request body too large (once decompressed)")),
+                    // Over the limit as it was set (FEEDBACK108.md, Q-1685; branch feedback107-109).
+                    Ok(_) if out.len() > max_body => return Err((413, DECOMPRESSED_TOO_LARGE)),
                     Ok(_) if out.len() > most => return Err((413, "request body too large for what was sent (once decompressed, more than 100 times its size)")),
                     Ok(_) => body = out,
                 }

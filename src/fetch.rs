@@ -2024,7 +2024,7 @@ fn pem_words(e: rustls::pki_types::pem::Error) -> String {
 
 /// A URL as a message may show it: without a `user:password@` (FEEDBACK108.md, Q-1647; branch
 /// feedback107-109).
-pub(crate) fn url_shown(url: &str) -> String {
+pub fn url_shown(url: &str) -> String {
     scrub_credentials(url)
 }
 

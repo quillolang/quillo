@@ -473,13 +473,13 @@ route GET /stream ? { n: int } = stream((send) => {
     send(many(n))
     send("end\n")
 })
-route GET /guarded = err("this request's value would be bigger than --max-memory allows (67108864 bytes)") ?? "taken"
-route GET /keyed = json.stringify({ "this request's value would be bigger than --max-memory allows (67108864 bytes)": (x) => x }) ?? "taken"
+route GET /guarded = err("this request's value would be bigger than --max-memory allows (64MB)") ?? "taken"
+route GET /keyed = json.stringify({ "this request's value would be bigger than --max-memory allows (64MB)": (x) => x }) ?? "taken"
 route GET /evil ? { port: int } = http.get("http://127.0.0.1:" + str(port) + "/", {}, { public_only: false }) ?? "taken"
 route GET /ok = "ok"
 "#;
 
-const STOP: &str = "this request's value would be bigger than --max-memory allows (67108864 bytes)";
+const STOP: &str = "this request's value would be bigger than --max-memory allows (64MB)";
 
 /// Each (path, what a server under --max-memory 64MB answers): a value past the limit, refused
 /// before it is made at each place a large value is made, and a smaller one, which is not. The
@@ -678,7 +678,7 @@ fn the_limit_and_one_byte_past_it_at_each_place() {
     assert_eq!(get(port, "/esc?n=174762"), (200, "1048576".into()));
     assert_eq!(get(port, "/esc?n=174763").0, 500);
     let log = std::fs::read_to_string(d.join("edge.log")).unwrap();
-    assert!(log.contains("this request's value would be bigger than --max-memory allows (1048576 bytes)"), "{}", log);
+    assert!(log.contains("this request's value would be bigger than --max-memory allows (1MB)"), "{}", log);
 }
 
 #[test]
@@ -808,7 +808,7 @@ fn files_and_answers_are_compared_before_they_are_read() {
     // An answer is read no further than the limit: 30 MB is past it.
     assert_eq!(get(port, &format!("/fetch?port={}", site)).0, 500);
     let log = std::fs::read_to_string(d.join("mem.log")).unwrap();
-    assert!(log.contains("GET /fetch?port=") && log.matches("this request's value would be bigger than --max-memory allows (16777216 bytes)").count() == 2, "{}", log);
+    assert!(log.contains("GET /fetch?port=") && log.matches("this request's value would be bigger than --max-memory allows (16MB)").count() == 2, "{}", log);
     let _ = std::fs::remove_file(d.join("f2.txt"));
     let _ = std::fs::remove_file(d.join("f80.txt"));
 }
@@ -836,14 +836,14 @@ fn a_policy_sets_max_memory_and_its_message_names_it() {
     assert_eq!(get(port, "/grow?k=22"), (200, "67108864 bytes".into()));
     assert_eq!(get(port, "/grow?k=23").0, 500);
     let log = std::fs::read_to_string(d.join("mem.log")).unwrap();
-    assert!(log.contains("this request's value would be bigger than the policy ") && log.contains("quillo.policy allows (max_memory, 67108864 bytes)"), "{}", log);
+    assert!(log.contains("this request's value would be bigger than the policy ") && log.contains("quillo.policy allows (max_memory, 64MB)"), "{}", log);
     // A larger option is narrowed by it; a smaller one stays.
     let (_g2, port2) = serve(&d, "mem.qwe", &["--max-memory", "1GB"], "mem2.log");
     assert_eq!(get(port2, "/grow?k=23").0, 500);
     let (_g3, port3) = serve(&d, "mem.qwe", &["--max-memory", "16MB"], "mem3.log");
     assert_eq!(get(port3, "/grow?k=20"), (200, "16777216 bytes".into()));
     assert_eq!(get(port3, "/grow?k=21").0, 500);
-    assert!(std::fs::read_to_string(d.join("mem3.log")).unwrap().contains("--max-memory allows (16777216 bytes)"));
+    assert!(std::fs::read_to_string(d.join("mem3.log")).unwrap().contains("--max-memory allows (16MB)"));
     // A policy's nonsense is refused as it is read.
     for (bad, said) in [("\"1KB\"", "`max_memory` is a size of 64KB or more"), ("\"lots\"", "`max_memory` is a size such as \"512MB\""), ("0", "`max_memory` is a size of 64KB or more")] {
         let e = dir("mem-policy-bad", &[("mem.qwe", MEM), ("quillo.policy", &format!("[limits]\nmax_memory = {}\n", bad))]);
@@ -1002,7 +1002,8 @@ const PROBES: &[(&str, &str, &str, &str, &str)] = &[
 #[test]
 fn the_reviews_probes_are_refused_under_their_limit_and_given_above_it() {
     let d = dir("mem-probes", &[]);
-    let stop = |limit: &str| format!("this request's value would be bigger than --max-memory allows ({} bytes)", quillo::policy::size(limit).unwrap());
+    // The limit as it was set (FEEDBACK108.md, Q-1685).
+    let stop = |limit: &str| format!("this request's value would be bigger than --max-memory allows ({})", limit);
     for (name, src, under, over, want) in PROBES {
         let file = format!("{}.qwe", name);
         let (code, out, err) = script(&d, &file, src, &["--max-memory", under]);
@@ -1100,7 +1101,7 @@ fn answers_pages_and_components_are_held_as_they_are_written() {
     assert_eq!(get(port, "/ff").0, 500);
     assert_eq!(get(port, "/ok"), (200, "ok".into()));
     let log = std::fs::read_to_string(d.join("ans.log")).unwrap();
-    assert_eq!(log.matches("this request's value would be bigger than --max-memory allows (1048576 bytes)").count(), 7, "{}", log);
+    assert_eq!(log.matches("this request's value would be bigger than --max-memory allows (1MB)").count(), 7, "{}", log);
     // Unset, every one is made.
     let (_g2, port2) = serve(&d, "ans.qwe", &[], "ans2.log");
     for (path, len) in [("/ans?n=4", 1_200_013), ("/html?n=4", 1_200_045), ("/for?n=4", 1_200_045)] {
@@ -1244,7 +1245,7 @@ fn what_a_page_or_an_answer_writes_is_held_as_it_is_written() {
     let grew = peak.load(std::sync::atomic::Ordering::SeqCst).saturating_sub(before);
     assert!(grew < 120_000, "took {} KB more", grew);
     let log = std::fs::read_to_string(d.join("whole.log")).unwrap();
-    let stop = "this request's value would be bigger than --max-memory allows (8388608 bytes)";
+    let stop = "this request's value would be bigger than --max-memory allows (8MB)";
     assert!(log.matches(stop).count() >= WHOLE_PATHS.len() + 3, "{}", log);
     assert!(log.contains("error while rendering the deferred part of <Later>"), "{}", log);
     // Under it, each is made as before.
@@ -1296,7 +1297,7 @@ fn a_second_render_whose_code_passes_the_limit_ends_its_request() {
     assert_eq!(status, 500, "{}", body);
     assert!(!body.contains(r#"<p id="g1">0</p>"#), "{}", body);
     let log = log_holding(&d.join("again.log"), "GET /grows?n=100000 -> 500");
-    let stop = "again.qwe:4: this request's value would be bigger than --max-memory allows (1048576 bytes)";
+    let stop = "again.qwe:4: this request's value would be bigger than --max-memory allows (1MB)";
     assert_eq!(log.matches(stop).count(), 1, "{}", log);
     assert!(log.contains("GET /grows?n=100000 -> 500"), "{}", log);
     // Under it, the second render is kept, as before: one value above the child and below.

@@ -599,7 +599,7 @@ fn a_style_value_past_max_memory_stops_as_any_value_does() {
         let src = format!("let s = repeat(\"x\", 300000)\nlet l = [s, s, s, s]\nlet one = [s]\nprint(len(str(<p style={{`color: ${{{}}}`}}>e</p>)))\n", value);
         let (code, out, err) = script(&src, &["--max-memory", "1MB"]);
         assert_eq!(code, Some(1), "{}: {}{}", words, out, err);
-        assert!(err.contains("main.qwe:4: this request's value would be bigger than --max-memory allows (1048576 bytes)"), "{}: {}", words, err);
+        assert!(err.contains("main.qwe:4: this request's value would be bigger than --max-memory allows (1MB)"), "{}: {}", words, err);
         assert_eq!(out, "", "{}", words);
         // No limit: written.
         let (code, out, err) = script(&src, &[]);
@@ -874,7 +874,7 @@ fn several_files_in_a_form_field_say_the_first_and_a_patterns_words() {
         (l.len() >= 2).then_some(l)
     });
     assert!(said[0].ends_with("`form.name` is a file (one ✓.txt), not a str; it is in request.files.name (the route ran with its default)"), "{:?}", said);
-    assert!(said[1].ends_with("`form.n` is a file (n.txt), not what its pattern takes; it is in request.files.n (the route ran with its default)"), "{:?}", said);
+    assert!(said[1].ends_with("`form.n` is a file (n.txt), not an int or null; it is in request.files.n (the route ran with its default)"), "{:?}", said);
     assert_eq!(said.len(), 2, "{}", r.log());
 }
 

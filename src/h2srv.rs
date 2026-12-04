@@ -204,14 +204,17 @@ pub fn load_certified_key(cert: Option<&Path>, key: Option<&Path>, dev_self_sign
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     let (chain, private): (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) = match (cert, key) {
         (Some(c), Some(k)) => {
+            // What is wrong with the file in words, never the PEM library's own text, which gave a
+            // marker as a list of bytes (FEEDBACK108.md, Q-1675; branch feedback107-109).
+            let said = |flag: &str, f: &Path, e: &dyn std::fmt::Display| pem_problem(flag, f).unwrap_or_else(|| format!("cannot read {} {}: {}", flag, f.display(), e));
             let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(c)
-                .map_err(|e| format!("cannot read --tls-cert {}: {}", c.display(), e))?
+                .map_err(|e| said("--tls-cert", c, &e))?
                 .collect::<Result<_, _>>()
-                .map_err(|e| format!("cannot read --tls-cert {}: {}", c.display(), e))?;
+                .map_err(|e| said("--tls-cert", c, &e))?;
             if chain.is_empty() {
-                return Err(format!("--tls-cert {} holds no certificate", c.display()));
+                return Err(pem_problem("--tls-cert", c).unwrap_or_else(|| format!("--tls-cert {} holds no certificate", c.display())));
             }
-            let private = PrivateKeyDer::from_pem_file(k).map_err(|e| format!("cannot read --tls-key {}: {}", k.display(), e))?;
+            let private = PrivateKeyDer::from_pem_file(k).map_err(|e| said("--tls-key", k, &e))?;
             (chain, private)
         }
         (None, None) if dev_self_signed => {
@@ -224,8 +227,68 @@ pub fn load_certified_key(cert: Option<&Path>, key: Option<&Path>, dev_self_sign
         _ => return Err("--https needs --tls-cert and --tls-key (or --watch for a local certificate)".into()),
     };
     let provider = rustls::crypto::ring::default_provider();
-    let ck = rustls::sign::CertifiedKey::from_der(chain, private, &provider).map_err(|e| format!("TLS certificate and key failed: {}", e))?;
+    // Both files named (FEEDBACK108.md, Q-1675; branch feedback107-109).
+    let ck = rustls::sign::CertifiedKey::from_der(chain, private, &provider).map_err(|e| match (cert, key, &e) {
+        (Some(c), Some(k), rustls::Error::InconsistentKeys(_)) => format!("--tls-cert {} and --tls-key {} are no pair: the key is not the certificate's", c.display(), k.display()),
+        (Some(c), Some(k), _) => format!("--tls-cert {} and --tls-key {} cannot be used together: {}", c.display(), k.display(), e),
+        _ => format!("TLS certificate and key failed: {}", e),
+    })?;
     Ok(Arc::new(ck))
+}
+
+/// What is wrong with `--tls-cert` or `--tls-key` (`flag`) `f`, in words, read from its PEM
+/// sections: a section cut short (`its -----BEGIN CERTIFICATE----- has no -----END
+/// CERTIFICATE-----`), or none of the kind the option takes and what it holds instead (a
+/// certificate given as the key). None where its sections are whole and of that kind, which
+/// leaves what rustls said (FEEDBACK108.md, Q-1675 and Q-1676; branch feedback107-109).
+#[cold]
+pub fn pem_problem(flag: &str, f: &Path) -> Option<String> {
+    let bytes = match std::fs::read(f) {
+        Ok(b) => b,
+        Err(e) => return Some(format!("cannot read {} {}: {}", flag, f.display(), crate::builtins::io_words(&e))),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut kinds: Vec<String> = Vec::new();
+    let mut rest: &str = &text;
+    while let Some(i) = rest.find("-----BEGIN ") {
+        let after = &rest[i + "-----BEGIN ".len()..];
+        let Some(j) = after.find("-----") else { break };
+        let kind = after[..j].to_string();
+        let end = format!("-----END {}-----", kind);
+        match after[j..].find(&end) {
+            Some(k) => {
+                rest = &after[j + k + end.len()..];
+                kinds.push(kind);
+            }
+            None => return Some(format!("{} {} is cut short: its -----BEGIN {}----- has no {}", flag, f.display(), kind, end)),
+        }
+    }
+    let is_key = |k: &str| k.ends_with("PRIVATE KEY");
+    let holds = || -> String {
+        if kinds.is_empty() {
+            return "it holds no PEM section".to_string();
+        }
+        if kinds.iter().any(|k| k == "CERTIFICATE") {
+            return "it holds a certificate".to_string();
+        }
+        if kinds.iter().any(|k| is_key(k)) {
+            return "it holds a private key".to_string();
+        }
+        format!("it holds a {}", kinds[0].to_ascii_lowercase())
+    };
+    if flag == "--tls-key" {
+        if kinds.iter().any(|k| k == "ENCRYPTED PRIVATE KEY") && !kinds.iter().any(|k| is_key(k) && k != "ENCRYPTED PRIVATE KEY") {
+            return Some(format!("{} {} holds an encrypted private key, which is read without a password only: write it out unencrypted (`openssl pkey -in {} -out key.pem`)", flag, f.display(), f.display()));
+        }
+        if !kinds.iter().any(|k| is_key(k)) {
+            let why = if kinds.iter().any(|k| k == "CERTIFICATE") { "it holds a certificate: was the certificate given twice?".to_string() } else { holds() };
+            return Some(format!("{} {} holds no private key ({})", flag, f.display(), why));
+        }
+    } else if !kinds.iter().any(|k| k == "CERTIFICATE") {
+        let why = if kinds.iter().any(|k| is_key(k)) { "it holds a private key: were the certificate and the key swapped?".to_string() } else { holds() };
+        return Some(format!("{} {} holds no certificate ({})", flag, f.display(), why));
+    }
+    None
 }
 
 /// Builds a `rustls::ServerConfig` for `cert_key` advertising `alpn`, with TLS session
@@ -1053,6 +1116,9 @@ async fn handle_h2_stream(
                 return;
             };
             if body.len().saturating_add(chunk.len()) > max_body {
+                // The limit as it was set, in the log; the client is told as before
+                // (FEEDBACK108.md, Q-1685, and its review; branch feedback107-109).
+                crate::httpd::log_refused_stream(&method, &url, "HTTP/2.0", 413, &crate::httpd::body_over(None, max_body, ""));
                 let _ = send_simple(&mut respond, 413, "request body too large\n");
                 return;
             }
@@ -1078,6 +1144,9 @@ async fn handle_h2_stream(
         match crate::httpd::decode_gzip_body(&mut hs, body, max_body) {
             Ok(b) => b,
             Err((status, msg)) => {
+                if msg == crate::httpd::DECOMPRESSED_TOO_LARGE {
+                    crate::httpd::log_refused_stream(&method, &url, "HTTP/2.0", status, &crate::httpd::body_over(None, max_body, " once decompressed"));
+                }
                 let _ = send_simple(&mut respond, status, &format!("{}\n", msg));
                 return;
             }

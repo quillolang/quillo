@@ -204,6 +204,9 @@ impl Renamer<'_> {
                         Seg::Lit(_) => {}
                     }
                 }
+                for p in r.body_pat.iter_mut().chain(r.guards.iter_mut()) {
+                    self.json_lists(p, 1);
+                }
                 for p in r.query.iter_mut().chain(r.body_pat.iter_mut()).chain(r.guards.iter_mut()) {
                     self.pat(p)?;
                 }
@@ -249,6 +252,23 @@ impl Renamer<'_> {
             self.ty(t);
         }
         self.expr(&mut def.body)
+    }
+
+    /// A field in a request's `json` that is a list of one pattern not a type test binds its key
+    /// as a type test does (FEEDBACK108.md, Q-1677; branch feedback107-109): under a new name, by
+    /// `as`, as `pat` does for a type test. `json`: 1 at a request pattern, 2 inside its `json`.
+    fn json_lists(&self, p: &mut Pattern, json: u8) {
+        let Pattern::Record(fields) = p else { return };
+        for f in fields.iter_mut() {
+            let j = if json == 2 || f.path[0] == "json" { 2 } else { continue };
+            if f.pat.is_json_item_list() {
+                if let Some(to) = f.path.last().and_then(|k| self.map.get(k)) {
+                    f.pat = Pattern::As(Box::new(std::mem::replace(&mut f.pat, Pattern::Wild)), to.clone());
+                }
+            } else {
+                self.json_lists(&mut f.pat, j);
+            }
+        }
     }
 
     fn pat(&self, p: &mut Pattern) -> R {

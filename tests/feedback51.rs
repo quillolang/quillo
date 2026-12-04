@@ -1125,10 +1125,10 @@ route GET / = <html><head><title>t</title></head><body><Css/></body></html>
 fn the_new_options_take_what_they_say() {
     let d = dir("options", "route GET / = \"home\"\n");
     for (args, said) in [
-        (["--max-connections", "0"], "--max-connections needs a positive number"),
-        (["--max-connections", "x"], "--max-connections needs a positive number"),
-        (["--connections-per-client", "-1"], "--connections-per-client needs a positive number"),
-        (["--allowed-hosts", " , "], "--allowed-hosts needs host names"),
+        (["--max-connections", "0"], "--max-connections is a positive number, got \"0\""),
+        (["--max-connections", "x"], "--max-connections is a positive number, got \"x\""),
+        (["--connections-per-client", "-1"], "--connections-per-client is a positive number, got \"-1\""),
+        (["--allowed-hosts", " , "], "--allowed-hosts is host names, as myapp.test or .myapp.test, got \" , \""),
     ] {
         let o = Command::new(env!("CARGO_BIN_EXE_quillo")).arg("run").arg(d.join("main.qwe")).args(args).output().unwrap();
         assert_eq!(o.status.code(), Some(2), "{:?}", args);

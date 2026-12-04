@@ -4667,7 +4667,10 @@ impl<'a> Compiler<'a> {
         if def.file.is_some() {
             self.file = def.file.clone();
         }
-                    self.line = def.line.max(line);
+                    // Its own line, in its own file: the larger of it and the reference's mixed
+                    // two files' lines (FEEDBACK18.md, Q-101, seen again in FEEDBACK108.md; branch
+                    // feedback107-109).
+                    self.line = if def.line > 0 { def.line } else { line };
                     // Each definition numbers its names from 1, in a function of its own: a
                     // variable added to one renumbered every later one's (FEEDBACK54.md, Q-688;
                     // branch hmr).
@@ -4758,8 +4761,11 @@ impl<'a> Compiler<'a> {
                 if let Some(bad) = not_sendable(other) {
                     // A constant holding functions (a table of rules, say)
                     // is made in the browser too, from its definition.
-                    if let Some(e) = self.definition(name) {
-                        return self.global_made(name, &js, e, line);
+                    if let Some((e, at, file)) = self.definition(name) {
+                        // Where it is defined, its file and line, not the line of the reference in
+                        // the file compiled (FEEDBACK18.md, Q-101, seen again in FEEDBACK108.md;
+                        // branch feedback107-109).
+                        return self.global_made(name, &js, e, if at > 0 { at } else { line }, file);
                     }
                     return self.err(format!("`{}` is {}, which cannot be sent to the browser", name, bad));
                 }
@@ -4774,17 +4780,22 @@ impl<'a> Compiler<'a> {
     }
 
     /// What `let name = ...` at the top of the program gave `name`, for a
-    /// name bound once, alone.
-    fn definition(&self, name: &str) -> Option<Expr> {
+    /// name bound once, alone; with its line, and its file as the functions of that file name it
+    /// (none where the file defines no function) (FEEDBACK18.md, Q-101; branch feedback107-109).
+    fn definition(&self, name: &str) -> Option<(Expr, u32, Option<Arc<str>>)> {
         let mut found = None;
         for stmts in self.it.program.iter() {
             for st in stmts.iter() {
-                if let Stmt::Let(Pattern::Bind(n), e, _) = st {
+                if let Stmt::Let(Pattern::Bind(n), e, line) = st {
                     if n == name {
                         if found.is_some() {
                             return None;
                         }
-                        found = Some(e.clone());
+                        let file = stmts.iter().find_map(|s| match s {
+                            Stmt::Fn(d) => d.file.clone(),
+                            _ => None,
+                        });
+                        found = Some((e.clone(), *line, file));
                     }
                 }
             }
@@ -4794,7 +4805,7 @@ impl<'a> Compiler<'a> {
 
     /// A constant compiled from its definition: a function of nothing,
     /// called once when the bundle loads.
-    fn global_made(&mut self, name: &str, js: &str, e: Expr, line: u32) -> Result<(String, bool), QuilloError> {
+    fn global_made(&mut self, name: &str, js: &str, e: Expr, line: u32, file: Option<Arc<str>>) -> Result<(String, bool), QuilloError> {
         let def = FnDef {
             name: name.to_string(),
             params: Vec::new(),
@@ -4808,7 +4819,7 @@ impl<'a> Compiler<'a> {
             line,
             body: e,
             nesting: 0,
-            file: None,
+            file: file.clone(),
             doc: None,
             hot: Default::default(),
             request_use: Default::default(), runs_by_itself: Default::default(), run: 0,
@@ -4818,7 +4829,15 @@ impl<'a> Compiler<'a> {
         let saved_ctxs = std::mem::take(&mut self.ctxs);
         let saved_what = std::mem::replace(&mut self.what, format!("`{}`", name));
         let saved_counter = std::mem::replace(&mut self.counter, 0);
+        // Its own file and line, as a function's are (Q-101).
+        let (saved_line, saved_file) = (self.line, self.file.clone());
+        if file.is_some() {
+            self.file = file;
+        }
+        self.line = line;
         let res = self.function(&def);
+        self.line = saved_line;
+        self.file = saved_file;
         self.counter = saved_counter;
         self.ctxs = saved_ctxs;
         self.what = saved_what;

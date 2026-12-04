@@ -474,6 +474,55 @@ enum V {
     Table(Vec<(String, String)>),
 }
 
+/// What a policy's key takes, said where a layer gives it another kind of value: `limits.workers`
+/// is a positive number, as `--workers` takes, not "x" (FEEDBACK108.md, Q-1678; branch
+/// feedback107-109).
+#[cold]
+fn wrong_kind(name: &str, v: &V) -> String {
+    let takes = match name {
+        "require_path" | "plugins.build" | "http.private" | "packages.paid" | "run.with" | "run.watch" | "run.describe" | "run.plain_http" | "run.split" | "run.join" | "run.check" => "true or false".to_string(),
+        "plugins.catalog" => "true, false, or the path of a catalog's index in quotes".to_string(),
+        "limits.workers" | "run.instances" | "run.max_connections" | "run.connections_per_client" | "run.live_per_client" | "limits.max_tool_calls" => {
+            let flag = name.split('.').nth(1).unwrap_or(name).replace('_', "-");
+            format!("a positive number, as `--{}` takes", flag)
+        }
+        "limits.max_compute" => "a time in quotes such as \"10s\", as `--max-compute` takes".to_string(),
+        "run.drain" => "a time in quotes such as \"30s\", as `--drain` takes".to_string(),
+        "run.socket_mode" => "octal permissions in quotes such as \"660\", as `--socket-mode` takes".to_string(),
+        "run.log" => "\"text\", \"json\" or \"off\", as `--log` takes".to_string(),
+        "run.listen" => "\"unix\"".to_string(),
+        "run.base" => "a path in quotes such as \"/shop\", as `--base` takes".to_string(),
+        "env.set" => "a table of names and texts: { APP_ENV = \"production\" }".to_string(),
+        n if n.starts_with("env.set.") => "a text in quotes".to_string(),
+        _ => "another kind of value".to_string(),
+    };
+    let given = shown(v);
+    let given = if given.chars().count() > 40 { format!("{}…", given.chars().take(40).collect::<String>()) } else { given };
+    format!("`{}` is {}, not {}", name, takes, given)
+}
+
+/// What is said of a key no policy says (Q-1678): the section it goes under where another section
+/// has it, else the known key it is closest to, else the keys of its section.
+#[cold]
+fn not_said(section: &str, key: &str, known: &[&str]) -> String {
+    let name = format!("{}.{}", section, key);
+    let homes: Vec<String> = known.iter().filter_map(|k| k.split_once('.').filter(|(_, kk)| *kk == key).map(|(sec, _)| format!("`[{}]`", sec))).collect();
+    if !homes.is_empty() {
+        return format!("`{}` is not something a policy says: `{}` goes under {}", name, key, homes.join(" or "));
+    }
+    let close = known.iter().map(|k| (crate::check::edit_distance(k, &name), *k)).filter(|(d, k)| *d <= 2.max(k.len() / 4)).min_by_key(|(d, _)| *d);
+    if let Some((_, k)) = close {
+        return format!("`{}` is not something a policy says (did you mean `{}`?)", name, k);
+    }
+    let here: Vec<&str> = known.iter().filter_map(|k| k.strip_prefix(section).and_then(|r| r.strip_prefix('.'))).collect();
+    if !here.is_empty() {
+        return format!("`{}` is not something a policy says: `[{}]` says {}", name, section, here.join(", "));
+    }
+    let mut sections: Vec<&str> = known.iter().filter_map(|k| k.split_once('.').map(|(s, _)| s)).collect();
+    sections.dedup();
+    format!("`{}` is not something a policy says: its sections are {}, and the host's file says include and require_path", name, sections.iter().map(|s| format!("[{}]", s)).collect::<Vec<_>>().join(", "))
+}
+
 /// A value as a layer wrote it, for `quillo policy`.
 fn shown(v: &V) -> String {
     match v {
@@ -1004,7 +1053,10 @@ impl Policy {
                     ];
                     let name = format!("{}.{}", s, k);
                     let known_here = known.contains(&name.as_str()) || s == "env.set" || (s.is_empty() && matches!(k, "include" | "require_path"));
-                    return Err(at(line, if known_here { format!("`{}` has the wrong kind of value", name) } else { format!("`{}` is not something a policy says (it says {}, and the host's file include and require_path)", name, known.join(", ")) }));
+                    // What the key takes and what it was given; and for a key the policy does not
+                    // know, where it goes or what was meant, not all 34 names (FEEDBACK108.md,
+                    // Q-1678; branch feedback107-109).
+                    return Err(at(line, if known_here { wrong_kind(&name, &v) } else { not_said(s, k, &known) }));
                 }
             }
         }

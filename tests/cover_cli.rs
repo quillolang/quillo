@@ -103,8 +103,8 @@ fn join_options_and_live_per_client_refuse_what_they_cannot_use() {
     let d = dir("join-opts", &[("main.qwe", HELLO)]);
     refused(&quillo(&d, &["run", "main.qwe", "--allow-join", " , "], &[]), "--allow-join names the services whose copies may join");
     refused(&quillo(&d, &["run", "main.qwe", "--join-as", "billing-3.internal:8443"], &[]), "--join-as is the address this copy is called at");
-    refused(&quillo(&d, &["run", "main.qwe", "--live-per-client", "0"], &[]), "--live-per-client needs a positive number");
-    refused(&quillo(&d, &["run", "main.qwe", "--live-per-client", "many"], &[]), "--live-per-client needs a positive number");
+    refused(&quillo(&d, &["run", "main.qwe", "--live-per-client", "0"], &[]), "--live-per-client is a positive number, got \"0\"");
+    refused(&quillo(&d, &["run", "main.qwe", "--live-per-client", "many"], &[]), "--live-per-client is a positive number, got \"many\"");
 }
 
 #[test]

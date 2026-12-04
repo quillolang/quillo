@@ -126,10 +126,12 @@ pub fn secret_problems(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     for name in ["QUILLO_SECRET", "QUILLO_SERVICE_SECRET", "LIMER_ADMIN_SECRET"] {
         if let Some(s) = var(name).filter(|s| !s.is_empty()) {
             if s.len() < MIN_SECRET {
+                // "1 byte", not "1 bytes" (FEEDBACK108.md, Q-1687; branch feedback107-109).
                 warnings.push(format!(
-                    "{} is {} bytes; a signing secret should be at least {} random bytes (`openssl rand -hex 32` makes one)",
+                    "{} is {} byte{}; a signing secret should be at least {} random bytes (`openssl rand -hex 32` makes one)",
                     name,
                     s.len(),
+                    if s.len() == 1 { "" } else { "s" },
                     MIN_SECRET
                 ));
             }

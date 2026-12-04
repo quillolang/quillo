@@ -3872,7 +3872,7 @@ fn c1_review_the_policys_limits_hold_the_door() {
     let r = door.call("spin", json!({}));
     assert_eq!((r["isError"].clone(), r["content"][0]["text"].clone()), (json!(true), json!("internal error")), "{}", r);
     assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
-    door.says("this request computed for longer than the policy limits.toml allows (max_compute)");
+    door.says("this request computed for longer than the policy limits.toml allows (max_compute, 300ms)");
     assert_eq!(door.call("clock", json!({}))["structuredContent"], json!({ "result": 7 }));
     // `max_body`: the longest message, the limit and one either side.
     let padded = |id: i64, len: usize| {
@@ -4861,7 +4861,7 @@ fn mcp minting() -> str with time = mcp_token()
         // What is no limit is said.
         for v in ["0", "-1", "x", ""] {
             let (ok, _, err) = quillo(&d, &["run", "main.qwe", "--max-tool-calls", v]);
-            assert!(!ok && err.contains("--max-tool-calls needs a positive number"), "{:?}: {}", v, err);
+            assert!(!ok && err.contains(&format!("--max-tool-calls is a positive number, the tool calls a minute each caller may make at /_quillo/mcp, got {:?}", v)), "{:?}: {}", v, err);
         }
         for v in ["0", "-3", "\"60\""] {
             std::fs::write(d.join("bad.toml"), format!("[limits]\nmax_tool_calls = {}\n", v)).unwrap();

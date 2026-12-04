@@ -5532,7 +5532,7 @@ fn max_compute_ends_a_long_highlight() {
     let (_g, port, log) = serve_logged(&d, &["--max-compute", "100ms"]);
     for path in ["/h", "/md", "/blocks", "/plain"] {
         let t = std::time::Instant::now();
-        assert_eq!(error_of(port, &log, path), format!("main.qwe:{}: this request computed for longer than --max-compute allows", match path { "/h" => 2, "/md" => 4, "/blocks" => 5, _ => 6 }));
+        assert_eq!(error_of(port, &log, path), format!("main.qwe:{}: this request computed for longer than --max-compute allows (100ms)", match path { "/h" => 2, "/md" => 4, "/blocks" => 5, _ => 6 }));
         // A debug build parses the 12 MB of Markdown in seconds before the stop can come.
         assert!(t.elapsed().as_secs_f64() < if cfg!(debug_assertions) { 30.0 } else { 5.0 }, "{}: {:?}", path, t.elapsed());
         let a = support::send(port, "GET", "/", &[], "");
@@ -5563,7 +5563,7 @@ fn a_preview_past_max_compute_ends_as_a_server_error() {
         match a.status {
             200 => assert!(a.body.starts_with(r#"{"ok":"<pre class=\"hl\"><code class=\"language-js\"><span class=\"hl-k\">let</span>"#), "{}", &a.body[..200]),
             500 => {
-                assert_eq!(a.body, r#"{"error":"this request computed for longer than --max-compute allows"}"#);
+                assert_eq!(a.body, r#"{"error":"this request computed for longer than --max-compute allows (1ms)"}"#);
                 ended = true;
                 break;
             }
@@ -8024,7 +8024,7 @@ fn a_request_ended_by_the_policys_limit_names_the_policy() {
         });
         said
     };
-    assert!(ended(&["main.qwe", "--policy", "p.toml"]).contains("this request computed for longer than the policy p.toml allows (max_compute)"));
+    assert!(ended(&["main.qwe", "--policy", "p.toml"]).contains("this request computed for longer than the policy p.toml allows (max_compute, 10ms)"));
     assert!(ended(&["main.qwe", "--max-compute", "10ms"]).contains("this request computed for longer than --max-compute allows"));
     // The tighter of the two is the one said.
     assert!(ended(&["main.qwe", "--max-compute", "5ms", "--policy", "p.toml"]).contains("longer than --max-compute allows"));
@@ -8057,7 +8057,7 @@ fn a_preview_past_the_policys_limit_ends_as_a_server_error_naming_no_path() {
         }
     }
     assert!(ended, "no preview was found past the limit");
-    until_logged(&log, "the log names the policy", || std::fs::read_to_string(&log).unwrap().contains("this request computed for longer than the policy p.toml allows (max_compute)"));
+    until_logged(&log, "the log names the policy", || std::fs::read_to_string(&log).unwrap().contains("this request computed for longer than the policy p.toml allows (max_compute, 1ms)"));
     assert_eq!(body_of(port, "/"), "hello");
 }
 
@@ -8077,7 +8077,7 @@ fn a_loop_past_the_policys_limit_names_it_and_no_guard_takes_the_stop() {
     );
     for opts in [&["main.qwe", "--policy", "p.toml"][..], &["main.qwe", "--max-compute", "10ms"]] {
         let (_g, port, log) = run_logged(&d, opts);
-        let said = if opts.contains(&"--policy") { "this request computed for longer than the policy p.toml allows (max_compute)" } else { "this request computed for longer than --max-compute allows" };
+        let said = if opts.contains(&"--policy") { "this request computed for longer than the policy p.toml allows (max_compute, 10ms)" } else { "this request computed for longer than --max-compute allows" };
         for path in ["/forever", "/guarded", "/md"] {
             let a = support::send(port, "GET", path, &[], "");
             assert_eq!(a.status, 500, "{} {:?}: {}", path, opts, a.body);
@@ -8873,7 +8873,7 @@ fn a_services_file_is_found_as_a_used_file_is() {
     assert!(ok && !out.contains("warning"), "{}", out);
     // Not beside the real file: not taken from beside the link.
     let (ok, out, err) = s11_quillo(&d.join("at"), &["run", "main.qwe"]);
-    assert!(!ok && out.is_empty() && err.contains("main.qwe:1: cannot read ../real/billing.qwe: No such file or directory"), "{}{}", out, err);
+    assert!(!ok && out.is_empty() && err.contains("main.qwe:1: service billing: ../real/billing.qwe is not here: put it there, or say where it runs with --service-url billing=http://host:port"), "{}{}", out, err);
     // A folder that is a link is the folder given.
     let (ok, out, err) = s11_quillo(&d.join("current"), &["run", "main.qwe"]);
     assert!(ok && out == "3\n", "{}{}", out, err);
@@ -9282,7 +9282,7 @@ fn json_has_no_functions() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         let l = std::fs::read_to_string(&log).unwrap_or_default();
-        if l.contains(&format!("the answer's value cannot be written as JSON: `f` {}", NO)) {
+        if l.contains("`answer.f` is a function, which JSON cannot hold") {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "{}", l);

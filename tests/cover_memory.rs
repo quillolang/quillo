@@ -14,7 +14,7 @@ use support::send;
 
 /// The limit most of these run under: `--max-memory 1MB`.
 const L: usize = 1 << 20;
-const STOP: &str = "this request's value would be bigger than --max-memory allows (1048576 bytes)";
+const STOP: &str = "this request's value would be bigger than --max-memory allows (1MB)";
 
 fn dir(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let d = support::temp_dir(&format!("cover-memory-{}", name));
@@ -574,13 +574,13 @@ fn markdown_past_the_limit_and_a_policys_limit_are_said_to_the_page() {
     // The same limit from the policy file.
     std::fs::write(d.join("quillo.policy"), "[limits]\nmax_memory = \"1MB\"\n").unwrap();
     let (_g, port) = serve(&d, "md.qwe", &[], "policy.log");
-    let told = "{\"error\":\"this request's value would be bigger than the server's policy allows (max_memory, 1048576 bytes)\"}";
+    let told = "{\"error\":\"this request's value would be bigger than the server's policy allows (max_memory, 1MB)\"}";
     let a = own_page(port, "/_quillo/markdown", &links(600_000), false);
     assert_eq!((a.status, a.body.as_str()), (500, told));
     let a = rpc(port, "big", "[20]", false);
     assert_eq!((a.status, a.body.as_str()), (500, told));
     assert_eq!(rpc(port, "big", "[2]", false).status, 200);
-    let said = "quillo.policy allows (max_memory, 1048576 bytes)";
+    let said = "quillo.policy allows (max_memory, 1MB)";
     let log = log_holding(&d.join("policy.log"), said, 2);
     assert_eq!(log.matches(said).count(), 2, "{}", log);
     assert!(!log.contains("the server's policy"), "the log names the file: {}", log);
@@ -656,7 +656,7 @@ fn sqlite_blobs_are_held_by_the_text_they_make() {
             Some(w) => assert_eq!((code, out.trim()), (Some(0), w), "{}: {}", name, err),
             None => {
                 assert_ne!(code, Some(0), "{}: {}", name, out);
-                assert!(err.contains(&format!("quillo: {}.qwe:2: this request's value would be bigger than --max-memory allows (65536 bytes)", name)), "{}: {}", name, err);
+                assert!(err.contains(&format!("quillo: {}.qwe:2: this request's value would be bigger than --max-memory allows (64KB)", name)), "{}: {}", name, err);
             }
         }
     }

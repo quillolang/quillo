@@ -3174,6 +3174,11 @@ fn redirect(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
         return fail(line, format!("`redirect` status is 301, 302, 303, 307 or 308, got {}", status));
     }
     let status = status as u16;
+    // An empty URL answered a 303 with an empty `Location`, which goes nowhere (FEEDBACK108.md,
+    // Q-1684; branch feedback107-109).
+    if url.trim().is_empty() {
+        return fail(line, "`redirect` is given an empty URL: give a path such as \"/\"");
+    }
     // A tab too, which a header may hold, and browsers take out of a URL: `https://good.com\t@evil.com`
     // is evil.com's (FEEDBACK55.md, Q-719; branch feedback55; found in review).
     if !crate::server::valid_header("location", &url) || url.contains('\t') {

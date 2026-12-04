@@ -494,7 +494,7 @@ fn save_cut_short_long_names_a_closed_folder_and_max_memory() {
     checked(d.path(), "m.qwe");
     let (code, out) = quillo(d.path(), &["run", "m.qwe", "--max-memory", "1MB"]);
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("m.qwe:1: this request's value would be bigger than --max-memory allows (1048576 bytes)"), "{}", out);
+    assert!(out.contains("m.qwe:1: this request's value would be bigger than --max-memory allows (1MB)"), "{}", out);
     let (code, out) = quillo(d.path(), &["run", "m.qwe"]);
     assert_eq!((code, out.as_str()), (Some(0), format!("[404, null, {}]\n", 2 << 20).as_str()));
     d.write("s.qwe", &format!("let r = http.get(\"{u}/small404\", {{}}, {{ save: \"cache/m.bin\", public_only: false }})\nprint([r.status, r.file, r.body])\n"));
@@ -561,7 +561,9 @@ fn a_database_with_no_host_is_held_as_localhost() {
     checked(d.path(), "db.qwe");
     let (code, out) = quillo(d.path(), &["run", "db.qwe"]);
     assert_eq!(code, Some(0), "{}", out);
-    assert!(out.contains("err(\"db: invalid configuration: both host and hostaddr are missing\")"), "{}", out);
+    // Where the connection was tried, then the driver's words as before: still localhost
+    // (FEEDBACK108.md, Q-1660; branch feedback107-109).
+    assert!(out.contains("err(\"db: cannot connect to PostgreSQL at localhost:5432 (database app): invalid configuration: both host and hostaddr are missing\")"), "{}", out);
 }
 
 // ---- src/native.rs: Rust plugins pinned or confirmed by their SHA-256 ------------------------------

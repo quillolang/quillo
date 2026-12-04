@@ -1130,6 +1130,125 @@ fn file_in_form(files: Option<&Value>, name: &str) -> Option<String> {
     Some(named.chars().filter(|c| !c.is_control()).take(80).collect())
 }
 
+/// A type's article: `an Outer`, not `a Outer`, and still `a User`, as a U says "you" (found by
+/// the tests of 0.8.6's coverage; branch pwa).
+fn article_of(t: &str) -> &'static str {
+    if t.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O']) { "an" } else { "a" }
+}
+
+/// What a request's value is, for a field that does not match: `text`, `an int`, `a list`.
+/// `[T]`, one pattern in brackets, which a request's `json` takes as a list of T of any length
+/// (FEEDBACK108.md, Q-1677; branch feedback107-109; user decision 2026-12-04).
+fn any_length(p: &Pattern) -> bool {
+    matches!(p, Pattern::List(items, None) if items.len() == 1)
+}
+
+#[cold]
+fn kind_said(x: &Value) -> String {
+    match x {
+        Value::Str(_) | Value::Css(_) => "text".to_string(),
+        // "is null", not "is a null" (FEEDBACK108.md, Q-1677's review; branch feedback107-109).
+        Value::Nil => "null".to_string(),
+        other => format!("{} {}", article_of(other.type_name()), other.type_name()),
+    }
+}
+
+/// What a route's pattern field must be, in words: `an int`, `a list of int`, `a map with name:
+/// str, tags: [int]`, `the value the route asks for`; a literal of the pattern's is never said, as
+/// it may be a webhook's secret (FEEDBACK108.md, Q-1672; branch feedback107-109).
+#[cold]
+fn pattern_wanted(p: &Pattern) -> String {
+    match p {
+        Pattern::Type(t) => format!("{} {}", article_of(t), t),
+        Pattern::List(items, None) if items.len() == 1 => match &items[0] {
+            Pattern::Type(t) => format!("a list of {}", t),
+            item => format!("a list of {}", pattern_shape(item, 0)),
+        },
+        Pattern::Lit(_) => "the value the route asks for".to_string(),
+        Pattern::Record(_) => format!("a map with {}", pattern_shape(p, 0).trim_start_matches("{ ").trim_end_matches(" }")),
+        Pattern::As(q, _) => pattern_wanted(q),
+        // `str | null`: a str or null.
+        Pattern::Alt(ps) if ps.iter().all(|q| matches!(q, Pattern::Lit(l) if !matches!(l, crate::ast::Lit::Nil))) => "one of the values the route asks for".to_string(),
+        Pattern::Alt(ps) => ps.iter().map(|q| if matches!(q, Pattern::Lit(crate::ast::Lit::Nil)) { "null".to_string() } else { pattern_wanted(q) }).collect::<Vec<_>>().join(" or "),
+        other => pattern_shape(other, 0),
+    }
+}
+
+/// A pattern as it is written, its literals left out (`pattern_wanted`): `str`, `[int]`,
+/// `{ name: str, tags: [int] }`, `int | null`; past 8 fields or 3 levels, `…`.
+fn pattern_shape(p: &Pattern, depth: usize) -> String {
+    if depth > 3 {
+        return "…".to_string();
+    }
+    match p {
+        Pattern::Wild | Pattern::Bind(_) => "any".to_string(),
+        Pattern::Lit(crate::ast::Lit::Nil) => "null".to_string(),
+        Pattern::Lit(_) => "(a set value)".to_string(),
+        Pattern::Type(t) => t.clone(),
+        Pattern::Alt(ps) => ps.iter().map(|q| pattern_shape(q, depth + 1)).collect::<Vec<_>>().join(" | "),
+        Pattern::As(q, _) => pattern_shape(q, depth),
+        Pattern::List(items, rest) => {
+            let mut parts: Vec<String> = items.iter().map(|q| pattern_shape(q, depth + 1)).collect();
+            if rest.is_some() {
+                parts.push("..".to_string());
+            }
+            format!("[{}]", parts.join(", "))
+        }
+        Pattern::Record(fields) => {
+            let mut parts: Vec<String> = fields.iter().take(8).map(|f| format!("{}: {}", f.path.join("."), pattern_shape(&f.pat, depth + 1))).collect();
+            if fields.len() > 8 {
+                parts.push("…".to_string());
+            }
+            format!("{{ {} }}", parts.join(", "))
+        }
+    }
+}
+
+/// Why a request's `json` is missing when a body came: it came as another type, or is no JSON,
+/// with where it stops being JSON; never a word of the body itself, which is the visitor's. None
+/// when no body came, or it is JSON (FEEDBACK108.md, Q-1672; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn json_body_missing(request: &Value) -> Option<String> {
+    let ctype = match get_path(request, &["headers".to_string(), "content-type".to_string()]) {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    };
+    let essence = crate::server::essence(&ctype);
+    let json = essence == "application/json" || (essence.starts_with("application/") && essence.ends_with("+json"));
+    if !essence.is_empty() && !json {
+        let shown: String = essence.chars().filter(|c| !c.is_control()).take(40).collect();
+        return Some(format!("the body came as {}, not application/json (send `content-type: application/json`, or take `form: {{…}}`)", shown));
+    }
+    let body = match get_path(request, &["body".to_string()]) {
+        Some(Value::Str(s)) => s,
+        _ => return None,
+    };
+    let text = body.strip_prefix('\u{FEFF}').unwrap_or(&body);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let e = serde_json::from_str::<serde::de::IgnoredAny>(text).err()?;
+    // serde counts the column in bytes: said in characters, as a reader counts them.
+    let line = e.line().max(1);
+    let row = text.split('\n').nth(line - 1).unwrap_or("");
+    let mut cut = e.column().min(row.len());
+    while !row.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let column = row[..cut].chars().count();
+    if e.is_eof() {
+        return Some(format!("the body is not JSON (line {}, column {}: it ends early)", line, column + 1));
+    }
+    let what = e.to_string();
+    let what = match what.rsplit_once(" at line ").map_or(what.as_str(), |(w, _)| w) {
+        // serde's words for a value that is none: `notjson` was "expected ident".
+        "expected ident" | "expected value" => "not a JSON value; text is written in double quotes",
+        w => w,
+    };
+    Some(format!("the body is not JSON (line {}, column {}: {})", line, column.max(1), what))
+}
+
 /// What is said of a form field that came as a file (FEEDBACK79.md, Q-1252; branch feedback72-81).
 fn file_said(name: &str, file: &str, wanted: &str) -> String {
     let field = name.strip_prefix("form.").unwrap_or(name);
@@ -5192,6 +5311,11 @@ impl Interp {
         // A file not there, of any kind, as `check` says it (FEEDBACK108.md, Q-1619; branch
         // feedback107-109).
         if let Err(e) = std::fs::metadata(&full) {
+            // A package: whether quillo.lock lists it, and how to fetch it, as `check` says it
+            // (FEEDBACK108.md, Q-1680; branch feedback107-109).
+            if crate::packages::is_qwep(path) {
+                return fail(*line, crate::packages::qwep_missing(&src_dir, path));
+            }
             return fail(*line, crate::modules::unread_use(&src_dir, path, options.implied, &e, None, names.as_deref()));
         }
         let key = full.canonicalize().unwrap_or_else(|_| full.clone());
@@ -8912,24 +9036,23 @@ impl Interp {
                 Mode::Request => Mode::Lenient,
                 m => m,
             };
-            // A type of the program's starts with a capital: `an Outer`, not `a Outer`, and still `a User`,
-            // as a U says "you" (found by the tests of 0.8.6's coverage; branch pwa).
-            let article = |t: &str| if t.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O']) { "an" } else { "a" };
-            let wanted = match &f.pat {
-                Pattern::Type(t) => format!("{} {}", article(t), t),
-                Pattern::List(items, None) if items.len() == 1 => match &items[0] {
-                    Pattern::Type(t) => format!("a list of {}", t),
-                    _ => "a list".to_string(),
-                },
-                Pattern::Lit(_) => "the value the route asks for".to_string(),
-                _ => "what its pattern takes".to_string(),
-            };
+            // The shape it takes, `a map with name: str, tags: [int]`, in place of "what its
+            // pattern takes" (FEEDBACK108.md, Q-1672; branch feedback107-109).
+            // Made only where it is said: a field that fits made it for nothing.
+            let wanted = || pattern_wanted(&f.pat);
             match get_path(v, &f.path) {
                 None | Some(Value::Nil) if f.default.is_none() => {
                     // Sent, as a file: in `request.files`, not missing (FEEDBACK79.md, Q-1252;
                     // branch feedback72-81).
                     if let Some(file) = file_in_form(files, &name) {
-                        return file_said(&name, &file, &wanted);
+                        return file_said(&name, &file, &wanted());
+                    }
+                    // A body that came but is no JSON, or came as another type: why `json` is
+                    // missing, not only that it is (FEEDBACK108.md, Q-1672; branch feedback107-109).
+                    if place.is_empty() && f.path[0] == "json" {
+                        if let Some(why) = json_body_missing(v) {
+                            return format!("`{}` is missing: {}", name, why);
+                        }
                     }
                     let checkbox = name.starts_with("form.") && matches!(&f.pat, Pattern::Type(t) if t == "bool");
                     let hint = if checkbox {
@@ -8937,7 +9060,7 @@ impl Interp {
                     } else {
                         String::new()
                     };
-                    return format!("`{}` is missing, and must be {}{}", name, wanted, hint);
+                    return format!("`{}` is missing, and must be {}{}", name, wanted(), hint);
                 }
                 // `{ form: { agree: bool } }`: the field inside, by its whole name.
                 Some(x @ Value::Map(_)) if matches!(f.pat, Pattern::Record(_)) => {
@@ -8953,12 +9076,45 @@ impl Interp {
                         return format!("`{}` {}", name, why);
                     }
                 }
+                // A JSON list against a list pattern: `[T]` of a type, a list of any length, names its
+                // first item that is not a T, by its place, inside nested lists too
+                // (`json.grid[1][0]`); another, which takes as many items as it names
+                // (`[int, str]`, `[int, ..]`), its length, else its first item that does not fit. It
+                // was "the request does not match its pattern" (FEEDBACK108.md, Q-1677; branch
+                // feedback107-109; user decision 2026-12-04).
+                Some(x @ Value::List(_)) if sub == Mode::Json && any_length(&f.pat) => {
+                    if let Some(why) = self.list_item_said(&f.pat, &x, &name) {
+                        return why;
+                    }
+                }
+                Some(Value::List(l)) if sub != Mode::Lenient && matches!(&f.pat, Pattern::List(..)) => {
+                    let Pattern::List(items, rest) = &f.pat else { unreachable!() };
+                    if l.len() < items.len() || (rest.is_none() && l.len() != items.len()) {
+                        let n = |k: usize| if k == 1 { "1 item".to_string() } else { format!("{} items", k) };
+                        let takes = if rest.is_some() { format!("at least {}", n(items.len())) } else { format!("exactly {}", n(items.len())) };
+                        return format!("`{}` holds {}, and its pattern {} takes {}", name, n(l.len()), pattern_shape(&f.pat, 0), takes);
+                    }
+                    if let Some((i, (_, y))) = items.iter().zip(l.iter()).enumerate().find(|(_, (q, y))| !self.pattern_fits(q, y, false)) {
+                        return format!("`{}[{}]` is {}, not {}", name, i, kind_said(y), pattern_wanted(&items[i]));
+                    }
+                }
+                // `json` sent as a list where the route takes a map (FEEDBACK108.md, Q-1677; branch
+                // feedback107-109).
+                Some(x) if matches!(f.pat, Pattern::Record(_)) && !matches!(x, Value::Nil | Value::Map(_)) => {
+                    return format!("`{}` is {}, not {}", name, kind_said(&x), wanted());
+                }
                 Some(x) if !matches!(x, Value::Nil) && !self.pattern_fits(&f.pat, &x, sub == Mode::Lenient) => {
-                    let kind = match &x {
-                        Value::Str(_) | Value::Css(_) => "text".to_string(),
-                        other => format!("{} {}", article(other.type_name()), other.type_name()),
-                    };
-                    return format!("`{}` is {}, not {}", name, kind, wanted);
+                    // A list of the wrong items names the first item that is not of the type, by
+                    // its place: `json.tags[1]` is text, not an int (FEEDBACK108.md, Q-1677; branch
+                    // feedback107-109).
+                    if let (Pattern::List(items, None), Value::List(l)) = (&f.pat, &x) {
+                        if items.len() == 1 {
+                            if let Some((i, y)) = l.iter().enumerate().find(|(_, y)| !self.pattern_fits(&items[0], y, sub == Mode::Lenient)) {
+                                return format!("`{}[{}]` is {}, not {}", name, i, kind_said(y), pattern_wanted(&items[0]));
+                            }
+                        }
+                    }
+                    return format!("`{}` is {}, not {}", name, kind_said(&x), wanted());
                 }
                 _ => {}
             }
@@ -9003,10 +9159,7 @@ impl Interp {
             }
             let name = path.join(".");
             if let Some(file) = file_in_form(files.as_ref(), &name) {
-                let wanted = match &f.pat {
-                    Pattern::Type(t) => format!("{} {}", if t.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O']) { "an" } else { "a" }, t),
-                    _ => "what its pattern takes".to_string(),
-                };
+                let wanted = pattern_wanted(&f.pat);
                 out.push(format!("{} (the route ran with its default)", file_said(&name, &file, &wanted)));
             }
         };
@@ -9048,6 +9201,51 @@ impl Interp {
             })
     }
 
+    /// The first item of `x` that is not of `[T]` (`p`, a list of any length), by its place under
+    /// `name`, and what is wrong inside it: a field of a record written in place
+    /// (`json.pairs[1].v`), of a type of the program's (`json.items[1].qty`), an item of a nested
+    /// `[[T]]` (`json.grid[1][0]`) (Q-1677). Nothing sent is said. None where none is found.
+    #[cold]
+    #[inline(never)]
+    fn list_item_said(&mut self, p: &Pattern, x: &Value, name: &str) -> Option<String> {
+        let (Pattern::List(items, None), Value::List(l)) = (p, x) else { return None };
+        let item = &items[0];
+        let record = |it: &Self, t: &str| it.types.get(t).is_some_and(|td| td.is_record());
+        for (i, y) in l.iter().enumerate() {
+            let here = format!("{}[{}]", name, i);
+            match (item, y) {
+                (Pattern::Record(_), Value::Map(_)) => {
+                    let why = self.why_no_match_in(item, y, &here, Mode::Json, None);
+                    if why != "the request does not match its pattern" {
+                        return Some(why);
+                    }
+                }
+                (Pattern::Record(_), _) => return Some(format!("`{}` is {}, not {}", here, kind_said(y), pattern_wanted(item))),
+                // Not a map at all: what it is, as for a record written in place, `is null, not an
+                // Item` (Q-1677's review).
+                (Pattern::Type(t), _) if record(self, t) && !matches!(y, Value::Map(_)) => {
+                    return Some(format!("`{}` is {}, not {}", here, kind_said(y), pattern_wanted(item)));
+                }
+                (Pattern::Type(t), _) if record(self, t) => {
+                    let ty = Ty { names: vec![t.clone()], optional: false, elem: None, fields: None };
+                    if let Err(why) = crate::record::fits(&self.types, &ty, y, true) {
+                        return Some(why.place_said(&here, t));
+                    }
+                }
+                (Pattern::List(..), Value::List(_)) if any_length(item) => {
+                    if let Some(why) = self.list_item_said(item, y, &here) {
+                        return Some(why);
+                    }
+                }
+                _ if !self.pattern_fits(item, y, false) => {
+                    return Some(format!("`{}` is {}, not {}", here, kind_said(y), pattern_wanted(item)));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Whether `x` could match `p`, by its type and shape only: what `why_no_match` reads.
     fn pattern_fits(&self, p: &Pattern, x: &Value, lenient: bool) -> bool {
         match p {
@@ -9069,6 +9267,19 @@ impl Interp {
             Pattern::List(items, None) if items.len() == 1 => matches!(x, Value::List(l) if l.iter().all(|y| self.pattern_fits(&items[0], y, lenient))),
             _ => true,
         }
+    }
+
+    /// Each item of a JSON list against `item`, the one pattern of a `[T]` (see `match_pat`): the
+    /// list kept as it came, as a list of one was, and the names an item binds bound as a form's
+    /// list binds them (Q-1677).
+    #[inline(never)]
+    fn json_items_match(&mut self, item: &Pattern, l: &[Value], v: &Value, env: &Env, binds: &mut Vec<(String, Value)>) -> Result<Option<Value>, Ctrl> {
+        for x in l {
+            if self.match_pat(item, x, Mode::Json, env, binds)?.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(v.clone()))
     }
 
     pub fn match_pat(
@@ -9152,6 +9363,15 @@ impl Interp {
             Pattern::List(items, rest) => {
                 let Value::List(l) = v else { return Ok(None) };
                 if l.len() < items.len() || (rest.is_none() && l.len() != items.len()) {
+                    // In a request's `json`, `[T]` is a list of T of any length, as in a form or a
+                    // query, where it took exactly one item: `[]` and `[1, 2, 3]` are `tags:
+                    // [int]`, and so for a type of the program's, a record written in place, a
+                    // list (FEEDBACK108.md, Q-1677; branch feedback107-109; user decision
+                    // 2026-12-04). Asked only of a list of another length than the pattern's, so
+                    // that one that fits, and the program's own `match [x]`, pay nothing more.
+                    if mode == Mode::Json && rest.is_none() && items.len() == 1 {
+                        return self.json_items_match(&items[0], &l[..], v, env, binds);
+                    }
                     return Ok(None);
                 }
                 for (q, x) in items.iter().zip(l.iter()) {
@@ -9216,6 +9436,22 @@ impl Interp {
                     let Some(x) = self.match_pat(&f.pat, &val, sub_mode, env, binds)? else {
                         return Ok(None);
                     };
+                    // `pairs: [{ k: str, v: int }]` in a request's `json` binds `pairs`, the list
+                    // as it came, each item held to the record; never `k` and `v`, which no one
+                    // item of a list of any length can give (FEEDBACK108.md, Q-1677; branch
+                    // feedback107-109; user decision 2026-12-04).
+                    if sub_mode == Mode::Json {
+                        let named = match &f.pat {
+                            Pattern::As(q, n) if q.is_json_item_list() => Some(n.clone()),
+                            p if p.is_json_item_list() => f.path.last().cloned(),
+                            _ => None,
+                        };
+                        if let Some(n) = named {
+                            binds.truncate(mark);
+                            binds.push((n, x));
+                            continue;
+                        }
+                    }
                     // `{ limit: int }` binds `limit`.
                     if binds.len() == mark && f.pat.is_type_test() {
                         binds.push((f.path.last().unwrap().clone(), x));

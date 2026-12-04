@@ -615,7 +615,7 @@ fn mcp_is_held_to_its_quillo_confirmed() {
     for args in [&["mcp", "m.qwe"][..], &["mcp", "m.qwe", "--serve", "--port", "0"]] {
         let (code, out) = quillo(&d, args, &[]);
         assert_eq!(code, Some(2), "{:?}: {}", args, out);
-        assert!(out.contains("quillo.confirmed: line 2: `hosts` is not something quillo.confirmed says"), "{:?}: {}", args, out);
+        assert!(out.contains("quillo.confirmed:2: `hosts` is not something quillo.confirmed says"), "{:?}: {}", args, out);
         assert!(!out.contains("listening on"), "{}", out);
     }
     // Read as it is: once it can be read, the door starts and answers.
@@ -859,7 +859,7 @@ fn a_quillo_confirmed_that_cannot_keep_the_hash_fails_the_install() {
     write(&d, "quillo.confirmed", "[\"main.qwe\"]\nhosts = [\"x\"]\n");
     let (code, out) = quillo(&d, &["install", "hi", "--registry", &reg], &[]);
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("quillo install: ./quillo.confirmed: line 2: `hosts` is not something quillo.confirmed says"), "{}", out);
+    assert!(out.contains("quillo install: quillo.confirmed:2: `hosts` is not something quillo.confirmed says"), "{}", out);
     assert_eq!(read(&d.join("quillo.confirmed")), "[\"main.qwe\"]\nhosts = [\"x\"]\n");
     // A file that reads: the hash kept, and all is well.
     write(&d, "quillo.confirmed", "[\"main.qwe\"]\n");
@@ -901,7 +901,7 @@ fn quillo_app_is_held_before_its_window() {
     write(&d, "quillo.confirmed", "[\"main.qwe\"]\nhosts = [\"x\"]\n");
     let (code, out) = quillo(&d, &["app", "main.qwe"], &[]);
     assert_eq!(code, Some(2), "{}", out);
-    assert!(out.contains("quillo.confirmed: line 2: `hosts` is not something quillo.confirmed says"), "{}", out);
+    assert!(out.contains("quillo.confirmed:2: `hosts` is not something quillo.confirmed says"), "{}", out);
     assert!(!d.join(".quillo").exists(), "nothing made for a start that stops");
 }
 

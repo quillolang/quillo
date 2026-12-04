@@ -1000,7 +1000,7 @@ fn the_markdown_door_refuses_what_it_cannot_take() {
     {
         let _limit = Limit::set(64 << 10);
         let big = serde_json::json!(["ü".repeat(60_000)]).to_string();
-        assert_eq!(md(big.as_bytes()), (500, r#"{"error":"this request's value would be bigger than --max-memory allows (65536 bytes)"}"#.to_string()));
+        assert_eq!(md(big.as_bytes()), (500, r#"{"error":"this request's value would be bigger than --max-memory allows (64KB)"}"#.to_string()));
         assert_eq!(md(r#"["ünï *a*"]"#.as_bytes()), (200, r#"{"ok":"<p>ünï <em>a</em></p>\n"}"#.to_string()));
     }
     assert_eq!(md(r#"["ünï *a*"]"#.as_bytes()), (200, r#"{"ok":"<p>ünï <em>a</em></p>\n"}"#.to_string()));

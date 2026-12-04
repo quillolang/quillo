@@ -188,26 +188,53 @@ pub fn read_lock(dir: &Path) -> Result<Vec<LockEntry>, String> {
     parse_lock(&text)
 }
 
+/// Each line said by its number, `quillo.lock:3: …`; an entry that lacks a key names what it lacks
+/// and a key it did not know, the misspelling that left it out; a key before any entry, or one
+/// spelled within two letters of a key, is refused rather than dropped (FEEDBACK108.md, Q-1679;
+/// branch feedback107-109). A key far from all of them is left alone, for a newer Quillo's.
 pub fn parse_lock(text: &str) -> Result<Vec<LockEntry>, String> {
+    const KEYS: [&str; 7] = ["vendor", "product", "kind", "version", "sha256", "file", "url"];
     let mut out = Vec::new();
-    let mut cur: Option<LockEntry> = None;
-    let flush = |cur: &mut Option<LockEntry>, out: &mut Vec<LockEntry>| -> Result<(), String> {
-        if let Some(e) = cur.take() {
-            if e.vendor.is_empty() || e.product.is_empty() || e.file.is_empty() {
-                return Err(format!("{} has an incomplete [package] entry", LOCK_FILE));
+    // The entry, its header as written and its line, and the keys it did not know, with theirs.
+    let mut cur: Option<(LockEntry, String, usize, Vec<(String, usize)>)> = None;
+    let near = |k: &str| KEYS.iter().map(|w| (crate::check::edit_distance(w, k), *w)).filter(|(d, _)| *d > 0 && *d <= 2).min_by_key(|(d, _)| *d).map(|(_, w)| w);
+    let flush = |cur: &mut Option<(LockEntry, String, usize, Vec<(String, usize)>)>, out: &mut Vec<LockEntry>| -> Result<(), String> {
+        if let Some((e, header, at, unknown)) = cur.take() {
+            let lacks: Vec<&str> = [("vendor", &e.vendor), ("product", &e.product), ("file", &e.file)].into_iter().filter(|(_, v)| v.is_empty()).map(|(k, _)| k).collect();
+            if !lacks.is_empty() {
+                let lacks = lacks.iter().map(|k| format!("`{}`", k)).collect::<Vec<_>>().join(" or ");
+                let why = match unknown.first() {
+                    Some((k, n)) => match near(k) {
+                        Some(w) => format!(" (`{}` on line {} is not a key: did you mean `{}`?)", k, n, w),
+                        None => format!(" (`{}` on line {} is not a key)", k, n),
+                    },
+                    None => String::new(),
+                };
+                return Err(format!("{}:{}: {} has no {}{}", LOCK_FILE, at, header, lacks, why));
+            }
+            // A misspelled key in an entry that has the keys it needs: refused too, as `sha265`
+            // left the entry's hash out without a word.
+            if let Some((k, n, w)) = unknown.iter().find_map(|(k, n)| near(k).map(|w| (k, n, w))) {
+                return Err(format!("{}:{}: `{}` is not a key: did you mean `{}`?", LOCK_FILE, n, k, w));
             }
             out.push(e);
         }
         Ok(())
     };
+    // Its line's number counted by hand: `lines().enumerate()` here moved where the compiler put
+    // that iterator, and `client::units_of`, which reads the runtime's 12,000 lines at each start
+    // with it, called it in place of inlining it: `quillo run` +1.2% (FEEDBACK108.md, slice J's
+    // bench; branch feedback107-109).
+    let mut n = 0;
     for raw in text.lines() {
+        n += 1;
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line.starts_with("[package.") && line.ends_with(']') {
             flush(&mut cur, &mut out)?;
-            cur = Some(LockEntry {
+            let e = LockEntry {
                 vendor: String::new(),
                 product: String::new(),
                 kind: "component".into(),
@@ -215,15 +242,22 @@ pub fn parse_lock(text: &str) -> Result<Vec<LockEntry>, String> {
                 sha256: String::new(),
                 file: String::new(),
                 url: String::new(),
-            });
+            };
+            cur = Some((e, line.chars().take(80).collect(), n, Vec::new()));
             continue;
         }
+        let shown: String = line.chars().take(80).collect();
         let Some((k, v)) = line.split_once('=') else {
-            return Err(format!("{}: expected `key = \"value\"`, got `{}`", LOCK_FILE, line));
+            return Err(format!("{}:{}: expected `key = \"value\"`, got `{}`", LOCK_FILE, n, shown));
         };
         let k = k.trim();
         let v = v.trim().trim_matches('"').to_string();
-        let Some(ref mut e) = cur else { continue };
+        if matches!(k, "license" | "license_key" | "key") {
+            return Err(format!("{} must never store `{}`: put license keys in the environment or {}", LOCK_FILE, k, SITE_ENV_FILE));
+        }
+        let Some((ref mut e, _, _, ref mut unknown)) = cur else {
+            return Err(format!("{}:{}: `{}` is before any [package.…] entry, which it would belong to", LOCK_FILE, n, k));
+        };
         match k {
             "vendor" => e.vendor = v,
             "product" => e.product = v,
@@ -232,10 +266,7 @@ pub fn parse_lock(text: &str) -> Result<Vec<LockEntry>, String> {
             "sha256" => e.sha256 = v,
             "file" => e.file = v,
             "url" => e.url = v,
-            "license" | "license_key" | "key" => {
-                return Err(format!("{} must never store `{}`: put license keys in the environment or {}", LOCK_FILE, k, SITE_ENV_FILE));
-            }
-            _ => {}
+            _ => unknown.push((k.to_string(), n)),
         }
     }
     flush(&mut cur, &mut out)?;
@@ -348,6 +379,21 @@ fn registry_url(explicit: Option<&str>) -> String {
 }
 
 /// Reads an `.qwep` file's unencrypted public header for `quillo check` and `quillo lsp`.
+/// What `check` and `run` say of an imported `.qwep` that is not here (`written`, as the program
+/// wrote it, from `program_dir`): whether `quillo.lock` lists it, and how to fetch it, in place of
+/// the system's "No such file or directory" (FEEDBACK108.md, Q-1680; branch feedback107-109).
+#[cold]
+pub fn qwep_missing(program_dir: &Path, written: &str) -> String {
+    let shown = written.trim_start_matches("./");
+    let slug = shown.strip_suffix(".qwep").unwrap_or(shown);
+    let listed = read_lock(program_dir).ok().is_some_and(|entries| entries.iter().any(|e| e.file == shown || format!("{}/{}", e.vendor, e.product) == slug));
+    if listed {
+        format!("{} is not here, though {} lists it: `quillo add {}` fetches it again", shown, LOCK_FILE, slug)
+    } else {
+        format!("{} is not here, and {} does not list it: `quillo add {}` fetches it", shown, LOCK_FILE, slug)
+    }
+}
+
 pub fn read_qwep_header(path: &Path) -> Result<PublicHeader, String> {
     not_a_link(path)?;
     let bytes = crate::error::read_file(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
@@ -585,7 +631,9 @@ fn find_lock_entry(program_dir: &Path, qwep_path: &Path) -> Result<LockEntry, St
     entries
         .into_iter()
         .find(|e| e.file == rel || e.file == file_name)
-        .ok_or_else(|| format!("cannot read {}: file not found", qwep_path.display()))
+        // What is missing is quillo.lock's entry, not the file (FEEDBACK108.md, Q-1680; branch
+        // feedback107-109).
+        .ok_or_else(|| format!("{} is not here, and {} has no entry with file = \"{}\"", rel, LOCK_FILE, rel))
 }
 
 fn verify_active_vendor(

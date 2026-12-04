@@ -324,13 +324,14 @@ fn check_lists_what_is_not_confirmed_once_there_is_a_file() {
     let (code, out) = quillo(&d, &["check", "main.qwe"]);
     assert_eq!(code, Some(1), "{}", out);
     assert!(
-        out.contains("quillo.confirmed: line 2: `hosts` is not something quillo.confirmed says"),
+        out.contains("quillo.confirmed:2: error: `hosts` is not something quillo.confirmed says"),
         "{}",
         out
     );
     let (code, out) = quillo_for(&d, &["run", "main.qwe", "--port", "0"], 30);
     assert_eq!(code, Some(2), "{}", out);
-    assert!(out.contains("line 2"), "{}", out);
+    // The file's place as every file's is said (FEEDBACK108.md, Q-1678).
+    assert!(out.contains("quillo.confirmed:2: `hosts`"), "{}", out);
 }
 
 #[test]

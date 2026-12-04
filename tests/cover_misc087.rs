@@ -866,7 +866,7 @@ fn max_memory_in_a_compiled_loop_an_events_stream_and_a_folder_read() {
     let (status, body) = get(port, "/ev?n=20");
     assert_eq!((status, dechunked(&body)), (200, ("data: \"start\"\n\n".to_string(), false)));
     let log = log_holding(&d.join("mem.log"), "error while streaming an answer");
-    assert!(log.contains("quillo: error while streaming an answer: mem.qwe:23: this request's value would be bigger than --max-memory allows (1048576 bytes)"), "{}", log);
+    assert!(log.contains("quillo: error while streaming an answer: mem.qwe:23: this request's value would be bigger than --max-memory allows (1MB)"), "{}", log);
     // 5 of them are 500 KB: all sent; without the limit, the 20 too.
     for (p, n) in [(port, 5), (plain, 20)] {
         let (status, body) = get(p, &format!("/ev?n={}", n));

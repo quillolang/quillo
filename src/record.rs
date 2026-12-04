@@ -106,6 +106,42 @@ impl Why {
         }
     }
 
+    /// Where a request's value is not of the type `t` and what it is there, under `name`, for a
+    /// 400: "`json.items[1].qty` is text, not int". Nothing sent is said, nor a text the type
+    /// holds (its `"a" | "b"`): "not what `Item` takes" then (FEEDBACK108.md, Q-1677; branch
+    /// feedback107-109).
+    #[cold]
+    #[inline(never)]
+    pub fn place_said(&self, name: &str, t: &str) -> String {
+        let path = if self.path.starts_with('…') {
+            self.path.clone()
+        } else if self.path.starts_with('[') || self.path.is_empty() {
+            format!("{}{}", name, self.path)
+        } else {
+            format!("{}.{}", name, self.path)
+        };
+        if self.what == "is missing" {
+            return format!("`{}` is missing", path);
+        }
+        let Some((want, got)) = shape_parts(&self.what) else { return format!("`{}` is not what `{}` takes", path, t) };
+        let kind = match got.split(' ').next().unwrap_or(got) {
+            "null" => "null".to_string(),
+            "str" | "css" => "text".to_string(),
+            k if k.starts_with(['a', 'e', 'i', 'o', 'u']) => format!("an {}", k),
+            k => format!("a {}", k),
+        };
+        if want.contains('"') {
+            return format!("`{}` is {}, not what `{}` takes", path, kind, t);
+        }
+        // A type's one name with its article, "not an int", as a route's pattern says it; a type
+        // of more words as written (Q-1677's review).
+        if want.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            let article = if want.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O']) { "an" } else { "a" };
+            return format!("`{}` is {}, not {} {}", path, kind, article, want);
+        }
+        format!("`{}` is {}, not {}", path, kind, want)
+    }
+
     /// "`address.city` must be str, got int 5"; None for a plain mismatch.
     pub fn text(&self) -> Option<String> {
         match (self.path.is_empty(), self.what.is_empty()) {

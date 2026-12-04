@@ -500,7 +500,8 @@ fn render(rpc: Option<&str>, r: R) -> Result<HttpResponse, Ctrl> {
         },
         Err(Ctrl::Reply(x)) => crate::server::finish(Err(Ctrl::Reply(x))),
         Err(Ctrl::Error(e)) => {
-            eprintln!("quillo: error in server fn `{}`: {:#}", name, e);
+            // As every server fn's error is logged (FEEDBACK108.md, Q-1686; branch feedback107-109).
+            crate::server::server_fn_failed(&format!("server fn `{}`", name), &e);
             json(500, serde_json::json!({ "error": crate::server::rpc_failure(name, &e) }))
         }
     })

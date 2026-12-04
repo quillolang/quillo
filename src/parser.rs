@@ -694,6 +694,13 @@ fn can_start_expr(t: &Tok) -> bool {
 /// well, but such names may be the same: `{ user.id: int, order.id: int }` tests two ids, which
 /// is no name written twice (found in review); a name written out may be none of them.
 fn bound_twice(p: &Pattern) -> Option<String> {
+    bound_twice_in(p, false)
+}
+
+/// `bound_twice`, for a route's patterns where `request`: there a field in `json` that is a list of
+/// one pattern not a type test (`pairs: [{ k: str }]`) binds its own name and none of its item's
+/// (FEEDBACK108.md, Q-1677; branch feedback107-109; user decision 2026-12-04).
+fn bound_twice_in(p: &Pattern, request: bool) -> Option<String> {
     // Each name, and whether it is written out (`x`, `as x`, `..x`), not a tested field's.
     fn put(n: &str, written: bool, out: &mut Vec<(String, bool)>) -> Option<String> {
         if out.iter().any(|(m, w)| m == n && (written || *w)) {
@@ -702,25 +709,30 @@ fn bound_twice(p: &Pattern) -> Option<String> {
         out.push((n.to_string(), written));
         None
     }
-    fn names(p: &Pattern, out: &mut Vec<(String, bool)>) -> Option<String> {
+    // `json`: 0 outside a request, 1 at a request pattern, 2 inside its `json`.
+    fn names(p: &Pattern, out: &mut Vec<(String, bool)>, json: u8) -> Option<String> {
         match p {
             Pattern::Wild | Pattern::Lit(_) | Pattern::Type(_) => None,
             Pattern::Bind(n) => put(n.as_str(), true, out),
-            Pattern::As(q, n) => names(q, out).or_else(|| put(n, true, out)),
-            Pattern::List(items, rest) => items.iter().find_map(|q| names(q, out)).or_else(|| match rest {
+            Pattern::As(q, n) if json == 2 && q.is_json_item_list() => put(n, true, out),
+            Pattern::As(q, n) => names(q, out, json).or_else(|| put(n, true, out)),
+            Pattern::List(items, rest) => items.iter().find_map(|q| names(q, out, json)).or_else(|| match rest {
                 Some(Some(n)) => put(n, true, out),
                 _ => None,
             }),
-            Pattern::Record(fields) => fields.iter().find_map(|f| match f.path.last() {
-                Some(n) if f.pat.is_type_test() => put(n, false, out),
-                _ => names(&f.pat, out),
+            Pattern::Record(fields) => fields.iter().find_map(|f| {
+                let j = if json == 2 || (json == 1 && f.path[0] == "json") { 2 } else { 0 };
+                match f.path.last() {
+                    Some(n) if f.pat.is_type_test() || (j == 2 && f.pat.is_json_item_list()) => put(n, false, out),
+                    _ => names(&f.pat, out, j),
+                }
             }),
             Pattern::Alt(ps) => {
                 let before = out.len();
                 let mut all: Vec<(String, bool)> = Vec::new();
                 for q in ps {
                     let mut own = out[..before].to_vec();
-                    if let Some(n) = names(q, &mut own) {
+                    if let Some(n) = names(q, &mut own, json) {
                         return Some(n);
                     }
                     for (n, w) in own.drain(before..) {
@@ -739,7 +751,7 @@ fn bound_twice(p: &Pattern) -> Option<String> {
             }
         }
     }
-    names(p, &mut Vec::new())
+    names(p, &mut Vec::new(), u8::from(request))
 }
 
 /// The names that more than one field `p` tests binds, each with those fields' paths and the
@@ -747,6 +759,11 @@ fn bound_twice(p: &Pattern) -> Option<String> {
 /// until `id` is used, and then the last field's is the one taken (found in review). Alternatives
 /// each bind their own.
 fn tested_twice(p: &Pattern) -> Vec<(String, Vec<String>, String)> {
+    tested_twice_in(p, false)
+}
+
+/// `tested_twice`, for a route's patterns where `request` (see `bound_twice_in`).
+fn tested_twice_in(p: &Pattern, request: bool) -> Vec<(String, Vec<String>, String)> {
     fn test_text(p: &Pattern) -> String {
         match p {
             Pattern::Type(t) => t.clone(),
@@ -756,22 +773,24 @@ fn tested_twice(p: &Pattern) -> Vec<(String, Vec<String>, String)> {
             _ => "...".into(),
         }
     }
-    fn names(p: &Pattern, at: &[String], out: &mut Vec<(String, String, String)>) {
+    fn names(p: &Pattern, at: &[String], out: &mut Vec<(String, String, String)>, json: u8) {
         match p {
-            Pattern::As(q, _) => names(q, at, out),
-            Pattern::List(items, _) => items.iter().for_each(|q| names(q, at, out)),
+            Pattern::As(q, _) if json == 2 && q.is_json_item_list() => {}
+            Pattern::As(q, _) => names(q, at, out, json),
+            Pattern::List(items, _) => items.iter().for_each(|q| names(q, at, out, json)),
             Pattern::Alt(ps) => {
                 if let Some(q) = ps.first() {
-                    names(q, at, out);
+                    names(q, at, out, json);
                 }
             }
             Pattern::Record(fields) => {
                 for f in fields {
                     let mut path = at.to_vec();
                     path.extend(f.path.iter().cloned());
+                    let j = if json == 2 || (json == 1 && f.path[0] == "json") { 2 } else { 0 };
                     match f.path.last() {
-                        Some(n) if f.pat.is_type_test() => out.push((n.clone(), path.join("."), test_text(&f.pat))),
-                        _ => names(&f.pat, &path, out),
+                        Some(n) if f.pat.is_type_test() || (j == 2 && f.pat.is_json_item_list()) => out.push((n.clone(), path.join("."), test_text(&f.pat))),
+                        _ => names(&f.pat, &path, out, j),
                     }
                 }
             }
@@ -779,7 +798,7 @@ fn tested_twice(p: &Pattern) -> Vec<(String, Vec<String>, String)> {
         }
     }
     let mut all = Vec::new();
-    names(p, &[], &mut all);
+    names(p, &[], &mut all, u8::from(request));
     let mut out: Vec<(String, Vec<String>, String)> = Vec::new();
     for (n, path, test) in all {
         match out.iter_mut().find(|(m, _, _)| *m == n) {
@@ -794,7 +813,12 @@ fn tested_twice(p: &Pattern) -> Vec<(String, Vec<String>, String)> {
 /// Refused where a name more than one tested field of `p` binds is used in `uses`: which field's
 /// it is cannot be told (see `tested_twice`).
 fn tested_once(p: &Pattern, uses: &[&Expr], line: u32) -> PResult<()> {
-    for (n, paths, test) in tested_twice(p) {
+    tested_once_in(p, false, uses, line)
+}
+
+/// `tested_once`, for a route's patterns where `request` (see `bound_twice_in`).
+fn tested_once_in(p: &Pattern, request: bool, uses: &[&Expr], line: u32) -> PResult<()> {
+    for (n, paths, test) in tested_twice_in(p, request) {
         let mut used = false;
         for u in uses {
             crate::check::walk_expr(u, &mut |e| used |= matches!(e, Expr::Ident(m, _) if m.as_str() == n));
@@ -3285,10 +3309,10 @@ impl Parser {
         all.extend(query.iter().cloned());
         all.extend(body_pat.iter().cloned());
         let together = Pattern::List(all, None);
-        if let Some(n) = bound_twice(&together) {
+        if let Some(n) = bound_twice_in(&together, true) {
             return Err(QuilloError::new(format!("`{}` is bound twice by this route, by two of its path, its query pattern and its request pattern: name one apart with `as` (`? {{ {}: str as query_{} }}`)", n, n, n), line));
         }
-        tested_once(&together, &[&body], line)?;
+        tested_once_in(&together, true, &[&body], line)?;
         let uses_request = body_pat.is_some()
             || names_request(&body)
             || query.as_ref().map_or(false, pattern_names_request);

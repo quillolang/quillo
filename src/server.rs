@@ -1966,13 +1966,15 @@ impl Interp {
             }
             let why = closest.and_then(|(_, (r, at, val, place, mode))| {
                 let pat = check_pattern(r, *at)?;
-                Some(format!("{} ({}): {}", r.shown(), route_written_at(r), self.why_no_match(pat, val, place, *mode)))
+                Some((r.shown(), route_written_at(r), self.why_no_match(pat, val, place, *mode)))
             });
-            if let Some(why) = &why {
-                crate::httpd::warning_line(&format!("400: {}", why));
+            // The log line names the request once, as every line of the log does: `POST /form (rid
+            // …): 400 (r.qwe:14): …` (FEEDBACK108.md, Q-1686; branch feedback107-109).
+            if let Some((_, at, msg)) = &why {
+                crate::httpd::warning_line(&format!("400 ({}): {}", at, msg));
             }
             match why.filter(|_| SHOW_ERRORS.load(std::sync::atomic::Ordering::Relaxed)) {
-                Some(why) => plain(400, &format!("bad request: no route pattern matches this request\n{}\n", why)),
+                Some((shown, at, msg)) => plain(400, &format!("bad request: no route pattern matches this request\n{} ({}): {}\n", shown, at, msg)),
                 None => plain(400, "bad request: no route pattern matches this request\n"),
             }
         } else if !KNOWN_METHODS.contains(&method) && !routes.iter().any(|r| r.method == method && r.method != crate::ast::GUARD_METHOD) {
@@ -2285,10 +2287,12 @@ impl Interp {
         self.in_job = true;
         let ran = self.call(&job.f, Vec::new(), 0);
         self.in_job = false;
-        match finish(ran) {
-            r if r.status >= 500 => r,
-            _ => plain(200, "ok\n"),
+        // Logged as the job, not as the request to the server itself that ran it (FEEDBACK108.md,
+        // Q-1681; branch feedback107-109).
+        if job_failed(&job.said, &ran) {
+            return plain(500, "internal error\n");
         }
+        plain(200, "ok\n")
     }
 
     /// A tick (`every` at the top of a program), asked for by its thread (see
@@ -2314,10 +2318,13 @@ impl Interp {
         self.in_job = true;
         let ran = self.call(&tick.f, Vec::new(), 0);
         self.in_job = false;
-        match finish(ran) {
-            r if r.status >= 500 => r,
-            _ => plain(200, "ok\n"),
+        // Its error said as the tick's, `every(300, tick) (t4.qwe:5): …`, once for a run of the
+        // same one, and no access line for the request that ran it, which is the server's own
+        // (FEEDBACK108.md, Q-1681; branch feedback107-109).
+        if job_failed(&tick.said, &ran) {
+            return plain(500, "internal error\n");
         }
+        plain(200, "ok\n")
     }
 
     /// What a program this one mounts is given for `path` (`parent_rules`): this one's rules, and
@@ -3009,7 +3016,7 @@ impl Interp {
             // function's own, hidden as its body's is, its text to the log: its file, line and
             // message went to any caller in the 400 (FEEDBACK75.md, Q-1086; branch feedback75).
             Err((p, Ctrl::Error(e))) => {
-                eprintln!("quillo: error in server fn `{}`, making its argument `{}`: {:#}", name, p, e);
+                server_fn_failed(&format!("server fn `{}`, making its argument `{}`", name, p), &e);
                 return rpc_failed(name, &e);
             }
             Err((p, _)) => return rpc_error(400, &format!("argument `{}` of `{}` could not be made", p, c.def.name)),
@@ -3040,7 +3047,7 @@ impl Interp {
                 },
                 Err(Ctrl::Reply(r)) => rpc_response(&self.base_dir, &self.base, name, &r),
                 Err(Ctrl::Error(e)) => {
-                    eprintln!("quillo: error in server fn `{}`: {:#}", name, e);
+                    server_fn_failed(&format!("server fn `{}`", name), &e);
                     rpc_failed(name, &e)
                 }
             };
@@ -3096,7 +3103,7 @@ impl Interp {
                     },
                     Err(Ctrl::Reply(r)) => return rpc_response(&self.base_dir, &self.base, name, &r),
                     Err(Ctrl::Error(e)) => {
-                        eprintln!("quillo: error in server fn `{}`: {:#}", name, e);
+                        server_fn_failed(&format!("server fn `{}`", name), &e);
                         return rpc_failed(name, &e);
                     }
                 });
@@ -4900,9 +4907,136 @@ pub fn hidden(v: &Value) -> Option<Value> {
     Some(without_hidden_errors(v))
 }
 
+/// Under `--watch`, what `hidden` leaves whole: each error a builtin made in a route's answer, to
+/// the log as production logs it, and with its place before its text for the page, `r.qwe:5:
+/// `int`: "abc" is not an int`. The development mode said less than production: no log line and
+/// no place (FEEDBACK108.md, Q-1673; branch feedback107-109). None where `v` holds none.
+/// `hidden` for a route's answer: the same walk as before for an answer that holds none, and
+/// `--watch` looked at only when it holds one, never for an answer as it is (Q-1673's review).
+#[inline]
+fn hidden_in_answer(v: &Value) -> Option<Value> {
+    if !holds_hidden_error(v) {
+        return None;
+    }
+    shown_or_hidden(v)
+}
+
+#[cold]
+#[inline(never)]
+fn shown_or_hidden(v: &Value) -> Option<Value> {
+    if SHOW_ERRORS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Some(placed_at(v, 0));
+    }
+    Some(without_hidden_errors(v))
+}
+
+/// `shown_or_hidden` of `v` under `--watch`, `depth` levels down, as `without_hidden_at` goes.
+#[cold]
+fn placed_at(v: &Value, depth: usize) -> Value {
+    let inner = |x: &Value| crate::value::deeper(depth + 1, || placed_at(x, depth + 1));
+    match v {
+        Value::Err(e, false, at) => {
+            log_hidden(e, at);
+            let place = crate::interp::place_said(*at);
+            match &***e {
+                Value::Str(text) if !place.is_empty() => Value::Err(std::sync::Arc::new(crate::value::Inner::new(Value::str(format!("{}: {}", place, text)))), false, *at),
+                _ => v.clone(),
+            }
+        }
+        Value::Err(e, true, at) => Value::Err(std::sync::Arc::new(crate::value::Inner::new(inner(e))), true, *at),
+        Value::List(l) => Value::list(l.iter().map(inner).collect()),
+        Value::Map(m) => Value::map(m.iter().map(|(k, x)| (k.clone(), inner(x))).collect()),
+        other => other.clone(),
+    }
+}
+
 /// `hidden`, for a value owned here.
 pub fn for_visitor(v: Value) -> Value {
     hidden(&v).unwrap_or(v)
+}
+
+/// The error a tick or a job (`said`, `every(300, tick) (t4.qwe:5)`) ended with, if it did, to the
+/// log under its own name: the same error again is not said again but counted, and the count is
+/// said when another error comes, when it next runs well, or a minute after the last line
+/// (FEEDBACK108.md, Q-1681; branch feedback107-109). Whether it failed.
+#[inline(never)]
+fn job_failed(said: &str, ran: &Result<Value, Ctrl>) -> bool {
+    let (text, calls) = match ran {
+        Ok(Value::Err(e, _, at)) | Err(Ctrl::Return(Value::Err(e, _, at))) => {
+            let text = crate::value::told(|| e.display());
+            // Anyone can try a subdomain (see `log_hidden`).
+            if text.starts_with("db: there is no tenant") {
+                return true;
+            }
+            (at.before(&text), Vec::new())
+        }
+        Err(Ctrl::Error(e)) if !e.msg.contains(crate::interp::PREFETCH_REFUSED) => {
+            let head = format!("{}", e);
+            let full = format!("{:#}", e);
+            let calls: Vec<String> = full.get(head.len()..).unwrap_or("").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+            (head, calls)
+        }
+        _ => {
+            if REPEATED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|m| m.contains_key(said)) {
+                repeats_said(said, None);
+            }
+            return false;
+        }
+    };
+    repeats_said(said, Some((text, calls)));
+    true
+}
+
+/// Each tick's or job's last error, how many times it came again unsaid, and when it was last
+/// said (`job_failed`).
+type Repeats = std::collections::HashMap<String, (String, u64, std::time::Instant)>;
+static REPEATED: Mutex<Option<Repeats>> = Mutex::new(None);
+
+/// `job_failed`'s log: `failed` its error now, or None where it ran well.
+#[cold]
+fn repeats_said(said: &str, failed: Option<(String, Vec<String>)>) {
+    let mut lock = REPEATED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let all = lock.get_or_insert_with(Default::default);
+    let count_said = |n: u64| if n == 1 { "the same error came once more".to_string() } else { format!("the same error came {} more times", n) };
+    match failed {
+        None => {
+            if let Some((_, n, _)) = all.remove(said) {
+                if n > 0 {
+                    crate::httpd::error_line_as(Some(said.to_string()), &format!("{}, then it ran without one", count_said(n)), &[]);
+                }
+            }
+        }
+        Some((text, calls)) => match all.get_mut(said) {
+            Some((last, n, when)) if *last == text => {
+                *n += 1;
+                if when.elapsed() >= std::time::Duration::from_secs(60) {
+                    crate::httpd::error_line_as(Some(said.to_string()), &format!("{} in the last minute: {}", count_said(*n), text), &[]);
+                    *n = 0;
+                    *when = std::time::Instant::now();
+                }
+            }
+            other => {
+                if let Some((_, n, _)) = other {
+                    if *n > 0 {
+                        crate::httpd::error_line_as(Some(said.to_string()), &count_said(*n), &[]);
+                    }
+                }
+                crate::httpd::error_line_as(Some(said.to_string()), &text, &calls);
+                all.insert(said.to_string(), (text, 0, std::time::Instant::now()));
+            }
+        },
+    }
+}
+
+/// An error a server fn stopped with, as a line of the log shaped as every other: the request and
+/// its rid first, then `server fn `save`: t3.qwe:8: division by zero`, and the calls it came
+/// through. It had no rid (FEEDBACK108.md, Q-1686; branch feedback107-109).
+#[cold]
+pub(crate) fn server_fn_failed(what: &str, e: &crate::error::QuilloError) {
+    let head = format!("{}", e);
+    let full = format!("{:#}", e);
+    let calls: Vec<String> = full.get(head.len()..).unwrap_or("").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    crate::httpd::error_line_with(&format!("{}: {}", what, head), &calls);
 }
 
 /// Turns what a route produced into an HTTP response.
@@ -5076,6 +5210,19 @@ fn value_response(v: Value) -> HttpResponse {
     }
 }
 
+/// Why an answer's value could not be written as JSON, for the log: a function in it named by its
+/// place in the answer, `answer.items[2].handler` (FEEDBACK108.md, Q-1682; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn answer_unwritten(why: &str) -> String {
+    match why.strip_prefix('`').and_then(|w| w.strip_suffix("` is a function, which cannot be written as JSON")) {
+        Some(p) if p.starts_with('[') => format!("`answer{}` is a function, which JSON cannot hold", p),
+        Some(p) => format!("`answer.{}` is a function, which JSON cannot hold", p),
+        None if why == "a function cannot be written as JSON" => "`answer` is a function, which JSON cannot hold".to_string(),
+        None => format!("the answer's value cannot be written as JSON: {}", why),
+    }
+}
+
 /// Markup's type: XML when its root says it is in a namespace other than HTML's (a sitemap's
 /// `<urlset xmlns=...>`, a feed), or it starts `<?xml`; SVG when its root is `<svg>`; else HTML
 /// (FEEDBACK36.md, Q-451; branch feedback36-39).
@@ -5129,7 +5276,7 @@ pub(crate) fn render_response(r: &Response) -> HttpResponse {
                 // limit is set: a compare for each piece cost a JSON answer 100 to 270
                 // instructions more.
                 let mut out = Vec::new();
-                let v = hidden(other);
+                let v = hidden_in_answer(other);
                 let v = v.as_ref().unwrap_or(other);
                 let written = if crate::httpd::MEMORY_LIMITED.load(std::sync::atomic::Ordering::Relaxed) {
                     v.json_into_held(&mut out, crate::builtins::JSON_MOST, crate::builtins::JSON_DEEPEST)
@@ -5138,7 +5285,7 @@ pub(crate) fn render_response(r: &Response) -> HttpResponse {
                 };
                 if let Err(why) = written {
                     let why = why.unwrap_or_else(crate::httpd::over_memory);
-                    crate::httpd::error_line_with(&format!("the answer's value cannot be written as JSON: {}", why), &[]);
+                    crate::httpd::error_line_with(&answer_unwritten(&why), &[]);
                     return HttpResponse { status: 500, headers: vec![("content-type".into(), "application/json".into())], body: br#"{"error":"internal error"}"#.to_vec() };
                 }
                 (Some("application/json"), out)
@@ -6928,7 +7075,9 @@ impl Worker {
         // logged (FEEDBACK12.md, Q-080; branch feedback12-fixes).
         let delivery = req.url.starts_with("/_quillo/udp/") || req.url.starts_with("/_quillo/channel/")
             || (req.url == "/_quillo/later" && resp.status == 200)
-            || (req.url.starts_with("/_quillo/tick/") && resp.status == 200)
+            // One that failed too, which its own line says (FEEDBACK108.md, Q-1681; branch
+            // feedback107-109); only the server's own request, by its token.
+            || (req.url.starts_with("/_quillo/tick/") && (resp.status == 200 || (resp.status == 500 && is_job_request(&req))))
             // Channels between the app and a service apart, as channel
             // messages are (FEEDBACK12.md, Q-087; branch open-fixes); a refusal is logged.
             || ((req.url.starts_with("/_quillo/service-channel") || req.url == "/_quillo/channel-relay") && resp.status == 200)

@@ -409,8 +409,15 @@ route POST /q { query: { page: int } } = "q"
 route POST /q { form: { page: int, size: int } } = "f"
 "#;
 
+// The log line names the request once, then the 400 and the route's place: `POST /two (rid …): 400
+// (main.qwe:4): …` (FEEDBACK108.md, Q-1686).
 fn misses(r: &Run, path: &str) -> Vec<String> {
-    r.log().lines().filter_map(|l| l.split_once(&format!("400: POST {} (", path)).map(|(_, rest)| rest.to_string())).collect()
+    let request = format!("quillo: warning: POST {}", path);
+    r.log()
+        .lines()
+        .filter(|l| l.split(" (rid ").next().is_some_and(|head| head == request || head.starts_with(&format!("{}?", request))))
+        .filter_map(|l| l.split_once("): 400 (").map(|(_, rest)| rest.to_string()))
+        .collect()
 }
 
 const JSON: [(&str, &str); 1] = [("Content-Type", "application/json")];
@@ -558,13 +565,13 @@ fn a_file_in_a_form_field_is_said_to_be_one() {
         [
             "1): `form.name` is a file (hello.txt), not a str; it is in request.files.name (the route ran with its default)".to_string(),
             "2): `form.name` is a file (hello.txt), not a str; it is in request.files.name".to_string(),
-            "3): `form.name` is a file (héllo ✓.txt), not what its pattern takes; it is in request.files.name".to_string(),
+            "3): `form.name` is a file (héllo ✓.txt), not a str or null; it is in request.files.name".to_string(),
             "4): `form.age` is a file (ab.txt), not an int; it is in request.files.age (the route ran with its default)".to_string(),
             format!("1): `form.name` is a file ({}), not a str; it is in request.files.name (the route ran with its default)", &long[..80]),
             "5): `form.name` is a file (e.txt), not a str; it is in request.files.name (the route ran with its default)".to_string(),
         ]
     );
-    assert!(said[1].contains("400: POST /b"), "{}", said[1]);
+    assert!(said[1].contains("quillo: warning: POST /b (rid ") && said[1].contains("): 400 (main.qwe:2): "), "{}", said[1]);
     assert_eq!(r.log().lines().filter(|l| l.contains("is a file")).count(), 6, "{}", r.log());
     // A field missing and no file: as before.
     assert_eq!(upload(&r, "/b", &[("other", None, "x")]).status, 400);

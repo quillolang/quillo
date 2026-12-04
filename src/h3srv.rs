@@ -639,6 +639,9 @@ mod imp {
                     Ok(Ok(Some(mut chunk))) => {
                         let n = chunk.remaining();
                         if body.len().saturating_add(n) > max_body {
+                            // The limit as it was set, in the log; the client is told as before
+                            // (FEEDBACK108.md, Q-1685, and its review; branch feedback107-109).
+                            crate::httpd::log_refused_stream(&method, &url, "HTTP/3.0", 413, &crate::httpd::body_over(None, max_body, ""));
                             let _ = send_simple(&mut stream, 413, "request body too large\n").await;
                             return;
                         }
@@ -668,6 +671,9 @@ mod imp {
             match crate::httpd::decode_gzip_body(&mut hs, body, max_body) {
                 Ok(b) => b,
                 Err((status, msg)) => {
+                    if msg == crate::httpd::DECOMPRESSED_TOO_LARGE {
+                        crate::httpd::log_refused_stream(&method, &url, "HTTP/3.0", status, &crate::httpd::body_over(None, max_body, " once decompressed"));
+                    }
                     let _ = send_simple(&mut stream, status, &format!("{}\n", msg)).await;
                     return;
                 }

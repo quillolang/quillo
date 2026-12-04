@@ -249,7 +249,7 @@ fn rss_growth<R>(pid: u32, f: impl FnOnce() -> R) -> (R, u64) {
 
 const ADD: &str = "server fn add(a: int, b: int) -> int {\n    return a + b\n}\nserver fn tally(xs: list) -> int {\n    return len(xs)\n}\nserver fn echo(x) -> str {\n    return `${type_of(x)} ${x}`\n}\nserver fn file_size(f: map) -> int {\n    return f.size\n}\n";
 
-const STOP_8MB: &str = r#"{"error":"this request's value would be bigger than --max-memory allows (8388608 bytes)"}"#;
+const STOP_8MB: &str = r#"{"error":"this request's value would be bigger than --max-memory allows (8MB)"}"#;
 
 /// A server fn's call of 1 MB of zeros, `[[0,0,...]]`, is read into values with a budget and makes
 /// what they take, not serde's tree and a copy of it (90 MB on 0.8.7); 4 MB, past the budget, is
@@ -293,7 +293,7 @@ fn a_calls_marks_are_held_with_its_json() {
     let _limit = Limit::set(64 << 20);
     let marks = |n: usize| format!("[{}]", list_of(r#"{"$":["k",0]}"#, n));
     let (r, peak) = peak_of(|| rpc(&mut it, "tally", &marks(140_000)));
-    assert_eq!(r, (500, r#"{"error":"this request's value would be bigger than --max-memory allows (67108864 bytes)"}"#.to_string()));
+    assert_eq!(r, (500, r#"{"error":"this request's value would be bigger than --max-memory allows (64MB)"}"#.to_string()));
     assert!(peak < 80 * MB, "{} MB", peak / MB);
     assert_eq!(rpc(&mut it, "tally", &marks(10_000)), (200, r#"{"ok":10000}"#.to_string()));
     assert_eq!(rpc(&mut it, "echo", r#"[{"$":["$k",{"$dec":"1.5"}]}]"#), (200, r#"{"ok":"map { \"$k\": 1.5m }"}"#.to_string()));
@@ -446,7 +446,7 @@ fn json_from_page_is_held_to_the_memory_limit() {
     {
         let _limit = Limit::set(1 << 20);
         let (e, peak) = peak_of(|| json_from_page(list_of("0", 100_000).as_bytes()).unwrap_err());
-        assert!(e.contains("--max-memory allows (1048576 bytes)"), "{}", e);
+        assert!(e.contains("--max-memory allows (1MB)"), "{}", e);
         assert!(peak < 4 * MB, "{} MB", peak / MB);
         assert_eq!(json_from_page(list_of("0", 1_000).as_bytes()).unwrap().as_array().unwrap().len(), 1_000);
         let long = format!("[\"{}\"]", "a".repeat(2 << 20));
@@ -579,7 +579,7 @@ fn under_a_memory_limit_a_visitors_json_has_its_room() {
     assert!(r.is_err());
     assert!(peak < 12 * MB, "{} MB", peak / MB);
     let unheld = Value::parse_json_body(&list_of("{}", 100_000), false).unwrap();
-    assert!(unheld.is_err_and(|e| e.to_string().contains("--max-memory allows (8388608 bytes)")));
+    assert!(unheld.is_err_and(|e| e.to_string().contains("--max-memory allows (8MB)")));
     let one_key = list_of(r#"{"a":0}"#, 920_000);
     let (r, peak) = peak_of(|| Value::parse_json_body(&one_key, true));
     assert!(r.is_err());
@@ -1905,9 +1905,9 @@ fn a_subject_header_and_the_options_rules() {
     let (code, said) = refused(&["--trust-proxy", "127.0.0.1", "--client-cert-subject"]);
     assert!(code == Some(2) && said.contains("--client-cert-subject says how the header --client-cert-header names is written"), "{}", said);
     let (code, said) = refused(&["--trust-proxy", "127.0.0.1", "--user-header", "x:y"]);
-    assert!(code == Some(2) && said.contains("--user-header needs a header's name"), "{}", said);
+    assert!(code == Some(2) && said.contains("--user-header is a header's name, as x-remote-user, got \"x:y\""), "{}", said);
     let (code, said) = refused(&["--trust-proxy", "127.0.0.1", "--user-header", "a", "--user-header", "b"]);
-    assert!(code == Some(2) && said.contains("--user-header needs a header's name, as x-remote-user, once"), "{}", said);
+    assert!(code == Some(2) && said.contains("--user-header is given twice: give it once"), "{}", said);
 }
 
 /// Under `--split`, a service has the visitor's `request.client_cert` and `request.remote_user` as

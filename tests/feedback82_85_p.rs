@@ -113,7 +113,7 @@ fn a_switch_turned_off_stays_off() {
         assert_eq!(p.switched_off(k), Some(Path::new("layer0")), "{}", k);
         let p = layers(&[&format!("[run]\n{} = true\n", k)]).unwrap();
         assert_eq!(p.switched_off(k), None, "true alone turns nothing off: {}", k);
-        assert!(layers(&[&format!("[run]\n{} = \"no\"\n", k)]).unwrap_err().contains("wrong kind of value"));
+        assert!(layers(&[&format!("[run]\n{} = \"no\"\n", k)]).unwrap_err().contains(&format!("`run.{}` is true or false, not \"no\"", k)));
     }
     let p = layers(&["[run]\ncheck = true\n", "[run]\ncheck = false\n"]).unwrap();
     assert!(p.run.check);
@@ -221,7 +221,7 @@ fn env_set_is_forced_and_only_added_to() {
 #[test]
 fn what_a_run_section_does_not_say_is_refused() {
     let e = layers(&["[run]\nport = 80\n"]).unwrap_err();
-    assert!(e.contains("`run.port` is not something a policy says") && e.contains("run.trust_proxy"), "{}", e);
+    assert!(e.contains("`run.port` is not something a policy says: `[run]` says trust_proxy,"), "{}", e);
     assert!(layers(&["[fs]\nread = true\n"]).is_err());
     // include and require_path are the host's file's alone.
     assert!(layers(&["include = [\"/x.toml\"]\n"]).unwrap_err().contains("is said only by the host's file"));

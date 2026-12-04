@@ -101,7 +101,7 @@ fn an_options_value_may_follow_an_equals_sign() {
     let o = quillo(&dir, &["run", "--log=off", "app.qwe"]);
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(out(&o), "ran\n");
-    assert_eq!(refused(&dir, &["run", "app.qwe", "--log=loud"]), (2, "quillo: --log is text, json or off\n".into()));
+    assert_eq!(refused(&dir, &["run", "app.qwe", "--log=loud"]), (2, "quillo: --log is text, json or off, got \"loud\"\n".into()));
     assert_eq!(refused(&dir, &["run", "app.qwe", "--watch=yes"]), (2, "quillo: `--watch` takes no value: write `--watch` alone\n".into()));
     assert_eq!(refused(&dir, &["run", "app.qwe", "--no-check=1"]), (2, "quillo: `--no-check` takes no value: write `--no-check` alone\n".into()));
 }
@@ -126,29 +126,29 @@ fn an_unknown_option_is_named_with_what_was_probably_meant() {
 fn a_bad_options_value_says_what_it_takes() {
     let dir = folder("values", &[("app.qwe", PRINTS)]);
     for (option, value, said) in [
-        ("--service-url", "billing", "--service-url is name=http://host:port (billing=http://10.0.0.5:8081)"),
-        ("--service-url", "=http://10.0.0.5:8081", "--service-url is name=http://host:port (billing=http://10.0.0.5:8081)"),
-        ("--service-url", "billing=ftp://10.0.0.5", "--service-url is name=http://host:port (billing=http://10.0.0.5:8081)"),
-        ("--scale", "risk", "--scale is a service and how many copies of it, 1 to 64: --scale risk=3"),
-        ("--scale", "risk=many", "--scale is a service and how many copies of it, 1 to 64: --scale risk=3"),
-        ("--scale", "risk=0", "--scale is a service and how many copies of it, 1 to 64: --scale risk=3"),
-        ("--scale", "risk=65", "--scale is a service and how many copies of it, 1 to 64: --scale risk=3"),
-        ("--scale", "=3", "--scale is a service and how many copies of it, 1 to 64: --scale risk=3"),
-        ("--join", "app:8080", "--join is the address of the app to join: --join http://app:8080"),
-        ("--base", "shop", "--base is a path such as /shop"),
-        ("--base", "/a//b", "--base is a path such as /shop"),
-        ("--base", "/shop?x=1", "--base is a path such as /shop"),
-        ("--wt-port", "0", "--wt-port needs a port number"),
-        ("--wt-port", "seventy", "--wt-port needs a port number"),
-        ("--wt-port", "70000", "--wt-port needs a port number"),
-        ("--log", "loud", "--log is text, json or off"),
+        ("--service-url", "billing", "--service-url is name=http://host:port (billing=http://10.0.0.5:8081), got \"billing\""),
+        ("--service-url", "=http://10.0.0.5:8081", "--service-url is name=http://host:port (billing=http://10.0.0.5:8081), got \"=http://10.0.0.5:8081\""),
+        ("--service-url", "billing=ftp://10.0.0.5", "--service-url is name=http://host:port (billing=http://10.0.0.5:8081), got \"billing=ftp://10.0.0.5\""),
+        ("--scale", "risk", "--scale is a service and how many copies of it, 1 to 64: --scale risk=3, got \"risk\""),
+        ("--scale", "risk=many", "--scale is a service and how many copies of it, 1 to 64: --scale risk=3, got \"risk=many\""),
+        ("--scale", "risk=0", "--scale is a service and how many copies of it, 1 to 64: --scale risk=3, got \"risk=0\""),
+        ("--scale", "risk=65", "--scale is a service and how many copies of it, 1 to 64: --scale risk=3, got \"risk=65\""),
+        ("--scale", "=3", "--scale is a service and how many copies of it, 1 to 64: --scale risk=3, got \"=3\""),
+        ("--join", "app:8080", "--join is the address of the app to join: --join http://app:8080, got \"app:8080\""),
+        ("--base", "shop", "--base is a path such as /shop, got \"shop\""),
+        ("--base", "/a//b", "--base is a path such as /shop, got \"/a//b\""),
+        ("--base", "/shop?x=1", "--base is a path such as /shop, got \"/shop?x=1\""),
+        ("--wt-port", "0", "--wt-port is a port number from 1 to 65535, got \"0\""),
+        ("--wt-port", "seventy", "--wt-port is a port number from 1 to 65535, got \"seventy\""),
+        ("--wt-port", "70000", "--wt-port is a port number from 1 to 65535, got \"70000\""),
+        ("--log", "loud", "--log is text, json or off, got \"loud\""),
         ("--max-body", "0", "--max-body is a size such as 50MB, 512KB or 2GB (or a number of bytes), got \"0\""),
         ("--max-body", "lots", "--max-body is a size such as 50MB, 512KB or 2GB (or a number of bytes), got \"lots\""),
         ("--max-body", "1.5GB", "--max-body is a size such as 50MB, 512KB or 2GB (or a number of bytes), got \"1.5GB\""),
-        ("--instances", "0", "--instances needs a positive number"),
-        ("--instances", "two", "--instances needs a positive number"),
-        ("--workers", "0", "--workers needs a positive number"),
-        ("--workers", "-1", "--workers needs a positive number"),
+        ("--instances", "0", "--instances is a positive number, got \"0\""),
+        ("--instances", "two", "--instances is a positive number, got \"two\""),
+        ("--workers", "0", "--workers is a positive number, got \"0\""),
+        ("--workers", "-1", "--workers is a positive number, got \"-1\""),
     ] {
         let (code, text) = refused(&dir, &["run", "app.qwe", option, value]);
         assert_eq!(code, 2, "{} {}", option, value);

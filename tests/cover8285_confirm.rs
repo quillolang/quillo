@@ -336,7 +336,7 @@ fn confirm_says_its_usage_and_stops_on_what_it_cannot_take() {
     write(&d, "quillo.confirmed", "[\"main.qwe\"]\nhosts = [\"api.example.com\"]\n");
     let (code, out) = quillo(&d, &["confirm", "--yes"]);
     assert_eq!(code, Some(2), "{}", out);
-    assert!(out.contains("quillo confirm: ./quillo.confirmed: line 2: `hosts` is not something quillo.confirmed says"), "{}", out);
+    assert!(out.contains("quillo confirm: quillo.confirmed:2: `hosts` is not something quillo.confirmed says"), "{}", out);
     assert_eq!(read(&d.join("quillo.confirmed")), "[\"main.qwe\"]\nhosts = [\"api.example.com\"]\n");
     std::fs::remove_file(d.join("quillo.confirmed")).unwrap();
     std::fs::create_dir_all(d.join("quillo.confirmed")).unwrap();
@@ -374,27 +374,27 @@ fn a_hand_written_file_is_read_at_the_edges_of_its_form() {
     for text in ["[\"\"]\n", "[]\n", "[  ]\n"] {
         let (code, out) = check(text);
         assert_eq!(code, Some(1), "{}", out);
-        assert!(out.contains("quillo.confirmed: line 1: a file's block names its file"), "{:?}: {}", text, out);
+        assert!(out.contains("quillo.confirmed:1: error: a file's block names its file"), "{:?}: {}", text, out);
     }
     let hash = "a".repeat(64);
     let (code, out) = check(&format!("[\"main.qwe\"]\nhttp = [\"api.example.com\"]\n\n[\"p.qwer\"]\nsha256 = \"{}\" \"{}\"\n", hash, hash));
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("quillo.confirmed: line 5: one text after `=`"), "{}", out);
+    assert!(out.contains("quillo.confirmed:5: error: one text after `=`"), "{}", out);
     // A comment after the text is no second one.
     assert_eq!(check(&format!("[\"main.qwe\"]\nhttp = [\"api.example.com\"]\n[\"p.qwer\"]\nsha256 = \"{}\" # pinned\n", hash)).0, Some(0));
     // A second list after the first, on its line.
     let (code, out) = check("[\"main.qwe\"]\nhttp = [\"api.example.com\"], [\"b.example\"]\n");
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("quillo.confirmed: line 2: nothing after a list but a comment"), "{}", out);
+    assert!(out.contains("quillo.confirmed:2: error: nothing after a list but a comment"), "{}", out);
     // Words after it that do not end at a `]` are read as the list going on, to the file's end.
     let (code, out) = check("[\"main.qwe\"]\nhttp = [\"api.example.com\"] and more\n");
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("quillo.confirmed: line 2: a list that does not end"), "{}", out);
+    assert!(out.contains("quillo.confirmed:2: error: a list that does not end"), "{}", out);
     // A text that does not end, at the list's end and at a `\` that ends the line.
     for text in ["[\"main.qwe\"]\nhttp = [\"api.example.com]\n", "[\"main.qwe\"]\nhttp = [\"api.example.com\\\"]\n"] {
         let (code, out) = check(text);
         assert_eq!(code, Some(1), "{}", out);
-        assert!(out.contains("quillo.confirmed: line 2: `http` is a list of texts"), "{:?}: {}", text, out);
+        assert!(out.contains("quillo.confirmed:2: error: `http` is a list of texts"), "{:?}: {}", text, out);
     }
     // A block whose quoted name does not end is named by what is written, and is not main.qwe's.
     let (code, out) = check("[\"main.qwe]\nhttp = [\"api.example.com\"]\n");
@@ -1832,16 +1832,16 @@ fn a_confirmed_text_reads_only_the_escapes_quote_writes() {
         write(&d, "quillo.confirmed", &format!("[\"main.qwe\"]\nhttp = [\"a.example\"]\nfiles = [\"{}\"]\n", item));
         let (code, out) = quillo(&d, &["check", "main.qwe"]);
         assert_eq!(code, Some(1), "{}: {}", item, out);
-        assert!(out.contains(&format!("quillo.confirmed: line 3: {}", shown)), "{}: {}", item, out);
+        assert!(out.contains(&format!("quillo.confirmed:3: error: {}", shown)), "{}: {}", item, out);
         let (code, out) = quillo(&d, &["run", "main.qwe", "--port", "0"]);
         assert_ne!(code, None, "{}: {}", item, out);
-        assert!(!out.contains("s3cr3t") && out.contains("line 3"), "{}: {}", item, out);
+        assert!(!out.contains("s3cr3t") && out.contains("quillo.confirmed:3: "), "{}: {}", item, out);
     }
     // In a block's name and a Rust file's text too.
     write(&d, "quillo.confirmed", "[\"main\\u{2e}qwe\"]\n");
-    assert!(quillo(&d, &["check", "main.qwe"]).1.contains("quillo.confirmed: line 1: `\\u{2e}` is not written so"));
+    assert!(quillo(&d, &["check", "main.qwe"]).1.contains("quillo.confirmed:1: error: `\\u{2e}` is not written so"));
     write(&d, "quillo.confirmed", &format!("[\"p.qwer\"]\nsha256 = \"{}\\q\"\n", "a".repeat(64)));
-    assert!(quillo(&d, &["check", "main.qwe"]).1.contains("quillo.confirmed: line 2: `\\q` is not written so"));
+    assert!(quillo(&d, &["check", "main.qwe"]).1.contains("quillo.confirmed:2: error: `\\q` is not written so"));
     // What quote writes, and a character as it is.
     write(&d, "quillo.confirmed", "[\"main.qwe\"]\nfiles = [\"x\\u{1b}\", \"y\\u{1B}\", \"a\\\"b\\\\c\", \"é.txt\", \".env\"]\n");
     let (code, out) = quillo(&d, &["check", "main.qwe"]);

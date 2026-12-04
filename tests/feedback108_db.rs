@@ -615,7 +615,7 @@ fn q1671_idempotent_keeps_the_reason_its_table_failed() {
     let (status, log) = post(&["--max-memory", "1MB"]);
     assert_eq!(status, 503);
     assert!(
-        log.contains("main.qwe:2: could not record the Idempotency-Key: this request's value would be bigger than --max-memory allows (1048576 bytes)\n"),
+        log.contains("main.qwe:2: could not record the Idempotency-Key: this request's value would be bigger than --max-memory allows (1MB)\n"),
         "{}",
         log
     );

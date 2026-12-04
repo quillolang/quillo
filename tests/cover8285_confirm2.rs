@@ -384,18 +384,18 @@ fn a_text_cut_at_its_backslash_is_a_list_that_does_not_end() {
     write(&d, "quillo.confirmed", cut);
     let (code, out) = quillo(&d, &["check", "main.qwe"]);
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("./quillo.confirmed: error: ./quillo.confirmed: line 2: a list that does not end"), "{}", out);
+    assert!(out.contains("quillo.confirmed:2: error: a list that does not end"), "{}", out);
     let (code, out) = quillo(&d, &["confirm", "--yes"]);
-    assert_eq!((code, out.trim()), (Some(2), "quillo confirm: ./quillo.confirmed: line 2: a list that does not end"));
+    assert_eq!((code, out.trim()), (Some(2), "quillo confirm: quillo.confirmed:2: a list that does not end"));
     assert_eq!(read(&d.join("quillo.confirmed")), cut);
     let (code, out) = quillo(&d, &["run", "main.qwe", "--port", "0", "--no-check"]);
     assert_eq!(code, Some(2), "{}", out);
-    assert!(out.contains("quillo: ./quillo.confirmed: line 2: a list that does not end"), "{}", out);
+    assert!(out.contains("quillo: quillo.confirmed:2: a list that does not end"), "{}", out);
     // A text on its own (a SHA-256) cut the same way is no text.
     write(&d, "quillo.confirmed", "[\"main.qwe\"]\nfiles = [\"data\\\\x\"]\n\n[\"hi.qwer\"]\nsha256 = \"00\\\n");
     let (code, out) = quillo(&d, &["check", "main.qwe"]);
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("./quillo.confirmed: error: ./quillo.confirmed: line 5: `sha256` is a text: \"...\""), "{}", out);
+    assert!(out.contains("quillo.confirmed:5: error: `sha256` is a text: \"...\""), "{}", out);
     // Closed, `\\` is one backslash, the path the code reads.
     write(&d, "quillo.confirmed", "[\"main.qwe\"]\nfiles = [\"data\\\\x\"]\n");
     let (code, out) = quillo(&d, &["check", "main.qwe"]);

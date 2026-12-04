@@ -596,7 +596,7 @@ fn webtransport_listens_where_it_is_told_or_says_why_it_cannot() {
     std::fs::write(d.join("junk.pem"), "not a certificate").unwrap();
     let r = run(&d.join("main.qwe"), &["--tls-cert", &d.join("junk.pem").display().to_string(), "--tls-key", &k], &[]);
     assert!(r.ticket().get("port").is_none());
-    assert!(r.log().contains("WebTransport is off (cannot read the certificate"), "{}", r.log());
+    assert!(r.log().contains(&format!("WebTransport is off (--tls-cert {} holds no certificate (it holds no PEM section))", d.join("junk.pem").display())), "{}", r.log());
     drop(r);
 
     // One that is not there is a usage mistake, said before anything starts (FEEDBACK31.md,

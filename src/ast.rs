@@ -413,6 +413,14 @@ pub enum Pattern {
 impl Pattern {
     /// A pattern that only tests the type: `int`, or `int | null`. As a
     /// record field it binds the field's name: `{ page: int | null }`.
+    /// `[T]` of one pattern that is not a type test: `[{ k: str, v: int }]`, `[x]`. In a request's
+    /// `json` it binds its field to the whole list, as `[int]` and `[Item]` do, and the names its
+    /// item would bind are bound to nothing: a list of any length has no one item to take them
+    /// from (FEEDBACK108.md, Q-1677; branch feedback107-109; user decision 2026-12-04).
+    pub fn is_json_item_list(&self) -> bool {
+        matches!(self, Pattern::List(items, None) if items.len() == 1 && !items[0].is_type_test())
+    }
+
     pub fn is_type_test(&self) -> bool {
         match self {
             Pattern::Type(_) => true,

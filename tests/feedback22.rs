@@ -107,7 +107,9 @@ fn the_chain_is_for_the_log_and_not_for_a_visitor() {
     let a = send(port, "POST", "/_quillo/rpc/pay", &[], "[]");
     assert_eq!(a.status, 500);
     assert!(!a.body.contains("qwe"), "{}", a.body);
-    logged(&log, "error in server fn `pay`: main.qwe:1: division by zero: `100 / 0`: an int `/` by 0 is an error, so test `d != 0` first\n  in share, called at main.qwe:2\n");
+    // With the request and its rid, as every line of the log (FEEDBACK108.md, Q-1686).
+    let text = logged(&log, "): server fn `pay`: main.qwe:1: division by zero: `100 / 0`: an int `/` by 0 is an error, so test `d != 0` first\n  in share, called at main.qwe:2\n");
+    assert!(text.contains("quillo: error: POST /_quillo/rpc/pay (rid "), "{}", text);
 }
 
 #[test]
@@ -251,7 +253,7 @@ fn a_file_alone_is_read_as_run_reads_it() {
     assert!(quillo(&d, &["ok.qwe", "--port=8081"]).status.success());
     assert!(quillo(&d, &["ok.qwe", "--log", "off"]).status.success());
     let o = quillo(&d, &["ok.qwe", "--log=nope"]);
-    assert_eq!((o.status.code(), stderr(&o)), (Some(2), "quillo: --log is text, json or off\n".to_string()));
+    assert_eq!((o.status.code(), stderr(&o)), (Some(2), "quillo: --log is text, json or off, got \"nope\"\n".to_string()));
     let o = quillo(&d, &["ok.qwe", "--port"]);
     assert_eq!((o.status.code(), stderr(&o)), (Some(2), "quillo: `--port` needs a value\n".to_string()));
 }
@@ -264,7 +266,7 @@ fn an_option_without_its_value_says_so() {
         assert_eq!((o.status.code(), stderr(&o)), (Some(2), format!("quillo: `{}` needs a value\n", option)));
     }
     let o = quillo(&d, &["run", "ok.qwe", "--with", "  "]);
-    assert_eq!((o.status.code(), stderr(&o)), (Some(2), "quillo: --with needs a command to run\n".to_string()));
+    assert_eq!((o.status.code(), stderr(&o)), (Some(2), "quillo: --with is a command to run, got \"  \"\n".to_string()));
     let o = quillo(&d, &["run", "ok.qwe", "--open", "/admin"]);
     assert_eq!((o.status.code(), stderr(&o)), (Some(2), "quillo: --open is for `quillo app`, which opens a window on that page\n".to_string()));
     // Offered the one it was near, as before, and never itself.

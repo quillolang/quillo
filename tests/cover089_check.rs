@@ -617,7 +617,8 @@ fn client_cert_header_needs_a_headers_name() {
     for name in ["x:y", "x y", "ü", "x-client-cert\r\nx: y"] {
         let (code, said) = refused(&d, &["--trust-proxy", "127.0.0.1", "--client-cert-header", name]);
         assert_eq!(code, Some(2), "{:?}: {}", name, said);
-        assert!(said.contains("quillo: --client-cert-header needs a header's name, as x-forwarded-client-cert, once"), "{:?}: {}", name, said);
+        // What was given said (FEEDBACK108.md, Q-1683).
+        assert!(said.contains(&format!("quillo: --client-cert-header is a header's name, as x-forwarded-client-cert, got {:?}", name)), "{:?}: {}", name, said);
     }
 }
 
@@ -823,7 +824,8 @@ fn client_cert_header_is_given_once() {
     for (first, second) in [("a", "b"), ("x:y", "x-forwarded-client-cert"), ("x-client-dn", "x-client-dn")] {
         let (code, said) = refused(&d, &["--trust-proxy", "127.0.0.1", "--client-cert-header", first, "--client-cert-header", second]);
         assert_eq!(code, Some(2), "{} {}: {}", first, second, said);
-        assert!(said.contains("quillo: --client-cert-header needs a header's name, as x-forwarded-client-cert, once"), "{}", said);
+        // Given twice, said so (FEEDBACK108.md, Q-1683).
+        assert!(said.contains("quillo: --client-cert-header is given twice: give it once\n"), "{}", said);
     }
 }
 

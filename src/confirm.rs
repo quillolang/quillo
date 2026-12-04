@@ -3419,7 +3419,14 @@ pub fn parse(text: &str) -> Result<Confirmed, String> {
             k => {
                 let mut hashes: Vec<(String, String)> = Vec::new();
                 let Some(items) = b.items_mut(k) else {
-                    return Err(err(&format!("`{}` is not something quillo.confirmed says (it says http, files, writes, listens, scripts, loads, calls, routes, site, session, sha256, effects, env, crates)", k)));
+                    // The key it is closest to, not all fourteen (FEEDBACK108.md, Q-1678; branch
+                    // feedback107-109).
+                    const SAYS: [&str; 14] = ["http", "files", "writes", "listens", "scripts", "loads", "calls", "routes", "site", "session", "sha256", "effects", "env", "crates"];
+                    let close = SAYS.iter().map(|s| (crate::check::edit_distance(s, k), *s)).filter(|(d, s)| *d <= 2.max(s.len() / 4) && *d < k.len().max(1)).min_by_key(|(d, _)| *d);
+                    return Err(err(&match close {
+                        Some((_, s)) => format!("`{}` is not something quillo.confirmed says (did you mean `{}`?)", k, s),
+                        None => format!("`{}` is not something quillo.confirmed says (it says {})", k, SAYS.join(", ")),
+                    }));
                 };
                 let mut rest = value.strip_prefix('[').ok_or_else(|| err(&format!("`{}` is a list: [\"...\", ...]", k)))?.trim_start();
                 loop {
@@ -3492,7 +3499,15 @@ pub fn read(path: &Path) -> Result<Option<Confirmed>, String> {
         Ok(_) => {}
     }
     let text = crate::error::read_text(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-    parse(&text).map(Some).map_err(|e| format!("{}: {}", path.display(), e))
+    // `quillo.confirmed:2: …`, as every other file's place is said (FEEDBACK108.md, Q-1678; branch
+    // feedback107-109).
+    parse(&text).map(Some).map_err(|e| {
+        let shown = path.strip_prefix(".").unwrap_or(path).display().to_string();
+        match e.strip_prefix("line ").and_then(|r| r.split_once(": ")) {
+            Some((n, why)) if n.bytes().all(|b| b.is_ascii_digit()) => format!("{}:{}: {}", shown, n, why),
+            _ => format!("{}: {}", shown, e),
+        }
+    })
 }
 
 // ---- what is not confirmed ---------------------------------------------------------------------
@@ -4524,8 +4539,15 @@ pub fn for_check(main: &Path, parsed: &HashMap<PathBuf, std::sync::Arc<Vec<Stmt>
     let mut out = Vec::new();
     let conf = match read(&path) {
         Ok(c) => c,
+        // Its line as the diagnostic's, and the file said once (FEEDBACK108.md, Q-1678; branch
+        // feedback107-109): it was `./quillo.confirmed: error: ./quillo.confirmed: line 2: …`.
         Err(e) => {
-            out.push(Diagnostic { file: path.display().to_string(), line: 0, severity: Severity::Error, message: e });
+            let shown = path.strip_prefix(".").unwrap_or(&path).display().to_string();
+            let (line, message) = match e.strip_prefix(&format!("{}:", shown)).and_then(|r| r.split_once(": ")) {
+                Some((n, why)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (n.parse().unwrap_or(0), why.to_string()),
+                _ => (0, e),
+            };
+            out.push(Diagnostic { file: shown, line, severity: Severity::Error, message });
             return out;
         }
     };

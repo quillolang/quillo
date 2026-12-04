@@ -1135,11 +1135,12 @@ fn rows_past_max_memory_are_not_read_by_a_send() {
         row(&c, &sink.endpoint("/push/ok-small"), P256DH, "\"small\"", "http://shop.example", 2);
     }
     let one = serde_json::json!({ "title": "t" });
-    for (limit, bytes) in [("64KB", 65_536), ("99999", 99_999)] {
+    // The limit as it was set (FEEDBACK108.md, Q-1685).
+    for (limit, bytes) in [("64KB", "64KB"), ("99999", "99999 bytes")] {
         let s = run(&d, &["--max-memory", limit], &[]);
         let a = support::send(s.port, "POST", "/send/big", &[], &one.to_string());
         assert_eq!((a.status, a.body.as_str()), (500, "internal error\n"), "{}", limit);
-        let said = format!("main.qwe:10: this request's value would be bigger than --max-memory allows ({} bytes)", bytes);
+        let said = format!("main.qwe:10: this request's value would be bigger than --max-memory allows ({})", bytes);
         assert!(s.log_with(&said).contains(&said), "{}: {}", limit, s.log_with(""));
         assert!(sink.got().is_empty(), "{:?}", sink.got());
         assert_eq!(send_to(s.port, "small", one.clone()), serde_json::json!({ "sent": 1, "gone": 0 }));
@@ -1172,14 +1173,14 @@ fn rows_past_max_memory_end_a_push_request() {
     }
     let look = |port: u16, cookie: &str| support::send(port, "POST", "/_quillo/push", &with_cookie(cookie, &format!("127.0.0.1:{}", port)), &serde_json::json!({ "endpoint": looked, "check": true }).to_string());
     let s = run(&d, &["--max-memory", "64KB"], &[]);
-    let stopped = r#"{"error":"this request's value would be bigger than --max-memory allows (65536 bytes)"}"#;
+    let stopped = r#"{"error":"this request's value would be bigger than --max-memory allows (64KB)"}"#;
     let ana = sign_in(s.port, "ana");
     let a = bind(s.port, &sink.endpoint("/push/ok-1"), &ana);
     assert_eq!((a.status, a.body.as_str()), (500, stopped));
     let a = look(s.port, &ana);
     assert_eq!((a.status, a.body.as_str()), (500, stopped));
     let log = s.log_with("--max-memory allows");
-    let lines: Vec<&str> = log.lines().filter(|l| l.contains("this request's value would be bigger than --max-memory allows (65536 bytes)")).collect();
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("this request's value would be bigger than --max-memory allows (64KB)")).collect();
     assert_eq!(lines.len(), 2, "{}", log);
     assert!(lines.iter().all(|l| l.starts_with("quillo: error: POST /_quillo/push")), "{:?}", lines);
     let stop = support::send(s.port, "DELETE", "/_quillo/push", &with_cookie(&ana, &format!("127.0.0.1:{}", s.port)), &serde_json::json!({ "endpoint": looked }).to_string());

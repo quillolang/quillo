@@ -246,7 +246,7 @@ fn drain_gives_the_stop_a_time_after_which_what_runs_is_cut_off() {
     for bad in ["0s", "soon", "5", "5h", ""] {
         let o = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "main.qwe", "--drain", bad]).current_dir(&d).output().unwrap();
         assert_eq!(o.status.code(), Some(2), "{:?}", bad);
-        assert!(String::from_utf8_lossy(&o.stderr).contains("--drain needs a length of time: 500ms, 30s or 2m"), "{:?}: {}", bad, String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stderr).contains(&format!("--drain is a length of time such as 500ms, 30s or 2m, got {:?}", bad)), "{:?}: {}", bad, String::from_utf8_lossy(&o.stderr));
     }
     let mut s = Run::start(&d, "main.qwe", &["--drain", "1s"]);
     let six = asked(s.port, "/six");

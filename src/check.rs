@@ -4952,6 +4952,15 @@ impl Checker {
                 if let (true, Some(how)) = (*mcp, unsigned_auth_written(opts.as_ref())) {
                     self.diag_at(file.clone(), *line, Severity::Error, crate::service::tools_unsigned(name, how));
                 }
+                // Its address where its file goes: an error, as `run` says it (FEEDBACK108.md,
+                // Q-1674; branch feedback107-109).
+                if let Some(why) = crate::service::file_is_address(name, path) {
+                    self.diag_at(file.clone(), *line, Severity::Error, why);
+                    self.services_elsewhere.insert(name.clone());
+                    self.services.entry(name.clone()).or_default();
+                    order.push(Item { stmt: s.clone(), file: file.clone() });
+                    continue;
+                }
                 let Some(full) = self.file_at(base, path, &file, *line, false) else { continue };
                 match crate::service::offered(&full) {
                     // A service that runs elsewhere need not be here: its calls are checked when
@@ -5078,6 +5087,12 @@ impl Checker {
                 if crate::packages::is_qwep(&path) {
                     if let Some(t) = self.overrides.get(&full) {
                         let _ = t;
+                    }
+                    // Not here: whether quillo.lock lists it, and how to fetch it (FEEDBACK108.md,
+                    // Q-1680; branch feedback107-109).
+                    if std::fs::symlink_metadata(&full).is_err() {
+                        self.diag_at(file.clone(), *line, Severity::Error, crate::packages::qwep_missing(base, path));
+                        continue;
                     }
                     match crate::packages::read_qwep_header(&full) {
                         Ok(hdr) => {
@@ -9559,10 +9574,10 @@ impl Checker {
         }
         // A `routes` group's pattern binds as the route's own does (branch route-groups).
         for g in &r.guards {
-            self.bind_pattern(g, T::of(MAP), &mut binds);
+            self.bind_request_pattern(g, &mut binds);
         }
         if let Some(b) = &r.body_pat {
-            self.bind_pattern(b, T::of(MAP), &mut binds);
+            self.bind_request_pattern(b, &mut binds);
         }
         for (i, (n, t, sig)) in binds.into_iter().enumerate() {
             self.next_decl = decl_id(at, nth + i);
@@ -9592,17 +9607,40 @@ impl Checker {
         // A function in the answer, where it is written: JSON has none, and the answer is an
         // internal error (FEEDBACK55.md, Q-792; found in review: it went out as "<fn f>" before).
         let mut found = None;
-        self.function_in_answer(&r.body, "", &[], &mut found);
+        // From `@`, which is the whole answer: a route that answers a function itself, `route GET
+        // /fn = f`, answers an internal error every time, and is an error here (FEEDBACK108.md,
+        // Q-1682; branch feedback107-109).
+        self.function_in_answer(&r.body, "@", &[], &mut found);
         if let Some((path, what)) = found {
-            self.line = r.line;
-            let at = if path.is_empty() { String::new() } else { format!(" at `{}`", path.trim_start_matches('.')) };
-            self.warn(format!("this route's answer holds a function{} ({}): JSON has none, so the answer is an internal error (500): leave it out, or call it", at, what));
+            self.function_answered(r, &path, &what);
         }
         self.text_params.clear();
         self.path_params.clear();
         self.pop();
         self.fns.pop();
         self.fn_ended();
+    }
+
+    /// What `route`'s walk found of a function in a route's answer: the whole answer, an error;
+    /// inside it, a warning (FEEDBACK108.md, Q-1682; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    fn function_answered(&mut self, r: &Arc<RouteDef>, path: &str, what: &str) {
+        self.line = r.line;
+        match path.strip_prefix('@') {
+            Some("") => match what.strip_prefix("the function `").and_then(|n| n.strip_suffix('`')) {
+                Some(n) if self.globals.get(n).is_some_and(|g| g.sig.as_ref().is_some_and(|s| s.component)) => {
+                    self.error(format!("the answer of {} is the component `{}`, not what it shows: write `<{}/>`", r.shown(), n, n))
+                }
+                Some(n) => self.error(format!("the answer of {} is the function `{}`, not its result: call it, `{}(…)`", r.shown(), n, n)),
+                None => self.error(format!("the answer of {} is {}, not its result: answer what it gives", r.shown(), what)),
+            },
+            rest => {
+                let path = rest.unwrap_or(path);
+                let at = if path.is_empty() { String::new() } else { format!(" at `{}`", path.trim_start_matches('.')) };
+                self.warn(format!("this route's answer holds a function{} ({}): JSON has none, so the answer is an internal error (500): leave it out, or call it", at, what));
+            }
+        }
     }
 
     /// The first function written in what `e`, a route's body, answers: a function's name or a
@@ -11304,6 +11342,63 @@ impl Checker {
             // JavaScript's `(x, i)`: how to have the index (Q-574).
             let index = if passes == 1 && most == 2 { ": for the index, `for [i, x] in enumerate(xs) => ...`, which gives a list too".to_string() } else { String::new() };
             self.error(format!("`{}` passes its function {}, but this one takes {}{}", name, what, takes, index));
+        }
+    }
+
+    /// A route's request pattern, bound as `bind_pattern` binds it, but for its `json`: there a
+    /// list of one pattern that is not a type test, `pairs: [{ k: str, v: int }]`, binds `pairs`,
+    /// a `list<{ k: str, v: int }>`, and not `k` and `v`, as the server binds it (FEEDBACK108.md,
+    /// Q-1677; branch feedback107-109; user decision 2026-12-04).
+    fn bind_request_pattern(&mut self, p: &Pattern, out: &mut Vec<(String, T, Option<Arc<Sig>>)>) {
+        let Pattern::Record(fs) = p else { return self.bind_pattern(p, T::of(MAP), out) };
+        for f in fs {
+            if f.path[0] == "json" {
+                self.bind_json_field(f, out);
+            } else {
+                self.bind_pattern(&Pattern::Record(vec![f.clone()]), T::of(MAP), out);
+            }
+        }
+    }
+
+    /// A field in a request's `json` (see `bind_request_pattern`).
+    fn bind_json_field(&mut self, f: &RecField, out: &mut Vec<(String, T, Option<Arc<Sig>>)>) {
+        let (list, name) = match &f.pat {
+            Pattern::As(q, n) if q.is_json_item_list() => (&**q, n.clone()),
+            q if q.is_json_item_list() => (q, f.path.last().cloned().unwrap_or_default()),
+            Pattern::Record(fs) => {
+                for g in fs {
+                    self.bind_json_field(g, out);
+                }
+                if let Some(d) = &f.default {
+                    self.expr(d);
+                }
+                return;
+            }
+            _ => return self.bind_pattern(&Pattern::Record(vec![f.clone()]), T::of(MAP), out),
+        };
+        self.pattern_defaults_checked(list);
+        let mut t = json_item_t(list);
+        if let Some(d) = &f.default {
+            t = t.union(self.expr(d));
+        }
+        out.push((name, t, None));
+    }
+
+    /// The defaults written inside a list's item, checked as expressions (`bind_pattern` checks
+    /// them as it walks).
+    fn pattern_defaults_checked(&mut self, p: &Pattern) {
+        match p {
+            Pattern::Record(fs) => {
+                for f in fs {
+                    if let Some(d) = &f.default {
+                        self.expr(d);
+                    }
+                    self.pattern_defaults_checked(&f.pat);
+                }
+            }
+            Pattern::List(ps, _) | Pattern::Alt(ps) => ps.iter().for_each(|q| self.pattern_defaults_checked(q)),
+            Pattern::As(q, _) => self.pattern_defaults_checked(q),
+            _ => {}
         }
     }
 
@@ -22092,6 +22187,28 @@ fn is_join(f: &Expr) -> bool {
 }
 
 /// The type a type-testing pattern accepts: `int | null` is int or null.
+/// What a request's JSON holds where pattern `p` takes it, for `bind_json_field`: a list of
+/// `[T]`'s items, a map of a record's fields, the type of a type test; anything elsewhere, and a
+/// field with a default, which may be anything the default is (Q-1677).
+fn json_item_t(p: &Pattern) -> T {
+    match p {
+        Pattern::List(items, None) if items.len() == 1 => {
+            let mut t = T::of(LIST);
+            t.elem = elem_id(json_item_t(&items[0]));
+            t
+        }
+        Pattern::Record(fs) if fs.iter().all(|f| f.path.len() == 1) => {
+            let mut t = T::of(MAP);
+            t.shape = shape_id(fs.iter().map(|f| (Arc::from(f.path[0].as_str()), if f.default.is_some() { T::ANY } else { json_item_t(&f.pat) })).collect());
+            t
+        }
+        Pattern::Record(_) => T::of(MAP),
+        Pattern::As(q, _) => json_item_t(q),
+        q if q.is_type_test() => type_test_t(q),
+        _ => T::ANY,
+    }
+}
+
 fn type_test_t(p: &Pattern) -> T {
     match p {
         Pattern::Type(ty) => ty_t(&Ty { names: vec![ty.clone()], optional: false, elem: None, fields: None }),
