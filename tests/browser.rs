@@ -1456,7 +1456,8 @@ fn an_error_in_a_page_names_its_place_in_development_only() {
     assert!(said.contains("placed.qwe:7"), "{}", said);
     assert!(said.ends_with("<the error>"), "{}", said);
     let r = run_page_args(&chrome, &app, 0, "/", Some(&script), &[]);
-    assert_eq!(r["said"], serde_json::json!(["quillo: division by zero: `7 / 0`: an int `/` by 0 is an error, so test `d != 0` first"]));
+    // With its component, event and element (FEEDBACK108.md, Q-1693; branch feedback107-109).
+    assert_eq!(r["said"], serde_json::json!(["quillo: in <Pay>, onclick on <button id=\"go\">: division by zero: `7 / 0`: an int `/` by 0 is an error, so test `d != 0` first (run with --watch for the .qwe line)"]));
 }
 
 /// A `server fn` that fails as it runs: under `--watch` the page's error value and the console say
@@ -1475,12 +1476,15 @@ fn a_failed_server_fn_says_why_in_development_only() {
     let r = run_page_args(&chrome, &app, 0, "/", Some(&script), &["--watch"]);
     assert_eq!(r["value"], "", "{}", r);
     let said = r["said"].as_array().unwrap_or_else(|| panic!("{}", r));
-    assert!(said.len() == 2 && said[0].as_str().is_some_and(|s| s.starts_with("quillo: server fn `down` failed: ") && s.contains("rpc_failed.qwe:3: division by zero")), "{}", r);
-    assert!(said[1].as_str().is_some_and(|s| s.starts_with("quillo: an error no statement took, shown in <Counter> as nothing: server fn `down` failed (500): ") && s.contains("rpc_failed.qwe:3: division by zero")), "{}", r);
+    // Said once, where the page shows it, naming the state that holds it and the request
+    // (FEEDBACK108.md, Q-1688 and Q-1694; branch feedback107-109).
+    assert!(said.len() == 1 && said[0].as_str().is_some_and(|s| s.starts_with("quillo: state `val` of <Counter> holds an error, shown as nothing: server fn `down` failed (500, request ") && s.contains("rpc_failed.qwe:3: division by zero") && s.ends_with("\n  in down; give a value for it with `??`, or show something else with `is_err` or `match` <the error>")), "{}", r);
     let r = run_page_args(&chrome, &app, 0, "/", Some(&script), &[]);
     assert_eq!(r["value"], "", "{}", r);
     let said = r["said"].as_array().unwrap_or_else(|| panic!("{}", r));
-    assert!(said.len() == 1 && said[0].as_str().is_some_and(|s| s.starts_with("quillo: an error no statement took, shown in <Counter> as nothing: ") && !s.contains("division") && !s.contains("rpc_failed.qwe")), "{}", r);
+    // The call, its status and request, the server's text hidden (FEEDBACK108.md, Q-1688; branch
+    // feedback107-109).
+    assert!(said.len() == 1 && said[0].as_str().is_some_and(|s| s.starts_with("quillo: an error no statement took, shown in <Counter> as nothing: server fn `down` failed (500, request ") && s.ends_with("): its error is in the server's log (give a value for it with `??`, or show something else with `is_err` or `match`)") && !s.contains("division") && !s.contains("rpc_failed.qwe")), "{}", r);
 }
 
 /// What a developer tool hears, as `quillo:devtools` events, once the page asks with

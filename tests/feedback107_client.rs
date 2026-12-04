@@ -257,7 +257,7 @@ mod q1578_cache_is_this_users {
             sign(&cache, &keys, &m);
             let o = quillo(&d, &keys, &["run", "app.qwe", "--no-build", "--port", "0"], &[]);
             assert!(!o.status.success());
-            assert!(err(&o).contains(&format!(".quillo/client is not up to date (its manifest names `{bad}`) under --no-build; run `quillo build` again")), "{}", err(&o));
+            assert!(err(&o).contains(&format!(".quillo/client's manifest names `{bad}` (--no-build compiles nothing: run `quillo build` again)")), "{}", err(&o));
             let (body, _) = served_bundle(&d, &keys, &[], &[]);
             assert!(!body.contains("PROD_DB_PASSWORD") && body.contains("\"use strict\""), "{body}");
             assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
@@ -267,13 +267,13 @@ mod q1578_cache_is_this_users {
         m["bundles"][0]["hash"] = serde_json::Value::String("../../x".into());
         sign(&cache, &keys, &m);
         let o = quillo(&d, &keys, &["run", "app.qwe", "--no-build", "--port", "0"], &[]);
-        assert!(err(&o).contains("(its manifest names `b/"), "{}", err(&o));
+        assert!(err(&o).contains(".quillo/client's manifest names `b/"), "{}", err(&o));
         assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
         let mut m = manifest(&cache);
         m["whole_bundle"] = serde_json::Value::String("../.env".into());
         sign(&cache, &keys, &m);
         let o = quillo(&d, &keys, &["run", "app.qwe", "--no-build", "--port", "0"], &[]);
-        assert!(err(&o).contains("(its manifest names another whole bundle)"), "{}", err(&o));
+        assert!(err(&o).contains(".quillo/client's manifest names another whole bundle (--no-build compiles nothing: run `quillo build` again)"), "{}", err(&o));
     }
 
     // A file changed after the build, even with the manifest re-signed to match its SHA-256: its
@@ -289,11 +289,11 @@ mod q1578_cache_is_this_users {
         let was = std::fs::read(cache.join(&rel)).unwrap();
         std::fs::write(cache.join(&rel), [b"/*x*/".as_slice(), &was].concat()).unwrap();
         let o = quillo(&d, &keys, &["run", "app.qwe", "--no-build", "--port", "0"], &[]);
-        assert!(err(&o).contains(&format!("({} changed since it was written)", rel)), "{}", err(&o));
+        assert!(err(&o).contains(&format!(".quillo/client's {} changed since it was written (--no-build compiles nothing: run `quillo build` again)", rel)), "{}", err(&o));
         // The manifest made to match, and signed: the name is not the text's hash.
         forge_bundle(&cache, &keys);
         let o = quillo(&d, &keys, &["run", "app.qwe", "--no-build", "--port", "0"], &[]);
-        assert!(err(&o).contains(&format!("({} changed since it was written)", rel)), "{}", err(&o));
+        assert!(err(&o).contains(&format!(".quillo/client's {} changed since it was written (--no-build compiles nothing: run `quillo build` again)", rel)), "{}", err(&o));
     }
 
     // Every field the server uses is checked: a page state no program has, a runtime of another
@@ -304,16 +304,16 @@ mod q1578_cache_is_this_users {
         let keys = keys_dir("k");
         let cache = d.join(".quillo/client");
         let cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>)> = vec![
-            ("its manifest names a page state no program has", Box::new(|m| m["all_states"] = serde_json::json!(["a\"><script>"]))),
-            ("its runtime is not this Quillo's", Box::new(|m| m["runtime"]["keep"].as_array_mut().unwrap().push(serde_json::Value::Bool(true)))),
-            ("its runtime is not this Quillo's", Box::new(|m| m["runtime"]["exported"] = serde_json::json!(["eval"]))),
-            ("its manifest names what this program does not have", Box::new(|m| m["bundles"][0]["libs"] = serde_json::json!(["https://evil.example/x.js"]))),
-            ("its manifest names what this program does not have", Box::new(|m| m["bundles"][0]["hints"] = serde_json::json!("<link rel=\"preload\" as=\"script\" href=\"https://evil.example/x.js\">"))),
-            ("its manifest names what this program does not have", Box::new(|m| m["bundles"][0]["hints"] = serde_json::json!("<script>x</script>"))),
-            ("its manifest names what this program does not have", Box::new(|m| m["bundles"][0]["styles"] = serde_json::json!(["x\"><b"]))),
-            ("its manifest names what this program does not have", Box::new(|m| m["bundles"][0]["states"] = serde_json::json!(["secret"]))),
-            ("its manifest names what this program does not have", Box::new(|m| m["bundles"][0]["rt_parts"] = serde_json::json!(["0123456789abcdef"]))),
-            ("is not one it wrote", Box::new(|m| m["files"] = serde_json::json!({}))),
+            (".quillo/client's manifest names a page state no program has (--no-build compiles nothing: run `quillo build` again)", Box::new(|m| m["all_states"] = serde_json::json!(["a\"><script>"]))),
+            (".quillo/client's runtime is not this Quillo's (--no-build compiles nothing: run `quillo build` again)", Box::new(|m| m["runtime"]["keep"].as_array_mut().unwrap().push(serde_json::Value::Bool(true)))),
+            (".quillo/client's runtime is not this Quillo's (--no-build compiles nothing: run `quillo build` again)", Box::new(|m| m["runtime"]["exported"] = serde_json::json!(["eval"]))),
+            (".quillo/client's manifest names what this program does not have (--no-build compiles nothing: run `quillo build` again)", Box::new(|m| m["bundles"][0]["libs"] = serde_json::json!(["https://evil.example/x.js"]))),
+            (".quillo/client's manifest names what this program does not have (--no-build compiles nothing: run `quillo build` again)", Box::new(|m| m["bundles"][0]["hints"] = serde_json::json!("<link rel=\"preload\" as=\"script\" href=\"https://evil.example/x.js\">"))),
+            (".quillo/client's manifest names what this program does not have (--no-build compiles nothing: run `quillo build` again)", Box::new(|m| m["bundles"][0]["hints"] = serde_json::json!("<script>x</script>"))),
+            (".quillo/client's manifest names what this program does not have (--no-build compiles nothing: run `quillo build` again)", Box::new(|m| m["bundles"][0]["styles"] = serde_json::json!(["x\"><b"]))),
+            (".quillo/client's manifest names what this program does not have (--no-build compiles nothing: run `quillo build` again)", Box::new(|m| m["bundles"][0]["states"] = serde_json::json!(["secret"]))),
+            (".quillo/client's manifest names what this program does not have (--no-build compiles nothing: run `quillo build` again)", Box::new(|m| m["bundles"][0]["rt_parts"] = serde_json::json!(["0123456789abcdef"]))),
+            (".quillo/client's manifest does not list quillo.js (--no-build compiles nothing: run `quillo build` again)", Box::new(|m| m["files"] = serde_json::json!({}))),
         ];
         for (want, change) in cases {
             assert!(quillo(&d, &keys, &["build", "app.qwe"], &[]).status.success());
@@ -331,7 +331,7 @@ mod q1578_cache_is_this_users {
             m["runtime"]["parts"][0]["units"] = serde_json::json!([999_999]);
             sign(&cache, &keys, &m);
             let o = quillo(&d, &keys, &["run", "app.qwe", "--no-build", "--port", "0"], &[]);
-            assert!(err(&o).contains("its runtime is not this Quillo's"), "{}", err(&o));
+            assert!(err(&o).contains(".quillo/client's runtime is not this Quillo's (--no-build compiles nothing: run `quillo build` again)"), "{}", err(&o));
         }
     }
 
@@ -815,7 +815,7 @@ mod q1584_public_env_in_the_key {
         let (body, _) = served_bundle(&d, &keys, &[], &[("PUBLIC_API_URL", "https://prod.example")]);
         assert!(body.contains("https://prod.example") && !body.contains("staging"), "{body}");
         let o = quillo(&d, &keys, &["run", "app.qwe", "--no-build", "--port", "0"], &[("PUBLIC_API_URL", "https://prod.example")]);
-        assert!(err(&o).contains(".quillo/client is not up to date (a PUBLIC_ variable it was built with has changed) under --no-build; run `quillo build` again"), "{}", err(&o));
+        assert!(err(&o).contains(".quillo/client was built with another value of PUBLIC_API_URL (--no-build compiles nothing: run `quillo build` again)"), "{}", err(&o));
         // Unset at the run, which the bundle wrote as set; and the same value, served from the
         // cache (the form that keeps working). Unicode values too.
         let o = Command::new(bin())
@@ -827,7 +827,7 @@ mod q1584_public_env_in_the_key {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        assert!(String::from_utf8_lossy(&o.stderr).contains("(a PUBLIC_ variable it was built with has changed)"));
+        assert!(String::from_utf8_lossy(&o.stderr).contains(".quillo/client was built with another value of PUBLIC_API_URL (--no-build compiles nothing: run `quillo build` again)"));
         let b = quillo(&d, &keys, &["build", "app.qwe"], &[("PUBLIC_API_URL", "https://é.example")]);
         assert!(b.status.success());
         let (body, said) = served_bundle(&d, &keys, &["--no-build"], &[("PUBLIC_API_URL", "https://é.example")]);
@@ -846,10 +846,10 @@ mod q1584_public_env_in_the_key {
         let b = quillo(&d, &keys, &["build", "app.qwe"], &[]);
         assert!(b.status.success(), "{}", err(&b));
         let (_, said) = served_bundle(&d, &keys, &["--no-build"], &[]);
-        assert!(!said.contains("not up to date"), "{said}");
+        assert!(!said.contains("--no-build compiles nothing"), "{said}");
         std::fs::write(d.join("admin/main.qwe"), "route GET / = \"admin 2\"\n").unwrap();
         let o = quillo(&d, &keys, &["run", "app.qwe", "--no-build", "--port", "0"], &[]);
-        assert!(err(&o).contains(".quillo/client is not up to date (source or build version mismatch) under --no-build"), "{}", err(&o));
+        assert!(err(&o).contains(".quillo/client was built from other source (admin/main.qwe changed since) (--no-build compiles nothing: run `quillo build` again)"), "{}", err(&o));
     }
 }
 

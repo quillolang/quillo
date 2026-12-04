@@ -709,8 +709,10 @@ mod q101_browser_compile_errors {
         let lib = "fn helper(x: int) {\n  return x + 1\n}\n\nlet rules = [(x) => udp.send(\"a\", 1)]\n";
         let d = Dir::new("q101a", &[("main.qwe", MAIN), ("lib.qwe", lib)]);
         let (ok, _, err) = d.quillo(&["run", "main.qwe", "--no-check", "--port", "0"], &[]);
-        assert!(!ok && err.contains("quillo: lib.qwe:5: `rules` (compiled for the browser): `udp` is not available in the browser"), "{}", err);
-        assert!(!err.contains("main.qwe:5"), "{}", err);
+        assert!(!ok && err.contains("quillo: lib.qwe:5: `udp` is not available in the browser, where `rules`'s functions run for <Counter> (called at main.qwe:5): call them from a `server fn`"), "{}", err);
+        // Said at its own file and line; the caller's place is named in the message, as what brought
+        // it to the browser (FEEDBACK108.md, Q-1690; branch feedback107-109).
+        assert!(!err.contains("quillo: main.qwe:5") && err.matches("main.qwe:5").count() == 1, "{}", err);
     }
 
     #[test]
@@ -719,7 +721,7 @@ mod q101_browser_compile_errors {
         let main = "import \"lib.qwe\" use load\n\ncomponent Counter(start: int) {\n  state count = start\n  <div>\n    <p>hello</p>\n    <button onclick={() => load()}>{count}</button>\n  </div>\n}\nroute GET / = <Counter start={1}/>\n";
         let d = Dir::new("q101b", &[("main.qwe", main), ("lib.qwe", lib)]);
         let (ok, _, err) = d.quillo(&["run", "main.qwe", "--no-check", "--port", "0"], &[]);
-        assert!(!ok && err.contains("quillo: lib.qwe:1: `load` (compiled for the browser): `load` declares `with db`"), "{}", err);
+        assert!(!ok && err.contains("quillo: lib.qwe:1: `load` declares `with db`, which the browser cannot do, and it runs there for <Counter> (called at main.qwe:7): make it a `server fn`"), "{}", err);
         assert!(!err.contains("lib.qwe:7"), "{}", err);
     }
 }

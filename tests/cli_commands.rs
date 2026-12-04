@@ -612,7 +612,7 @@ fn build_writes_client_cache_enforces_max_js_and_serves_cached() {
     std::fs::write(dir.join("app.qwe"), format!("{app}// edited\n")).unwrap();
     let (code, stale_err) = refused_prod(&dir, &["run", "app.qwe", "--no-build", "--port", &port.to_string()]);
     assert_eq!(code, 1, "{stale_err}");
-    assert!(stale_err.contains(".quillo/client is not up to date") && stale_err.contains("--no-build"), "{stale_err}");
+    assert!(stale_err.contains(".quillo/client was built from other source (app.qwe changed since) (--no-build compiles nothing: run `quillo build` again)"), "{stale_err}");
 
     // Rebuilding updates manifest so `--no-build` starts cleanly again.
     let o = quillo_prod(&dir, &["build", "app.qwe"]);

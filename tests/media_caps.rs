@@ -177,7 +177,8 @@ fn pages_make_so_many_inboxes_at_most() {
     for i in 0..257 {
         wt::from_page(&p, &format!("[\"j\",\"one-{}\"]", i));
     }
-    assert_eq!(told_no(&mut rx), ["[\"j\",\"one-256\",false]"]);
+    // With why (FEEDBACK108.md, Q-1696; branch feedback107-109).
+    assert_eq!(told_no(&mut rx), ["[\"j\",\"one-256\",false,\"l\"]"]);
     // Twenty pages of 256 each: past 4,096 inboxes in all, refused.
     let mut refused = 0;
     let mut pages = vec![p];

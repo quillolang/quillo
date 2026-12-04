@@ -79,12 +79,16 @@ enum Mode {
     Garbage,
     /// As many verdicts as the given number, whatever was asked.
     Verdicts(usize),
+    /// These, as an older Quillo answers (`true`, `false`), whatever was asked.
+    Old(Vec<bool>),
 }
 
 struct Hub {
     it: Mutex<Interp>,
     modes: Mutex<HashMap<String, Mode>>,
     token_seen: AtomicBool,
+    /// A batch came asking for reasons (`{"k":"why"}` first).
+    why_seen: AtomicBool,
     dropped: AtomicUsize,
     /// Batches held back so far.
     held: AtomicUsize,
@@ -119,6 +123,9 @@ fn serve_connection(mut s: TcpStream, hub: &Hub) {
         if head.contains(&format!("X-Quillo-Job: {}\r\n", quillo::jobs::token())) {
             hub.token_seen.store(true, Ordering::SeqCst);
         }
+        if body.starts_with(b"{\"k\":\"why\"}\n") {
+            hub.why_seen.store(true, Ordering::SeqCst);
+        }
         let mode = hub.modes.lock().unwrap().get(&name).cloned();
         let answer = match mode {
             Some(Mode::Hold(on)) => {
@@ -134,6 +141,7 @@ fn serve_connection(mut s: TcpStream, hub: &Hub) {
             }
             Some(Mode::Garbage) => Some(b"not a list".to_vec()),
             Some(Mode::Verdicts(n)) => Some(serde_json::to_vec(&vec![true; n]).unwrap()),
+            Some(Mode::Old(v)) => Some(serde_json::to_vec(&v).unwrap()),
             None => None,
         };
         let answer = answer.unwrap_or_else(|| wt::answer(&mut hub.it.lock().unwrap(), &name, &body).body);
@@ -168,7 +176,7 @@ fn hub() -> &'static Hub {
                 std::thread::spawn(move || serve_connection(s, hub()));
             }
         });
-        Hub { it: Mutex::new(it), modes: Default::default(), token_seen: AtomicBool::new(false), dropped: AtomicUsize::new(0), held: AtomicUsize::new(0) }
+        Hub { it: Mutex::new(it), modes: Default::default(), token_seen: AtomicBool::new(false), why_seen: AtomicBool::new(false), dropped: AtomicUsize::new(0), held: AtomicUsize::new(0) }
     })
 }
 
@@ -301,7 +309,7 @@ fn a_page_is_let_in_or_refused_and_only_those_let_in_are_heard() {
     let (ana, mut ana_rx) = joined_peer("{\"name\":\"ana\"}", "vip");
     let (bo, mut bo_rx) = peer("{\"name\":\"bo\"}");
     wt::from_page(&bo, "[\"j\",\"vip\"]");
-    assert_eq!(text(&mut bo_rx), "[\"j\",\"vip\",false]");
+    assert_eq!(text(&mut bo_rx), "[\"j\",\"vip\",false,\"n\"]");
     // A message from a page not let in goes nowhere; leaving where it never was, too.
     wt::from_page(&bo, "[\"m\",\"vip\",\"from bo\"]");
     wt::from_page(&bo, "[\"l\",\"vip\"]");
@@ -326,7 +334,7 @@ fn a_page_is_let_in_or_refused_and_only_those_let_in_are_heard() {
     // A join that fails is a no.
     let (c, mut c_rx) = peer("{}");
     wt::from_page(&c, "[\"j\",\"nobody\"]");
-    assert_eq!(text(&mut c_rx), "[\"j\",\"nobody\",false]");
+    assert_eq!(text(&mut c_rx), "[\"j\",\"nobody\",false,\"f\"]");
     wt::disconnect(&c);
 }
 
@@ -495,7 +503,7 @@ fn only_a_page_let_into_a_streams_channel_sends_it() {
     wt::from_page(&ana, "[\"j\",\"media:cam\"]");
     assert_eq!(text(&mut ana_rx), "[\"j\",\"media:cam\",true]");
     wt::from_page(&bo, "[\"j\",\"media:cam\"]");
-    assert_eq!(text(&mut bo_rx), "[\"j\",\"media:cam\",false]");
+    assert_eq!(text(&mut bo_rx), "[\"j\",\"media:cam\",false,\"n\"]");
     wt::frame_from_page(&bo, wire("cam", media::VIDEO, true, b"bo"));
     wt::frame_from_page(&ana, wire("cam", media::VIDEO, true, b"ana"));
     match next(&mut w_rx) {
@@ -524,15 +532,15 @@ fn without_an_answer_no_one_is_let_in() {
     let (p, mut rx) = peer("{}");
     let before = h.dropped.load(Ordering::SeqCst);
     wt::from_page(&p, "[\"j\",\"dropped\"]");
-    assert_eq!(text(&mut rx), "[\"j\",\"dropped\",false]");
+    assert_eq!(text(&mut rx), "[\"j\",\"dropped\",false,\"x\"]");
     assert_eq!(h.dropped.load(Ordering::SeqCst) - before, 50);
     // It answers what is no list; or fewer than were asked.
     h.modes.lock().unwrap().insert("garbage".into(), Mode::Garbage);
     wt::from_page(&p, "[\"j\",\"garbage\"]");
-    assert_eq!(text(&mut rx), "[\"j\",\"garbage\",false]");
+    assert_eq!(text(&mut rx), "[\"j\",\"garbage\",false,\"x\"]");
     h.modes.lock().unwrap().insert("few".into(), Mode::Verdicts(0));
     wt::from_page(&p, "[\"j\",\"few\"]");
-    assert_eq!(text(&mut rx), "[\"j\",\"few\",false]");
+    assert_eq!(text(&mut rx), "[\"j\",\"few\",false,\"x\"]");
     assert!(h.token_seen.load(Ordering::SeqCst));
     wt::disconnect(&p);
 }
@@ -628,6 +636,13 @@ fn a_channel_of_a_mounted_program_is_handled_there() {
     assert_eq!(wt::answer(&mut it, "deep", body.as_bytes()).body, b"[true]");
     assert_eq!(wt::answer(&mut it, "shut", line("j", "b", "").as_bytes()).body, b"[false]");
     assert_eq!(wt::answer(&mut it, "no-one-handles-this", line("j", "b", "").as_bytes()).body, b"[true]");
+    // Asked for reasons, as this Quillo's app asks (`{"k":"why"}` first), a number each: 1 let in,
+    // 0 its `join` said no; an older app, which does not ask, is answered as before, above
+    // (FEEDBACK108.md, Q-1696, found in review; branch feedback107-109).
+    let why = |b: &str| format!("{{\"k\":\"why\"}}\n{}", b);
+    assert_eq!(wt::answer(&mut it, "deep", why(&line("j", "a", "")).as_bytes()).body, b"[1]");
+    assert_eq!(wt::answer(&mut it, "shut", why(&line("j", "b", "")).as_bytes()).body, b"[0]");
+    assert_eq!(wt::answer(&mut it, "no-one-handles-this", why(&line("j", "b", "")).as_bytes()).body, b"[1]");
     let r: HttpResponse = it.handle(&HttpRequest { method: "GET".into(), url: "/sub/inner/deep".into(), headers: vec![("Host".into(), "localhost".into())], body: Vec::new(), remote: "127.0.0.1".into() });
     assert_eq!(String::from_utf8_lossy(&r.body), "[\"from a page\"]");
 }
@@ -751,7 +766,7 @@ fn a_stream_is_watched_and_sent_only_as_its_rules_say_and_per_tenant() {
     // `radio` has no publish rule: no page sends it.
     let (r, mut r_rx) = peer("{}");
     wt::from_page(&r, "[\"j\",\"media:radio\"]");
-    assert_eq!(text(&mut r_rx), "[\"j\",\"media:radio\",false]");
+    assert_eq!(text(&mut r_rx), "[\"j\",\"media:radio\",false,\"n\"]");
     std::thread::sleep(Duration::from_millis(100));
     assert!(w_rx.try_recv().is_err(), "a page watched what no rule lets it");
     // `open`, per tenant: acme's page sees acme's frames, not evil's, nor those a page with
@@ -864,4 +879,23 @@ fn a_shared_stream_is_every_tenants() {
     for p in [&w, &s] {
         wt::disconnect(p);
     }
+}
+
+/// An app and a service of two versions, as a deploy replaces one before the other: who is let in
+/// is the same both ways. This Quillo's app asks for reasons and reads an older answer's `true`
+/// and `false`; an older app, which does not ask, is answered as before (see
+/// `a_channel_of_a_mounted_program_is_handled_there`) (FEEDBACK108.md, Q-1696, found in review;
+/// branch feedback107-109).
+#[test]
+fn verdicts_cross_an_older_quillo_both_ways() {
+    let h = hub();
+    h.modes.lock().unwrap().insert("old-yes".into(), Mode::Old(vec![true]));
+    h.modes.lock().unwrap().insert("old-no".into(), Mode::Old(vec![false]));
+    let (p, mut rx) = peer("{}");
+    wt::from_page(&p, "[\"j\",\"old-yes\"]");
+    assert_eq!(text(&mut rx), "[\"j\",\"old-yes\",true]");
+    wt::from_page(&p, "[\"j\",\"old-no\"]");
+    assert_eq!(text(&mut rx), "[\"j\",\"old-no\",false,\"n\"]");
+    assert!(h.why_seen.load(Ordering::SeqCst));
+    wt::disconnect(&p);
 }

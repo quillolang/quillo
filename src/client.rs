@@ -18,11 +18,13 @@
 //! is, making it again only where it differs.
 
 use crate::ast::*;
+use crate::check::Why;
 use crate::error::QuilloError;
 use crate::interp::{not_sendable, Interp};
 use crate::value::*;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::path::Path;
 use std::sync::Arc;
 
 const RUNTIME: &str = include_str!("client/runtime.js");
@@ -2857,6 +2859,10 @@ struct Compiler<'a> {
     assigned: HashSet<String>,
     /// Globals read from the server's environment, files or database.
     private: HashSet<String>,
+    /// What makes them so: the sources, plugin functions and services, and the program's functions
+    /// that read one, for the message that names which (FEEDBACK108.md, Q-1691; branch
+    /// feedback107-109).
+    private_from: HashSet<String>,
     defs: Vec<String>,
     /// Templates (see `block` in the runtime), emitted before everything else.
     blocks: Vec<String>,
@@ -2896,6 +2902,28 @@ struct Compiler<'a> {
     types: HashSet<String>,
     /// Whether statements are marked with the line they come from (see `DEV`).
     dev: bool,
+    /// The next `function` is a top-level one, `G[name]` (`fn_top`), and the one being compiled is
+    /// (`cur_top`): its arity errors read its signature from its `W.meta` (FEEDBACK108.md, Q-1633;
+    /// branch feedback107-109).
+    fn_top: bool,
+    cur_top: bool,
+    /// The name the program calls the next `function` by, where it is not its own (`use two as
+    /// one`), and the one being compiled's: its arity errors say it, as `quillo check` does
+    /// (FEEDBACK108.md, Q-1633's second review; branch feedback107-109).
+    fn_called: Option<String>,
+    cur_called: Option<String>,
+    /// The program's `let`s by name (`definition`), its files' names, and what made each value of
+    /// the server's (`private_err`), found once a compile.
+    let_index: std::cell::OnceCell<HashMap<String, Option<(usize, usize)>>>,
+    let_files: std::cell::OnceCell<Vec<Option<Arc<str>>>>,
+    traced: std::cell::RefCell<HashMap<String, (PrivateAt, Option<String>)>>,
+    /// The calls that brought what is compiled to the browser, from the outermost: who called
+    /// (`what` as it was then), in which file, at which line. An error in a helper says them as
+    /// `quillo check` does (FEEDBACK108.md, Q-1690 and Q-1692; branch feedback107-109).
+    via: Vec<(String, Option<std::sync::Arc<str>>, u32)>,
+    /// What is compiled is a top-level `let`'s value, whose functions run in the browser (see
+    /// `global_made`), for `reach_err` to say so.
+    made: bool,
     /// Dynamic HTML attribute outside standard scalar attributes (needs `JSON_ATTR`).
     uses_json_attr: bool,
     /// Component names compiled as deferred lazy ESM chunks (`hash -> url`).
@@ -3875,7 +3903,9 @@ pub(crate) const PRIVATE_SOURCES: &[&str] = &["env", "read_file", "file", "db", 
 /// any of them (`let CONFIG = load_config()`). Components get other
 /// globals' values written into the browser bundle, which anyone can
 /// download; these they must ask a `server fn` for.
-fn collect_private(program: &[Arc<Vec<Stmt>>], natives: &HashSet<String>) -> HashSet<String> {
+/// Also what makes them so (sources, plugin functions, services and the program's functions that
+/// read one), for the message that names it (FEEDBACK108.md, Q-1691; branch feedback107-109).
+fn collect_private(program: &[Arc<Vec<Stmt>>], natives: &HashSet<String>) -> (HashSet<String>, HashSet<String>) {
     let mut services: HashSet<String> = HashSet::new();
     for stmts in program {
         for st in stmts.iter() {
@@ -3986,8 +4016,201 @@ fn collect_private(program: &[Arc<Vec<Stmt>>], natives: &HashSet<String>) -> Has
             }
         }
         if vars.len() + fns.len() == before {
-            return vars;
+            let from = fns.into_iter().chain(sources.iter().map(|s| s.to_string())).chain(natives.iter().map(|s| s.to_string())).chain(services).collect();
+            return (vars, from);
         }
+    }
+}
+
+/// What makes a top-level value the server's own, found again for the message that refuses it in
+/// the browser (`private_at`; FEEDBACK108.md, Q-1691; branch feedback107-109).
+#[derive(Clone)]
+pub(crate) enum PrivateAt {
+    /// Made by a call outside its functions (`uuid()`, `crypto.token()`), and its line.
+    Made(String, u32),
+    /// A value of the server's it is made of, by its name (`home`), and its line: followed to what
+    /// made that one (`private_traced`), else said so.
+    From(String, u32),
+    /// A function it holds reads it: where in the value (`check` of `{ check: (x) => … }`, empty
+    /// for the value itself), the name read, and its line.
+    InFn(String, String, u32),
+}
+
+/// `uuid()`, `env("KEY")`, `db.query(…)`: a call as a message says it, short.
+fn call_text(x: &Expr) -> String {
+    let Expr::Call(c, args, _) = x else { return crate::ast::written(x) };
+    let head = match &**c {
+        Expr::Ident(n, _) => n.to_string(),
+        Expr::Field(o, f, _) if crate::ast::written(o) != "..." => format!("{}.{}", crate::ast::written(o), f),
+        Expr::Field(_, f, _) => format!("….{}", f),
+        _ => return "…".into(),
+    };
+    let shown: Vec<String> = args.iter().map(crate::ast::written).collect();
+    let all = format!("{}({})", head, shown.join(", "));
+    if shown.iter().any(|a| a == "...") || all.chars().count() > 40 {
+        format!("{}(…)", head)
+    } else {
+        all
+    }
+}
+
+/// The first use of what the server has of its own in `e` (`fns`: in the functions it holds too):
+/// a call of it as written, `uuid()`, `crypto.token()`, `"HOME".env`, or a value of it by its name.
+fn private_use(e: &Expr, fns: bool, private: &mut dyn FnMut(&str) -> bool) -> Option<PrivateAt> {
+    let mut found: Option<PrivateAt> = None;
+    let mut public: Vec<*const Expr> = Vec::new();
+    each_free(e, fns, &mut Bound::new(), &mut |m, bound| {
+        let Met::Expr(x) = m else { return };
+        if found.is_some() {
+            return;
+        }
+        match x {
+            // `env("PUBLIC_...")` is the page's to read.
+            Expr::Call(c, args, _) if public_env(c, args).is_some() => public.push(&**c as *const Expr),
+            Expr::Call(c, _, l) => {
+                let hit = match &**c {
+                    Expr::Ident(n, _) => !bound.has(n.as_str()) && private(n),
+                    // `db.query(…)`, `crypto.token()`, or a source called as a method,
+                    // `"40 + 2".run_script()`.
+                    Expr::Field(o, m, _) => matches!(&**o, Expr::Ident(n, _) if !bound.has(n.as_str()) && private(n)) || (!bound.has(m.as_str()) && private(m)),
+                    _ => false,
+                };
+                if hit {
+                    found = Some(PrivateAt::Made(call_text(x), *l));
+                }
+            }
+            Expr::Ident(n, l) if !public.contains(&(x as *const Expr)) && private(n) => found = Some(PrivateAt::From(n.to_string(), *l)),
+            // `"HOME".env`: a source called as a method of a value that is no map.
+            Expr::Field(o, m, l) if matches!(&**o, Expr::Lit(_) | Expr::Template(_) | Expr::List(_)) && !bound.has(m.as_str()) && private(m) => {
+                found = Some(PrivateAt::Made(format!("{}.{}", crate::ast::written(o).replace("...", "…"), m), *l))
+            }
+            _ => {}
+        }
+    });
+    found
+}
+
+/// Where the top-level value made as `e` takes what the server has of its own, `private` saying
+/// which names are that (a source, a plugin's function, a service, a private value, or a function
+/// that reads one): the first such use outside its functions, else the first of a function it
+/// holds, with the field it is at (FEEDBACK108.md, Q-1691; branch feedback107-109). A `From` is
+/// followed by the caller (`private_traced`). Only where a message is made.
+#[cold]
+pub(crate) fn private_at(e: &Expr, private: &mut dyn FnMut(&str) -> bool) -> Option<PrivateAt> {
+    if let Some(found) = private_use(e, false, private) {
+        return Some(found);
+    }
+    // In a function it holds: by its field, where a map's literal says it.
+    fn in_fns(e: &Expr, path: &str, private: &mut dyn FnMut(&str) -> bool) -> Option<PrivateAt> {
+        match e {
+            Expr::Map(es) => es.iter().find_map(|(k, v)| in_fns(v, &if path.is_empty() { k.clone() } else { format!("{}.{}", path, k) }, private)),
+            Expr::List(xs) => xs.iter().find_map(|x| in_fns(x, path, private)),
+            // A function it holds; else a function of its own it calls as it is made (one a block
+            // declares, or a lambda given to `map`), which made it: by the call.
+            Expr::Lambda(_) => match private_use(e, true, private)? {
+                PrivateAt::Made(t, l) | PrivateAt::From(t, l) | PrivateAt::InFn(_, t, l) => Some(PrivateAt::InFn(path.to_string(), t, l)),
+            },
+            _ if !path.is_empty() => match private_use(e, true, private)? {
+                PrivateAt::Made(t, l) | PrivateAt::From(t, l) | PrivateAt::InFn(_, t, l) => Some(PrivateAt::InFn(path.to_string(), t, l)),
+            },
+            _ => private_use(e, true, private),
+        }
+    }
+    in_fns(e, "", private)
+}
+
+/// `private_at`, a value of the server's it is made of followed to what made that one (`def_of`
+/// gives a top-level `let`'s value and its file), as far as one is found: `` `shown` is made by
+/// `env("HOME")` ``, not by `home`. One made otherwise (a site, a service, a function's
+/// parameter) stays `From` (FEEDBACK108.md, Q-1691's review; branch feedback107-109).
+#[cold]
+pub(crate) fn private_traced(
+    mut at: PrivateAt,
+    mut file: Option<String>,
+    private: &mut dyn FnMut(&str) -> bool,
+    def_of: &mut dyn FnMut(&str) -> Option<(Expr, Option<String>)>,
+    memo: &mut HashMap<String, (PrivateAt, Option<String>)>,
+) -> (PrivateAt, Option<String>) {
+    // Each value followed once: what it leads to is what each on the way leads to (`memo`), so
+    // however many read a chain of values, it is walked once (Q-1691's second review).
+    let mut seen: Vec<String> = Vec::new();
+    let mut seen_set: HashSet<String> = HashSet::new();
+    while let PrivateAt::From(n, _) = &at {
+        if let Some((a, f)) = memo.get(n.as_str()) {
+            at = a.clone();
+            file = f.clone();
+            break;
+        }
+        if !seen_set.insert(n.clone()) {
+            break;
+        }
+        seen.push(n.clone());
+        let Some((e, f)) = def_of(n) else { break };
+        match private_at(&e, private) {
+            Some(next @ (PrivateAt::Made(..) | PrivateAt::From(..))) if !matches!(&next, PrivateAt::Made(t, _) if t.starts_with("__")) => {
+                at = next;
+                file = f;
+            }
+            _ => break,
+        }
+    }
+    for n in seen {
+        memo.insert(n, (at.clone(), file.clone()));
+    }
+    (at, file)
+}
+
+/// What reading the source `n` does, as a message says it.
+fn source_does(n: &str) -> &'static str {
+    match n {
+        "read_file" | "file" => "reads a file",
+        "env" => "reads the server's environment",
+        "db" => "uses the database",
+        "http" | "__site" => "calls a site from the server",
+        "args" | "read_line" | "stdin" => "reads the server's command line or input",
+        "run_script" => "runs a script",
+        "crypto" => "makes a secret",
+        "uuid" => "makes an id",
+        _ => "reads what the server has of its own",
+    }
+}
+
+/// Why the value `name` is the server's, `at` as `private_at` found it in `file`: `` `build_id`
+/// is made by `uuid()` on the server (p1.qwe:1), which would be sent to every browser ``, or
+/// `` `rules.check` reads a file (`read_file`, lib.qwe:5), which the browser cannot do `` (FEEDBACK108.md,
+/// Q-1691; branch feedback107-109).
+pub(crate) fn private_reason(name: &str, at: &PrivateAt, file: Option<&str>) -> String {
+    let place = |l: u32| match file {
+        Some(f) => format!("{}:{}", f, l),
+        None => format!("line {}", l),
+    };
+    match at {
+        PrivateAt::Made(what, l) => format!("`{}` is made by `{}` on the server ({}), which would be sent to every browser", name, what, place(*l)),
+        PrivateAt::From(what, l) => format!("`{}` comes from `{}` on the server ({}), which would be sent to every browser", name, what, place(*l)),
+        PrivateAt::InFn(path, n, l) => {
+            let named = if path.is_empty() { name.to_string() } else { format!("{}.{}", name, path) };
+            let head = n.split(['(', '.']).next().unwrap_or(n);
+            format!("`{}` {} (`{}`, {}), which the browser cannot do", named, source_does(head), n, place(*l))
+        }
+    }
+}
+
+/// The error for browser code that reads `name` (in <`c`>'s own code, when given): what makes it
+/// the server's, where, and what to do: `` `build_id` is made by `uuid()` on the server (p1.qwe:1),
+/// and <C> runs in the browser, where it would be sent to every visitor: pass … `` (FEEDBACK108.md,
+/// Q-1691; branch feedback107-109).
+pub(crate) fn private_said(name: &str, at: &PrivateAt, file: Option<&str>, c: Option<&str>) -> String {
+    let reason = private_reason(name, at, file);
+    match (at, c) {
+        (PrivateAt::Made(..) | PrivateAt::From(..), Some(c)) => format!(
+            "{}: pass what the page needs as a prop or read it with a `server fn`",
+            reason.replacen(", which would be sent to every browser", &format!(", and <{}> runs in the browser, where it would be sent to every visitor", c), 1)
+        ),
+        (PrivateAt::Made(..) | PrivateAt::From(..), None) => format!(
+            "{}: pass what the page needs as a prop or read it with a `server fn`",
+            reason.replacen(", which would be sent to every browser", ", and would be sent to every browser", 1)
+        ),
+        (PrivateAt::InFn(..), _) => format!("{}: make it a `server fn`", reason),
     }
 }
 
@@ -4215,6 +4438,7 @@ impl<'a> Compiler<'a> {
         for stmts in it.program.iter() {
             crate::check::global_assigned(stmts, &mut assigned);
         }
+        let (private, private_from) = collect_private(&it.program, &native_names(it));
         Compiler {
             t_keys: Some(Vec::new()),
             states: Vec::new(),
@@ -4223,7 +4447,8 @@ impl<'a> Compiler<'a> {
             fact_refs: Vec::new(),
             it,
             assigned,
-            private: collect_private(&it.program, &native_names(it)),
+            private,
+            private_from,
             defs: Vec::new(),
             blocks: Vec::new(),
             mutable: HashSet::new(),
@@ -4248,6 +4473,15 @@ impl<'a> Compiler<'a> {
             file: None,
             types: HashSet::new(),
             dev: DEV.load(std::sync::atomic::Ordering::Relaxed),
+            fn_top: false,
+            cur_top: false,
+            fn_called: None,
+            cur_called: None,
+            let_index: std::cell::OnceCell::new(),
+            let_files: std::cell::OnceCell::new(),
+            traced: std::cell::RefCell::new(HashMap::new()),
+            via: Vec::new(),
+            made: false,
             uses_json_attr: false,
             lazy_chunks: HashMap::new(),
         }
@@ -4348,9 +4582,135 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// `two(a: int, b: int)` as the server's arity error says it, and, in development, where it
+    /// is (`, lib/m.qwe:15`): a production bundle names none of the program's files
+    /// (FEEDBACK108.md, Q-1633; branch feedback107-109).
+    fn sig_said(&self, def: &FnDef) -> String {
+        self.sig_as(def, self.cur_called.as_deref())
+    }
+
+    /// `sig_said`, by the name `called` where the program calls it so (`use two as one`).
+    fn sig_as(&self, def: &FnDef, called: Option<&str>) -> String {
+        let s = crate::interp::sig_shown_with(def, &self.it.base_dir, self.dev);
+        let s = s.strip_prefix(": ").unwrap_or(&s);
+        // By the name the program calls it (`use two as one`; Q-1633's second review).
+        let s = match (called, s.strip_prefix(def.name.as_str())) {
+            (Some(called), Some(rest)) => format!("{}{}", called, rest),
+            _ => s.to_string(),
+        };
+        crate::privacy::demangle(&s)
+    }
+
+    /// An error said as `quillo check` says it, at `line` (else the line being compiled) of the file
+    /// being compiled, without the "(compiled for the browser)" of `err` (FEEDBACK108.md, Q-1692;
+    /// branch feedback107-109).
+    fn err_here<T>(&self, msg: &str, line: u32) -> Result<T, QuilloError> {
+        let e = QuilloError::new(msg.to_string(), if line > 0 { line } else { self.line });
+        Err(match &self.file {
+            Some(f) => e.in_file(&crate::error::shown_path(f)),
+            None => e,
+        })
+    }
+
+    /// Why a function of the program cannot run in the browser, said as `quillo check` says it
+    /// where a component's code brought it there, with the way: ``lib.qwe:2: `read_file` is not
+    /// available in the browser, where `helper` runs for <Counter> (called at a1.qwe:9): make
+    /// `helper` a `server fn` ``. In a component's own code, or a value made as the bundle loads,
+    /// `alone`, as before (FEEDBACK108.md, Q-1690 and Q-1692; branch feedback107-109).
+    fn reach_err<T>(&self, why: Why, alone: String, line: u32) -> Result<T, QuilloError> {
+        match self.reach_way() {
+            Some((inner, c, called)) => self.err_here(&crate::check::reach_text(&why, &inner, &c, &called, self.made), line),
+            None => self.err(alone),
+        }
+    }
+
+    /// The function being compiled, the component whose code brought it to the browser, and the
+    /// way, as `quillo check` says it (`reach_called`): none outside a function a component calls.
+    fn reach_way(&self) -> Option<(String, String, String)> {
+        let inner = self.what.strip_prefix('`')?.strip_suffix('`')?;
+        let ci = self.via.iter().rposition(|(w, _, _)| w.starts_with('<'))?;
+        let c = self.via[ci].0.trim_start_matches('<').trim_end_matches('>');
+        let place = |f: &Option<Arc<str>>, l: u32| match f {
+            Some(f) => {
+                let at = crate::error::shown_path(f);
+                // Outside the folder it runs in, its name, as `quillo check` says it.
+                if Path::new(&at).is_absolute() || at.starts_with("..") {
+                    format!("{}:{}", Path::new(&**f).file_name().map_or_else(|| at.clone(), |n| n.to_string_lossy().into_owned()), l)
+                } else {
+                    format!("{}:{}", at, l)
+                }
+            }
+            None => format!("line {}", l),
+        };
+        let here = place(&self.via[ci].1, self.via[ci].2);
+        let calls: Vec<String> = self.via[ci + 1..].iter().rev().map(|(w, f, l)| format!("called at {} by {}", place(f, *l), w)).collect();
+        // The first three and the last of a long way, as `quillo check` says it.
+        let way = if calls.len() > 4 {
+            let mut w: Vec<String> = calls[..3].to_vec();
+            w.push(format!("… {} more", calls.len() - 4));
+            w.push(calls[calls.len() - 1].clone());
+            w
+        } else {
+            calls
+        };
+        Some((inner.to_string(), c.to_string(), crate::check::reach_called(&way, c, &here)))
+    }
+
+    /// A top-level value made of the server's own, read by browser code: said with what makes it
+    /// so, and where (FEEDBACK108.md, Q-1691; branch feedback107-109).
+    fn private_err<T>(&self, name: &str, line: u32) -> Result<T, QuilloError> {
+        let generic = || {
+            format!(
+                "`{}` is read from the server's environment, files, database, a service, a plugin, its \
+                 command line or input, a site or `crypto`, and would be sent to every browser; pass \
+                 what the page needs as a prop or read it with a `server fn`",
+                name
+            )
+        };
+        let Some((e, _, file)) = self.definition(name) else { return self.err(generic()) };
+        let (vars, from) = (&self.private, &self.private_from);
+        let Some(at) = private_at(&e, &mut |n| vars.contains(n) || from.contains(n)) else { return self.err(generic()) };
+        let file = file.as_deref().map(crate::error::shown_path);
+        // What made a value it is made of, followed (Q-1691's review).
+        let (at, file) = private_traced(at, file, &mut |n| vars.contains(n) || from.contains(n), &mut |n| {
+            self.definition(n).filter(|_| vars.contains(n)).map(|(e, _, f)| (e, f.as_deref().map(crate::error::shown_path)))
+        }, &mut self.traced.borrow_mut());
+        if let Some((inner, c, called)) = self.reach_way() {
+            return self.err_here(&crate::check::reach_text(&Why::Other(private_reason(name, &at, file.as_deref())), &inner, &c, &called, self.made), line);
+        }
+        let c = self.what.strip_prefix('<').and_then(|w| w.strip_suffix('>'));
+        self.err_here(&private_said(name, &at, file.as_deref(), c), line)
+    }
+
+    /// Whether the program's function `name`, or one it calls, uses `http`: in the browser it waits
+    /// on the network (`finish_call`).
+    fn reads_http(&self, name: &str, seen: &mut HashSet<String>) -> bool {
+        if !seen.insert(name.to_string()) {
+            return false;
+        }
+        let Some(Value::Func(f)) = lookup(&self.it.globals, name) else { return false };
+        if f.def.server || f.def.component {
+            return false;
+        }
+        let params: Vec<String> = f.def.params.iter().map(|p| p.name.to_string()).collect();
+        let mut names: Vec<String> = Vec::new();
+        each_free(&f.def.body, true, &mut Bound::of(params), &mut |m, _| {
+            if let Met::Expr(Expr::Ident(n, _)) = m {
+                names.push(n.to_string());
+            }
+        });
+        names.iter().any(|n| n == "http" && matches!(lookup(&self.it.globals, n), Some(Value::Map(_)))) || names.iter().any(|n| self.reads_http(n, seen))
+    }
+
     fn err<T>(&self, msg: impl Into<String>) -> Result<T, QuilloError> {
         let msg = msg.into();
-        let where_ = if self.what.is_empty() { String::new() } else { format!("{} (compiled for the browser): ", self.what) };
+        // A function a component's code brought here says which, and where (FEEDBACK108.md,
+        // Q-1690; branch feedback107-109).
+        let where_ = match self.reach_way() {
+            Some((inner, c, called)) => format!("`{}` (compiled for the browser, where it runs for <{}>, {}): ", inner, c, called),
+            None if self.what.is_empty() => String::new(),
+            None => format!("{} (compiled for the browser): ", self.what),
+        };
         let e = QuilloError::new(format!("{}{}", where_, msg), self.line);
         Err(match &self.file {
             Some(f) => e.in_file(&crate::error::shown_path(f)),
@@ -4574,6 +4934,11 @@ impl<'a> Compiler<'a> {
 
     fn global_inner(&mut self, name: &str, line: u32) -> Result<(String, bool), QuilloError> {
         if name == "request" {
+            // In a function, as `quillo check` says it: a helper has no props (FEEDBACK108.md,
+            // Q-1692; branch feedback107-109).
+            if self.what.starts_with('`') {
+                return self.err_here("`request` only exists in routes and `server fn`s; pass what you need as an argument", line);
+            }
             return self.err("`request` is only available on the server; pass what you need as a prop");
         }
         let Some(v) = lookup(&self.it.globals, name) else {
@@ -4595,11 +4960,16 @@ impl<'a> Compiler<'a> {
                     self.globals.insert(name.to_string(), r.clone());
                     Ok(r)
                 } else if b.starts_with("native:") {
-                    self.err(format!("`{}` is Rust, which runs on the server, not in the browser; call it from a `server fn`", crate::native::display_name(b)))
+                    let n = crate::native::display_name(b);
+                    self.reach_err(Why::Other(format!("`{}` is Rust, which runs on the server", n)), format!("`{}` is Rust, which runs on the server, not in the browser; call it from a `server fn`", n), line)
                 } else if *b == "env" {
-                    self.err("`env` is not available in the browser; call it from a `server fn`, or read a variable named PUBLIC_... with its name written out: env(\"PUBLIC_MAP_TOKEN\")")
+                    self.reach_err(
+                        Why::Missing("`env` is not available in the browser (except `env(\"PUBLIC_…\")` written out)".into()),
+                        "`env` is not available in the browser; call it from a `server fn`, or read a variable named PUBLIC_... with its name written out: env(\"PUBLIC_MAP_TOKEN\")".into(),
+                        line,
+                    )
                 } else {
-                    self.err(format!("`{}` is not available in the browser; call it from a `server fn`", b))
+                    self.reach_err(Why::Missing(format!("`{}` is not available in the browser", b)), format!("`{}` is not available in the browser; call it from a `server fn`", b), line)
                 }
             }
             // The module, not a map of the program's own by its name.
@@ -4612,7 +4982,7 @@ impl<'a> Compiler<'a> {
                 Ok(r)
             }
             Value::Map(m) if matches!(name, "db" | "udp" | "media") && m.values().all(|x| matches!(x, Value::Builtin(..))) => {
-                self.err(format!("`{}` is not available in the browser; use it from a `server fn`", name))
+                self.reach_err(Why::Missing(format!("`{}` is not available in the browser", name)), format!("`{}` is not available in the browser; use it from a `server fn`", name), line)
             }
             // A function a sandboxed script made, which a helper kept in a global: never the
             // browser's, where it would run a visitor's script in every page that loads it, nor
@@ -4675,13 +5045,20 @@ impl<'a> Compiler<'a> {
                     // variable added to one renumbered every later one's (FEEDBACK54.md, Q-688;
                     // branch hmr).
                     let saved_counter = std::mem::replace(&mut self.counter, 0);
+                    // Who brought it here, and where (FEEDBACK108.md, Q-1690; branch feedback107-109).
+                    self.via.push((saved_what.clone(), saved_file.clone(), line));
+                    let saved_made = std::mem::replace(&mut self.made, false);
                     let res = if use_slot {
                         self.slot_component(&def).map(|s| (s, false))
                     } else if def.component {
                         self.component(&def)
                     } else {
+                        self.fn_top = true;
+                        self.fn_called = (name != def.name).then(|| name.to_string());
                         self.function(&def)
                     };
+                    self.via.pop();
+                    self.made = saved_made;
                     self.counter = saved_counter;
                     self.ctxs = saved_ctxs;
                     self.what = saved_what;
@@ -4745,18 +5122,17 @@ impl<'a> Compiler<'a> {
             }
             other => {
                 if self.assigned.contains(name) {
-                    return self.err(format!(
-                        "`{}` is a server variable that the program changes; pass it as a prop or read it with a `server fn`, or, for one each page has of its own, write `state {} = ...` at the top",
-                        name, name
-                    ));
+                    return self.reach_err(
+                        Why::Changed(name.to_string()),
+                        format!(
+                            "`{}` is a server variable that the program changes; pass it as a prop or read it with a `server fn`, or, for one each page has of its own, write `state {} = ...` at the top",
+                            name, name
+                        ),
+                        line,
+                    );
                 }
                 if self.private.contains(name) {
-                    return self.err(format!(
-                        "`{}` is read from the server's environment, files, database, a service, a plugin, its \
-                         command line or input, a site or `crypto`, and would be sent to every browser; pass \
-                         what the page needs as a prop or read it with a `server fn`",
-                        name
-                    ));
+                    return self.private_err(name, line);
                 }
                 if let Some(bad) = not_sendable(other) {
                     // A constant holding functions (a table of rules, say)
@@ -4783,24 +5159,52 @@ impl<'a> Compiler<'a> {
     /// name bound once, alone; with its line, and its file as the functions of that file name it
     /// (none where the file defines no function) (FEEDBACK18.md, Q-101; branch feedback107-109).
     fn definition(&self, name: &str) -> Option<(Expr, u32, Option<Arc<str>>)> {
-        let mut found = None;
-        for stmts in self.it.program.iter() {
-            for st in stmts.iter() {
-                if let Stmt::Let(Pattern::Bind(n), e, line) = st {
-                    if n == name {
-                        if found.is_some() {
-                            return None;
-                        }
-                        let file = stmts.iter().find_map(|s| match s {
-                            Stmt::Fn(d) => d.file.clone(),
-                            _ => None,
-                        });
-                        found = Some((e.clone(), *line, file));
+        // From an index of the program's `let`s made once a compile, and each file's name: each
+        // look walked the whole program, which a chain of values followed for a message made
+        // quadratic (FEEDBACK108.md, Q-1691's second review; branch feedback107-109).
+        let index = self.let_index.get_or_init(|| {
+            let mut index: HashMap<String, Option<(usize, usize)>> = HashMap::new();
+            for (i, stmts) in self.it.program.iter().enumerate() {
+                for (j, st) in stmts.iter().enumerate() {
+                    if let Stmt::Let(Pattern::Bind(n), _, _) = st {
+                        index.entry(n.to_string()).and_modify(|e| *e = None).or_insert(Some((i, j)));
                     }
                 }
             }
-        }
-        found
+            index
+        });
+        let (i, j) = (*index.get(name)?)?;
+        let stmts = &self.it.program[i];
+        let Stmt::Let(_, e, line) = &stmts[j] else { return None };
+        let files = self.let_files.get_or_init(|| {
+            // Its file, as a function of the file, or one written in a `let` of it, holds it (a
+            // `let` keeps none; FEEDBACK108.md, Q-1691; branch feedback107-109).
+            self.it
+                .program
+                .iter()
+                .map(|stmts| {
+                    // As it was read, else as its functions say (FEEDBACK108.md, Q-1691's third
+                    // review; branch feedback107-109).
+                    if let Some(f) = self.it.program_files.get(&(Arc::as_ptr(stmts) as usize)) {
+                        return Some(f.clone());
+                    }
+                    stmts.iter().find_map(|s| match s {
+                        Stmt::Fn(d) => d.file.clone(),
+                        Stmt::Let(_, e, _) => {
+                            let mut f = None;
+                            crate::check::walk_expr(e, &mut |x| {
+                                if let (None, Expr::Lambda(d)) = (&f, x) {
+                                    f = d.file.clone();
+                                }
+                            });
+                            f
+                        }
+                        _ => None,
+                    })
+                })
+                .collect()
+        });
+        Some((e.clone(), *line, files[i].clone()))
     }
 
     /// A constant compiled from its definition: a function of nothing,
@@ -4835,7 +5239,12 @@ impl<'a> Compiler<'a> {
             self.file = file;
         }
         self.line = line;
+        // Who brought it here (`reach_err`; FEEDBACK108.md, Q-1690; branch feedback107-109).
+        self.via.push((saved_what.clone(), saved_file.clone(), saved_line));
+        let saved_made = std::mem::replace(&mut self.made, true);
         let res = self.function(&def);
+        self.made = saved_made;
+        self.via.pop();
         self.line = saved_line;
         self.file = saved_file;
         self.counter = saved_counter;
@@ -4862,10 +5271,22 @@ impl<'a> Compiler<'a> {
 
     /// Parameter defaults and checks; returns the JS parameter names.
     fn params(&mut self, def: &FnDef, out: &mut String, check_arity: bool) -> Result<Vec<String>, QuilloError> {
-        let fname = js_str(&def.name);
+        // With its signature, as the server says an arity error: a top-level function's from its
+        // `W.meta` (`1`), a nested one's here; none for a lambda (FEEDBACK108.md, Q-1633; branch
+        // feedback107-109).
+        // By the program's name, not a private one's inner name (`two__pv…`), as `quillo check`
+        // says it; its signature then here, as `G` holds it by the inner one (FEEDBACK108.md,
+        // Q-1633's review; branch feedback107-109).
+        let shown = crate::privacy::demangle(self.cur_called.as_deref().unwrap_or(&def.name));
+        let fname = js_str(&shown);
+        let called = match (def.name.starts_with('<'), self.cur_top && shown == self.cur_called.as_deref().unwrap_or(&def.name)) {
+            (true, _) => fname.clone(),
+            (false, true) => format!("{}, 1", fname),
+            (false, false) => format!("{}, {}", fname, js_str(&self.sig_said(def))),
+        };
         if check_arity {
             let n = def.params.len();
-            let _ = writeln!(out, "if (arguments.length > {}) W.arity(arguments.length, {}, {});", n, n, fname);
+            let _ = writeln!(out, "if (arguments.length > {}) W.arity(arguments.length, {}, {});", n, n, called);
         }
         let mut names = Vec::new();
         for p in &def.params {
@@ -4876,7 +5297,7 @@ impl<'a> Compiler<'a> {
                     let _ = writeln!(out, "if ({} === undefined) {} = {};", js, js, dv);
                 }
                 None => {
-                    let _ = writeln!(out, "if ({} === undefined) W.missing({}, {});", js, js_str(&p.name), fname);
+                    let _ = writeln!(out, "if ({} === undefined) W.missing({}, {});", js, js_str(&p.name), called);
                 }
             }
             if let Some(ty) = &p.ty {
@@ -4922,12 +5343,20 @@ impl<'a> Compiler<'a> {
     /// A function or view. Compiled once synchronously; if it turns out to
     /// call the server, again as an `async function`.
     fn function(&mut self, def: &FnDef) -> Result<(String, bool), QuilloError> {
+        let top = std::mem::replace(&mut self.fn_top, false);
+        let saved = std::mem::replace(&mut self.cur_top, top);
+        let called = self.fn_called.take();
+        let saved_called = std::mem::replace(&mut self.cur_called, called);
+        let r = self.function_inner(def);
+        self.cur_top = saved;
+        self.cur_called = saved_called;
+        r
+    }
+
+    fn function_inner(&mut self, def: &FnDef) -> Result<(String, bool), QuilloError> {
         if def.effects.as_ref().map_or(false, |e| e.iter().any(|x| x != "time" && x != "random" && x != "http")) {
-            return self.err(format!(
-                "`{}` declares `with {}`, which the browser cannot do; make it a `server fn`",
-                def.name,
-                def.effects.as_ref().unwrap().join(", ")
-            ));
+            let es = def.effects.as_ref().unwrap().join(", ");
+            return self.reach_err(Why::With(es.clone()), format!("`{}` declares `with {}`, which the browser cannot do; make it a `server fn`", def.name, es), def.line);
         }
         let first = self.function_with(def, false)?;
         if !first.1 {
@@ -5006,11 +5435,14 @@ impl<'a> Compiler<'a> {
         let code = if def.name == "<fn>" {
             func
         } else {
+            // A top-level function's signature, for its arity errors (`params`; Q-1633).
+            let sig = if self.cur_top && !def.name.starts_with('<') { format!(", {}", js_str(&self.sig_said(def))) } else { String::new() };
             format!(
-                "W.meta({}, {}, [{}])",
+                "W.meta({}, {}, [{}]{})",
                 func,
                 js_str(&def.name),
-                def.params.iter().map(|p| js_str(&p.name)).collect::<Vec<_>>().join(", ")
+                def.params.iter().map(|p| js_str(&p.name)).collect::<Vec<_>>().join(", "),
+                sig
             )
         };
         Ok((code, ctx.needs_async))
@@ -5535,7 +5967,9 @@ impl<'a> Compiler<'a> {
             let _ = writeln!(pre, "if ($p.{} === undefined) W.missing({}, {});", p.name, js_str(&p.name), fname);
             if let Some(ty) = &p.ty {
                 self.need_types_in(ty)?;
-                let _ = writeln!(pre, "W.argty($p.{}, {}, {}, {});", p.name, ty_js(&Some(ty.clone())), js_str(&p.name), fname);
+                // Checked again when a new value comes (FEEDBACK108.md, Q-1689; branch
+                // feedback107-109).
+                let _ = writeln!(pre, "W.propty($p, {}, {}, {}, null);", js_str(&p.name), ty_js(&Some(ty.clone())), fname);
                 if let Some(shape) = self.dev_shape(ty)? {
                     let _ = writeln!(pre, "W.argshape($p.{}, {}, {}, {});", p.name, shape, js_str(&p.name), fname);
                 }
@@ -5618,7 +6052,14 @@ impl<'a> Compiler<'a> {
             }
             if let Some(ty) = &p.ty {
                 self.need_types_in(ty)?;
-                let _ = writeln!(out, "W.argty($p.{}, {}, {}, {});", p.name, ty_js(&Some(ty.clone())), js_str(&p.name), fname);
+                // A component's checked again when a new value comes (FEEDBACK108.md, Q-1689; branch
+                // feedback107-109). A view's as it is made, as before: its failed draws wait on its
+                // props as they load (FEEDBACK86-89), which a check on each value said again.
+                if self.ctx().view {
+                    let _ = writeln!(out, "W.argty($p.{}, {}, {}, {});", p.name, ty_js(&Some(ty.clone())), js_str(&p.name), fname);
+                } else {
+                    let _ = writeln!(out, "W.propty($p, {}, {}, {}, $i);", js_str(&p.name), ty_js(&Some(ty.clone())), fname);
+                }
                 if let Some(shape) = self.dev_shape(ty)? {
                     let _ = writeln!(out, "W.argshape($p.{}, {}, {}, {});", p.name, shape, js_str(&p.name), fname);
                 }
@@ -6709,7 +7150,9 @@ impl<'a> Compiler<'a> {
             }
             Expr::Reply(_, _, line) => {
                 self.line = *line;
-                return self.err("`reply` only works on the server");
+                // With the way out, as `quillo check` says it (FEEDBACK108.md, Q-1692; branch
+                // feedback107-109).
+                return self.reach_err(Why::Reply, "`reply` only works on the server".into(), *line);
             }
             Expr::Html(el, _) => self.html(el)?,
         })
@@ -6962,11 +7405,59 @@ impl<'a> Compiler<'a> {
                 Resolved::Prop(n) => (format!("$p.{}", n), false, false),
                 Resolved::Global(js, a) => {
                     let known = js.starts_with("G[");
+                    // Called by another name in this file (`use two as one`): by that name, its
+                    // arity said as `quillo check` says it (FEEDBACK108.md, Q-1633's second review;
+                    // branch feedback107-109).
+                    let js = match self.alias_of(n) {
+                        Some(alias) if js == format!("G[{}]", js_str(n)) => self.alias_fn(&alias, n, &js),
+                        _ => js,
+                    };
                     (js, a, known)
                 }
             });
         }
         Ok((self.expr(e)?, false, false))
+    }
+
+    /// The name the file being compiled gives the program's function `n`, where it gives another
+    /// (`use two as one`).
+    fn alias_of(&self, n: &str) -> Option<String> {
+        let file = self.file.as_deref()?;
+        let renames = self.it.links.renames(&crate::modules::key(Path::new(file)))?;
+        // A real `as`: not a private name's inner one (`mentions__pv…`), which is no other name
+        // (FEEDBACK108.md, Q-1633's third review; branch feedback107-109).
+        let alias = renames.iter().find(|(a, to)| to.as_str() == n && crate::privacy::demangle(to) != a.as_str()).map(|(a, _)| a.clone())?;
+        matches!(lookup(&self.it.globals, n), Some(Value::Func(f)) if !f.def.server && !f.def.component).then_some(alias)
+    }
+
+    /// `n` called as `alias`: a function that checks its arguments by that name, with the
+    /// signature under it, then calls `n` (`js`), made once.
+    fn alias_fn(&mut self, alias: &str, n: &str, js: &str) -> String {
+        let key = format!("{} as {}", alias, n);
+        let at = format!("G[{}]", js_str(&key));
+        if self.globals.contains_key(&key) {
+            return at;
+        }
+        let Some(Value::Func(f)) = lookup(&self.it.globals, n) else { return js.to_string() };
+        let def = f.def.clone();
+        let sig = self.sig_as(&def, Some(alias));
+        let (name, sig_js) = (js_str(alias), js_str(&sig));
+        let mut checks = format!("if ($a.length > {0}) W.arity($a.length, {0}, {1}, {2}); ", def.params.len(), name, sig_js);
+        for (i, p) in def.params.iter().enumerate() {
+            if p.default.is_none() {
+                let _ = write!(checks, "if ($a[{}] === undefined) W.missing({}, {}, {}); ", i, js_str(&p.name), name, sig_js);
+            }
+            // Its types by that name too (Q-1633's third review); one left out takes its default.
+            if let Some(ty) = &p.ty {
+                if self.need_types_in(ty).is_ok() {
+                    let _ = write!(checks, "if ($a[{}] !== undefined) W.argty($a[{}], {}, {}, {}); ", i, i, ty_js(&Some(ty.clone())), js_str(&p.name), name);
+                }
+            }
+        }
+        let params: Vec<String> = def.params.iter().map(|p| js_str(&p.name)).collect();
+        self.defs.push(format!("{} = W.meta(function (...$a) {{ {}return {}(...$a); }}, {}, [{}], {});", at, checks, js, name, params.join(", "), sig_js));
+        self.globals.insert(key, (at.clone(), false));
+        at
     }
 
     /// The component's own functions, the program's and url() may read what changes: what calls
@@ -7018,6 +7509,24 @@ impl<'a> Compiler<'a> {
             }
         }
         if let Expr::Field(obj, name, _) = callee {
+            // `str.upper("a")`, `int.parse("5")`, `list.len([1])`: a type's name used as a module's,
+            // said as `quillo check` and the server say it. `str.` fails where it runs, as on the
+            // server; `list.`, unknown here, where it is compiled, as before (FEEDBACK108.md, Q-1626;
+            // branch feedback107-109).
+            if let Expr::Ident(m, _) = &**obj {
+                if crate::check::type_as_module(m, name, &[], false).is_some() && !self.is_local(m) {
+                    let found = lookup(&self.it.globals, name).filter(|f| matches!(f, Value::Func(_) | Value::Builtin(..)));
+                    let builtin = matches!(found, Some(Value::Builtin(..)));
+                    match lookup(&self.it.globals, m) {
+                        Some(Value::Builtin(b, _)) if b == m.as_str() && found.is_some() => {
+                            let msg = crate::check::type_as_module(m, name, args, builtin).unwrap_or_default();
+                            return Ok(format!("W.fail({})", js_str(&msg)));
+                        }
+                        None => return self.err(crate::check::type_as_module(m, name, args, builtin).unwrap_or_default()),
+                        _ => {}
+                    }
+                }
+            }
             let saved = std::mem::replace(&mut self.keep_promise, matches!(name.as_str(), "then" | "catch" | "finally"));
             let recv = self.expr(obj);
             self.keep_promise = saved;
@@ -7402,12 +7911,27 @@ impl<'a> Compiler<'a> {
     }
 
     fn finish_call(&mut self, name: &str, is_async: bool, call: String) -> Result<String, QuilloError> {
-        if is_async && self.ctx().component.is_some() {
-            return self.err(format!(
-                "`{}` waits on the server, so a component can only call it from an event handler \
-                 (onclick={{() => {{ ... }}}}) or to set state: state x = {}(...)",
-                name, name
-            ));
+        if let (true, Some(c)) = (is_async, self.ctx().component.clone()) {
+            // As `quillo check` says it: a helper that waits on `http` waits on the network, in the
+            // browser, not on the server (FEEDBACK108.md, Q-1692; branch feedback107-109).
+            let server = matches!(lookup(&self.it.globals, name), Some(Value::Func(f)) if f.def.server);
+            if !server && self.reads_http(name, &mut HashSet::new()) {
+                return self.err_here(
+                    &format!(
+                        "`{}` calls `http`, which in <{}> runs in the browser, once the page has arrived, and the server renders <{}> first: \
+                         call it from an event handler or @mount, or make it a `server fn`",
+                        name, c, c
+                    ),
+                    self.line,
+                );
+            }
+            return self.err_here(
+                &format!(
+                    "`{}` waits on the server, so <{}> can only call it from an event handler (onclick={{() => {{ ... }}}}) or to set state: state x = {}(...)",
+                    name, c, name
+                ),
+                self.line,
+            );
         }
         Ok(self.await_if(is_async, call))
     }

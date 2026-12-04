@@ -1403,27 +1403,55 @@ function tyOk(v, names, opt) {
 }
 
 // Argument count and type checks, as on the server.
-function arity(n, max, name) {
-  if (n > max) fail(`\`${name}\` takes ${max} argument${max === 1 ? "" : "s"}, got ${n}`);
+// With the function's signature, as the server says it: `s` is a nested one's, or 1 for a
+// top-level one's, which its `meta` holds (`$s`; FEEDBACK108.md, Q-1633; branch
+// feedback107-109). Read only once it failed.
+const sigOf = (name, s) => (s === 1 ? (G[name] && G[name].$s ? ": " + G[name].$s : "") : s ? ": " + s : "");
+function arity(n, max, name, s) {
+  if (n > max) fail(`\`${name}\` takes ${max} argument${max === 1 ? "" : "s"}, got ${n}${sigOf(name, s)}`);
 }
-function missing(p, name) { fail(`missing argument \`${p}\` in call to \`${name}\``); }
+function missing(p, name, s) { fail(`missing argument \`${p}\` in call to \`${name}\`${sigOf(name, s)}`); }
 // What a record lacks, after a mismatch: " (`email` is missing)".
 const lacks = (v, names, opt) => (ownTypes ? ownTypes.lacks(v, names, opt) : "");
 function argty(v, names, opt, p, name) {
   if (!tyOk(v, names, opt)) fail(`argument \`${p}\` of \`${name}\` must be ${tyText(names, opt)}, got ${typeName(v)} ${short(v)}${lacks(v, names, opt)}`);
 }
+// A typed prop of component (or view) `name`, `k` of props `p`: checked as it is made, and each
+// time a new value comes after, as the server checks it as it renders: a child made with `n: 5`
+// whose parent then gave it `"5"` showed `51`, and no error was raised. Said as a prop, with the
+// component whose markup gave it, `i`'s writer, or, without `i` (a slot's, a view's), the one
+// being made (FEEDBACK108.md, Q-1689; branch feedback107-109). A prop that is no getter cannot
+// change.
+function propty(p, k, names, opt, name, i) {
+  const w = i ? i.writer : Writer;
+  const check = (v) => {
+    if (!tyOk(v, names, opt)) fail(`prop \`${k}\` of <${name}> must be ${tyText(names, opt)}, got ${typeName(v)} ${short(v)}${lacks(v, names, opt)}${w && w.def ? ` (given by <${w.def.$name}>)` : ""}`);
+  };
+  let last = p[k];
+  check(last);
+  const d = Object.getOwnPropertyDescriptor(p, k), get = d && d.get;
+  // Wrapped once: the same props made again (a remade island) keep the one check.
+  if (!get || get.$ty || !d.configurable) return;
+  const checked = function () { const v = get.call(p); if (v !== last) { check(v); last = v; } return v; };
+  checked.$ty = true;
+  Object.defineProperty(p, k, { enumerable: true, configurable: true, get: checked });
+}
 function retty(v, names, opt, name, enames, eopt) {
   if (v instanceof Err) {
-    if (enames && !tyOk(v.error, enames, eopt)) fail(`\`${name}\` declares errors as \`! ${tyText(enames, eopt)}\`, but returned err(${short(v.error)})`);
+    // A builtin's error hidden, as `errText` hides it (FEEDBACK108.md, slice K's review; branch
+    // feedback107-109).
+    if (enames && !tyOk(v.error, enames, eopt)) fail(`\`${name}\` declares errors as \`! ${tyText(enames, eopt)}\`, but returned err(${v.own || ERRORS_SHOWN ? short(v.error) : "\"internal error\""})`);
     return v;
   }
   if (names && !tyOk(v, names, opt)) fail(`\`${name}\` must return ${tyText(names, opt)}, but returned ${typeName(v)} ${short(v)}${lacks(v, names, opt)}`);
   return v;
 }
 
-function meta(f, name, params) {
+function meta(f, name, params, sig) {
   f.$name = name;
   f.$p = params;
+  // A top-level function's signature, for its arity errors (see `sigOf`; Q-1633).
+  if (sig !== undefined) f.$s = sig;
   return f;
 }
 
@@ -2442,7 +2470,9 @@ B.__concat = meta((...ls) => {
 }, "__concat", null);
 B.err = meta((v = null) => new Err(v, true), "err", null);
 B.is_err = meta((v) => v instanceof Err, "is_err", null);
-B.unwrap = meta((v) => { if (v instanceof Err) fail(`unwrap of an error: ${display(v.error)}`); return v; }, "unwrap", null);
+// A builtin's error hidden as `errText` hides it, the program's shown (errors are marked; slice F's
+// review; FEEDBACK108.md; branch feedback107-109).
+B.unwrap = meta((v) => { if (v instanceof Err) fail(`unwrap of an error: ${errText(v)}`); return v; }, "unwrap", null);
 const textHtml = (s) => Object.assign(rawHtml(s), { text: s });
 B.raw = meta((v) => textHtml(display(v)), "raw", null);
 // markdown(text, options): the server makes it (/_quillo/markdown), so a page
@@ -6124,11 +6154,15 @@ function chanSocket(q) {
   });
 }
 
-// `["j", name, yes]`: the answer to joining; `["m", name, value]`: a message.
+// `["j", name, yes, why]`: the answer to joining, and why not (see `CHAN_WHY`); `["m", name,
+// value]`: a message.
+// Why the server did not let the page join a channel, as it says it (src/wt.rs, `joined`;
+// FEEDBACK108.md, Q-1696; branch feedback107-109).
+const CHAN_WHY = { n: "its `join` returned false", f: "its `join` failed (see the server's log)", u: "no `channel.on` takes it", l: "the page asked for, or the server holds, as many channels as it may", x: "the program it is in did not answer" };
 function chanGot(text) {
   let m;
   try { m = readJSON(text); } catch (e) { return; }
-  const [k, name, v] = m, subs = Chan.subs.get(name);
+  const [k, name, v, why] = m, subs = Chan.subs.get(name);
   if (TOOLS) TOOLS.say("channel", k === "j" ? { dir: "in", channel: name, joined: !!v } : { dir: "in", channel: name, value: v });
   if (!subs) return;
   if (k === "j") {
@@ -6136,7 +6170,7 @@ function chanGot(text) {
       // Refused, or let go (`media.close` of a stream this page sends).
       Chan.joined.delete(name);
       Chan.refused.add(name);
-      if (!name.startsWith("media:")) console.warn("quillo: the server did not let this page join channel " + name);
+      if (!name.startsWith("media:")) console.warn(hasOwn(CHAN_WHY, why) ? `quillo: channel \`${name}\` refused this page: ${CHAN_WHY[why]}` : "quillo: the server did not let this page join channel " + name);
       return;
     }
     Chan.refused.delete(name);
@@ -6623,7 +6657,10 @@ async function rpcSend(name, args, live, idem) {
   }
   // A call that fails (no connection, a server error) is an error value,
   // as with http.* on the server, so `??` and `is_err` handle it.
-  const failed = (msg) => ({ value: new Err(msg), topics: [], key: "", seq: 0, server: "", failed: true });
+  // What the browser says of it itself (which call, the network's word, the status and the
+  // request's id) is its own and shown, in production too; only the server's message is hidden,
+  // `hid` (FEEDBACK108.md, Q-1688; branch feedback107-109).
+  const failed = (msg, hid) => ({ value: new Err(msg, !hid), topics: [], key: "", seq: 0, server: "", failed: true });
   for (let tries = idem ? 4 : 1; ; ) {
     try {
       r = await wireFetch(BASE + "/_quillo/rpc/" + encodeURIComponent(name), {
@@ -6650,16 +6687,26 @@ async function rpcSend(name, args, live, idem) {
   // (FEEDBACK79.md, Q-1250, found in the second review of the trusted CSS; branch feedback72-81).
   const marked = !!r.headers && r.headers.get("x-quillo-marked") === "1" && !r.redirected && (!r.url || new URL(r.url, location.href).origin === location.origin);
   try { body = readJSON(text); if (!marked) body = noCss(body); if (!body || !hasOwn(body, "patch")) body = untagDeep(body); } catch (_) {}
-  // In development the server says why, and the console says it too, with its place, as an
-  // error in the page does (FEEDBACK64.md, Q-933; branch feedback64).
-  if (DEV && r.status === 500 && body && body.error) report(`server fn \`${name}\` failed: ${body.error}`); // dev
   // `status` (0: no connection, or a body cut short) and `after` (its Retry-After) tell a live load
   // whether, and when, to try again (FEEDBACK61.md, Q-899; branch feedback61).
   // `own`: the server's own answer that the function failed (its error, or its limit on computing),
   // which trying again gives again, by the server's mark: a program's `reply 500 { error }` is the
   // same answer but for it (FEEDBACK61.md, Q-899's second review; branch feedback61).
   const own = r.status === 500 && !!r.headers && r.headers.get("x-quillo-answer") === "failed";
-  if (!r.ok) return { ...failed(`server fn \`${name}\` failed (${r.status})${body && body.error ? ": " + body.error : ""}`), unanswered: RETRIED.includes(r.status), status: r.status, after: r.headers && r.headers.get("retry-after"), own };
+  if (!r.ok) {
+    // The request's id, which the server's log line has: ``server fn `boom` failed (500, request
+    // 0121c42c05f2318b): its error is in the server's log``. The server's own failure's text only
+    // where it shows errors (`--watch`), as `errShown` would hide it anyway; a body the program
+    // answered (`reply 500 { error }`) is the program's, shown as before (FEEDBACK108.md, Q-1688;
+    // branch feedback107-109).
+    const rid = r.headers && r.headers.get("x-request-id"), shows = body && body.error && (ERRORS_SHOWN || !own);
+    const head = `server fn \`${name}\` failed (${r.status}${rid && /^[\w.-]{1,64}$/.test(rid) ? ", request " + rid : ""})`;
+    const res = { ...failed(head + (shows ? ": " + body.error : own ? ": its error is in the server's log" : ""), shows && own), unanswered: RETRIED.includes(r.status), status: r.status, after: r.headers && r.headers.get("retry-after"), own };
+    // In development the console says why, as an error in the page does (FEEDBACK64.md, Q-933;
+    // branch feedback64): once, where the page shows it, else after (Q-1694).
+    if (DEV && r.status === 500 && shows) callFailed(res.value); // dev
+    return res;
+  }
   // A 2xx that is no answer, a sign-in page a redirect led to, nothing, a body cut short, gave
   // `null` as if the call had worked. The server marks what it sends, since `respond` and `reply`
   // hold what they like; a proxy may drop the mark, so an answer's own shape counts too. It may
@@ -7790,8 +7837,12 @@ function put(v, c, out) {
 // feedback72-81).
 let errSaid = false;
 function errShown(v) {
+  // A failed server fn call the console said already, after the page did not show it (see
+  // `callFailed`; FEEDBACK108.md, Q-1694; branch feedback107-109).
+  if (DEV && CALLS.get(v) === 1) return; // dev
   if (errSaid) return;
   errSaid = true;
+  if (DEV) CALLS.delete(v); // dev
   queueMicrotask(() => { errSaid = false; });
   // The component whose code made it (`Scope.comp`), else the one it is in (a list's rows are
   // scopes of their own; found in review).
@@ -7804,8 +7855,19 @@ function errShown(v) {
   // brought `match`, `matchInto`, `typeIs` and the money and date checks into every page's
   // runtime, 5.3 KB (1.4 KB gzipped) of a counter's (the 0.8.10 release benchmark; branch
   // feedback72-81). `\u0074` is the `t` of match.
-  report(new Error(`an error no statement took, shown${named ? ` in <${named}>` : ""} as nothing: ${text} (give a value for it with \`??\`, or show something else with \`is_err\` or \`ma\u0074ch\`)`));
+  // In development, the component's state that holds it, by name, where one does: ``state `n` of
+  // <Panel> holds an error, shown as nothing: …`` (FEEDBACK108.md, Q-1694; branch feedback107-109).
+  let said = `an error no statement took, shown${named ? ` in <${named}>` : ""} as nothing: ${text} (give a value for it with \`??\`, or show something else with \`is_err\` or \`ma\u0074ch\`)`;
+  const st = DEV && c && c.sigs ? Object.keys(c.sigs).find((k) => c.sigs[k]._v === v) : undefined; // dev
+  if (st !== undefined) said = `state \`${st}\` of <${named}> holds an error, shown as nothing: ${text}; give a value for it with \`??\`, or show something else with \`is_err\` or \`ma\u0074ch\``; // dev
+  report(new Error(said));
 }
+// A failed server fn call's Err, in development (`rpcSend`): 0 while the page may still show it
+// (`errShown` says it then, with the state that holds it), 1 once said here, after the code that
+// took it ran to its end, where nothing showed it. It was said twice, the second time as shown
+// (FEEDBACK108.md, Q-1694; branch feedback107-109).
+const CALLS = new WeakMap(); // dev
+const callFailed = (v) => { CALLS.set(v, 0); setTimeout(() => { if (CALLS.get(v) === 0) { CALLS.set(v, 1); report(v.error); } }); }; // dev
 // A value as the page shows it: a NUL is U+FFFD, as the server writes it and the HTML parser makes
 // it, or the server's page read otherwise than what the browser makes (FEEDBACK55.md, Q-772;
 // branch feedback55).
@@ -9416,11 +9478,13 @@ function fire(el, type, ev) {
   // (FEEDBACK55.md, Q-800; branch feedback55).
   const run = Run;
   Run = null;
+  // Its component, event and element said with what failed (FEEDBACK108.md, Q-1693; branch
+  // feedback107-109): made only then.
   try {
     const r = f.length > 0 ? f(ev) : f();
-    if (r instanceof Promise) r.catch(report);
+    if (r instanceof Promise) r.catch((e) => report(e, [el, type]));
   } catch (e) {
-    report(e);
+    report(e, [el, type]);
   } finally {
     Acting = was;
     Handling = wasH;
@@ -10332,6 +10396,8 @@ function withSpreads(props, ps, def, spreads) {
     if (k === "children" || k === "key" || hasOwn(o, k)) continue;
     Object.defineProperty(o, k, {
       enumerable: true,
+      // As a typed prop's check wraps it (see `propty`).
+      configurable: true,
       get() {
         for (const m of spreads()) {
           if (isNil(m)) continue;
@@ -10353,6 +10419,8 @@ function withDefaults(p, defaults) {
     const src = Object.getOwnPropertyDescriptor(p, k);
     Object.defineProperty(o, k, {
       enumerable: true,
+      // As a typed prop's check wraps it (see `propty`).
+      configurable: true,
       get() { const v = src ? (src.get ? src.get.call(p) : src.value) : undefined; return v === undefined ? defaults[k]() : v; },
     });
   }
@@ -10438,7 +10506,8 @@ function heldProps(p, inst) {
   for (const k of ks) {
     const d = Object.getOwnPropertyDescriptor(p, k), get = d.get;
     let last, seen = false;
-    Object.defineProperty(o, k, get ? { enumerable: true, get() { if (!inst.dead || !seen) { last = get.call(p); seen = true; } return last; } } : d);
+    // Configurable, as a typed prop's check wraps it (see `propty`).
+    Object.defineProperty(o, k, get ? { enumerable: true, configurable: true, get() { if (!inst.dead || !seen) { last = get.call(p); seen = true; } return last; } } : d);
   }
   return o;
 }
@@ -10994,7 +11063,7 @@ const PLACES = {}; // dev
 // calls it came through, read from its stack. The console's link to the stack goes
 // through the source maps as well, for those who click (FEEDBACK21.md, Q-173; branch
 // feedback20-fixes).
-const placed = (e) => { // dev
+const placed = (e, at) => { // dev
   const calls = []; // dev
   for (const l of String(e.stack).split("\n")) { // dev
     const m = l.match(/\/_quillo\/src\/\w+\/(.+?):(\d+):(\d+)\)?$/); // dev
@@ -11005,18 +11074,41 @@ const placed = (e) => { // dev
     if (!n) continue; // dev
     const marks = f[1][n]; // dev
     const mark = (n === +m[2] && marks.filter((x) => x[0] < +m[3]).pop()) || marks[marks.length - 1]; // dev
-    calls.push([decodeURIComponent(m[1].split("/").pop().slice(0, -3)), `${f[0]}:${mark[1]}`]); // dev
+    const name = decodeURIComponent(m[1].split("/").pop().slice(0, -3)), last = calls[calls.length - 1]; // dev
+    // A closure inside a function (an `if` made an expression, a lambda) is that function: the
+    // frame of the function around it is the same call, said once, as the server says it
+    // (FEEDBACK108.md, Q-1694; branch feedback107-109). A recursive call is a frame of its own.
+    if (last && last[2] && last[0] === name) { last[2] = !l.includes("("); continue; } // dev
+    calls.push([name, `${f[0]}:${mark[1]}`, !l.includes("(")]); // dev
   } // dev
-  if (!calls.length) return e.message; // dev
+  // The component and the event, where a handler failed (FEEDBACK108.md, Q-1694; branch
+  // feedback107-109).
+  const end = at ? `\n  in ${handlerAt(at, false)}` : ""; // dev
+  if (!calls.length) return e.message + end; // dev
   const chain = calls.slice(0, -1).map((c, i) => `\n  in ${c[0]}, called at ${calls[i + 1][1]}`); // dev
-  return `${calls[0][1]}: ${e.message}${chain.join("")}`; // dev
+  return `${calls[0][1]}: ${e.message}${chain.join("")}${end}`; // dev
 }; // dev
 
-function report(e) {
+// Where a handler that failed is: its component, its event and, in production, its element,
+// ``<Panel>, onclick on <button id="b6">``. None of it is the server's; production named nothing
+// (FEEDBACK108.md, Q-1693 and Q-1694; branch feedback107-109). `at`: [element, event type], and a
+// slot's component, whose elements hold none.
+function handlerAt(at, el) {
+  const [n, t, i] = at;
+  let c = i || n.__by || (n.__own ? n.__own.comp : null);
+  for (let s = n.__own; s && !(c && c.def); s = s.up) if (s.def) c = s;
+  const named = c && c.def ? `<${c.def.$name}>, ` : "";
+  return `${named}on${t}${el ? ` on <${n.localName}${n.id ? ` id="${n.id}"` : ""}>` : ""}`;
+}
+
+// `at`: where a handler failed (see `handlerAt`).
+function report(e, at) {
   // What a probe runs again was said (see `probe`).
   if (Probe !== null) return;
-  const said = ["quillo:", e instanceof Error ? e.message : e];
-  if (DEV && e instanceof Error) said.splice(1, 1, placed(e), e); // dev
+  const msg = e instanceof Error ? e.message : e;
+  const said = ["quillo:", at ? `in ${handlerAt(at, true)}: ${msg} (run with --watch for the .qwe line)` : msg];
+  if (DEV) said[1] = msg; // dev
+  if (DEV && e instanceof Error) said.splice(1, 1, placed(e, at), e); // dev
   console.error(...said);
   if (typeof window !== "undefined" && window.__quilloErrors) window.__quilloErrors.push(String(e && e.message || e));
   if (TOOLS) TOOLS.say("error", { message: String(e && e.message || e), place: DEV && e instanceof Error ? TOOLS.place(e) : null, id: TOOLS.owner() });
@@ -11446,7 +11538,7 @@ function slotOn(el, t, f, u) {
     if (t === "submit") ev.preventDefault();
     const x = ev.target;
     if (x && x.value !== undefined) { ev.$value = x.value; ev.$checked = !!x.checked; }
-    try { const r = f.length > 0 ? f(ev) : f(); if (r && typeof r.then === "function") r.then(() => u(), report); } catch (e) { report(e); }
+    try { const r = f.length > 0 ? f(ev) : f(); if (r && typeof r.then === "function") r.then(() => u(), (e) => report(e, [el, t, u.i])); } catch (e) { report(e, [el, t, u.i]); }
     u();
   });
 }
@@ -11466,6 +11558,8 @@ function slotMount(inst, el, claim) {
       dirty = false;
     }
   };
+  // Whose its handlers are, for what their errors say (see `handlerAt`; FEEDBACK108.md, Q-1693).
+  upd.i = inst;
   const init = (c) => {
     patch = inst.def.$slot(el, inst.s0, inst.props, upd, c);
     if (c) patch(true);
@@ -11828,6 +11922,7 @@ W.match = match;
 W.arity = arity;
 W.missing = missing;
 W.argty = argty;
+W.propty = propty;
 W.retty = retty;
 // A `list<T>` or map shape checked to the end, in the development bundle alone (`--watch`), as
 // the server checks it there and under `quillo test`: "argument `x` of `f` must be list<Uu>, but

@@ -163,9 +163,9 @@ fn compile_errors_name_what_cannot_run_in_the_browser() {
         ("server fn save(x) = x\ncomponent C() = <p>{save(1)}</p>", "`save` waits on the server"),
         ("component C() { let x = 1\n<button @click={() => { x = 2 }}></button> }", ""),
         ("component C() = <p>{() => reply 404}</p>", "`reply` only works on the server"),
-        ("let key = env(\"HOME\")\ncomponent C() = <p>{key}</p>", "`key` is read from the server's environment"),
-        ("let home = env(\"HOME\") ?? \"\"\nlet shown = upper(home)\ncomponent C() = <p>{shown}</p>", "`shown` is read from"),
-        ("let rows = db.query(\"select 1\")\ncomponent C() = <p>{len(rows)}</p>", "`rows` is read from"),
+        ("let key = env(\"HOME\")\ncomponent C() = <p>{key}</p>", "`key` is made by `env(\"HOME\")` on the server (line 1), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`"),
+        ("let home = env(\"HOME\") ?? \"\"\nlet shown = upper(home)\ncomponent C() = <p>{shown}</p>", "`shown` is made by `env(\"HOME\")` on the server (line 1), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`"),
+        ("let rows = db.query(\"select 1\")\ncomponent C() = <p>{len(rows)}</p>", "`rows` is made by `db.query(\"select 1\")` on the server (line 1), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`"),
         // `http` goes from the page once it has arrived: in handlers, not
         // while the server renders.
         ("component C() = <p>{http.get(\"https://x.test/\").status}</p>", "`http.get` in a component runs in the browser"),
@@ -176,7 +176,7 @@ fn compile_errors_name_what_cannot_run_in_the_browser() {
         // Variables named PUBLIC_... are for the browser; the rest are not.
         ("component C() = <p>{env(\"PUBLIC_MAP_TOKEN\") ?? \"none\"}</p>", ""),
         ("let TOKEN = env(\"PUBLIC_MAP_TOKEN\") ?? \"none\"\ncomponent C() = <p>{TOKEN}</p>", ""),
-        ("let TOKEN = env(\"PUBLIC_MAP_TOKEN\", env(\"HOME\"))\ncomponent C() = <p>{TOKEN}</p>", "`TOKEN` is read from"),
+        ("let TOKEN = env(\"PUBLIC_MAP_TOKEN\", env(\"HOME\"))\ncomponent C() = <p>{TOKEN}</p>", "`TOKEN` is made by `env(\"HOME\")` on the server (line 1), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`"),
         ("let name = \"PUBLIC_MAP_TOKEN\"\ncomponent C() = <p>{env(name)}</p>", "`env` is not available in the browser"),
     ];
     for (src, want) in cases {
@@ -198,14 +198,14 @@ fn secrets_read_through_a_function_or_a_service_stay_on_the_server() {
     std::fs::write(d.join("config.qwe"), "server fn cfg() = { title: \"Shop\", key: env(\"HOME\") }\n").unwrap();
     let cases = [
         // The review's case: the whole map, password and all, was in the bundle.
-        ("fn load_config() = { title: \"Shop\", db_password: env(\"X\") ?? \"\" }\nlet CONFIG = load_config()\ncomponent C() = <p>{CONFIG.title}</p>", "`CONFIG` is read from"),
+        ("fn load_config() = { title: \"Shop\", db_password: env(\"X\") ?? \"\" }\nlet CONFIG = load_config()\ncomponent C() = <p>{CONFIG.title}</p>", "`CONFIG` is made by `load_config()` on the server (line 2), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`"),
         // Through functions calling functions, and variables using them.
-        ("fn secret() = read_file(\"x\") ?? \"\"\nfn wrapped() = { s: secret() }\nlet W = wrapped()\nlet SHOWN = W.s\ncomponent C() = <p>{SHOWN}</p>", "`SHOWN` is read from"),
+        ("fn secret() = read_file(\"x\") ?? \"\"\nfn wrapped() = { s: secret() }\nlet W = wrapped()\nlet SHOWN = W.s\ncomponent C() = <p>{SHOWN}</p>", "`SHOWN` is made by `wrapped()` on the server (line 3), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`"),
         // A function called as a method.
-        ("let K = \"HOME\".env\ncomponent C() = <p>{K}</p>", "`K` is read from"),
-        ("fn load(n) = { v: env(n) }\nlet K = \"HOME\".load\ncomponent C() = <p>{K.v}</p>", "`K` is read from"),
+        ("let K = \"HOME\".env\ncomponent C() = <p>{K}</p>", "`K` is made by `\"HOME\".env` on the server (line 1), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`"),
+        ("fn load(n) = { v: env(n) }\nlet K = \"HOME\".load\ncomponent C() = <p>{K.v}</p>", "`K` is made by `\"HOME\".load` on the server (line 2), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`"),
         // A service's answer.
-        ("service config = \"config.qwe\"\nlet CFG = config.cfg()\ncomponent C() = <p>{CFG.title}</p>", "`CFG` is read from"),
+        ("service config = \"config.qwe\"\nlet CFG = config.cfg()\ncomponent C() = <p>{CFG.title}</p>", "`CFG` is made by `config.cfg()` on the server (line 2), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`"),
         // Made by functions that read nothing private: sent, as before.
         ("fn label(file) = upper(file)\nfn items() = [1, 2, 3] | map((x) => x * 2)\nlet TITLE = label(\"shop\")\nlet ITEMS = items()\ncomponent C() = <p>{TITLE} {len(ITEMS)}</p>", ""),
     ];

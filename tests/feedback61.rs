@@ -2462,12 +2462,14 @@ fn a_loader_whose_code_fails_is_shown_once_not_tried_for_good() {
     await set(3); out.back = await until(() => shown() === "3", 8000);
     return out;"##;
     let Some(rs) = in_pages("q899-own", LIVE_OWN_ERROR, &["/f"], body) else { return };
+    // With the request's id, the server's own text in its log (FEEDBACK108.md, Q-1688; branch
+    // feedback107-109).
     let want = serde_json::json!({
         "first": ["none", false, 1], "loaded": true, "later": ["0", false, 1], "next": true, "reply503": ["4", true], "back": true,
         "remade": 0,
-        "errors": ["server fn `load_e` failed (500): internal error in `load_e`", "server fn `load_e` failed (500): internal error in `load_e`", "server fn `load_e` failed (503)"],
+        "errors": ["server fn `load_e` failed (500, request RID): its error is in the server's log", "server fn `load_e` failed (500, request RID): its error is in the server's log", "server fn `load_e` failed (503, request RID)"],
     });
-    assert_eq!(rs[0], want);
+    assert_eq!(no_rids(&rs[0]), want);
 }
 
 // Q-896's edge, where Quillo makes a component again: the server's HTML of a component inside
@@ -2941,6 +2943,23 @@ fn a_timer_is_its_handlers_component_and_otherwise_its_parts() {
     }
 }
 
+/// `v` with each request id a failed call names (`request 0121c42c05f2318b`, 16 hex digits) as
+/// `request RID` (FEEDBACK108.md, Q-1688; branch feedback107-109).
+fn no_rids(v: &serde_json::Value) -> serde_json::Value {
+    let text = v.to_string();
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find("request ") {
+        let id: String = rest[i + 8..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        assert_eq!(id.len(), 16, "{text}");
+        out.push_str(&rest[..i + 8]);
+        out.push_str("RID");
+        rest = &rest[i + 8 + id.len()..];
+    }
+    out.push_str(rest);
+    serde_json::from_str(&out).unwrap()
+}
+
 // Q-899, the review of e2eb410: a program's own `reply 500 { error }`, or `respond(500, ...)`, was the
 // server's failure answer byte for byte, so a `live` load that got one was not tried again, where
 // q900 had tried it. The server marks its own now (`x-quillo-answer: failed`): the loader's own
@@ -2988,13 +3007,16 @@ fn a_programs_own_500_is_tried_again_and_the_servers_is_not() {
     out.reply500[2] = out.reply500[2] >= 2; out.respond500[2] = out.respond500[2] >= 2; out.stripped[2] = out.stripped[2] >= 2;
     return out;"##;
     let Some(rs) = in_pages("q899-500", LIVE_500, &["/h"], body) else { return };
-    let busy = "server fn `load_p` failed (500): upstream busy";
-    let own = "server fn `load_p` failed (500): internal error in `load_p`";
+    // With the request's id; the server's own failure's text in its log, the program's shown
+    // (FEEDBACK108.md, Q-1688; branch feedback107-109).
+    let busy = "server fn `load_p` failed (500, request RID): upstream busy";
+    let own = "server fn `load_p` failed (500, request RID): its error is in the server's log";
+    let stripped = "server fn `load_p` failed (500, request RID): internal error in `load_p`";
     let want = serde_json::json!({
         "up": true, "reply500": ["0", false, true], "respond500": ["0", false, true], "own": ["0", false, 1], "stripped": ["0", false, true],
-        "remade": 0, "errors": [busy, busy, own, own],
+        "remade": 0, "errors": [busy, busy, own, stripped],
     });
-    assert_eq!(rs[0], want);
+    assert_eq!(no_rids(&rs[0]), want);
 }
 
 // ---- Slice 3: fields and roots (Q-890, Q-891, Q-892, Q-936, Q-937, Q-938) ------------------------

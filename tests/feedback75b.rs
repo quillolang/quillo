@@ -1051,19 +1051,20 @@ fn the_bundle_refuses_what_is_the_servers_own() {
             Err(e) => e.to_string(),
         }
     };
-    let refused = "`K` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and would be sent to every browser";
-    for head in [
-        "let K = crypto.token()",
-        "let K = crypto.sha256(\"x\")",
-        "let K = args()",
-        "let K = false ? read_line() : \"x\"",
-        "let K = false ? stdin() : \"x\"",
-        "let K = false ? run_script(\"1\") : \"x\"",
-        "site shop = \"https://shop.example.com\"\nlet K = shop",
-        "fn secret_of() {\n    return crypto.token()\n}\nlet K = secret_of()",
+    // What makes it the server's, and where (FEEDBACK108.md, Q-1691; branch feedback107-109).
+    let refused = |made: &str, line: u32| format!("`K` {} on the server (line {}), and <Pay> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`", if made == "shop" { "comes from `shop`".to_string() } else { format!("is made by `{}`", made) }, line);
+    for (head, made, line) in [
+        ("let K = crypto.token()", "crypto.token()", 1),
+        ("let K = crypto.sha256(\"x\")", "crypto.sha256(\"x\")", 1),
+        ("let K = args()", "args()", 1),
+        ("let K = false ? read_line() : \"x\"", "read_line()", 1),
+        ("let K = false ? stdin() : \"x\"", "stdin()", 1),
+        ("let K = false ? run_script(\"1\") : \"x\"", "run_script(\"1\")", 1),
+        ("site shop = \"https://shop.example.com\"\nlet K = shop", "shop", 2),
+        ("fn secret_of() {\n    return crypto.token()\n}\nlet K = secret_of()", "secret_of()", 4),
     ] {
         let said = load(head);
-        assert!(said.contains(refused), "{}: {}", head, said);
+        assert!(said.contains(&refused(made, line)), "{}: {}", head, said);
     }
     for head in ["let K = \"Shop\"", "let K = 3 + 4", "let K = [\"ünï\", 1]"] {
         assert_eq!(load(head), "", "{}", head);
@@ -1485,7 +1486,8 @@ fn the_bundle_guard_reads_names_as_the_program_binds_them() {
             Err(e) => e.to_string(),
         }
     };
-    let refused = "`K` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and would be sent to every browser";
+    // What makes it the server's, and where (FEEDBACK108.md, Q-1691; branch feedback107-109).
+    let refused = |made: &str, line: u32| format!("`K` {} on the server (line {}), and <Pay> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`", if made == "shop" { "comes from `shop`".to_string() } else { format!("is made by `{}`", made) }, line);
     for head in [
         "let K = [1, 2].map((args) => args * 2)",
         "let FMT = { sum: (args) => args.a + args.b }\nlet K = FMT.sum({ a: 1, b: 2 })",
@@ -1498,16 +1500,16 @@ fn the_bundle_guard_reads_names_as_the_program_binds_them() {
     ] {
         assert_eq!(load(head), "", "{}", head);
     }
-    for head in [
-        "let K = \"40 + 2\".run_script()",
-        "let K = false ? \"x\".read_file() : \"y\"",
-        "let K = uuid()",
-        "fn token_of() {\n    return uuid()\n}\nlet K = token_of()",
-        "fn helper(xs) {\n    let n = xs\n    return args()\n}\nlet K = helper([1])",
-        "let K = [1].map((x) => crypto.token())",
+    for (head, made, line) in [
+        ("let K = \"40 + 2\".run_script()", "\"40 + 2\".run_script()", 1),
+        ("let K = false ? \"x\".read_file() : \"y\"", "\"x\".read_file()", 1),
+        ("let K = uuid()", "uuid()", 1),
+        ("fn token_of() {\n    return uuid()\n}\nlet K = token_of()", "token_of()", 4),
+        ("fn helper(xs) {\n    let n = xs\n    return args()\n}\nlet K = helper([1])", "helper(…)", 5),
+        ("let K = [1].map((x) => crypto.token())", "crypto.token()", 1),
     ] {
         let said = load(head);
-        assert!(said.contains(refused), "{}: {}", head, said);
+        assert!(said.contains(&refused(made, line)), "{}: {}", head, said);
     }
 }
 
@@ -1543,9 +1545,10 @@ fn a_plugin_that_does_nothing_is_not_the_servers_own() {
     assert!(said.contains("listening"), "{}", said);
     // Said by the checker as the start reads the program, naming the component (FEEDBACK108.md,
     // Q-1622; branch feedback107-109).
-    let refused = "main.qwe:6: error: `K` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and <Pay> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`";
-    assert!(run("let K = home(\"x\")").contains(refused));
-    assert!(run("let K = \"x\".home()").contains(refused));
+    // What makes it the server's, and where (FEEDBACK108.md, Q-1691; branch feedback107-109).
+    let refused = |made: &str| format!("main.qwe:6: error: `K` is made by `{}` on the server (main.qwe:3), and <Pay> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`", made);
+    assert!(run("let K = home(\"x\")").contains(&refused("home(\"x\")")));
+    assert!(run("let K = \"x\".home()").contains(&refused("\"x\".home()")));
 }
 
 /// `quillo check`'s page-state warning follows a view a component shows (`<Shows/>`), and not a
@@ -1606,15 +1609,16 @@ fn the_programs_own_names_hide_the_builtins_of_theirs() {
     ] {
         assert_eq!(load(head), "", "{}", head);
     }
-    let refused = "`K` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and would be sent to every browser";
-    for head in [
-        "fn uuid() {\n    return crypto.token()\n}\nlet K = uuid()",
-        "let args = env(\"SECRET\") ?? \"\"\nlet K = args",
-        "let crypto = read_file(\"k.txt\") ?? \"\"\nlet K = crypto",
-        "let K = uuid()",
+    // What makes it the server's, and where (FEEDBACK108.md, Q-1691; branch feedback107-109).
+    let refused = |made: &str, line: u32| format!("`K` {} on the server (line {}), and <Pay> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`", if made == "shop" { "comes from `shop`".to_string() } else { format!("is made by `{}`", made) }, line);
+    for (head, made, line) in [
+        ("fn uuid() {\n    return crypto.token()\n}\nlet K = uuid()", "uuid()", 4),
+        ("let args = env(\"SECRET\") ?? \"\"\nlet K = args", "env(\"SECRET\")", 1),
+        ("let crypto = read_file(\"k.txt\") ?? \"\"\nlet K = crypto", "read_file(\"k.txt\")", 1),
+        ("let K = uuid()", "uuid()", 1),
     ] {
         let said = load(head);
-        assert!(said.contains(refused), "{}: {}", head, said);
+        assert!(said.contains(&refused(made, line)), "{}: {}", head, said);
     }
 }
 

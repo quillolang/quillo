@@ -311,7 +311,7 @@ pub struct Interp {
     /// (FEEDBACK55.md, Q-816; branch feedback55).
     rust_whole: Arc<HashSet<PathBuf>>,
     /// What each file's names are called in the program (src/modules.rs).
-    links: Arc<crate::modules::Links>,
+    pub(crate) links: Arc<crate::modules::Links>,
     /// Files of programs this one mounts or calls as services: watched
     /// with its own (`--watch`), but not its own, so a file both `use`
     /// is still run here (FEEDBACK4.md, Q-040; branch bank-fixes).
@@ -417,6 +417,10 @@ pub struct Interp {
     pub locale: Option<Arc<str>>,
     /// Every statement the program has loaded, for the browser compiler.
     pub program: Arc<Vec<Arc<Vec<Stmt>>>>,
+    /// The file each of `program`'s statement lists was read from, by the list's address: a
+    /// `let` keeps none, and a file of `let`s alone names no file otherwise (FEEDBACK108.md,
+    /// Q-1691's third review; branch feedback107-109).
+    pub(crate) program_files: Arc<std::collections::HashMap<usize, Arc<str>>>,
     /// The browser bundle (`/_quillo/quillo.js`), built after loading; in
     /// development, made when first asked for (see `client_js`).
     pub client_js: Arc<String>,
@@ -3122,6 +3126,13 @@ fn type_named(obj: &Expr, recv: &Value) -> bool {
 /// feedback107-109).
 #[cold]
 fn sig_shown(def: &FnDef, base: &Path) -> String {
+    sig_shown_with(def, base, true)
+}
+
+/// `sig_shown`, with its place only if `place`: the browser's production bundle names none of
+/// the program's files (FEEDBACK108.md, Q-1633's browser twin; branch feedback107-109).
+#[cold]
+pub(crate) fn sig_shown_with(def: &FnDef, base: &Path, place: bool) -> String {
     let ps: Vec<String> = def
         .params
         .iter()
@@ -3142,7 +3153,7 @@ fn sig_shown(def: &FnDef, base: &Path) -> String {
         return format!(": ({})", ps.join(", "));
     }
     // Where only a file says it, as before.
-    let at = fn_place(def, base).filter(|_| def.file.is_some()).map_or(String::new(), |at| format!(", {}", at));
+    let at = fn_place(def, base).filter(|_| place && def.file.is_some()).map_or(String::new(), |at| format!(", {}", at));
     format!(": {}({}){}", def.name, ps.join(", "), at)
 }
 
@@ -3957,6 +3968,7 @@ impl Interp {
             answering: false,
             locale: None,
             program: Arc::new(Vec::new()),
+            program_files: Default::default(),
             client_js: Arc::new(String::new()),
             client_lazy: Default::default(),
             client_hash: Default::default(),
@@ -4117,6 +4129,7 @@ impl Interp {
             answering: false,
             locale: None,
             program: self.program.clone(),
+            program_files: self.program_files.clone(),
             client_js: self.client_js.clone(),
             client_lazy: self.client_lazy.clone(),
             client_hash: self.client_hash.clone(),
@@ -4811,6 +4824,9 @@ impl Interp {
             self.links = Arc::new(links);
         }
         Arc::make_mut(&mut self.program).push(stmts.clone());
+        if let Some(f) = &abs {
+            Arc::make_mut(&mut self.program_files).insert(Arc::as_ptr(&stmts) as usize, f.clone());
+        }
         let env = self.globals.clone();
         let mut last = Value::Nil;
         let debugging = crate::debug::on();
@@ -5359,6 +5375,9 @@ impl Interp {
         let links = self.links.clone();
         let stmts = parse_cached(&src, abs.clone(), &fname, links.renames(&key))?;
         Arc::make_mut(&mut self.program).push(stmts.clone());
+        if let Some(f) = &abs {
+            Arc::make_mut(&mut self.program_files).insert(Arc::as_ptr(&stmts) as usize, f.clone());
+        }
         let g = self.globals.clone();
         let debugging = crate::debug::on();
         if debugging {
@@ -8560,12 +8579,16 @@ impl Interp {
             };
             if let (Some(ty), false) = (&p.ty, made && given) {
                 if let Err(why) = crate::record::fits(&self.types, ty, &v, false) {
+                    // A component's is a prop, as the browser says it (FEEDBACK108.md, Q-1689; branch
+                    // feedback107-109).
+                    let (kind, of) = if def.component { ("prop", format!("<{}>", def.name)) } else { ("argument", closure_said(c, &self.base_dir)) };
                     return fail(
                         line,
                         format!(
-                            "argument `{}` of {} must be {}, got {} {}{}",
+                            "{} `{}` of {} must be {}, got {} {}{}",
+                            kind,
                             p.name,
-                            closure_said(c, &self.base_dir),
+                            of,
                             ty_text(ty),
                             v.type_name(),
                             short(&v),

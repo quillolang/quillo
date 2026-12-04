@@ -558,6 +558,58 @@ fn inbox_ok(p: &Peer, ch: &str) -> bool {
     all.contains_key(ch) || all.len() < MAX_INBOXES
 }
 
+/// A page's asking to join a channel (or watch a stream), answered: let in, or why not, which the
+/// page is told (`joined`; FEEDBACK108.md, Q-1696; branch feedback107-109). Sent between
+/// processes as these numbers.
+const LET_IN: u8 = 1;
+/// Its `join` (or `watch`) said no.
+const REFUSED: u8 = 0;
+/// Its `join` failed: the server's log says how.
+const FAILED: u8 = 2;
+/// No `channel.on` takes it.
+const UNDECLARED: u8 = 3;
+/// The page asked for, or the server holds, as many channels as it may.
+const TOO_MANY: u8 = 4;
+/// The program the channel is in did not answer (a service apart, down or saying nothing).
+const NO_ANSWER: u8 = 5;
+/// The first line of a batch whose sender reads the verdicts as these numbers; without it, as an
+/// older Quillo sends a batch (an app or service not yet replaced, while a deploy goes on), they
+/// are `true` and `false`, as before, which an older Quillo reads and this one too (FEEDBACK108.md,
+/// Q-1696, found in review; branch feedback107-109). An older one passes the line over.
+const WHY: &str = "{\"k\":\"why\"}";
+
+/// The verdicts as the batch's sender reads them (see `WHY`).
+fn verdicts_body(verdicts: &[u8], codes: bool) -> Vec<u8> {
+    if codes {
+        serde_json::to_vec(verdicts).unwrap_or_default()
+    } else {
+        serde_json::to_vec(&verdicts.iter().map(|v| *v == LET_IN).collect::<Vec<bool>>()).unwrap_or_default()
+    }
+}
+
+/// A join of a channel no `channel.on` takes: let in, but a stream's (`media:`), which only a
+/// `media.on` lets in, and one that may be a service's while that service does not say which are
+/// its (down, or not answering), which is said so (FEEDBACK108.md, Q-1696's review; branch
+/// feedback107-109).
+fn unclaimed(name: &str, unclaimed_ok: bool) -> u8 {
+    if name.starts_with("media:") {
+        UNDECLARED
+    } else if unclaimed_ok {
+        LET_IN
+    } else {
+        NO_ANSWER
+    }
+}
+
+/// A `join`'s answer as a verdict: yes, no, or failed.
+fn verdict_of(r: &Result<Value, Ctrl>) -> u8 {
+    match r {
+        Ok(v) | Err(Ctrl::Return(v)) if v.truthy() => LET_IN,
+        Ok(_) | Err(Ctrl::Return(_)) => REFUSED,
+        Err(_) => FAILED,
+    }
+}
+
 /// A message from a page: `["j", channel]` to join, `["l", channel]` to
 /// leave, `["m", channel, value]` for the channel's handler; `["v", stream]`
 /// to watch a stream (see `media`), `["u", stream]` to stop.
@@ -635,7 +687,7 @@ fn take_from_page(p: &Arc<Peer>, text: &str, can_wait: bool) -> Option<Pending> 
                 }
                 if !inbox_ok(p, ch) {
                     drop(waiting);
-                    joined(ch, p, false);
+                    joined(ch, p, TOO_MANY);
                     return None;
                 }
                 waiting.insert((p.id, key), false);
@@ -719,7 +771,8 @@ pub fn let_watch(p: &Arc<Peer>, stream: &str) {
 /// gone within the join was in no room and its `leave` never ran (FEEDBACK55.md, Q-799; branch
 /// feedback55). Whether it left or went is read under the lock `disconnect` marks it with, before
 /// the page is put in the room, so one of the two always sees the other.
-fn joined(ch: &str, p: &Arc<Peer>, yes: bool) {
+fn joined(ch: &str, p: &Arc<Peer>, verdict: u8) {
+    let yes = verdict == LET_IN;
     let key = room_key(ch, p.tenant.as_deref());
     let held = lock(joining())
         .remove(&(key.clone(), p.id))
@@ -749,8 +802,18 @@ fn joined(ch: &str, p: &Arc<Peer>, yes: bool) {
         }
         return;
     }
+    // A refusal says why, which the page's console says (FEEDBACK108.md, Q-1696; branch
+    // feedback107-109): none of it is the server's own text.
+    let json = match verdict {
+        LET_IN => serde_json::json!(["j", ch, true]),
+        FAILED => serde_json::json!(["j", ch, false, "f"]),
+        UNDECLARED => serde_json::json!(["j", ch, false, "u"]),
+        TOO_MANY => serde_json::json!(["j", ch, false, "l"]),
+        NO_ANSWER => serde_json::json!(["j", ch, false, "x"]),
+        _ => serde_json::json!(["j", ch, false, "n"]),
+    };
     p.put(Out::Text {
-        json: Arc::from(serde_json::json!(["j", ch, yes]).to_string()),
+        json: Arc::from(json.to_string()),
         reliable: true,
     });
     if yes {
@@ -1350,7 +1413,7 @@ fn deliver_loop(addr: SocketAddr, ch: String, i: Arc<Inbox>) {
             }
             pre_body = Some(body);
         }
-        let mut direct_verdicts: Option<Vec<bool>> = None;
+        let mut direct_verdicts: Option<Vec<u8>> = None;
         let gen = DIRECT_GEN.load(std::sync::atomic::Ordering::Acquire);
         if gen != cached_gen {
             cached_apps = lock(&DIRECT_APPS).clone();
@@ -1379,10 +1442,10 @@ fn deliver_loop(addr: SocketAddr, ch: String, i: Arc<Inbox>) {
         if let Some(verdicts) = direct_verdicts {
             let mut v = verdicts.into_iter();
             for e in batch.iter().filter(|e| matches!(e.kind, 'j' | 'w')) {
-                let yes = v.next().unwrap_or(false);
+                let verdict = v.next().unwrap_or(NO_ANSWER);
                 if e.kind == 'j' {
-                    joined(&ch, &e.peer, yes);
-                } else if yes && lock(&hub().peers).contains_key(&e.peer.id) {
+                    joined(&ch, &e.peer, verdict);
+                } else if verdict == LET_IN && lock(&hub().peers).contains_key(&e.peer.id) {
                     let_watch(&e.peer, ch.strip_prefix("media:").unwrap_or(&ch));
                 }
             }
@@ -1422,6 +1485,16 @@ fn deliver_loop(addr: SocketAddr, ch: String, i: Arc<Inbox>) {
                 body
             }
         };
+        // Asking for each refusal's reason (`WHY`): an answer of an older Quillo, which does not
+        // know the line, is the list of yes and no it was (FEEDBACK108.md, Q-1696; branch
+        // feedback107-109).
+        // Only a batch with a join or a watch, which have verdicts: one of messages alone goes as
+        // it did, byte for byte, as an app's process measures it against its memory.
+        let asked: std::borrow::Cow<[u8]> = if batch.iter().any(|e| matches!(e.kind, 'j' | 'w')) {
+            [WHY.as_bytes(), b"\n", &body[..]].concat().into()
+        } else {
+            (&body[..]).into()
+        };
         let mut answer: Option<Vec<u8>> = None;
         for _ in 0..50 {
             let c = match conn.take() {
@@ -1437,7 +1510,7 @@ fn deliver_loop(addr: SocketAddr, ch: String, i: Arc<Inbox>) {
                     }
                 },
             };
-            match c.post_for(&path, &body) {
+            match c.post_for(&path, &asked) {
                 Ok((c, _, out)) => {
                     conn = Some(c);
                     answer = Some(out);
@@ -1449,15 +1522,24 @@ fn deliver_loop(addr: SocketAddr, ch: String, i: Arc<Inbox>) {
         }
         // Who was let in: the answer lists, in order, a yes or no for each
         // asking to join. Without an answer, no one was.
-        let verdicts: Vec<bool> = answer
-            .and_then(|a| serde_json::from_slice(&a).ok())
-            .unwrap_or_default();
+        // A number each (`LET_IN`, or why not); `true` and `false` as an older Quillo's answer said
+        // them (FEEDBACK108.md, Q-1696; branch feedback107-109).
+        let verdicts: Vec<u8> = answer
+            .and_then(|a| serde_json::from_slice::<Vec<serde_json::Value>>(&a).ok())
+            .unwrap_or_default()
+            .iter()
+            .map(|v| match v {
+                serde_json::Value::Bool(true) => LET_IN,
+                serde_json::Value::Number(n) => n.as_u64().and_then(|n| u8::try_from(n).ok()).unwrap_or(REFUSED),
+                _ => REFUSED,
+            })
+            .collect();
         let mut v = verdicts.into_iter();
         for e in batch.iter().filter(|e| matches!(e.kind, 'j' | 'w')) {
-            let yes = v.next().unwrap_or(false);
+            let verdict = v.next().unwrap_or(NO_ANSWER);
             if e.kind == 'j' {
-                joined(&ch, &e.peer, yes);
-            } else if yes && lock(&hub().peers).contains_key(&e.peer.id) {
+                joined(&ch, &e.peer, verdict);
+            } else if verdict == LET_IN && lock(&hub().peers).contains_key(&e.peer.id) {
                 // The prefix once: `["v", "media:x"]` asked of `media:media:x`'s rule watched `x`
                 // (found in review of FEEDBACK51.md).
                 let_watch(&e.peer, ch.strip_prefix("media:").unwrap_or(&ch));
@@ -1594,7 +1676,8 @@ fn forward(it: &mut Interp, service: &str, name: &str, body: &[u8]) -> crate::se
                 lock(joining()).insert((room_key(name, e["t"].as_str()), id), Vec::new());
             }
         }
-        if e["b"].as_str().unwrap_or("") != it.base {
+        // The line asking for reasons goes as it came (see `WHY`).
+        if e["b"].as_str().unwrap_or("") != it.base && e["k"] != "why" {
             e["s"] = serde_json::Value::from("{}");
             sent.extend_from_slice(e.to_string().as_bytes());
         } else {
@@ -1626,7 +1709,9 @@ fn forward(it: &mut Interp, service: &str, name: &str, body: &[u8]) -> crate::se
                 "quillo: channel {}: service {} did not take what pages sent: {}",
                 name, service, e
             );
-            serde_json::to_vec(&vec![false; joins]).unwrap_or_default()
+            // Said to the page as the service's not answering (FEEDBACK108.md, Q-1696; branch
+            // feedback107-109).
+            verdicts_body(&vec![NO_ANSWER; joins], body.starts_with(WHY.as_bytes()))
         }
     };
     crate::server::HttpResponse {
@@ -1685,7 +1770,7 @@ pub fn relay_here(body: &[u8]) -> crate::server::HttpResponse {
 
 /// `POST /_quillo/channel/<name>`: a batch of what pages did, each given to
 /// the channel's functions in turn. The answer is the joins' verdicts.
-fn answer_events_direct(it: &mut Interp, name: &str, batch: &[Event]) -> Option<Vec<bool>> {
+fn answer_events_direct(it: &mut Interp, name: &str, batch: &[Event]) -> Option<Vec<u8>> {
     let handler = find(it, name);
     if handler.is_none() && remote_for(it, name).is_some() {
         return None;
@@ -1693,13 +1778,13 @@ fn answer_events_direct(it: &mut Interp, name: &str, batch: &[Event]) -> Option<
     let unclaimed_ok = handler.is_some() || !remote_missing();
     let from_app = crate::service::app_url().is_some();
     let asked = Value::str(name.strip_prefix("media:").unwrap_or(name));
-    let mut verdicts: Vec<bool> = Vec::new();
+    let mut verdicts: Vec<u8> = Vec::new();
     let mut owners: Vec<(String, Option<(Arc<Handler>, Option<Vec<usize>>)>)> = Vec::new();
     for e in batch {
         let Some((found, found_sub)) = handler.as_ref() else {
             match e.kind {
-                'j' => verdicts.push(!name.starts_with("media:") && unclaimed_ok),
-                'w' => verdicts.push(false),
+                'j' => verdicts.push(unclaimed(name, unclaimed_ok)),
+                'w' => verdicts.push(REFUSED),
                 _ => {}
             }
             continue;
@@ -1745,23 +1830,22 @@ fn answer_events_direct(it: &mut Interp, name: &str, batch: &[Event]) -> Option<
                         Vec::new(),
                     );
                     let r = it.call(f, args_for(f, vec![peer, asked.clone()]), 0);
-                    let yes = matches!(&r, Ok(v) | Err(Ctrl::Return(v)) if v.truthy());
-                    verdicts.push(yes);
+                    verdicts.push(verdict_of(&r));
                     r.map(|_| Value::Nil)
                 }
                 None => {
-                    verdicts.push(true);
+                    verdicts.push(LET_IN);
                     Ok(Value::Nil)
                 }
             },
             'w' => match &h.watch {
                 Some(f) => {
                     let r = it.call(f, args_for(f, vec![peer, asked.clone()]), 0);
-                    verdicts.push(matches!(&r, Ok(v) | Err(Ctrl::Return(v)) if v.truthy()));
+                    verdicts.push(if matches!(&r, Ok(v) | Err(Ctrl::Return(v)) if v.truthy()) { LET_IN } else { REFUSED });
                     r.map(|_| Value::Nil)
                 }
                 None => {
-                    verdicts.push(false);
+                    verdicts.push(REFUSED);
                     Ok(Value::Nil)
                 }
             },
@@ -1808,24 +1892,28 @@ pub fn answer(it: &mut Interp, name: &str, body: &[u8]) -> crate::server::HttpRe
     // one call watch every call and send into anyone's (FEEDBACK75.md, Q-1050, the user's decision
     // of 2026-11-18: `(peer, name) =>`; branch feedback75). A rule of one parameter is called as it was.
     let asked = Value::str(name.strip_prefix("media:").unwrap_or(name));
-    let mut verdicts: Vec<bool> = Vec::new();
+    let mut verdicts: Vec<u8> = Vec::new();
     // The handler of each program pages of the batch are of, worked out once a batch (see
     // `own_handler`): once a line, it cost each message 5% more instructions (measured).
     let mut owners: Vec<(String, Option<(Arc<Handler>, Option<Vec<usize>>)>)> = Vec::new();
     let text = String::from_utf8_lossy(body);
+    let codes = body.starts_with(WHY.as_bytes());
     for line in text.lines() {
         let Ok(e) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
         let kind = e["k"].as_str().unwrap_or("");
+        if kind == "why" {
+            continue;
+        }
         let Some((found, found_sub)) = handler.as_ref() else {
             // A channel no `channel.on` names: pages may join it (to hear
             // the program's broadcasts), and what they send goes nowhere. Not a stream's,
             // `media:<name>`, which only a `media.on` lets pages send or watch (FEEDBACK51.md,
             // Q-643; branch feedback51-fixes).
             match kind {
-                "j" => verdicts.push(!name.starts_with("media:") && unclaimed_ok),
-                "w" => verdicts.push(false),
+                "j" => verdicts.push(unclaimed(name, unclaimed_ok)),
+                "w" => verdicts.push(REFUSED),
                 _ => {}
             }
             continue;
@@ -1886,12 +1974,11 @@ pub fn answer(it: &mut Interp, name: &str, body: &[u8]) -> crate::server::HttpRe
                         lock(joining()).insert((room_key(name, e["t"].as_str()), id), Vec::new());
                     }
                     let r = it.call(f, args_for(f, vec![peer, asked.clone()]), 0);
-                    let yes = matches!(&r, Ok(v) | Err(Ctrl::Return(v)) if v.truthy());
-                    verdicts.push(yes);
+                    verdicts.push(verdict_of(&r));
                     r.map(|_| Value::Nil)
                 }
                 None => {
-                    verdicts.push(true);
+                    verdicts.push(LET_IN);
                     Ok(Value::Nil)
                 }
             },
@@ -1900,11 +1987,11 @@ pub fn answer(it: &mut Interp, name: &str, body: &[u8]) -> crate::server::HttpRe
             "w" => match &h.watch {
                 Some(f) => {
                     let r = it.call(f, args_for(f, vec![peer, asked.clone()]), 0);
-                    verdicts.push(matches!(&r, Ok(v) | Err(Ctrl::Return(v)) if v.truthy()));
+                    verdicts.push(if matches!(&r, Ok(v) | Err(Ctrl::Return(v)) if v.truthy()) { LET_IN } else { REFUSED });
                     r.map(|_| Value::Nil)
                 }
                 None => {
-                    verdicts.push(false);
+                    verdicts.push(REFUSED);
                     Ok(Value::Nil)
                 }
             },
@@ -1929,7 +2016,7 @@ pub fn answer(it: &mut Interp, name: &str, body: &[u8]) -> crate::server::HttpRe
     crate::server::HttpResponse {
         status: 200,
         headers: vec![("content-type".into(), "application/json".into())],
-        body: serde_json::to_vec(&verdicts).unwrap_or_default(),
+        body: verdicts_body(&verdicts, codes),
     }
 }
 

@@ -676,7 +676,7 @@ fn the_hints_teach_onclick_oninput_and_onchange() {
     has("let x = <a hreff=\"/\">x</a>", "`hreff` is no attribute the browser knows: did you mean `href`?");
     // The browser's compiler, where the checker was not asked.
     let e = Interp::new(".").load_source("server fn save(x) = x\ncomponent C() = <p>{1.save()}</p>", "case.qwe").err().map(|e| e.to_string()).unwrap_or_default();
-    assert_eq!(e, "case.qwe:2: <C> (compiled for the browser): `save` waits on the server, so a component can only call it from an event handler (onclick={() => { ... }}) or to set state: state x = save(...)");
+    assert_eq!(e, "case.qwe:2: `save` waits on the server, so <C> can only call it from an event handler (onclick={() => { ... }}) or to set state: state x = save(...)");
     // `@click` and `bind:value` still work: no hint for them.
     assert_eq!(says("component C() {\n    state n = 0\n    state draft = \"\"\n    <div><button @click={() => { n += 1 }}>{n}</button><input bind:value={draft}/></div>\n}"), Vec::<String>::new());
 }

@@ -212,7 +212,7 @@ mod q1622_browser_code_through_helpers {
         }
         let d = Dir::new("q1622-deep", &[("app.qwe", &page(&defs.join("\n"), "<button onclick={() => print(a30000)}>x</button>"))]);
         let (ok, out) = d.quillo(&["check", "app.qwe"]);
-        assert!(!ok && out.contains("app.qwe:30004: error: `a30000` is read from the server's environment"), "{}", &out[..out.len().min(400)]);
+        assert!(!ok && out.contains("app.qwe:30004: error: `a30000` is made by `env(\"SECRET\")` on the server (app.qwe:1), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`"), "{}", &out[..out.len().min(400)]);
     }
 
     #[test]
@@ -252,19 +252,21 @@ mod q1622_browser_code_through_helpers {
 
     #[test]
     fn a_value_made_on_the_server_read_in_a_handler() {
-        for (def, name) in [("let build_id = uuid()", "build_id"), ("let conn = db.open(\":memory:\")", "conn"), ("let key = env(\"SECRET\")", "key")] {
+        // What makes it the server's, and where (FEEDBACK108.md, Q-1691; branch feedback107-109).
+        for (def, name, made) in [("let build_id = uuid()", "build_id", "uuid()"), ("let conn = db.open(\":memory:\")", "conn", "db.open(\":memory:\")"), ("let key = env(\"SECRET\")", "key", "env(\"SECRET\")")] {
             let src = page(def, &format!("<button onclick={{() => print({})}}>x</button>", name));
-            exactly(&src, &[&format!("4: `{}` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`", name)]);
+            exactly(&src, &[&format!("4: `{}` is made by `{}` on the server (t.qwe:1), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`", name, made)]);
         }
     }
 
     #[test]
     fn a_value_made_through_other_values_and_functions() {
-        let msg = |n: &str| format!("5: `{}` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`", n);
+        // What makes it the server's, and where (FEEDBACK108.md, Q-1691; branch feedback107-109).
+        let msg = |n: &str, made: &str, at: u32| format!("5: `{}` is made by `{}` on the server (t.qwe:{}), and <C> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`", n, made, at);
         let src = page("let base = env(\"API\")\nlet url = base + \"/x\"", "<button onclick={() => print(url)}>x</button>");
-        exactly(&src, &[&msg("url")]);
+        exactly(&src, &[&msg("url", "env(\"API\")", 1)]);
         let src = page("fn cfg() -> str { return read_file(\"c\") }\nlet conf = cfg()", "<button onclick={() => print(conf)}>x</button>");
-        exactly(&src, &[&msg("conf")]);
+        exactly(&src, &[&msg("conf", "cfg()", 2)]);
         // Made of plain values, or of a public variable: sent as it is.
         clean(&page("let base = \"/api\"\nlet url = base + \"/x\"", "<button onclick={() => print(url)}>x</button>"));
         clean(&page("let key = env(\"PUBLIC_KEY\")\nlet k2 = key", "<button onclick={() => print(k2)}>x</button>"));

@@ -1090,31 +1090,39 @@ fn owned_by(m: &std::fs::Metadata, owner: Option<u32>) -> bool {
 /// `owner`'s, recorded in `records`, besides this user's own.
 fn try_load_as(it: &mut Interp, shown: &Path, dir: &Path, owner: Option<u32>, records: &Path) -> Result<bool, QuilloError> {
     let no_build = crate::native::NO_BUILD.load(Ordering::Relaxed);
+    // One reason for each cause, said after `.quillo/client`: ``.quillo/client was built by quillo
+    // 0.8.22, and this is 0.8.23``, ``… is missing r/d624dda5281f3b3c.js`` (FEEDBACK108.md, Q-1695;
+    // branch feedback107-109).
     let stale = |why: &str| -> Result<bool, QuilloError> {
         if no_build {
-            Err(QuilloError::new(
-                format!(".quillo/client is not up to date ({why}) under --no-build; run `quillo build` again"),
-                0,
-            ))
+            Err(QuilloError::new(format!(".quillo/client{why} (--no-build compiles nothing: run `quillo build` again)"), 0))
         } else {
             Ok(false)
         }
     };
     let manifest_bytes = match read_own(dir, "manifest.json", None) {
         Some(b) => b,
-        None => return stale("missing manifest.json"),
+        None => return stale(" has no manifest.json"),
     };
     let manifest: ClientManifest = match serde_json::from_slice(&manifest_bytes) {
         Ok(m) => m,
-        Err(_) => return stale("invalid manifest.json"),
+        Err(_) => return stale("'s manifest.json cannot be read"),
     };
-    if manifest.version != MANIFEST_VERSION
-        || manifest.quillo_version != env!("CARGO_PKG_VERSION")
-        || manifest.runtime_sha256 != client::runtime_sha256()
-        || manifest.base != it.base
-        || manifest.source_hash != source_hash(it)
-    {
-        return stale("source or build version mismatch");
+    if manifest.version != MANIFEST_VERSION {
+        return stale(&format!(" was written in another form (manifest {}, and this quillo reads {})", manifest.version, MANIFEST_VERSION));
+    }
+    if manifest.quillo_version != env!("CARGO_PKG_VERSION") {
+        return stale(&format!(" was built by quillo {}, and this is {}", said(&manifest.quillo_version), env!("CARGO_PKG_VERSION")));
+    }
+    if manifest.runtime_sha256 != client::runtime_sha256() {
+        return stale(&format!(" was built by another build of quillo {} (its browser runtime differs)", env!("CARGO_PKG_VERSION")));
+    }
+    if manifest.base != it.base {
+        let base = |b: &str| if b.is_empty() { "the root".to_string() } else { format!("`{}`", said(b)) };
+        return stale(&format!(" was built for the program mounted at {}, and it is at {}", base(&manifest.base), base(&it.base)));
+    }
+    if manifest.source_hash != source_hash(it) {
+        return stale(&format!(" was built from other source ({})", changed_since(it, dir)));
     }
     // Whose it is first: a manifest from elsewhere stops nothing (Q-1578's review).
     let by_owner = match signed_here(dir, &manifest_bytes, it.src_dir(), owner, records) {
@@ -1142,12 +1150,53 @@ fn try_load_as(it: &mut Interp, shown: &Path, dir: &Path, owner: Option<u32>, re
     };
     // A `PUBLIC_...` value the bundles hold that is not the environment's now (FEEDBACK107.md,
     // Q-1584; branch feedback107-109).
-    if manifest.public_env != public_env_now(manifest.public_env.keys().cloned()) {
-        return stale("a PUBLIC_ variable it was built with has changed");
+    let now = public_env_now(manifest.public_env.keys().cloned());
+    if manifest.public_env != now {
+        let changed: Vec<&str> = manifest.public_env.iter().filter(|(k, v)| now.get(*k) != Some(*v)).map(|(k, _)| k.as_str()).collect();
+        return stale(&format!(" was built with another value of {}", changed.join(", ")));
     }
     match load_files(it, dir, manifest, by_owner) {
         Ok(()) => Ok(true),
         Err(why) => stale(&why),
+    }
+}
+
+/// A text a manifest holds, as a message says it: at most 40 characters of it, no control
+/// character (FEEDBACK108.md, Q-1695; branch feedback107-109).
+fn said(t: &str) -> String {
+    let t: String = t.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+    match t.char_indices().nth(40) {
+        Some((at, _)) => format!("{}…", &t[..at]),
+        None => t,
+    }
+}
+
+/// Which of the program's files changed since the cache in `dir` was written, as `--no-build`
+/// says it: `main.qwe changed since`, by their times against its manifest's, the first three
+/// (FEEDBACK108.md, Q-1695; branch feedback107-109). The cache keeps one hash of them all.
+#[cold]
+fn changed_since(it: &Interp, dir: &Path) -> String {
+    let Some(built) = std::fs::symlink_metadata(dir.join("manifest.json")).ok().and_then(|m| m.modified().ok()) else {
+        return "a file of it changed since".into();
+    };
+    let base = std::fs::canonicalize(it.src_dir()).unwrap_or_else(|_| it.src_dir().to_path_buf());
+    let mut files: Vec<PathBuf> = it.loaded.iter().cloned().collect();
+    files.extend(it.watched.iter().chain(it.via_links.iter()).cloned());
+    let mut names: Vec<String> = files
+        .iter()
+        .filter(|p| std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).is_some_and(|t| t > built))
+        .map(|p| {
+            let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            real.strip_prefix(&base).map(|r| r.display().to_string()).unwrap_or_else(|_| p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    match names.len() {
+        0 => "a file of it changed since".into(),
+        1 => format!("{} changed since", names[0]),
+        n if n <= 3 => format!("{} changed since", names.join(", ")),
+        n => format!("{} and {} more changed since", names[..3].join(", "), n - 3),
     }
 }
 
@@ -1224,17 +1273,17 @@ fn is_name(n: &str) -> bool {
 /// `owner`: whose each file and folder must be, for a cache trusted for its owner.
 fn load_files(it: &mut Interp, dir: &Path, manifest: ClientManifest, owner: Option<u32>) -> Result<(), String> {
     let read = |rel: &str, hash: Option<&str>| -> Result<Arc<String>, String> {
-        let want = manifest.files.get(rel).ok_or_else(|| format!("{rel} is not one it wrote"))?;
-        let bytes = read_own(dir, rel, owner).ok_or_else(|| format!("missing {rel}"))?;
+        let want = manifest.files.get(rel).ok_or_else(|| format!("'s manifest does not list {rel}"))?;
+        let bytes = read_own(dir, rel, owner).ok_or_else(|| format!(" is missing {rel}"))?;
         if sha256_hex(&bytes) != *want {
-            return Err(format!("{rel} changed since it was written"));
+            return Err(format!("'s {rel} changed since it was written"));
         }
-        let text = String::from_utf8(bytes).map_err(|_| format!("{rel} changed since it was written"))?;
+        let text = String::from_utf8(bytes).map_err(|_| format!("'s {rel} changed since it was written"))?;
         if let Some(h) = hash {
             // Its name is its text's hash, a lazy module's with one letter before it.
             let own = client::hash_text(&text);
             if h != own && h.get(1..) != Some(own.as_str()) {
-                return Err(format!("{rel} changed since it was written"));
+                return Err(format!("'s {rel} changed since it was written"));
             }
         }
         Ok(Arc::new(text))
@@ -1242,18 +1291,18 @@ fn load_files(it: &mut Interp, dir: &Path, manifest: ClientManifest, owner: Opti
     let named = |kind: &str, h: &str, file: &str| -> Result<String, String> {
         let rel = format!("{kind}/{h}.js");
         if !is_hash(h) || file != rel {
-            return Err(format!("its manifest names `{file}`"));
+            return Err(format!("'s manifest names `{file}`"));
         }
         Ok(rel)
     };
     if manifest.whole_bundle != "quillo.js" {
-        return Err("its manifest names another whole bundle".into());
+        return Err("'s manifest names another whole bundle".into());
     }
     let whole_js = read("quillo.js", None)?;
     let units = client::runtime_unit_count();
     let runtime = if let Some(rt) = &manifest.runtime {
         if rt.keep.len() != units || !rt.exported.iter().all(|n| is_name(n) && client::runtime_has_unit(n)) {
-            return Err("its runtime is not this Quillo's".into());
+            return Err("'s runtime is not this Quillo's".into());
         }
         let rt_js = read(&named("r", &rt.hash, &rt.file)?, Some(&rt.hash))?;
         let rec = match &manifest.recovery {
@@ -1269,7 +1318,7 @@ fn load_files(it: &mut Interp, dir: &Path, manifest: ClientManifest, owner: Opti
             let p_js = read(&named("r", &p.hash, &p.file)?, Some(&p.hash))?;
             let mut part_units = vec![false; units];
             for &idx in &p.units {
-                *part_units.get_mut(idx).ok_or("its runtime is not this Quillo's")? = true;
+                *part_units.get_mut(idx).ok_or("'s runtime is not this Quillo's")? = true;
             }
             loaded_parts.push(RuntimePart { hash: p.hash.clone(), js: p_js, units: part_units });
         }
@@ -1286,7 +1335,7 @@ fn load_files(it: &mut Interp, dir: &Path, manifest: ClientManifest, owner: Opti
         None
     };
     if !manifest.all_states.iter().all(|n| is_name(n)) {
-        return Err("its manifest names a page state no program has".into());
+        return Err("'s manifest names a page state no program has".into());
     }
     // What a page's head and loader carry: the program's own libraries and hints, styles by
     // their ids.
@@ -1304,7 +1353,7 @@ fn load_files(it: &mut Interp, dir: &Path, manifest: ClientManifest, owner: Opti
         let styles_ok = b.styles.iter().all(|id| id.len() == 8 && id.bytes().all(|c| c.is_ascii_hexdigit()));
         let hints_ok = b.hints.split("<link").filter(|h| !h.is_empty()).all(|h| hints.contains(&format!("<link{h}")));
         if !rt_ok || !styles_ok || !hints_ok || !b.libs.iter().all(|l| libs.contains(l)) || !b.states.iter().all(|n| manifest.all_states.contains(n)) {
-            return Err("its manifest names what this program does not have".into());
+            return Err("'s manifest names what this program does not have".into());
         }
         let page = PageRef {
             hash: b.hash,

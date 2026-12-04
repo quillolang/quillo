@@ -4166,6 +4166,10 @@ struct Checker {
     private_sources: HashSet<String>,
     private_env: bool,
     private_memo: HashMap<String, bool>,
+    /// What each value of the server's a chain was followed to, and its file (`private_where`):
+    /// walked once however many read it (FEEDBACK108.md, Q-1691's second review; branch
+    /// feedback107-109).
+    private_traced: HashMap<String, (crate::client::PrivateAt, Arc<str>)>,
     private_fn_memo: HashMap<String, bool>,
     fn_lets: HashMap<String, Option<(Arc<str>, u32, Expr)>>,
     reach_memo: HashMap<String, Option<std::rc::Rc<Reach>>>,
@@ -4564,6 +4568,7 @@ impl Checker {
             private_sources: HashSet::new(),
             private_env: false,
             private_memo: HashMap::new(),
+            private_traced: HashMap::new(),
             private_fn_memo: HashMap::new(),
             fn_lets: HashMap::new(),
             reach_memo: HashMap::new(),
@@ -8259,6 +8264,12 @@ impl Checker {
         if self.quiet == 0 && self.styling == 0 && !on_server && !called_away && !self.assigned_globals.contains(name) && self.is_private(name) {
             let c = self.in_component().unwrap();
             let said = self.cur_written.clone().unwrap_or_else(|| name.to_string());
+            // What makes it so, and where, as `quillo run` says it (FEEDBACK108.md, Q-1691; branch
+            // feedback107-109).
+            if let Some((at, file)) = self.private_where(name) {
+                self.error(crate::client::private_said(&said, &at, Some(&file), Some(&c)));
+                return;
+            }
             self.error(format!(
                 "`{}` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and <{}> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`",
                 said, c
@@ -8344,6 +8355,51 @@ impl Checker {
         self.private_env = !own("env");
         self.private_sources = sources;
         self.private_lets = Some(lets);
+    }
+
+    /// What makes the top-level value `name` the server's, and the file it is in as a message
+    /// names it, as `quillo run` says it (`client::private_at`; FEEDBACK108.md, Q-1691; branch
+    /// feedback107-109). Only where a message is made.
+    #[cold]
+    fn private_where(&mut self, name: &str) -> Option<(crate::client::PrivateAt, String)> {
+        self.private_index();
+        let (e, file) = self.private_lets.as_ref().and_then(|l| l.get(name)).map(|at| (at.e, at.file.clone()))?;
+        // SAFETY: as in `private_index`.
+        let e: &Expr = unsafe { &*e };
+        let sources = self.private_sources.clone();
+        let mut at = crate::client::private_at(e, &mut |n| sources.contains(n) || self.services.contains_key(n) || self.private_var(n) || self.private_fn(n))?;
+        let mut file = file;
+        // A value of the server's it is made of, followed to what made that one, as
+        // `client::private_traced` follows it (FEEDBACK108.md, Q-1691's review; branch
+        // feedback107-109).
+        let mut seen: Vec<String> = Vec::new();
+        let mut seen_set: HashSet<String> = HashSet::new();
+        while let crate::client::PrivateAt::From(n, _) = &at {
+            if let Some((a, f)) = self.private_traced.get(n.as_str()) {
+                at = a.clone();
+                file = f.clone();
+                break;
+            }
+            if !seen_set.insert(n.clone()) || !self.private_var(n) {
+                break;
+            }
+            seen.push(n.clone());
+            let Some((e2, f2)) = self.private_lets.as_ref().and_then(|l| l.get(n.as_str())).map(|at| (at.e, at.file.clone())) else { break };
+            // SAFETY: as in `private_index`.
+            let e2: &Expr = unsafe { &*e2 };
+            match crate::client::private_at(e2, &mut |n| sources.contains(n) || self.services.contains_key(n) || self.private_var(n) || self.private_fn(n)) {
+                Some(next @ (crate::client::PrivateAt::Made(..) | crate::client::PrivateAt::From(..))) if !matches!(&next, crate::client::PrivateAt::Made(t, _) if t.starts_with("__")) => {
+                    at = next;
+                    file = f2;
+                }
+                _ => break,
+            }
+        }
+        for n in seen {
+            self.private_traced.insert(n, (at.clone(), file.clone()));
+        }
+        let shown = self.place(&file, 0);
+        Some((at, shown.strip_suffix(":0").unwrap_or(&shown).to_string()))
     }
 
     fn private_var(&mut self, name: &str) -> bool {
@@ -8453,17 +8509,7 @@ impl Checker {
             }
             way.push(format!("called at {} by `{}`", self.place(file, *line), caller));
         }
-        let called = if way.is_empty() { format!("called at {}", here) } else { format!("{}, which <{}> calls at {}", way.join(", "), c, here) };
-        let inner = &r.inner;
-        let msg = match &r.why {
-            Why::Reply => format!("`reply` answers a request, and `{}` runs in the browser for <{}> ({}): make `{}` a `server fn`, or return a value and let <{}> show it", inner, c, called, inner, c),
-            Why::With(effects) => format!("`{}` declares `with {}`, which the browser cannot do, and it runs there for <{}> ({}): make it a `server fn`", inner, effects, c, called),
-            Why::Missing(what) if r.value => format!("{}, where `{}`'s functions run for <{}> ({}): call them from a `server fn`", what, inner, c, called),
-            Why::Missing(what) => format!("{}, where `{}` runs for <{}> ({}): make `{}` a `server fn`", what, inner, c, called, inner),
-            Why::Changed(v) => format!("`{}` is a server variable that the program changes, and `{}` runs in the browser for <{}> ({}): make `{}` a `server fn`, or, for one each page has of its own, write `state {} = ...` at the top", v, inner, c, called, inner, v),
-            Why::Other(what) if r.value => format!("{}, and `{}`'s functions run in the browser for <{}> ({}): call them from a `server fn`", what, inner, c, called),
-            Why::Other(what) => format!("{}, and `{}` runs in the browser for <{}> ({}): make `{}` a `server fn`", what, inner, c, called, inner),
-        };
+        let msg = reach_text(&r.why, &r.inner, &c, &reach_called(&way, &c, &here), r.value);
         self.diag_at(r.file.clone(), r.line, Severity::Error, msg);
     }
 
@@ -8589,7 +8635,12 @@ impl Checker {
                         return found(*l, Why::Changed(n.to_string()));
                     }
                     if !has_sig && self.is_private(n) {
-                        return found(*l, Why::Other(format!("`{}` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, which would be sent to every browser", n)));
+                        // What makes it so, and where (FEEDBACK108.md, Q-1691; branch feedback107-109).
+                        let why = match self.private_where(n) {
+                            Some((at, file)) => crate::client::private_reason(n, &at, Some(&file)),
+                            None => format!("`{}` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, which would be sent to every browser", n),
+                        };
+                        return found(*l, Why::Other(why));
                     }
                     let callee = program_fn || (!has_sig && self.fn_let(n).is_some());
                     if callee && n != name {
@@ -18412,8 +18463,36 @@ impl Way {
     }
 }
 
+/// `called at a.qwe:9`, or, with the calls on the way (innermost first, as `called at a.qwe:2 by
+/// `mid``), `called at a.qwe:2 by `mid`, which <C> calls at a.qwe:6`: where <C>'s code brings a
+/// function to the browser. Shared with the browser's compiler (FEEDBACK108.md, Q-1622 and Q-1692;
+/// branch feedback107-109).
+pub(crate) fn reach_called(way: &[String], c: &str, here: &str) -> String {
+    if way.is_empty() {
+        format!("called at {}", here)
+    } else {
+        format!("{}, which <{}> calls at {}", way.join(", "), c, here)
+    }
+}
+
+/// Why the function `inner` (with `value`, the functions a `let` holds) cannot run in the browser
+/// for <`c`>, `called` as `reach_called` says it: the words `quillo check` and the browser's
+/// compiler (`quillo run`, `build`) both say (FEEDBACK108.md, Q-1622, Q-1690 and Q-1692; branch
+/// feedback107-109).
+pub(crate) fn reach_text(why: &Why, inner: &str, c: &str, called: &str, value: bool) -> String {
+    match why {
+        Why::Reply => format!("`reply` answers a request, and `{}` runs in the browser for <{}> ({}): make `{}` a `server fn`, or return a value and let <{}> show it", inner, c, called, inner, c),
+        Why::With(effects) => format!("`{}` declares `with {}`, which the browser cannot do, and it runs there for <{}> ({}): make it a `server fn`", inner, effects, c, called),
+        Why::Missing(what) if value => format!("{}, where `{}`'s functions run for <{}> ({}): call them from a `server fn`", what, inner, c, called),
+        Why::Missing(what) => format!("{}, where `{}` runs for <{}> ({}): make `{}` a `server fn`", what, inner, c, called, inner),
+        Why::Changed(v) => format!("`{}` is a server variable that the program changes, and `{}` runs in the browser for <{}> ({}): make `{}` a `server fn`, or, for one each page has of its own, write `state {} = ...` at the top", v, inner, c, called, inner, v),
+        Why::Other(what) if value => format!("{}, and `{}`'s functions run in the browser for <{}> ({}): call them from a `server fn`", what, inner, c, called),
+        Why::Other(what) => format!("{}, and `{}` runs in the browser for <{}> ({}): make `{}` a `server fn`", what, inner, c, called, inner),
+    }
+}
+
 #[derive(Clone, Debug)]
-enum Why {
+pub(crate) enum Why {
     Reply,
     With(String),
     /// What the browser has not, said whole: "`db` is not available in the browser".

@@ -10140,7 +10140,8 @@ fn each_join_a_channel_takes_has_one_leave() {
     // Refused: no leave, gone or not.
     let mut v = S7Ws::channels(s.port);
     v.text("[\"j\",\"vip\"]");
-    assert_eq!(v.read().as_deref(), Some("[\"j\",\"vip\",false]"));
+    // With why: its `join` returned false (FEEDBACK108.md, Q-1696; branch feedback107-109).
+    assert_eq!(v.read().as_deref(), Some("[\"j\",\"vip\",false,\"n\"]"));
     let w = S7Ws::channels(s.port);
     let mut w = w;
     w.text("[\"j\",\"vip\"]");

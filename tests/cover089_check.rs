@@ -544,7 +544,8 @@ fn load_with_k(head: &str) -> String {
 /// src/client.rs `free_stmts`; coverage of 0.8.9; branch feedback75).
 #[test]
 fn the_bundle_guard_reads_a_blocks_own_function() {
-    let refused = "`K` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and would be sent to every browser";
+    // What makes it the server's, and where (FEEDBACK108.md, Q-1691; branch feedback107-109).
+    let refused = |made: &str, line: u32| format!("`K` is made by `{}` on the server (line {}), and <Pay> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`", made, line);
     for head in [
         "let K = if true {\n    fn twice(x) = x * 2\n    twice(21)\n} else {\n    0\n}",
         "let K = if true {\n    fn crypto() = \"ünï\"\n    crypto()\n} else {\n    \"x\"\n}",
@@ -552,7 +553,7 @@ fn the_bundle_guard_reads_a_blocks_own_function() {
         assert_eq!(load_with_k(head), "", "{}", head);
     }
     let said = load_with_k("let K = if true {\n    fn secret() = crypto.token()\n    secret()\n} else {\n    \"x\"\n}");
-    assert!(said.contains(refused), "{}", said);
+    assert!(said.contains(&refused("crypto.token()", 2)), "{}", said);
 }
 
 // ---- Q-1088: a link to the policy -----------------------------------------------------------------
@@ -764,11 +765,12 @@ fn slow() -> u32 {
 #[test]
 fn names_past_sixteen_are_bound_and_let_go_of_as_before() {
     let twenty: String = (1..=20).map(|i| format!("    let a{} = {}\n", i, i)).collect();
-    let refused = "`K` is read from the server's environment, files, database, a service, a plugin, its command line or input, a site or `crypto`, and would be sent to every browser";
+    // What makes it the server's, and where (FEEDBACK108.md, Q-1691; branch feedback107-109).
+    let refused = |made: &str, line: u32| format!("`K` is made by `{}` on the server (line {}), and <Pay> runs in the browser, where it would be sent to every visitor: pass what the page needs as a prop or read it with a `server fn`", made, line);
     let head = |tail: &str| format!("fn helper(xs) {{\n{}    let n = [1].map((args) => args + a20)\n    return {}\n}}\nlet K = helper([1])", twenty, tail);
     assert_eq!(load_with_k(&head("len(n)")), "");
     let said = load_with_k(&head("args()"));
-    assert!(said.contains(refused), "{}", said);
+    assert!(said.contains(&refused("helper(…)", 25)), "{}", said);
     let again = format!("fn helper(xs) {{\n    let args = len(xs)\n{}    let n = [1].map((args) => args + a20)\n    return args + len(n)\n}}\nlet K = helper([1])", twenty);
     assert_eq!(load_with_k(&again), "");
     let src = format!(

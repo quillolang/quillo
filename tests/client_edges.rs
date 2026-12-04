@@ -59,22 +59,22 @@ fn refused(src: &str) -> String {
 
 #[test]
 fn what_a_browser_function_cannot_declare() {
-    assert_eq!(refused("fn plain() {\n  component Z() = <p></p>\n  1\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser): `server fn` and `component` must be declared at the top level");
-    assert_eq!(refused("fn plain() {\n  route GET / = 1\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser): routes cannot be declared in browser code");
-    assert_eq!(refused("fn plain() {\n  use \"x.qwe\"\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser): `use` must be at the top level");
-    assert_eq!(refused("fn plain() {\n  mount /x = \"x.qwe\"\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser): `mount` must be at the top level");
-    assert_eq!(refused("fn plain() {\n  service x = \"x.qwe\"\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser): `service` must be at the top level");
-    assert_eq!(refused("fn plain() {\n  type Thing = { a: int }\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser): `type` must be at the top level");
+    assert_eq!(refused("fn plain() {\n  component Z() = <p></p>\n  1\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser, where it runs for <C>, called at line 5): `server fn` and `component` must be declared at the top level");
+    assert_eq!(refused("fn plain() {\n  route GET / = 1\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser, where it runs for <C>, called at line 4): routes cannot be declared in browser code");
+    assert_eq!(refused("fn plain() {\n  use \"x.qwe\"\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser, where it runs for <C>, called at line 4): `use` must be at the top level");
+    assert_eq!(refused("fn plain() {\n  mount /x = \"x.qwe\"\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser, where it runs for <C>, called at line 4): `mount` must be at the top level");
+    assert_eq!(refused("fn plain() {\n  service x = \"x.qwe\"\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser, where it runs for <C>, called at line 4): `service` must be at the top level");
+    assert_eq!(refused("fn plain() {\n  type Thing = { a: int }\n}\ncomponent C() = <p>{plain()}</p>"), "case.qwe:2: `plain` (compiled for the browser, where it runs for <C>, called at line 4): `type` must be at the top level");
     assert_eq!(refused("component C() {\n  fn inner() {\n    server fn s() = 1\n    s()\n  }\n  <p>{inner()}</p>\n}"), "case.qwe:3: <C> (compiled for the browser): `server fn` and `component` must be declared at the top level");
 }
 
 #[test]
 fn what_cannot_run_in_a_browser() {
-    assert_eq!(refused("fn f() = read_file(\"x\")\ncomponent C() = <p>{f()}</p>"), "case.qwe:1: `f` (compiled for the browser): `read_file` is not available in the browser; call it from a `server fn`");
+    assert_eq!(refused("fn f() = read_file(\"x\")\ncomponent C() = <p>{f()}</p>"), "case.qwe:1: `read_file` is not available in the browser, where `f` runs for <C> (called at line 2): make `f` a `server fn`");
     // At its own line, 1, not the larger of it and the line that calls it (FEEDBACK18.md, Q-101, seen
     // again in FEEDBACK108.md).
-    assert_eq!(refused("fn f() with db = 1\ncomponent C() = <p>{f()}</p>"), "case.qwe:1: `f` (compiled for the browser): `f` declares `with db`, which the browser cannot do; make it a `server fn`");
-    assert_eq!(refused("fn f() = http.nope(\"u\")\ncomponent C() = <p>{f()}</p>"), "case.qwe:1: `f` (compiled for the browser): `http` has no function `nope`");
+    assert_eq!(refused("fn f() with db = 1\ncomponent C() = <p>{f()}</p>"), "case.qwe:1: `f` declares `with db`, which the browser cannot do, and it runs there for <C> (called at line 2): make it a `server fn`");
+    assert_eq!(refused("fn f() = http.nope(\"u\")\ncomponent C() = <p>{f()}</p>"), "case.qwe:1: `f` (compiled for the browser, where it runs for <C>, called at line 2): `http` has no function `nope`");
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn a_component_may_end_with_its_live_state() {
 fn a_method_call_of_something_that_waits_is_refused_in_markup() {
     assert_eq!(
         refused("server fn save(x) = x\ncomponent C() = <p>{1.save()}</p>"),
-        "case.qwe:2: <C> (compiled for the browser): `save` waits on the server, so a component can only call it from an event handler (onclick={() => { ... }}) or to set state: state x = save(...)"
+        "case.qwe:2: `save` waits on the server, so <C> can only call it from an event handler (onclick={() => { ... }}) or to set state: state x = save(...)"
     );
 }
 
@@ -257,7 +257,7 @@ fn an_error_in_a_used_file_names_it() {
     std::fs::write(d.join("lib.qwe"), "\n\nfn f() = read_file(\"x\")\n").unwrap();
     let src = "use \"lib.qwe\"\ncomponent C() = <p>{f()}</p>\n";
     let e = Interp::new(d.to_str().unwrap()).load_source(src, "main.qwe").err().expect("it loaded").to_string();
-    assert!(e.ends_with("lib.qwe:3: `f` (compiled for the browser): `read_file` is not available in the browser; call it from a `server fn`"), "{}", e);
+    assert!(e.ends_with("lib.qwe:3: `read_file` is not available in the browser, where `f` runs for <C> (called at line 2): make `f` a `server fn`"), "{}", e);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -316,7 +316,7 @@ fn a_pipe_into_a_server_fn_compiles_to_a_call() {
 fn a_pipe_into_a_server_fn_in_markup_is_refused() {
     assert_eq!(
         refused("server fn save(x) = x\ncomponent C() = <p>{1 | save}</p>"),
-        "case.qwe:2: <C> (compiled for the browser): `save` waits on the server, so a component can only call it from an event handler (onclick={() => { ... }}) or to set state: state x = save(...)"
+        "case.qwe:2: `save` waits on the server, so <C> can only call it from an event handler (onclick={() => { ... }}) or to set state: state x = save(...)"
     );
 }
 
