@@ -725,6 +725,73 @@ struct Found {
     groups: Vec<Option<(usize, usize)>>,
 }
 
+/// A match of a pattern with no group: where it is in bytes, and nothing else, 16 bytes where a
+/// `Found` takes 40: what `re.split` and `re.find_all` keep of each while they search, before the
+/// list is made (FEEDBACK109.md, Q-1708; branch feedback107-109).
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+impl From<Found> for Span {
+    #[inline(always)]
+    fn from(f: Found) -> Span {
+        Span { start: f.start, end: f.end }
+    }
+}
+
+/// What the searches keep of each match: a `Found`, or, where no group is read, a `Span`
+/// (FEEDBACK109.md, Q-1708; branch feedback107-109).
+trait Keeps: From<Found> {
+    /// The bytes one takes while it is held, with its groups' spans where it keeps them: what
+    /// `look` asks `--max-memory` about as the list of them grows.
+    fn each(groups: usize) -> usize;
+    /// Where it is, in bytes.
+    fn span(&self) -> (usize, usize);
+    /// Its groups' spans; none for a `Span`.
+    fn groups(&self) -> &[Option<(usize, usize)>];
+    /// Every match, as `all_matches` finds them.
+    fn all(r: &Regex, s: &str, most: usize, f: &str, line: u32, guard: Option<&Way>) -> Result<Result<Vec<Self>, Value>, Ctrl>;
+}
+
+impl Keeps for Found {
+    #[inline(always)]
+    fn each(groups: usize) -> usize {
+        std::mem::size_of::<Found>() + groups * std::mem::size_of::<Option<(usize, usize)>>()
+    }
+    #[inline(always)]
+    fn span(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+    #[inline(always)]
+    fn groups(&self) -> &[Option<(usize, usize)>] {
+        &self.groups
+    }
+    #[inline(always)]
+    fn all(r: &Regex, s: &str, most: usize, f: &str, line: u32, guard: Option<&Way>) -> Result<Result<Vec<Found>, Value>, Ctrl> {
+        all_matches(r, s, most, f, line, guard)
+    }
+}
+
+impl Keeps for Span {
+    #[inline(always)]
+    fn each(_: usize) -> usize {
+        std::mem::size_of::<Span>()
+    }
+    #[inline(always)]
+    fn span(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+    #[inline(always)]
+    fn groups(&self) -> &[Option<(usize, usize)>] {
+        &[]
+    }
+    #[inline(always)]
+    fn all(r: &Regex, s: &str, most: usize, f: &str, line: u32, guard: Option<&Way>) -> Result<Result<Vec<Span>, Value>, Ctrl> {
+        all_spans(r, s, most, f, line, guard)
+    }
+}
+
 /// Why not every match was found.
 enum Stop {
     /// The request computed past `--max-compute`.
@@ -2217,17 +2284,44 @@ fn matches(r: &Regex, s: &str, most: usize) -> Result<Vec<Found>, Stop> {
     Ok(out)
 }
 
+/// `matches` for a pattern with no group, each match's start and end alone (`Span`), each search
+/// the crate's `find_at`, which gives the match `captures_read_at` gives, with no groups' slots to
+/// fill (and leaves `captures_read_at` one caller, in line in `matches`): the same searches, the
+/// same looks at the compute limit, the time and `--max-memory` every 64, the same `most`
+/// (FEEDBACK109.md, Q-1708; branch feedback107-109).
+#[inline(never)]
+fn spans(r: &Regex, s: &str, most: usize) -> Result<Vec<Span>, Stop> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    let mut may_read = 0u64;
+    let mut timed: Option<(Duration, Duration)> = None;
+    'all: while pos <= s.len() && out.len() < most {
+        let until = if most == 1 {
+            1
+        } else {
+            look(&mut out, s, pos, most, Span::each(0), &mut may_read, &mut timed)?;
+            (out.len() + 64).min(most)
+        };
+        while pos <= s.len() && out.len() < until {
+            let Some((start, end)) = r.find_at(s, pos).map(|m| (m.start(), m.end())) else { break 'all };
+            out.push(Span { start, end });
+            pos = if end > start { end } else { end + s[end..].chars().next().map_or(1, char::len_utf8) };
+        }
+    }
+    Ok(out)
+}
+
 /// `matches`, each search made by the guard (FEEDBACK75.md, Q-1075; branch feedback75), its caches
 /// made here: a loop of its own, so that the crate's is 0.8.8's, and the guard's state is out of the
 /// frames of calls by the crate (found in review: 130 instructions a call).
 #[inline(never)]
-fn guarded_matches(s: &str, most: usize, g: &Guard, caps_ps: u64) -> Result<Vec<Found>, Stop> {
+fn guarded_matches<K: Keeps>(s: &str, most: usize, g: &Guard, caps_ps: u64) -> Result<Vec<K>, Stop> {
     let mut guarding = Guarding::new(g, caps_ps, s.len());
     let mut out = Vec::new();
     let mut pos = 0;
     let mut may_read = 0u64;
     let mut timed: Option<(Duration, Duration)> = None;
-    let each = std::mem::size_of::<Found>() + guarding.count.saturating_sub(1) * std::mem::size_of::<Option<(usize, usize)>>();
+    let each = K::each(guarding.count.saturating_sub(1));
     'all: while pos <= s.len() && out.len() < most {
         let until = if most == 1 {
             1
@@ -2242,7 +2336,7 @@ fn guarded_matches(s: &str, most: usize, g: &Guard, caps_ps: u64) -> Result<Vec<
             })?;
             let Some(found) = found else { break 'all };
             let (start, end) = (found.start, found.end);
-            out.push(found);
+            out.push(K::from(found));
             pos = if end > start { end } else { end + s[end..].chars().next().map_or(1, char::len_utf8) };
         }
     }
@@ -2280,7 +2374,7 @@ fn next_window(s: &str, pos: usize) -> usize {
 /// call is the error value, as a guarded call's is (FEEDBACK75.md follow-up found by 0.8.9's
 /// coverage, Q-1125, review; branch feedback75).
 #[inline(never)]
-fn windowed_matches(r: &Regex, longest: usize, s: &str, most: usize) -> Result<Vec<Found>, Stop> {
+fn windowed_matches<K: Keeps>(r: &Regex, longest: usize, s: &str, most: usize) -> Result<Vec<K>, Stop> {
     let mut clock = Clock::new(s.len());
     let mut out = Vec::new();
     let mut pos = 0;
@@ -2299,7 +2393,7 @@ fn windowed_matches(r: &Regex, longest: usize, s: &str, most: usize) -> Result<V
             // limit of them, which a debug build does not lengthen as the clock is, otherwise first
             // there (found running the tests).
             may_read = 0;
-            look(&mut out, s, pos, most, std::mem::size_of::<Found>(), &mut may_read, &mut timed)?;
+            look(&mut out, s, pos, most, K::each(0), &mut may_read, &mut timed)?;
             (out.len() + 64).min(most)
         };
         while pos <= s.len() && out.len() < until {
@@ -2310,7 +2404,7 @@ fn windowed_matches(r: &Regex, longest: usize, s: &str, most: usize) -> Result<V
             match r.find_at(&s[..end], pos).map(|m| (m.start(), m.end())) {
                 Some((start, stop)) if start < pos + WINDOW || end == s.len() => {
                     clock.bytes((stop + longest).min(end) - pos).map_err(halt)?;
-                    out.push(Found { start, end: stop, groups: Vec::new() });
+                    out.push(K::from(Found { start, end: stop, groups: Vec::new() }));
                     pos = if stop > start { stop } else { stop + s[stop..].chars().next().map_or(1, char::len_utf8) };
                 }
                 _ if end == s.len() => break 'all,
@@ -2351,7 +2445,7 @@ fn windowed_test(r: &Regex, longest: usize, s: &str, line: u32) -> R {
 /// under `--max-memory` once it is large, `each` bytes a match with its groups (FEEDBACK71.md,
 /// Q-976, Q-977; branch security).
 #[inline(never)]
-fn look(out: &mut Vec<Found>, s: &str, pos: usize, most: usize, each: usize, may_read: &mut u64, timed: &mut Option<(Duration, Duration)>) -> Result<(), Stop> {
+fn look<T>(out: &mut Vec<T>, s: &str, pos: usize, most: usize, each: usize, may_read: &mut u64, timed: &mut Option<(Duration, Duration)>) -> Result<(), Stop> {
     if crate::httpd::OVER_TIME.load(std::sync::atomic::Ordering::Relaxed) && crate::httpd::over_time() {
         return Err(Stop::Compute);
     }
@@ -2381,8 +2475,17 @@ fn all_matches(r: &Regex, s: &str, most: usize, f: &str, line: u32, guard: Optio
     }
 }
 
+/// `all_matches` for a pattern with no group, each match kept as its start and end (`spans`;
+/// FEEDBACK109.md, Q-1708; branch feedback107-109).
+fn all_spans(r: &Regex, s: &str, most: usize, f: &str, line: u32, guard: Option<&Way>) -> Result<Result<Vec<Span>, Value>, Ctrl> {
+    match guard {
+        None => stopped(spans(r, s, most), s, f, line),
+        Some(way) => all_guarded(r, way, s, most, f, line),
+    }
+}
+
 #[inline(never)]
-fn all_guarded(r: &Regex, way: &Way, s: &str, most: usize, f: &str, line: u32) -> Result<Result<Vec<Found>, Value>, Ctrl> {
+fn all_guarded<K: Keeps>(r: &Regex, way: &Way, s: &str, most: usize, f: &str, line: u32) -> Result<Result<Vec<K>, Value>, Ctrl> {
     let found = match way {
         Way::Guard(g, caps_ps) => guarded_matches(s, most, g, *caps_ps),
         Way::Windows(longest) => windowed_matches(r, *longest, s, most),
@@ -2392,7 +2495,7 @@ fn all_guarded(r: &Regex, way: &Way, s: &str, most: usize, f: &str, line: u32) -
 
 /// What `all_matches` gives for what the searches found or why they stopped.
 #[inline(always)]
-fn stopped(found: Result<Vec<Found>, Stop>, s: &str, f: &str, line: u32) -> Result<Result<Vec<Found>, Value>, Ctrl> {
+fn stopped<K>(found: Result<Vec<K>, Stop>, s: &str, f: &str, line: u32) -> Result<Result<Vec<K>, Value>, Ctrl> {
     match found {
         Ok(found) => Ok(Ok(found)),
         Err(Stop::GaveUp) => Ok(Err(gave_up(f, s.len()))),
@@ -2461,7 +2564,9 @@ impl<'a> Names<'a> {
 
 /// A match as a map: `{ text, start, end, groups, named }`, with positions
 /// in characters (`chars` counts them up to `at`, from where it got last).
-fn match_value(names: Names, s: &str, m: &Found, chars: &mut (usize, usize)) -> Value {
+fn match_value<K: Keeps>(names: Names, s: &str, m: &K, chars: &mut (usize, usize)) -> Value {
+    let (m_start, m_end) = m.span();
+    let m_groups = m.groups();
     let mut count = |to: usize| {
         if to < chars.0 {
             *chars = (0, 0);
@@ -2470,20 +2575,22 @@ fn match_value(names: Names, s: &str, m: &Found, chars: &mut (usize, usize)) -> 
         chars.0 = to;
         chars.1
     };
-    let start = count(m.start);
-    let end = count(m.end);
+    let start = count(m_start);
+    let end = count(m_end);
     let text = |g: Option<(usize, usize)>| g.map_or(Value::Nil, |(a, b)| Value::str(&s[a..b]));
     let mut named = Map::new();
     names.each(|i, n| {
         if i > 0 {
-            named.insert(n.into(), text(m.groups[i - 1]));
+            named.insert(n.into(), text(m_groups[i - 1]));
         }
     });
-    let mut v = Map::new();
-    v.insert("text".into(), Value::str(&s[m.start..m.end]));
+    // At its size, its five keys: grown from none, it kept room for seven (FEEDBACK109.md, Q-1708;
+    // branch feedback107-109).
+    let mut v = Map::with_capacity(5);
+    v.insert("text".into(), Value::str(&s[m_start..m_end]));
     v.insert("start".into(), Value::Int(start as i64));
     v.insert("end".into(), Value::Int(end as i64));
-    v.insert("groups".into(), Value::list(m.groups.iter().map(|g| text(*g)).collect()));
+    v.insert("groups".into(), Value::list(m_groups.iter().map(|g| text(*g)).collect()));
     v.insert("named".into(), Value::map(named));
     Value::map(v)
 }
@@ -2589,7 +2696,18 @@ fn find_all(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // (FEEDBACK72.md, Q-1013; branch feedback72-81).
     let groups = Names::of(r, guard.as_ref()).groups();
     let most = script_most(room, MATCH_LEAST + 8 * groups, groups);
-    let found = match all_matches(r, &s, most, "re.find_all", line, guard.as_ref())? {
+    // With no group, each match's start and end alone while they are found, 16 bytes where a
+    // `Found` took 40 (FEEDBACK109.md, Q-1708; branch feedback107-109).
+    if groups == 0 {
+        return all_found::<Span>(r, &s, most, guard.as_ref(), line);
+    }
+    all_found::<Found>(r, &s, most, guard.as_ref(), line)
+}
+
+/// `re.find_all`'s list, of the matches kept as `K`: made at its size, once they are all found.
+#[inline(always)]
+fn all_found<K: Keeps>(r: &Regex, s: &str, most: usize, guard: Option<&Way>, line: u32) -> R {
+    let found = match K::all(r, s, most, "re.find_all", line, guard)? {
         Ok(found) => found,
         Err(e) => return Ok(e),
     };
@@ -2600,8 +2718,8 @@ fn find_all(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // security).
     crate::httpd::making(found.len().saturating_mul(ITEM_BYTES)).map_err(|s| s.at(line))?;
     let mut chars = (0, 0);
-    let names = Names::of(r, guard.as_ref());
-    Ok(Value::list(found.iter().map(|m| match_value(names, &s, m, &mut chars)).collect()))
+    let names = Names::of(r, guard);
+    Ok(Value::list(found.iter().map(|m| match_value(names, s, m, &mut chars)).collect()))
 }
 
 /// `re.replace(s, pattern, with, flags)`: every match replaced by `with`,
@@ -2735,12 +2853,25 @@ fn split(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // feedback75).
     let Ok(guard) = guard_for(&mut pat, Key { args: &args, flags_at: 2 }, s.len(), true) else { return Ok(gave_up("re.split", s.len())) };
     let r = &pat.r;
-    let mut out = Vec::new();
-    let mut last = 0;
     // In a script, no more parts than a value it may make holds, 8 bytes each at the least, and
     // the matches' groups held as for `re.find_all` (FEEDBACK72.md, Q-1013; branch feedback72-81).
-    let most = script_most(room, 8, Names::of(r, guard.as_ref()).groups());
-    let found = match all_matches(r, &s, most, "re.split", line, guard.as_ref())? {
+    let groups = Names::of(r, guard.as_ref()).groups();
+    let most = script_most(room, 8, groups);
+    // With no group, each match's start and end alone while they are found (FEEDBACK109.md,
+    // Q-1708; branch feedback107-109). A pattern's groups are still found, as before: where finding
+    // them is too costly, the call gives up as it did.
+    if groups == 0 {
+        return parts::<Span>(r, &s, most, guard.as_ref(), line);
+    }
+    parts::<Found>(r, &s, most, guard.as_ref(), line)
+}
+
+/// `re.split`'s parts, between the matches kept as `K`: the list made at its size, where it grew
+/// from none, twice what it needed at worst and both while it was copied (FEEDBACK109.md, Q-1708;
+/// branch feedback107-109).
+#[inline(always)]
+fn parts<K: Keeps>(r: &Regex, s: &str, most: usize, guard: Option<&Way>, line: u32) -> R {
+    let found = match K::all(r, s, most, "re.split", line, guard)? {
         Ok(found) => found,
         Err(e) => return Ok(e),
     };
@@ -2749,9 +2880,12 @@ fn split(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     }
     // The list of parts, asked about first under `--max-memory` (Q-977).
     crate::httpd::making((found.len() + 1).saturating_mul(ITEM_BYTES)).map_err(|s| s.at(line))?;
-    for m in found {
-        out.push(Value::str(&s[last..m.start]));
-        last = m.end;
+    let mut out = Vec::with_capacity(found.len() + 1);
+    let mut last = 0;
+    for m in &found {
+        let (start, end) = m.span();
+        out.push(Value::str(&s[last..start]));
+        last = end;
     }
     out.push(Value::str(&s[last..]));
     Ok(Value::list(out))

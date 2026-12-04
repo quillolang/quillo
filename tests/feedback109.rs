@@ -329,3 +329,433 @@ print(down(1100))
         assert!(bytes <= most(MOST_TERNARY), "Q-1701: {} bytes a level for `n == 0 ? bottom() : 1 + down(n - 1)`", bytes);
     }
 }
+
+// ---- what this thread allocates (Q-1704, Q-1708) -------------------------------------------
+
+/// The system's allocator, counting what each thread has allocated and not freed, and the most it
+/// has held at once (as tests/feedback75b.rs counts): in-process values are measured by the bytes
+/// they were given, exactly, on every machine and in every build.
+struct Counting;
+
+thread_local! {
+    static NOW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static PEAK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+fn count(d: isize) {
+    let _ = NOW.try_with(|n| {
+        let v = n.get() + d;
+        n.set(v);
+        let _ = PEAK.try_with(|p| {
+            if v > p.get() {
+                p.set(v)
+            }
+        });
+    });
+}
+
+unsafe impl std::alloc::GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        count(l.size() as isize);
+        unsafe { std::alloc::System.alloc(l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        count(l.size() as isize);
+        unsafe { std::alloc::System.alloc_zeroed(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        count(-(l.size() as isize));
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new: usize) -> *mut u8 {
+        // Both blocks are held while one is copied to the other.
+        count(new as isize);
+        let q = unsafe { std::alloc::System.realloc(p, l, new) };
+        count(-(l.size() as isize));
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+/// `f`'s value, the bytes this thread holds for it once made, and the most it held at once while
+/// it was made, both past what it held before.
+fn made<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let start = NOW.with(|n| n.get());
+    PEAK.with(|p| p.set(start));
+    let r = f();
+    let held = (NOW.with(|n| n.get()) - start).max(0) as usize;
+    (r, held, (PEAK.with(|p| p.get()) - start).max(0) as usize)
+}
+
+/// The bytes `v` holds: what is freed when it goes.
+fn held(v: quillo::Value) -> usize {
+    let before = NOW.with(|n| n.get());
+    drop(v);
+    (before - NOW.with(|n| n.get())).max(0) as usize
+}
+
+/// `src` loaded in-process, its functions to call.
+fn loaded(src: &str) -> quillo::Interp {
+    let mut it = quillo::Interp::new(".");
+    it.load_source(src, "case.qwe").unwrap_or_else(|e| panic!("{}\n--- source ---\n{}", e, src));
+    it
+}
+
+/// What `name` gives, called with `args`.
+fn called(it: &mut quillo::Interp, name: &str, args: Vec<quillo::Value>) -> quillo::Value {
+    let f = quillo::value::lookup(&it.globals, name).unwrap();
+    match it.call(&f, args, 0) {
+        Ok(v) | Err(quillo::interp::Ctrl::Return(v)) => v,
+        Err(quillo::interp::Ctrl::Error(e)) => panic!("{}: {}", name, e.msg),
+        Err(quillo::interp::Ctrl::Reply(_)) => panic!("{}: a reply", name),
+    }
+}
+
+/// `quillo run FILE ARGS` in `dir`, ended after a minute at the most: whether it succeeded, its
+/// output and its errors.
+fn script(dir: &std::path::Path, file: &str, args: &[&str]) -> (bool, String, String) {
+    let mut child = Command::new(quillo()).current_dir(dir).arg("run").arg(file).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    support::stop_with_tests(&child);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("{}: still running after a minute", file);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let out = child.wait_with_output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// What a value made past `--max-memory 1MB` ends a script with.
+const STOP_1MB: &str = "this request's value would be bigger than --max-memory allows (1MB)";
+
+// ---- Q-1704: a map is built with no size ----------------------------------------------------
+
+mod q1704_sized_maps {
+    use super::*;
+    use quillo::value::Map;
+    use quillo::Value;
+
+    /// `v` made again with each map at its size, made as a database row is
+    /// (`Map::with_capacity`), each key anew: what `v` should hold. With `grown`, a map of more than
+    /// 8 keys grown from none, as a JSON map of more than 8 entries is.
+    fn at_size(v: &Value, grown: bool) -> Value {
+        match v {
+            Value::Map(m) => {
+                let mut out = if grown && m.len() > 8 { Map::new() } else { Map::with_capacity(m.len()) };
+                for (k, x) in m.iter() {
+                    out.insert(k.as_str().into(), at_size(x, grown));
+                }
+                Value::map(out)
+            }
+            Value::List(l) => Value::list(l.iter().map(|x| at_size(x, grown)).collect()),
+            x => x.clone(),
+        }
+    }
+
+    #[test]
+    fn a_json_map_is_made_at_its_size() {
+        // Each map of up to 8 entries read from JSON holds what the same map made at its size
+        // holds, to the byte: grown as its entries came, `{"a":1,"b":2,"c":3,"d":4}` held room for
+        // 7 and 8 keys room for 14. The edges: no key, one, exactly 8, maps in maps, a list of 4,
+        // unicode and long keys, a key given twice (where it came first, with its last value:
+        // room for the keys it has). Past 8 entries (9, 100, keys given twice), a map is grown as
+        // it was, so that its entries and the map are never held at once (FEEDBACK109.md, Q-1704's
+        // review).
+        let cases: [(&str, &str); 12] = [
+            ("{}", "{}"),
+            (r#"{"a":1}"#, "{ a: 1 }"),
+            (r#"{"a":1,"b":2,"c":3,"d":4}"#, "{ a: 1, b: 2, c: 3, d: 4 }"),
+            (r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8}"#, "{ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 }"),
+            (r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":null}"#, "{ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: null }"),
+            (r#"{"a":{"b":{"c":true,"d":{}}},"e":{"f":1}}"#, "{ a: { b: { c: true, d: {} } }, e: { f: 1 } }"),
+            (r#"{"l":[1,{"x":1,"y":2},3,4]}"#, "{ l: [1, { x: 1, y: 2 }, 3, 4] }"),
+            (r#"{"é":1,"ß":2,"😀":3}"#, r#"{ é: 1, ß: 2, "😀": 3 }"#),
+            (r#"{"a key that is longer than 22 bytes":1,"b":2}"#, "{ \"a key that is longer than 22 bytes\": 1, b: 2 }"),
+            (r#"{"a":1,"b":2,"c":3,"a":4}"#, "{ a: 4, b: 2, c: 3 }"),
+            (r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k3":9,"k9":10}"#, "{ k0: 0, k1: 1, k2: 2, k3: 9, k4: 4, k5: 5, k6: 6, k7: 7, k8: 8, k9: 10 }"),
+            (r#"{"a":1,"a":2,"a":3,"a":4,"a":5,"a":6,"a":7,"a":8,"a":9}"#, "{ a: 9 }"),
+        ];
+        for (text, shown) in cases {
+            let v = Value::parse_json(text).unwrap();
+            assert_eq!(v.repr(), shown, "{}", text);
+            // Nine entries of one key: grown from none, as before.
+            let exact = if text.matches("\"a\":").count() == 9 { Value::map({ let mut m = Map::new(); m.insert("a".into(), Value::Int(9)); m }) } else { at_size(&v, true) };
+            assert_eq!(held(v), held(exact), "Q-1704: bytes held by {} against the same map made at its size", text);
+        }
+        let hundred = format!("{{{}}}", (0..100).map(|i| format!("\"k{}\":{}", i, i)).collect::<Vec<_>>().join(","));
+        let v = Value::parse_json(&hundred).unwrap();
+        let exact = at_size(&v, true);
+        assert_eq!(held(v), held(exact), "Q-1704: 100 keys");
+    }
+
+    /// Bytes a row, over 10,000 rows of `fields` int fields, read from JSON.
+    fn json_row(fields: usize) -> usize {
+        let row = |i: usize| format!("{{{}}}", (0..fields).map(|f| format!("\"f{}\":{}", f, i)).collect::<Vec<_>>().join(","));
+        let text = format!("[{}]", (0..10_000).map(row).collect::<Vec<_>>().join(","));
+        held(Value::parse_json(&text).unwrap()) / 10_000
+    }
+
+    /// Bytes a row, over 10,000 rows of `fields` int fields, each a map literal.
+    fn literal_row(fields: usize) -> usize {
+        let src = format!("fn rows(n) {{\n    return range(0, n) | map((i) => {{ {} }})\n}}\n", (0..fields).map(|f| format!("f{}: i", f)).collect::<Vec<_>>().join(", "));
+        let mut it = loaded(&src);
+        drop(called(&mut it, "rows", vec![Value::Int(10)]));
+        held(called(&mut it, "rows", vec![Value::Int(10_000)])) / 10_000
+    }
+
+    #[test]
+    fn a_row_of_four_fields_takes_less_than_one_of_seven() {
+        // Grown from none, a map of 4 fields kept room for 7: a row of 4 took what a row of 7
+        // takes (HEAD: 1.00 times, read from JSON and as a literal). Made at its size, under 0.85
+        // times (0.71 on arm64 macOS: 484 bytes against 676); and a row of exactly 8 under 1.4
+        // times one of 7 (HEAD: 1.77, room for 14).
+        for (how, row) in [("JSON", json_row as fn(usize) -> usize), ("a literal", literal_row)] {
+            let (four, seven, eight) = (row(4), row(7), row(8));
+            eprintln!("{}: bytes a row of 4, 7 and 8 fields: {} {} {}", how, four, seven, eight);
+            assert!((four as f64) < seven as f64 * 0.85, "Q-1704: read from {}, a row of 4 fields takes {} bytes, one of 7 {}", how, four, seven);
+            assert!((eight as f64) < seven as f64 * 1.4, "Q-1704: read from {}, a row of 8 fields takes {} bytes, one of 7 {}", how, eight, seven);
+        }
+    }
+
+    #[test]
+    fn a_map_literal_is_made_at_its_size() {
+        // As a database row is: no field, one, 4, exactly 8, 9, a unicode key, a long one, maps
+        // in maps; what it shows, as before.
+        let mut it = loaded(
+            "fn none(i) {\n    return {}\n}\nfn one(i) {\n    return { a: i }\n}\nfn four(i) {\n    return { id: i, name: \"x\", total: i * 2, paid: true }\n}\nfn eight(i) {\n    return { a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i }\n}\nfn nine(i) {\n    return { a: i, b: i, c: i, d: i, e: i, f: i, g: i, h: i, j: i }\n}\nfn wide(i) {\n    return { \"é😀\": i, \"a key that is longer than 22 bytes\": i }\n}\nfn nested(i) {\n    return { a: { b: { c: i } }, d: {} }\n}\n",
+        );
+        for (name, shown) in [
+            ("none", "{}"),
+            ("one", "{ a: 3 }"),
+            ("four", "{ id: 3, name: \"x\", total: 6, paid: true }"),
+            ("eight", "{ a: 3, b: 3, c: 3, d: 3, e: 3, f: 3, g: 3, h: 3 }"),
+            ("nine", "{ a: 3, b: 3, c: 3, d: 3, e: 3, f: 3, g: 3, h: 3, j: 3 }"),
+            ("wide", "{ \"é😀\": 3, \"a key that is longer than 22 bytes\": 3 }"),
+            ("nested", "{ a: { b: { c: 3 } }, d: {} }"),
+        ] {
+            drop(called(&mut it, name, vec![Value::Int(3)]));
+            let v = called(&mut it, name, vec![Value::Int(3)]);
+            assert_eq!(v.repr(), shown, "{}", name);
+            let exact = at_size(&v, false);
+            assert_eq!(held(v), held(exact), "Q-1704: bytes held by `{}` against the same map made at its size", name);
+        }
+    }
+
+    /// An object of `n` keys, `{"k0":0,...}`.
+    fn object(n: usize) -> String {
+        format!("{{{}}}", (0..n).map(|i| format!("\"k{}\":{}", i, i)).collect::<Vec<_>>().join(","))
+    }
+
+    #[test]
+    fn a_visitors_json_rows_at_the_memory_limit_are_counted_at_their_size() {
+        // A request's JSON body under --max-memory 1MB, counted with all it makes: 2,000 rows of
+        // 4 fields were a 500 on HEAD (1,498 fit, each counted at room for 7), and are read now
+        // (2,205 fit); 4,000 are still the request's stop. A map of more than 8 entries is grown
+        // and counted as before: 7,168 keys fit and 7,169 do not, and a key given 20,000 times is
+        // one entry (FEEDBACK109.md, Q-1704 and its review).
+        let dir = support::temp_dir("feedback109-q1704-body");
+        std::fs::write(dir.join("main.qwe"), "route POST /n = `${len(request.json ?? [])}`\n").unwrap();
+        let log = dir.join("server.log");
+        let child = Command::new(quillo())
+            .arg("run")
+            .arg(dir.join("main.qwe"))
+            .args(["--port", "0", "--log", "off", "--max-memory", "1MB"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        support::stop_with_tests(&child);
+        let mut s = Served { child, port: 0, dir };
+        s.port = support::port_in_log(&mut s.child, &log, Duration::from_secs(60));
+        let json = [("Content-Type", "application/json")];
+        let rows = |n: usize| format!("[{}]", (0..n).map(|i| format!("{{\"id\":{},\"a\":1,\"b\":2,\"c\":3}}", i)).collect::<Vec<_>>().join(","));
+        let a = support::send(s.port, "POST", "/n", &json, &rows(2_000));
+        assert_eq!((a.status, a.body.as_str()), (200, "2000"), "Q-1704: 2,000 rows of 4 fields under 1MB");
+        assert_eq!(support::send(s.port, "POST", "/n", &json, &rows(4_000)).status, 500);
+        assert_eq!(support::send(s.port, "POST", "/n", &json, &object(7_168)).body, "7168");
+        assert_eq!(support::send(s.port, "POST", "/n", &json, &object(7_169)).status, 500);
+        let twice = format!("{{{}}}", vec!["\"a\":1"; 20_000].join(","));
+        assert_eq!(support::send(s.port, "POST", "/n", &json, &twice).body, "1");
+        assert_eq!(support::send(s.port, "POST", "/n", &json, r#"{"a":1,"b":2,"a":3}"#).body, "2");
+        assert_eq!(support::send(s.port, "POST", "/n", &json, "{}").body, "0");
+    }
+
+    #[test]
+    fn a_compiled_count_loop_grows_a_map_made_at_its_size_as_set_does() {
+        // A map made at its size (7,000 groups) has room in its table for 7,168: a counting loop
+        // that adds a key to it under --max-memory 1MB is asked about that room, compiled or not.
+        // The compiled loop asked about twice the map (1.1 MB) and stopped where `set` did not
+        // (FEEDBACK109.md, Q-1704's review); a key past the table's room still stops both.
+        let d = support::temp_dir("feedback109-q1704-count");
+        std::fs::write(
+            d.join("count.qwe"),
+            "let n = int(args()[0])\nlet m = group_by(range(0, n), (i) => str(i))\nfor k in keys(m) {\n    m = set(m, k, 1)\n}\nfor i in range(0, n + 1) {\n    m = set(m, i, get(m, i, 0) + 1)\n}\nprint(len(m))\n",
+        )
+        .unwrap();
+        for jit in ["1", "0"] {
+            for (n, fits) in [(7_000, true), (7_167, true), (7_168, false)] {
+                let mut child = Command::new(quillo())
+                    .current_dir(&d)
+                    .args(["run", "count.qwe", "--max-memory", "1MB", "--"])
+                    .arg(n.to_string())
+                    .env("QUILLO_JIT", jit)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                support::stop_with_tests(&child);
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while child.try_wait().unwrap().is_none() {
+                    assert!(Instant::now() < deadline, "still running after a minute");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let out = child.wait_with_output().unwrap();
+                let (said, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                if fits {
+                    assert_eq!(said, format!("{}\n", n + 1), "Q-1704: {} groups and one more, QUILLO_JIT={}: {}", n, jit, err);
+                } else {
+                    assert!(!out.status.success() && err.contains(STOP_1MB), "{} groups, QUILLO_JIT={}: {} {}", n, jit, said, err);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+// ---- Q-1708: re.split and re.find_all hold a record of every match --------------------------
+
+mod q1708_matches {
+    use super::*;
+    use quillo::Value;
+
+    /// `words` words of 30 letters, a space between each: the number of each, its digits as
+    /// letters.
+    fn text(words: usize) -> String {
+        (0..words).map(|i| format!("{:0>30}", i).bytes().map(|d| (b'a' + d - b'0') as char).collect::<String>()).collect::<Vec<_>>().join(" ")
+    }
+
+    /// What a match leaves while the list is made, at the most: its start and end (16 bytes) in
+    /// a buffer grown twice at a time, so under twice that. HEAD kept 40 bytes a match (start,
+    /// end and a groups vector) and grew its parts' list from none, copying it as it grew.
+    const MOST_A_MATCH: usize = 2 * std::mem::size_of::<[usize; 2]>();
+
+    #[test]
+    fn re_split_keeps_no_record_of_each_match() {
+        let mut it = loaded("fn parts(t, p) {\n    return re.split(t, p)\n}\n");
+        // The text made before, and kept after: only what the call makes is counted.
+        let (t, p) = (Value::str(text(100_000)), Value::str(" "));
+        drop(called(&mut it, "parts", vec![Value::str("a b"), p.clone()]));
+        let (v, kept, peak) = made(|| called(&mut it, "parts", vec![t.clone(), p.clone()]));
+        let Value::List(l) = &v else { panic!("{}", v.repr()) };
+        assert_eq!(l.len(), 100_000);
+        // The list at its size: what the same parts, each a text of its own, in a list made at
+        // its size, hold.
+        let same = Value::list(l.iter().map(|p| Value::str(p.display())).collect());
+        let over = (peak - kept) / 100_000;
+        eprintln!("re.split: {} bytes a match held while the list was made, {} kept", over, kept / 100_000);
+        assert_eq!(kept, held(same), "Q-1708: the parts' list is made at its size");
+        assert!(over < MOST_A_MATCH, "Q-1708: re.split held {} bytes a match more than its list ({} kept a part)", over, kept / 100_000);
+        drop(v);
+        // What it gives, as before: empty parts at the start and end and between two matches, a
+        // pattern that matches nothing, unicode, a group (not given), an empty pattern.
+        for (s, p, shown) in [
+            (",a,,b,", ",", r#"["", "a", "", "b", ""]"#),
+            ("abc", "x", r#"["abc"]"#),
+            ("", ",", r#"[""]"#),
+            ("", "", r#"["", ""]"#),
+            ("abc", "", r#"["", "a", "b", "c", ""]"#),
+            ("abc", "x*", r#"["", "a", "b", "c", ""]"#),
+            ("héllo wörld 😀 ok", "\\s+", r#"["héllo", "wörld", "😀", "ok"]"#),
+            ("a1b22c333d", "(\\d+)", r#"["a", "b", "c", "d"]"#),
+            ("aXbXc", "X|", r#"["", "a", "", "b", "", "c", ""]"#),
+        ] {
+            assert_eq!(called(&mut it, "parts", vec![Value::str(s), Value::str(p)]).repr(), shown, "re.split({:?}, {:?})", s, p);
+        }
+    }
+
+    #[test]
+    fn re_find_all_keeps_no_record_of_each_match() {
+        let mut it = loaded("fn every(t, p) {\n    return re.find_all(t, p)\n}\n");
+        let (t, p) = (Value::str(text(100_000)), Value::str("[a-z]+"));
+        drop(called(&mut it, "every", vec![Value::str("a b"), p.clone()]));
+        let (v, kept, peak) = made(|| called(&mut it, "every", vec![t.clone(), p.clone()]));
+        let Value::List(l) = &v else { panic!("{}", v.repr()) };
+        assert_eq!(l.len(), 100_000);
+        let over = (peak - kept) / 100_000;
+        eprintln!("re.find_all: {} bytes a match held while the list was made, {} kept", over, kept / 100_000);
+        assert!(over < MOST_A_MATCH, "Q-1708: re.find_all held {} bytes a match more than its list ({} kept a match)", over, kept / 100_000);
+        drop(v);
+        for (s, p, shown) in [
+            ("abc", "x", "[]"),
+            ("", "x", "[]"),
+            ("a1b22", "\\d+", r#"[{ text: "1", start: 1, end: 2, groups: [], named: {} }, { text: "22", start: 3, end: 5, groups: [], named: {} }]"#),
+            ("a1b22", "(\\d)(\\d)?", r#"[{ text: "1", start: 1, end: 2, groups: ["1", null], named: {} }, { text: "22", start: 3, end: 5, groups: ["2", "2"], named: {} }]"#),
+            ("ab", "(?<x>a)|b", r#"[{ text: "a", start: 0, end: 1, groups: ["a"], named: { x: "a" } }, { text: "b", start: 1, end: 2, groups: [null], named: { x: null } }]"#),
+            ("é😀a", "", r#"[{ text: "", start: 0, end: 0, groups: [], named: {} }, { text: "", start: 1, end: 1, groups: [], named: {} }, { text: "", start: 2, end: 2, groups: [], named: {} }, { text: "", start: 3, end: 3, groups: [], named: {} }]"#),
+            ("wörld 😀 ok", "\\S+", r#"[{ text: "wörld", start: 0, end: 5, groups: [], named: {} }, { text: "😀", start: 6, end: 7, groups: [], named: {} }, { text: "ok", start: 8, end: 10, groups: [], named: {} }]"#),
+        ] {
+            assert_eq!(called(&mut it, "every", vec![Value::str(s), Value::str(p)]).repr(), shown, "re.find_all({:?}, {:?})", s, p);
+        }
+    }
+
+    /// Whether the script `src` runs under --max-memory 1MB; else, that it stopped there.
+    fn fits(d: &std::path::Path, name: &str, src: &str) -> bool {
+        std::fs::write(d.join(name), src).unwrap();
+        let (ok, _, err) = script(d, name, &["--max-memory", "1MB"]);
+        assert!(ok || err.contains(STOP_1MB), "{}: {}", name, err);
+        ok
+    }
+
+    #[test]
+    fn at_the_memory_limit_the_list_is_what_is_refused() {
+        // Under --max-memory 1MB, the most items a list may have (found as `range` is refused,
+        // whatever a value takes on this build): `re.split` into that many parts and
+        // `re.find_all` of that many matches run, one more is refused, as the list is. HEAD
+        // refused them at half as many, where its records of the matches grew past the limit
+        // first. Without a limit, a script's most parts are as before.
+        let d = support::temp_dir("feedback109-q1708-limit");
+        let list_fits = |n: usize| fits(&d, &format!("range{}.qwe", n), &format!("print(len(range(0, {}, 1)))\n", n));
+        let (mut lo, mut hi) = (1usize, 1usize << 22);
+        assert!(list_fits(lo) && !list_fits(hi));
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if list_fits(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let most = lo;
+        eprintln!("the most items a list may have under 1MB: {}", most);
+        for (n, want) in [(most, true), (most + 1, false)] {
+            let split = format!("let t = repeat(\"x,\", {} - 1) + \"x\"\nprint(len(re.split(t, \",\")))\n", n);
+            assert_eq!(fits(&d, &format!("split{}.qwe", n), &split), want, "Q-1708: re.split into {} parts under 1MB (a list may have {})", n, most);
+            let all = format!("let t = repeat(\"x,\", {} - 1) + \"x\"\nprint(len(re.find_all(t, \"x\")))\n", n);
+            assert_eq!(fits(&d, &format!("all{}.qwe", n), &all), want, "Q-1708: re.find_all of {} matches under 1MB (a list may have {})", n, most);
+        }
+        // A sandboxed script's `most` (FEEDBACK72.md, Q-1013), as before: 131,072 parts of one
+        // byte's separators are made, one more is the script's error; a pattern with a group too.
+        std::fs::write(
+            d.join("most.qwe"),
+            r#"for n in [131071, 131072] {
+    let t = repeat(",", n)
+    print(run_script("len(re.split(t, \",\"))", { t: t }, { timeout: 60000 }))
+}
+print(run_script("re.split(\"a1b2c\", \"(\\\\d)\")", {}, { timeout: 60000 }))
+"#,
+        )
+        .unwrap();
+        let (ok, out, err) = script(&d, "most.qwe", &[]);
+        assert!(ok, "{}", err);
+        assert_eq!(out, "131072\nerr(\"line 1: the script made a value larger than 1 MB\")\n[\"a\", \"b\", \"c\"]\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+

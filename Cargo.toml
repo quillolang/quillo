@@ -29,6 +29,9 @@ psm = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 tokio-postgres = "0.7"
 indexmap = "2"
+# A JSON map's entries read before the map is made at its size, eight in place (FEEDBACK109.md,
+# Q-1704; branch feedback107-109); already in the tree, through cranelift and others.
+smallvec = "1"
 stacker = "0.1"
 rusqlite = { version = "0.41", features = ["bundled", "column_decltype"] }
 ureq = "2"

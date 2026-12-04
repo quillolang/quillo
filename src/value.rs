@@ -2350,21 +2350,105 @@ impl<'de, const ROOM: bool> serde::de::Visitor<'de> for ParsedVisitor<ROOM> {
             room(MAP_HEAD)?;
         }
         nested(|| {
-            let mut out = Map::new();
+            // Its first eight entries first, in place, and a map of no more made once they are all
+            // read, at its size: grown as they came, a row of 4 fields kept room for 7, 192 bytes
+            // more. A larger map is grown as it was, as its entries come, counted as before
+            // (FEEDBACK109.md, Q-1704 and its review; branch feedback107-109).
+            let mut pairs = Pairs::new();
             while let Some((ParsedKey(k), Parsed::<ROOM>(v))) = map.next_entry()? {
                 one_more()?;
                 if ROOM && k.len() > 22 {
                     room(TEXT_HEAD + k.len())?;
                 }
-                let charged = if ROOM { grown::<A::Error>(out.len(), out.capacity(), MAP_LEAST, ENTRY_BYTES)? } else { 0 };
-                insert_held(&mut out, k, v).map_err(|_| over_in_json())?;
-                if ROOM {
-                    settle::<A::Error>(charged, out.capacity(), ENTRY_BYTES)?;
+                if pairs.len() == PAIRS_IN_PLACE {
+                    let mut out = grown_from::<ROOM, A::Error>(&mut pairs)?;
+                    insert_grown::<ROOM, A::Error>(&mut out, k, v)?;
+                    while let Some((ParsedKey(k), Parsed::<ROOM>(v))) = map.next_entry()? {
+                        one_more()?;
+                        if ROOM && k.len() > 22 {
+                            room(TEXT_HEAD + k.len())?;
+                        }
+                        insert_grown::<ROOM, A::Error>(&mut out, k, v)?;
+                    }
+                    return Ok(Parsed::<ROOM>(Value::map(out)));
                 }
+                pairs.push((k, v));
             }
-            Ok(Parsed::<ROOM>(Value::map(out)))
+            Ok(Parsed::<ROOM>(Value::map(sized_map::<ROOM, A::Error>(&mut pairs)?)))
         })
     }
+}
+
+/// The most entries a JSON map is made at its size from, read first in place (on the stack): a
+/// row's (FEEDBACK109.md, Q-1704; branch feedback107-109).
+const PAIRS_IN_PLACE: usize = 8;
+
+/// A JSON map's first entries as they are read, in place (FEEDBACK109.md, Q-1704; branch
+/// feedback107-109).
+type Pairs = smallvec::SmallVec<[(Key, Value); PAIRS_IN_PLACE]>;
+
+/// A JSON map of more than `PAIRS_IN_PLACE` entries: a map grown from none, as the entries come,
+/// those read first put in it, each growth counted as it was before maps of a row were made at
+/// their size (FEEDBACK109.md, Q-1704's review: made from the entries kept, the two were held at
+/// once, a visitor's map of 13,106 entries took 1.9 MB counted as 1 MB, and keys given many times
+/// took a place each; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn grown_from<const ROOM: bool, E: serde::de::Error>(pairs: &mut Pairs) -> Result<Map, E> {
+    let mut out = Map::new();
+    for (k, v) in pairs.drain(..) {
+        insert_grown::<ROOM, E>(&mut out, k, v)?;
+    }
+    Ok(out)
+}
+
+/// `k` and `v` put in `out`, where `--max-memory` lets it grow to take them: the room it grows to
+/// asked about first, as one value and, for a visitor's JSON, counted with the rest.
+#[inline(always)]
+fn insert_grown<const ROOM: bool, E: serde::de::Error>(out: &mut Map, k: Key, v: Value) -> Result<(), E> {
+    let charged = if ROOM { grown::<E>(out.len(), out.capacity(), MAP_LEAST, ENTRY_BYTES)? } else { 0 };
+    insert_held(out, k, v).map_err(|_| over_in_json())?;
+    if ROOM {
+        settle::<E>(charged, out.capacity(), ENTRY_BYTES)?;
+    }
+    Ok(())
+}
+
+/// The map of `pairs` (eight at most), in their order, a key given twice where it came first with
+/// the value it came with last, made at its size: as one value, its room asked about under
+/// `--max-memory` before it is made, and for a visitor's JSON counted with the rest
+/// (FEEDBACK109.md, Q-1704; branch feedback107-109).
+#[inline(always)]
+fn sized_map<const ROOM: bool, E: serde::de::Error>(pairs: &mut Pairs) -> Result<Map, E> {
+    let n = pairs.len();
+    if ROOM {
+        room(n.saturating_mul(ENTRY_BYTES))?;
+    }
+    map_of(n).map_err(|_| over_in_json())?;
+    let mut out = Map::with_capacity(n);
+    for (k, v) in pairs.drain(..) {
+        out.insert(k, v);
+    }
+    if out.len() < n {
+        return Ok(without_room_for_twice::<ROOM>(out, n));
+    }
+    Ok(out)
+}
+
+/// A map read with a key given twice, made again at the size of the keys it has: its room for
+/// each key given twice given back, as a map grown from none had none for it (FEEDBACK109.md,
+/// Q-1704; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn without_room_for_twice<const ROOM: bool>(out: Map, n: usize) -> Map {
+    let mut exact = Map::with_capacity(out.len());
+    for (k, v) in out.into_inner() {
+        exact.insert(k, v);
+    }
+    if ROOM {
+        JSON.with(|j| j.room.set(j.room.get().saturating_add(n.saturating_sub(exact.capacity()) * ENTRY_BYTES)));
+    }
+    exact
 }
 
 fn fmt_float(f: f64) -> String {
@@ -5173,7 +5257,22 @@ pub fn map_may_grow(m: &Arc<Map>, k: &str) -> bool {
 #[cold]
 #[inline(never)]
 fn map_grows(m: &Map, k: &str) -> bool {
-    m.contains_key(k) || crate::httpd::making(m.capacity().saturating_mul(2 * ENTRY_BYTES)).is_ok()
+    m.contains_key(k) || crate::httpd::making(grows_to(m.capacity()).saturating_mul(ENTRY_BYTES)).is_ok()
+}
+
+/// The room a full map with room for `cap` grows to: twice it, where its table is full too (a map
+/// grown entry by entry); else, a map made at its size (a row, JSON, a literal), its entries' room
+/// grows to its table's, which has room left: 7,167 entries read from JSON have a table for 7,168,
+/// and one more was refused as if it took 14,334 (FEEDBACK109.md, Q-1704; branch feedback107-109).
+fn grows_to(cap: usize) -> usize {
+    // A table's room for `cap` entries, as hashbrown makes it: 4 or 8 places below 8, else the
+    // power of two past 8/7 of them, of which 7/8 are used.
+    let table = match cap {
+        0..=3 => 3,
+        4..=7 => 7,
+        _ => (cap.saturating_mul(8) / 7).next_power_of_two() / 8 * 7,
+    };
+    if table > cap { table } else { cap.saturating_mul(2) }
 }
 
 /// Whether a list may hold `n` items, as `--max-memory` lets one value be: what a builtin that

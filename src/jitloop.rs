@@ -1003,11 +1003,11 @@ unsafe extern "C" fn map_count(map: *mut Value, key: i64, op: u64, st: u64, sb: 
         None => value_of(of_tag(st), sb),
     };
     // A new key in a map with no room left grows it: asked about first under `--max-memory`
-    // once that is large (FEEDBACK71.md, Q-977; branch security).
-    if at.is_none() && m.len() == m.capacity() {
-        if let Err(stop) = crate::httpd::making(m.capacity().saturating_mul(2 * value::ENTRY_BYTES)) {
-            return failed(cx, stop.at(line as u32));
-        }
+    // once that is large (FEEDBACK71.md, Q-977; branch security), by the room it grows to as the
+    // interpreter's `set` asks, a map made at its size to its table's room (FEEDBACK109.md,
+    // Q-1704's review; branch feedback107-109).
+    if at.is_none() && m.len() == m.capacity() && !value::map_may_grow_to(m, k) {
+        return failed(cx, crate::httpd::OverMemory.at(line as u32));
     }
     // Two ints as the interpreter's `eval` takes them first (`int_op`, `binop` where it has no
     // answer, an overflow's included): 75 instructions of `binop` a round fewer, which more than

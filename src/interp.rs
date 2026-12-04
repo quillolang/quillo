@@ -6104,7 +6104,9 @@ impl Interp {
 
     #[inline(never)]
     fn eval_map(&mut self, entries: &[(String, Expr)], env: &Env) -> Result<Value, Ctrl> {
-        let mut m = Map::new();
+        // At its size: grown from none, a row of 4 fields kept room for 7, 192 bytes more
+        // (FEEDBACK109.md, Q-1704; branch feedback107-109).
+        let mut m = Map::with_capacity(entries.len());
         for (k, x) in entries {
             let v = self.eval(x, env)?;
             m.insert(k.into(), v);
