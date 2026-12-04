@@ -38,3 +38,13 @@ unsafe impl GlobalAlloc for Mi {
         libmimalloc_sys::mi_realloc_aligned(p as *mut c_void, size, l.align()) as *mut u8
     }
 }
+
+/// Gives the memory this thread has freed back to the system now, and the pages of threads that
+/// have ended: for a thread that has gone quiet, called past mimalloc's purge delay (10 ms), as it
+/// gives a thread's free pages back only at that thread's next call into it after the delay, which
+/// a quiet thread does not make (FEEDBACK109.md, Q-1702; branch feedback107-109). Forced: mimalloc
+/// otherwise gives back only pages freed before the delay, at another free in their segment.
+pub fn give_back() {
+    // SAFETY: collects the calling thread's own heap; safe at any time.
+    unsafe { libmimalloc_sys::mi_collect(true) }
+}

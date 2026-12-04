@@ -60,6 +60,47 @@ pub fn limit_of(stack: &DefaultStack) -> usize {
     stack.limit().get() + MARGIN
 }
 
+/// What `mincore` says of a page in use: in memory, and on macOS compressed or paged out too
+/// (MINCORE_PAGED_OUT, 0x20, which libc does not name), which the process's footprint still
+/// counts: in memory alone missed most of a burst's stacks, compressed as it ended. Not any bit:
+/// macOS marks every anonymous page (MINCORE_ANONYMOUS, 0x80), touched or not, and every spare
+/// stack was taken as deep, shallow ones too (FEEDBACK109.md, Q-1700, found in review; branch
+/// feedback107-109).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const USED: u8 = libc::MINCORE_INCORE as u8 | 0x20;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios"))))]
+const USED: u8 = 1;
+
+/// Whether `stack` was used more than `depth` bytes deep: whether a page of the `depth` bytes
+/// below that is in memory (one `mincore`, which a stack that went deeper cannot have skipped, as
+/// frames lie end to end). For a stack kept for reuse, whose pages stay in memory, and the
+/// process's, once touched: a server kept every page a deep request dirtied in each of its spare
+/// stacks, 2,883 MB after a burst of 256 requests 3,000 calls deep that wait (FEEDBACK109.md,
+/// Q-1700; branch feedback107-109). Not known (Windows): false.
+pub fn used_deeper(stack: &DefaultStack, depth: usize) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf reads a constant.
+        let page = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize).max(1);
+        let top = stack.base().get();
+        let (low, high) = (top.saturating_sub(2 * depth) & !(page - 1), top.saturating_sub(depth) & !(page - 1));
+        if high <= low || low <= stack.limit().get() {
+            return false;
+        }
+        let mut seen = [0u8; 256];
+        let pages = ((high - low) / page).min(seen.len());
+        // SAFETY: `low..low + pages * page` is in the stack's mapping, and `seen` holds a byte
+        // for each of its pages.
+        let r = unsafe { libc::mincore(low as *mut libc::c_void, pages * page, seen.as_mut_ptr() as *mut _) };
+        r == 0 && seen[..pages].iter().any(|&b| b & USED != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (stack, depth);
+        false
+    }
+}
+
 /// Runs `f`, on a new piece of stack of `size` bytes if fewer than
 /// `red_zone` are left on this one.
 pub fn maybe_grow<R>(red_zone: usize, size: usize, f: impl FnOnce() -> R) -> R {
@@ -71,7 +112,12 @@ pub fn maybe_grow<R>(red_zone: usize, size: usize, f: impl FnOnce() -> R) -> R {
     grow(size, f)
 }
 
+/// Out of `maybe_grow`, which every Quillo call goes through: written into it, its locals made
+/// the frame of each call larger, though few calls grow the stack (FEEDBACK109.md, Q-1701; branch
+/// feedback107-109).
 #[cfg(not(windows))]
+#[cold]
+#[inline(never)]
 fn grow<R>(size: usize, f: impl FnOnce() -> R) -> R {
     let stack = DefaultStack::new(size + MARGIN).expect("cannot allocate a stack");
     let low = limit_of(&stack);

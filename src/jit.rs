@@ -527,6 +527,14 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("QUILLO_JIT").map_or(true, |v| v != "0"))
 }
 
+/// Whether `def` is one machine code is never made for (`NEVER`), as most functions are: asked
+/// before `call`, whose frame and answer an interpreted call then does without (FEEDBACK109.md,
+/// Q-1701; branch feedback107-109).
+#[inline(always)]
+pub fn never(def: &FnDef) -> bool {
+    def.hot.load(Relaxed) == NEVER
+}
+
 pub fn call<A: Arg>(c: &Closure, args: &[A], depth: usize) -> Ran {
     // Before anything else, for every function, those never compiled too (`FLOORS`); and
     // whether machine code is made at all.

@@ -72,10 +72,10 @@ jobs:
           QUILLO_REQUIRE_MCP_SDK: "1"
           QUILLO_REQUIRE_TOOLS: "1"
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      - name: Release-mode strict checks (Q-1552)
+      - name: Release-mode strict checks (Q-1552, Q-1701)
         run: |
           QUILLO_TEST_BIN="$PWD/target/release/quillo" \
-            cargo test --release --test feedback52_jit --test feedback75c --test cover089_re
+            cargo test --release --test feedback52_jit --test feedback75c --test cover089_re --test feedback109
         env:
           QUILLO_REQUIRE_TOOLS: "1"
       - name: Check the sample app and the test programs

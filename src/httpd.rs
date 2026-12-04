@@ -67,6 +67,11 @@ const LINGER: Duration = Duration::from_secs(2);
 const STACK: usize = 16 << 20;
 /// Stacks kept for reuse.
 const SPARE_STACKS: usize = 256;
+/// A spare stack used deeper than this is given back to the system, at the next sweep: what a
+/// request touches stays in memory while the stack is kept, and a burst of deep requests that wait
+/// left 2,883 MB in the pool, 2,730 still after more traffic (FEEDBACK109.md, Q-1700; branch
+/// feedback107-109). A shallow request touches some 33 KB of it, kept to be used again.
+const DEEP_STACK: usize = 128 << 10;
 
 /// Set to stop the server gracefully: no new connections, requests being
 /// answered are finished (for up to `--drain`, when it is given), then the loops end.
@@ -862,6 +867,8 @@ enum Owner {
 /// A child's stack: smaller than a request's (it grows when needed).
 const CHILD_STACK: usize = 512 << 10;
 const SPARE_CHILD_STACKS: usize = 1024;
+/// `DEEP_STACK` for a child's stack: more of them are kept (Q-1700).
+const DEEP_CHILD_STACK: usize = 64 << 10;
 
 /// What a request's coroutine gives back when it ends.
 struct Done {
@@ -1269,6 +1276,11 @@ impl Pool {
         // between is either seen here or wakes it.
         q.idle += 1;
         self.spinning.fetch_sub(1, SeqCst);
+        // After a job, the heap is given back once the thread has waited a second for the next,
+        // and once more a second on, as the event loop gives back its own (`Loop::give_back_heap`;
+        // FEEDBACK109.md, Q-1702; branch feedback107-109): the rows a thread read stayed its
+        // memory for good.
+        let mut due = if fresh { 0 } else { 2 };
         loop {
             if self.may_take(&q) {
                 let (id, job, tx) = q.jobs.pop_front().expect("a job");
@@ -1285,7 +1297,22 @@ impl Pool {
                 self.wake(w);
                 return None;
             }
-            q = self.ready.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+            if due == 0 {
+                q = self.ready.wait(q).unwrap_or_else(std::sync::PoisonError::into_inner);
+            } else {
+                let (g, waited) = self.ready.wait_timeout(q, Duration::from_secs(1)).unwrap_or_else(std::sync::PoisonError::into_inner);
+                q = g;
+                // Not counted idle meanwhile: a job submitted then starts a thread, or waits for
+                // this one, which looks again before it sleeps; none waits on a wake gone nowhere.
+                if waited.timed_out() && !self.may_take(&q) {
+                    due -= 1;
+                    q.idle -= 1;
+                    drop(q);
+                    crate::alloc::give_back();
+                    q = lock(&self.queue);
+                    q.idle += 1;
+                }
+            }
             // Up: no longer coming. A wake no one asked for counts one down too, which only
             // wakes another sooner.
             q.woken = q.woken.saturating_sub(1);
@@ -1490,6 +1517,10 @@ fn run_loop(
         workers: Vec::new(),
         stacks: Vec::new(),
         child_stacks: Vec::new(),
+        checked: 0,
+        checked_children: 0,
+        collected: 0,
+        collect_again: false,
         runnable: Vec::new(),
         pool,
         now: Instant::now(),
@@ -1528,6 +1559,15 @@ struct Loop {
     workers: Vec<Box<Worker>>,
     stacks: Vec<DefaultStack>,
     child_stacks: Vec<DefaultStack>,
+    /// How many of the first `stacks` and `child_stacks` the last sweep found shallow, untouched
+    /// since: the others are looked at by the next (`give_back_stacks`; FEEDBACK109.md, Q-1700;
+    /// branch feedback107-109).
+    checked: usize,
+    checked_children: usize,
+    /// `requests` as the heap was last given back (`give_back_heap`; FEEDBACK109.md, Q-1702;
+    /// branch feedback107-109), and whether once more is due.
+    collected: usize,
+    collect_again: bool,
     /// Tasks whose children have all ended, to resume.
     runnable: Vec<usize>,
     pool: Arc<Pool>,
@@ -1587,6 +1627,11 @@ impl Loop {
                 gil.release();
                 let wait = if draining.is_some() { Duration::from_millis(20) } else { Duration::from_secs(1) };
                 let r = self.poll.poll(&mut events, Some(wait));
+                // A second with nothing to do: past mimalloc's purge delay, the memory freed since
+                // the last time goes back to the system (`give_back_heap`).
+                if r.is_ok() && events.is_empty() && draining.is_none() {
+                    self.give_back_heap();
+                }
                 gil.acquire();
                 r
             } else {
@@ -1687,6 +1732,42 @@ impl Loop {
         }
     }
 
+    /// The spare stacks used deeper than `DEEP_STACK` since the last sweep, given back to the
+    /// system whole: a deep request's pages stayed in memory as long as its stack was kept, for
+    /// good (FEEDBACK109.md, Q-1700; branch feedback107-109). Looked at here, once a second, by
+    /// what is in memory (`stack::used_deeper`), not as each request ends, which would cost every
+    /// request a system call; and whatever went deep, machine code too. A new stack is made when
+    /// one is needed.
+    fn give_back_stacks(&mut self) {
+        fn shallow(stacks: &mut Vec<DefaultStack>, checked: &mut usize, deep: usize) {
+            let (mut i, from) = (0, *checked);
+            stacks.retain(|s| {
+                i += 1;
+                i <= from || !crate::stack::used_deeper(s, deep)
+            });
+            *checked = stacks.len();
+        }
+        shallow(&mut self.stacks, &mut self.checked, DEEP_STACK);
+        shallow(&mut self.child_stacks, &mut self.checked_children, DEEP_CHILD_STACK);
+    }
+
+    /// The memory this loop's thread has freed, given back to the system, when the loop has had a
+    /// second with nothing to do after answering requests: mimalloc gives a thread's free pages
+    /// back only after its purge delay, at that thread's next call into it, and an idle loop
+    /// makes none, so a server kept its busiest moment's memory, 37 MB where 6 MB was in use
+    /// (FEEDBACK109.md, Q-1702; branch feedback107-109). Not as the loop goes idle: before the
+    /// delay nothing was given back, and each request at one connection paid for it. Twice, a
+    /// second apart: what the first frees waits out the delay too.
+    fn give_back_heap(&mut self) {
+        if self.requests != self.collected {
+            self.collected = self.requests;
+            self.collect_again = true;
+        } else if !std::mem::take(&mut self.collect_again) {
+            return;
+        }
+        crate::alloc::give_back();
+    }
+
     /// Nothing being answered or written any more.
     fn quiet(&self) -> bool {
         self.tasks.iter().all(Option::is_none)
@@ -1762,6 +1843,7 @@ impl Loop {
     /// Closes connections idle too long, too slow to send a request, or
     /// not reading their answers.
     fn sweep(&mut self) {
+        self.give_back_stacks();
         // Handles on a version of the program loaded over: let go, with its
         // database connections (requests still running on it keep theirs).
         let app = self.app.clone();
@@ -2008,7 +2090,10 @@ impl Loop {
         let app = self.app.clone();
         let mut worker = self.workers.pop().unwrap_or_else(|| Box::new(Worker::new(&app)));
         let stack = match self.stacks.pop() {
-            Some(s) => s,
+            Some(s) => {
+                self.checked = self.checked.min(self.stacks.len());
+                s
+            }
             None => match DefaultStack::new(STACK) {
                 Ok(s) => s,
                 Err(e) => {
@@ -2040,7 +2125,10 @@ impl Loop {
     /// Starts `f` as a child of task `parent`.
     fn start_child(&mut self, parent: usize, f: Box<dyn FnOnce()>) {
         let stack = match self.child_stacks.pop() {
-            Some(s) => s,
+            Some(s) => {
+                self.checked_children = self.checked_children.min(self.child_stacks.len());
+                s
+            }
             None => match DefaultStack::new(CHILD_STACK) {
                 Ok(s) => s,
                 Err(e) => {

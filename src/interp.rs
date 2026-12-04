@@ -5062,28 +5062,8 @@ impl Interp {
                 define(env, *n, v);
                 Ok(Value::Nil)
             }
-            Stmt::Let(p, e, line) => {
-                let v = self.eval(e, env)?;
-                let mut binds = Vec::new();
-                if self.match_pat(p, &v, Mode::Strict, env, &mut binds)?.is_none() {
-                    return fail(*line, pattern_failed("let", p, &v, None));
-                }
-                for (n, v) in binds {
-                    define(env, &n, v);
-                }
-                Ok(Value::Nil)
-            }
-            // The server has none of the page's objects: a map's fields are
-            // made with `set` or `{ ...m, name: v }`, never changed in place.
-            Stmt::SetField(o, name, _, e, line) => {
-                let o = self.eval(o, env)?;
-                self.eval(e, env)?;
-                let why = match o {
-                    Value::Map(_) => format!("a map's fields are not set in place: write `m = set(m, \"{}\", …)`", said_name(name)),
-                    _ => format!("{} has no field `{}` to set: only the page's objects (an element, an event) do, in a component", o.type_name(), said_name(name)),
-                };
-                fail(*line, why)
-            }
+            Stmt::Let(p, e, line) => self.let_pattern(p, e, env, *line),
+            Stmt::SetField(o, name, _, e, line) => self.set_field(o, name, e, env, *line),
             // `i += 1` on a local number, a loop's commonest statement, here and at once.
             Stmt::Assign(name, op @ (AssignOp::Add | AssignOp::Sub), e, line) if !self.writes_noted() => {
                 let rhs = self.eval(e, env)?;
@@ -5104,6 +5084,37 @@ impl Interp {
             // (`run_decl`).
             _ => self.run_decl(s, env),
         }
+    }
+
+    /// `let` of a pattern. Out of `run_stmt`, whose frame every statement takes, and each level of
+    /// a Quillo call: its list of bindings and its message made it larger (FEEDBACK109.md, Q-1701;
+    /// branch feedback107-109).
+    #[inline(never)]
+    fn let_pattern(&mut self, p: &Pattern, e: &Expr, env: &Env, line: u32) -> Result<Value, Ctrl> {
+        let v = self.eval(e, env)?;
+        let mut binds = Vec::new();
+        if self.match_pat(p, &v, Mode::Strict, env, &mut binds)?.is_none() {
+            return fail(line, pattern_failed("let", p, &v, None));
+        }
+        for (n, v) in binds {
+            define(env, &n, v);
+        }
+        Ok(Value::Nil)
+    }
+
+    /// `m.name = v`: the server has none of the page's objects: a map's fields are made with `set`
+    /// or `{ ...m, name: v }`, never changed in place. Out of `run_stmt`, as `let_pattern` is
+    /// (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    fn set_field(&mut self, o: &Expr, name: &str, e: &Expr, env: &Env, line: u32) -> Result<Value, Ctrl> {
+        let o = self.eval(o, env)?;
+        self.eval(e, env)?;
+        let why = match o {
+            Value::Map(_) => format!("a map's fields are not set in place: write `m = set(m, \"{}\", …)`", said_name(name)),
+            _ => format!("{} has no field `{}` to set: only the page's objects (an element, an event) do, in a component", o.type_name(), said_name(name)),
+        };
+        fail(line, why)
     }
 
     /// `run_stmt` for a declaration: a function, route, `use`, type, service, mount or state.
@@ -5653,17 +5664,8 @@ impl Interp {
                 // (`world.len`), which reads all of it.
                 if let Expr::Ident(var, _) = &**obj {
                     if self.reads.is_some() || !self.tracks.is_empty() {
-                        if let Some((Value::Map(m), true)) = lookup_global(env, var) {
-                            if m.contains_key(name.as_str()) && !is_module_map(&m) {
-                                {
-                                    let mut f = self.shared.field_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    if !f.contains(var.as_str()) {
-                                        f.insert(var.to_string());
-                                    }
-                                }
-                                self.watch(format!("var:{}.{}", var, name));
-                                return self.get_field(Value::Map(m), name, env, *line);
-                            }
+                        if let Some(r) = self.global_field_read(var, name, env, *line) {
+                            return r;
                         }
                     }
                     // Under a quillo.confirmed, a module's member alone is held (`field_of_name`).
@@ -5706,6 +5708,25 @@ impl Interp {
             Expr::Reply(status, body, line) => self.eval_reply(status, body.as_deref(), env, *line),
             Expr::Html(el, _) => self.eval_html(el, env),
         }
+    }
+
+    /// `var.name` of a global map, read by a live loader or a cached view: what it follows is that
+    /// field. Out of `eval`, whose frame every expression takes (FEEDBACK109.md, Q-1701; branch
+    /// feedback107-109). None where `var` is no such map, or lacks `name`.
+    #[inline(never)]
+    fn global_field_read(&mut self, var: &Sym, name: &str, env: &Env, line: u32) -> Option<Result<Value, Ctrl>> {
+        let Some((Value::Map(m), true)) = lookup_global(env, var) else { return None };
+        if !m.contains_key(name) || is_module_map(&m) {
+            return None;
+        }
+        {
+            let mut f = self.shared.field_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !f.contains(var.as_str()) {
+                f.insert(var.to_string());
+            }
+        }
+        self.watch(format!("var:{}.{}", var, name));
+        Some(self.get_field(Value::Map(m), name, env, line))
     }
 
     /// `while`.
@@ -7222,16 +7243,9 @@ impl Interp {
     ) -> Result<Value, Ctrl> {
         let discard = std::mem::take(&mut self.exec_discard);
         if let (Expr::Ident(n, _), [arg], None) = (callee, args, &pre) {
-            if n == "str" && self.can_fast_call() {
-                if let Some(f @ Value::Builtin("str", _)) = lookup(env, *n) {
-                    let v = self.eval(arg, env)?;
-                    if let Value::Int(x) = v {
-                        if let Some(s) = crate::builtins::small_int_str(x) {
-                            return Ok(s);
-                        }
-                        return Ok(Value::str(x.to_string()));
-                    }
-                    return self.call(&f, vec![v], line);
+            if n == "str" {
+                if let Some(v) = self.str_fast(*n, arg, env, line)? {
+                    return Ok(v);
                 }
             }
         }
@@ -7239,42 +7253,8 @@ impl Interp {
         // `Vec<Value>` allocation and `remove(0)`.
         if let (Expr::Field(obj, name, _), None) = (callee, &pre) {
             if name == "exec" && (1..=5).contains(&args.len()) && !crate::confirm::held() && self.can_fast_call() {
-                // Ultra-fast check for unshadowed `db.exec(...)`: borrow `db` map from `env`
-                // directly when it matches the default `db` module map, skipping clones/lookups.
-                let direct_db = if let Expr::Ident(m, _) = &**obj {
-                    if m == "db" {
-                        crate::value::with_var(env, *m, |v| matches!(v, Value::Map(map) if Arc::as_ptr(map) as usize == self.db_default_ptr)) == Some(true)
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if direct_db {
-                    let mut stack = [Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil];
-                    for (i, a) in args.iter().enumerate() {
-                        let v = self.eval(a, env)?;
-                        if matches!(v, Value::Err(..) | Value::Css(_)) {
-                            let mut argv = Vec::with_capacity(args.len());
-                            for slot in &mut stack[..i] {
-                                argv.push(std::mem::replace(slot, Value::Nil));
-                            }
-                            argv.push(v);
-                            for rem in &args[i + 1..] {
-                                argv.push(self.eval(rem, env)?);
-                            }
-                            let f = Value::Builtin("db.exec", crate::db::exec_fn());
-                            self.exec_discard = discard;
-                            let r = self.call(&f, argv, line);
-                            self.exec_discard = false;
-                            return r;
-                        }
-                        stack[i] = v;
-                    }
-                    return match crate::db::exec_fast(self, &stack[..args.len()], line, discard) {
-                        Ok(Value::Err(e, own, Place::NONE)) => Ok(Value::Err(e, own, Place::new(self.cur_file.as_ref(), line))),
-                        r => r,
-                    };
+                if let Some(v) = self.exec_direct(obj, args, env, line, discard)? {
+                    return Ok(v);
                 }
             }
         }
@@ -7286,12 +7266,8 @@ impl Interp {
         // `(a / b).floor()`, as `floor(a / b)` (Q-788).
         if let (Expr::Field(obj, name, _), [], None) = (callee, args, &pre) {
             if let Expr::Binary(BinOp::Div, a, b, at) = &**obj {
-                // What a number's method is: the function of that name.
-                if let Some(f @ Value::Builtin(n, _)) = lookup(env, name).filter(|f| matches!(f, Value::Builtin(n, _) if ROUNDERS.contains(n))) {
-                    return match self.div_of(a, b, Some(n), env, *at)? {
-                        Ok(exact) => Ok(exact),
-                        Err(v) => self.call(&f, vec![v], line),
-                    };
+                if let Some(v) = self.div_method(a, b, *at, name, env, line)? {
+                    return Ok(v);
                 }
             }
         }
@@ -7365,12 +7341,8 @@ impl Interp {
         // `raw(t(key, vars))`: the translation's markup, but the values put
         // in it are text, escaped (see `i18n::t_html`).
         if let (Value::Builtin("raw", _), None, [Expr::Call(inner, targs, l)]) = (&f, &pre, args) {
-            if matches!(&**inner, Expr::Ident(n, _) if n == "t") && matches!(self.eval(inner, env)?, Value::Builtin("t", _)) {
-                let mut tv = Vec::with_capacity(targs.len());
-                for a in targs {
-                    tv.push(self.eval(a, env)?);
-                }
-                return crate::i18n::t_html(self, tv, *l);
+            if let Some(v) = self.raw_t(inner, targs, *l, env)? {
+                return Ok(v);
             }
         }
         // `floor(a / b)` of two ints, `ceil` and `round` of it too, and math's: worked out in ints,
@@ -7383,61 +7355,12 @@ impl Interp {
         // `math.round(3.5)` refuse it (FEEDBACK55.md, Q-788; branch feedback55).
         if let (None, [Expr::Binary(BinOp::Div, a, b, at)], Value::Builtin(name, _), true) = (&pre, args, &f, argv.is_empty()) {
             if ROUNDERS.contains(name) {
-                return match self.div_of(a, b, Some(name), env, *at)? {
-                    Ok(exact) => Ok(exact),
-                    Err(v) => self.call(&f, vec![v], line),
-                };
+                return self.rounded(&f, name, a, b, *at, env, line);
             }
         }
         let mut pre_val = pre;
         if let Value::Builtin(fn_name @ ("js" | "js_new"), _) = &f {
-            if !(pre_val.is_some() && args.is_empty()) {
-                match args.first() {
-                    Some(Expr::Lit(Lit::Str(_))) => {
-                        let s = self.eval(&args[0], env)?;
-                        argv.push(s);
-                        if let Some(p) = pre_val.take() {
-                            argv.push(p);
-                        }
-                        for a in args.iter().skip(1) {
-                            argv.push(self.eval(a, env)?);
-                        }
-                    }
-                    Some(arg0) if crate::check::dotted_js_name(arg0).is_some() => {
-                        let (root, path) = crate::check::dotted_js_name(arg0).unwrap();
-                        let allowed = !self.declared_services.iter().any(|s| s == root)
-                            && match lookup(env, root) {
-                                None => true,
-                                Some(Value::Builtin("__jslib", _)) => true,
-                                Some(Value::Builtin(b, _)) => crate::check::BROWSER_GLOBALS.contains(&b),
-                                Some(_) => false,
-                            };
-                        if !allowed {
-                            return fail(line, format!("`{}` needs the name of what it calls written out: `{}` here is a Quillo name, not the page's; write `{}(\"{}\", ...)`", fn_name, root, fn_name, path));
-                        }
-                        if let Some(why) = crate::client::js_path_problem(fn_name, &path) {
-                            return fail(line, why);
-                        }
-                        argv.push(Value::str(path));
-                        if let Some(p) = pre_val.take() {
-                            argv.push(p);
-                        }
-                        for a in args.iter().skip(1) {
-                            argv.push(self.eval(a, env)?);
-                        }
-                    }
-                    _ => {
-                        if let Some(p) = pre_val.take() {
-                            argv.push(p);
-                        }
-                        for a in args {
-                            argv.push(self.eval(a, env)?);
-                        }
-                    }
-                }
-            } else if let Some(p) = pre_val.take() {
-                argv.push(p);
-            }
+            self.js_args(fn_name, args, pre_val.take(), env, line, &mut argv)?;
         } else {
             if let Some(p) = pre_val {
                 argv.push(p);
@@ -7476,6 +7399,165 @@ impl Interp {
         let r = self.call(&f, argv, line);
         self.exec_discard = false;
         r
+    }
+
+    /// `str(x)` of the builtin: an int's text without a list of arguments made; None where `str`
+    /// is another's or the call is looked at (`can_fast_call`). Out of `eval_call`, as
+    /// `exec_direct` is (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[inline(never)]
+    fn str_fast(&mut self, n: Sym, arg: &Expr, env: &Env, line: u32) -> Result<Option<Value>, Ctrl> {
+        if !self.can_fast_call() {
+            return Ok(None);
+        }
+        let Some(f @ Value::Builtin("str", _)) = lookup(env, n) else { return Ok(None) };
+        let v = self.eval(arg, env)?;
+        if let Value::Int(x) = v {
+            if let Some(s) = crate::builtins::small_int_str(x) {
+                return Ok(Some(s));
+            }
+            return Ok(Some(Value::str(x.to_string())));
+        }
+        self.call(&f, vec![v], line).map(Some)
+    }
+
+    /// `(a / b).floor()`, as `floor(a / b)` (Q-788): None where `name` is no rounder's. Out of
+    /// `eval_call`, as `exec_direct` is (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[inline(never)]
+    #[allow(clippy::ptr_arg)]
+    fn div_method(&mut self, a: &Expr, b: &Expr, at: u32, name: &String, env: &Env, line: u32) -> Result<Option<Value>, Ctrl> {
+        // What a number's method is: the function of that name.
+        let Some(f @ Value::Builtin(n, _)) = lookup(env, name).filter(|f| matches!(f, Value::Builtin(n, _) if ROUNDERS.contains(n))) else { return Ok(None) };
+        match self.div_of(a, b, Some(n), env, at)? {
+            Ok(exact) => Ok(Some(exact)),
+            Err(v) => self.call(&f, vec![v], line).map(Some),
+        }
+    }
+
+    /// `floor(a / b)` and its kind, the builtin `f` named `name` (Q-788). Out of `eval_call`, as
+    /// `exec_direct` is (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn rounded(&mut self, f: &Value, name: &str, a: &Expr, b: &Expr, at: u32, env: &Env, line: u32) -> Result<Value, Ctrl> {
+        match self.div_of(a, b, Some(name), env, at)? {
+            Ok(exact) => Ok(exact),
+            Err(v) => self.call(f, vec![v], line),
+        }
+    }
+
+    /// `raw(t(key, vars))`: the translation's markup, the values put in it text, escaped (see
+    /// `i18n::t_html`); None where `inner` is no `t`. Out of `eval_call`, as `exec_direct` is
+    /// (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[inline(never)]
+    fn raw_t(&mut self, inner: &Expr, targs: &[Expr], l: u32, env: &Env) -> Result<Option<Value>, Ctrl> {
+        if matches!(inner, Expr::Ident(n, _) if n == "t") && matches!(self.eval(inner, env)?, Value::Builtin("t", _)) {
+            let mut tv = Vec::with_capacity(targs.len());
+            for a in targs {
+                tv.push(self.eval(a, env)?);
+            }
+            return crate::i18n::t_html(self, tv, l).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// `js(...)` and `js_new(...)`'s arguments, into `argv`: the name of what they call first,
+    /// written out. Out of `eval_call`, as `exec_direct` is (FEEDBACK109.md, Q-1701; branch
+    /// feedback107-109).
+    #[inline(never)]
+    fn js_args(&mut self, fn_name: &str, args: &[Expr], mut pre_val: Option<Value>, env: &Env, line: u32, argv: &mut Vec<Value>) -> Result<(), Ctrl> {
+        if !(pre_val.is_some() && args.is_empty()) {
+            match args.first() {
+                Some(Expr::Lit(Lit::Str(_))) => {
+                    let s = self.eval(&args[0], env)?;
+                    argv.push(s);
+                    if let Some(p) = pre_val.take() {
+                        argv.push(p);
+                    }
+                    for a in args.iter().skip(1) {
+                        argv.push(self.eval(a, env)?);
+                    }
+                }
+                Some(arg0) if crate::check::dotted_js_name(arg0).is_some() => {
+                    let (root, path) = crate::check::dotted_js_name(arg0).unwrap();
+                    let allowed = !self.declared_services.iter().any(|s| s == root)
+                        && match lookup(env, root) {
+                            None => true,
+                            Some(Value::Builtin("__jslib", _)) => true,
+                            Some(Value::Builtin(b, _)) => crate::check::BROWSER_GLOBALS.contains(&b),
+                            Some(_) => false,
+                        };
+                    if !allowed {
+                        return fail(line, format!("`{}` needs the name of what it calls written out: `{}` here is a Quillo name, not the page's; write `{}(\"{}\", ...)`", fn_name, root, fn_name, path));
+                    }
+                    if let Some(why) = crate::client::js_path_problem(fn_name, &path) {
+                        return fail(line, why);
+                    }
+                    argv.push(Value::str(path));
+                    if let Some(p) = pre_val.take() {
+                        argv.push(p);
+                    }
+                    for a in args.iter().skip(1) {
+                        argv.push(self.eval(a, env)?);
+                    }
+                }
+                _ => {
+                    if let Some(p) = pre_val.take() {
+                        argv.push(p);
+                    }
+                    for a in args {
+                        argv.push(self.eval(a, env)?);
+                    }
+                }
+            }
+        } else if let Some(p) = pre_val.take() {
+            argv.push(p);
+        }
+        Ok(())
+    }
+
+    /// `db.exec(...)` with up to 5 arguments, on the program's own `db`: its arguments on the
+    /// stack, with no list made of them; None for another `exec`. Its own function, out of
+    /// `eval_call`, whose frame every call takes: its five values there made each Quillo call's
+    /// native stack larger (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[inline(never)]
+    fn exec_direct(&mut self, obj: &Expr, args: &[Expr], env: &Env, line: u32, discard: bool) -> Result<Option<Value>, Ctrl> {
+        // Ultra-fast check for unshadowed `db.exec(...)`: borrow `db` map from `env`
+        // directly when it matches the default `db` module map, skipping clones/lookups.
+        let direct_db = if let Expr::Ident(m, _) = obj {
+            if m == "db" {
+                crate::value::with_var(env, *m, |v| matches!(v, Value::Map(map) if Arc::as_ptr(map) as usize == self.db_default_ptr)) == Some(true)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !direct_db {
+            return Ok(None);
+        }
+        let mut stack = [Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil];
+        for (i, a) in args.iter().enumerate() {
+            let v = self.eval(a, env)?;
+            if matches!(v, Value::Err(..) | Value::Css(_)) {
+                let mut argv = Vec::with_capacity(args.len());
+                for slot in &mut stack[..i] {
+                    argv.push(std::mem::replace(slot, Value::Nil));
+                }
+                argv.push(v);
+                for rem in &args[i + 1..] {
+                    argv.push(self.eval(rem, env)?);
+                }
+                let f = Value::Builtin("db.exec", crate::db::exec_fn());
+                self.exec_discard = discard;
+                let r = self.call(&f, argv, line);
+                self.exec_discard = false;
+                return r.map(Some);
+            }
+            stack[i] = v;
+        }
+        match crate::db::exec_fast(self, &stack[..args.len()], line, discard) {
+            Ok(Value::Err(e, own, Place::NONE)) => Ok(Some(Value::Err(e, own, Place::new(self.cur_file.as_ref(), line)))),
+            r => r.map(Some),
+        }
     }
 
     /// The pipe's quotient of two ints given alone to `name`, one of `floor`'s kind: in ints.
@@ -7603,60 +7685,82 @@ impl Interp {
             self.burn(line)?;
         }
         if crate::packages::has_any_refusal() {
-            match f {
-                Value::Func(fn_val) => {
-                    if let Err(e) = crate::packages::check_symbol_active(&fn_val.def.name) {
-                        return fail(line, e);
-                    }
-                }
-                Value::Builtin(name, _) => {
-                    if let Some(real) = name.rsplit(':').next().filter(|_| name.starts_with("native:")) {
-                        if let Err(e) = crate::packages::check_symbol_active(real) {
-                            return fail(line, e);
-                        }
-                    } else if let Err(e) = crate::packages::check_global_stop() {
-                        return fail(line, e);
-                    }
-                }
-                _ => {}
-            }
+            self.package_refused(f, line)?;
         }
         match f {
             Value::Builtin(name, func) => {
-                let args = args;
-                // More than it takes: said, as `check` says it where it knows the function; the rest
-                // were dropped, and `xs.sort((a, b) => b - a)` sorted up (FEEDBACK55.md, Q-786;
-                // branch feedback55).
-                // Fewer than it needs too, through a variable, which `check` cannot see (FEEDBACK108.md,
-                // Q-1641; branch feedback107-109): one compare for both.
                 if crate::builtins::args_refused(name, args.len()) {
-                    if args.len() <= crate::builtins::most_args(name) {
-                        return self.builtin_too_few(name, *func, args, line);
-                    }
-                    // `ask` given choices and a default in a tool's call, where `quillo check`
-                    // could not see it: told of `about`, and the call stops there, as at the
-                    // page's `ask` (FEEDBACK56.md, the user's decision 2026-11-09; branch
-                    // feedback56).
-                    if *name == "ask" && (self.asking.is_some() || self.in_tool) {
-                        return crate::mcp::ask_in_a_tool(self, args.len(), line);
-                    }
-                    return fail(line, crate::check::too_many_args(name, args.len()));
+                    return self.builtin_refused(name, *func, args, line);
                 }
                 self.builtin_go(name, *func, args, line)
             }
-            Value::Func(c) => {
-                // The pipe's quotient is no function's to take (see `eval_pipe`).
-                if self.exact_div.is_some() {
-                    self.exact_div = None;
-                }
-                let c = c.clone();
-                self.call_closure_given(&c, args, line)
-            }
+            Value::Func(c) => self.call_func(c, args, line),
             other => {
                 self.exact_div = None;
                 fail(line, not_callable(None, other))
             }
         }
+    }
+
+    /// `call` of a Quillo function, once `call` has counted it: written into `call`, with what it
+    /// calls down to the body (`call_closure_given`, `call_closure_with`, `enter_call`), so that a
+    /// Quillo call takes one native frame for its way in, where it took several (FEEDBACK109.md,
+    /// Q-1701; branch feedback107-109).
+    #[inline(always)]
+    fn call_func(&mut self, c: &Arc<Closure>, args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
+        // The pipe's quotient is no function's to take (see `eval_pipe`).
+        if self.exact_div.is_some() {
+            self.exact_div = None;
+        }
+        let c = c.clone();
+        self.call_closure_given(&c, args, line)
+    }
+
+    /// A call refused by a package's refusal (`packages`). Out of `call`, whose frame every
+    /// Quillo call takes (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    fn package_refused(&self, f: &Value, line: u32) -> Result<(), Ctrl> {
+        match f {
+            Value::Func(fn_val) => {
+                if let Err(e) = crate::packages::check_symbol_active(&fn_val.def.name) {
+                    return fail(line, e);
+                }
+            }
+            Value::Builtin(name, _) => {
+                if let Some(real) = name.rsplit(':').next().filter(|_| name.starts_with("native:")) {
+                    if let Err(e) = crate::packages::check_symbol_active(real) {
+                        return fail(line, e);
+                    }
+                } else if let Err(e) = crate::packages::check_global_stop() {
+                    return fail(line, e);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A builtin given more arguments than it takes, or fewer than it needs: said, as `check`
+    /// says it where it knows the function; the rest were dropped, and `xs.sort((a, b) => b - a)`
+    /// sorted up (FEEDBACK55.md, Q-786; branch feedback55). Fewer than it needs too, through a
+    /// variable, which `check` cannot see (FEEDBACK108.md, Q-1641; branch feedback107-109): one
+    /// compare for both, in `call`. Out of `call`, whose frame every Quillo call takes
+    /// (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    fn builtin_refused(&mut self, name: &'static str, func: BuiltinFn, args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
+        if args.len() <= crate::builtins::most_args(name) {
+            return self.builtin_too_few(name, func, args, line);
+        }
+        // `ask` given choices and a default in a tool's call, where `quillo check`
+        // could not see it: told of `about`, and the call stops there, as at the
+        // page's `ask` (FEEDBACK56.md, the user's decision 2026-11-09; branch
+        // feedback56).
+        if name == "ask" && (self.asking.is_some() || self.in_tool) {
+            return crate::mcp::ask_in_a_tool(self, args.len(), line);
+        }
+        fail(line, crate::check::too_many_args(name, args.len()))
     }
 
     /// A stand-in's call (`named_slot`): its builtin's, with `cur_file` the file that named it, as
@@ -7992,14 +8096,19 @@ impl Interp {
         r.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
-    /// `call_closure` with every argument given: no list of them to make again.
+    /// `call_closure` with every argument given: no list of them to make again. Written into
+    /// `call_func`, so that a call takes one frame for both (FEEDBACK109.md, Q-1701; branch
+    /// feedback107-109).
+    #[inline(always)]
     fn call_closure_given(&mut self, c: &Closure, args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
         self.within_limit(line)?;
         if self.fuel != u64::MAX {
             self.burn(line)?;
         }
+        // A function machine code is never made for, as most are, asked first, here, with no call
+        // made (FEEDBACK109.md, Q-1701; branch feedback107-109).
         #[cfg(feature = "jit")]
-        if self.fuel == u64::MAX && self.depth < MAX_DEPTH && !crate::debug::on() && !crate::httpd::compute_limited() {
+        if !crate::jit::never(&c.def) && self.fuel == u64::MAX && self.depth < MAX_DEPTH && !crate::debug::on() && !crate::httpd::compute_limited() {
             match crate::jit::call(c, &args, self.depth) {
                 crate::jit::Ran::Done(r) => return in_file(r, &c.def.file),
                 crate::jit::Ran::Floored => return self.floored_given(c, args, line),
@@ -8008,12 +8117,21 @@ impl Interp {
         }
         // As `call_closure` has it (Q-1274, found reviewing the trusted CSS of FEEDBACK79.md's
         // Q-1250; branch feedback72-81).
-        if let (Some((field, at)), 1, u64::MAX) = (projection(&c.def), args.len(), self.fuel) {
-            let v = args.into_iter().next().unwrap_or(Value::Nil);
-            return in_file(self.get_field(v, field, &c.env, at), &c.def.file);
+        if let (Some(_), 1, u64::MAX) = (projection(&c.def), args.len(), self.fuel) {
+            return self.projected(c, args);
         }
         let n = args.len();
         self.call_closure_with(c, args.into_iter().map(Some), n, line)
+    }
+
+    /// `(x) => x.name` called with its one argument: the field, without a scope for the call
+    /// (`projection`). Out of line, as `call_refused` is (FEEDBACK109.md, Q-1701; branch
+    /// feedback107-109).
+    #[inline(never)]
+    fn projected(&mut self, c: &Closure, args: Vec<Value>) -> Result<Value, Ctrl> {
+        let Some((field, at)) = projection(&c.def) else { unreachable!("a projection") };
+        let v = args.into_iter().next().unwrap_or(Value::Nil);
+        in_file(self.get_field(v, field, &c.env, at), &c.def.file)
     }
 
     /// `f(x)`, as `call` but without making a list of the one argument: for
@@ -8082,6 +8200,9 @@ impl Interp {
         self.floored(c, vec![Some(x)], line)
     }
 
+    /// Written into its callers, as `call_closure_given` is (FEEDBACK109.md, Q-1701; branch
+    /// feedback107-109).
+    #[inline(always)]
     fn call_closure_with(&mut self, c: &Closure, args: impl IntoIterator<Item = Option<Value>>, nargs: usize, line: u32) -> Result<Value, Ctrl> {
         // In a script, or a function one made: looked at apart (`script_call`). Both asked at once,
         // as `fuel != u64::MAX || def.run != 0`: one test on the program's every call (Q-1274,
@@ -8162,23 +8283,29 @@ impl Interp {
         }
         if let (Some(ety), Value::Err(payload, _, _)) = (&def.err, &r) {
             if !self.fits(ety, payload) {
-                return in_file(fail(
-                    def.line,
-                    format!(
-                        "{} declares errors as `! {}`, but returned err({})",
-                        fn_said(&def, &self.base_dir),
-                        ety.text(),
-                        short(payload)
-                    ),
-                ), &def.file);
+                return Err(self.wrong_error(&def, ety, payload));
             }
         }
         Ok(r)
     }
 
+    /// A function's error value that is not of the type it declares. Out of the way of every
+    /// call, as `call_refused` is (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    fn wrong_error(&self, def: &FnDef, ety: &Ty, payload: &Value) -> Ctrl {
+        let msg = format!("{} declares errors as `! {}`, but returned err({})", fn_said(def, &self.base_dir), ety.text(), short(payload));
+        match in_file::<()>(fail(def.line, msg), &def.file) {
+            Err(e) => e,
+            Ok(()) => unreachable!("an error"),
+        }
+    }
+
     /// What every call of a Quillo function goes through: the argument
     /// count, the recursion limit, `with` effects and stack growth, around
-    /// `body`.
+    /// `body`. Written into its callers, so that a Quillo call takes one native frame for it and
+    /// for them (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[inline(always)]
     fn enter_call<R>(
         &mut self,
         def: &Arc<FnDef>,
@@ -8186,21 +8313,8 @@ impl Interp {
         line: u32,
         body: impl FnOnce(&mut Self) -> Result<R, Ctrl>,
     ) -> Result<R, Ctrl> {
-        if nargs > def.params.len() {
-            return fail(
-                line,
-                format!(
-                    "{} takes {} argument{}, got {}{}",
-                    fn_said(def, &self.base_dir),
-                    def.params.len(),
-                    if def.params.len() == 1 { "" } else { "s" },
-                    nargs,
-                    sig_shown(def, &self.base_dir)
-                ),
-            );
-        }
-        if self.depth >= MAX_DEPTH {
-            return fail(line, format!("too much recursion (more than {} nested calls) in {}", MAX_DEPTH, fn_said(def, &self.base_dir)));
+        if nargs > def.params.len() || self.depth >= MAX_DEPTH {
+            return Err(self.call_refused(def, nargs, line));
         }
         // `with` narrows what the call may do; it cannot widen it.
         let saved = match &def.effects {
@@ -8240,9 +8354,7 @@ impl Interp {
             // feedback20-fixes).
             Err(Ctrl::Error(e)) => {
                 let caller = swapped.as_ref().map_or(&self.cur_file, |(c, _)| c);
-                // A lambda by where it was made (FEEDBACK108.md, Q-1638; branch feedback107-109).
-                let e = if def.name.starts_with('<') { e.called(&fn_said(def, &self.base_dir), caller.as_ref(), line) } else { e.called(&def.name, caller.as_ref(), line) };
-                Err(Ctrl::Error(Box::new(e)))
+                Err(self.error_called(e, def, caller, line))
             }
             r => r,
         };
@@ -8258,6 +8370,38 @@ impl Interp {
             self.restrictor = who;
         }
         r
+    }
+
+    /// An error coming out of a call of `def`, told the call (`QuilloError::called`). Out of the
+    /// way of every call, as `call_refused` is: the error moved through the frame of each
+    /// (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    fn error_called(&self, e: Box<QuilloError>, def: &FnDef, caller: &Option<Arc<str>>, line: u32) -> Ctrl {
+        // A lambda by where it was made (FEEDBACK108.md, Q-1638; branch feedback107-109).
+        let e = if def.name.starts_with('<') { e.called(&fn_said(def, &self.base_dir), caller.as_ref(), line) } else { e.called(&def.name, caller.as_ref(), line) };
+        Ctrl::Error(Box::new(e))
+    }
+
+    /// Why `enter_call` refuses a call: too many arguments, or too deep. Out of the way of every
+    /// call, whose native stack its texts made larger (FEEDBACK109.md, Q-1701; branch
+    /// feedback107-109).
+    #[cold]
+    #[inline(never)]
+    fn call_refused(&self, def: &FnDef, nargs: usize, line: u32) -> Ctrl {
+        let msg = if nargs > def.params.len() {
+            format!(
+                "{} takes {} argument{}, got {}{}",
+                fn_said(def, &self.base_dir),
+                def.params.len(),
+                if def.params.len() == 1 { "" } else { "s" },
+                nargs,
+                sig_shown(def, &self.base_dir)
+            )
+        } else {
+            format!("too much recursion (more than {} nested calls) in {}", MAX_DEPTH, fn_said(def, &self.base_dir))
+        };
+        Ctrl::Error(Box::new(QuilloError::new(msg, line)))
     }
 
     /// What `enter_call` changes on the way in and puts back on the way out, as it is now: a call
@@ -8456,6 +8600,9 @@ impl Interp {
         Ok(())
     }
 
+    /// Written into the closure `enter_call` runs it in, which then takes one native frame for
+    /// both (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[inline(always)]
     fn call_closure_inner(&mut self, c: &Closure, def: &FnDef, args: impl IntoIterator<Item = Option<Value>>, line: u32) -> Result<Value, Ctrl> {
         let scope = self.bind_args(c, def, args, line).or_else(|e| in_file(Err(e), &self.caller_file))?;
         if crate::debug::on() {
@@ -8475,10 +8622,7 @@ impl Interp {
         if let Some(ty) = &def.ret {
             if !matches!(r, Value::Err(..)) {
                 if let Err(why) = crate::record::fits(&self.types, ty, &r, false) {
-                    return fail(
-                        def.line,
-                        format!("{} must return {}, but returned {} {}{}", fn_said(def, &self.base_dir), ty_text(ty), r.type_name(), short(&r), because(&why)),
-                    );
+                    return Err(self.wrong_return(def, ty, &r, &why));
                 }
                 if SHAPES.load(std::sync::atomic::Ordering::Relaxed) {
                     self.result_shape(c, &r)?;
@@ -8486,6 +8630,15 @@ impl Interp {
             }
         }
         Ok(r)
+    }
+
+    /// A function's result that is not of the type it declares. Out of the way of every call, as
+    /// `call_refused` is (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    fn wrong_return(&self, def: &FnDef, ty: &Ty, r: &Value, why: &crate::record::Why) -> Ctrl {
+        let msg = format!("{} must return {}, but returned {} {}{}", fn_said(def, &self.base_dir), ty_text(ty), r.type_name(), short(r), because(why));
+        Ctrl::Error(Box::new(QuilloError::new(msg, def.line)))
     }
 
     /// `v` checked against `ty`'s `list<T>` and map shapes to the end, unless it was already
@@ -8552,21 +8705,7 @@ impl Interp {
             self.args_made = false;
         }
         if def.server {
-            let was = self.read_request;
-            if let Some(req) = self.request_value() {
-                define(&scope, "request", req.clone());
-                self.mark_impure();
-            }
-            // `request` given to a server fn is read only if its code names
-            // it: a live loader that does not is shared between viewers
-            // (FEEDBACK2.md, Q-028; branch feedback6-fixes). Its code is all of it, the
-            // defaults of its parameters too (FEEDBACK55.md, Q-880; branch feedback55).
-            let (names, visitor) = def.request_use();
-            if self.reads.is_some() && !was && !names {
-                self.read_request = false;
-            }
-            self.visitor_read |= visitor;
-            self.visitor_other |= visitor;
+            self.server_fn_args(def, &scope);
         }
         let mut it = args.into_iter();
         for p in &def.params {
@@ -8574,27 +8713,12 @@ impl Interp {
                 Some(v) => (v, true),
                 None => match &p.default {
                     Some(d) => (self.eval(d, &scope)?, false),
-                    None => return fail(line, format!("missing argument `{}` in call to {}{}", p.name, closure_said(c, &self.base_dir), sig_shown(def, &self.base_dir))),
+                    None => return Err(self.arg_missing(c, def, p, line)),
                 },
             };
             if let (Some(ty), false) = (&p.ty, made && given) {
                 if let Err(why) = crate::record::fits(&self.types, ty, &v, false) {
-                    // A component's is a prop, as the browser says it (FEEDBACK108.md, Q-1689; branch
-                    // feedback107-109).
-                    let (kind, of) = if def.component { ("prop", format!("<{}>", def.name)) } else { ("argument", closure_said(c, &self.base_dir)) };
-                    return fail(
-                        line,
-                        format!(
-                            "{} `{}` of {} must be {}, got {} {}{}",
-                            kind,
-                            p.name,
-                            of,
-                            ty_text(ty),
-                            v.type_name(),
-                            short(&v),
-                            because(&why)
-                        ),
-                    );
+                    return Err(self.wrong_arg(c, def, p, ty, &v, &why, line));
                 }
                 if SHAPES.load(std::sync::atomic::Ordering::Relaxed) {
                     self.arg_shape(c, p.name.as_str(), ty, &v, line)?;
@@ -8603,6 +8727,49 @@ impl Interp {
             define(&scope, p.name, v);
         }
         Ok(scope)
+    }
+
+    /// A server fn's `request`, in its scope. Out of `bind_args`, as `call_refused` is
+    /// (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[inline(never)]
+    fn server_fn_args(&mut self, def: &FnDef, scope: &Env) {
+        let was = self.read_request;
+        if let Some(req) = self.request_value() {
+            define(scope, "request", req.clone());
+            self.mark_impure();
+        }
+        // `request` given to a server fn is read only if its code names
+        // it: a live loader that does not is shared between viewers
+        // (FEEDBACK2.md, Q-028; branch feedback6-fixes). Its code is all of it, the
+        // defaults of its parameters too (FEEDBACK55.md, Q-880; branch feedback55).
+        let (names, visitor) = def.request_use();
+        if self.reads.is_some() && !was && !names {
+            self.read_request = false;
+        }
+        self.visitor_read |= visitor;
+        self.visitor_other |= visitor;
+    }
+
+    /// A call's argument not given, with no default. Out of the way of every call, as
+    /// `call_refused` is (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    fn arg_missing(&self, c: &Closure, def: &FnDef, p: &crate::ast::Param, line: u32) -> Ctrl {
+        let msg = format!("missing argument `{}` in call to {}{}", p.name, closure_said(c, &self.base_dir), sig_shown(def, &self.base_dir));
+        Ctrl::Error(Box::new(QuilloError::new(msg, line)))
+    }
+
+    /// A call's argument not of its parameter's type. Out of the way of every call, as
+    /// `call_refused` is (FEEDBACK109.md, Q-1701; branch feedback107-109).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn wrong_arg(&self, c: &Closure, def: &FnDef, p: &crate::ast::Param, ty: &Ty, v: &Value, why: &crate::record::Why, line: u32) -> Ctrl {
+        // A component's is a prop, as the browser says it (FEEDBACK108.md, Q-1689; branch
+        // feedback107-109).
+        let (kind, of) = if def.component { ("prop", format!("<{}>", def.name)) } else { ("argument", closure_said(c, &self.base_dir)) };
+        let msg = format!("{} `{}` of {} must be {}, got {} {}{}", kind, p.name, of, ty_text(ty), v.type_name(), short(v), because(why));
+        Ctrl::Error(Box::new(QuilloError::new(msg, line)))
     }
 
     /// Calls `c` and renders what it returns into `out`, writing its HTML
