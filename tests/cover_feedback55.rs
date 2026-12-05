@@ -1250,7 +1250,11 @@ fn a_connection_ended_under_a_statement_is_let_go() {
     assert_eq!(ev(&mut it, "db.one(\"select 2 as x\").x"), "2");
     let ended = ev(&mut it, "db.migrate()");
     // The file by its folder, and that it was rolled back ((FEEDBACK108.md, Q-1659; branch feedback107-109)).
-    assert!(ended.contains("db.migrate: migrations/001_end.sql: terminating connection due to administrator command (the file was rolled back) [57P01]"), "{}", ended);
+    // Between the two, PostgreSQL's own words: "terminating connection due to administrator
+    // command ... [57P01]" when its message comes before it closes the socket, "connection
+    // closed" when it does not (CI's PostgreSQL 18, on 0.8.24), so either is taken.
+    assert!(ended.contains("db.migrate: migrations/001_end.sql: "), "{}", ended);
+    assert!(ended.contains("terminating connection due to administrator command (the file was rolled back) [57P01]") || ended.contains("connection closed (the file was rolled back)"), "{}", ended);
     assert_eq!(ev(&mut it, "db.one(\"select 3 as x\").x"), "3");
 }
 

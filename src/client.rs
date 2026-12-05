@@ -430,14 +430,21 @@ fn pat_needs_dm(p: &Pattern, dec: &mut bool, money: &mut bool) {
     }
 }
 
+/// Whether a decimal is anywhere in `v`, looked for with a list of what is left rather than a call
+/// per level: a record 20,000 deep (`f812_values.rs`) ran the stack out in a debug build (found
+/// by CI on 0.8.24).
 fn val_has_dec(v: &Value) -> bool {
-    match v {
-        Value::Dec(..) => true,
-        Value::List(xs) => xs.iter().any(val_has_dec),
-        Value::Map(m) => m.values().any(val_has_dec),
-        Value::Err(e, _, _) => val_has_dec(e),
-        _ => false,
+    let mut left = vec![v];
+    while let Some(v) = left.pop() {
+        match v {
+            Value::Dec(..) => return true,
+            Value::List(xs) => left.extend(xs.iter()),
+            Value::Map(m) => left.extend(m.values()),
+            Value::Err(e, _, _) => left.push(e),
+            _ => {}
+        }
     }
+    false
 }
 
 fn db_slot_non_sqlite(slot: &crate::db::DbSlot) -> bool {

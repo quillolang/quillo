@@ -1486,7 +1486,10 @@ fn range(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
         }
         // Asked about first under `--max-memory` (FEEDBACK71.md, Q-977; branch security).
         made((n as usize).saturating_mul(ITEM_BYTES), line)?;
-        return Ok(Value::list((0..n as i64).map(|i| Value::Int(a + i * step)).collect()));
+        // Wrapping: `i * step` may pass the int limit where the item, between `a` and `b`, does
+        // not (`range(-8e18, 8e18, 5e18)`'s third item); a debug build stopped there (found by CI
+        // on 0.8.24's Q-1709 test).
+        return Ok(Value::list((0..n as i64).map(|i| Value::Int(a.wrapping_add(i.wrapping_mul(step)))).collect()));
     }
     let (a, b) = if args.len() > 1 {
         (i_arg(&args, 0, "range", line)?, i_arg(&args, 1, "range", line)?)
