@@ -373,8 +373,8 @@ function decArith(a, b, op, verb) {
     }
     return decRem(x, y);
   } catch (err) {
-    if (err instanceof QuilloError && err.message === "decimal overflow") fail(`decimal overflow: ${short(a)} ${op} ${short(b)} is past the largest dec, 79228162514264337593543950335; a float holds numbers this large`);
-    throw err;
+    // Division by 0 is refused above, so "decimal overflow" is what comes here.
+    throw err instanceof QuilloError && err.message === "decimal overflow" ? new QuilloError(`decimal overflow: ${short(a)} ${op} ${short(b)} is past the largest dec, 79228162514264337593543950335; a float holds numbers this large`) : err;
   }
 }
 function decCmpVal(a, b) {
