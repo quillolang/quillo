@@ -332,6 +332,10 @@ pub struct Interp {
     /// sees it (found in review).
     pipe_div: Option<Box<ExactDiv>>,
     exact_div: Option<Box<ExactDiv>>,
+    /// The `range(...)` a call of `map`, `filter` or `sum` reads in place of its list: set just
+    /// before that call, taken by the builtin as it begins (FEEDBACK109.md, Q-1709; branch
+    /// feedback107-109).
+    pub(crate) range_arg: Option<Box<Ints>>,
     /// The file of the function running, and of the one that called it:
     /// a run-time error is told where it happened (see `enter_call`).
     pub(crate) cur_file: Option<Arc<str>>,
@@ -1490,6 +1494,34 @@ pub struct ExactDiv {
     a: i64,
     b: i64,
     line: u32,
+}
+
+/// The ints of a `range(...)` or `a..b` (the builtin's, not a variable of that name), its bounds
+/// worked out once: what `map`, `filter` and `sum` read without its list being made
+/// (FEEDBACK109.md, Q-1709; branch feedback107-109).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ints {
+    pub(crate) first: i64,
+    pub(crate) step: i64,
+    pub(crate) count: u64,
+}
+
+impl Ints {
+    /// Its items in order; the next past the last is never made, so none overflows.
+    pub(crate) fn iter(self) -> impl Iterator<Item = i64> {
+        let mut cur = self.first;
+        (0..self.count).map(move |i| {
+            if i > 0 {
+                cur = cur.wrapping_add(self.step);
+            }
+            cur
+        })
+    }
+
+    /// Its list, as `range` makes it.
+    pub(crate) fn list(self) -> Value {
+        Value::list(self.iter().map(Value::Int).collect())
+    }
 }
 
 /// Whether a URL would run code when followed: `javascript:` or `vbscript:`,
@@ -3732,6 +3764,18 @@ fn large_plus(a: Value, b: Value, line: u32) -> Result<Value, Ctrl> {
     }
 }
 
+/// Whether `e` is written as a range: `a..b`, or a call of `range` with 1 to 3 arguments (that
+/// name's being the builtin is for `Interp::range_src` to see) (FEEDBACK109.md, Q-1709; branch
+/// feedback107-109).
+#[inline]
+fn range_source(e: &Expr) -> bool {
+    match e {
+        Expr::Binary(BinOp::Range, ..) => true,
+        Expr::Call(callee, args, _) => (1..=3).contains(&args.len()) && matches!(&**callee, Expr::Ident(n, _) if n == "range"),
+        _ => false,
+    }
+}
+
 /// `x..y` of more than 2,048 ints, as `large_plus` is.
 #[cold]
 #[inline(never)]
@@ -4004,6 +4048,7 @@ impl Interp {
             depth: 0,
             pipe_div: None,
             exact_div: None,
+            range_arg: None,
             cur_file: None,
             caller_file: None,
             fuel: u64::MAX,
@@ -4162,6 +4207,7 @@ impl Interp {
             depth: 0,
             pipe_div: None,
             exact_div: None,
+            range_arg: None,
             cur_file: None,
             caller_file: None,
             fuel: u64::MAX,
@@ -5866,8 +5912,15 @@ impl Interp {
         // and `floor` given that float alone, here, makes it from the ints (FEEDBACK55.md,
         // Q-788; found in review).
         let discard = std::mem::take(&mut self.exec_discard);
-        if crate::httpd::value_most() == u64::MAX && self.can_fast_call() {
-            if let Some(r) = self.try_fused_range_pipe(lhs, rhs, env, line) {
+        // A pipe from a range: its bounds worked out once, its list not made where `map`,
+        // `filter` or `sum` reads it (FEEDBACK109.md, Q-1709; branch feedback107-109). Its source
+        // looked at here, `range_pipe` called only for a range.
+        let mut src = lhs;
+        while let Expr::Pipe(a, _, _) = src {
+            src = a;
+        }
+        if range_source(src) {
+            if let Some(r) = self.range_pipe(src, lhs, rhs, env, line, discard) {
                 return r;
             }
         }
@@ -6218,9 +6271,154 @@ impl Interp {
         return ok;
     }
 
-    /// Fuses `range(a, b[, step]) | (filter/map)* | (sum/count/list)` without allocating intermediate lists.
+    /// `range(...) | ...` or `a..b | ...` (`src`, written as a range): None, having evaluated
+    /// nothing, where `range` is another's. The bounds are worked out
+    /// once; the pipe is fused where it can be (`try_fused_range_pipe`); otherwise a first step
+    /// of `map`, `filter` or `sum` reads the ints as they are, with no list made of them, and
+    /// the steps after it run as written (FEEDBACK109.md, Q-1709; branch feedback107-109).
     #[inline(never)]
-    fn try_fused_range_pipe(&mut self, lhs: &Expr, rhs: &Expr, env: &Env, _line: u32) -> Option<Result<Value, Ctrl>> {
+    fn range_pipe(&mut self, src: &Expr, lhs: &Expr, rhs: &Expr, env: &Env, line: u32, discard: bool) -> Option<Result<Value, Ctrl>> {
+        let ints = match self.range_src(src, env) {
+            Ok(None) => return None,
+            Ok(Some(ints)) => ints,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut chain = vec![(rhs, line)];
+        let mut cur = lhs;
+        while let Expr::Pipe(a, b, l) = cur {
+            chain.push((&**b, *l));
+            cur = a;
+        }
+        chain.reverse();
+        Some(self.range_chain(ints, src, &chain, env, discard))
+    }
+
+    /// The pipe `range_pipe` found, from its ints.
+    fn range_chain(&mut self, ints: Ints, src: &Expr, chain: &[(&Expr, u32)], env: &Env, discard: bool) -> Result<Value, Ctrl> {
+        if crate::httpd::value_most() == u64::MAX && self.can_fast_call() {
+            if let Some(r) = self.try_fused_range_pipe(ints, chain, env, part_line(src)) {
+                return r;
+            }
+        }
+        let mut v = Value::Nil;
+        for (k, &(e, l)) in chain.iter().enumerate() {
+            if k + 1 == chain.len() {
+                self.exec_discard = discard;
+            }
+            v = if k == 0 {
+                match self.range_step(e, ints, env, l) {
+                    Some(r) => r?,
+                    None => self.pipe_into(ints.list(), e, env, l, None)?,
+                }
+            } else {
+                self.pipe_into(std::mem::replace(&mut v, Value::Nil), e, env, l, None)?
+            };
+        }
+        Ok(v)
+    }
+
+    /// A range's ints, `src` being `a..b` or a call of the builtin `range` with 1 to 3 arguments,
+    /// as many and as checked as `range` makes them, and asked about under `--max-memory` as its
+    /// list is; None where `range` is another's. What is no clean range (a step of 0, more than
+    /// 10,000,000, a text) fails as `range` or `..` fails (Q-1709).
+    fn range_src(&mut self, src: &Expr, env: &Env) -> Result<Option<Ints>, Ctrl> {
+        const BIG: i64 = (crate::httpd::LARGE / std::mem::size_of::<Value>()) as i64;
+        match src {
+            Expr::Binary(BinOp::Range, ea, eb, l) => {
+                let a = self.eval(ea, env)?;
+                let b = self.eval(eb, env)?;
+                match (&a, &b) {
+                    (Value::Int(x), Value::Int(y)) if y.saturating_sub(*x) <= 10_000_000 => {
+                        let n = y.saturating_sub(*x).max(0);
+                        // As `large_range` asks.
+                        if n > BIG {
+                            large(n as usize * std::mem::size_of::<Value>(), *l)?;
+                        }
+                        Ok(Some(Ints { first: *x, step: 1, count: n as u64 }))
+                    }
+                    // Its error, as `..` gives it.
+                    _ => binop(BinOp::Range, a, b, *l).and_then(|_| fail(*l, "a range that is no list of ints")),
+                }
+            }
+            Expr::Call(_, args, l) => {
+                let Some(f @ Value::Builtin(&("range", _))) = lookup(env, "range") else { return Ok(None) };
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval(a, env)?);
+                }
+                let ints = match vals.as_slice() {
+                    [Value::Int(b)] => Some((0, *b, 1)),
+                    [Value::Int(a), Value::Int(b)] => Some((*a, *b, 1)),
+                    [Value::Int(a), Value::Int(b), Value::Int(s)] if *s != 0 => Some((*a, *b, *s)),
+                    _ => None,
+                };
+                match ints {
+                    Some((a, b, 1)) if vals.len() < 3 && b.saturating_sub(a) <= 10_000_000 => {
+                        let n = b.saturating_sub(a).max(0);
+                        // As `range` asks of its list, through `..`.
+                        if n > BIG {
+                            large(n as usize * std::mem::size_of::<Value>(), *l)?;
+                        }
+                        Ok(Some(Ints { first: a, step: 1, count: n as u64 }))
+                    }
+                    Some((a, b, s)) if vals.len() == 3 && crate::builtins::range_count(a, b, s) <= 10_000_000 => {
+                        let n = crate::builtins::range_count(a, b, s);
+                        // As `range` asks of its list with a step.
+                        crate::builtins::made((n as usize).saturating_mul(crate::value::ITEM_BYTES), *l)?;
+                        Ok(Some(Ints { first: a, step: s, count: n }))
+                    }
+                    // Its error, as `range` gives it.
+                    _ => self.call(&f, vals, *l).and_then(|_| fail(*l, "a range that is no list of ints")),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The first step of a pipe from a range, where it is `map(f)`, `filter(f)`, `sum()` or `sum`
+    /// (the builtins): the call it makes, given the ints in place of their list (`range_into`).
+    /// None for any other step. Only in a pipe: `sum(range(0, n))` written as a call makes the
+    /// list as before, since a test for it in `eval_call` made every builtin method call 0.5 to
+    /// 0.85% slower (user, 2026-12-05).
+    fn range_step(&mut self, e: &Expr, ints: Ints, env: &Env, line: u32) -> Option<Result<Value, Ctrl>> {
+        let (n, args, at, site) = match e {
+            Expr::Call(callee, args, l) => match &**callee {
+                Expr::Ident(n, _) => (n, args.as_slice(), *l, &**callee),
+                _ => return None,
+            },
+            Expr::Ident(n, _) => (n, &[][..], line, e),
+            _ => return None,
+        };
+        let f @ Value::Builtin(&("map" | "filter" | "sum", _)) = lookup(env, *n)? else { return None };
+        Some(self.range_into(&f, ints, args, env, at, site))
+    }
+
+    /// The call of `f` (`map`, `filter` or `sum`) with `ints` first and `rest` after, as
+    /// `eval_call` makes it: the ints go to the builtin by `range_arg`, set just before the call
+    /// and cleared after it, however it ends.
+    fn range_into(&mut self, f: &Value, ints: Ints, rest: &[Expr], env: &Env, line: u32, site: &Expr) -> Result<Value, Ctrl> {
+        let mut argv = Vec::with_capacity(rest.len() + 1);
+        argv.push(Value::Nil);
+        for a in rest {
+            argv.push(self.eval(a, env)?);
+        }
+        self.db_on = None;
+        if let Some(a) = self.asking.as_mut() {
+            a.site = site as *const Expr as usize;
+        }
+        self.exec_discard = false;
+        self.range_arg = Some(Box::new(ints));
+        let r = self.call(f, argv, line);
+        self.range_arg = None;
+        r
+    }
+
+    /// Fuses `range(a, b[, step]) | (filter/map)* | (sum/count/list)` without allocating intermediate lists.
+    /// Given the range's ints, worked out once by `range_pipe`: None where this does not apply,
+    /// having evaluated nothing but the functions written as a lambda or a name, so that what
+    /// runs the pipe next runs nothing twice (FEEDBACK109.md, Q-1709; branch feedback107-109).
+    #[inline(never)]
+    fn try_fused_range_pipe(&mut self, ints: Ints, chain: &[(&Expr, u32)], env: &Env, range_line: u32) -> Option<Result<Value, Ctrl>> {
         enum Step<'a> {
             Filter(&'a Expr),
             Map(&'a Expr),
@@ -6230,107 +6428,43 @@ impl Interp {
             Sum,
             Count(Option<&'a Expr>),
         }
-        let mut chain_exprs = vec![rhs];
-        let mut cur = lhs;
-        while let Expr::Pipe(a, b, _) = cur {
-            chain_exprs.push(b);
-            cur = a;
-        }
-        chain_exprs.reverse();
-        let (range_args, range_is_op, range_line) = match cur {
-            Expr::Binary(BinOp::Range, _, _, l) => (None, true, *l),
-            Expr::Call(f, args, l) => {
-                let Expr::Ident(n, _) = &**f else { return None };
-                if n != "range" || !(1..=3).contains(&args.len()) || !matches!(lookup(env, *n), Some(Value::Builtin(&("range", _)))) {
-                    return None;
-                }
-                (Some(args.as_slice()), false, *l)
-            }
-            _ => return None,
-        };
+        let pure = |e: &Expr| matches!(e, Expr::Lambda(_) | Expr::Ident(..));
         let mut steps = Vec::new();
         let mut reducer = Reduce::List;
-        for (idx, expr) in chain_exprs.iter().enumerate() {
-            let last = idx + 1 == chain_exprs.len();
-            let (name, args, _sline) = match expr {
-                Expr::Call(f, args, l) => {
+        for (idx, (expr, _)) in chain.iter().enumerate() {
+            let last = idx + 1 == chain.len();
+            let (name, args) = match expr {
+                Expr::Call(f, args, _) => {
                     let Expr::Ident(n, _) = &**f else { return None };
                     if !matches!(lookup(env, *n), Some(Value::Builtin(&(b, _))) if b == n.as_str()) {
                         return None;
                     }
-                    (n.as_str(), args.as_slice(), *l)
+                    (n.as_str(), args.as_slice())
                 }
-                Expr::Ident(n, l) => {
+                Expr::Ident(n, _) => {
                     if !matches!(lookup(env, *n), Some(Value::Builtin(&(b, _))) if b == n.as_str()) {
                         return None;
                     }
-                    (n.as_str(), &[][..], *l)
+                    (n.as_str(), &[][..])
                 }
                 _ => return None,
             };
             match (name, args, last) {
-                ("filter", [arg], _) => steps.push(Step::Filter(arg)),
-                ("map", [arg], _) => steps.push(Step::Map(arg)),
+                ("filter", [arg], _) if pure(arg) => steps.push(Step::Filter(arg)),
+                ("map", [arg], _) if pure(arg) => steps.push(Step::Map(arg)),
                 ("sum", [], true) => reducer = Reduce::Sum,
                 ("count", [], true) => reducer = Reduce::Count(None),
-                ("count", [arg], true) => reducer = Reduce::Count(Some(arg)),
+                ("count", [arg], true) if pure(arg) => reducer = Reduce::Count(Some(arg)),
                 _ => return None,
             }
         }
-        // Check that all closures are already literal lambdas (or function idents) that take 1 arg
-        // before evaluating anything side-effecting.
-        let (a, b, step) = if range_is_op {
-            let Expr::Binary(BinOp::Range, ea, eb, _) = cur else { unreachable!() };
-            let va = match self.eval(ea, env) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let vb = match self.eval(eb, env) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let (Value::Int(a), Value::Int(b)) = (va, vb) else { return None };
-            (a, b, 1i64)
-        } else {
-            let rargs = range_args?;
-            let mut iv = [0i64; 3];
-            for (k, e) in rargs.iter().enumerate() {
-                match self.eval(e, env) {
-                    Ok(Value::Int(n)) => iv[k] = n,
-                    Ok(_) => return None,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            match rargs.len() {
-                1 => (0, iv[0], 1),
-                2 => (iv[0], iv[1], 1),
-                3 => {
-                    if iv[2] == 0 {
-                        return Some(fail(range_line, "`range`: a step of 0 never gets anywhere"));
-                    }
-                    (iv[0], iv[1], iv[2])
-                }
-                _ => return None,
-            }
-        };
-        let count = crate::builtins::range_count(a, b, step);
-        if count > 10_000_000 {
-            // Its numbers (FEEDBACK108.md, Q-1643; branch feedback107-109).
-            let written = match range_args.map(|r| r.len()) {
-                Some(3) => format!("range({}, {}, {})", a, b, step),
-                Some(2) => format!("range({}, {})", a, b),
-                Some(_) => format!("range({})", b),
-                None => format!("{}..{}", a, b),
-            };
-            return Some(fail(range_line, range_too_large(&written, count as i128)));
-        }
-        // O(1) arithmetic series sum for `range(...) | sum()`.
+        let Ints { first: a, step, count } = ints;
+        // O(1) arithmetic series sum for `range(...) | sum()`: where no total on the way could
+        // pass an int, as `sum` of the list would say at which item (FEEDBACK109.md, Q-1709;
+        // branch feedback107-109).
         if steps.is_empty() {
             if let Reduce::Sum = reducer {
-                if count == 0 {
-                    return Some(Ok(Value::Int(0)));
-                }
-                let n = count as i128;
-                let last = a as i128 + (n - 1) * step as i128;
-                let total = n.checked_mul(a as i128 + last).map(|x| x / 2);
-                if let Some(Ok(ans)) = total.map(i64::try_from) {
-                    return Some(Ok(Value::Int(ans)));
-                }
-                return None;
+                return crate::builtins::ints_total(ints).map(|t| Ok(Value::Int(t)));
             }
         }
         // Fast constant-literal `range(...) | map((_i) => lit)`.

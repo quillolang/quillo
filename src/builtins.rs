@@ -1,7 +1,7 @@
 //! The standard library: functions every program can call.
 
 use crate::ast::Expr;
-use crate::interp::{fail, Ctrl, Interp};
+use crate::interp::{fail, Ctrl, Interp, Ints};
 use crate::value::*;
 use indexmap::IndexMap;
 use std::path::{Component, Path};
@@ -941,6 +941,10 @@ fn jit_value_of(t: crate::jit::T, bits: u64) -> Value {
 }
 
 fn map(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    // A range's ints, read as they are (FEEDBACK109.md, Q-1709; branch feedback107-109).
+    if let Some(ints) = it.range_arg.take() {
+        return map_ints(it, *ints, args, line);
+    }
     let l = l_arg(&args, 0, "map", line)?;
     let f = f_arg(&args, 1, "map", line)?;
     if let Value::Func(c) = &f {
@@ -992,6 +996,10 @@ fn map(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 }
 
 fn filter(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    // A range's ints, read as they are (FEEDBACK109.md, Q-1709; branch feedback107-109).
+    if let Some(ints) = it.range_arg.take() {
+        return filter_ints(it, *ints, args, line);
+    }
     let l = l_arg(&args, 0, "filter", line)?;
     let f = f_arg(&args, 1, "filter", line)?;
     #[cfg(feature = "jit")]
@@ -1054,6 +1062,131 @@ fn filter(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     Ok(Value::list(out))
 }
 
+/// `map` of a range's ints (Q-1709): as `map` of their list, the same calls in the same order,
+/// compiled where `map` compiles them.
+#[inline(never)]
+fn map_ints(it: &mut Interp, ints: Ints, args: Vec<Value>, line: u32) -> R {
+    let f = f_arg(&args, 1, "map", line)?;
+    let n = ints.count as usize;
+    if let Value::Func(c) = &f {
+        if c.def.params.len() == 1 && c.def.params[0].default.is_none() && it.can_fast_call() {
+            if plain_untyped_unary(c) {
+                if let Some(lit) = const_lit_expr(&c.def.body) {
+                    return Ok(Value::list(vec![lit; n]));
+                }
+            }
+            #[cfg(feature = "jit")]
+            if n >= 16 {
+                if let Some(u) = crate::jit::fast_unary(c, &Value::Int(ints.first), it.depth) {
+                    if let Some(max) = u.max_depth(it.depth) {
+                        let mut ctx = crate::jit::Ctx::new(max);
+                        let mut out = Vec::with_capacity(n);
+                        let mut items = ints.iter();
+                        let mut idx = 0usize;
+                        for x in items.by_ref() {
+                            if (idx & 4095) == 0 {
+                                it.within_limit(line)?;
+                            }
+                            idx += 1;
+                            let v = Value::Int(x);
+                            if let Some(bits) = jit_bits_of(&v, u.arg) {
+                                // SAFETY: `u` was compiled for 1 argument of type `u.arg`.
+                                if let Some(r) = unsafe { u.call_bits(bits, &mut ctx) } {
+                                    out.push(jit_value_of(u.ret, r));
+                                    continue;
+                                }
+                            }
+                            out.push(it.call1(&f, v, line)?);
+                            if ctx.bail != 0 {
+                                break;
+                            }
+                        }
+                        for x in items {
+                            out.push(it.call1(&f, Value::Int(x), line)?);
+                        }
+                        return Ok(Value::list(out));
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    for x in ints.iter() {
+        out.push(it.call1(&f, Value::Int(x), line)?);
+    }
+    Ok(Value::list(out))
+}
+
+/// `filter` of a range's ints (Q-1709): as `filter` of their list.
+#[inline(never)]
+fn filter_ints(it: &mut Interp, ints: Ints, args: Vec<Value>, line: u32) -> R {
+    let f = f_arg(&args, 1, "filter", line)?;
+    let mut items = ints.iter();
+    let mut out = Vec::new();
+    #[cfg(feature = "jit")]
+    if let Value::Func(c) = &f {
+        if ints.count >= 16 && it.can_fast_call() {
+            if let Some(u) = crate::jit::fast_unary(c, &Value::Int(ints.first), it.depth) {
+                if matches!(u.ret, crate::jit::T::B | crate::jit::T::I) {
+                    if let Some(max) = u.max_depth(it.depth) {
+                        let mut ctx = crate::jit::Ctx::new(max);
+                        let mut idx = 0usize;
+                        for x in items.by_ref() {
+                            if (idx & 4095) == 0 {
+                                it.within_limit(line)?;
+                            }
+                            idx += 1;
+                            let v = Value::Int(x);
+                            if let Some(bits) = jit_bits_of(&v, u.arg) {
+                                // SAFETY: `u` was compiled for 1 argument of type `u.arg`.
+                                if let Some(r) = unsafe { u.call_bits(bits, &mut ctx) } {
+                                    if matches!(u.ret, crate::jit::T::I) || r != 0 {
+                                        out.push(v);
+                                    }
+                                    continue;
+                                }
+                            }
+                            match it.call1(&f, v.clone(), line)? {
+                                e @ Value::Err(..) => return Ok(e),
+                                r if r.truthy() => out.push(v),
+                                _ => {}
+                            }
+                            if ctx.bail != 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for x in items {
+        // As `filter` says of a predicate that failed (Q-198).
+        match it.call1(&f, Value::Int(x), line)? {
+            e @ Value::Err(..) => return Ok(e),
+            r if r.truthy() => out.push(Value::Int(x)),
+            _ => {}
+        }
+    }
+    Ok(Value::list(out))
+}
+
+/// The total of a range's ints, where no total on the way to it can pass an int (each is at
+/// most `count` items of the largest size): what `sum` of their list gives without its overflow
+/// error. None otherwise (Q-1709).
+pub(crate) fn ints_total(ints: Ints) -> Option<i64> {
+    if ints.count == 0 {
+        return Some(0);
+    }
+    let n = ints.count as i128;
+    let first = ints.first as i128;
+    let last = first + (n - 1) * ints.step as i128;
+    if n * first.abs().max(last.abs()) > i64::MAX as i128 {
+        return None;
+    }
+    i64::try_from(n * (first + last) / 2).ok()
+}
+
 fn find(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let l = l_arg(&args, 0, "find", line)?;
     let f = f_arg(&args, 1, "find", line)?;
@@ -1103,7 +1236,16 @@ fn reduce(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     Ok(acc)
 }
 
-fn sum(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
+fn sum(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    // A range's ints: their total worked out, or where a total on the way could pass an int, its
+    // list added up as any is, to say at which item (FEEDBACK109.md, Q-1709; branch
+    // feedback107-109).
+    if let Some(ints) = it.range_arg.take() {
+        return match ints_total(*ints) {
+            Some(t) => Ok(Value::Int(t)),
+            None => sum(it, vec![ints.list()], line),
+        };
+    }
     let l = l_arg(&args, 0, "sum", line)?;
     let mut i_acc = 0i64;
     let mut idx = 0;

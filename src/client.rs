@@ -27,9 +27,12 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-const RUNTIME: &str = include_str!("client/runtime.js");
-const RUNTIME_GRAPH: &str = include_str!("client/runtime.graph");
-const RUNTIME_MIN: &str = include_str!("client/runtime.min.js");
+// One copy each in the binary: as `const`s, each part of the build that read one kept its own,
+// and the 648 KB runtime was there two or three times as rustc split the code (35.1 MB, 35.9 MB
+// with Q-1709's code; found measuring start-up, FEEDBACK109.md, Q-1709; branch feedback107-109).
+static RUNTIME: &str = include_str!("client/runtime.js");
+static RUNTIME_GRAPH: &str = include_str!("client/runtime.graph");
+static RUNTIME_MIN: &str = include_str!("client/runtime.min.js");
 
 /// The object the runtime and the page's own scripts (the loader, translations, deferred
 /// parts) share, under one key of `window` rather than a name each (`QW` in the runtime;

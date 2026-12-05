@@ -1452,3 +1452,208 @@ fn row(i) {
         assert_eq!(support::send(s.port, "POST", "/n", &json, &object(14_337).0).status, 500);
     }
 }
+
+// ---- Q-1709: `range(a, b)` makes the whole list ---------------------------------------------
+
+mod q1709_range_read {
+    use super::*;
+    use quillo::Value;
+
+    /// Bytes a list of `n` ints holds: the user's decision kept no lazy range value, so this is
+    /// what reading a range without its list saves (FEEDBACK109.md, Q-1709).
+    fn list_of(n: usize) -> usize {
+        n * std::mem::size_of::<Value>()
+    }
+
+    #[test]
+    fn sum_map_and_filter_of_a_range_in_a_pipe_make_no_list_of_it() {
+        // A pipe whose functions are not compiled (texts), or that runs uncompiled (`--watch`,
+        // `quillo test`), made the range's list first: 1,000,000 ints took 16 MB at once. Now the
+        // most held while each runs is what its result holds, not the range. Written as a call,
+        // `sum(range(0, n))` makes the list as before (user, 2026-12-05: a test for it made every
+        // builtin method call slower).
+        let n = 1_000_000usize;
+        let mut it = loaded(
+            "fn piped(n) {
+    return range(0, n) | sum
+}
+fn few(n) {
+    return range(0, n) | filter((x) => `${x}`.len() == 3) | len
+}
+fn few_op(n) {
+    return (0..n) | filter((x) => `${x}`.len() == 3) | map((x) => x * 2) | sum
+}
+fn texts(n) {
+    return range(0, n, 1000) | map((x) => `n${x}`)
+}
+fn called_form(n) {
+    return sum(range(0, n))
+}
+",
+        );
+        drop(called(&mut it, "piped", vec![Value::Int(10)]));
+        for (name, want) in [("piped", "499999500000"), ("few", "900"), ("few_op", "989100")] {
+            let (v, _, peak) = made(|| called(&mut it, name, vec![Value::Int(n as i64)]));
+            assert_eq!(v.repr(), want, "{}", name);
+            assert!(peak < list_of(n) / 8, "Q-1709: {}(range(0, {})) held {} bytes at once, its list is {}", name, n, peak, list_of(n));
+        }
+        // A step: the range's 1,000 ints are no list, the 1,000 texts are.
+        let (v, kept, peak) = made(|| called(&mut it, "texts", vec![Value::Int(n as i64)]));
+        let Value::List(l) = &v else { panic!("{}", v.repr()) };
+        assert_eq!((l.len(), l[0].repr().as_str(), l[999].repr().as_str()), (1000, "\"n0\"", "\"n999000\""));
+        // Its list would be 16,000 bytes more.
+        assert!(peak < kept + list_of(1000) / 8, "Q-1709: map of a range held {} bytes at once for a result of {}", peak, kept);
+        // The call form, as it was: its list made.
+        let (v, _, peak) = made(|| called(&mut it, "called_form", vec![Value::Int(n as i64)]));
+        assert_eq!(v.repr(), "499999500000");
+        assert!(peak >= list_of(n), "sum(range(0, {})) as a call held {} bytes at once", n, peak);
+    }
+
+    /// `quillo run` of `src` with the JIT on or off, ended after a minute at the most: its output,
+    /// then its errors.
+    fn ran(d: &std::path::Path, name: &str, src: &str, jit: bool) -> String {
+        std::fs::write(d.join(name), src).unwrap();
+        let mut child = Command::new(quillo())
+            .current_dir(d)
+            .arg("run")
+            .arg(name)
+            .env("QUILLO_JIT", if jit { "1" } else { "0" })
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        support::stop_with_tests(&child);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("{}: still running after a minute", name);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let out = child.wait_with_output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    }
+
+    #[test]
+    fn a_range_read_in_place_gives_what_its_list_gave() {
+        let d = support::temp_dir("feedback109-q1709-same");
+        let src = "fn dbl(x) {
+    return x * 2
+}
+fn loud(x) {
+    print(`f ${x}`)
+    return x + 1
+}
+print(sum(range(0, 10)))
+print(sum(range(5)))
+print(sum(range(10, 0, -3)))
+print(sum(range(0, 0)))
+print(sum(range(3, 1)))
+print(range(0, 10) | sum)
+print((0..10) | sum)
+print(sum(0..10))
+print(map(range(0, 5), dbl))
+print(range(0, 20, 7) | map((x) => x * 3))
+print(filter(range(0, 20), (x) => x % 2 == 1))
+print(range(0, 40) | filter((x) => x % 3 == 0) | map(dbl) | sum)
+print(range(0, 3) | map(loud) | filter((x) => x % 2 == 1))
+print(range(0, 20) | map((x) => `n${x}`) | len)
+print(range(-5, 5) | map((x) => x * x) | sum)
+print(range(9223372036854775806, 9223372036854775807) | map((x) => x))
+print(range(-9223372036854775807, 9223372036854775807, 9223372036854775807) | map((x) => x))
+let f = map
+print(f(range(0, 3), dbl))
+print(range(0, 3) | map((x) => [x, x]))
+print(range(0, 100) | map((x) => float(x)) | sum)
+";
+        let want = "45\n10\n22\n0\n0\n45\n45\n45\n[0, 2, 4, 6, 8]\n[0, 21, 42]\n[1, 3, 5, 7, 9, 11, 13, 15, 17, 19]\n\
+            546\nf 0\nf 1\nf 2\n[1, 3]\n20\n85\n[9223372036854775806]\n\
+            [-9223372036854775807, 0]\n[0, 2, 4]\n[[0, 0], [1, 1], [2, 2]]\n4950.0\n";
+        for jit in [true, false] {
+            assert_eq!(ran(&d, "same.qwe", src, jit), want, "JIT {}", jit);
+        }
+        // A `range`, `map` or `sum` of the program's own is called as it is.
+        let own = "let range = (a, b) => [a, b]
+let map = (xs, f) => \"mine\"
+print(range(0, 30) | map((x) => x))
+fn sum(xs) {
+    return \"own sum\"
+}
+print(sum(range(0, 5)))
+";
+        for jit in [true, false] {
+            assert_eq!(ran(&d, "own.qwe", own, jit), "mine\nown sum\nown.qwe:4: warning: `sum` hides the builtin `sum`: the program's own is used everywhere, so pick another name\n", "JIT {}", jit);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_ranges_bounds_are_worked_out_once() {
+        // Where the pipe was not compiled (a text made in it), its range's arguments ran again:
+        // `n()` said "n ran" twice (FEEDBACK109.md, Q-1709, found while building it).
+        let d = support::temp_dir("feedback109-q1709-once");
+        let src = "fn n() {
+    print(\"n ran\")
+    return 20
+}
+print(range(0, n()) | map((x) => `t${x}`) | len)
+print(range(0, n()) | filter((x) => x > 2) | map((x) => `t${x}`) | len)
+print(sum(range(0, n())))
+";
+        for jit in [true, false] {
+            assert_eq!(ran(&d, "once.qwe", src, jit), "n ran\n20\nn ran\n17\nn ran\n190\n", "JIT {}", jit);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_total_that_passes_an_int_on_the_way_is_refused_as_its_list_is() {
+        // -8e18, -3e18, 2e18, 7e18: the total (-2e18) is an int, but the second item's running
+        // total is past the smallest. `sum` of the list says so at `[1]`; the compiled pipe worked
+        // the total out and gave -2e18 (FEEDBACK109.md, Q-1709).
+        let d = support::temp_dir("feedback109-q1709-past");
+        let want = "integer overflow in `sum` at `[1]`: the total is past the smallest int";
+        for (name, src) in [
+            ("pipe.qwe", "print(range(-8000000000000000000, 8000000000000000000, 5000000000000000000) | sum)\n"),
+            ("call.qwe", "print(sum(range(-8000000000000000000, 8000000000000000000, 5000000000000000000)))\n"),
+        ] {
+            for jit in [true, false] {
+                let out = ran(&d, name, src, jit);
+                assert!(out.contains(want), "{} JIT {}: {}", name, jit, out);
+            }
+        }
+        // Errors as `range` and `..` give them.
+        for (src, want) in [
+            ("print(range(0, 3, 0) | sum)\n", "a step of 0 never gets anywhere"),
+            ("print(sum(range(0, 20000000)))\n", "range(0, 20000000)"),
+            ("print(range(\"a\", 3) | map((x) => x))\n", "`range`"),
+            ("print(map(range(3), 5))\n", "a function"),
+        ] {
+            for jit in [true, false] {
+                let out = ran(&d, "err.qwe", src, jit);
+                assert!(out.contains(want), "{} JIT {}: {}", src, jit, out);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn at_the_memory_limit_a_range_read_in_place_is_refused_where_its_list_was() {
+        // Under --max-memory 1MB a range's list of 65,536 ints is made and one of 65,537 is not;
+        // read in place, the same counts run and are refused (FEEDBACK109.md, Q-1709).
+        let d = support::temp_dir("feedback109-q1709-limit");
+        let most = 1_048_576 / std::mem::size_of::<Value>();
+        for form in ["sum(range(0, N))", "range(0, N) | map((x) => x) | len", "(0..N) | filter((x) => x > 0) | len", "len(map(range(0, N, 1), (x) => x))"] {
+            for (n, fits) in [(most, true), (most + 1, false)] {
+                let src = format!("print({})\n", form.replace('N', &n.to_string()));
+                std::fs::write(d.join("limit.qwe"), &src).unwrap();
+                let (ok, _, err) = script(&d, "limit.qwe", &["--max-memory", "1MB"]);
+                assert_eq!(ok, fits, "Q-1709: {} under 1MB: {}", src.trim(), err);
+                assert!(ok || err.contains(STOP_1MB), "{}", err);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
