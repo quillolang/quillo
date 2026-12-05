@@ -806,3 +806,66 @@ mod q1633_called_by_another_name {
         );
     }
 }
+
+// ---- The browser's own words, under --watch: what the coverage run found no test for ------------
+
+mod browser_words {
+    use super::*;
+
+    /// A decimal past the largest, a map field missing from a `list<Item>` argument, a result that
+    /// is not its `list<int>`, a method one letter off (swapped, or one too many), JSON in single
+    /// quotes or with a stray character, and an `http.get` given its options as headers: each says
+    /// in the browser what the server says (FEEDBACK108.md, Q-1605, Q-1640, Q-1642, Q-1647,
+    /// Q-1649, Q-1655; branch feedback107-109).
+    #[test]
+    fn the_browser_says_what_the_server_says() {
+        let main = r#"type Item = { n: int }
+fn total(xs: list<Item>) -> int {
+    return len(xs)
+}
+fn ids(xs: list) -> list<int> {
+    return xs
+}
+component App() {
+    state s = ""
+    state raw = json.parse("[{\"m\": 1}]")
+    state words = json.parse("[\"a\"]")
+    state m = json.parse("{\"a\": 1}")
+    state big = "79228162514264337593543950335"
+    state single = "[1, 'b']"
+    state stray = "[true, null, @]"
+    <div>
+        <p id="s">{s}</p>
+        <button id="dec" @click={() => { s = str(dec(big) * dec("2")) }}>dec</button>
+        <button id="miss" @click={() => { s = str(total(raw)) }}>miss</button>
+        <button id="ret" @click={() => { s = str(ids(words)) }}>ret</button>
+        <button id="swap" @click={() => { s = str(m.lne()) }}>swap</button>
+        <button id="drop" @click={() => { s = str(m.lenn()) }}>drop</button>
+        <button id="single" @click={() => { s = str(json.parse(single)) }}>single</button>
+        <button id="stray" @click={() => { s = str(json.parse(stray)) }}>stray</button>
+        <button id="http" @click={() => { let _r = http.get("/nothing", { timeout: 5 }) }}>http</button>
+    </div>
+}
+route GET / = <html><body><App/></body></html>
+"#;
+        let d = Dir::new("words", &[("main.qwe", main)]);
+        let s = Served::new(&d, &["--watch"]);
+        let Some(r) = clicked(&s, &["#dec", "#miss", "#ret", "#swap", "#drop", "#single", "#stray", "#http"], &[]) else { return };
+        let said = lines(&r, "said").join("\n");
+        let shown: Vec<String> = r["shown"].as_array().unwrap().iter().map(|v| v.as_str().unwrap_or("").to_string()).collect();
+        let all = format!("{said}\n{}", shown.join("\n"));
+        for want in [
+            "decimal overflow: 79228162514264337593543950335m * 2m is past the largest dec",
+            "argument `xs` of `total` must be list<Item>, but `xs[0].n` is missing",
+            "`ids` must return list<int>, but",
+            "has no method `lne` (did you mean `len`?)",
+            "has no method `lenn` (did you mean `len`?)",
+            "text is written in double quotes, not single",
+            "`@` is not a value",
+        ] {
+            assert!(all.contains(want), "{want}\n--- said and shown ---\n{all}");
+        }
+        let warned = lines(&r, "warned").join("\n");
+        assert!(warned.contains("`http.get`'s second argument is the headers, and `timeout` is an option: http.get(url, null, { timeout: … })"), "{warned}");
+    }
+}
