@@ -279,22 +279,177 @@ const _: () = assert!(std::mem::size_of::<Value>() == 16);
 #[repr(transparent)]
 pub struct Items(Vec<Value>);
 
-/// A map: its keys and values in order, which it reads and changes as an `IndexMap` (through
-/// `Deref`), freed without recursion however deep (see above); and the record type that made it,
-/// if one did and nothing has changed it since: a record's constructor and a typed check take such
-/// a map as that type without walking it again (`Map::made_as`; FEEDBACK75.md, Q-1122, the user's
-/// decision; branch feedback86-89). Eight bytes a map, which also say whether it may hold a list
-/// or map (`NESTS`): one that cannot is freed as before, with no look at its values.
+/// A map: its keys and values in order, read and changed through its own methods, which are
+/// `IndexMap`'s, freed without recursion however deep (see above); and the record type that made
+/// it, if one did and nothing has changed it since: a record's constructor and a typed check take
+/// such a map as that type without walking it again (`Map::made_as`; FEEDBACK75.md, Q-1122, the
+/// user's decision; branch feedback86-89). Eight bytes a map, which also say whether it may hold a
+/// list or map (`NESTS`): one that cannot is freed as before, with no look at its values.
+///
+/// Of up to `SMALL_MAP` entries, its keys and values are a plain list, searched in order: a row's
+/// few fields are found as fast by their keys as through a hash, and the map needs no table and no
+/// hasher, 208 bytes for a row of 4 fields where it took 368. At the entry past them it becomes an
+/// `IndexMap` as before, once, and stays one (taking entries out does not make it a list again,
+/// so that a map at the edge does not go back and forth): a visitor's JSON object of 10,000 keys
+/// is hashed with random keys, as before (FEEDBACK109.md, Q-1705; branch feedback107-109).
 #[derive(Clone, Default)]
 pub struct Map {
-    map: IndexMap<Key, Value>,
-    /// `TypeDef::id` of the record type that made it, or 0: cleared by any change (`DerefMut`,
+    form: Form,
+    /// `TypeDef::id` of the record type that made it, or 0: cleared by any change (`changed`,
     /// `insert`); and `NESTS`.
     mark: u64,
 }
 
+/// The most entries a map keeps as a plain list (`Map`; FEEDBACK109.md, Q-1705; branch
+/// feedback107-109).
+pub const SMALL_MAP: usize = 8;
+
+/// The room an `IndexMap` is made with when a list of `SMALL_MAP` entries takes one more: what one
+/// grown entry by entry had then, its table's room for them, so that a larger map grows, and is
+/// counted under `--max-memory`, as before (`grows_to`; FEEDBACK109.md, Q-1705; branch
+/// feedback107-109).
+const BIG_FIRST: usize = 14;
+
+/// A map's two forms (`Map`).
+#[derive(Clone)]
+enum Form {
+    Small(Vec<(Key, Value)>),
+    Big(Box<IndexMap<Key, Value>>),
+}
+
+impl Default for Form {
+    #[inline(always)]
+    fn default() -> Form {
+        Form::Small(Vec::new())
+    }
+}
+
+/// Two words and the mark: a map's `Arc` takes 48 bytes, where it took 96 (FEEDBACK109.md,
+/// Q-1705; branch feedback107-109).
+const _: () = assert!(std::mem::size_of::<Map>() == 32);
+
+/// What a map is looked up by: a key's text, as `IndexMap` took `str` and `Key` (FEEDBACK109.md,
+/// Q-1705; branch feedback107-109).
+pub trait KeyArg {
+    fn key_str(&self) -> &str;
+}
+
+impl KeyArg for str {
+    #[inline(always)]
+    fn key_str(&self) -> &str {
+        self
+    }
+}
+
+impl KeyArg for Key {
+    #[inline(always)]
+    fn key_str(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<T: KeyArg + ?Sized> KeyArg for &T {
+    #[inline(always)]
+    fn key_str(&self) -> &str {
+        (**self).key_str()
+    }
+}
+
+/// An iterator over either form of a map, as `IndexMap`'s own (FEEDBACK109.md, Q-1705; branch
+/// feedback107-109).
+macro_rules! two_form_iter {
+    ($(#[$m:meta])* $name:ident<$($lt:lifetime)?>, $small:ty, $big:ty, $item:ty, $f:expr) => {
+        $(#[$m])*
+        pub enum $name<$($lt)?> {
+            Small($small),
+            Big($big),
+        }
+
+        impl<$($lt)?> Iterator for $name<$($lt)?> {
+            type Item = $item;
+            #[inline(always)]
+            fn next(&mut self) -> Option<$item> {
+                match self {
+                    $name::Small(i) => i.next().map($f),
+                    $name::Big(i) => i.next(),
+                }
+            }
+            #[inline]
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                match self {
+                    $name::Small(i) => i.size_hint(),
+                    $name::Big(i) => i.size_hint(),
+                }
+            }
+            #[inline]
+            fn nth(&mut self, n: usize) -> Option<$item> {
+                match self {
+                    $name::Small(i) => i.nth(n).map($f),
+                    $name::Big(i) => i.nth(n),
+                }
+            }
+            #[inline]
+            fn count(self) -> usize {
+                match self {
+                    $name::Small(i) => i.count(),
+                    $name::Big(i) => i.count(),
+                }
+            }
+            #[inline]
+            fn fold<B, G: FnMut(B, $item) -> B>(self, init: B, g: G) -> B {
+                match self {
+                    $name::Small(i) => i.map($f).fold(init, g),
+                    $name::Big(i) => i.fold(init, g),
+                }
+            }
+        }
+
+        impl<$($lt)?> DoubleEndedIterator for $name<$($lt)?> {
+            #[inline]
+            fn next_back(&mut self) -> Option<$item> {
+                match self {
+                    $name::Small(i) => i.next_back().map($f),
+                    $name::Big(i) => i.next_back(),
+                }
+            }
+        }
+
+        impl<$($lt)?> ExactSizeIterator for $name<$($lt)?> {}
+
+        impl<$($lt)?> std::iter::FusedIterator for $name<$($lt)?> {}
+    };
+}
+
+two_form_iter!(
+    #[derive(Clone)]
+    Iter<'a>, std::slice::Iter<'a, (Key, Value)>, indexmap::map::Iter<'a, Key, Value>, (&'a Key, &'a Value),
+    |e: &'a (Key, Value)| (&e.0, &e.1)
+);
+two_form_iter!(
+    #[derive(Clone)]
+    Keys<'a>, std::slice::Iter<'a, (Key, Value)>, indexmap::map::Keys<'a, Key, Value>, &'a Key,
+    |e: &'a (Key, Value)| &e.0
+);
+two_form_iter!(
+    #[derive(Clone)]
+    Values<'a>, std::slice::Iter<'a, (Key, Value)>, indexmap::map::Values<'a, Key, Value>, &'a Value,
+    |e: &'a (Key, Value)| &e.1
+);
+two_form_iter!(
+    IterMut<'a>, std::slice::IterMut<'a, (Key, Value)>, indexmap::map::IterMut<'a, Key, Value>, (&'a Key, &'a mut Value),
+    |e: &'a mut (Key, Value)| (&e.0, &mut e.1)
+);
+two_form_iter!(
+    ValuesMut<'a>, std::slice::IterMut<'a, (Key, Value)>, indexmap::map::ValuesMut<'a, Key, Value>, &'a mut Value,
+    |e: &'a mut (Key, Value)| &mut e.1
+);
+two_form_iter!(
+    IntoIter<>, std::vec::IntoIter<(Key, Value)>, indexmap::map::IntoIter<Key, Value>, (Key, Value),
+    |e: (Key, Value)| e
+);
+
 /// The bit of `Map::mark` saying that the map may hold a list or a map, set by `insert` given one
-/// and by any other change (`DerefMut`): without it, nothing in the map can go on down, and its
+/// and by any other change (`changed`): without it, nothing in the map can go on down, and its
 /// `Drop` passes its values by. Freeing a map of two numbers had cost 20 to 30 instructions more
 /// for the look (a page's rows; FEEDBACK49.md, Q-592; branch feedback86-89).
 const NESTS: u64 = 1 << 63;
@@ -371,18 +526,276 @@ impl Items {
 impl Map {
     #[inline(always)]
     pub fn new() -> Map {
-        Map { map: IndexMap::new(), mark: 0 }
+        Map { form: Form::Small(Vec::new()), mark: 0 }
     }
 
+    /// Room for `n` entries: a list for up to `SMALL_MAP`, else an `IndexMap` (FEEDBACK109.md,
+    /// Q-1705; branch feedback107-109).
     #[inline(always)]
     pub fn with_capacity(n: usize) -> Map {
-        Map { map: IndexMap::with_capacity(n), mark: 0 }
+        if n <= SMALL_MAP {
+            Map { form: Form::Small(Vec::with_capacity(n)), mark: 0 }
+        } else {
+            Map { form: Form::Big(Box::new(IndexMap::with_capacity(n))), mark: 0 }
+        }
     }
 
-    /// `IndexMap::with_capacity_and_hasher`, as a row is made (src/db.rs).
+    /// `IndexMap::with_capacity_and_hasher`, as a row is made (src/db.rs): the hasher kept for a
+    /// map past `SMALL_MAP`, which alone has a table.
     #[inline(always)]
     pub fn with_capacity_and_hasher(n: usize, h: std::collections::hash_map::RandomState) -> Map {
-        Map { map: IndexMap::with_capacity_and_hasher(n, h), mark: 0 }
+        if n <= SMALL_MAP {
+            Map { form: Form::Small(Vec::with_capacity(n)), mark: 0 }
+        } else {
+            Map { form: Form::Big(Box::new(IndexMap::with_capacity_and_hasher(n, h))), mark: 0 }
+        }
+    }
+
+    /// Its form, to change: no longer what its record type made, and may hold a list or map now,
+    /// as far as anything knows (what `DerefMut` did while a map read as its `IndexMap`).
+    #[inline(always)]
+    fn changed(&mut self) -> &mut Form {
+        self.mark = NESTS;
+        &mut self.form
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match &self.form {
+            Form::Small(e) => e.len(),
+            Form::Big(m) => m.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Whether one more key would grow it: `len() == capacity()`, its form looked at once, as
+    /// `set` asks of each new key (FEEDBACK109.md, Q-1705; branch feedback107-109).
+    #[inline(always)]
+    pub fn is_full(&self) -> bool {
+        match &self.form {
+            Form::Small(e) => e.len() == e.capacity(),
+            Form::Big(m) => m.len() == m.capacity(),
+        }
+    }
+
+    /// The entries it has room for without growing (`IndexMap::capacity` past `SMALL_MAP`).
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        match &self.form {
+            Form::Small(e) => e.capacity(),
+            Form::Big(m) => m.capacity(),
+        }
+    }
+
+    /// Where `k` is: in a list, by its keys in order, with no hash (`Key::is`); in a table, one
+    /// call away (`big_index_of`), so that a caller of either keeps no frame of its own for it.
+    #[inline(always)]
+    pub fn get_index_of<Q: KeyArg + ?Sized>(&self, k: &Q) -> Option<usize> {
+        let k = k.key_str();
+        match &self.form {
+            Form::Small(e) => small_at(e, k),
+            Form::Big(m) => big_index_of(m, k),
+        }
+    }
+
+    /// `get_index_of`, each form's search a call of its own, so that the caller saves nothing
+    /// before it knows which: `map_count`'s (src/jitloop.rs), where a table's search behind the
+    /// list's in line cost 20 instructions a count (FEEDBACK109.md, Q-1705; branch
+    /// feedback107-109).
+    #[inline(always)]
+    pub fn index_of_apart(&self, k: &str) -> Option<usize> {
+        match &self.form {
+            Form::Small(e) => small_index_of(e, k),
+            Form::Big(m) => big_index_of(m, k),
+        }
+    }
+
+    /// The place of `k`'s value, to read and write there, its form looked at once and each form's
+    /// search a call of its own (as `index_of_apart`): a count's (`map_count` in src/jitloop.rs,
+    /// `in_place_counted` in src/interp.rs) where the map is no one else's. Through its index, its
+    /// form was looked at three times and a 1,000-key histogram took 5 instructions a count more
+    /// (FEEDBACK109.md, Q-1705's review; branch feedback107-109). A change, as `get_mut`.
+    #[inline(always)]
+    pub fn slot_apart(&mut self, k: &str) -> Option<&mut Value> {
+        match self.changed() {
+            Form::Small(e) => small_slot(e, k),
+            Form::Big(m) => big_slot(m, k),
+        }
+    }
+
+    #[inline(always)]
+    pub fn get<Q: KeyArg + ?Sized>(&self, k: &Q) -> Option<&Value> {
+        let k = k.key_str();
+        match &self.form {
+            Form::Small(e) => small_at(e, k).map(|i| &e[i].1),
+            Form::Big(m) => big_get(m, k),
+        }
+    }
+
+    #[inline(always)]
+    pub fn contains_key<Q: KeyArg + ?Sized>(&self, k: &Q) -> bool {
+        self.get_index_of(k).is_some()
+    }
+
+    #[inline]
+    pub fn get_mut<Q: KeyArg + ?Sized>(&mut self, k: &Q) -> Option<&mut Value> {
+        let k = k.key_str();
+        match self.changed() {
+            Form::Small(e) => small_at(e, k).map(|i| &mut e[i].1),
+            Form::Big(m) => m.get_mut(k),
+        }
+    }
+
+    #[inline(always)]
+    pub fn get_index(&self, i: usize) -> Option<(&Key, &Value)> {
+        match &self.form {
+            Form::Small(e) => e.get(i).map(|(k, v)| (k, v)),
+            Form::Big(m) => m.get_index(i),
+        }
+    }
+
+    #[inline]
+    pub fn get_index_mut(&mut self, i: usize) -> Option<(&Key, &mut Value)> {
+        match self.changed() {
+            Form::Small(e) => e.get_mut(i).map(|(k, v)| (&*k, v)),
+            Form::Big(m) => m.get_index_mut(i),
+        }
+    }
+
+    /// The value at `i`, which is there (`Entry`).
+    #[inline]
+    fn value_at_mut(&mut self, i: usize) -> &mut Value {
+        match self.changed() {
+            Form::Small(e) => &mut e[i].1,
+            Form::Big(m) => &mut m[i],
+        }
+    }
+
+    /// Takes `k` out, those after it moved up one: the order kept.
+    #[inline]
+    pub fn shift_remove<Q: KeyArg + ?Sized>(&mut self, k: &Q) -> Option<Value> {
+        self.shift_remove_entry(k).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn shift_remove_entry<Q: KeyArg + ?Sized>(&mut self, k: &Q) -> Option<(Key, Value)> {
+        let k = k.key_str();
+        match self.changed() {
+            Form::Small(e) => small_at(e, k).map(|i| e.remove(i)),
+            Form::Big(m) => m.shift_remove_entry(k),
+        }
+    }
+
+    /// Takes `k` out, the last entry put in its place.
+    #[inline]
+    pub fn swap_remove<Q: KeyArg + ?Sized>(&mut self, k: &Q) -> Option<Value> {
+        self.swap_remove_entry(k).map(|(_, v)| v)
+    }
+
+    #[inline]
+    pub fn swap_remove_entry<Q: KeyArg + ?Sized>(&mut self, k: &Q) -> Option<(Key, Value)> {
+        let k = k.key_str();
+        match self.changed() {
+            Form::Small(e) => small_at(e, k).map(|i| e.swap_remove(i)),
+            Form::Big(m) => m.swap_remove_entry(k),
+        }
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<(&Key, &Value)> {
+        self.get_index(0)
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> IterMut<'_> {
+        match self.changed() {
+            Form::Small(e) => IterMut::Small(e.iter_mut()),
+            Form::Big(m) => IterMut::Big(m.iter_mut()),
+        }
+    }
+
+    /// The last entry, taken out.
+    #[inline]
+    pub fn pop(&mut self) -> Option<(Key, Value)> {
+        match self.changed() {
+            Form::Small(e) => e.pop(),
+            Form::Big(m) => m.pop(),
+        }
+    }
+
+    /// `insert`, and where the key is.
+    #[inline]
+    pub fn insert_full(&mut self, k: Key, v: Value) -> (usize, Option<Value>) {
+        if let Some(i) = self.get_index_of(&k) {
+            return (i, self.insert(k, v));
+        }
+        let i = self.len();
+        self.insert(k, v);
+        (i, None)
+    }
+
+    #[inline(always)]
+    pub fn iter(&self) -> Iter<'_> {
+        match &self.form {
+            Form::Small(e) => Iter::Small(e.iter()),
+            Form::Big(m) => Iter::Big(m.iter()),
+        }
+    }
+
+    #[inline(always)]
+    pub fn keys(&self) -> Keys<'_> {
+        match &self.form {
+            Form::Small(e) => Keys::Small(e.iter()),
+            Form::Big(m) => Keys::Big(m.keys()),
+        }
+    }
+
+    #[inline(always)]
+    pub fn values(&self) -> Values<'_> {
+        match &self.form {
+            Form::Small(e) => Values::Small(e.iter()),
+            Form::Big(m) => Values::Big(m.values()),
+        }
+    }
+
+    #[inline]
+    pub fn values_mut(&mut self) -> ValuesMut<'_> {
+        self.changed().values_mut()
+    }
+
+    /// The `IndexMap` a list of `SMALL_MAP` entries becomes at one more, with the room one grown
+    /// entry by entry had (`BIG_FIRST`).
+    #[cold]
+    #[inline(never)]
+    fn grow_big(&mut self) {
+        if let Form::Small(e) = &mut self.form {
+            let mut m = IndexMap::with_capacity(BIG_FIRST.max(e.len() + 1));
+            m.extend(e.drain(..));
+            self.form = Form::Big(Box::new(m));
+        }
+    }
+
+    /// `k` and `v` put in a list that is full: grown to twice its room (at least 4, at most
+    /// `SMALL_MAP`), or made an `IndexMap` past `SMALL_MAP`. `k` is not in it.
+    #[cold]
+    #[inline(never)]
+    fn insert_growing(&mut self, k: Key, v: Value) {
+        if let Form::Small(e) = &mut self.form {
+            if e.len() < SMALL_MAP {
+                let to = e.capacity().saturating_mul(2).clamp(4, SMALL_MAP);
+                e.reserve_exact(to - e.len());
+                e.push((k, v));
+                return;
+            }
+        }
+        self.grow_big();
+        if let Form::Big(m) = &mut self.form {
+            m.insert(k, v);
+        }
     }
 
     /// The same keys and values, marked as made by the record type `mark` (`made_as`).
@@ -400,7 +813,20 @@ impl Map {
         if self.mark != 0 || list_or_map(&v) {
             self.mark = (self.mark & NESTS) | if list_or_map(&v) { NESTS } else { 0 };
         }
-        self.map.insert(k, v)
+        match &mut self.form {
+            Form::Small(e) => {
+                if let Some(i) = small_at(e, k.as_str()) {
+                    return Some(std::mem::replace(&mut e[i].1, v));
+                }
+                if e.len() == e.capacity() {
+                    self.insert_growing(k, v);
+                    return None;
+                }
+                e.push((k, v));
+                None
+            }
+            Form::Big(m) => m.insert(k, v),
+        }
     }
 
     /// The record type that made it (its `TypeDef::id`), if one did and it is as that made it;
@@ -410,20 +836,89 @@ impl Map {
         self.mark & !NESTS
     }
 
-    /// Its keys and values as an `IndexMap`, taken out.
+    /// Its keys and values, taken out, its own `Drop` left with nothing to do.
     #[inline(always)]
-    pub fn into_inner(mut self) -> IndexMap<Key, Value> {
-        std::mem::take(&mut self.map)
+    fn into_form(mut self) -> Form {
+        std::mem::take(&mut self.form)
     }
 
-    #[inline(always)]
-    pub fn into_values(self) -> indexmap::map::IntoValues<Key, Value> {
-        self.into_inner().into_values()
-    }
+}
 
+/// Where `k` is in a map's list of entries: a plain loop, written into its caller (through
+/// `Iterator::find` the search was a call, 15 instructions a field read more; FEEDBACK109.md,
+/// Q-1705; branch feedback107-109).
+#[inline(always)]
+fn small_at(e: &[(Key, Value)], k: &str) -> Option<usize> {
+    let mut i = 0;
+    while i < e.len() {
+        if e[i].0.is(k) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `small_at`, out of line (`Map::index_of_apart`): given the `Vec` where the map is, and the key
+/// where its caller had it, so that neither form's call moves them.
+#[inline(never)]
+#[allow(clippy::ptr_arg)]
+fn small_index_of(e: &Vec<(Key, Value)>, k: &str) -> Option<usize> {
+    small_at(e, k)
+}
+
+/// `small_at`'s value, to change, out of line (`Map::slot_apart`).
+#[inline(never)]
+#[allow(clippy::ptr_arg)]
+fn small_slot<'a>(e: &'a mut Vec<(Key, Value)>, k: &str) -> Option<&'a mut Value> {
+    small_at(e, k).map(|i| &mut e[i].1)
+}
+
+/// `IndexMap::get_mut`, out of line (`Map::slot_apart`).
+#[inline(never)]
+fn big_slot<'a>(m: &'a mut IndexMap<Key, Value>, k: &str) -> Option<&'a mut Value> {
+    m.get_mut(k)
+}
+
+/// `IndexMap::get_index_of`, out of line (`Map::get_index_of`).
+#[inline(never)]
+fn big_index_of(m: &IndexMap<Key, Value>, k: &str) -> Option<usize> {
+    m.get_index_of(k)
+}
+
+/// `IndexMap::get`, out of line (`Map::get`).
+#[inline(never)]
+fn big_get<'a>(m: &'a IndexMap<Key, Value>, k: &str) -> Option<&'a Value> {
+    m.get(k)
+}
+
+impl Form {
+    /// Its values, to change or take out (`Map::values_mut`, and as a map is freed).
     #[inline(always)]
-    pub fn into_keys(self) -> indexmap::map::IntoKeys<Key, Value> {
-        self.into_inner().into_keys()
+    fn values_mut(&mut self) -> ValuesMut<'_> {
+        match self {
+            Form::Small(e) => ValuesMut::Small(e.iter_mut()),
+            Form::Big(m) => ValuesMut::Big(m.values_mut()),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for Map {
+    type Output = Value;
+    /// The value at `i`, as `IndexMap`'s `m[i]`.
+    #[inline(always)]
+    fn index(&self, i: usize) -> &Value {
+        match &self.form {
+            Form::Small(e) => &e[i].1,
+            Form::Big(m) => &m[i],
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for Map {
+    #[inline(always)]
+    fn index_mut(&mut self, i: usize) -> &mut Value {
+        self.value_at_mut(i)
     }
 }
 
@@ -442,24 +937,6 @@ impl std::ops::DerefMut for Items {
     }
 }
 
-impl std::ops::Deref for Map {
-    type Target = IndexMap<Key, Value>;
-    #[inline(always)]
-    fn deref(&self) -> &IndexMap<Key, Value> {
-        &self.map
-    }
-}
-
-impl std::ops::DerefMut for Map {
-    /// Changed: no longer what its record type made, and may hold a list or map now, as far as
-    /// anything knows.
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut IndexMap<Key, Value> {
-        self.mark = NESTS;
-        &mut self.map
-    }
-}
-
 impl From<Vec<Value>> for Items {
     #[inline(always)]
     fn from(v: Vec<Value>) -> Items {
@@ -468,25 +945,47 @@ impl From<Vec<Value>> for Items {
 }
 
 impl From<IndexMap<Key, Value>> for Map {
-    #[inline(always)]
+    /// One of up to `SMALL_MAP` entries made a list (FEEDBACK109.md, Q-1705; branch
+    /// feedback107-109).
+    #[inline]
     fn from(map: IndexMap<Key, Value>) -> Map {
-        Map { map, mark: NESTS }
+        if map.len() <= SMALL_MAP {
+            return Map { form: Form::Small(map.into_iter().collect()), mark: NESTS };
+        }
+        Map { form: Form::Big(Box::new(map)), mark: NESTS }
     }
 }
 
 impl<const N: usize> From<[(Key, Value); N]> for Map {
     fn from(a: [(Key, Value); N]) -> Map {
         let mark = if a.iter().any(|(_, v)| list_or_map(v)) { NESTS } else { 0 };
-        Map { map: IndexMap::from(a), mark }
+        let mut m = Map::with_capacity(N);
+        for (k, v) in a {
+            m.insert(k, v);
+        }
+        m.mark = mark;
+        m
     }
 }
 
 impl FromIterator<(Key, Value)> for Map {
+    /// As `IndexMap::from_iter`: a key given twice where it came first, with its last value; one
+    /// that says it has more than `SMALL_MAP` made as `IndexMap` makes one, the room it says.
     #[inline]
     fn from_iter<I: IntoIterator<Item = (Key, Value)>>(it: I) -> Map {
+        let it = it.into_iter();
         let mut nests = false;
-        let map = IndexMap::from_iter(it.into_iter().inspect(|(_, v)| nests |= list_or_map(v)));
-        Map { map, mark: if nests { NESTS } else { 0 } }
+        if it.size_hint().0 > SMALL_MAP {
+            let map = IndexMap::from_iter(it.inspect(|(_, v)| nests |= list_or_map(v)));
+            return Map { form: Form::Big(Box::new(map)), mark: if nests { NESTS } else { 0 } };
+        }
+        let mut m = Map::with_capacity(it.size_hint().0);
+        for (k, v) in it {
+            nests |= list_or_map(&v);
+            m.insert(k, v);
+        }
+        m.mark = if nests { NESTS } else { 0 };
+        m
     }
 }
 
@@ -494,25 +993,44 @@ impl Extend<(Key, Value)> for Map {
     #[inline]
     fn extend<I: IntoIterator<Item = (Key, Value)>>(&mut self, it: I) {
         self.mark = NESTS;
-        self.map.extend(it)
+        match &mut self.form {
+            Form::Big(m) => m.extend(it),
+            Form::Small(_) => {
+                // One by one, a list until the entry past `SMALL_MAP` keys arrives (a key given
+                // many times is one), and what is left then given to the table, which takes room
+                // for it as its own `extend` does (FEEDBACK109.md, Q-1705's review; branch
+                // feedback107-109).
+                let mut it = it.into_iter();
+                while let Some((k, v)) = it.next() {
+                    self.insert(k, v);
+                    if let Form::Big(m) = &mut self.form {
+                        m.extend(it);
+                        break;
+                    }
+                }
+                self.mark = NESTS;
+            }
+        }
     }
 }
 
 impl IntoIterator for Map {
     type Item = (Key, Value);
-    type IntoIter = indexmap::map::IntoIter<Key, Value>;
+    type IntoIter = IntoIter;
     #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.into_inner().into_iter()
+    fn into_iter(self) -> IntoIter {
+        match self.into_form() {
+            Form::Small(e) => IntoIter::Small(e.into_iter()),
+            Form::Big(m) => IntoIter::Big(m.into_iter()),
+        }
     }
 }
 
 impl<'a> IntoIterator for &'a mut Map {
     type Item = (&'a Key, &'a mut Value);
-    type IntoIter = indexmap::map::IterMut<'a, Key, Value>;
+    type IntoIter = IterMut<'a>;
     fn into_iter(self) -> Self::IntoIter {
-        self.mark = NESTS;
-        self.map.iter_mut()
+        self.iter_mut()
     }
 }
 
@@ -526,9 +1044,10 @@ impl<'a> IntoIterator for &'a Items {
 
 impl<'a> IntoIterator for &'a Map {
     type Item = (&'a Key, &'a Value);
-    type IntoIter = indexmap::map::Iter<'a, Key, Value>;
+    type IntoIter = Iter<'a>;
+    #[inline(always)]
     fn into_iter(self) -> Self::IntoIter {
-        self.map.iter()
+        self.iter()
     }
 }
 
@@ -618,7 +1137,7 @@ impl Drop for Map {
     fn drop(&mut self) {
         // One that holds no list or map, the commonest (a page's rows), as before (`NESTS`).
         if self.mark & NESTS != 0 {
-            free_map_deep(&mut self.map);
+            free_map_deep(&mut self.form);
         }
     }
 }
@@ -626,7 +1145,7 @@ impl Drop for Map {
 /// `Map::drop` of one that may hold a list or map: each value dropped as a list's items are
 /// (`drop_value_at`), the rest left to the map's own drop.
 #[inline(never)]
-fn free_map_deep(m: &mut IndexMap<Key, Value>) {
+fn free_map_deep(m: &mut Form) {
     for x in m.values_mut() {
         if list_or_map(x) {
             // SAFETY: the value is read out once and `Nil` put in its place.
@@ -712,7 +1231,7 @@ fn free_list_owned(items: Items) {
 fn free_map_owned(m: Map) {
     let m = std::mem::ManuallyDrop::new(m);
     // SAFETY: `m` is never dropped, so its map is moved out once.
-    let mut inner: IndexMap<Key, Value> = unsafe { std::ptr::read(&m.map) };
+    let mut inner: Form = unsafe { std::ptr::read(&m.form) };
     let mut later: Vec<Value> = Vec::new();
     free_map_at(&mut inner, 1, &mut later);
     drop(inner);
@@ -724,7 +1243,7 @@ fn free_map_owned(m: Map) {
 /// Each value of `m` that this map alone holds and could go on down taken out and freed `depth`
 /// levels down (`free_owned`).
 #[inline(always)]
-fn free_map_at(m: &mut IndexMap<Key, Value>, depth: u32, later: &mut Vec<Value>) {
+fn free_map_at(m: &mut Form, depth: u32, later: &mut Vec<Value>) {
     for x in m.values_mut() {
         if owns(x) {
             free_owned(std::mem::replace(x, Value::Nil), depth, later);
@@ -807,7 +1326,7 @@ fn free_owned(v: Value, depth: u32, later: &mut Vec<Value>) {
                 // As a list's: its own `Drop` passed by.
                 let fields = std::mem::ManuallyDrop::new(fields);
                 // SAFETY: `fields` is never dropped, so its map is moved out once.
-                let mut inner: IndexMap<Key, Value> = unsafe { std::ptr::read(&fields.map) };
+                let mut inner: Form = unsafe { std::ptr::read(&fields.form) };
                 if depth >= FREE_DEEP {
                     later.extend(inner.values_mut().filter(|x| owns(x)).map(|x| std::mem::replace(x, Value::Nil)));
                 } else {
@@ -1767,6 +2286,24 @@ const TEXT_HEAD: usize = 16;
 /// The room a map of one to three entries takes: its table's least.
 const MAP_LEAST: usize = 3;
 
+/// The room a map kept as a list (`SMALL_MAP`) takes given its first entry: a `Vec`'s least
+/// (FEEDBACK109.md, Q-1705; branch feedback107-109).
+const SMALL_LEAST: usize = 4;
+
+/// What an `IndexMap` takes besides its entries' room, apart from the map that holds it: one past
+/// `SMALL_MAP` entries (FEEDBACK109.md, Q-1705; branch feedback107-109).
+const BIG_HEAD: usize = std::mem::size_of::<IndexMap<Key, Value>>();
+
+/// The room a map made for `n` entries takes besides its head (`Map::with_capacity`): a list of
+/// them, or past `SMALL_MAP` an `IndexMap` (FEEDBACK109.md, Q-1705; branch feedback107-109).
+fn map_room(n: usize) -> usize {
+    if n <= SMALL_MAP {
+        n * SMALL_ENTRY_BYTES
+    } else {
+        BIG_HEAD.saturating_add(n.saturating_mul(ENTRY_BYTES))
+    }
+}
+
 /// `v` with the marks of a value sent from a page made into what they stand for, as
 /// `interp::from_island_json` reads them from serde's tree, read straight into values first
 /// (`Value::parse_json_body`): `{"$dec": t}` a decimal, `{"$int": t}` an int, `{"$quillo_err": x}`
@@ -1882,7 +2419,7 @@ fn marks_in(v: &Value, files: Option<&Map>, depth: usize, left: &mut usize) -> R
                         return Ok(Some(Value::err(next(x, None, left)?.unwrap_or_else(|| x.clone()))));
                     }
                     ("$", Value::List(a), _) if a.len() == 2 && matches!(a[0], Value::Str(_)) => {
-                        take_room(left, MAP_HEAD + MAP_LEAST * ENTRY_BYTES)?;
+                        take_room(left, MAP_HEAD + SMALL_LEAST * SMALL_ENTRY_BYTES)?;
                         let mut one = Map::new();
                         let x = next(&a[1], files, left)?.unwrap_or_else(|| a[1].clone());
                         one.insert(a[0].display().into(), x);
@@ -1893,7 +2430,7 @@ fn marks_in(v: &Value, files: Option<&Map>, depth: usize, left: &mut usize) -> R
                     ("$dec" | "$int", x, Some(_)) => {
                         return match next(x, None, left)? {
                             Some(y) => {
-                                take_room(left, MAP_HEAD + MAP_LEAST * ENTRY_BYTES)?;
+                                take_room(left, MAP_HEAD + SMALL_LEAST * SMALL_ENTRY_BYTES)?;
                                 let mut one = Map::new();
                                 one.insert(k.clone(), y);
                                 Ok(Some(Value::map(one)))
@@ -1911,7 +2448,7 @@ fn marks_in(v: &Value, files: Option<&Map>, depth: usize, left: &mut usize) -> R
                         let o = match &mut out {
                             Some(o) => o,
                             None => {
-                                take_room(left, MAP_HEAD + m.len().max(MAP_LEAST).saturating_mul(ENTRY_BYTES))?;
+                                take_room(left, MAP_HEAD.saturating_add(map_room(m.len())))?;
                                 let mut o = Map::with_capacity(m.len());
                                 o.extend(m.iter().take(i).map(|(k, x)| (k.clone(), x.clone())));
                                 out.insert(o)
@@ -2454,6 +2991,11 @@ type Pairs = smallvec::SmallVec<[(Key, Value); PAIRS_IN_PLACE]>;
 #[cold]
 #[inline(never)]
 fn grown_from<const ROOM: bool, E: serde::de::Error>(pairs: &mut Pairs) -> Result<Map, E> {
+    // An `IndexMap` once its entries are past `SMALL_MAP`, which this one's will be
+    // (FEEDBACK109.md, Q-1705; branch feedback107-109).
+    if ROOM {
+        room(BIG_HEAD)?;
+    }
     let mut out = Map::new();
     for (k, v) in pairs.drain(..) {
         insert_grown::<ROOM, E>(&mut out, k, v)?;
@@ -2480,8 +3022,9 @@ fn insert_grown<const ROOM: bool, E: serde::de::Error>(out: &mut Map, k: Key, v:
 #[inline(always)]
 fn sized_map<const ROOM: bool, E: serde::de::Error>(pairs: &mut Pairs) -> Result<Map, E> {
     let n = pairs.len();
+    // A list of its entries, with no table (FEEDBACK109.md, Q-1705; branch feedback107-109).
     if ROOM {
-        room(n.saturating_mul(ENTRY_BYTES))?;
+        room(n.saturating_mul(SMALL_ENTRY_BYTES))?;
     }
     map_of(n).map_err(|_| over_in_json())?;
     let mut out = Map::with_capacity(n);
@@ -2501,11 +3044,11 @@ fn sized_map<const ROOM: bool, E: serde::de::Error>(pairs: &mut Pairs) -> Result
 #[inline(never)]
 fn without_room_for_twice<const ROOM: bool>(out: Map, n: usize) -> Map {
     let mut exact = Map::with_capacity(out.len());
-    for (k, v) in out.into_inner() {
+    for (k, v) in out {
         exact.insert(k, v);
     }
     if ROOM {
-        JSON.with(|j| j.room.set(j.room.get().saturating_add(n.saturating_sub(exact.capacity()) * ENTRY_BYTES)));
+        JSON.with(|j| j.room.set(j.room.get().saturating_add(n.saturating_sub(exact.capacity()) * SMALL_ENTRY_BYTES)));
     }
     exact
 }
@@ -5244,6 +5787,10 @@ fn set_by_text(m: &mut Arc<Map>, k: &Value, x: &mut Value) -> bool {
 pub const ITEM_BYTES: usize = std::mem::size_of::<Value>();
 pub const ENTRY_BYTES: usize = std::mem::size_of::<(Key, Value)>() + 24;
 
+/// Bytes an entry takes in a map of up to `SMALL_MAP`, a plain list: its key and value, with no
+/// hash and no table (FEEDBACK109.md, Q-1705; branch feedback107-109).
+pub const SMALL_ENTRY_BYTES: usize = std::mem::size_of::<(Key, Value)>();
+
 /// Whether a list with no room left, `cap` items, may grow: the room it grows to, twice it,
 /// compared with `--max-memory` once that is large; one it refuses goes the long way, to `push`,
 /// which says so (FEEDBACK71.md, Q-977; branch security).
@@ -5276,7 +5823,7 @@ pub fn map_may_grow_to(m: &Map, k: &str) -> bool {
 /// The same for a map given a key it may not have.
 #[inline(always)]
 pub fn map_may_grow(m: &Arc<Map>, k: &str) -> bool {
-    m.len() != m.capacity() || m.capacity() < crate::httpd::LARGE / (2 * ENTRY_BYTES) || map_grows(m, k)
+    !m.is_full() || m.capacity() < crate::httpd::LARGE / (2 * ENTRY_BYTES) || map_grows(m, k)
 }
 
 #[cold]
@@ -5329,7 +5876,7 @@ pub fn push_held(l: &mut Vec<Value>, x: Value) -> Result<(), crate::httpd::OverM
 /// `m.insert(k, x)`, where `--max-memory` lets `m` grow to take `k` (see `push_held`).
 #[inline(always)]
 pub fn insert_held(m: &mut Map, k: Key, x: Value) -> Result<(), crate::httpd::OverMemory> {
-    if m.len() == m.capacity() && m.capacity() >= crate::httpd::LARGE / (2 * ENTRY_BYTES) && !map_grows(m, &k) {
+    if m.is_full() && m.capacity() >= crate::httpd::LARGE / (2 * ENTRY_BYTES) && !map_grows(m, &k) {
         return Err(crate::httpd::OverMemory);
     }
     m.insert(k, x);
@@ -5722,7 +6269,7 @@ pub(crate) fn update_inside_lazy(whole: &mut Value, key: &Value, start: impl FnO
             if let Some(x) = m.get_mut(k) {
                 return change(x, last, inner);
             }
-            if m.len() == m.capacity() && !map_may_grow_to(m, k) {
+            if m.is_full() && !map_may_grow_to(m, k) {
                 return false;
             }
             let Some(mut x) = start() else { return false };

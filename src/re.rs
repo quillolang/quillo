@@ -1039,7 +1039,11 @@ struct Guard {
 
 impl Guard {
     /// The DFA back from where a match ends, made the first time one is needed; None where it
-    /// cannot be (the call then gives up).
+    /// cannot be (the call then gives up). Written into `Guarding::find`, which asks for it at
+    /// each match: once src/value.rs's code grew, rustc left it a call there, 12 instructions a
+    /// match more (`re.split` of 1.2M words +1.3%; FEEDBACK109.md, Q-1705's review; branch
+    /// feedback107-109).
+    #[inline(always)]
     fn reverse(&self) -> Option<&hybrid::dfa::DFA> {
         self.reverse
             .get_or_init(|| {
@@ -1050,7 +1054,9 @@ impl Guard {
     }
 
     /// The one-pass DFA, made the first time a match's groups are looked for; only for groups,
-    /// which a pattern without any never looks for.
+    /// which a pattern without any never looks for. Written into its callers, as `reverse` is
+    /// (FEEDBACK109.md, Q-1705's review; branch feedback107-109).
+    #[inline(always)]
     fn onepass(&self) -> Option<&regex_automata::dfa::onepass::DFA> {
         self.onepass
             .get_or_init(|| {

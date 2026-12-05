@@ -1446,7 +1446,7 @@ pub(crate) fn set_of(args: Vec<Value>, line: u32) -> R {
     // first, out of the way (FEEDBACK71.md, Q-977; branch security). One another holds is copied
     // as it was.
     let mm = crate::value::sole(&mut m);
-    if mm.len() == mm.capacity() && !crate::value::map_may_grow_to(mm, &k) {
+    if mm.is_full() && !crate::value::map_may_grow_to(mm, &k) {
         return Err(crate::httpd::OverMemory.at(line));
     }
     mm.insert(k.into(), v);

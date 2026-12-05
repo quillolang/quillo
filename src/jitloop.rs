@@ -997,16 +997,52 @@ unsafe extern "C" fn map_count(map: *mut Value, key: i64, op: u64, st: u64, sb: 
     };
     let mut digits = [0u8; 20];
     let k = count_key(key, &mut digits);
+    let by = value_of(of_tag(mt), mb);
+    let opn = OPS[op as usize];
+    // The commonest, a key it has in a map no one else holds: its value's place found once, the
+    // map's form looked at once, and the count read and written there (FEEDBACK109.md, Q-1705's
+    // review; branch feedback107-109). Else, as below.
+    if let Some(mm) = std::sync::Arc::get_mut(m) {
+        if let Some(slot) = map_slot(mm, k) {
+            let ints = match (&*slot, &by) {
+                (Value::Int(x), Value::Int(y)) => crate::interp::int_op(opn, *x, *y),
+                _ => None,
+            };
+            let now = match ints {
+                Some(v) => {
+                    // An int has nothing to let go of.
+                    std::mem::forget(by);
+                    Ok(v)
+                }
+                None => binop(opn, slot.clone(), by, line as u32),
+            };
+            return match now {
+                Ok(now) => {
+                    if matches!(slot, Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Nil) {
+                        // SAFETY: what is overwritten owns nothing (see `count_key`).
+                        unsafe { std::ptr::write(slot, now) }
+                    } else {
+                        *slot = now;
+                    }
+                    0
+                }
+                Err(e) => failed(cx, e),
+            };
+        }
+    }
+    // Where it is, a call that goes on to the table's search for a map past 8 keys, and what it
+    // holds read by its place, with no frame of its own (FEEDBACK109.md, Q-1705; branch
+    // feedback107-109).
     let at = map_index_of(m, k);
-    let old = match at {
-        Some(i) => m[i].clone(),
+    let old = match at.and_then(|i| m.get_index(i)) {
+        Some((_, x)) => x.clone(),
         None => value_of(of_tag(st), sb),
     };
     // A new key in a map with no room left grows it: asked about first under `--max-memory`
     // once that is large (FEEDBACK71.md, Q-977; branch security), by the room it grows to as the
     // interpreter's `set` asks, a map made at its size to its table's room (FEEDBACK109.md,
     // Q-1704's review; branch feedback107-109).
-    if at.is_none() && m.len() == m.capacity() && !value::map_may_grow_to(m, k) {
+    if at.is_none() && m.is_full() && !value::map_may_grow_to(m, k) {
         return failed(cx, crate::httpd::OverMemory.at(line as u32));
     }
     // Two ints as the interpreter's `eval` takes them first (`int_op`, `binop` where it has no
@@ -1014,8 +1050,6 @@ unsafe extern "C" fn map_count(map: *mut Value, key: i64, op: u64, st: u64, sb: 
     // make up the 16 the map's look-up took more since its table's code (indexmap's `Core`) went to
     // a unit of its own, as nothing in this file had changed: `int histogram` was +2.3% (the speed
     // round 2 of 0.8.11; FEEDBACK83.md, Q-1300; FEEDBACK55.md, string speed; branch feedback82-85).
-    let by = value_of(of_tag(mt), mb);
-    let opn = OPS[op as usize];
     let ints = match (&old, &by) {
         (Value::Int(x), Value::Int(y)) => crate::interp::int_op(opn, *x, *y),
         _ => None,
@@ -1031,14 +1065,14 @@ unsafe extern "C" fn map_count(map: *mut Value, key: i64, op: u64, st: u64, sb: 
     match now {
         Ok(now) => {
             let m = value::sole(m);
-            match at {
+            match at.and_then(|i| m.get_index_mut(i)) {
                 // A number in its place is written over with nothing to let go of, and no call
                 // made to let go of it (see `count_key`).
-                Some(i) if matches!(m[i], Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Nil) => {
+                Some((_, slot)) if matches!(slot, Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Nil) => {
                     // SAFETY: what is overwritten owns nothing.
-                    unsafe { std::ptr::write(&mut m[i], now) }
+                    unsafe { std::ptr::write(slot, now) }
                 }
-                Some(i) => m[i] = now,
+                Some((_, slot)) => *slot = now,
                 None => map_insert(m, k, now),
             }
             0
@@ -1087,7 +1121,12 @@ fn not_a_map(cx: *mut Cx, line: u64) -> u64 {
 // string speed; branch feedback82-85).
 #[inline(never)]
 fn map_index_of(m: &value::Map, k: &str) -> Option<usize> {
-    m.get_index_of(k)
+    m.index_of_apart(k)
+}
+
+#[inline(never)]
+fn map_slot<'a>(m: &'a mut value::Map, k: &str) -> Option<&'a mut Value> {
+    m.slot_apart(k)
 }
 
 

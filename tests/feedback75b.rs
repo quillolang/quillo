@@ -285,14 +285,16 @@ fn a_server_fns_arguments_are_read_with_a_budget() {
 
 /// Under `--max-memory`, what a call's marks make is counted with what its JSON made: 140,000
 /// `{"$":["k",0]}` (3.8 KB of gzip) made 152 MB and a 200 under 64 MB; now the request's stop
-/// within the limit's room; 10,000 are read (FEEDBACK75.md, Q-1052's review; branch feedback75)
+/// within the limit's room; 10,000 are read (FEEDBACK75.md, Q-1052's review; branch feedback75).
+/// A map of up to 8 entries is a list of them, with no table: 145,298 marks fit, and 145,299 are
+/// the stop (111,130 and 111,131 with a table; FEEDBACK109.md, Q-1705; branch feedback107-109).
 #[test]
 fn a_calls_marks_are_held_with_its_json() {
     let _one = serial();
     let mut it = app(ADD);
     let _limit = Limit::set(64 << 20);
     let marks = |n: usize| format!("[{}]", list_of(r#"{"$":["k",0]}"#, n));
-    let (r, peak) = peak_of(|| rpc(&mut it, "tally", &marks(140_000)));
+    let (r, peak) = peak_of(|| rpc(&mut it, "tally", &marks(145_299)));
     assert_eq!(r, (500, r#"{"error":"this request's value would be bigger than --max-memory allows (64MB)"}"#.to_string()));
     assert!(peak < 80 * MB, "{} MB", peak / MB);
     assert_eq!(rpc(&mut it, "tally", &marks(10_000)), (200, r#"{"ok":10000}"#.to_string()));
@@ -574,11 +576,13 @@ fn under_a_memory_limit_a_visitors_json_has_its_room() {
     let (r, peak) = peak_of(|| Value::parse_json_body(&maps, true));
     let (_, made) = r.unwrap().unwrap();
     assert!(made > 30_000 * 64 && made <= 8 << 20 && peak <= (8 << 20) + MB, "made {} peak {}", made, peak);
-    let maps = list_of("{}", 100_000);
+    // A map with no table counts less: 131,071 empty maps fit, 131,072 are the stop (65,536 and
+    // 65,537 with a table; FEEDBACK109.md, Q-1705; branch feedback107-109).
+    let maps = list_of("{}", 131_072);
     let (r, peak) = peak_of(|| Value::parse_json_body(&maps, true));
     assert!(r.is_err());
     assert!(peak < 12 * MB, "{} MB", peak / MB);
-    let unheld = Value::parse_json_body(&list_of("{}", 100_000), false).unwrap();
+    let unheld = Value::parse_json_body(&list_of("{}", 131_072), false).unwrap();
     assert!(unheld.is_err_and(|e| e.to_string().contains("--max-memory allows (8MB)")));
     let one_key = list_of(r#"{"a":0}"#, 920_000);
     let (r, peak) = peak_of(|| Value::parse_json_body(&one_key, true));
@@ -609,7 +613,10 @@ fn every_path_takes_a_visitors_json_with_its_room() {
     checked(&d, "app.qwe");
     let json = [("Content-Type", "application/json")];
     {
-        let (g, port) = serve(&d, "app.qwe", &["--max-memory", "64MB"], &[], "every.log");
+        // Under 32 MB, where it was 64: an empty map with no table counts 64 bytes with its place
+        // in the list, so that under 64 MB a million of them fit before the budget of values
+        // stops them (524,287 fit under 32 MB; FEEDBACK109.md, Q-1705; branch feedback107-109).
+        let (g, port) = serve(&d, "app.qwe", &["--max-memory", "32MB"], &[], "every.log");
         let maps = list_of("{}", 1_000_000);
         for path in ["/ignore", "/no-such-path", "/json"] {
             let (r, grew) = rss_growth(g.0.id(), || raw(port, "POST", path, &json, maps.as_bytes()));

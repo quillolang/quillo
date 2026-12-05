@@ -555,7 +555,8 @@ mod q1704_sized_maps {
     fn a_visitors_json_rows_at_the_memory_limit_are_counted_at_their_size() {
         // A request's JSON body under --max-memory 1MB, counted with all it makes: 2,000 rows of
         // 4 fields were a 500 on HEAD (1,498 fit, each counted at room for 7), and are read now
-        // (2,205 fit; 2,792 with a value of 16 bytes, Q-1703); 4,000 are still the request's stop.
+        // (2,205 fit; 2,792 with a value of 16 bytes, Q-1703; 4,410 kept as lists, Q-1705); 4,411
+        // are the request's stop.
         // A map of more than 8 entries is grown and counted as before: 14,336 keys fit and 14,337
         // do not (7,168 and 7,169 with a value of 32 bytes), and a key given 20,000 times is one
         // entry (FEEDBACK109.md, Q-1704 and its review).
@@ -578,7 +579,7 @@ mod q1704_sized_maps {
         let rows = |n: usize| format!("[{}]", (0..n).map(|i| format!("{{\"id\":{},\"a\":1,\"b\":2,\"c\":3}}", i)).collect::<Vec<_>>().join(","));
         let a = support::send(s.port, "POST", "/n", &json, &rows(2_000));
         assert_eq!((a.status, a.body.as_str()), (200, "2000"), "Q-1704: 2,000 rows of 4 fields under 1MB");
-        assert_eq!(support::send(s.port, "POST", "/n", &json, &rows(4_000)).status, 500);
+        assert_eq!(support::send(s.port, "POST", "/n", &json, &rows(4_411)).status, 500);
         assert_eq!(support::send(s.port, "POST", "/n", &json, &object(14_336)).body, "14336");
         assert_eq!(support::send(s.port, "POST", "/n", &json, &object(14_337)).status, 500);
         let twice = format!("{{{}}}", vec!["\"a\":1"; 20_000].join(","));
@@ -1220,5 +1221,234 @@ fn __t() {
         let a = support::send(s.port, "POST", "/n", &json, &ints(32_768));
         assert_eq!((a.status, a.body.as_str()), (200, "32768"), "Q-1703: a JSON list of 32,768 ints under 1MB");
         assert_eq!(support::send(s.port, "POST", "/n", &json, &ints(32_769)).status, 500);
+    }
+}
+
+// ---- Q-1705: a small map pays a hash table and a hasher it does not need --------------------
+
+mod q1705_small_maps {
+    use super::*;
+    use quillo::value::{Key, Map};
+    use quillo::Value;
+
+    const WORD: usize = std::mem::size_of::<usize>();
+
+    /// Bytes a map value of `n` entries kept as a list holds, its keys short and its values ints:
+    /// its `Arc` (two counts and the map's four words) and the `n` keys and values, nothing more.
+    fn listed(n: usize) -> usize {
+        2 * WORD + std::mem::size_of::<Map>() + n * std::mem::size_of::<(Key, Value)>()
+    }
+
+    /// An object of `n` keys, `{"k0":0,...}`, and how a map of it shows.
+    fn object(n: usize) -> (String, String) {
+        let text = format!("{{{}}}", (0..n).map(|i| format!("\"k{}\":{}", i, i)).collect::<Vec<_>>().join(","));
+        let shown = if n == 0 { "{}".to_string() } else { format!("{{ {} }}", (0..n).map(|i| format!("k{}: {}", i, i)).collect::<Vec<_>>().join(", ")) };
+        (text, shown)
+    }
+
+    fn keys(m: &Map) -> Vec<String> {
+        m.keys().map(|k| k.as_str().to_string()).collect()
+    }
+
+    #[test]
+    fn a_map_of_up_to_eight_entries_is_its_entries_and_no_table() {
+        // A map is four words, where it was ten (an `IndexMap` and its hasher in place); up to 8
+        // entries its keys and values are a list, 40 bytes an entry with no hash, and no table: a
+        // row of 4 int fields read from JSON or written as a literal takes 208 bytes (HEAD: 484).
+        // The edges: none, one, 4, exactly 8; 9 and 100 have a table, as before.
+        assert_eq!(std::mem::size_of::<Map>(), 4 * WORD, "Q-1705: a map's size");
+        let mut src = String::new();
+        for n in [0usize, 1, 4, 8, 9, 100] {
+            src += &format!("fn lit{}(i) {{\n    return {{ {} }}\n}}\n", n, (0..n).map(|f| format!("k{}: i * 0 + {}", f, f)).collect::<Vec<_>>().join(", "));
+        }
+        let mut it = loaded(&src);
+        for n in [0usize, 1, 4, 8, 9, 100] {
+            let (text, shown) = object(n);
+            let v = Value::parse_json(&text).unwrap();
+            assert_eq!(v.repr(), shown, "{} keys from JSON", n);
+            let name = format!("lit{}", n);
+            drop(called(&mut it, &name, vec![Value::Int(1)]));
+            let lit = called(&mut it, &name, vec![Value::Int(1)]);
+            assert_eq!(lit.repr(), shown, "{} keys as a literal", n);
+            for (how, v) in [("JSON", v), ("a literal", lit)] {
+                let bytes = held(v);
+                if n <= 8 {
+                    assert_eq!(bytes, listed(n), "Q-1705: bytes held by a map of {} keys read from {}", n, how);
+                } else {
+                    // Its entries with their hashes and a table beside them, in a box of its own.
+                    assert!(bytes > listed(n) + n * WORD + 9 * WORD, "Q-1705: {} keys from {} take {} bytes: no table?", n, how, bytes);
+                }
+            }
+        }
+        assert_eq!(listed(4), 208, "a row of 4 fields");
+    }
+
+    #[test]
+    fn the_ninth_key_makes_a_table_once_and_taking_keys_out_keeps_it() {
+        let k = |i: usize| Key::new(&format!("k{}", i));
+        let mut m = Map::new();
+        for i in 0..8 {
+            m.insert(k(i), Value::Int(i as i64));
+            // A list's room: 4, then 8, and no more (HEAD: a table's 3, 7, then 14).
+            assert_eq!(m.capacity(), if i < 4 { 4 } else { 8 }, "Q-1705: room for {} keys", i + 1);
+        }
+        assert_eq!(held(Value::map(m.clone())), listed(8), "Q-1705: 8 keys");
+        // A key it has, given again at 8: its value replaced where it is, still a list.
+        assert_eq!(m.insert(k(3), Value::Int(33)).map(|v| v.repr()), Some("3".into()));
+        assert_eq!((m.len(), m.capacity()), (8, 8));
+        assert_eq!(keys(&m), ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"]);
+        // The 9th key: a table, with the room a map grown key by key had then (14), so that it
+        // grows on, and is counted under --max-memory, as before.
+        assert!(m.insert(k(8), Value::Int(8)).is_none());
+        assert_eq!((m.len(), m.capacity()), (9, 14), "Q-1705: the 9th key");
+        assert_eq!(keys(&m), ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"]);
+        assert_eq!(m.get("k3").map(|v| v.repr()), Some("33".into()));
+        // Taken back under 8, it keeps its table (no going back and forth at the edge), in order.
+        for i in 0..6 {
+            assert_eq!(m.shift_remove(&format!("k{}", i) as &str).map(|v| v.repr()), Some(if i == 3 { "33".into() } else { i.to_string() }));
+        }
+        assert_eq!((keys(&m), m.capacity()), (vec!["k6".to_string(), "k7".into(), "k8".into()], 14), "Q-1705: under 8 again");
+        m.insert(k(0), Value::Int(0));
+        assert_eq!(keys(&m), ["k6", "k7", "k8", "k0"]);
+        // Each removal as it was, in both forms: `swap_remove` puts the last in its place,
+        // `shift_remove` moves the rest up; a key it does not have changes nothing.
+        let mut small: Map = (0..5).map(|i| (k(i), Value::Int(i as i64))).collect();
+        let mut big: Map = (0..12).map(|i| (k(i), Value::Int(i as i64))).collect();
+        assert_eq!((small.capacity(), big.capacity()), (5, 12));
+        for m in [&mut small, &mut big] {
+            let last = m.len() - 1;
+            assert_eq!(m.swap_remove("k1").map(|v| v.repr()), Some("1".into()));
+            assert_eq!(m.get_index(1).map(|(k, _)| k.as_str().to_string()), Some(format!("k{}", last)));
+            assert_eq!(m.shift_remove("k2").map(|v| v.repr()), Some("2".into()));
+            assert_eq!(m.get_index(1).map(|(k, _)| k.as_str().to_string()), Some(format!("k{}", last)));
+            assert_eq!(m.get_index(2).map(|(k, _)| k.as_str().to_string()), Some("k3".into()));
+            assert!(m.shift_remove("nope").is_none() && m.swap_remove("nope").is_none());
+            assert_eq!(m.get_index_of("k3"), Some(2));
+        }
+        // A key given twice where it came first, with its last value; unicode keys and long ones.
+        let twice: Map = [("é", 1), ("😀", 2), ("a key that is longer than 22 bytes", 3), ("é", 4)].into_iter().map(|(k, v)| (Key::new(k), Value::Int(v))).collect();
+        assert_eq!(Value::map(twice).repr(), "{ é: 4, \"😀\": 2, \"a key that is longer than 22 bytes\": 3 }");
+    }
+
+    #[test]
+    fn maps_read_and_change_as_before_in_both_forms() {
+        // What a program sees of a map is as it was, whichever form it has: the order keys came in,
+        // after removals too; a key given again; ints as keys (their text); a map as a key (its
+        // text) and in `unique`; a map of 8 against the same of more than 8 taken down to 8,
+        // compared both ways; JSON's order; a count loop that goes past 8 keys, compiled or not.
+        // The rows it makes take a list's bytes (HEAD: a table's).
+        let src = r#"fn grown(n) {
+    let m = {}
+    for i in 0..n {
+        m = set(m, "k" + str(i), i)
+    }
+    return m
+}
+fn taken() {
+    let m = grown(12)
+    for i in 0..6 {
+        m = remove(m, "k" + str(i * 2))
+    }
+    return m
+}
+fn same() {
+    let big = grown(20)
+    for i in 8..20 {
+        big = remove(big, "k" + str(i))
+    }
+    let small = { k7: 7, k6: 6, k5: 5, k4: 4, k3: 3, k2: 2, k1: 1, k0: 0 }
+    return [big == small, small == big, big == grown(8), set(big, "k3", 33) == small, keys(set(big, "new", 1))]
+}
+fn ints() {
+    let m = {}
+    for i in 0..12 {
+        m = set(m, 11 - i, i)
+    }
+    return [m, m[3], set({}, { a: 1 }, 2), [{ a: 1, b: 2 }, { b: 2, a: 1 }, { a: 1 }] | unique()]
+}
+fn tally(n, by) {
+    let c = {}
+    for i in 0..n {
+        let k = i % by
+        c = c | set(k, get(c, k, 0) + 1)
+    }
+    return c
+}
+fn shown() {
+    let u = { "😀": 1, "é": 2, "日本": 3 }
+    return [json.stringify(u), u["é"], has(u, "日本"), remove({ a: 1, b: 2, c: 3, d: 4 }, "b"), merge({ a: 1, b: 2 }, { b: 3, c: 4 }), json.parse("{\"a\":1,\"b\":2,\"a\":3}")]
+}
+fn row(i) {
+    return { id: i, total: i * 2, paid: 1, n: 0 }
+}
+"#;
+        let mut it = loaded(src);
+        let r = |it: &mut quillo::Interp, f: &str, args: Vec<Value>| called(it, f, args).repr();
+        assert_eq!(r(&mut it, "grown", vec![Value::Int(12)]), "{ k0: 0, k1: 1, k2: 2, k3: 3, k4: 4, k5: 5, k6: 6, k7: 7, k8: 8, k9: 9, k10: 10, k11: 11 }");
+        assert_eq!(r(&mut it, "taken", vec![]), "{ k1: 1, k3: 3, k5: 5, k7: 7, k9: 9, k11: 11 }");
+        assert_eq!(r(&mut it, "same", vec![]), "[true, true, true, false, [\"k0\", \"k1\", \"k2\", \"k3\", \"k4\", \"k5\", \"k6\", \"k7\", \"new\"]]");
+        assert_eq!(
+            r(&mut it, "ints", vec![]),
+            r#"[{ "11": 0, "10": 1, "9": 2, "8": 3, "7": 4, "6": 5, "5": 6, "4": 7, "3": 8, "2": 9, "1": 10, "0": 11 }, 8, { "{ a: 1 }": 2 }, [{ a: 1, b: 2 }, { a: 1 }]]"#
+        );
+        assert_eq!(r(&mut it, "shown", vec![]), r#"["{\"😀\":1,\"é\":2,\"日本\":3}", 2, true, { a: 1, c: 3, d: 4 }, { a: 1, b: 3, c: 4 }, { a: 3, b: 2 }]"#);
+        assert_eq!(r(&mut it, "tally", vec![Value::Int(100), Value::Int(8)]), r#"{ "0": 13, "1": 13, "2": 13, "3": 13, "4": 12, "5": 12, "6": 12, "7": 12 }"#);
+        assert_eq!(r(&mut it, "tally", vec![Value::Int(100), Value::Int(9)]), r#"{ "0": 12, "1": 11, "2": 11, "3": 11, "4": 11, "5": 11, "6": 11, "7": 11, "8": 11 }"#);
+        drop(called(&mut it, "row", vec![Value::Int(1)]));
+        assert_eq!(held(called(&mut it, "row", vec![Value::Int(1)])), listed(4), "Q-1705: bytes a row of 4 fields");
+        // The count loop compiled and not, across 8 keys: the same counts.
+        let d = support::temp_dir("feedback109-q1705-count");
+        std::fs::write(d.join("count.qwe"), format!("{}print(tally(1000, 13))\nprint(tally(1000, 8))\nprint(tally(1000, 9))\n", &src[src.find("fn tally").unwrap()..src.find("fn shown").unwrap()])).unwrap();
+        let mut said = Vec::new();
+        for jit in ["1", "0"] {
+            let mut child = Command::new(quillo()).current_dir(&d).args(["run", "count.qwe"]).env("QUILLO_JIT", jit).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            support::stop_with_tests(&child);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while child.try_wait().unwrap().is_none() {
+                assert!(Instant::now() < deadline, "still running after a minute");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "QUILLO_JIT={}: {}", jit, String::from_utf8_lossy(&out.stderr));
+            said.push(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        assert_eq!(said[0], said[1], "compiled and not");
+        assert!(said[0].starts_with("{ \"0\": 77, \"1\": 77, \"2\": 77,") && said[0].contains("\"12\": 76 }\n{ \"0\": 125,"), "{}", said[0]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_visitors_json_rows_at_the_memory_limit_are_counted_as_lists() {
+        // A request's JSON body under --max-memory 1MB, counted at what it makes: a row of up to 8
+        // fields is its map and its entries, 40 bytes each, with no table: rows of 4 fields fit
+        // up to 4,410 (HEAD: 2,792), of one field 8,936 (5,734), empty maps 16,383 (8,192), and
+        // one more is the request's stop. A row of 9 fields has its table in a box of its own
+        // (72 bytes) and its map is smaller (48): 1,015 fit (1,024). An object of more than 8 keys
+        // grows and is counted as before: 14,336 keys fit and 14,337 do not (FEEDBACK109.md,
+        // Q-1705).
+        let dir = support::temp_dir("feedback109-q1705-body");
+        std::fs::write(dir.join("main.qwe"), "route POST /n = `${len(request.json ?? [])}`\n").unwrap();
+        let log = dir.join("server.log");
+        let child = Command::new(quillo())
+            .arg("run")
+            .arg(dir.join("main.qwe"))
+            .args(["--port", "0", "--log", "off", "--max-memory", "1MB"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        support::stop_with_tests(&child);
+        let mut s = Served { child, port: 0, dir };
+        s.port = support::port_in_log(&mut s.child, &log, Duration::from_secs(60));
+        let json = [("Content-Type", "application/json")];
+        let rows = |n: usize, fields: usize| format!("[{}]", (0..n).map(|i| format!("{{{}}}", (0..fields).map(|f| format!("\"f{}\":{}", f, i + f)).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(","));
+        for (fields, most) in [(4, 4_410), (1, 8_936), (0, 16_383), (9, 1_015)] {
+            let a = support::send(s.port, "POST", "/n", &json, &rows(most, fields));
+            assert_eq!((a.status, a.body.as_str()), (200, most.to_string().as_str()), "Q-1705: {} rows of {} fields under 1MB", most, fields);
+            assert_eq!(support::send(s.port, "POST", "/n", &json, &rows(most + 1, fields)).status, 500, "Q-1705: {} rows of {} fields under 1MB", most + 1, fields);
+        }
+        assert_eq!(support::send(s.port, "POST", "/n", &json, &object(14_336).0).body, "14336");
+        assert_eq!(support::send(s.port, "POST", "/n", &json, &object(14_337).0).status, 500);
     }
 }

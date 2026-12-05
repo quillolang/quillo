@@ -31,9 +31,13 @@ fn declared(v: &Value) -> Option<Arc<Map>> {
     ours.then(|| m.clone())
 }
 
-/// Whether a value is a site a `site` declaration made.
+/// Whether a value is a site a `site` declaration made: a map first, written into the caller, as
+/// `eval_call` asks of every method call's value (`s.lower()` too). Since a map's key search is a
+/// loop in line (a small map is a list), `declared` was left a call there, made for every value
+/// (FEEDBACK109.md, Q-1705's review; branch feedback107-109).
+#[inline]
 pub fn is_site(v: &Value) -> bool {
-    declared(v).is_some()
+    matches!(v, Value::Map(_)) && declared(v).is_some()
 }
 
 /// `__site(name, url)`: the value `site` declares.

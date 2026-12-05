@@ -5715,7 +5715,8 @@ impl Interp {
                 // A local map's field, without a copy of the map.
                 if let Expr::Ident(var, _) = &**obj {
                     let found = with_local(env, var, |v| match v {
-                        Value::Map(m) if m.len() <= 8 => m.iter().find(|(k, _)| k.is(name)).map(|(_, x)| x.clone()),
+                        // In order up to 8 fields, the map's own look-up (FEEDBACK109.md, Q-1705;
+                        // branch feedback107-109).
                         Value::Map(m) => m.get(name.as_str()).cloned(),
                         _ => None,
                     });
@@ -6926,9 +6927,31 @@ impl Interp {
         };
         let done = crate::value::with_slot(env, name, |whole| -> Result<bool, Ctrl> {
             let Value::Map(m) = whole else { return Ok(false) };
+            // The commonest, a key it has in a map no one else holds: its value's place found
+            // once, the map's form looked at once, the count read and written there
+            // (FEEDBACK109.md, Q-1705's review; branch feedback107-109). Else, as below.
+            if let Some(mm) = std::sync::Arc::get_mut(m) {
+                if let Some(slot) = mm.slot_apart(k) {
+                    let ints = match (&*slot, &more) {
+                        (Value::Int(x), Value::Int(y)) => int_op(op, *x, *y),
+                        _ => None,
+                    };
+                    *slot = match ints {
+                        Some(v) => {
+                            // An int has nothing to let go of.
+                            std::mem::forget(more);
+                            v
+                        }
+                        None => binop(op, slot.clone(), more, line)?,
+                    };
+                    return Ok(true);
+                }
+            }
+            // Read and written by its place, the map's form looked at once each time
+            // (FEEDBACK109.md, Q-1705; branch feedback107-109).
             let at = m.get_index_of(k);
-            let old = match at {
-                Some(i) => m[i].clone(),
+            let old = match at.and_then(|i| m.get_index(i)) {
+                Some((_, x)) => x.clone(),
                 None => start,
             };
             // Two ints as `eval` takes them first (`int_op`; `binop` where it has no answer): the
@@ -6948,8 +6971,8 @@ impl Interp {
                 None => binop(op, old, more, line)?,
             };
             let m = crate::value::sole(m);
-            match at {
-                Some(i) => m[i] = now,
+            match at.and_then(|i| m.get_index_mut(i)) {
+                Some((_, slot)) => *slot = now,
                 // A new key where the map has no room left: the room it grows to compared with
                 // `--max-memory` first, as `set` compares it (FEEDBACK71.md, Q-977, found in
                 // review: `m = set(m, k, get(m, k, 0) + 1)` went past it; branch security).
@@ -7377,13 +7400,8 @@ impl Interp {
             }
             let method = match &recv {
                 Value::Map(m) => {
-                    let mut found = m.get(name.as_str()).cloned();
-                    db_on = crate::db::conn_of_method(m, found.as_ref());
-                    // A connection's own function, called on it: itself (FEEDBACK109.md, Q-1710;
-                    // branch feedback107-109).
-                    if db_on.is_some() {
-                        crate::db::direct_member(&mut found, &mut db_on);
-                    }
+                    let (found, on) = map_method(m, name.as_str());
+                    db_on = on;
                     found
                 }
                 _ => None,
@@ -7675,8 +7693,10 @@ impl Interp {
             // `lib.version`: the browser's, null here (branch js-libraries).
             Value::Builtin(&("__jslib", _)) => return Ok(Value::Nil),
             Value::Map(m) => {
-                // A record's few fields are found faster in order than hashed.
-                let found = if m.len() <= 8 { m.iter().find(|(k, _)| k.is(name)).map(|(_, x)| x) } else { m.get(name) };
+                // A record's few fields are found faster in order than hashed: the map's own
+                // look-up, which keeps up to 8 as a list (FEEDBACK109.md, Q-1705; branch
+                // feedback107-109).
+                let found = m.get(name);
                 if let Some(x) = found {
                     return Ok(x.clone());
                 }
@@ -11344,4 +11364,20 @@ mod named_tests {
         let n: &'static str = "read_file";
         assert!(super::name_fits(n.as_ptr() as u64, n.len() as u64));
     }
+}
+
+/// `m.name`'s function for a call `m.name(...)` on a map, and the connection it is a member of, if
+/// one is: out of `eval_call`, where the map's search in line (a list's, since a small map is one)
+/// grew its code and frame, and every call paid for it, `s.lower()` too: 100 method calls took
+/// 980 instructions more (FEEDBACK109.md, Q-1705's review; branch feedback107-109).
+#[inline(never)]
+fn map_method(m: &Map, name: &str) -> (Option<Value>, Option<usize>) {
+    let mut found = m.get(name).cloned();
+    let mut db_on = crate::db::conn_of_method(m, found.as_ref());
+    // A connection's own function, called on it: itself (FEEDBACK109.md, Q-1710; branch
+    // feedback107-109).
+    if db_on.is_some() {
+        crate::db::direct_member(&mut found, &mut db_on);
+    }
+    (found, db_on)
 }
