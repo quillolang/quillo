@@ -36,8 +36,10 @@ fn json(r: &HttpResponse) -> serde_json::Value {
 #[test]
 fn a_connections_calls_need_the_db_effect_as_dbs_do() {
     let d = diags(
+        // `?` on the connect: since the error-flow warning (FEEDBACK89.md, Q-1390), a connection that may be an
+        // error is warned about at each call; this test is about the db effect, not that warning.
         r#"fn direct() with http = db.query("select 1 as x")
-let a = db.connect("b.db")
+let a = db.connect("b.db")?
 fn via() with http = a.query("select 1 as x")
 fn passed(c) with http = c.query("select 1 as x")
 fn helper() = a.exec("delete from t")
@@ -305,7 +307,8 @@ fn a_name_is_quoted_for_the_connection_it_is_called_on() {
     let d = support::temp_dir("f43-sql-name");
     std::fs::write(
         d.join("main.qwe"),
-        r#"let s = db.connect("s.db")
+        // `?`: without it the checker warns that `s` may hold db.connect's error (not about quoting).
+        r#"let s = db.connect("s.db")?
 s.exec("create table items (id int, title text)")
 s.exec("insert into items values (1, 'Lamp')")
 let col = "title"
@@ -323,7 +326,7 @@ route GET /bad = str(s.sql_name("x; drop table items"))
     assert_eq!(text(&send(&mut it, "GET", "/rows", &[], "")), r#"[{"title":"Lamp"}]"#);
     assert_eq!(send(&mut it, "GET", "/bad", &[], "").status, 500);
     // It asks nothing of the database: no effect needed.
-    assert!(diags("let s = db.connect(\"s.db\")\nfn f() with http = s.sql_name(\"x\")\nfn g() with time = db.sql_name(\"x\")\n").is_empty());
+    assert!(diags("let s = db.connect(\"s.db\")?\nfn f() with http = s.sql_name(\"x\")\nfn g() with time = db.sql_name(\"x\")\n").is_empty());
 }
 
 #[test]

@@ -869,6 +869,7 @@ mod tests {
         m.insert("a".into(), Value::Int(1));
         m.insert("z".into(), Value::Int(2));
         assert!(translate("select :a", &[Value::map(m.clone())]).is_ok());
-        assert_eq!(translate("select :a + :b", &[Value::map(m)]).err().unwrap(), "no value for :b");
+        // FEEDBACK108.md, Q-1658 (branch feedback107-109): the message names the map's keys.
+        assert_eq!(translate("select :a + :b", &[Value::map(m)]).err().unwrap(), "no value for `:b`: the map has `a` and `z`");
     }
 }

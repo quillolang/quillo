@@ -178,7 +178,9 @@ print(error(r))
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let msg = String::from_utf8_lossy(&out.stdout);
     assert!(!msg.contains("ChunkType {"), "leaked debug struct: {}", msg);
-    assert!(msg.contains("corrupt or invalid") || msg.contains("image:"), "{}", msg);
+    // FEEDBACK108.md, Q-1646 (branch feedback107-109): the decoder's text is said in plain words,
+    // naming the file, where it was the library's "corrupt or invalid".
+    assert!(msg.contains("bad.png: the PNG is damaged, or of a kind this does not read"), "{}", msg);
 }
 
 #[test]

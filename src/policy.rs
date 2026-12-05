@@ -1587,7 +1587,8 @@ mod tests {
     fn what_a_policy_does_not_say_is_refused() {
         assert!(policy(&["[effects]\nallow = [\"disk\"]\n"]).unwrap_err().contains("layer0:2: `disk` is not an effect"));
         assert!(policy(&["[plugins]\nsigned = true\n"]).unwrap_err().contains("`plugins.signed` is not something a policy says"));
-        assert!(policy(&["[plugins]\nbuild = \"no\"\n"]).unwrap_err().contains("wrong kind of value"));
+        // FEEDBACK108.md, Q-1678 (branch feedback107-109): the wrong kind says what the key takes.
+        assert!(policy(&["[plugins]\nbuild = \"no\"\n"]).unwrap_err().contains("`plugins.build` is true or false, not \"no\""));
         assert!(policy(&["[plugins]\nallow = \"csv\"\n"]).unwrap_err().contains("is a list"));
         assert!(policy(&["just words\n"]).unwrap_err().contains("expected `key = value`"));
         assert!(policy(&["[env]\nnames = [\"A\",\n"]).unwrap_err().contains("a list with no `]`"));

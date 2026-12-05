@@ -100,7 +100,9 @@ fn valid_says_whether_text_is_a_date_or_a_date_time() {
     }
     assert_eq!(ev("date.valid(20261027)"), "false");
     assert_eq!(ev("date.valid(null)"), "false");
-    assert_eq!(ev("date.valid()"), "false");
+    // FEEDBACK108.md, Q-1641 (branch feedback107-109): a builtin given fewer arguments than it
+    // needs is refused as it runs, with the checker's words, where it used to answer `false`.
+    assert!(ev_err("date.valid()").contains("`date.valid` takes 1 to 2 arguments, got 0: date.valid(s, kind)"));
 }
 
 #[test]

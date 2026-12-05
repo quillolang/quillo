@@ -445,7 +445,9 @@ fn a_program_that_will_not_load_is_shown_until_it_does() {
     assert!(a.body.contains("The program did not load"), "{}", a.body);
     // Broken in another way: the page says so.
     srv.write("app.qwe", "route GET / = (\n");
-    assert!(until(|| srv.get("/").body.contains("expected")), "{}", srv.get("/").body);
+    // FEEDBACK108.md, Q-1613 (branch feedback107-109): the parse error names where the bracket
+    // opened, where it said what it "expected".
+    assert!(until(|| srv.get("/").body.contains("is never closed")), "{}", srv.get("/").body);
     let broken = srv.get("/").body;
     srv.write("app.qwe", "route GET / = \"fixed\"\n");
     assert!(until(|| srv.get("/").body == "fixed"), "{}", broken);

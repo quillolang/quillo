@@ -50,7 +50,9 @@ fn a_service_with_no_file_cannot_be_declared() {
     let d = temp_dir("missing-service");
     let e = run(&d, "service billing = \"billing.qwe\"\n").err().expect("refused");
     assert!(e.contains("billing.qwe"), "{}", e);
-    assert!(e.contains("cannot read"), "{}", e);
+    // FEEDBACK108.md, Q-1674 (branch feedback107-109): the message says where to put the file or
+    // how to give its address, where it said "cannot read".
+    assert!(e.contains("is not here: put it there, or say where it runs with --service-url billing=http://host:port"), "{}", e);
 }
 
 #[test]
