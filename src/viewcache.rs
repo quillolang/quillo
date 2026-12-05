@@ -294,7 +294,7 @@ mod tests {
         for (_, v) in crate::value::scope_vars(&env) {
             match v {
                 Value::Builtin(&(n, _)) => out.push(n),
-                Value::Map(m) => out.extend(m.values().filter_map(|x| if let Value::Builtin(&(n, _)) = x { Some(*n) } else { None })),
+                Value::Map(m) => out.extend(m.values().filter_map(|x| if let Value::Builtin(&(n, _)) = x { Some(n) } else { None })),
                 _ => {}
             }
         }

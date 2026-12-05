@@ -2877,6 +2877,11 @@ fn named_fn_on(def: &'static BuiltinDef, file: &Option<Arc<str>>, conn: Option<u
             if std::ptr::eq(g.0, name) || g.0 == name {
                 return g;
             }
+            // Another name of the same function, made before (`named_other`), read under the
+            // read lock too (found in review).
+            if let Some(&d) = given.others.get(&(name.as_ptr() as usize, name.len(), g.1 as usize)) {
+                return d;
+            }
         }
     }
     let mut given = GIVEN.write().unwrap_or_else(std::sync::PoisonError::into_inner);

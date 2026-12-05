@@ -819,6 +819,105 @@ mod q1703_builtin_pointer {
     }
 
     #[test]
+    fn a_decimal_fits_beside_a_tag() {
+        // A decimal's 14 bytes, aligned as a u16, go beside a value's tag: a variant of 16 bytes,
+        // where its 16-byte struct, aligned as a u64, took 24, the tag apart (FEEDBACK109.md,
+        // Q-1703, step 2 of 3). Shown with a value's other widest kind at 16 bytes, a pointer.
+        use quillo::decimal::Dec;
+        assert_eq!((std::mem::size_of::<Dec>(), std::mem::align_of::<Dec>()), (14, 2));
+        #[allow(dead_code)]
+        enum Beside {
+            Nil,
+            Dec(Dec),
+            Shared(std::sync::Arc<u8>),
+        }
+        assert_eq!(std::mem::size_of::<Beside>(), 2 * WORD);
+        // As it was: what one is, and its text.
+        let d = Dec::parse("-12.50").unwrap();
+        assert_eq!(Value::Dec(d).repr(), "-12.50m");
+    }
+
+    #[test]
+    fn decimals_are_as_they_were() {
+        // Arithmetic, rounding, text, JSON, lists, maps, money and the limits of a decimal, as
+        // they were before it was 14 bytes (FEEDBACK109.md, Q-1703, step 2).
+        let d = support::temp_dir("feedback109-q1703-dec");
+        std::fs::write(
+            d.join("d.qwe"),
+            r#"let a = 12.50m
+let b = 0.1m
+print(a + b)
+print(a - b * 3)
+print(a * b)
+print(a / 3m)
+print(1m / 3m)
+print(-a)
+print(-0.00m)
+print(round(2.345m, 2))
+print(round(2.355m, 2, "half_up"))
+print(round(-2.5m, 0, "floor"))
+print(dec("123.4500"))
+print(dec("-0.000001"))
+print(dec(2.5))
+print(dec("abc"))
+print([a, b, 3m] | sort)
+print(json.stringify({ total: a, items: [b, 1.10m] }))
+print(a == 12.5m)
+print(79228162514264337593543950335m)
+print(-79228162514264337593543950335m)
+print(0.0000000000000000000000000001m)
+print(float(a))
+print(sum([a, b, 1m]))
+let m = { p: 9.99m }
+print(m.p * 3)
+print(money.add(money.of(1.10m, "USD"), money.of(2.20m, "USD")))
+print(money.allocate(money.of(10m, "USD"), [1, 1, 1]))
+print(money.to_minor(money.of(10.05m, "USD")))
+print(unique([1.0m, 1.00m, 2m]))
+print(group_by([1.5m, 2.5m, 1.5m], (x) => str(x)))
+print(79228162514264337593543950335m + 1m)
+"#,
+        )
+        .unwrap();
+        let (ok, out, err) = script(&d, "d.qwe", &[]);
+        assert!(!ok);
+        assert_eq!(
+            out,
+            r#"12.60
+12.20
+1.250
+4.1666666666666666666666666667
+0.3333333333333333333333333333
+-12.50
+0.00
+2.34
+2.36
+-3
+123.4500
+-0.000001
+2.5
+err("`dec`: \"abc\" is not a decimal")
+[0.1m, 3m, 12.50m]
+{"total":"12.50","items":["0.1","1.10"]}
+true
+79228162514264337593543950335
+-79228162514264337593543950335
+0.0000000000000000000000000001
+12.5
+13.60
+29.97
+{ amount: 3.30m, currency: "USD" }
+[{ amount: 3.34m, currency: "USD" }, { amount: 3.33m, currency: "USD" }, { amount: 3.33m, currency: "USD" }]
+1005
+[1.0m, 2m]
+{ "1.5": [1.5m, 1.5m], "2.5": [2.5m] }
+"#
+        );
+        assert!(err.contains("quillo: d.qwe:32: decimal overflow: 79228162514264337593543950335m + 1m is past the largest dec, 79228162514264337593543950335; a float holds numbers this large"), "{}", err);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_list_takes_a_value_for_each_item() {
         // 100,000 ints: what the list holds is its items, three words each, and its head.
         let mut it = loaded("fn ints(n) = range(0, n)\n");

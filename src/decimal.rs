@@ -22,14 +22,19 @@ pub const MAX_SCALE: u32 = 28;
 const MAX: u128 = (1 << 96) - 1;
 
 /// A decimal: `lo` and `hi` are the whole number's 96 bits, `neg` its sign
-/// (never set for zero), `scale` the digits after the point. Kept in 16
-/// bytes, aligned as a u64, so a `Value` holding one is no larger.
+/// (never set for zero), `scale` the digits after the point. Kept in 14 bytes,
+/// aligned as a u16, so that a `Value` holding one puts it beside its tag: 16
+/// bytes in all, where a 16-byte struct aligned as a u64 took 24, as the tag
+/// cannot go in a struct's padding (FEEDBACK109.md, Q-1703, step 2 of 3; branch
+/// feedback107-109). Its fields are read and written whole, never borrowed. In
+/// this order, at a value's byte 2, `lo` is at byte 8, aligned as a u64.
 #[derive(Clone, Copy)]
+#[repr(C, packed(2))]
 pub struct Dec {
-    lo: u64,
     hi: u32,
     scale: u8,
     neg: bool,
+    lo: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
