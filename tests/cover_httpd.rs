@@ -366,8 +366,8 @@ mod children {
         let (dir, main) = (d.clone(), d.join("main.qwe"));
         std::thread::spawn(move || {
             let mut it = Interp::new(&dir);
-            define(&it.globals, "no_children", Value::Builtin("no_children", no_children));
-            define(&it.globals, "a_child_panics", Value::Builtin("a_child_panics", a_child_panics));
+            define(&it.globals, "no_children", Value::Builtin(&("no_children", no_children)));
+            define(&it.globals, "a_child_panics", Value::Builtin(&("a_child_panics", a_child_panics)));
             let src = "route GET /none = no_children()\nroute GET /panics = str(a_child_panics())\nroute GET /fine = \"fine\"\n";
             it.load_source(src, main.to_str().unwrap()).unwrap();
             let shared = it.shared.clone();

@@ -170,6 +170,13 @@ impl From<Key> for String {
 }
 pub type BuiltinFn = fn(&mut Interp, Vec<Value>, u32) -> Result<Value, Ctrl>;
 
+/// A builtin: its name and its function, made once, where it is defined (a `static` table, a
+/// constant, or for a Rust plugin's and a file's stand-in made once and kept), which a
+/// `Value::Builtin` points to: one word where the two were three, so that the `Builtin` variant is
+/// no longer the widest and a `Value` takes 24 bytes where it took 32 (FEEDBACK109.md, Q-1703,
+/// step 1 of 3; branch feedback107-109).
+pub type BuiltinDef = (&'static str, BuiltinFn);
+
 #[derive(Clone)]
 pub enum Value {
     Nil,
@@ -182,7 +189,7 @@ pub enum Value {
     List(Arc<Items>),
     Map(Arc<Map>),
     Func(Arc<Closure>),
-    Builtin(&'static str, BuiltinFn),
+    Builtin(&'static BuiltinDef),
     /// Already-rendered, safe HTML.
     Html(Arc<str>),
     Response(Arc<Response>),
@@ -1107,12 +1114,12 @@ impl Value {
                 out.push_str(&c.def.name);
                 out.push('>');
             }
-            Value::Builtin(n, _) if n.starts_with("native:") => {
+            Value::Builtin(&(n, _)) if n.starts_with("native:") => {
                 out.push_str("<rust fn ");
                 out.push_str(&crate::native::display_name(n));
                 out.push('>');
             }
-            Value::Builtin(n, _) => {
+            Value::Builtin(&(n, _)) => {
                 out.push_str("<builtin ");
                 out.push_str(n);
                 out.push('>');
@@ -2954,7 +2961,7 @@ fn scalar_equal(a: &Value, b: &Value) -> bool {
         (Css(x), Str(y) | Css(y)) | (Str(x), Css(y)) => x == y,
         (Html(x), Html(y)) => x == y,
         (Func(x), Func(y)) => Arc::ptr_eq(x, y),
-        (Builtin(x, _), Builtin(y, _)) => x == y,
+        (Builtin(&(x, _)), Builtin(&(y, _))) => x == y,
         _ => false,
     }
 }
@@ -3187,7 +3194,7 @@ pub fn unique_of(items: &[Value]) -> Vec<Value> {
                         todo.push(Step::Val(e));
                         (17, 17)
                     }
-                    Value::Builtin(n, _) => {
+                    Value::Builtin(&(n, _)) => {
                         let t = self.key.hash_one(n);
                         (t, t)
                     }
@@ -4803,7 +4810,7 @@ fn page_marker(_: &mut Interp, _: Vec<Value>, line: u32) -> Result<Value, Ctrl> 
 
 /// What a page state's slot in the globals holds.
 pub fn page_state_marker() -> Value {
-    Value::Builtin(PAGE_STATE, page_marker)
+    Value::Builtin(&(PAGE_STATE, page_marker))
 }
 
 /// Whether `name` in `env` is a page state, asked of its slot (a read gives the request's value).
@@ -4823,7 +4830,7 @@ pub fn page_state_named(env: &Env, name: impl Name) -> bool {
 
 #[inline]
 pub fn is_page_state(v: &Value) -> bool {
-    matches!(v, Value::Builtin(n, _) if *n == PAGE_STATE)
+    matches!(v, Value::Builtin(&(n, _)) if n == PAGE_STATE)
 }
 
 /// A request's page states (none: a request for no page), and how many reads of one it has made:
@@ -4974,9 +4981,9 @@ pub fn with_var<R>(env: &Env, name: Sym, f: impl FnOnce(&Value) -> R) -> Option<
 
 /// The builtin the nearest variable `name` holds, if it holds one: its name and function.
 #[inline]
-pub fn builtin_named(env: &Env, name: Sym) -> Option<(&'static str, BuiltinFn)> {
+pub fn builtin_named(env: &Env, name: Sym) -> Option<&'static BuiltinDef> {
     with_var(env, name, |v| match v {
-        Value::Builtin(n, f) => Some((*n, *f)),
+        Value::Builtin(d) => Some(*d),
         _ => None,
     })?
 }
@@ -5825,7 +5832,7 @@ mod tests {
                 Value::Float(0.5),
                 // Past the four slots: in `more`.
                 Value::Dec(crate::decimal::Dec::from_i64(7)),
-                Value::Builtin("none", none),
+                Value::Builtin(&("none", none)),
                 Value::Str(text.clone()),
                 Value::List(small.clone()),
                 Value::Map(small_map.clone()),

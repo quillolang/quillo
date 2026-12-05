@@ -228,28 +228,31 @@ fn texts_markup_and_lists_added_past_the_limit_end_the_script() {
     let _gone = Gone(d.clone());
     let errplus = "let e = err(range(0, 30).map((i) => \"x\".repeat(100000)))\nprint(len(e + \"a\"))\n";
     let html = "let a = raw(\"a\".repeat(600000))\nprint(len(str(a + raw(\"b\".repeat(600000)))))\n";
-    let extend = "fn f(n: int) -> int {\n    let xs = range(0, n)\n    xs += range(0, n)\n    return len(xs)\n}\nprint(f(20000))\n";
-    refused_then_given(&d, &[("errplus", errplus, 2, "3000126"), ("html", html, 2, "1200000"), ("extend", extend, 3, "40000")]);
+    // 43,692 places of 24 bytes, one past the limit (FEEDBACK109.md, Q-1703: 20,000 was past it at
+    // 32 bytes a place, and is under it at 24).
+    let extend = "fn f(n: int) -> int {\n    let xs = range(0, n)\n    xs += range(0, n)\n    return len(xs)\n}\nprint(f(21846))\n";
+    refused_then_given(&d, &[("errplus", errplus, 2, "3000126"), ("html", html, 2, "1200000"), ("extend", extend, 3, "43692")]);
     // Under the limit: a number before a text, markup of 70,001 bytes, a fresh list grown where
-    // it is, and a list grown by `+=` to 20,000 places (640,000 bytes).
+    // it is, and a list grown by `+=` to 20,000 places (480,000 bytes).
     let small = "let n = 5\nprint(n + \" bytes\")\nprint(len(str(raw(\"a\".repeat(70000)) + raw(\"b\"))))\nprint(len(range(0, 3000) + [1]))\nfn f(n: int) -> int {\n    let xs = range(0, n)\n    xs += range(0, n)\n    return len(xs)\n}\nprint(f(10000))\n";
     let (code, out, err) = script(&d, "small.qwe", small, &["--max-memory", "1MB"]);
     assert_eq!((code, out.as_str()), (Some(0), "5 bytes\n70001\n3001\n20000\n"), "{}", err);
     checked(&d, "small.qwe");
 }
 
-/// `split` counts the list it would make before it makes it: 32,768 parts of 32 bytes are the
-/// limit, one more is past it, and a text's parts by "" are its characters, not its bytes
+/// `split` counts the list it would make before it makes it: 43,690 parts of 24 bytes are the
+/// limit (32,768 of 32 before FEEDBACK109.md, Q-1703), one more is past it, and a text's parts
+/// by "" are its characters, not its bytes
 /// (src/builtins.rs `split`; FEEDBACK71.md, Q-977; coverage of 0.8.7; branch coverage-087).
 #[test]
 fn split_counts_its_parts_before_it_makes_them() {
     let d = dir("split", &[]);
     let _gone = Gone(d.clone());
     for (name, src, want) in [
-        ("chars", "print(len(split(\"x\".repeat(32768), \"\")))\n", Some("32768")),
-        ("chars1", "print(len(split(\"x\".repeat(32769), \"\")))\n", None),
-        ("sep", "print(len(split(\"x,\".repeat(32767), \",\")))\n", Some("32768")),
-        ("sep1", "print(len(split(\"x,\".repeat(32768), \",\")))\n", None),
+        ("chars", "print(len(split(\"x\".repeat(43690), \"\")))\n", Some("43690")),
+        ("chars1", "print(len(split(\"x\".repeat(43691), \"\")))\n", None),
+        ("sep", "print(len(split(\"x,\".repeat(43689), \",\")))\n", Some("43690")),
+        ("sep1", "print(len(split(\"x,\".repeat(43690), \",\")))\n", None),
         // 30,000 characters of two bytes: 960,000 bytes of parts, where its 60,000 bytes would be
         // 1.9 MB.
         ("unicode", "print(len(split(\"é\".repeat(30000), \"\")))\n", Some("30000")),
@@ -262,27 +265,28 @@ fn split_counts_its_parts_before_it_makes_them() {
                 assert_ne!(code, Some(0), "{}: {}", name, out);
                 assert!(err.contains(&format!("quillo: {}.qwe:1: {}", name, STOP)), "{}: {}", name, err);
                 let (code, out, _) = script(&d, &format!("{}.qwe", name), src, &[]);
-                assert_eq!((code, out.trim()), (Some(0), "32769"), "{} unset", name);
+                assert_eq!((code, out.trim()), (Some(0), "43691"), "{} unset", name);
             }
         }
     }
 }
 
 /// `m = set(m, k, v)` with a key that is no text, made where the map is, asks before the map grows
-/// past the limit: 7,168 entries fill its table, and the next would double it past 1 MB; one less,
+/// past the limit: 14,336 entries fill its table (7,168 at 32 bytes a value, before FEEDBACK109.md,
+/// Q-1703), and the next would double it past 1 MB; one less,
 /// and it is made (src/value.rs `set_by_text`; FEEDBACK71.md, Q-977; coverage of 0.8.7; branch
 /// coverage-087).
 #[test]
 fn a_map_set_where_it_is_by_a_key_that_is_no_text_is_held() {
     let d = dir("setkey", &[]);
     let _gone = Gone(d.clone());
-    let src = "fn object(n: int) -> str {\n    return \"{\" + join(range(0, n).map((i) => \"\\\"k\" + str(i) + \"\\\":1\"), \",\") + \"}\"\n}\nfn grown(n: int) -> int {\n    let m = json.parse(object(n))\n    m = set(m, 5, 1)\n    return len(keys(m))\n}\nprint(grown(7167))\nprint(grown(7168))\n";
+    let src = "fn object(n: int) -> str {\n    return \"{\" + join(range(0, n).map((i) => \"\\\"k\" + str(i) + \"\\\":1\"), \",\") + \"}\"\n}\nfn grown(n: int) -> int {\n    let m = json.parse(object(n))\n    m = set(m, 5, 1)\n    return len(keys(m))\n}\nprint(grown(14335))\nprint(grown(14336))\n";
     let (code, out, err) = script(&d, "set.qwe", src, &["--max-memory", "1MB"]);
-    assert_eq!(out, "7168\n", "{}", err);
+    assert_eq!(out, "14336\n", "{}", err);
     assert_ne!(code, Some(0));
     assert!(err.contains(&format!("quillo: set.qwe:6: {}", STOP)), "{}", err);
     let (code, out, err) = script(&d, "set.qwe", src, &[]);
-    assert_eq!((code, out.as_str()), (Some(0), "7168\n7169\n"), "{}", err);
+    assert_eq!((code, out.as_str()), (Some(0), "14336\n14337\n"), "{}", err);
     checked(&d, "set.qwe");
 }
 

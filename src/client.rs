@@ -3675,7 +3675,7 @@ const WAITS: &[&str] = &["js", "js_new", "fetch", "ask", "receive", "sleep"];
 /// Whether `name` is the builtin module of that name (`channel`), not a program's binding.
 fn builtin_module(globals: &Env, name: &str) -> bool {
     match lookup(globals, name) {
-        Some(Value::Map(m)) => m.values().any(|x| matches!(x, Value::Builtin(b, _) if b.strip_prefix(name).is_some_and(|r| r.starts_with('.')))),
+        Some(Value::Map(m)) => m.values().any(|x| matches!(x, Value::Builtin(&(b, _)) if b.strip_prefix(name).is_some_and(|r| r.starts_with('.')))),
         _ => false,
     }
 }
@@ -4221,7 +4221,7 @@ pub(crate) fn private_said(name: &str, at: &PrivateAt, file: Option<&str>, c: Op
 fn native_names(it: &Interp) -> HashSet<String> {
     crate::value::scope_vars(&it.globals)
         .into_iter()
-        .filter(|(_, v)| matches!(v, Value::Builtin(b, _) if b.starts_with("native:") && crate::native::effects_of(b) != 0))
+        .filter(|(_, v)| matches!(v, Value::Builtin(&(b, _)) if b.starts_with("native:") && crate::native::effects_of(b) != 0))
         .map(|(n, _)| n.to_string())
         .collect()
 }
@@ -4946,23 +4946,23 @@ impl<'a> Compiler<'a> {
         };
         let js = format!("G[{}]", js_str(name));
         // A library's name: what its script defined on the page (branch js-libraries).
-        if let (Value::Builtin("__jslib", _), Some(lib)) = (&v, self.it.js_libs.get(name)) {
+        if let (Value::Builtin(&("__jslib", _)), Some(lib)) = (&v, self.it.js_libs.get(name)) {
             let r = (format!("B.js_value({})", js_str(&lib.global)), false);
             self.globals.insert(name.to_string(), r.clone());
             return Ok(r);
         }
         match &v {
-            Value::Builtin(b, _) => {
-                if CLIENT_BUILTINS.contains(b) {
+            Value::Builtin(&(b, _)) => {
+                if CLIENT_BUILTINS.contains(&b) {
                     // `parallel` waits for what it calls, and `ask` for an
                     // answer: they are awaited.
-                    let r = (format!("B.{}", b), *b == "parallel" || *b == "ask" || *b == "receive" || *b == "markdown");
+                    let r = (format!("B.{}", b), b == "parallel" || b == "ask" || b == "receive" || b == "markdown");
                     self.globals.insert(name.to_string(), r.clone());
                     Ok(r)
                 } else if b.starts_with("native:") {
                     let n = crate::native::display_name(b);
                     self.reach_err(Why::Other(format!("`{}` is Rust, which runs on the server", n)), format!("`{}` is Rust, which runs on the server, not in the browser; call it from a `server fn`", n), line)
-                } else if *b == "env" {
+                } else if b == "env" {
                     self.reach_err(
                         Why::Missing("`env` is not available in the browser (except `env(\"PUBLIC_…\")` written out)".into()),
                         "`env` is not available in the browser; call it from a `server fn`, or read a variable named PUBLIC_... with its name written out: env(\"PUBLIC_MAP_TOKEN\")".into(),
@@ -4975,7 +4975,7 @@ impl<'a> Compiler<'a> {
             // The module, not a map of the program's own by its name.
             Value::Map(m)
                 if matches!(name, "json" | "math" | "bit" | "stats" | "vec" | "re" | "money" | "channel" | "http" | "date" | "notification")
-                    && m.values().any(|x| matches!(x, Value::Builtin(b, _) if b.strip_prefix(name).map_or(false, |r| r.starts_with('.')))) =>
+                    && m.values().any(|x| matches!(x, Value::Builtin(&(b, _)) if b.strip_prefix(name).map_or(false, |r| r.starts_with('.')))) =>
             {
                 let r = (format!("B.{}", name), false);
                 self.globals.insert(name.to_string(), r.clone());
@@ -6556,7 +6556,7 @@ impl<'a> Compiler<'a> {
         if n != "live" || self.ctxs.iter().any(|c| c.scopes.iter().any(|s| s.contains_key("live"))) {
             return Ok(None);
         }
-        if !matches!(lookup(&self.it.globals, "live"), Some(Value::Builtin("live", _))) {
+        if !matches!(lookup(&self.it.globals, "live"), Some(Value::Builtin(&("live", _)))) {
             return Ok(None);
         }
         self.line = *line;
@@ -7380,7 +7380,7 @@ impl<'a> Compiler<'a> {
             }
         }
         match lookup(&self.it.globals, name) {
-            Some(Value::Builtin(b, _)) if CLIENT_BUILTINS.contains(&b) => format!("B.{}", b),
+            Some(Value::Builtin(&(b, _))) if CLIENT_BUILTINS.contains(&b) => format!("B.{}", b),
             Some(Value::Func(f)) if !f.def.component => {
                 let line = self.line;
                 match self.global(name, line) {
@@ -7518,7 +7518,7 @@ impl<'a> Compiler<'a> {
                     let found = lookup(&self.it.globals, name).filter(|f| matches!(f, Value::Func(_) | Value::Builtin(..)));
                     let builtin = matches!(found, Some(Value::Builtin(..)));
                     match lookup(&self.it.globals, m) {
-                        Some(Value::Builtin(b, _)) if b == m.as_str() && found.is_some() => {
+                        Some(Value::Builtin(&(b, _))) if b == m.as_str() && found.is_some() => {
                             let msg = crate::check::type_as_module(m, name, args, builtin).unwrap_or_default();
                             return Ok(format!("W.fail({})", js_str(&msg)));
                         }

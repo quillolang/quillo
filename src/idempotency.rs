@@ -909,7 +909,7 @@ mod tests {
         it.current_request = Some(Value::map(req));
         let mut opts = Map::new();
         opts.insert("transaction".into(), Value::Bool(false));
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| idempotent(&mut it, vec![Value::map(opts), Value::Builtin("boom", boom)], 1)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| idempotent(&mut it, vec![Value::map(opts), Value::Builtin(&("boom", boom))], 1)));
         assert!(r.is_err(), "the panic was not carried on");
         assert!(it.chain.is_none(), "the chain outlived the run");
         let _ = std::fs::remove_dir_all(&d);

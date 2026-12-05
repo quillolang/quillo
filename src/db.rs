@@ -62,8 +62,8 @@ pub fn install(m: &mut Map) {
         ("db.sql_name", sql_name_on),
         ("db.own_setup", own_setup),
     ];
-    for (name, f) in fns {
-        m.insert(name.trim_start_matches("db.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in fns {
+        m.insert(name.trim_start_matches("db.").into(), Value::Builtin(d));
     }
 }
 
@@ -367,13 +367,13 @@ pub const CONN_KEY: &str = "$db";
 /// already looked-up method (`db.*`).
 #[inline]
 pub(crate) fn conn_of_method(m: &Map, method: Option<&Value>) -> Option<usize> {
-    let Some(Value::Builtin(b, f)) = method else { return None };
+    let Some(Value::Builtin(&(b, f))) = method else { return None };
     if !b.starts_with("db.") {
         return None;
     }
     let Some(Value::Int(id)) = m.get(CONN_KEY) else { return None };
     if crate::confirm::held() {
-        if let Some(bound) = crate::interp::stand_in_conn(*f) {
+        if let Some(bound) = crate::interp::stand_in_conn(f) {
             return bound;
         }
     }
@@ -5441,8 +5441,8 @@ fn connection(i: usize) -> Value {
         ("db.tenant_exists", tenant_exists),
         ("db.sql_name", sql_name_on),
     ];
-    for (name, f) in fns {
-        m.insert(name.trim_start_matches("db.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in fns {
+        m.insert(name.trim_start_matches("db.").into(), Value::Builtin(d));
     }
     Value::map(m)
 }
@@ -5680,10 +5680,9 @@ fn exec(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     exec_as(it, args, line, false)
 }
 
-#[inline(always)]
-pub(crate) fn exec_fn() -> BuiltinFn {
-    exec
-}
+/// `db.exec` as a value, for `exec`'s call by `Interp::eval_called` (FEEDBACK109.md, Q-1703; branch
+/// feedback107-109).
+pub(crate) static EXEC: crate::value::BuiltinDef = ("db.exec", exec);
 
 /// SQL with no statement in it, refused on every database: SQLite gave the statement before's
 /// `changes`, and `db.one` an error saying "not an error", PostgreSQL null (FEEDBACK55.md, Q-753;
@@ -7365,8 +7364,8 @@ fn shards(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         ("db.exec", exec),
         ("db.transaction", transaction),
     ];
-    for (name, f) in fns {
-        m.insert(name.trim_start_matches("db.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in fns {
+        m.insert(name.trim_start_matches("db.").into(), Value::Builtin(d));
     }
     m.insert("count".into(), Value::Int(n as i64));
     Ok(Value::map(m))
@@ -7582,7 +7581,7 @@ fn atomic(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                 Some(DbSlot::Shards(list)) => ons.extend(list.iter().map(|i| Some(*i))),
                 _ => ons.push(Some(*i as usize)),
             },
-            None if matches!(m.get("exec"), Some(Value::Builtin("db.exec", _))) => ons.push(None),
+            None if matches!(m.get("exec"), Some(Value::Builtin(&("db.exec", _)))) => ons.push(None),
             None => return fail(line, "`db.atomic`: not a database (`db`, or what `db.connect` gives)"),
             Some(_) => return fail(line, "`db.atomic`: not a database"),
         }

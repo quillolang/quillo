@@ -27,8 +27,8 @@ pub fn install(m: &mut Map) {
         ("crypto.verify_password", verify_password),
         ("crypto.equal", equal),
     ];
-    for (name, f) in fns {
-        m.insert(name.trim_start_matches("crypto.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in fns {
+        m.insert(name.trim_start_matches("crypto.").into(), Value::Builtin(d));
     }
 }
 

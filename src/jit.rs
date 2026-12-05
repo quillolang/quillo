@@ -1178,7 +1178,7 @@ fn range_of<'e>(iter: &'e Expr, env: &Env) -> Option<(Option<&'e Expr>, &'e Expr
             // code was reused in the other, and checking the name at each call instead kept the
             // function from the last function's quick call: 3 times the instructions mapping it
             // over a list (FEEDBACK52.md, Q-677 review 3; branch feedback52).
-            if !matches!(lookup_global(env, "range"), Some((Value::Builtin("range", _), true))) {
+            if !matches!(lookup_global(env, "range"), Some((Value::Builtin(&("range", _)), true))) {
                 return None;
             }
             match args.as_slice() {

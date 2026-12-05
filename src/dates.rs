@@ -62,15 +62,15 @@ const FNS: &[(&str, BuiltinFn)] = &[
 const CLOCK: &[&str] = &["date.today", "date.now"];
 
 pub fn install(m: &mut Map) {
-    for (name, f) in FNS {
-        m.insert(name.trim_start_matches("date.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in FNS {
+        m.insert(name.trim_start_matches("date.").into(), Value::Builtin(d));
     }
 }
 
 /// The module without the clock: what `run_script` gives a script.
 pub fn install_pure(m: &mut Map) {
-    for (name, f) in FNS.iter().filter(|(n, _)| !CLOCK.contains(n)) {
-        m.insert(name.trim_start_matches("date.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in FNS.iter().filter(|(n, _)| !CLOCK.contains(n)) {
+        m.insert(name.trim_start_matches("date.").into(), Value::Builtin(d));
     }
 }
 

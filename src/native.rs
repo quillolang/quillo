@@ -2004,6 +2004,8 @@ struct Lib {
 }
 
 struct Function {
+    /// What a `Value::Builtin` of it points to.
+    def: &'static crate::value::BuiltinDef,
     lib: Arc<Lib>,
     index: u32,
     name: String,
@@ -3966,18 +3968,30 @@ pub fn use_file(it: &mut Interp, qwer: &Path, only: Option<&[(String, String)]>,
         }
         // The builtin's name says which function it is: one per library, so
         // a version loaded later has names of its own.
-        let key: &'static str = Box::leak(format!("native:{}:{}", lib_path.display(), e.name).into_boxed_str());
-        functions().lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert_with(|| {
-            Arc::new(Function {
-                lib: lib.clone(),
-                index: i as u32,
-                name: e.name.clone(),
-                file: file.clone(),
-                params: e.params.iter().map(|(n, _)| n.clone()).collect(),
-                any: e.params.iter().map(|(_, t)| holds_any(t)).collect(),
-                effects: e.effects,
-            })
-        });
+        // Its name and its value's name and function, made once for the process with its entry
+        // and taken again at a reload (FEEDBACK109.md, Q-1703, found in review; branch
+        // feedback107-109).
+        let key = format!("native:{}:{}", lib_path.display(), e.name);
+        let mut known = functions().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let def = match known.get(key.as_str()) {
+            Some(f) => f.def,
+            None => {
+                let key: &'static str = Box::leak(key.into_boxed_str());
+                let def: &'static crate::value::BuiltinDef = Box::leak(Box::new((key, call_placeholder as crate::value::BuiltinFn)));
+                known.insert(key, Arc::new(Function {
+                    def,
+                    lib: lib.clone(),
+                    index: i as u32,
+                    name: e.name.clone(),
+                    file: file.clone(),
+                    params: e.params.iter().map(|(n, _)| n.clone()).collect(),
+                    any: e.params.iter().map(|(_, t)| holds_any(t)).collect(),
+                    effects: e.effects,
+                }));
+                def
+            }
+        };
+        drop(known);
         for n in names {
             let n = match renames.and_then(|r| r.get(n)) {
                 Some(Some(other)) => other.as_str(),
@@ -3985,7 +3999,7 @@ pub fn use_file(it: &mut Interp, qwer: &Path, only: Option<&[(String, String)]>,
                 Some(None) if only.is_none() => continue,
                 _ => n,
             };
-            define(&it.globals, n, Value::Builtin(key, call_placeholder));
+            define(&it.globals, n, Value::Builtin(def));
         }
     }
     Ok(())
@@ -4065,25 +4079,37 @@ pub(crate) fn use_unlocked_rust(
         if names.is_empty() {
             continue;
         }
-        let key: &'static str = Box::leak(format!("native:{}:{}", lib_path.display(), e.name).into_boxed_str());
-        functions().lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert_with(|| {
-            Arc::new(Function {
-                lib: lib.clone(),
-                index: i as u32,
-                name: e.name.clone(),
-                file: file.clone(),
-                params: e.params.iter().map(|(n, _)| n.clone()).collect(),
-                any: e.params.iter().map(|(_, t)| holds_any(t)).collect(),
-                effects: e.effects,
-            })
-        });
+        // Its name and its value's name and function, made once for the process with its entry
+        // and taken again at a reload (FEEDBACK109.md, Q-1703, found in review; branch
+        // feedback107-109).
+        let key = format!("native:{}:{}", lib_path.display(), e.name);
+        let mut known = functions().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let def = match known.get(key.as_str()) {
+            Some(f) => f.def,
+            None => {
+                let key: &'static str = Box::leak(key.into_boxed_str());
+                let def: &'static crate::value::BuiltinDef = Box::leak(Box::new((key, call_placeholder as crate::value::BuiltinFn)));
+                known.insert(key, Arc::new(Function {
+                    def,
+                    lib: lib.clone(),
+                    index: i as u32,
+                    name: e.name.clone(),
+                    file: file.clone(),
+                    params: e.params.iter().map(|(n, _)| n.clone()).collect(),
+                    any: e.params.iter().map(|(_, t)| holds_any(t)).collect(),
+                    effects: e.effects,
+                }));
+                def
+            }
+        };
+        drop(known);
         for n in names {
             let n = match renames.and_then(|r| r.get(n)) {
                 Some(Some(other)) => other.as_str(),
                 Some(None) if only.is_none() => continue,
                 _ => n,
             };
-            define(&it.globals, n, Value::Builtin(key, call_placeholder));
+            define(&it.globals, n, Value::Builtin(def));
             defined_names.push(n.to_string());
         }
     }

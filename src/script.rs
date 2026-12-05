@@ -499,7 +499,7 @@ thread_local! {
         let mut date = Map::new();
         crate::dates::install_pure(&mut date);
         define(&root, "date", Value::map(date));
-        define(&root, "format_number", Value::Builtin("format_number", format_number));
+        define(&root, "format_number", Value::Builtin(&("format_number", format_number)));
         root
     };
 

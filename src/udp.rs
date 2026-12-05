@@ -49,8 +49,8 @@ pub static RECEIVED: AtomicU64 = AtomicU64::new(0);
 
 pub fn install(m: &mut Map) {
     let fns: &[(&'static str, BuiltinFn)] = &[("udp.listen", listen), ("udp.send", send), ("udp.reply", reply)];
-    for (name, f) in fns {
-        m.insert(name.trim_start_matches("udp.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in fns {
+        m.insert(name.trim_start_matches("udp.").into(), Value::Builtin(d));
     }
 }
 
@@ -81,8 +81,8 @@ fn direct_reply_kind(f: &Value) -> Option<DirectReply> {
         return None;
     }
     let Some(Value::Map(udp_mod)) = lookup(&c.env, "udp") else { return None };
-    let Some(Value::Builtin("udp.reply", func)) = udp_mod.get("reply") else { return None };
-    if !std::ptr::fn_addr_eq(*func, reply as BuiltinFn) {
+    let Some(Value::Builtin(&("udp.reply", func))) = udp_mod.get("reply") else { return None };
+    if !std::ptr::fn_addr_eq(func, reply as BuiltinFn) {
         return None;
     }
     let param = c.def.params[0].name;

@@ -89,9 +89,9 @@ pub fn install_vec(m: &mut Map) {
     install(m, "vec.", VEC);
 }
 
-fn install(m: &mut Map, prefix: &str, fns: &[(&'static str, BuiltinFn)]) {
-    for (name, f) in fns {
-        m.insert(name.trim_start_matches(prefix).into(), Value::Builtin(name, *f));
+fn install(m: &mut Map, prefix: &str, fns: &'static [(&'static str, BuiltinFn)]) {
+    for d @ &(name, _) in fns {
+        m.insert(name.trim_start_matches(prefix).into(), Value::Builtin(d));
     }
 }
 

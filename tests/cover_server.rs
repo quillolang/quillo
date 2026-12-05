@@ -631,7 +631,7 @@ mod panics {
         let (dir, main) = (d.clone(), d.join("main.qwe"));
         std::thread::spawn(move || {
             let mut it = Interp::new(&dir);
-            define(&it.globals, "boom", Value::Builtin("boom", boom));
+            define(&it.globals, "boom", Value::Builtin(&("boom", boom)));
             let src = "route GET /s = stream((send) => {\n    send(\"first\\n\")\n    boom()\n})\nroute GET /fine = \"fine\"\n";
             it.load_source(src, main.to_str().unwrap()).unwrap();
             let shared = it.shared.clone();

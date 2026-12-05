@@ -221,7 +221,7 @@ fn run_with(it: &mut Interp, node: &Expr, env: &Env, (k, end, step): (i64, i64, 
     let list_loop = iter.is_some();
     let shape = SHAPES.with(|s| s.borrow_mut().entry(skey).or_insert_with(|| shape_of_as(node, list_loop).map(Arc::new)).clone())?;
     for b in &shape.builtins {
-        if !matches!(value::builtin_named(env, *b), Some((n, _)) if n == b.as_str()) {
+        if !matches!(value::builtin_named(env, *b), Some(&(n, _)) if n == b.as_str()) {
             return None;
         }
     }

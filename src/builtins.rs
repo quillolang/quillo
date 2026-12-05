@@ -157,15 +157,15 @@ pub fn install(env: &Env) {
         ("watch", watch),
         ("unwatched", unwatched),
     ];
-    for (name, f) in fns.iter().chain(crate::session::BUILTINS).chain(crate::i18n::BUILTINS).chain(crate::jobs::BUILTINS).chain(crate::stream::BUILTINS).chain(crate::idempotency::BUILTINS).chain(crate::mcp::BUILTINS) {
-        define(env, name, Value::Builtin(name, *f));
+    for d @ &(name, _) in fns.iter().chain(crate::session::BUILTINS).chain(crate::i18n::BUILTINS).chain(crate::jobs::BUILTINS).chain(crate::stream::BUILTINS).chain(crate::idempotency::BUILTINS).chain(crate::mcp::BUILTINS) {
+        define(env, name, Value::Builtin(d));
     }
     let mut re = Map::new();
     crate::re::install(&mut re);
     define(env, "re", Value::map(re));
     let mut json = Map::new();
-    json.insert("parse".into(), Value::Builtin("json.parse", json_parse));
-    json.insert("stringify".into(), Value::Builtin("json.stringify", json_stringify));
+    json.insert("parse".into(), Value::Builtin(&("json.parse", json_parse)));
+    json.insert("stringify".into(), Value::Builtin(&("json.stringify", json_stringify)));
     define(env, "json", Value::map(json));
     let mut db = Map::new();
     crate::db::install(&mut db);

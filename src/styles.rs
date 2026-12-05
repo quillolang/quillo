@@ -91,7 +91,7 @@ impl Styles {
         if let Some(f) = it.style_with_fn.clone() {
             let name = match &f {
                 Value::Func(c) => c.def.name.clone(),
-                Value::Builtin(n, _) => n.to_string(),
+                Value::Builtin(&(n, _)) => n.to_string(),
                 _ => "a function".into(),
             };
             let mut run = |input: &str| -> Result<String, String> {

@@ -4389,7 +4389,7 @@ fn later_status(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 }
 
 pub fn install_later(m: &mut Map) {
-    m.insert("status".into(), Value::Builtin("later.status", later_status));
+    m.insert("status".into(), Value::Builtin(&("later.status", later_status)));
 }
 
 /// Whether a program declares services (then its calls made later are

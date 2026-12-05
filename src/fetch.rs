@@ -64,8 +64,8 @@ pub fn install(m: &mut Map) {
         ("http.request", request),
         ("http.stream", stream),
     ];
-    for (name, f) in fns {
-        m.insert(name.trim_start_matches("http.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in fns {
+        m.insert(name.trim_start_matches("http.").into(), Value::Builtin(d));
     }
 }
 

@@ -153,7 +153,7 @@ fn same(a: &Value, b: &Value) -> bool {
         (Value::List(x), Value::List(y)) => Arc::ptr_eq(x, y),
         (Value::Map(x), Value::Map(y)) => Arc::ptr_eq(x, y),
         (Value::Func(x), Value::Func(y)) => Arc::ptr_eq(x, y),
-        (Value::Builtin(x, _), Value::Builtin(y, _)) => x == y,
+        (Value::Builtin(&(x, _)), Value::Builtin(&(y, _))) => x == y,
         (Value::Err(x, _, _), Value::Err(y, _, _)) => Arc::ptr_eq(x, y),
         (Value::Response(x), Value::Response(y)) => Arc::ptr_eq(x, y),
         _ => false,
@@ -293,8 +293,8 @@ mod tests {
         let mut out = vec!["__site_call", "db.on", "db.all"];
         for (_, v) in crate::value::scope_vars(&env) {
             match v {
-                Value::Builtin(n, _) => out.push(n),
-                Value::Map(m) => out.extend(m.values().filter_map(|x| if let Value::Builtin(n, _) = x { Some(*n) } else { None })),
+                Value::Builtin(&(n, _)) => out.push(n),
+                Value::Map(m) => out.extend(m.values().filter_map(|x| if let Value::Builtin(&(n, _)) = x { Some(*n) } else { None })),
                 _ => {}
             }
         }

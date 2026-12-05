@@ -2667,8 +2667,14 @@ fn named() -> &'static [OnceLock<(BuiltinFn, Option<Arc<str>>, bool)>] {
 /// address, to know one, with that connection (`stand_in_conn`).
 #[derive(Default)]
 struct StandIns {
-    by: std::collections::HashMap<(usize, Option<Arc<str>>, Option<usize>), BuiltinFn>,
+    /// Each stand-in, with the builtin it was first given as: its name and the stand-in, which a
+    /// `Value::Builtin` points to, made once with it (FEEDBACK109.md, Q-1703; branch
+    /// feedback107-109).
+    by: std::collections::HashMap<(usize, Option<Arc<str>>, Option<usize>), &'static BuiltinDef>,
     fns: std::collections::HashMap<usize, Option<usize>>,
+    /// The same stand-in, or `named_full`, as another name has it (a builtin of two names, or
+    /// one past `NAMED_SLOTS`), by that name's address and length and the function (`named_other`).
+    others: std::collections::HashMap<(usize, usize, usize), &'static BuiltinDef>,
 }
 
 /// Whether `f` is a stand-in, and if so the connection it was made for (`held_to`: a connection's
@@ -2796,7 +2802,7 @@ fn carries_origin(name: &str) -> bool {
 #[inline(always)]
 fn carries_any(v: &Value) -> bool {
     match v {
-        Value::Builtin(n, _) => crate::confirm::held() && carries_name(n),
+        Value::Builtin(&(n, _)) => crate::confirm::held() && carries_name(n),
         Value::Map(m) => matches!(m.first(), Some((_, Value::Builtin(..)))) && crate::confirm::held() && module_carries(m),
         _ => false,
     }
@@ -2805,7 +2811,7 @@ fn carries_any(v: &Value) -> bool {
 /// Whether a map whose first value is a builtin is a module that holds one `named_here` holds.
 #[inline(never)]
 fn module_carries(m: &Map) -> bool {
-    is_module_map(m) && m.values().any(|x| matches!(x, Value::Builtin(n, _) if carries_name(n)))
+    is_module_map(m) && m.values().any(|x| matches!(x, Value::Builtin(&(n, _)) if carries_name(n)))
 }
 
 /// What `carries_origin` said of each builtin's name, by where its text is and its length, which
@@ -2849,35 +2855,49 @@ fn name_carries_first(n: &'static str, key: u64, seen: &std::sync::atomic::Atomi
     carries
 }
 
-/// `f`'s stand-in for `file`: the one given before, or a new one; `f` itself where it is one.
-/// `name` is the builtin's, which says whether what it makes is held too (`makes_builtins`).
-fn named_fn(name: &str, f: BuiltinFn, file: &Option<Arc<str>>) -> BuiltinFn {
-    named_fn_on(name, f, file, None)
+/// `def`'s stand-in for `file`: the one given before, or a new one; `def` itself where its
+/// function is one. Its name says whether what it makes is held too (`makes_builtins`). The
+/// stand-in comes with its name, in the one look in `GIVEN` (FEEDBACK109.md, Q-1703; branch
+/// feedback107-109).
+fn named_fn(def: &'static BuiltinDef, file: &Option<Arc<str>>) -> &'static BuiltinDef {
+    named_fn_on(def, file, None)
 }
 
 /// `named_fn` of a connection's builtin, made for the connection `conn` (`held_to`), which a call
 /// through it runs on (`stand_in_conn`).
-fn named_fn_on(name: &str, f: BuiltinFn, file: &Option<Arc<str>>, conn: Option<usize>) -> BuiltinFn {
+fn named_fn_on(def: &'static BuiltinDef, file: &Option<Arc<str>>, conn: Option<usize>) -> &'static BuiltinDef {
+    let (name, f) = *def;
     let key = (f as usize, file.clone(), conn);
     {
         let given = GIVEN.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         if given.fns.contains_key(&key.0) || key.0 == named_full as BuiltinFn as usize {
-            return f;
+            return def;
         }
-        if let Some(g) = given.by.get(&key) {
-            return *g;
+        if let Some(&g) = given.by.get(&key) {
+            if std::ptr::eq(g.0, name) || g.0 == name {
+                return g;
+            }
         }
     }
     let mut given = GIVEN.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(g) = given.by.get(&key) {
-        return *g;
+    if let Some(&g) = given.by.get(&key) {
+        return if std::ptr::eq(g.0, name) || g.0 == name { g } else { named_other(&mut given, name, g.1) };
     }
     let k = given.by.len();
-    let Some(&g) = named_fns().get(k) else { return named_full };
+    let Some(&g) = named_fns().get(k) else { return named_other(&mut given, name, named_full) };
     let _ = named()[k].set((f, file.clone(), makes_builtins(name)));
     given.fns.insert(g as usize, conn);
-    given.by.insert(key, g);
-    g
+    let made: &'static BuiltinDef = Box::leak(Box::new((name, g)));
+    given.by.insert(key, made);
+    made
+}
+
+/// `g` as `name`: a stand-in given first to another name of the same function, or `named_full`;
+/// made once for each, and kept for the run, as the stand-ins are.
+#[cold]
+#[inline(never)]
+fn named_other(given: &mut StandIns, name: &'static str, g: BuiltinFn) -> &'static BuiltinDef {
+    given.others.entry((name.as_ptr() as usize, name.len(), g as usize)).or_insert_with(|| Box::leak(Box::new((name, g))))
 }
 
 /// The builtins whose value holds builtins: `db.connect` and a shards' `on` make a connection,
@@ -2907,9 +2927,9 @@ fn held_to(m: Arc<Map>, file: &Option<Arc<str>>) -> Value {
         _ => None,
     };
     for x in held.values_mut() {
-        if let Value::Builtin(n, f) = x {
-            if carries_name(n) {
-                *f = named_fn_on(n, *f, file, conn);
+        if let Value::Builtin(d) = x {
+            if carries_name(d.0) {
+                *d = named_fn_on(d, file, conn);
             }
         }
     }
@@ -3091,7 +3111,7 @@ fn pure(e: &Expr, env: &Env) -> bool {
         Expr::Call(f, args, _) => {
             let Expr::Ident(n, _) = &**f else { return false };
             PURE.contains(&n.as_str())
-                && matches!(crate::value::builtin_named(env, *n), Some((b, _)) if b == n.as_str())
+                && matches!(crate::value::builtin_named(env, *n), Some(&(b, _)) if b == n.as_str())
                 && args.iter().all(|a| pure(a, env))
         }
         Expr::Lit(_) | Expr::Ident(..) => true,
@@ -3117,7 +3137,7 @@ pub(crate) fn said_name(name: &str) -> std::borrow::Cow<'_, str> {
 /// (FEEDBACK108.md, Q-1626; branch feedback107-109).
 #[inline]
 fn type_named(obj: &Expr, recv: &Value) -> bool {
-    matches!((obj, recv), (Expr::Ident(m, _), Value::Builtin(b, _)) if matches!(*b, "str" | "int" | "float" | "dec") && *b == m.as_str())
+    matches!((obj, recv), (Expr::Ident(m, _), Value::Builtin(&(b, _))) if matches!(b, "str" | "int" | "float" | "dec") && b == m.as_str())
 }
 
 /// `: two(a: int, b: int), lib/m.qwe:15`: a function as it is declared and where, for an arity
@@ -5313,7 +5333,7 @@ impl Interp {
             let libs = Arc::make_mut(&mut self.js_libs);
             let order = libs.get(name).map_or(libs.len(), |l| l.order);
             libs.insert(name.clone(), crate::client::JsLib { global: page_name, src: path.to_string(), order, hint: options.hint, export, refused, integrity: integrity.clone() });
-            define(env, name, Value::Builtin("__jslib", crate::builtins::js_lib));
+            define(env, name, Value::Builtin(&("__jslib", crate::builtins::js_lib)));
         }
         Ok(Value::Nil)
     }
@@ -5854,7 +5874,7 @@ impl Interp {
                 self.db_on = db_on;
                 self.exact_div = pending;
                 self.piped_site(rhs);
-                self.exec_discard = discard && matches!(f, Value::Builtin("db.exec", _));
+                self.exec_discard = discard && matches!(f, Value::Builtin(&("db.exec", _)));
                 let r = self.call(&f, vec![v], line);
                 self.exec_discard = false;
                 r
@@ -5864,7 +5884,7 @@ impl Interp {
                 let f = self.eval_called(other, env)?;
                 self.exact_div = pending;
                 self.piped_site(rhs);
-                self.exec_discard = discard && matches!(f, Value::Builtin("db.exec", _));
+                self.exec_discard = discard && matches!(f, Value::Builtin(&("db.exec", _)));
                 let r = self.call(&f, vec![v], line);
                 self.exec_discard = false;
                 r
@@ -6165,7 +6185,7 @@ impl Interp {
             Expr::Binary(BinOp::Range, _, _, l) => (None, true, *l),
             Expr::Call(f, args, l) => {
                 let Expr::Ident(n, _) = &**f else { return None };
-                if n != "range" || !(1..=3).contains(&args.len()) || !matches!(lookup(env, *n), Some(Value::Builtin("range", _))) {
+                if n != "range" || !(1..=3).contains(&args.len()) || !matches!(lookup(env, *n), Some(Value::Builtin(&("range", _)))) {
                     return None;
                 }
                 (Some(args.as_slice()), false, *l)
@@ -6179,13 +6199,13 @@ impl Interp {
             let (name, args, _sline) = match expr {
                 Expr::Call(f, args, l) => {
                     let Expr::Ident(n, _) = &**f else { return None };
-                    if !matches!(lookup(env, *n), Some(Value::Builtin(b, _)) if b == n.as_str()) {
+                    if !matches!(lookup(env, *n), Some(Value::Builtin(&(b, _))) if b == n.as_str()) {
                         return None;
                     }
                     (n.as_str(), args.as_slice(), *l)
                 }
                 Expr::Ident(n, l) => {
-                    if !matches!(lookup(env, *n), Some(Value::Builtin(b, _)) if b == n.as_str()) {
+                    if !matches!(lookup(env, *n), Some(Value::Builtin(&(b, _))) if b == n.as_str()) {
                         return None;
                     }
                     (n.as_str(), &[][..], *l)
@@ -6690,11 +6710,11 @@ impl Interp {
         }
         // The builtin of that name, unless something nearer has it; no copy of it is made
         // to ask.
-        let Some((bname, bf)) = crate::value::builtin_named(env, fname) else { return Ok(None) };
-        if bname != fname.as_str() {
+        let Some(def) = crate::value::builtin_named(env, fname) else { return Ok(None) };
+        if def.0 != fname.as_str() {
             return Ok(None);
         }
-        let b = Value::Builtin(bname, bf);
+        let b = Value::Builtin(def);
         // The other arguments are worked out first, so they may read it: what they
         // keep of it holds it, and it is then copied (FEEDBACK25.md, Q-314; branch
         // feedback26-fixes). A global too while nothing is being served, as nothing
@@ -6778,7 +6798,7 @@ impl Interp {
             Expr::Index(o, k, _) if matches!(&**o, Expr::Ident(n, _) if *n == name) => (&**k, None),
             r => match call_on(r) {
                 Some((f, Expr::Ident(n, _), [k, more @ ..], _)) if f == "get" && *n == name && more.len() < 2 && more.iter().all(constant) => {
-                    if !matches!(lookup(env, f), Some(Value::Builtin("get", _))) {
+                    if !matches!(lookup(env, f), Some(Value::Builtin(&("get", _)))) {
                         return Ok(None);
                     }
                     (k, more.first())
@@ -6786,7 +6806,7 @@ impl Interp {
                 _ => return Ok(None),
             },
         };
-        if !same_expr(key, same_key) || !matches!(lookup(env, op), Some(Value::Builtin(b, _)) if b == op.as_str()) {
+        if !same_expr(key, same_key) || !matches!(lookup(env, op), Some(Value::Builtin(&(b, _))) if b == op.as_str()) {
             return Ok(None);
         }
         let key = self.eval(key, env)?;
@@ -6824,7 +6844,7 @@ impl Interp {
         }
         // `m.get(k)` is a function the map holds, if it does.
         let field = matches!(read, Expr::Call(g, ..) if matches!(&**g, Expr::Field(..)));
-        if !matches!(lookup(env, f), Some(Value::Builtin("get", _))) || crate::value::with_var(env, name, |v| matches!(v, Value::Map(m) if !(field && m.contains_key("get")))) != Some(true) {
+        if !matches!(lookup(env, f), Some(Value::Builtin(&("get", _)))) || crate::value::with_var(env, name, |v| matches!(v, Value::Map(m) if !(field && m.contains_key("get")))) != Some(true) {
             return Ok(None);
         }
         let kv = self.eval(key, env)?;
@@ -7138,7 +7158,7 @@ impl Interp {
         let (a, b, step, f) = match iter {
             Expr::Binary(BinOp::Range, a, b, _) => (self.eval(a, env)?, self.eval(b, env)?, Value::Int(1), None),
             Expr::Call(callee, args, _) if (1..=3).contains(&args.len()) && matches!(&**callee, Expr::Ident(n, _) if n == "range") => {
-                let Some(f @ Value::Builtin("range", _)) = lookup(env, "range") else { return Ok(None) };
+                let Some(f @ Value::Builtin(&("range", _))) = lookup(env, "range") else { return Ok(None) };
                 match args.as_slice() {
                     [b] => (Value::Int(0), self.eval(b, env)?, Value::Int(1), Some(f)),
                     [a, b] => (self.eval(a, env)?, self.eval(b, env)?, Value::Int(1), Some(f)),
@@ -7318,7 +7338,7 @@ impl Interp {
                 None if site => {
                     argv.push(recv);
                     argv.push(Value::str(name.as_str()));
-                    Value::Builtin("__site_call", crate::sites::call)
+                    Value::Builtin(&("__site_call", crate::sites::call))
                 }
                 None => match lookup(env, name).filter(|f| matches!(f, Value::Func(_) | Value::Builtin(..))) {
                     // `str.upper("a")`, `int.parse("5")`: the builtin of a type's name, used as a
@@ -7342,7 +7362,7 @@ impl Interp {
         };
         // `raw(t(key, vars))`: the translation's markup, but the values put
         // in it are text, escaped (see `i18n::t_html`).
-        if let (Value::Builtin("raw", _), None, [Expr::Call(inner, targs, l)]) = (&f, &pre, args) {
+        if let (Value::Builtin(&("raw", _)), None, [Expr::Call(inner, targs, l)]) = (&f, &pre, args) {
             if let Some(v) = self.raw_t(inner, targs, *l, env)? {
                 return Ok(v);
             }
@@ -7355,13 +7375,13 @@ impl Interp {
         // Not where the builtin is a value's method, `name(recv, a / b)`: `math.round(7 / 2)`,
         // which `math` has not, went as `round(7 / 2)` and gave 4, where the browser and
         // `math.round(3.5)` refuse it (FEEDBACK55.md, Q-788; branch feedback55).
-        if let (None, [Expr::Binary(BinOp::Div, a, b, at)], Value::Builtin(name, _), true) = (&pre, args, &f, argv.is_empty()) {
-            if ROUNDERS.contains(name) {
+        if let (None, [Expr::Binary(BinOp::Div, a, b, at)], Value::Builtin(&(name, _)), true) = (&pre, args, &f, argv.is_empty()) {
+            if ROUNDERS.contains(&name) {
                 return self.rounded(&f, name, a, b, *at, env, line);
             }
         }
         let mut pre_val = pre;
-        if let Value::Builtin(fn_name @ ("js" | "js_new"), _) = &f {
+        if let Value::Builtin(&(fn_name @ ("js" | "js_new"), _)) = &f {
             self.js_args(fn_name, args, pre_val.take(), env, line, &mut argv)?;
         } else {
             if let Some(p) = pre_val {
@@ -7369,7 +7389,7 @@ impl Interp {
             }
             // `print(`it failed: ${r}`)` is the program's own log (FEEDBACK26.md, Q-197;
             // branch feedback26-fixes).
-            let printing = matches!(f, Value::Builtin("print", _));
+            let printing = matches!(f, Value::Builtin(&("print", _)));
             for a in args {
                 self.printing = printing && matches!(a, Expr::Template(_));
                 let v = self.eval(a, env);
@@ -7397,7 +7417,7 @@ impl Interp {
         if let Some(a) = self.asking.as_mut() {
             a.site = callee as *const Expr as usize;
         }
-        self.exec_discard = discard && matches!(f, Value::Builtin("db.exec", _));
+        self.exec_discard = discard && matches!(f, Value::Builtin(&("db.exec", _)));
         let r = self.call(&f, argv, line);
         self.exec_discard = false;
         r
@@ -7411,7 +7431,7 @@ impl Interp {
         if !self.can_fast_call() {
             return Ok(None);
         }
-        let Some(f @ Value::Builtin("str", _)) = lookup(env, n) else { return Ok(None) };
+        let Some(f @ Value::Builtin(&("str", _))) = lookup(env, n) else { return Ok(None) };
         let v = self.eval(arg, env)?;
         if let Value::Int(x) = v {
             if let Some(s) = crate::builtins::small_int_str(x) {
@@ -7428,7 +7448,7 @@ impl Interp {
     #[allow(clippy::ptr_arg)]
     fn div_method(&mut self, a: &Expr, b: &Expr, at: u32, name: &String, env: &Env, line: u32) -> Result<Option<Value>, Ctrl> {
         // What a number's method is: the function of that name.
-        let Some(f @ Value::Builtin(n, _)) = lookup(env, name).filter(|f| matches!(f, Value::Builtin(n, _) if ROUNDERS.contains(n))) else { return Ok(None) };
+        let Some(f @ Value::Builtin(&(n, _))) = lookup(env, name).filter(|f| matches!(f, Value::Builtin(&(n, _)) if ROUNDERS.contains(&n))) else { return Ok(None) };
         match self.div_of(a, b, Some(n), env, at)? {
             Ok(exact) => Ok(Some(exact)),
             Err(v) => self.call(&f, vec![v], line).map(Some),
@@ -7451,7 +7471,7 @@ impl Interp {
     /// (FEEDBACK109.md, Q-1701; branch feedback107-109).
     #[inline(never)]
     fn raw_t(&mut self, inner: &Expr, targs: &[Expr], l: u32, env: &Env) -> Result<Option<Value>, Ctrl> {
-        if matches!(inner, Expr::Ident(n, _) if n == "t") && matches!(self.eval(inner, env)?, Value::Builtin("t", _)) {
+        if matches!(inner, Expr::Ident(n, _) if n == "t") && matches!(self.eval(inner, env)?, Value::Builtin(&("t", _))) {
             let mut tv = Vec::with_capacity(targs.len());
             for a in targs {
                 tv.push(self.eval(a, env)?);
@@ -7483,8 +7503,8 @@ impl Interp {
                     let allowed = !self.declared_services.iter().any(|s| s == root)
                         && match lookup(env, root) {
                             None => true,
-                            Some(Value::Builtin("__jslib", _)) => true,
-                            Some(Value::Builtin(b, _)) => crate::check::BROWSER_GLOBALS.contains(&b),
+                            Some(Value::Builtin(&("__jslib", _))) => true,
+                            Some(Value::Builtin(&(b, _))) => crate::check::BROWSER_GLOBALS.contains(&b),
                             Some(_) => false,
                         };
                     if !allowed {
@@ -7548,7 +7568,7 @@ impl Interp {
                 for rem in &args[i + 1..] {
                     argv.push(self.eval(rem, env)?);
                 }
-                let f = Value::Builtin("db.exec", crate::db::exec_fn());
+                let f = Value::Builtin(&crate::db::EXEC);
                 self.exec_discard = discard;
                 let r = self.call(&f, argv, line);
                 self.exec_discard = false;
@@ -7593,7 +7613,7 @@ impl Interp {
         match &v {
             Value::Nil => return Ok(Value::Nil),
             // `lib.version`: the browser's, null here (branch js-libraries).
-            Value::Builtin("__jslib", _) => return Ok(Value::Nil),
+            Value::Builtin(&("__jslib", _)) => return Ok(Value::Nil),
             Value::Map(m) => {
                 // A record's few fields are found faster in order than hashed.
                 let found = if m.len() <= 8 { m.iter().find(|(k, _)| k.is(name)).map(|(_, x)| x) } else { m.get(name) };
@@ -7690,11 +7710,11 @@ impl Interp {
             self.package_refused(f, line)?;
         }
         match f {
-            Value::Builtin(name, func) => {
+            Value::Builtin(&(name, func)) => {
                 if crate::builtins::args_refused(name, args.len()) {
-                    return self.builtin_refused(name, *func, args, line);
+                    return self.builtin_refused(name, func, args, line);
                 }
-                self.builtin_go(name, *func, args, line)
+                self.builtin_go(name, func, args, line)
             }
             Value::Func(c) => self.call_func(c, args, line),
             other => {
@@ -7729,7 +7749,7 @@ impl Interp {
                     return fail(line, e);
                 }
             }
-            Value::Builtin(name, _) => {
+            Value::Builtin(&(name, _)) => {
                 if let Some(real) = name.rsplit(':').next().filter(|_| name.starts_with("native:")) {
                     if let Err(e) = crate::packages::check_symbol_active(real) {
                         return fail(line, e);
@@ -7812,13 +7832,13 @@ impl Interp {
     #[inline(never)]
     fn named_here(&self, v: Value) -> Value {
         match v {
-            Value::Builtin(n, f) if carries_name(n) => Value::Builtin(n, named_fn(n, f, &self.cur_file)),
-            Value::Map(m) if is_module_map(&m) && m.values().any(|x| matches!(x, Value::Builtin(n, f) if carries_name(n) && named_fn(n, *f, &self.cur_file) as usize != *f as usize)) => {
+            Value::Builtin(d) if carries_name(d.0) => Value::Builtin(named_fn(d, &self.cur_file)),
+            Value::Map(m) if is_module_map(&m) && m.values().any(|x| matches!(x, Value::Builtin(d) if carries_name(d.0) && named_fn(d, &self.cur_file).1 as usize != d.1 as usize)) => {
                 let mut held = (*m).clone();
                 for x in held.values_mut() {
-                    if let Value::Builtin(n, f) = x {
-                        if carries_name(n) {
-                            *f = named_fn(n, *f, &self.cur_file);
+                    if let Value::Builtin(d) = x {
+                        if carries_name(d.0) {
+                            *d = named_fn(d, &self.cur_file);
                         }
                     }
                 }
@@ -7919,13 +7939,13 @@ impl Interp {
     #[inline(never)]
     fn held_maker(&self, v: Value, name: &str) -> Value {
         let Value::Map(m) = &v else { return v };
-        let Some(&Value::Builtin(n, f)) = m.get(name).filter(|x| matches!(x, Value::Builtin(n, _) if makes_builtins(n))) else { return v };
-        let g = named_fn(n, f, &self.cur_file);
-        if g as usize == f as usize {
+        let Some(&Value::Builtin(d)) = m.get(name).filter(|x| matches!(x, Value::Builtin(&(n, _)) if makes_builtins(n))) else { return v };
+        let g = named_fn(d, &self.cur_file);
+        if g.1 as usize == d.1 as usize {
             return v;
         }
         let mut held = (**m).clone();
-        held.insert(name.into(), Value::Builtin(n, g));
+        held.insert(name.into(), Value::Builtin(g));
         Value::Map(Arc::new(held))
     }
 
@@ -7941,7 +7961,7 @@ impl Interp {
     fn css_tagged(&mut self, callee: &Expr, args: &[Expr], env: &Env, line: u32) -> Result<Value, Ctrl> {
         if crate::parser::css_tag_arg(&args[0]) {
             let f = self.eval(callee, env)?;
-            if matches!(f, Value::Builtin("css", _)) {
+            if matches!(f, Value::Builtin(&("css", _))) {
                 let v = self.eval(&args[0], env)?;
                 return match self.call(&f, vec![v], line)? {
                     Value::Str(s) => Ok(Value::Css(s)),
@@ -11203,14 +11223,14 @@ fn changed_fields(old: &Value, new: &Value) -> Vec<String> {
 /// `defer(x)`, the builtin (not a function of the program's own of that name).
 fn defer_call(e: &Expr, env: &Env) -> bool {
     matches!(e, Expr::Call(f, args, _) if args.len() == 1
-        && matches!(&**f, Expr::Ident(n, _) if n == "defer" && matches!(lookup(env, "defer"), Some(Value::Builtin("defer", _)))))
+        && matches!(&**f, Expr::Ident(n, _) if n == "defer" && matches!(lookup(env, "defer"), Some(Value::Builtin(&("defer", _))))))
 }
 
 /// Whether `Chart`, `L.control` or the like starts at a browser library's name
 /// (branch js-libraries).
 fn lib_root(e: &Expr, env: &Env) -> bool {
     match e {
-        Expr::Ident(n, _) => matches!(lookup(env, n), Some(Value::Builtin("__jslib", _))),
+        Expr::Ident(n, _) => matches!(lookup(env, n), Some(Value::Builtin(&("__jslib", _)))),
         Expr::Field(o, _, _) => lib_root(o, env),
         _ => false,
     }

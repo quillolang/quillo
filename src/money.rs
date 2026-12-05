@@ -205,8 +205,8 @@ pub const BUILTINS: &[(&str, BuiltinFn)] = &[
 ];
 
 pub fn install(m: &mut Map) {
-    for (name, f) in BUILTINS {
-        m.insert(name.trim_start_matches("money.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in BUILTINS {
+        m.insert(name.trim_start_matches("money.").into(), Value::Builtin(d));
     }
 }
 

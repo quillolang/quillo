@@ -555,9 +555,10 @@ mod q1704_sized_maps {
     fn a_visitors_json_rows_at_the_memory_limit_are_counted_at_their_size() {
         // A request's JSON body under --max-memory 1MB, counted with all it makes: 2,000 rows of
         // 4 fields were a 500 on HEAD (1,498 fit, each counted at room for 7), and are read now
-        // (2,205 fit); 4,000 are still the request's stop. A map of more than 8 entries is grown
-        // and counted as before: 7,168 keys fit and 7,169 do not, and a key given 20,000 times is
-        // one entry (FEEDBACK109.md, Q-1704 and its review).
+        // (2,205 fit; 2,474 with a value of 24 bytes, Q-1703); 4,000 are still the request's stop.
+        // A map of more than 8 entries is grown and counted as before: 14,336 keys fit and 14,337
+        // do not (7,168 and 7,169 with a value of 32 bytes), and a key given 20,000 times is one
+        // entry (FEEDBACK109.md, Q-1704 and its review).
         let dir = support::temp_dir("feedback109-q1704-body");
         std::fs::write(dir.join("main.qwe"), "route POST /n = `${len(request.json ?? [])}`\n").unwrap();
         let log = dir.join("server.log");
@@ -578,8 +579,8 @@ mod q1704_sized_maps {
         let a = support::send(s.port, "POST", "/n", &json, &rows(2_000));
         assert_eq!((a.status, a.body.as_str()), (200, "2000"), "Q-1704: 2,000 rows of 4 fields under 1MB");
         assert_eq!(support::send(s.port, "POST", "/n", &json, &rows(4_000)).status, 500);
-        assert_eq!(support::send(s.port, "POST", "/n", &json, &object(7_168)).body, "7168");
-        assert_eq!(support::send(s.port, "POST", "/n", &json, &object(7_169)).status, 500);
+        assert_eq!(support::send(s.port, "POST", "/n", &json, &object(14_336)).body, "14336");
+        assert_eq!(support::send(s.port, "POST", "/n", &json, &object(14_337)).status, 500);
         let twice = format!("{{{}}}", vec!["\"a\":1"; 20_000].join(","));
         assert_eq!(support::send(s.port, "POST", "/n", &json, &twice).body, "1");
         assert_eq!(support::send(s.port, "POST", "/n", &json, r#"{"a":1,"b":2,"a":3}"#).body, "2");
@@ -588,10 +589,12 @@ mod q1704_sized_maps {
 
     #[test]
     fn a_compiled_count_loop_grows_a_map_made_at_its_size_as_set_does() {
-        // A map made at its size (7,000 groups) has room in its table for 7,168: a counting loop
+        // A map made at its size (14,000 groups) has room in its table for 14,336: a counting loop
         // that adds a key to it under --max-memory 1MB is asked about that room, compiled or not.
-        // The compiled loop asked about twice the map (1.1 MB) and stopped where `set` did not
-        // (FEEDBACK109.md, Q-1704's review); a key past the table's room still stops both.
+        // The compiled loop asked about twice the map and stopped where `set` did not
+        // (FEEDBACK109.md, Q-1704's review); a key past the table's room still stops both. With a
+        // value of 32 bytes the same held at 7,000 groups and 7,168 (Q-1703: an entry takes less,
+        // and the table's next size fits).
         let d = support::temp_dir("feedback109-q1704-count");
         std::fs::write(
             d.join("count.qwe"),
@@ -599,7 +602,7 @@ mod q1704_sized_maps {
         )
         .unwrap();
         for jit in ["1", "0"] {
-            for (n, fits) in [(7_000, true), (7_167, true), (7_168, false)] {
+            for (n, fits) in [(14_000, true), (14_335, true), (14_336, false)] {
                 let mut child = Command::new(quillo())
                     .current_dir(&d)
                     .args(["run", "count.qwe", "--max-memory", "1MB", "--"])
@@ -759,3 +762,268 @@ print(run_script("re.split(\"a1b2c\", \"(\\\\d)\")", {}, { timeout: 60000 }))
     }
 }
 
+
+// ---- Q-1703: a `Value` is 32 bytes (step 1 of 3: a builtin is one word) ---------------------
+
+mod q1703_builtin_pointer {
+    use super::*;
+    use quillo::Value;
+
+    /// The words a pointer takes.
+    const WORD: usize = std::mem::size_of::<usize>();
+
+    #[test]
+    fn a_builtin_is_one_word_and_a_value_three() {
+        // A builtin's value points to its name and function, made once where it is defined: one
+        // word, where the name and function were three and made the variant the widest. A value
+        // takes three words, 24 bytes, where it took four (FEEDBACK109.md, Q-1703, step 1 of 3;
+        // the thin string and a decimal's own fields take it to two).
+        assert_eq!(std::mem::size_of::<&'static quillo::value::BuiltinDef>(), WORD);
+        assert_eq!(std::mem::size_of::<Value>(), 3 * WORD);
+        assert_eq!(quillo::value::ITEM_BYTES, 3 * WORD);
+        let it = loaded("fn f() = 1\n");
+        let named = |name: &str| quillo::value::lookup(&it.globals, name).unwrap();
+        let (Value::Builtin(a), Value::Builtin(b)) = (named("len"), named("len")) else { panic!("len is not a builtin") };
+        // Read twice, the one made where it is defined, its name as it was.
+        assert!(std::ptr::eq(a, b));
+        assert_eq!(a.0, "len");
+        let Value::Map(re) = named("re") else { panic!("re is not a module") };
+        let Some(Value::Builtin(split)) = re.get("split") else { panic!("re.split is not a builtin") };
+        assert_eq!(split.0, "re.split");
+    }
+
+    #[test]
+    fn a_rust_plugins_function_is_made_once_for_the_process() {
+        // Loaded again (a second program, a --watch reload), a `.qwer` file's function is the
+        // value made at its first load: one name and function for the process, not one more at
+        // each load (FEEDBACK109.md, Q-1703, found in review). Builds the plugin with cargo, as
+        // tests/native.rs does, in the same cache.
+        let d = support::temp_dir("feedback109-q1703-native");
+        std::fs::write(d.join("hello.qwer"), "pub fn greet(name: &str) -> String { format!(\"Hello, {}!\", name) }\n").unwrap();
+        let src = "use \"hello.qwer\"\nfn hi() = greet(\"Ana\")\n";
+        std::env::set_var("QUILLO_NATIVE_CACHE", PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("native-cache"));
+        let load = || {
+            let mut it = quillo::Interp::new(&d);
+            it.load_source(src, d.join("main.qwe").to_str().unwrap()).unwrap_or_else(|e| panic!("{}", e));
+            it
+        };
+        let (mut one, mut two) = (load(), load());
+        let greet = |it: &quillo::Interp| match quillo::value::lookup(&it.globals, "greet") {
+            Some(Value::Builtin(d)) => d,
+            other => panic!("greet: {:?}", other.map(|v| v.repr())),
+        };
+        assert!(std::ptr::eq(greet(&one), greet(&two)), "Q-1703: a second load made the function's value again");
+        assert_eq!(called(&mut one, "hi", vec![]).repr(), "\"Hello, Ana!\"");
+        assert_eq!(called(&mut two, "hi", vec![]).repr(), "\"Hello, Ana!\"");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_list_takes_a_value_for_each_item() {
+        // 100,000 ints: what the list holds is its items, three words each, and its head.
+        let mut it = loaded("fn ints(n) = range(0, n)\n");
+        let n = 100_000;
+        let (v, _, _) = made(|| called(&mut it, "ints", vec![Value::Int(n as i64)]));
+        let bytes = held(v);
+        assert_eq!(bytes / n, 3 * WORD, "Q-1703: {} bytes for {} ints", bytes, n);
+        assert!(bytes - n * 3 * WORD < 128, "Q-1703: {} bytes for {} ints", bytes, n);
+    }
+
+    #[test]
+    fn a_builtin_as_a_value_is_as_it_was() {
+        // Passed, compared, printed, kept in a list and a map, hashed, sorted, called through a
+        // variable and a pipe, refused as JSON: the same as before the builtin was a pointer.
+        let d = support::temp_dir("feedback109-q1703-values");
+        std::fs::write(
+            d.join("b.qwe"),
+            r#"fn ap(f, x) = f(x)
+print(ap(len, [1, 2, 3]))
+print([1, 22, 333] | map(str))
+print(len == len)
+print(len == upper)
+let f = len
+print(f == len)
+print(f("abcd"))
+print(len)
+print(re.split)
+print(str(len))
+print([len, upper])
+print({ f: len })
+print({ f: len }.f("abc"))
+print([len, upper][1]("a"))
+let s = re.split
+print(s("a,b", ","))
+print(s == re.split)
+print(len(unique([len, upper, len])))
+print(json.stringify({ f: len }))
+print(type_of(len))
+print("abc" | f)
+print("a,b" | split(","))
+let m = { a: json.parse }
+print(m.a("[1]"))
+print(values(re) | map((x) => str(x)))
+print(len != str)
+print(sort_by([upper, len, lower], (x) => str(x)))
+print(json.parse == json.parse)
+print(contains([len, upper], upper))
+print(index_of([len, upper], upper))
+print(len == (x) => len(x))
+"#,
+        )
+        .unwrap();
+        let (ok, out, err) = script(&d, "b.qwe", &[]);
+        assert!(ok, "{}", err);
+        assert_eq!(
+            out,
+            r#"3
+["1", "22", "333"]
+true
+false
+true
+4
+<builtin len>
+<builtin re.split>
+<builtin len>
+[<builtin len>, <builtin upper>]
+{ f: <builtin len> }
+3
+A
+["a", "b"]
+true
+2
+err("json.stringify: `f` is a function, which cannot be written as JSON")
+fn
+3
+["a", "b"]
+[1]
+["<builtin re.test>", "<builtin re.valid>", "<builtin re.find>", "<builtin re.find_all>", "<builtin re.replace>", "<builtin re.split>"]
+true
+[<builtin len>, <builtin lower>, <builtin upper>]
+true
+true
+1
+false
+"#
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_builtin_held_to_its_file_keeps_its_name() {
+        // While a `quillo.confirmed` holds the run, a builtin taken as a value is held to the file
+        // that took it, with a stand-in for its function: its name, equality and printing are the
+        // builtin's, and each file's refusal its own; a connection's functions too (`held_to`).
+        let d = support::temp_dir("feedback109-q1703-held");
+        std::fs::write(d.join("a.txt"), "hello").unwrap();
+        std::fs::write(d.join("lib.qwe"), "fn apply(f, x) = f(x)\nfn rd() = read_file\n").unwrap();
+        std::fs::write(
+            d.join("main.qwe"),
+            r#"import lib.qwe use apply, rd
+let r = read_file
+print(r)
+print(r == read_file)
+print(apply(read_file, "a.txt"))
+let g = rd()
+print(g)
+print(g == r)
+print(g("a.txt"))
+let h = http
+print(h.get)
+print(h.get == http.get)
+print([r, g, read_file] | map((x) => str(x)))
+print(len(unique([r, g, read_file])))
+let c = db.connect(":memory:")?
+print(c.exec)
+print(c.exec("create table t (a)"))
+"#,
+        )
+        .unwrap();
+        let confirm = Command::new(quillo()).current_dir(&d).args(["confirm", "--yes"]).stdin(Stdio::null()).output().unwrap();
+        assert!(confirm.status.success(), "{}", String::from_utf8_lossy(&confirm.stderr));
+        let (ok, out, err) = script(&d, "main.qwe", &[]);
+        assert!(ok, "{}", err);
+        assert_eq!(
+            out,
+            r#"<builtin read_file>
+true
+err("read_file: a.txt is not confirmed for main.qwe (quillo confirm)")
+<builtin read_file>
+true
+err("read_file: a.txt is not confirmed for lib.qwe (quillo confirm)")
+<builtin http.get>
+true
+["<builtin read_file>", "<builtin read_file>", "<builtin read_file>"]
+1
+<builtin db.exec>
+{ changes: 0, last_id: null }
+"#
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_builtin_as_a_value_in_the_browser_is_the_same() {
+        // Sent to the browser, a builtin named as a value is the runtime's (`B.len`): kept in a
+        // list and a map, passed and called, compared, as the server does.
+        if !support::node_check() {
+            eprintln!("skipped: needs Node 22+ (QUILLO_REQUIRE_TOOLS=1 makes it a failure)");
+            return;
+        }
+        let src = r#"fn ap(f, x) = f(x)
+fn __t() {
+    let f = len
+    let fs = [len, upper]
+    let m = { u: upper }
+    return [ap(len, [1, 2, 3]), f("abcd"), fs[1]("a"), m.u("b"), f == len, f == upper, ["a", "bb"] | map(len)]
+}
+"#;
+        let it = loaded(src);
+        let server = called(&mut loaded(src), "__t", vec![]).repr();
+        assert_eq!(server, r#"[3, 4, "A", "B", true, false, [1, 2]]"#);
+        let js = quillo::client::test_script(&it, "__t").unwrap();
+        assert!(js.contains("B.len") && js.contains("B.upper"), "{}", js);
+        let out = support::node(&js).expect("node");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), server);
+    }
+
+    #[test]
+    fn at_the_memory_limit_a_list_and_a_visitors_json_follow_the_value() {
+        // Under --max-memory 1MB a list's items are counted at a value's size, which is what they
+        // take: `range` makes 43,690 items (1MB / 24 bytes; 32,768 at 32) and is refused at one
+        // more; a visitor's JSON list takes 32,768 ints (16,384 at 32) and is refused at one
+        // more, which grows it to twice (FEEDBACK109.md, Q-1703).
+        let d = support::temp_dir("feedback109-q1703-limit");
+        let fits = |n: usize| {
+            let name = format!("range{}.qwe", n);
+            std::fs::write(d.join(&name), format!("print(len(range(0, {}, 1)))\n", n)).unwrap();
+            let (ok, _, err) = script(&d, &name, &["--max-memory", "1MB"]);
+            assert!(ok || err.contains(STOP_1MB), "{}: {}", name, err);
+            ok
+        };
+        let most = (1 << 20) / (3 * WORD);
+        assert!(fits(most), "Q-1703: {} items under 1MB", most);
+        assert!(!fits(most + 1), "Q-1703: {} items under 1MB", most + 1);
+        let _ = std::fs::remove_dir_all(&d);
+        let dir = support::temp_dir("feedback109-q1703-body");
+        std::fs::write(dir.join("main.qwe"), "route POST /n = `${len(request.json ?? [])}`\n").unwrap();
+        let log = dir.join("server.log");
+        let child = Command::new(quillo())
+            .arg("run")
+            .arg(dir.join("main.qwe"))
+            .args(["--port", "0", "--log", "off", "--max-memory", "1MB"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        support::stop_with_tests(&child);
+        let mut s = Served { child, port: 0, dir };
+        s.port = support::port_in_log(&mut s.child, &log, Duration::from_secs(60));
+        let json = [("Content-Type", "application/json")];
+        let ints = |n: usize| format!("[{}]", (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+        let a = support::send(s.port, "POST", "/n", &json, &ints(32_768));
+        assert_eq!((a.status, a.body.as_str()), (200, "32768"), "Q-1703: a JSON list of 32,768 ints under 1MB");
+        assert_eq!(support::send(s.port, "POST", "/n", &json, &ints(32_769)).status, 500);
+    }
+}

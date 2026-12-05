@@ -260,7 +260,7 @@ fn the_builtins_say_what_they_take() {
     assert_eq!(names, ["media:room:*", "media:open", "media:any"]);
     // With no `publish`, a join rule that says no to every page (FEEDBACK51.md, Q-643).
     assert!(it.site.channels.iter().all(|h| h.join.is_some()));
-    assert!(matches!(&it.site.channels[1].join, Some(quillo::value::Value::Builtin("media.on.nobody", _))));
+    assert!(matches!(&it.site.channels[1].join, Some(quillo::value::Value::Builtin(&("media.on.nobody", _)))));
     assert!(it.site.channels.iter().all(|h| h.watch.is_none()));
 }
 

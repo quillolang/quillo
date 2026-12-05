@@ -30,12 +30,12 @@ use std::time::Duration;
 type R = Result<Value, Ctrl>;
 
 pub fn install(m: &mut Map) {
-    m.insert("test".into(), Value::Builtin("re.test", test));
-    m.insert("valid".into(), Value::Builtin("re.valid", valid));
-    m.insert("find".into(), Value::Builtin("re.find", find));
-    m.insert("find_all".into(), Value::Builtin("re.find_all", find_all));
-    m.insert("replace".into(), Value::Builtin("re.replace", replace));
-    m.insert("split".into(), Value::Builtin("re.split", split));
+    m.insert("test".into(), Value::Builtin(&("re.test", test)));
+    m.insert("valid".into(), Value::Builtin(&("re.valid", valid)));
+    m.insert("find".into(), Value::Builtin(&("re.find", find)));
+    m.insert("find_all".into(), Value::Builtin(&("re.find_all", find_all)));
+    m.insert("replace".into(), Value::Builtin(&("re.replace", replace)));
+    m.insert("split".into(), Value::Builtin(&("re.split", split)));
 }
 
 /// JavaScript's `\s`.

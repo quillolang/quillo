@@ -25,8 +25,8 @@ type R = Result<Value, Ctrl>;
 
 pub fn install(m: &mut Map) {
     let fns: &[(&'static str, BuiltinFn)] = &[("image.info", info), ("image.convert", convert)];
-    for (name, f) in fns {
-        m.insert(name.trim_start_matches("image.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in fns {
+        m.insert(name.trim_start_matches("image.").into(), Value::Builtin(d));
     }
 }
 

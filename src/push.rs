@@ -39,8 +39,8 @@ pub fn install(m: &mut Map) {
         ("notification.send", send),
         ("notification.user", user),
     ];
-    for (name, f) in fns {
-        m.insert(name.trim_start_matches("notification.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in fns {
+        m.insert(name.trim_start_matches("notification.").into(), Value::Builtin(d));
     }
 }
 
@@ -1148,7 +1148,7 @@ fn vapid_header(endpoint: &str, sub: &str) -> String {
 /// `notifications` naming each `notification` turned it all on: the endpoint, the worker, the
 /// warning and the table (FEEDBACK67.md, B.3, review; branch pwa). Read once, at load.
 pub fn used_by(it: &Interp) -> bool {
-    let module = matches!(crate::value::lookup(&it.globals, "notification"), Some(Value::Map(m)) if matches!(m.get("send"), Some(Value::Builtin(n, _)) if *n == "notification.send"));
+    let module = matches!(crate::value::lookup(&it.globals, "notification"), Some(Value::Map(m)) if matches!(m.get("send"), Some(Value::Builtin(&(n, _))) if n == "notification.send"));
     module && it.program.iter().any(|stmts| Calls::default().block(stmts))
 }
 

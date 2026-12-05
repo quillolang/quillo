@@ -200,10 +200,10 @@ pub fn install(m: &mut Map) {
         ("channel.peers", peers),
         ("channel.open", open),
     ];
-    for (name, f) in fns {
+    for d @ &(name, _) in fns {
         m.insert(
             name.trim_start_matches("channel.").into(),
-            Value::Builtin(name, *f),
+            Value::Builtin(d),
         );
     }
 }
@@ -2438,7 +2438,7 @@ fn open(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
         Ok(Value::Bool(false))
     }
     let mut m = Map::new();
-    m.insert("send".into(), Value::Builtin("channel.open.send", nothing));
+    m.insert("send".into(), Value::Builtin(&("channel.open.send", nothing)));
     Ok(Value::map(m))
 }
 

@@ -42,8 +42,8 @@ fn caught(it: &mut Interp, args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
 
 fn program(dir: &Path) -> Interp {
     let it = Interp::new(dir);
-    define(&it.globals, "boom", Value::Builtin("boom", boom));
-    define(&it.globals, "caught", Value::Builtin("caught", caught));
+    define(&it.globals, "boom", Value::Builtin(&("boom", boom)));
+    define(&it.globals, "caught", Value::Builtin(&("caught", caught)));
     it
 }
 

@@ -56,8 +56,8 @@ pub const END: u8 = 0;
 
 pub fn install(m: &mut Map) {
     let fns: &[(&'static str, BuiltinFn)] = &[("media.rtp", rtp), ("media.streams", streams), ("media.close", close), ("media.on", on)];
-    for (name, f) in fns {
-        m.insert(name.trim_start_matches("media.").into(), Value::Builtin(name, *f));
+    for d @ &(name, _) in fns {
+        m.insert(name.trim_start_matches("media.").into(), Value::Builtin(d));
     }
 }
 
@@ -834,8 +834,8 @@ fn on(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if everyone {
         crate::wt::share(&channel);
     }
-    let join = Some(publish.unwrap_or(Value::Builtin("media.on.nobody", nobody)));
-    site.channels.push(Arc::new(crate::wt::Handler { name: channel, f: Value::Builtin("media.on.frames", nothing), join, leave: None, watch, inline_safe: false }));
+    let join = Some(publish.unwrap_or(Value::Builtin(&("media.on.nobody", nobody))));
+    site.channels.push(Arc::new(crate::wt::Handler { name: channel, f: Value::Builtin(&("media.on.frames", nothing)), join, leave: None, watch, inline_safe: false }));
     Ok(Value::Nil)
 }
 

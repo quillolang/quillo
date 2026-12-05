@@ -668,7 +668,7 @@ fn write_preview(v: &Value, budget: usize, out: &mut String, top: bool) {
             "<fn>" => "(…) => …".to_string(),
             n => format!("fn {}(…)", n),
         }),
-        Value::Builtin(n, _) => out.push_str(&format!("builtin {}", n)),
+        Value::Builtin(&(n, _)) => out.push_str(&format!("builtin {}", n)),
         Value::Response(r) => out.push_str(&format!("response {}", r.status)),
         Value::Html(h) => {
             out.push_str("html ");

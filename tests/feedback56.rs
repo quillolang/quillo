@@ -3532,7 +3532,7 @@ fn q858_review_a_panic_in_db_atomic_on_sqlite() {
     // The function panics; then SQLite's part commits, its decision kept with it (the one call
     // holding a connection here, so the first): the savepoint was left open on the shared
     // connection, the thread held, and each later write landed in it, uncommitted.
-    for (what, f, at) in [("its function", Q::Builtin("boom", boom), 0), ("its commit", moved.clone(), 1)] {
+    for (what, f, at) in [("its function", Q::Builtin(&("boom", boom)), 0), ("its commit", moved.clone(), 1)] {
         panics(&mut it, what, |it| {
             quillo::db::panic_at_db_call(at);
             let _ = it.call(&run, vec![db.clone(), f], 0);
@@ -3594,8 +3594,8 @@ fn atomic_panics_on(it: &mut Interp, d: &Path, a: &str, b: &str) {
     let call = |it: &mut Interp, name: &str| ok(it.call(&global(it, name), vec![], 0));
     let (mut seen, mut first) = (0, true);
     for (what, dbs, f, at, stands) in [
-        ("its function", "three", Q::Builtin("boom", boom), 0, false),
-        ("a call in its function", "three", Q::Builtin("boom_in_a_call", boom_in_a_call), 0, false),
+        ("its function", "three", Q::Builtin(&("boom", boom)), 0, false),
+        ("a call in its function", "three", Q::Builtin(&("boom_in_a_call", boom_in_a_call)), 0, false),
         ("a part's begin, SQLite's listed first (begun last)", "local_first", moved.clone(), 2, false),
         ("the second part's prepare", "three", moved.clone(), 6, false),
         ("SQLite's commit, the decision recorded", "three", moved.clone(), 7, false),
@@ -3621,7 +3621,7 @@ fn atomic_panics_on(it: &mut Interp, d: &Path, a: &str, b: &str) {
     let three = call(it, "three");
     assert_eq!(ok(it.call(&run, vec![three.clone(), moved], 0)).display(), "1");
     assert_eq!(committed_in_three(d, a, b), format!("[{s}, {s}, {s}]", s = seen + 1));
-    assert!(matches!(ok(it.call(&run, vec![three, Q::Builtin("fails", fails)], 0)), Q::Err(..)));
+    assert!(matches!(ok(it.call(&run, vec![three, Q::Builtin(&("fails", fails))], 0)), Q::Err(..)));
     assert_eq!(committed_in_three(d, a, b), format!("[{s}, {s}, {s}]", s = seen + 1));
     nothing_left(it, all, "after");
 }
@@ -3795,7 +3795,7 @@ fn c1_review_a_panic_in_a_tool_is_that_calls_internal_error() {
 /// Adds.\nfn mcp add(t: str) -> int with db = db.exec(\"insert into notes (text) values (?)\", t).changes\n\
 /// A time.\nfn mcp stamp() -> int with time = 7\n";
     let (mut it, mut list) = run_on(&d, &db, &["create table notes (id integer primary key, text text)"], src);
-    quillo::value::define(&it.globals, "hook", Q::Builtin("boom", boom));
+    quillo::value::define(&it.globals, "hook", Q::Builtin(&("boom", boom)));
     list.iter_mut().find(|t| t.name == "peek").unwrap().reads_only = true;
     let door = mcp::Door::new("main", list);
     let calls: Vec<String> = [("peek", json!({})), ("stamp", json!({})), ("add", json!({ "t": "a" })), ("total", json!({})), ("peek", json!({})), ("peek", json!({})), ("stamp", json!({})), ("total", json!({}))]
@@ -4037,7 +4037,7 @@ fn q858_review_after_a_request_panics_the_next_has_its_effects() {
         .stack_size(quillo::server::WORKER_STACK)
         .spawn(move || {
             let mut it = Interp::new(&dir);
-            quillo::value::define(&it.globals, "boom", Q::Builtin("boom", boom_in_a_request));
+            quillo::value::define(&it.globals, "boom", Q::Builtin(&("boom", boom_in_a_request)));
             let shared = it.shared.clone();
             it.load_file(&file).unwrap();
             let app = quillo::server::App::new(quillo::server::Loaded::Ready(it), shared, &file, &dir, false);
@@ -8898,7 +8898,7 @@ fn f_review_a_panic_in_a_call_that_carries_an_asking_leaves_none_behind() {
     let mut it = Interp::new(&d);
     it.is_service = true;
     it.load_file(&d.join("billing.qwe")).unwrap();
-    quillo::value::define(&it.globals, "boom", Q::Builtin("boom", boom));
+    quillo::value::define(&it.globals, "boom", Q::Builtin(&("boom", boom)));
     for asking in [f_asking(true, false), f_asking(false, true)] {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f_signed(&mut it, "crash", "", &json!({ "args": [], "mcp": { "asking": asking } }))));
         assert!(caught.is_err(), "it did not panic");
