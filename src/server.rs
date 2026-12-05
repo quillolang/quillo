@@ -1106,6 +1106,9 @@ impl Interp {
     }
 
     pub fn handle(&mut self, req: &HttpRequest) -> HttpResponse {
+        // No connection a call of an earlier request left set (FEEDBACK109.md, Q-1710, found in
+        // review; branch feedback107-109).
+        self.db_on = None;
         // A mounted program answers everything under its prefix, seeing the
         // path without it.
         let path = req.url.split('?').next().unwrap_or("");

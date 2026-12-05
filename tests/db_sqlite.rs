@@ -357,10 +357,13 @@ fn shards_refuse_what_they_cannot_use() {
     // Asked as one database, shards say what to call.
     says(eval(&mut it, "s.exec(\"select 1\")"), "`.on(key)`");
     says(eval(&mut it, "s.transaction(() => 1)"), "`.on(key)`");
-    // `.on` and `.all` belong to shards.
+    // `.on` and `.all` belong to shards: taken from them, they stay bound to them, put in a map
+    // of another connection's number, and give what they give called on the shards
+    // (FEEDBACK109.md, Q-1710; branch feedback107-109).
     let stray = "{ \"$db\": one[\"$db\"], on: s.on, all: s.all }";
-    says(eval(&mut it, &format!("{}.on(1)", stray)), "`on` is a function of shards (`db.shards([...])`)");
-    says(eval(&mut it, &format!("{}.all(\"select 1\")", stray)), "`all` is a function of shards");
+    assert_eq!(eval(&mut it, &format!("{}.on(1)", stray)), eval(&mut it, "s.on(1)"));
+    assert!(eval(&mut it, "s.on(1)").starts_with("{ \"$db\": 1, exec: <builtin db.exec>"), "{}", eval(&mut it, "s.on(1)"));
+    assert_eq!(eval(&mut it, &format!("{}.all(\"select 1 as x\")", stray)), "[{ x: 1 }, { x: 1 }]");
     says(eval(&mut it, "s.all(5)"), "`all` expects SQL text as its first argument, got int");
     // A shard that cannot answer is named.
     says(eval(&mut it, "s.all(\"select * from nowhere\")"), "shard 1: no such table: nowhere");

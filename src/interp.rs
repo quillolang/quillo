@@ -2654,12 +2654,14 @@ impl Drop for Loading {
 /// builtins and files (`NAMED`) are made only for a held run.
 const NAMED_SLOTS: usize = 4096;
 
-/// Each stand-in's builtin, the file that named it, and whether the builtin makes builtins
-/// (`makes_builtins`), given before the stand-in is: made the first time a stand-in is given, which
-/// is in a held run only (40 bytes each), not kept in the binary.
-static NAMED: OnceLock<Box<[OnceLock<(BuiltinFn, Option<Arc<str>>, bool)>]>> = OnceLock::new();
+/// Each stand-in's builtin, the file that named it, whether the builtin makes builtins
+/// (`makes_builtins`), and the connection it was made for (`held_to`), given before the stand-in
+/// is: made the first time a stand-in is given, which is in a held run only (56 bytes each), not
+/// kept in the binary.
+type Named = (BuiltinFn, Option<Arc<str>>, bool, Option<usize>);
+static NAMED: OnceLock<Box<[OnceLock<Named>]>> = OnceLock::new();
 
-fn named() -> &'static [OnceLock<(BuiltinFn, Option<Arc<str>>, bool)>] {
+fn named() -> &'static [OnceLock<Named>] {
     NAMED.get_or_init(|| (0..NAMED_SLOTS).map(|_| OnceLock::new()).collect())
 }
 
@@ -2765,6 +2767,27 @@ impl Drop for FileBack<'_> {
     fn drop(&mut self) {
         // SAFETY: `was` is taken here only, once, as the guard ends, and not read after.
         self.it.cur_file = unsafe { std::mem::ManuallyDrop::take(&mut self.was) };
+    }
+}
+
+/// The interpreter of a call on a connection a bound function or a stand-in sets (`call_bound`,
+/// `call_named`), whose `db_on` is cleared when the call ends, however it ends: a call refused
+/// before its function took it left it for the next (FEEDBACK109.md, Q-1710, found in review;
+/// branch feedback107-109).
+struct DbOnBack<'a> {
+    it: &'a mut Interp,
+}
+
+impl<'a> DbOnBack<'a> {
+    fn set(it: &'a mut Interp, conn: usize) -> DbOnBack<'a> {
+        it.db_on = Some(conn);
+        DbOnBack { it }
+    }
+}
+
+impl Drop for DbOnBack<'_> {
+    fn drop(&mut self) {
+        self.it.db_on = None;
     }
 }
 
@@ -2884,17 +2907,35 @@ fn named_fn_on(def: &'static BuiltinDef, file: &Option<Arc<str>>, conn: Option<u
             }
         }
     }
+    // A connection's function bound to it, which the looks above never find: the function it
+    // stands for, made for its connection, which the stand-in's call runs on (`call_named`;
+    // FEEDBACK109.md, Q-1710; branch feedback107-109). Asked here, past them, so that naming any
+    // other builtin pays nothing for it.
+    if crate::db::is_bound_name(name) {
+        return named_bound(def, file);
+    }
     let mut given = GIVEN.write().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(&g) = given.by.get(&key) {
         return if std::ptr::eq(g.0, name) || g.0 == name { g } else { named_other(&mut given, name, g.1) };
     }
     let k = given.by.len();
     let Some(&g) = named_fns().get(k) else { return named_other(&mut given, name, named_full) };
-    let _ = named()[k].set((f, file.clone(), makes_builtins(name)));
+    let _ = named()[k].set((f, file.clone(), makes_builtins(name), conn));
     given.fns.insert(g as usize, conn);
     let made: &'static BuiltinDef = Box::leak(Box::new((name, g)));
     given.by.insert(key, made);
     made
+}
+
+/// `named_fn_on` of a connection's function bound to it (`db::BoundDef`): the function it stands
+/// for, made for its connection (FEEDBACK109.md, Q-1710; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn named_bound(def: &'static BuiltinDef, file: &Option<Arc<str>>) -> &'static BuiltinDef {
+    match crate::db::bound_of(def) {
+        Some((c, real)) => named_fn_on(real, file, Some(c)),
+        None => def,
+    }
 }
 
 /// `g` as `name`: a stand-in given first to another name of the same function, or `named_full`;
@@ -5870,18 +5911,27 @@ impl Interp {
                 let discard = std::mem::take(&mut self.exec_discard);
                 // `x | read_file.curry` hands `read_file` on, to `curry` (`get_field`).
                 let recv = if let Expr::Ident(..) = &**obj { self.eval_receiver(obj, name, env)? } else { self.eval(obj, env)? };
-                let db_on = if let Value::Map(m) = &recv {
+                let mut db_on = if let Value::Map(m) = &recv {
                     crate::db::conn_of_method(m, m.get(name.as_str()))
                 } else {
                     None
                 };
-                let f = self.get_field(recv, name, env, *l)?;
+                let mut f = Some(self.get_field(recv, name, env, *l)?);
+                // A connection's own function, piped to on it: itself (FEEDBACK109.md, Q-1710;
+                // branch feedback107-109).
+                if db_on.is_some() {
+                    crate::db::direct_member(&mut f, &mut db_on);
+                }
+                let f = f.unwrap_or(Value::Nil);
                 self.db_on = db_on;
                 self.exact_div = pending;
                 self.piped_site(rhs);
                 self.exec_discard = discard && matches!(f, Value::Builtin(&("db.exec", _)));
                 let r = self.call(&f, vec![v], line);
                 self.exec_discard = false;
+                if db_on.is_some() {
+                    self.db_on = None;
+                }
                 r
             }
             other => {
@@ -7327,8 +7377,13 @@ impl Interp {
             }
             let method = match &recv {
                 Value::Map(m) => {
-                    let found = m.get(name.as_str()).cloned();
+                    let mut found = m.get(name.as_str()).cloned();
                     db_on = crate::db::conn_of_method(m, found.as_ref());
+                    // A connection's own function, called on it: itself (FEEDBACK109.md, Q-1710;
+                    // branch feedback107-109).
+                    if db_on.is_some() {
+                        crate::db::direct_member(&mut found, &mut db_on);
+                    }
                     found
                 }
                 _ => None,
@@ -7717,7 +7772,7 @@ impl Interp {
         match f {
             Value::Builtin(&(name, func)) => {
                 if crate::builtins::args_refused(name, args.len()) {
-                    return self.builtin_refused(name, func, args, line);
+                    return self.builtin_refused(name, func, args, line, f);
                 }
                 self.builtin_go(name, func, args, line)
             }
@@ -7776,7 +7831,14 @@ impl Interp {
     /// (FEEDBACK109.md, Q-1701; branch feedback107-109).
     #[cold]
     #[inline(never)]
-    fn builtin_refused(&mut self, name: &'static str, func: BuiltinFn, args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
+    fn builtin_refused(&mut self, name: &'static str, func: BuiltinFn, args: Vec<Value>, line: u32, f: &Value) -> Result<Value, Ctrl> {
+        // A connection's function bound to it, which the table sends here at every count
+        // (FEEDBACK109.md, Q-1710; branch feedback107-109).
+        if let Value::Builtin(def) = f {
+            if crate::db::is_bound_name(name) {
+                return self.call_bound(def, args, line);
+            }
+        }
         if args.len() <= crate::builtins::most_args(name) {
             return self.builtin_too_few(name, func, args, line);
         }
@@ -7790,6 +7852,24 @@ impl Interp {
         fail(line, crate::check::too_many_args(name, args.len()))
     }
 
+    /// A connection's function taken from it, bound to it (`db::BoundDef`): the function it stands
+    /// for, called on that connection, wherever it is called from (`let ex = c2.exec`, then
+    /// `ex(...)`, ran on the program's own database: FEEDBACK109.md, Q-1710; branch
+    /// feedback107-109). The connection is set for this call alone and taken back on every way
+    /// out, a refusal or a panic too: left set, a later call of `db.exec` on this thread, the next
+    /// request's too, ran on it (found in review).
+    #[cold]
+    #[inline(never)]
+    fn call_bound(&mut self, def: &'static BuiltinDef, args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
+        let Some((conn, real)) = crate::db::bound_of(def) else { return fail(line, "not a connection's function") };
+        let back = DbOnBack::set(self, conn);
+        let &(name, func) = real;
+        if crate::builtins::args_refused(name, args.len()) {
+            return back.it.builtin_refused(name, func, args, line, &Value::Builtin(real));
+        }
+        back.it.builtin_go(name, func, args, line)
+    }
+
     /// A stand-in's call (`named_slot`): its builtin's, with `cur_file` the file that named it, as
     /// a lambda's body runs in its own (`enter_call`; FEEDBACK83.md, Q-1300, found by the coverage
     /// tests; branch feedback82-85).
@@ -7799,12 +7879,19 @@ impl Interp {
     /// One of a builtin that makes builtins goes on in `call_maker`.
     #[inline(never)]
     fn call_named(&mut self, k: usize, args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
-        let Some((f, file, makes)) = NAMED.get().and_then(|n| n.get(k)).and_then(OnceLock::get) else { return named_full(self, args, line) };
+        let Some((f, file, makes, conn)) = NAMED.get().and_then(|n| n.get(k)).and_then(OnceLock::get) else { return named_full(self, args, line) };
         if *makes {
             return self.call_maker(*f, file, args, line);
         }
         let was = std::mem::replace(&mut self.cur_file, file.clone());
         let back = FileBack { it: self, was: std::mem::ManuallyDrop::new(was) };
+        // A connection's function, on its connection however it is called: `let ex = c2.exec`
+        // then `ex(...)` ran on the program's own database (FEEDBACK109.md, Q-1710; branch
+        // feedback107-109).
+        if let Some(c) = conn {
+            let on = DbOnBack::set(&mut *back.it, *c);
+            return f(&mut *on.it, args, line);
+        }
         f(&mut *back.it, args, line)
     }
 

@@ -5720,9 +5720,16 @@ fn arity_found(name: &'static str, at: usize) -> u64 {
             break;
         }
     }
-    let n = crate::check::most_args(name);
-    let least = if crate::interp::arity_refusable(name) { crate::check::fewest_args(name).min(0xfe) as u64 } else { 0 };
-    let e = p << 16 | least << 8 | n.map_or(0xff, |n| n.min(0xfe) as u64);
+    // A connection's function bound to it: refused at every count up to 253, which sends its
+    // call to `Interp::call_bound`, the refusals' way, at no cost to any other builtin's call
+    // (FEEDBACK109.md, Q-1710; branch feedback107-109).
+    let e = if crate::db::is_bound_name(name) {
+        p << 16 | 0xfe << 8 | 0xff
+    } else {
+        let n = crate::check::most_args(name);
+        let least = if crate::interp::arity_refusable(name) { crate::check::fewest_args(name).min(0xfe) as u64 } else { 0 };
+        p << 16 | least << 8 | n.map_or(0xff, |n| n.min(0xfe) as u64)
+    };
     // Where a pointer has its top 16 bits, nothing is kept (and the table is asked each time).
     if p >> 48 == 0 {
         for k in 0..MOST_PROBES {

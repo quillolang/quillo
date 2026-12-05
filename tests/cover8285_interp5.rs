@@ -210,7 +210,10 @@ fn a_connections_functions_are_held_to_the_file_that_made_it_however_they_are_re
     write(&d, "quillo.confirmed", "[\"main.qwe\"]\nwrites = [\"data/app.db\"]\n\n[\"lib/config.qwe\"]\nwrites = [\"data/lib.db\"]\n");
     let out = checked_run(&d);
     let refused = "db: data/lib.db is not confirmed for kit/k.qwe (quillo confirm)";
-    let want: Vec<String> = WAYS.iter().map(|(label, _)| format!("{}: {}", label, refused)).collect();
+    // A shards' `exec` taken as a value is bound to the shards, and says what `s.exec(...)` says
+    // called on them, as it reaches no database (FEEDBACK109.md, Q-1710; branch feedback107-109).
+    let shards = "db: these are shards: `.on(key)` is the one for a key, `.all(sql)` asks every one";
+    let want: Vec<String> = WAYS.iter().map(|(label, _)| format!("{}: {}", label, if *label == "a shards' function" { shards } else { refused })).collect();
     assert!(out.contains(&format!("kit:\n{}\n", want.join("\n"))), "{}", out);
     assert!(!d.join("data/lib.db").exists(), "the kit made data/lib.db: {}", out);
     assert!(out.contains("main by name: { one: 1 }\nmain as a value: [{ two: 2 }]\nmain piped: { three: 3 }\nmain in a transaction: { four: 4 }\n"), "{}", out);

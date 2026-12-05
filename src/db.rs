@@ -5426,37 +5426,176 @@ pub fn target_label(base: &Path, t: &str) -> String {
     }
 }
 
-/// A connection as programs see it: `db`'s functions, and its number.
+/// A connection as programs see it: `db`'s functions, and its number. Each function is bound to
+/// the connection (`bound_members`), so that taken out as a value it runs there.
 fn connection(i: usize) -> Value {
     let mut m = Map::new();
     m.insert(CONN_KEY.into(), Value::Int(i as i64));
-    let fns: &[(&'static str, BuiltinFn)] = &[
-        ("db.exec", exec),
-        ("db.exec_many", exec_many),
-        ("db.query", query),
-        ("db.one", one),
-        ("db.transaction", transaction),
-        ("db.migrate", migrate),
-        ("db.tenants", tenants),
-        ("db.tenant_exists", tenant_exists),
-        ("db.sql_name", sql_name_on),
-    ];
-    for d @ &(name, _) in fns {
-        m.insert(name.trim_start_matches("db.").into(), Value::Builtin(d));
+    for b in bound_members(i, &CONN_MEMBERS) {
+        m.insert(b.def.0.trim_start_matches("db.").into(), Value::Builtin(&b.def));
     }
     Value::map(m)
+}
+
+// ---- a connection's functions, each bound to its connection ------------------------------------
+//
+// `c2.exec(...)` runs on `c2`: the call reads the connection's number from the map it is called on
+// (`conn_of_method`, `Interp::db_on`). `let ex = c2.exec`, then `ex(...)`, ran on the program's own
+// database, the call having no map to read it from: a statement meant for one connection (or
+// tenant) wrote to, or read from, another (FEEDBACK109.md, Q-1710; branch feedback107-109). Each
+// function a connection's map holds is now its own `BuiltinDef`, one of a `BoundDef` that says
+// the connection and the function it stands for, made once for each connection's number and
+// kept, with no limit on how many (the program's list of connections keeps each number too). Its
+// name is the function's, in a text of its own (`BOUND_NAMES`), so that `==`, `str` and JSON's
+// refusal are as they were, no `Value` grows, and a call finds it by that name's address alone:
+// the table of what each builtin takes (`builtins::args_refused`) sends it to the call's way out
+// for refusals, `Interp::call_bound`, which runs it on its connection, wherever it is called from
+// and however it got there (handed on, kept in a list or a map, the variable given another
+// connection since). Called on its connection, `c2.exec(...)`, it is the function itself
+// (`direct_member`), as before. Its connection wins over a map's `$db` it is put in, as a held
+// run's stand-in's does (`stand_in_conn`).
+
+/// Every function a connection's or shards' map holds, in one list (`CONN_MEMBERS`,
+/// `SHARDS_MEMBERS` are places in it).
+static MEMBERS: [BuiltinDef; 11] = [
+    ("db.exec", exec),
+    ("db.exec_many", exec_many),
+    ("db.query", query),
+    ("db.one", one),
+    ("db.transaction", transaction),
+    ("db.migrate", migrate),
+    ("db.tenants", tenants),
+    ("db.tenant_exists", tenant_exists),
+    ("db.sql_name", sql_name_on),
+    ("db.on", shard_on),
+    ("db.all", shard_all),
+];
+
+/// A connection's functions, in the order its map has them.
+static CONN_MEMBERS: [usize; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+/// Shards' functions, in the order their map has them: `query` and the rest say what to call
+/// instead.
+static SHARDS_MEMBERS: [usize; 7] = [9, 10, 5, 2, 3, 0, 4];
+
+/// A connection's function, bound to it: `def` first, which a `Value::Builtin` points to, and
+/// from which the rest is found (`bound_of`).
+#[repr(C)]
+pub(crate) struct BoundDef {
+    def: BuiltinDef,
+    conn: usize,
+    real: &'static BuiltinDef,
+}
+
+/// The names of `MEMBERS`, one after another in one text made once: a bound function's name is
+/// its part of it, and a name is a bound function's when its address is in it (`is_bound_name`).
+static BOUND_NAMES: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+fn bound_names() -> &'static str {
+    BOUND_NAMES.get_or_init(|| Box::leak(MEMBERS.iter().map(|d| d.0).collect::<String>().into_boxed_str()))
+}
+
+/// `MEMBERS[m]`'s name, in `BOUND_NAMES`.
+fn bound_name(m: usize) -> &'static str {
+    let at: usize = MEMBERS[..m].iter().map(|d| d.0.len()).sum();
+    &bound_names()[at..at + MEMBERS[m].0.len()]
+}
+
+/// Whether a builtin's name is a bound function's (`BoundDef`): its address is in `BOUND_NAMES`.
+/// No name is before one is made.
+#[inline]
+pub(crate) fn is_bound_name(n: &str) -> bool {
+    match BOUND_NAMES.get() {
+        Some(all) => (n.as_ptr() as usize).wrapping_sub(all.as_ptr() as usize) < all.len(),
+        None => false,
+    }
+}
+
+/// The connection and the function a bound function stands for; None for any other builtin.
+#[inline]
+pub(crate) fn bound_of(d: &'static BuiltinDef) -> Option<(usize, &'static BuiltinDef)> {
+    if !is_bound_name(d.0) {
+        return None;
+    }
+    // SAFETY: only `bound_members_made` gives out a builtin of a name in `BOUND_NAMES`, and each
+    // is the `def` that starts a leaked `BoundDef` (`#[repr(C)]`, `def` first).
+    let b = unsafe { &*(d as *const BuiltinDef as *const BoundDef) };
+    Some((b.conn, b.real))
+}
+
+/// `c2.exec(...)`, a connection's function called on a map: the function itself, and the
+/// connection it is bound to, which wins over the map's `$db` (`{ "$db": 1, exec: c2.exec }` runs
+/// on `c2`). Asked only where `conn_of_method` found a connection; out of line, so that the frame
+/// of `Interp::eval_call`, which every call takes, is as it was.
+#[inline(never)]
+pub(crate) fn direct_member(f: &mut Option<Value>, on: &mut Option<usize>) {
+    if let Some(Value::Builtin(d)) = f {
+        if let Some((conn, real)) = bound_of(d) {
+            *on = Some(conn);
+            *d = real;
+        }
+    }
+}
+
+/// A bound function's own function, never called: a call goes to `Interp::call_bound`
+/// (`builtins::args_refused` says so for every count of arguments up to 253), which calls the
+/// function it stands for. 254 or more arguments are refused here.
+fn bound_unreached(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    fail(line, format!("a connection's function takes fewer than {} arguments", args.len()))
+}
+
+/// The functions of `members` bound to the connection `conn`: the ones made before for it, or
+/// new ones, kept for the run.
+#[inline]
+fn bound_members(conn: usize, members: &'static [usize]) -> &'static [BoundDef] {
+    // A connection's number below `BOUND_FAST` is found in one load: `shards.on(key)` gives a
+    // connection at each call (a lock and a hash there were 1.7% of a `sh.on(i).one(...)` loop).
+    let fast = if std::ptr::eq(members, &CONN_MEMBERS[..]) { &BOUND_FAST_CONN } else { &BOUND_FAST_SHARDS };
+    if let Some(defs) = fast.get(conn).and_then(std::sync::OnceLock::get) {
+        return defs;
+    }
+    let defs = bound_members_made(conn, members);
+    if let Some(f) = fast.get(conn) {
+        let _ = f.set(defs);
+    }
+    defs
+}
+
+/// Connections whose bound functions are found in one load (`bound_members`), for each list.
+const BOUND_FAST: usize = 256;
+static BOUND_FAST_CONN: [std::sync::OnceLock<&'static [BoundDef]>; BOUND_FAST] = [const { std::sync::OnceLock::new() }; BOUND_FAST];
+static BOUND_FAST_SHARDS: [std::sync::OnceLock<&'static [BoundDef]>; BOUND_FAST] = [const { std::sync::OnceLock::new() }; BOUND_FAST];
+
+/// The functions bound so far, by connection number and which list (`CONN_MEMBERS` or
+/// `SHARDS_MEMBERS`, by its first place).
+type BoundGiven = std::collections::HashMap<(usize, usize), &'static [BoundDef]>;
+static BOUND_GIVEN: std::sync::LazyLock<Mutex<BoundGiven>> = std::sync::LazyLock::new(Default::default);
+
+/// `bound_members` the first time for a connection, or one past `BOUND_FAST`: 48 bytes for each
+/// function, kept as long as the run.
+#[cold]
+#[inline(never)]
+fn bound_members_made(conn: usize, members: &[usize]) -> &'static [BoundDef] {
+    let mut given = BOUND_GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *given.entry((conn, members[0])).or_insert_with(|| {
+        let defs: Vec<BoundDef> = members.iter().map(|&m| BoundDef { def: (bound_name(m), bound_unreached as BuiltinFn), conn, real: &MEMBERS[m] }).collect();
+        Box::leak(defs.into_boxed_slice())
+    })
 }
 
 /// `db.migrate(dir = "migrations")`: applies the folder's SQL files the
 /// database has not had yet, in name order (see `migrate`); returns their
 /// names. A file that fails is rolled back and stops the program loading.
 fn migrate(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    // Taken first, before a refusal can return: left set, the next request's `db.exec` on this
+    // thread ran on this connection (FEEDBACK109.md, Q-1710, found in review; branch
+    // feedback107-109).
+    let on = it.db_on.take();
     let dir = match args.first() {
         None => "migrations".to_string(),
         Some(Value::Str(s) | Value::Css(s)) => s.to_string(),
         Some(other) => return fail(line, format!("`db.migrate` expects a folder name, got {}", other.type_name())),
     };
-    let on = it.db_on.take();
     // Shards: each brought up to date; the names applied to each.
     if let Some(DbSlot::Shards(list)) = slot_on(it, on) {
         let mut out = Vec::new();
@@ -5777,7 +5916,10 @@ fn sql_arg_ref<'a>(args: &'a [Value], name: &str, line: u32) -> Result<&'a ThinS
 
 /// Zero-allocation fast path for `db.exec(sql, ...params)` called from `eval_call_as`.
 pub(crate) fn exec_fast(it: &mut Interp, args: &[Value], line: u32, discard: bool) -> R {
-    let on = it.db_on.take();
+    // The program's own `db.exec` (`Interp::exec_direct`), never a connection another call left
+    // set (FEEDBACK109.md, Q-1710, found in review; branch feedback107-109).
+    it.db_on = None;
+    let on = None;
     let sql = sql_arg_ref(args, "db.exec", line)?;
     let b = match backend_on(it, on) {
         Ok(b) => b,
@@ -7354,18 +7496,10 @@ fn shards(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     opened_as(it, at, None, None);
     let mut m = Map::new();
     m.insert(CONN_KEY.into(), Value::Int(at as i64));
-    // `query` and the rest say what to call instead.
-    let fns: &[(&'static str, BuiltinFn)] = &[
-        ("db.on", shard_on),
-        ("db.all", shard_all),
-        ("db.migrate", migrate),
-        ("db.query", query),
-        ("db.one", one),
-        ("db.exec", exec),
-        ("db.transaction", transaction),
-    ];
-    for d @ &(name, _) in fns {
-        m.insert(name.trim_start_matches("db.").into(), Value::Builtin(d));
+    // Each bound to the shards, as a connection's are (FEEDBACK109.md, Q-1710; branch
+    // feedback107-109).
+    for b in bound_members(at, &SHARDS_MEMBERS) {
+        m.insert(b.def.0.trim_start_matches("db.").into(), Value::Builtin(&b.def));
     }
     m.insert("count".into(), Value::Int(n as i64));
     Ok(Value::map(m))
