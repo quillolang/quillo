@@ -316,26 +316,23 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 98.05% of lines** run under the tests (99,044 lines, 1,935 not run), **96.78% of
-regions** (238,820, 7,697 not run).
-**Browser runtime (`src/client/runtime.js`): 99.90% of lines** (7,139 lines, 7 not run).
-Both were measured together on 2026-11-26 on 0.8.11's code (f113f9e) on macOS, from 5,122
-tests with Chrome, PostgreSQL and MariaDB included; none failed (three that failed under the
-load, two of the checker's linear-time tests and a page's move in place offline, passed run
-alone; the test that runs a page in a desktop app's window ran). Of the 10,247 lines 0.8.11
-added to `src/`, 211 are not run: three rounds of tests written for the lines no test ran
-(`tests/cover8285_*.rs`) brought earlier counts down and found most of the security fixes
-0.8.11 makes; what is left is mostly the pinned build's refusals that need a Linux linker or a
-failing toolchain (`src/native.rs`, 75), Windows paths, operating system errors and races. The
-total is 0.15 points under 0.8.10's 98.20%, with 11,058 more lines counted. runtime.js's 7
-lines are defensive guards. The Rust figures are the Lines and Regions columns of `cargo llvm-cov`'s total. A line counts as
+**Rust: 94.89% of lines** run under the tests (126,184 lines, 6,448 not run), **94.15% of
+regions** (298,971, 17,477 not run).
+**Browser runtime (`src/client/runtime.js`): 99.88% of lines** (8,050 lines, 10 not run).
+Both were measured together on 2026-12-06 on 0.8.24's code (7a1c369) on macOS, from 6,013
+tests with Chrome, PostgreSQL and MariaDB included; nine failed under the run's load (the
+checker's linear-time tests, two pages in Chrome, a UDP exchange) and passed run alone. Rust
+is 0.05 points under 0.8.23's 94.94%, with 8,013 more lines counted, and under the 97.90%
+floor below, as 0.8.23 already was: the files with the most lines not run are
+`src/packages.rs` (722), `src/binary.rs` (518), `src/h2srv.rs` (429),
+`src/check.rs` (382), `src/h3srv.rs` (330) and `src/builtins.rs` (309). Every runtime.js line
+changed since 0.8.23 runs; its 10 not run are defensive guards. The Rust figures are the Lines and Regions columns of `cargo llvm-cov`'s total. A line counts as
 run when any part of it ran, so `let x = f()?;` is run though `f` never failed; regions
 count each part, which is why they are lower (FEEDBACK49.md). The runtime's is V8's own
 coverage from headless Chrome and every Node a test starts, mapped back to runtime.js's
 lines. What Rust does not run is mostly operating system failures (a thread or a socket
 that cannot be made), other systems' branches (`src/platform.rs`, `src/desktop.rs`),
-`unreachable!` arms and timers; the files with the most are `src/builtins.rs` (153 lines),
-`src/value.rs` (147), `src/native.rs` (129) and `src/check.rs` (121).
+`unreachable!` arms and timers.
 
 Rust must stay at **97.90% of lines or above** (the aim is 99%), and runtime.js at
 **99.50% or above** on every change, and every line a change
