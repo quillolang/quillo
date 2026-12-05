@@ -276,3 +276,17 @@ discovered `test fn` in its own fresh sandbox:
   than an exception, so any `test fn` that produces, returns, or drops an error fails cleanly.
 - `test fn` declarations take no arguments, cannot be called directly from non-test code, and are
   excluded from `quillo run`, `quillo serve`, `quillo build`, client bundles, and MCP doors.
+- A test reads the program's own files, but writes none (`write_file` and the other writers)
+  without `--allow fs`; `.git/` and the policy files are never written. `env("X")` gives null
+  as if unset, so a top level's `env("API_KEY") ?? "dev"` runs; `--allow env` reads the real
+  one. `notification.send`, `ATTACH` and `VACUUM INTO` reach nothing outside the test
+  *(since 0.8.24)*.
+- The program's policy and `quillo.confirmed` hold as `quillo run` holds them, and a Rust
+  plugin (`.qwer`) is neither built nor loaded without `--build` *(since 0.8.24)*.
+- Each test stops after `--timeout` (default `60s`; `0` for none), compiled loops too, and
+  is reported as timed out. What a test prints is shown after `  | `, with control
+  characters escaped, so no printed line reads as the runner's own *(since 0.8.24)*.
+- Arguments and results are checked against `list<T>` and map shapes, item by item, as
+  under `--watch`. A typed helper that returns its list plus one item re-checks the whole
+  list on each call: build the list in one step (`| map`), or leave the helper untyped
+  *(since 0.8.24)*.

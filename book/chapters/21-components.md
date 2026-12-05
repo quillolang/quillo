@@ -1089,6 +1089,10 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   while the server renders, so a component that shows it in its markup is made again in
   the browser; `quillo check` warns of it: write `state w = js(...)`, which runs again
   in the browser (below).
+- Outside a component (the top level, a route, a `server fn`, a job), `js(...)` and
+  `js_new(...)` are an error, in `quillo check` and as the program runs: they call the
+  browser, and that code runs on the server, where they gave null without a word
+  *(since 0.8.24)*.
 - `js_has("navigator.vibrate")` *(since 0.7)* says whether the page has a feature without calling it,
   as `js(...)` would; `false` on the server (Q-341). A field's `selectionStart` counts
   UTF-16 units, as JavaScript does, and `slice`, `len` and `s[i]` count characters:

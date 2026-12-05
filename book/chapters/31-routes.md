@@ -132,7 +132,10 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   are `tenant()` and `locale()`. JSON is matched strictly: the string `"7"` is not an
   int. Form fields, headers and cookies are converted like query values. `{ json: User }`
   takes the body as a [record](#records). A pattern on the host is a pattern on the
-  headers: `{ headers: { host: "api.example.com" } }`.
+  headers: `{ headers: { host: "api.example.com" } }`. In a pattern, `[int]` or `[Item]`
+  is a list of any length whose items are each that, as in `form` and `query`, and a
+  list of inline records, `{ json: { pairs: [{ k: str, v: int }] } }`, binds `pairs` to
+  the list *(since 0.8.24)*.
 
   ```quillo
   route POST /api/items { json: { name: str, qty: int } } = `${qty} x ${name}`

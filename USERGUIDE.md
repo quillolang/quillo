@@ -19,7 +19,7 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.23, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+This guide is for Quillo 0.8.24, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
 Features marked *(since 0.8.23)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
@@ -1107,9 +1107,11 @@ Type annotations are checked when the function is called and when it returns, an
 html fn response any` (`num` is `int | float`, not `dec`). Unions are written `int | str`; add `?` or `| null` to also allow null
 (`str?`, `int | null`). `list<int>` says what a list holds, and `{ title: str, tags:
 list<str>, note: str? }` a map's fields; `quillo check` holds the program to them (a
-call with a map missing `title`, a list of strings for `list<int>`), and at run time
-they are `list` and `map`. A capitalised name in an annotation is a record's (below); one
-that no `type` declares is not reported by `quillo check`, and fails at the first call.
+call with a map missing `title`, a list of strings for `list<int>`). At run time a plain
+`quillo run` takes them as `list` and `map`; under `--watch`, `quillo test` and the
+debugger each item and field is checked too, as a record's fields are *(since 0.8.24)*.
+A capitalised name in an annotation is a record's (below); one that no `type` declares
+is an error in `quillo check`, with the nearest declared name *(since 0.8.24)*.
 A function with a capital first letter (`fn Card()`) is taken for a view. A list's item
 type goes in `<>` in a map's or a record's fields too: `quillo check` says so for
 `tags: list[str]?`, with the fix `` `tags: list<str>?` `` (FEEDBACK56.md, Q-861).
@@ -1438,7 +1440,12 @@ nope`. A program does not see that place: two errors with the same contents are 
 wherever they were made.
 
 In a page under `--watch`, the browser's console says the same, from the error's stack:
-the `.qwe` file and line, and the calls. In production it says the message alone.
+the `.qwe` file and line, and the calls. In production it says the message alone, and
+where *(since 0.8.24)*: a handler's error with its component, event and element
+(`quillo: in <Panel>, onclick on <button id="b6">: ... (run with --watch for the .qwe
+line)`), and a failed call of a `server fn` with its status and the request's id, which
+the server's log line has (``server fn `save` failed (500, request 3f2a…)``), never the
+server's own text.
 The browser hides a builtin's error in production as the server does (see [What a route
 returns](#what-a-route-returns)): made into text, in a template or by `str`, or written by
 `json.stringify`, it is `internal error`, so a component made again in the browser shows
@@ -3033,6 +3040,10 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   while the server renders, so a component that shows it in its markup is made again in
   the browser; `quillo check` warns of it: write `state w = js(...)`, which runs again
   in the browser (below).
+- Outside a component (the top level, a route, a `server fn`, a job), `js(...)` and
+  `js_new(...)` are an error, in `quillo check` and as the program runs: they call the
+  browser, and that code runs on the server, where they gave null without a word
+  *(since 0.8.24)*.
 - `js_has("navigator.vibrate")` *(since 0.7)* says whether the page has a feature without calling it,
   as `js(...)` would; `false` on the server (Q-341). A field's `selectionStart` counts
   UTF-16 units, as JavaScript does, and `slice`, `len` and `s[i]` count characters:
@@ -4669,7 +4680,10 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   are `tenant()` and `locale()`. JSON is matched strictly: the string `"7"` is not an
   int. Form fields, headers and cookies are converted like query values. `{ json: User }`
   takes the body as a [record](#records). A pattern on the host is a pattern on the
-  headers: `{ headers: { host: "api.example.com" } }`.
+  headers: `{ headers: { host: "api.example.com" } }`. In a pattern, `[int]` or `[Item]`
+  is a list of any length whose items are each that, as in `form` and `query`, and a
+  list of inline records, `{ json: { pairs: [{ k: str, v: int }] } }`, binds `pairs` to
+  the list *(since 0.8.24)*.
 
   ```quillo
   route POST /api/items { json: { name: str, qty: int } } = `${qty} x ${name}`
@@ -7887,7 +7901,7 @@ What each does at its edges, where the answer is not what another language would
 | `filled(x)` | `x`, or `null` for `""`, so `filled(name) ?? "anonymous"` replaces a blank or missing name; `0`, `false`, `[]` and `" "` stay as they are (`filled(trim(x))` counts spaces as blank) |
 | `slice(x, start, end)` | negative positions from the end; both kept within the list or string; `end` before `start` gives an empty one |
 | `take(x, n)`, `drop(x, n)` | a negative `n` counts as 0, unlike `slice`: `take(xs, -2)` is empty, `drop(xs, -1)` all of it, so a count worked out by subtraction stays safe |
-| `range(n)`, `range(a, b)`, `a..b`, `range(a, b, step)` | `b` left out, step 1, empty when `b <= a`; a negative step counts down; a list of at most ten million, while a `for` whose list no one keeps counts without one |
+| `range(n)`, `range(a, b)`, `a..b`, `range(a, b, step)` | `b` left out, step 1, empty when `b <= a`; a negative step counts down; a list of at most ten million, while a `for` whose list no one keeps counts without one, and so does a pipe from it: `range(a, b) \| map(f)`, `\| filter(f)`, `\| sum` make no list of the range (`sum(range(a, b))`, written as a call, makes it) *(since 0.8.24)* |
 | `group_by(xs, f)` | a map from each key, as text, to the items with it, in order: `1` and `"1"` are one key; an error `f` gives is given back, not made a key |
 | `unique(xs)` | the first of equal items, keeping exactly what `==` keeps (`unique([1, 1.0, 1m, "1"])` is `[1, "1"]`), in time linear in the list on both sides: 40,000 items take milliseconds, not seconds |
 | `zip(a, b)` | pairs, as long as the shorter |
@@ -8732,6 +8746,14 @@ Making a list one item at a time is the interpreter's work, though: `map(range(n
 `vec` instead (`vec.div(vec.mod(vec.mul(vec.arange(n), k), m), 1000.0)`), the same list
 takes a fifteenth of the comprehension's time.
 
+What values take in memory *(since 0.8.24)*: each item of a list is 16 bytes, its value
+in place for a number, a bool or null; a text is one block of its bytes and 16 more,
+so a short text in a list takes 40 bytes. A map of up to 8 keys is a short list searched
+in order, 48 bytes and 40 a key (a 4-field row: 208 bytes); from the 9th key on it is a
+table, and stays one when keys are removed. A pipe from a range (`range(0, n) | map(f)
+| sum`) reads the range in place, where a list of it would take 16 bytes an item.
+`--max-memory` counts these sizes as they are.
+
 ### Dates and times
 
 There is no date type: a date is its ISO 8601 text, `"2026-10-27"`, and a date-time is
@@ -9412,7 +9434,9 @@ db.transaction(() => {
   and `atomic` are `db`'s. Connect at the top of the program; the same target
   again is the same connection, not a new pool. A SQLite file is the same file by any
   spelling: `db.connect("./analytics.db")`, `"sub/../analytics.db"` and the full path
-  are one connection.
+  are one connection. One of its functions taken as a value stays on it wherever it is
+  called: `let save = analytics.exec` then `save("insert ...")` writes to `analytics`,
+  as do a shard's and a tenant's *(since 0.8.24: it ran on `db`)*.
 - Its calls need the `db` effect, as `db`'s do (see [Effects](#effects)).
 - A transaction is its own database's: one inside another on a different database
   commits or rolls back on its own.
@@ -10102,6 +10126,20 @@ discovered `test fn` in its own fresh sandbox:
   than an exception, so any `test fn` that produces, returns, or drops an error fails cleanly.
 - `test fn` declarations take no arguments, cannot be called directly from non-test code, and are
   excluded from `quillo run`, `quillo serve`, `quillo build`, client bundles, and MCP doors.
+- A test reads the program's own files, but writes none (`write_file` and the other writers)
+  without `--allow fs`; `.git/` and the policy files are never written. `env("X")` gives null
+  as if unset, so a top level's `env("API_KEY") ?? "dev"` runs; `--allow env` reads the real
+  one. `notification.send`, `ATTACH` and `VACUUM INTO` reach nothing outside the test
+  *(since 0.8.24)*.
+- The program's policy and `quillo.confirmed` hold as `quillo run` holds them, and a Rust
+  plugin (`.qwer`) is neither built nor loaded without `--build` *(since 0.8.24)*.
+- Each test stops after `--timeout` (default `60s`; `0` for none), compiled loops too, and
+  is reported as timed out. What a test prints is shown after `  | `, with control
+  characters escaped, so no printed line reads as the runner's own *(since 0.8.24)*.
+- Arguments and results are checked against `list<T>` and map shapes, item by item, as
+  under `--watch`. A typed helper that returns its list plus one item re-checks the whole
+  list on each call: build the list in one step (`| map`), or leave the helper untyped
+  *(since 0.8.24)*.
 
 ## Concurrency and reloading
 

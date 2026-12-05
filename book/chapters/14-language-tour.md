@@ -207,9 +207,11 @@ Type annotations are checked when the function is called and when it returns, an
 html fn response any` (`num` is `int | float`, not `dec`). Unions are written `int | str`; add `?` or `| null` to also allow null
 (`str?`, `int | null`). `list<int>` says what a list holds, and `{ title: str, tags:
 list<str>, note: str? }` a map's fields; `quillo check` holds the program to them (a
-call with a map missing `title`, a list of strings for `list<int>`), and at run time
-they are `list` and `map`. A capitalised name in an annotation is a record's (below); one
-that no `type` declares is not reported by `quillo check`, and fails at the first call.
+call with a map missing `title`, a list of strings for `list<int>`). At run time a plain
+`quillo run` takes them as `list` and `map`; under `--watch`, `quillo test` and the
+debugger each item and field is checked too, as a record's fields are *(since 0.8.24)*.
+A capitalised name in an annotation is a record's (below); one that no `type` declares
+is an error in `quillo check`, with the nearest declared name *(since 0.8.24)*.
 A function with a capital first letter (`fn Card()`) is taken for a view. A list's item
 type goes in `<>` in a map's or a record's fields too: `quillo check` says so for
 `tags: list[str]?`, with the fix `` `tags: list<str>?` `` (FEEDBACK56.md, Q-861).
@@ -538,7 +540,12 @@ nope`. A program does not see that place: two errors with the same contents are 
 wherever they were made.
 
 In a page under `--watch`, the browser's console says the same, from the error's stack:
-the `.qwe` file and line, and the calls. In production it says the message alone.
+the `.qwe` file and line, and the calls. In production it says the message alone, and
+where *(since 0.8.24)*: a handler's error with its component, event and element
+(`quillo: in <Panel>, onclick on <button id="b6">: ... (run with --watch for the .qwe
+line)`), and a failed call of a `server fn` with its status and the request's id, which
+the server's log line has (``server fn `save` failed (500, request 3f2a…)``), never the
+server's own text.
 The browser hides a builtin's error in production as the server does (see [What a route
 returns](#what-a-route-returns)): made into text, in a template or by `str`, or written by
 `json.stringify`, it is `internal error`, so a component made again in the browser shows

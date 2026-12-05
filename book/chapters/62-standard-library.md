@@ -154,7 +154,7 @@ What each does at its edges, where the answer is not what another language would
 | `filled(x)` | `x`, or `null` for `""`, so `filled(name) ?? "anonymous"` replaces a blank or missing name; `0`, `false`, `[]` and `" "` stay as they are (`filled(trim(x))` counts spaces as blank) |
 | `slice(x, start, end)` | negative positions from the end; both kept within the list or string; `end` before `start` gives an empty one |
 | `take(x, n)`, `drop(x, n)` | a negative `n` counts as 0, unlike `slice`: `take(xs, -2)` is empty, `drop(xs, -1)` all of it, so a count worked out by subtraction stays safe |
-| `range(n)`, `range(a, b)`, `a..b`, `range(a, b, step)` | `b` left out, step 1, empty when `b <= a`; a negative step counts down; a list of at most ten million, while a `for` whose list no one keeps counts without one |
+| `range(n)`, `range(a, b)`, `a..b`, `range(a, b, step)` | `b` left out, step 1, empty when `b <= a`; a negative step counts down; a list of at most ten million, while a `for` whose list no one keeps counts without one, and so does a pipe from it: `range(a, b) \| map(f)`, `\| filter(f)`, `\| sum` make no list of the range (`sum(range(a, b))`, written as a call, makes it) *(since 0.8.24)* |
 | `group_by(xs, f)` | a map from each key, as text, to the items with it, in order: `1` and `"1"` are one key; an error `f` gives is given back, not made a key |
 | `unique(xs)` | the first of equal items, keeping exactly what `==` keeps (`unique([1, 1.0, 1m, "1"])` is `[1, "1"]`), in time linear in the list on both sides: 40,000 items take milliseconds, not seconds |
 | `zip(a, b)` | pairs, as long as the shorter |
@@ -999,6 +999,14 @@ Making a list one item at a time is the interpreter's work, though: `map(range(n
 `vec` instead (`vec.div(vec.mod(vec.mul(vec.arange(n), k), m), 1000.0)`), the same list
 takes a fifteenth of the comprehension's time.
 
+What values take in memory *(since 0.8.24)*: each item of a list is 16 bytes, its value
+in place for a number, a bool or null; a text is one block of its bytes and 16 more,
+so a short text in a list takes 40 bytes. A map of up to 8 keys is a short list searched
+in order, 48 bytes and 40 a key (a 4-field row: 208 bytes); from the 9th key on it is a
+table, and stays one when keys are removed. A pipe from a range (`range(0, n) | map(f)
+| sum`) reads the range in place, where a list of it would take 16 bytes an item.
+`--max-memory` counts these sizes as they are.
+
 ## Dates and times
 
 There is no date type: a date is its ISO 8601 text, `"2026-10-27"`, and a date-time is
@@ -1679,7 +1687,9 @@ db.transaction(() => {
   and `atomic` are `db`'s. Connect at the top of the program; the same target
   again is the same connection, not a new pool. A SQLite file is the same file by any
   spelling: `db.connect("./analytics.db")`, `"sub/../analytics.db"` and the full path
-  are one connection.
+  are one connection. One of its functions taken as a value stays on it wherever it is
+  called: `let save = analytics.exec` then `save("insert ...")` writes to `analytics`,
+  as do a shard's and a tenant's *(since 0.8.24: it ran on `db`)*.
 - Its calls need the `db` effect, as `db`'s do (see [Effects](#effects)).
 - A transaction is its own database's: one inside another on a different database
   commits or rolls back on its own.

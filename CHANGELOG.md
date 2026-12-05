@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.8.24 (2026-12-05)
+
+`quillo test`, the client cache and `quillo build --binary` hardened (`FEEDBACK107`, `Q-1576`–`Q-1598`); error messages that name the value, the place and the fix, in `quillo check`, at run time, on the server, on the command line and in the browser (`FEEDBACK108`, `Q-1600`–`Q-1696`); and memory: 16-byte values, small maps, spare stacks and freed heap given back (`FEEDBACK109`, `Q-1700`–`Q-1710`).
+
+### Upgrading
+
+- **Run `quillo build main.qwe` on the server after upgrading.** `.quillo/client/` is now served only when it was built there: signed with the building user's key (`~/.cache/quillo/client-cache.key`), or built by root, whose build records the cache in `/var/lib/quillo/caches/`. A cache built elsewhere, or by an earlier Quillo, is compiled again in memory at start, with a note (`FEEDBACK107`, `Q-1578`).
+- Code that `quillo check` already refused may now stop at run time too: `js(...)` outside a component, a builtin called with fewer arguments than it needs (`date.valid()`, `type_of()`, `vec.full(2)`), and `redirect("")` (`Q-1641`, `Q-1650`).
+- A type name no `type` declares is a check error (`Q-1600`), and a function's results are checked against its declared type by `quillo check` (`Q-1603`).
+- `quillo build --binary` stops for a local database the program opens until `--seed PATH` (ship it as the starting copy) or `--no-seed PATH` says which (`Q-1582`).
+
+### Security (`FEEDBACK107`)
+
+- **`quillo test` runs in a sandbox (`Q-1576`, `Q-1577`, `Q-1579`–`Q-1581`, `Q-1592`, `Q-1596`, `Q-1597`, `src/testing.rs`, `src/interp.rs`, `src/db.rs`, `src/builtins.rs`, `src/jit.rs`, `src/jitloop.rs`)**: the program's policy and `quillo.confirmed` hold; no Rust plugin is built or loaded without `--build`; `env(...)` gives null unless `--allow env`, writes need `--allow fs`, and `.git`, `.env*`, `.quillo`, `.github` are never read or written; `ATTACH`/`VACUUM INTO` reach only `:memory:`; `notification.send` needs the `http` effect; local services keep the test's effects; `--timeout` (default `60s`) stops sleeps, SQL and compiled loops; printed lines and names are escaped so none reads as the runner's; a symlinked `tests/` is refused.
+- **Client cache (`Q-1578`, `Q-1583`, `Q-1584`, `src/client_cache.rs`)**: served only when built here (above); `.quillo` and `.quillo/client` may link only inside the program's folder; a build replaces or deletes only a folder the cache made, judged by what its files hold, never `.git` or a file of the program's; `PUBLIC_*` values and linked files are part of the cache key.
+- **`quillo build --binary` (`Q-1582`, `Q-1585`, `Q-1588`–`Q-1591`, `Q-1594`, `Q-1595`, `Q-1598`, `src/binary.rs`)**: written databases and `writes` folders are not packed without `--seed`; the secret-file filter is case-folded and wider (`.env*`, keys, `secrets.json`, `*.tfstate`, `.vault-token`, `.git/`, `.ssh/`, backups); `test fn` bodies are blanked; `-o` never replaces sources or written files; the runner download is HTTPS-only and its cache owner-checked; the binary takes only listening, limit and log options at start (`--with`, `--env-file`, `--policy` are set when it is built); a data folder that holds files it did not unpack, or below a world-writable non-sticky folder (under root, one owned by another user), is refused; the child launch marker is a one-time token, and the child verifies every code file.
+- **`js()` guards (`Q-1586`, `Q-1587`, `Q-1593`, `src/client/runtime.js`, `src/check.rs`)**: `setAttributeNode`/`setNamedItem` follow the `on…`/`srcdoc` rule; a `URL` or `Location` set to `javascript:` is refused; `quillo check` sees `frames.`, `top.`, `parent.`, `opener.` and `prototype.call/apply/bind`.
+
+### Messages (`FEEDBACK108`)
+
+- **Types (`Q-1600`–`Q-1612`, `src/check.rs`, `src/parser.rs`)**: types are printed as written (`User`, `"a" | "b"`, `list<int>`), with the part that is wrong; unknown types are a check error with the nearest name; results are checked at check time; parser hints for `list[str]`, `Map<>`, tuples.
+- **`list<T>` and map shapes at run time (`Q-1605`, `src/interp.rs`, `src/record.rs`)**: checked item by item under `--watch`, `quillo test` and the debugger, as record fields are; a plain `quillo run` is unchanged.
+- **Parsing (`Q-1613`–`Q-1621`, `Q-008`, `src/parser.rs`, `src/lexer.rs`)**: an unclosed bracket is reported where it opened; hints for other languages' forms, map mistakes, missing imports and number limits; no "newer Quillo" note on typos.
+- **`quillo check` (`Q-1622`–`Q-1633`, `src/check.rs`)**: messages name the value, parameter, file and the call chain that reaches the browser; wording for patterns, null, operators and arity.
+- **Run time (`Q-1634`–`Q-1643`, `src/interp.rs`, `src/value.rs`)**: errors name the value, the position (`[N]`), the place and the call; a builtin given too few arguments stops with the checker's words.
+- **Standard library (`Q-1644`–`Q-1657`, `src/builtins.rs`, `src/re.rs`, `src/imaging.rs`, `src/dates.rs`, `src/fetch.rs`)**: errors name the argument (`` `abs`'s `x` must be num, got str "x" ``), the file and the pattern; OS and library texts in plain words; option keys checked; credentials scrubbed from URLs; `js()` outside a component is an error.
+- **Database (`Q-1658`–`Q-1671`, `src/db.rs`, `src/pg.rs`, `src/my.rs`, `src/migrate.rs`)**: messages name the place, the value, `file:line` and where a connection was tried; PostgreSQL hints and positions kept; SQLite's double-quoted text stays on, with a hint where `no such column` names one; SQL-call checks warn; no part of a password is shown.
+- **Server and command line (`Q-1672`–`Q-1687`, `Q-101`, `src/server.rs`, `src/httpd.rs`, `src/main.rs`, `src/service.rs`, `src/policy.rs`)**: messages name the flag, file, port and limit; a policy key given the wrong kind says what it takes; a missing service file says where to put it or how to give its address; a 413's detail goes to the log only; a JSON request pattern's `[T]` takes a list of any length, and a list of inline records binds the field.
+- **Browser (`Q-1688`–`Q-1696`, `src/client/runtime.js`, `src/client.rs`)**: production names a failed `server fn` call by status and request id and a handler error by component, event and element, never the server's text; typed props are checked on update; compile errors use the checker's words; `--no-build` and channel refusals give their reason.
+
+### Memory and speed (`FEEDBACK109`)
+
+- **Stacks and idle memory (`Q-1700`–`Q-1702`, `src/stack.rs`, `src/alloc.rs`, `src/httpd.rs`)**: a spare request stack that went deep is given back at the once-a-second sweep (a 3,000-deep burst: 2,960 MB kept, now 7.6 MB); freed heap is returned on the idle poll timeout (41 MB to 5.9 MB); a Quillo call takes 2,848 bytes of native stack, was 4,016.
+- **Values (`Q-1703`, `src/value.rs`, `src/thin.rs`)**: a value is 16 bytes, was 32 (a builtin is one pointer, a decimal fits beside the tag, a text is one block); a short text in a list takes 40 bytes, was 56; a word-frequency run peaks at 162 MB, was 264.
+- **Maps and regex (`Q-1704`, `Q-1705`, `Q-1708`, `src/value.rs`, `src/re.rs`)**: maps are made at their size; a map of up to 8 keys is a short list (a 4-field row: 208 bytes, was 676), a table from the 9th key; `re.split`/`re.find_all` keep only spans; JSON parse −16%, map literals −23%, `find_all` −24% instructions.
+- **Ranges in pipes (`Q-1709`, `src/interp.rs`, `src/builtins.rs`)**: `range(a, b) | map(f)`, `| filter(f)`, `| sum` and `(a..b) | ...` read the range in place (5M ints filtered: 92 MB to 16 MB); `sum(range(...))` written as a call still makes the list.
+- **Binary**: the browser runtime is held once (it was in the binary 2–3 times): 35.1 MB to 34.6 MB.
+- `--max-memory` counts the new sizes as they are, so its limits are reached later.
+
+### Fixed
+
+- **A connection's function taken as a value (`FEEDBACK109`, `Q-1710`, `src/db.rs`)**: `let save = analytics.exec` then `save(...)` ran on the program's database; it stays on its connection (shards, tenants, held runs, PostgreSQL and MySQL), and a request never runs on another request's connection.
+- **Compiled range pipes (`Q-1709`)**: a range's bounds were worked out twice when the compiled pipe gave up; `range(...) | sum` gave a total where a running total passed the int limit, which the list's `sum` refuses.
+
 ## 0.8.23 (2026-12-02)
 
 In-language testing story (`FEEDBACK106`, `Q-1570`–`Q-1575`): `test fn` declarations, assertion builtins returning marked error values, production exclusion, and isolated `quillo test` execution.

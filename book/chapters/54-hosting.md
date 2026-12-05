@@ -350,6 +350,18 @@ about 170 MB, most of it Debian; `quillo` needs only the C library from it.
   and deploy `.quillo/` again. Under `--no-build` the server says which file was `built
   by an older Quillo`. The older libraries are kept, so going back to the old binary
   still runs.
+- **The browser code cache** *(since 0.8.24)*. `quillo build` also writes the pages'
+  JavaScript into `.quillo/client/`, signed with a key of the user who builds
+  (`~/.cache/quillo/client-cache.key`, never in the program's folder). A server serves
+  only a cache built there: one copied from another machine, a repository or an archive
+  is compiled again in memory at start (slower to start, with a note in the log). Run
+  `quillo build main.qwe` on the server as the user the service runs as; or as root
+  (`sudo quillo build` inside the release folder), which records the cache's manifest in
+  `/var/lib/quillo/caches/`, so a service user may serve a cache that is root's alone.
+  The record follows the cache's contents, so a `cp -a` of a release keeps it; one no
+  root build has touched for 180 days is removed by the next, so rebuild a release that
+  old. A `.quillo` or `.quillo/client` link that leads out of the program's folder is
+  refused, and a build replaces only a folder the cache made.
 - **What a restart keeps.** The database, `quillo-system.db` beside the program, and
   sessions (with `QUILLO_SECRET`). Global variables, channels and what is cached in
   memory start empty.
@@ -440,6 +452,21 @@ writes them to a folder that is uploaded as it is.
 - **Excludes secrets & uploads:** `.env`, `.env.*`, and any directory a route marks `writes` are never packed; pass runtime secrets via environment variables or `.env` beside the binary's data directory.
 - **Unpacks read-only and preserves `data/`:** on startup it unpacks under `<exe>.data/` (or `--data DIR`, refusing `/tmp`, symlinks, wrong owner UID, or group/world-writable modes; directory mode `0700` guarded by `flock`), checks and restores tampered code files, keeps `writes` directories empty (`0700`), and copies files in `data/` only if missing so databases and uploads survive binary upgrades.
 - **Cross-target packaging:** `--target TRIPLE` (such as `x86_64-unknown-linux-gnu`) fetches and `.sha256`-verifies the matching release runner once into `~/.cache/quillo/runners/` and packs `.quillo/native/<target>/` libraries if `.qwer` plugins are used.
+- **What it leaves out, and says so** *(since 0.8.24)*: what the program writes
+  (`data/` and `writes` folders) is packed only as a starting copy you name with `--seed
+  PATH`; a local database the program opens stops the build until `--seed` or
+  `--no-seed` says which. `.git/`, `.ssh/` and secret-looking files (`.env*`, `*.pem`,
+  `*.key`, `secrets.json`, `*.tfstate`, `.vault-token`, their backups, whatever their case)
+  stay out, and the build says what it left out. `test fn` bodies are blanked,
+  lines kept. `-o` never replaces the program's own files.
+- **What it takes at start** *(since 0.8.24)*: the `quillo run` options for where and how
+  it listens, its limits and its log (`--port`, `--host`, `--listen`, `--socket-mode`,
+  `--instances`, `--base`, `--max-*`, `--log`, `--drain`, `--trust-proxy`, TLS and HTTP/3,
+  `--split`, ...). Options that widen what it does (`--with`, `--env-file`, `--policy`,
+  `--allow-path`, ...) are set when it is built. A relative `--data` is found from the
+  working folder; a folder that holds files and was not unpacked by the binary is refused;
+  so is a data folder below one anybody may write in without the sticky bit, and under
+  root or sudo, below one owned by another user.
 - **Packaging scope (not source encryption):** `--binary` packages your `.qwe` source and static assets cleanly into one executable for deployment, and keeps packaged files read-only; like any self-contained app bundle, `.qwe` source inside is still readable if inspected (for encrypted third-party distribution, use paid `.qwep` packages via `quillo-vault`).
 
 ## Before going live
