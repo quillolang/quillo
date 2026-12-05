@@ -555,7 +555,7 @@ mod q1704_sized_maps {
     fn a_visitors_json_rows_at_the_memory_limit_are_counted_at_their_size() {
         // A request's JSON body under --max-memory 1MB, counted with all it makes: 2,000 rows of
         // 4 fields were a 500 on HEAD (1,498 fit, each counted at room for 7), and are read now
-        // (2,205 fit; 2,474 with a value of 24 bytes, Q-1703); 4,000 are still the request's stop.
+        // (2,205 fit; 2,792 with a value of 16 bytes, Q-1703); 4,000 are still the request's stop.
         // A map of more than 8 entries is grown and counted as before: 14,336 keys fit and 14,337
         // do not (7,168 and 7,169 with a value of 32 bytes), and a key given 20,000 times is one
         // entry (FEEDBACK109.md, Q-1704 and its review).
@@ -773,14 +773,15 @@ mod q1703_builtin_pointer {
     const WORD: usize = std::mem::size_of::<usize>();
 
     #[test]
-    fn a_builtin_is_one_word_and_a_value_three() {
+    fn a_builtin_is_one_word_and_a_value_two() {
         // A builtin's value points to its name and function, made once where it is defined: one
-        // word, where the name and function were three and made the variant the widest. A value
-        // takes three words, 24 bytes, where it took four (FEEDBACK109.md, Q-1703, step 1 of 3;
-        // the thin string and a decimal's own fields take it to two).
+        // word, where the name and function were three and made the variant the widest; a text
+        // is one word too (`ThinStr`) and a decimal sits beside the tag. A value takes two words,
+        // 16 bytes, where it took four (FEEDBACK109.md, Q-1703).
         assert_eq!(std::mem::size_of::<&'static quillo::value::BuiltinDef>(), WORD);
-        assert_eq!(std::mem::size_of::<Value>(), 3 * WORD);
-        assert_eq!(quillo::value::ITEM_BYTES, 3 * WORD);
+        assert_eq!(std::mem::size_of::<quillo::thin::ThinStr>(), WORD);
+        assert_eq!(std::mem::size_of::<Value>(), 2 * WORD);
+        assert_eq!(quillo::value::ITEM_BYTES, 2 * WORD);
         let it = loaded("fn f() = 1\n");
         let named = |name: &str| quillo::value::lookup(&it.globals, name).unwrap();
         let (Value::Builtin(a), Value::Builtin(b)) = (named("len"), named("len")) else { panic!("len is not a builtin") };
@@ -918,14 +919,109 @@ true
     }
 
     #[test]
+    fn a_text_is_one_word_in_its_value() {
+        // 9,000 texts of 8 bytes in a list: each a value of two words, and its own block of the
+        // same 24 bytes as before (16 of counts and length, 8 of text), where a text's value
+        // took the four words of a value (FEEDBACK109.md, Q-1703).
+        let mut it = loaded("fn texts(n) = range(0, n) | map((i) => \"abcd\" + str(1000 + i))\n");
+        let n = 9_000;
+        let (v, _, _) = made(|| called(&mut it, "texts", vec![Value::Int(n as i64)]));
+        assert_eq!(v.repr().len(), n * 10 + (n - 1) * 2 + 2);
+        let bytes = held(v);
+        assert_eq!(bytes / n, 2 * WORD + 24, "Q-1703: {} bytes for {} texts", bytes, n);
+        assert!(bytes - n * (2 * WORD + 24) < 128, "Q-1703: {} bytes for {} texts", bytes, n);
+    }
+
+    #[test]
+    fn texts_are_as_they_were() {
+        // Empty, unicode and long texts; read by index from both ends and past it, added to in a
+        // loop (compiled or not), split, joined, keyed, sorted, as JSON, markup and CSS: the same
+        // as before a text was one word (FEEDBACK109.md, Q-1703).
+        let d = support::temp_dir("feedback109-q1703-texts");
+        std::fs::write(d.join("s.qwe"), r#"let e = ""
+let u = "héllo wörld 😀 語"
+let long = repeat("ab", 64)
+print(len(e), len(u), e == "", u[0], u[1], u[12], u[-1], u[100])
+print(upper(u), lower("ÀÉÎ"), u + e, e + e, len(e + e))
+let big = repeat("xyz", 100000)
+print(len(big), big[299999], big[0], len(big + big))
+let s = ""
+for i in range(0, 1000) {
+    s += str(i % 10)
+}
+print(len(s), s[0], s[999])
+let t = ""
+let i = 0
+while i < len(u) {
+    t = t + u[i]
+    i += 1
+}
+print(t == u, t)
+let w = "x"
+for c in u {
+    w += c
+}
+print(w)
+print(split(u, " "), join(["a", "", "b"], "-"), replace(u, "ö", "o"), trim("  a  "))
+print(json.stringify({ k: u, e: e, list: [u, e] }))
+print(json.parse("\"\\u00e9\\ud83d\\ude00\""))
+let m = {}
+m = set(m, u, 1)
+m = set(m, e, 2)
+m = set(m, repeat("k", 40), 3)
+print(m, keys(m), m[u], m[""])
+print(sort(["b", "a", "é", "", "B", "😀"]))
+print(unique(["a", "a", "", ""]))
+print(u == "héllo wörld 😀 語", "a" < "b", "" < "a", long[127])
+print(slice(u, 2, 7), starts_with(u, "hé"), ends_with(u, "語"), contains(u, "😀"))
+print(index_of(u, "w"), str(12) + "x", `${u}|${e}|${1 + 2}`)
+print(<p>{u}</p>, raw("<b>" + u + "</b>"))
+print(css`color: red`)
+print(type_of(u), type_of(<i>x</i>))
+let rows = [{ name: "Ann", city: "Zürich" }, { name: "", city: "東京" }]
+print(rows | map((r) => r.name + "@" + r.city))
+print(group_by(["aa", "b", "cc", ""], (x) => len(x)))
+print(re.split("a1b22c", "\\d+"), re.find_all("aéa", "a"), re.replace("hello", "l", "L"))
+"#).unwrap();
+        let want = r#"0 15 true h é 😀 語 null
+HÉLLO WÖRLD 😀 語 àéî héllo wörld 😀 語  0
+300000 z x 600000
+1000 0 9
+true héllo wörld 😀 語
+xhéllo wörld 😀 語
+["héllo", "wörld", "😀", "語"] a--b héllo world 😀 語 a
+{"k":"héllo wörld 😀 語","e":"","list":["héllo wörld 😀 語",""]}
+é😀
+{ "héllo wörld 😀 語": 1, "": 2, kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk: 3 } ["héllo wörld 😀 語", "", "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"] 1 2
+["", "B", "a", "b", "é", "😀"]
+["a", ""]
+true true true b
+llo w true true true
+6 12x héllo wörld 😀 語||3
+<p>héllo wörld 😀 語</p> <b>héllo wörld 😀 語</b>
+color: red
+str html
+["Ann@Zürich", "@東京"]
+{ "2": ["aa", "cc"], "1": ["b"], "0": [""] }
+["a", "b", "c"] [{ text: "a", start: 0, end: 1, groups: [], named: {} }, { text: "a", start: 2, end: 3, groups: [], named: {} }] heLLo
+"#;
+        for jit in ["1", "0"] {
+            let out = Command::new(quillo()).current_dir(&d).args(["run", "s.qwe"]).env("QUILLO_JIT", jit).stdin(Stdio::null()).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "QUILLO_JIT={}", jit);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_list_takes_a_value_for_each_item() {
-        // 100,000 ints: what the list holds is its items, three words each, and its head.
+        // 100,000 ints: what the list holds is its items, two words each, and its head.
         let mut it = loaded("fn ints(n) = range(0, n)\n");
         let n = 100_000;
         let (v, _, _) = made(|| called(&mut it, "ints", vec![Value::Int(n as i64)]));
         let bytes = held(v);
-        assert_eq!(bytes / n, 3 * WORD, "Q-1703: {} bytes for {} ints", bytes, n);
-        assert!(bytes - n * 3 * WORD < 128, "Q-1703: {} bytes for {} ints", bytes, n);
+        assert_eq!(bytes / n, 2 * WORD, "Q-1703: {} bytes for {} ints", bytes, n);
+        assert!(bytes - n * 2 * WORD < 128, "Q-1703: {} bytes for {} ints", bytes, n);
     }
 
     #[test]
@@ -1089,7 +1185,7 @@ fn __t() {
     #[test]
     fn at_the_memory_limit_a_list_and_a_visitors_json_follow_the_value() {
         // Under --max-memory 1MB a list's items are counted at a value's size, which is what they
-        // take: `range` makes 43,690 items (1MB / 24 bytes; 32,768 at 32) and is refused at one
+        // take: `range` makes 65,536 items (1MB / 16 bytes; 32,768 at 32) and is refused at one
         // more; a visitor's JSON list takes 32,768 ints (16,384 at 32) and is refused at one
         // more, which grows it to twice (FEEDBACK109.md, Q-1703).
         let d = support::temp_dir("feedback109-q1703-limit");
@@ -1100,7 +1196,7 @@ fn __t() {
             assert!(ok || err.contains(STOP_1MB), "{}: {}", name, err);
             ok
         };
-        let most = (1 << 20) / (3 * WORD);
+        let most = (1 << 20) / (2 * WORD);
         assert!(fits(most), "Q-1703: {} items under 1MB", most);
         assert!(!fits(most + 1), "Q-1703: {} items under 1MB", most + 1);
         let _ = std::fs::remove_dir_all(&d);

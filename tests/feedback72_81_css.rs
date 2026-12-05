@@ -474,9 +474,9 @@ fn the_mark_from_outside_is_read_as_text() {
     assert_eq!(quillo::interp::island_json(&v).to_string(), r#"{"$css":"a: 1; b: 2"}"#);
     assert_eq!(v.island_text(), r#"{"$css":"a: 1; b: 2"}"#);
     assert_eq!(v.to_json().to_string(), r#""a: 1; b: 2""#);
-    // No larger for it: an Arc<str> beside the others. 24 bytes since a builtin is one word,
-    // where its name and function were three (FEEDBACK109.md, Q-1703; branch feedback107-109).
-    assert_eq!(std::mem::size_of::<Value>(), 24);
+    // No larger for it: a text beside the others. 16 bytes since a builtin and a text are one
+    // word each (FEEDBACK109.md, Q-1703; branch feedback107-109).
+    assert_eq!(std::mem::size_of::<Value>(), 16);
 }
 
 /// A program's own `__css_value` is not the parser's, in the browser as on the server: a

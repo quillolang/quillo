@@ -228,19 +228,19 @@ fn texts_markup_and_lists_added_past_the_limit_end_the_script() {
     let _gone = Gone(d.clone());
     let errplus = "let e = err(range(0, 30).map((i) => \"x\".repeat(100000)))\nprint(len(e + \"a\"))\n";
     let html = "let a = raw(\"a\".repeat(600000))\nprint(len(str(a + raw(\"b\".repeat(600000)))))\n";
-    // 43,692 places of 24 bytes, one past the limit (FEEDBACK109.md, Q-1703: 20,000 was past it at
-    // 32 bytes a place, and is under it at 24).
-    let extend = "fn f(n: int) -> int {\n    let xs = range(0, n)\n    xs += range(0, n)\n    return len(xs)\n}\nprint(f(21846))\n";
-    refused_then_given(&d, &[("errplus", errplus, 2, "3000126"), ("html", html, 2, "1200000"), ("extend", extend, 3, "43692")]);
+    // 65,538 places of 16 bytes, one past the limit (FEEDBACK109.md, Q-1703: 20,000 was past it at
+    // 32 bytes a place, and is under it at 16).
+    let extend = "fn f(n: int) -> int {\n    let xs = range(0, n)\n    xs += range(0, n)\n    return len(xs)\n}\nprint(f(32769))\n";
+    refused_then_given(&d, &[("errplus", errplus, 2, "3000126"), ("html", html, 2, "1200000"), ("extend", extend, 3, "65538")]);
     // Under the limit: a number before a text, markup of 70,001 bytes, a fresh list grown where
-    // it is, and a list grown by `+=` to 20,000 places (480,000 bytes).
+    // it is, and a list grown by `+=` to 20,000 places (320,000 bytes).
     let small = "let n = 5\nprint(n + \" bytes\")\nprint(len(str(raw(\"a\".repeat(70000)) + raw(\"b\"))))\nprint(len(range(0, 3000) + [1]))\nfn f(n: int) -> int {\n    let xs = range(0, n)\n    xs += range(0, n)\n    return len(xs)\n}\nprint(f(10000))\n";
     let (code, out, err) = script(&d, "small.qwe", small, &["--max-memory", "1MB"]);
     assert_eq!((code, out.as_str()), (Some(0), "5 bytes\n70001\n3001\n20000\n"), "{}", err);
     checked(&d, "small.qwe");
 }
 
-/// `split` counts the list it would make before it makes it: 43,690 parts of 24 bytes are the
+/// `split` counts the list it would make before it makes it: 65,536 parts of 16 bytes are the
 /// limit (32,768 of 32 before FEEDBACK109.md, Q-1703), one more is past it, and a text's parts
 /// by "" are its characters, not its bytes
 /// (src/builtins.rs `split`; FEEDBACK71.md, Q-977; coverage of 0.8.7; branch coverage-087).
@@ -249,10 +249,10 @@ fn split_counts_its_parts_before_it_makes_them() {
     let d = dir("split", &[]);
     let _gone = Gone(d.clone());
     for (name, src, want) in [
-        ("chars", "print(len(split(\"x\".repeat(43690), \"\")))\n", Some("43690")),
-        ("chars1", "print(len(split(\"x\".repeat(43691), \"\")))\n", None),
-        ("sep", "print(len(split(\"x,\".repeat(43689), \",\")))\n", Some("43690")),
-        ("sep1", "print(len(split(\"x,\".repeat(43690), \",\")))\n", None),
+        ("chars", "print(len(split(\"x\".repeat(65536), \"\")))\n", Some("65536")),
+        ("chars1", "print(len(split(\"x\".repeat(65537), \"\")))\n", None),
+        ("sep", "print(len(split(\"x,\".repeat(65535), \",\")))\n", Some("65536")),
+        ("sep1", "print(len(split(\"x,\".repeat(65536), \",\")))\n", None),
         // 30,000 characters of two bytes: 960,000 bytes of parts, where its 60,000 bytes would be
         // 1.9 MB.
         ("unicode", "print(len(split(\"é\".repeat(30000), \"\")))\n", Some("30000")),
@@ -265,7 +265,7 @@ fn split_counts_its_parts_before_it_makes_them() {
                 assert_ne!(code, Some(0), "{}: {}", name, out);
                 assert!(err.contains(&format!("quillo: {}.qwe:1: {}", name, STOP)), "{}: {}", name, err);
                 let (code, out, _) = script(&d, &format!("{}.qwe", name), src, &[]);
-                assert_eq!((code, out.trim()), (Some(0), "43691"), "{} unset", name);
+                assert_eq!((code, out.trim()), (Some(0), "65537"), "{} unset", name);
             }
         }
     }
@@ -677,10 +677,12 @@ fn mariadb_rows_past_the_limit_end_the_request() {
     let d = dir("maria", &[]);
     let _gone = Gone(d.clone());
     let text_sql = "select repeat('x', 2000000) as s";
-    let rows_sql = "with recursive c(i) as (select 1 union all select i + 1 from c where i < 200) select x.i from c x, c y";
+    // 90,000 rows of 16 bytes: 40,000 were past 1 MB at 32 bytes a place, and are under it at 16
+    // (FEEDBACK109.md, Q-1703).
+    let rows_sql = "with recursive c(i) as (select 1 union all select i + 1 from c where i < 300) select x.i from c x, c y";
     let text = format!("db.open(\"{}\")\nlet a = db.query(\"{}\")\nprint(len(a[0].s))\n", url, text_sql);
     let rows = format!("db.open(\"{}\")\nlet b = db.query(\"{}\")\nprint(len(b))\n", url, rows_sql);
-    refused_then_given(&d, &[("text", &text, 2, "2000000"), ("rows", &rows, 2, "40000")]);
+    refused_then_given(&d, &[("text", &text, 2, "2000000"), ("rows", &rows, 2, "90000")]);
     let src = format!(
         "db.open(\"{}?pool_min=1&pool_max=1\")\nroute GET /text = `${{len(db.query(\"{}\")[0].s)}}`\nroute GET /rows = `${{len(db.query(\"{}\"))}}`\nroute GET /small = `${{len(db.query(\"select repeat('x', 500000) as s\")[0].s)}}`\n",
         url, text_sql, rows_sql
@@ -859,17 +861,18 @@ fn a_sites_answer_past_the_limit_ends_the_request() {
 }
 
 /// A site's answer is read into values held to `--max-memory` as they are made, as `http`'s JSON
-/// is: 698 KB of `[0,0,...]` (349,001 zeros, 11 MB of list) ends the request, 32,768 zeros (the
-/// limit's room) are given and one more is refused; unset, the 349,001 are given as before
+/// is: 698 KB of `[0,0,...]` (349,001 zeros, 5.6 MB of list) ends the request, 65,536 zeros (the
+/// limit's room at 16 bytes a value; 32,768 at 32, FEEDBACK109.md, Q-1703) are given and one more
+/// is refused; unset, the 349,001 are given as before
 /// (src/sites.rs `call`; coverage of 0.8.7, Q-1109; branch coverage-087).
 #[test]
 fn a_sites_answer_is_read_into_values_held_to_the_limit() {
-    let (site, t) = site_answering(vec![zeros(349_001), zeros(32_768), zeros(32_769), zeros(349_001)]);
+    let (site, t) = site_answering(vec![zeros(349_001), zeros(65_536), zeros(65_537), zeros(349_001)]);
     let d = dir("sitejson", &[("site.qwe", &site_server(site))]);
     let _gone = Gone(d.clone());
     let (g, port) = serve(&d, "site.qwe", &["--max-memory", "1MB"], "site.log");
     assert_eq!(get(port, "/big"), (500, "internal error\n".into()));
-    assert_eq!(get(port, "/big"), (200, "32768 items".into()));
+    assert_eq!(get(port, "/big"), (200, "65536 items".into()));
     assert_eq!(get(port, "/big"), (500, "internal error\n".into()));
     let said = format!("site.qwe:3: {}", STOP);
     let log = log_holding(&d.join("site.log"), &said, 2);

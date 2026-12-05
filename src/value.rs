@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
+pub use crate::thin::ThinStr;
 
 
 /// A map key, kept in place when short (as nearly all are), so a map such as
@@ -173,11 +174,10 @@ pub type BuiltinFn = fn(&mut Interp, Vec<Value>, u32) -> Result<Value, Ctrl>;
 /// A builtin: its name and its function, made once, where it is defined (a `static` table, a
 /// constant, or for a Rust plugin's and a file's stand-in made once and kept), which a
 /// `Value::Builtin` points to: one word where the two were three, so that the `Builtin` variant is
-/// no longer the widest and a `Value` takes 24 bytes where it took 32 (FEEDBACK109.md, Q-1703,
-/// step 1 of 3; branch feedback107-109).
+/// no longer the widest, and a `Value` takes 16 bytes where it took 32 (FEEDBACK109.md, Q-1703;
+/// branch feedback107-109).
 pub type BuiltinDef = (&'static str, BuiltinFn);
 
-#[derive(Clone)]
 pub enum Value {
     Nil,
     Bool(bool),
@@ -185,13 +185,13 @@ pub enum Value {
     Float(f64),
     /// An exact decimal: `12.50m` (src/decimal.rs).
     Dec(crate::decimal::Dec),
-    Str(Arc<str>),
+    Str(ThinStr),
     List(Arc<Items>),
     Map(Arc<Map>),
     Func(Arc<Closure>),
     Builtin(&'static BuiltinDef),
     /// Already-rendered, safe HTML.
-    Html(Arc<str>),
+    Html(ThinStr),
     Response(Arc<Response>),
     /// An error value: `err(x)`, a failed `int("x")`, ... The flag says the program wrote it,
     /// to be read: what a builtin makes can say what no visitor should see, so it has to be
@@ -206,8 +206,60 @@ pub enum Value {
     /// values are plain text (FEEDBACK79.md, Q-1250, the user's decision; branch feedback72-81).
     /// Last, beside `Err`: every other value's tag is as it was, and one test finds either
     /// (`Interp::call`).
-    Css(Arc<str>),
+    Css(ThinStr),
 }
+
+/// A copy: what holds nothing (a number, a decimal, a builtin) by its two words, in line where
+/// it is copied; what is shared by one more holder, apart. The derived copy, a table of every
+/// kind, grew with the text's own count and was no longer written in line, a call where a
+/// number was read (+95 instructions in a decimal loop's round; FEEDBACK109.md, Q-1703; branch
+/// feedback107-109).
+impl Clone for Value {
+    #[inline(always)]
+    fn clone(&self) -> Value {
+        if matches!(self, Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Dec(_) | Value::Builtin(_)) {
+            // SAFETY: these kinds hold only `Copy` data (a decimal is `Copy`, a builtin a
+            // `&'static`), so their bits are a copy, with nothing to count or to free twice.
+            return unsafe { std::ptr::read(self) };
+        }
+        // A text, in line too: one more on its count.
+        match self {
+            Value::Str(s) => Value::Str(s.clone()),
+            Value::Html(s) => Value::Html(s.clone()),
+            Value::Css(s) => Value::Css(s.clone()),
+            _ => self.clone_shared(),
+        }
+    }
+}
+
+impl Value {
+    /// `clone` of a kind that is shared and not a text: one more holder.
+    #[inline(always)]
+    fn clone_shared(&self) -> Value {
+        match self {
+            Value::Str(s) => Value::Str(s.clone()),
+            Value::List(l) => Value::List(l.clone()),
+            Value::Map(m) => Value::Map(m.clone()),
+            Value::Func(f) => Value::Func(f.clone()),
+            Value::Html(s) => Value::Html(s.clone()),
+            Value::Response(r) => Value::Response(r.clone()),
+            Value::Err(e, mine, at) => Value::Err(e.clone(), *mine, *at),
+            Value::Css(s) => Value::Css(s.clone()),
+            Value::Nil => Value::Nil,
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Int(n) => Value::Int(*n),
+            Value::Float(f) => Value::Float(*f),
+            Value::Dec(d) => Value::Dec(*d),
+            Value::Builtin(d) => Value::Builtin(d),
+        }
+    }
+}
+
+/// Two words: a tag beside one word of each kind, a text a pointer (`ThinStr`), a builtin a
+/// pointer (`BuiltinDef`), a decimal its 14 bytes. Every list item, map value, scope slot and
+/// argument takes this, half the 32 bytes a value took (FEEDBACK109.md, Q-1703; branch
+/// feedback107-109).
+const _: () = assert!(std::mem::size_of::<Value>() == 16);
 
 // ---- lists' and maps' insides: freed without recursion ----------------------------------------
 //
@@ -898,7 +950,7 @@ fn free_body(v: &mut Value) {
 
 impl Value {
     pub fn str(s: impl AsRef<str>) -> Value {
-        Value::Str(Arc::from(s.as_ref()))
+        Value::Str(ThinStr::new(s.as_ref()))
     }
 
     pub fn list(items: Vec<Value>) -> Value {
@@ -910,7 +962,7 @@ impl Value {
     }
 
     pub fn html(s: impl AsRef<str>) -> Value {
-        Value::Html(Arc::from(s.as_ref()))
+        Value::Html(ThinStr::new(s.as_ref()))
     }
 
     /// Trusted CSS as plain text, its text shared; any other value as it is (FEEDBACK79.md,
@@ -5107,68 +5159,34 @@ pub fn with_slot<R>(env: &Env, name: Sym, f: impl FnOnce(&mut Value) -> R) -> Op
 }
 
 /// Adds `t` to the end of `s` where it is, if nothing else holds `s`: false if something
-/// does. `Arc<str>` has no room to spare, so this is what CPython does for `s += t`, which
-/// is to ask the allocator for the block to be larger: it nearly always can, or it moves
-/// it, in steps that grow with the block, so that a loop's appends are not quadratic
-/// (FEEDBACK29.md, Q-354; branch feedback29-fixes). `the_text_block_is_laid_out_as_assumed`
-/// holds `Arc`'s layout to what is assumed here.
-pub fn append_text(s: &mut Arc<str>, t: &str) -> bool {
+/// does. This is what CPython does for `s += t`, which is to ask the allocator for the block to
+/// be larger: it nearly always can, or it moves it, in steps that grow with the block, so that a
+/// loop's appends are not quadratic (FEEDBACK29.md, Q-354; branch feedback29-fixes). The block is
+/// the text's own, `ThinStr::append_unique` (FEEDBACK109.md, Q-1703).
+pub fn append_text(s: &mut ThinStr, t: &str) -> bool {
     append_text_as(s, t, true)
 }
 
 /// `append_text`, `--max-memory` asked or not: a compiled loop's code is made knowing whether the
 /// limit is set, and its texts ask only then (FEEDBACK71.md, Q-977; branch security).
 #[inline(always)]
-pub fn append_text_as(s: &mut Arc<str>, t: &str, ask: bool) -> bool {
-    use std::alloc::{realloc, Layout};
-    const HEADER: usize = 2 * std::mem::size_of::<usize>();
-    const ALIGN: usize = std::mem::align_of::<usize>();
-    let round = |n: usize| (n + ALIGN - 1) & !(ALIGN - 1);
-    if Arc::get_mut(s).is_none() {
+pub fn append_text_as(s: &mut ThinStr, t: &str, ask: bool) -> bool {
+    if !s.is_unique() {
         return false;
     }
     if t.is_empty() {
         return true;
     }
-    let old = s.len();
-    let new = old + t.len();
-    // One compare, which a text under 64 KB passes, in the place of the two `Layout` checks: such
-    // a block's size is one a `Layout` takes (and the old one, shorter, too). A longer one has
-    // them, and the length it grows to is compared with `--max-memory` first: refused, it is not
-    // added to, and the caller's `+` makes the text, and is refused, saying so. The limit is
-    // looked at only then: asked of every append, the flag or the size cost one 5 to 10
-    // instructions, 0.4% to 1.6% of a loop of them (FEEDBACK71.md, Q-977; branch security).
-    if new >= crate::httpd::LARGE {
-        if Layout::from_size_align(round(HEADER + new), ALIGN).is_err() {
-            return false;
-        }
-        if ask && crate::httpd::making(new).is_err() {
-            return false;
-        }
+    // One compare, which a text under 64 KB passes. A longer one's length is compared with
+    // `--max-memory` first: refused, it is not added to, and the caller's `+` makes the text, and
+    // is refused, saying so. The limit is looked at only then: asked of every append, the flag or
+    // the size cost one 5 to 10 instructions, 0.4% to 1.6% of a loop of them (FEEDBACK71.md,
+    // Q-977; branch security).
+    let new = s.len().saturating_add(t.len());
+    if new >= crate::httpd::LARGE && ask && crate::httpd::making(new).is_err() {
+        return false;
     }
-    // SAFETY: as said above, both sizes are a `Layout`'s; `ALIGN` is a power of two.
-    let layout = unsafe { Layout::from_size_align_unchecked(round(HEADER + old), ALIGN) };
-    // SAFETY: nothing else holds the block (asked above), which starts `HEADER` before the
-    // text and has `layout` (see the test); `realloc` gives a block of the size `Arc` works
-    // out for the longer text, with the counts as they were, and the new bytes are text
-    // added to the end of text. If it fails, the old block is still there and is taken back.
-    // The `Arc` is read out of `s` and another written in, with nothing between that can
-    // unwind: an empty one put there meanwhile was an allocation for each `+=` (FEEDBACK55.md,
-    // string speed; branch feedback55).
-    unsafe {
-        let held = std::ptr::read(s);
-        let text = Arc::into_raw(held) as *const u8 as *mut u8;
-        let block = text.sub(HEADER);
-        let grown = realloc(block, layout, round(HEADER + new));
-        if grown.is_null() {
-            std::ptr::write(s, Arc::from_raw(std::ptr::slice_from_raw_parts(text as *const u8, old) as *const str));
-            return false;
-        }
-        let text = grown.add(HEADER);
-        std::ptr::copy_nonoverlapping(t.as_ptr(), text.add(old), t.len());
-        std::ptr::write(s, Arc::from_raw(std::ptr::slice_from_raw_parts(text as *const u8, new) as *const str));
-    }
-    true
+    s.append_unique(t)
 }
 
 /// `push` (a value to add) or `set` (a place and a value) of `vals`, the first left free for
@@ -5817,10 +5835,10 @@ mod tests {
         // The builtin a scope holds below gives nothing when called (coverage of 0.8.9; branch
         // feedback75).
         assert!(matches!(none(&mut Interp::new(std::env::temp_dir()), Vec::new(), 0), Ok(Value::Nil)));
-        let text: Arc<str> = Arc::from("held");
+        let text = ThinStr::from("held");
         let small = Arc::new(Items::new(vec![Value::Int(1)]));
         let small_map = Arc::new(Map::default());
-        let html: Arc<str> = Arc::from("<b>held</b>");
+        let html = ThinStr::from("<b>held</b>");
         // Each time a large list the scope alone holds, followed by a weak holder.
         let fill = |vars: &mut Vars| {
             let big = Arc::new(Items::new((0..300).map(Value::Int).collect::<Vec<_>>()));
@@ -5844,7 +5862,7 @@ mod tests {
             }
             weak
         };
-        let held = || (Arc::strong_count(&text), Arc::strong_count(&small), Arc::strong_count(&small_map), Arc::strong_count(&html));
+        let held = || (ThinStr::strong_count(&text), Arc::strong_count(&small), Arc::strong_count(&small_map), ThinStr::strong_count(&html));
         // Freed at once where no thread frees them.
         let mut vars = Vars::few();
         let big = fill(&mut vars);
@@ -5912,7 +5930,7 @@ mod tests {
     /// meanwhile (FEEDBACK55.md, string speed; branch feedback55).
     #[test]
     fn a_text_is_added_to_where_it_is_when_nothing_else_holds_it() {
-        let mut s: Arc<str> = Arc::from("ab");
+        let mut s = ThinStr::from("ab");
         assert!(append_text(&mut s, "cé"));
         assert_eq!(&*s, "abcé");
         assert!(append_text(&mut s, ""));
@@ -5923,35 +5941,31 @@ mod tests {
         drop(held);
         assert!(append_text(&mut s, "x"));
         assert_eq!(&*s, "abcéx");
-        let mut e: Arc<str> = Arc::from("");
+        let mut e = ThinStr::from("");
         assert!(append_text(&mut e, "😀"));
         for _ in 0..1000 {
             assert!(append_text(&mut e, "y"));
         }
         assert_eq!((e.len(), e.chars().count(), e.chars().next()), (1004, 1001, Some('😀')));
-        assert_eq!(Arc::strong_count(&e), 1);
+        assert_eq!(ThinStr::strong_count(&e), 1);
     }
 
-    /// What `append_text` takes for granted of `Arc<str>`: the counts, then the text, in a
-    /// block of the size it works out. A new Rust that lays it out otherwise fails here.
+    /// A text's block: its count and length, then the text, as `--max-memory` counts it.
     #[test]
     fn the_text_block_is_laid_out_as_assumed() {
-        const HEADER: usize = 2 * std::mem::size_of::<usize>();
+        // A text's block is laid out as `Arc<str>`'s, which `--max-memory` counts (`TEXT_HEAD`).
+        assert_eq!(crate::thin::HEAD, TEXT_HEAD);
         for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 100] {
-            let s: Arc<str> = Arc::from("x".repeat(n));
+            let s = ThinStr::from("x".repeat(n));
             let t = s.clone();
-            // SAFETY: both counts are in the live block just before the text, or this test
-            // has found that they are not, which is the point of it.
-            let strong = unsafe { *(Arc::as_ptr(&s) as *const u8).sub(HEADER).cast::<usize>() };
-            let weak = unsafe { *(Arc::as_ptr(&s) as *const u8).sub(HEADER).add(HEADER / 2).cast::<usize>() };
-            assert_eq!((strong, weak), (2, 1), "{}", n);
+            assert_eq!((ThinStr::strong_count(&s), s.len()), (2, n), "{}", n);
             drop(t);
         }
     }
 
     #[test]
     fn text_is_added_where_it_is_only_if_nothing_else_holds_it() {
-        let mut s: Arc<str> = Arc::from("ab");
+        let mut s = ThinStr::from("ab");
         assert!(append_text(&mut s, "c"));
         assert_eq!(&*s, "abc");
         let t = s.clone();
@@ -5960,12 +5974,8 @@ mod tests {
         drop(t);
         assert!(append_text(&mut s, ""));
         assert_eq!(&*s, "abc");
-        // A weak hold is a hold.
-        let w = Arc::downgrade(&s);
-        assert!(!append_text(&mut s, "d"));
-        drop(w);
         // Across every size of block, the way a loop goes, with letters of all lengths.
-        let mut s: Arc<str> = Arc::from("");
+        let mut s = ThinStr::from("");
         let mut want = String::new();
         for i in 0..200_000 {
             let piece = ["a", "é", "語", "😀"][i % 4];
@@ -5973,7 +5983,7 @@ mod tests {
             want.push_str(piece);
         }
         assert_eq!(&*s, want.as_str());
-        assert_eq!(Arc::strong_count(&s), 1);
+        assert_eq!(ThinStr::strong_count(&s), 1);
     }
 
     #[test]

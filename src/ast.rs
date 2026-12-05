@@ -9,7 +9,7 @@ pub enum Lit {
     Float(f64),
     /// `12.50m`
     Dec(crate::decimal::Dec),
-    Str(Arc<str>),
+    Str(crate::thin::ThinStr),
 }
 
 #[derive(Debug, Clone)]

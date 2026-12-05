@@ -495,27 +495,29 @@ const POINTS: &[(&str, u16, &str)] = &[
     ("/inplace?n=1000", 200, "1024000 bytes"),
     ("/inplace?n=70000", 500, "internal error\n"),
     ("/push?n=100000", 200, "100000 items"),
-    ("/push?n=4000000", 500, "internal error\n"),
+    // 5 million places of 16 bytes, 80 MB: 4 million (64 MB at 16 bytes; 128 MB at 32) are within
+    // the limit now (FEEDBACK109.md, Q-1703); for `range` and `re.find_all` too.
+    ("/push?n=5000000", 500, "internal error\n"),
     ("/template?k=16", 200, "1048576 bytes"),
     ("/template?k=23", 500, "internal error\n"),
     ("/counts?n=10000", 200, "10000 keys"),
     ("/counts?n=1000000", 500, "internal error\n"),
     ("/range?n=100000", 200, "100000 items"),
-    ("/range?n=4000000", 500, "internal error\n"),
+    ("/range?n=5000000", 500, "internal error\n"),
     ("/repeat?n=500000", 200, "1000000 bytes"),
     ("/repeat?n=40000000", 500, "internal error\n"),
     ("/join?n=5", 200, "5000004 bytes"),
     ("/join?n=70", 500, "internal error\n"),
     ("/str?n=5", 200, "5000020 bytes"),
     ("/str?n=70", 500, "internal error\n"),
-    // Its list as it grows: 3 million places of 24 bytes, 72 MB, from a 24 MB text (2.5 million
-    // of 32 bytes before FEEDBACK109.md, Q-1703, which are 60 MB now).
+    // Its list as it grows: 4.5 million places of 16 bytes, 72 MB, from a 36 MB text (2.5 million
+    // of 32 bytes before FEEDBACK109.md, Q-1703, which are 40 MB now).
     ("/parse?n=20000", 200, "20001 values"),
-    ("/parse?n=3000000", 500, "internal error\n"),
+    ("/parse?n=4500000", 500, "internal error\n"),
     ("/stringify?n=10000", 200, "1030001 bytes"),
     ("/stringify?n=1000000", 500, "internal error\n"),
     ("/found?n=1000", 200, "1000 matches"),
-    ("/found?n=3000000", 500, "internal error\n"),
+    ("/found?n=5000000", 500, "internal error\n"),
     // A `parallel` function's stop is the request's.
     ("/par?k=16", 200, "2 done"),
     ("/par?k=23", 500, "internal error\n"),
@@ -651,14 +653,13 @@ fn the_limit_and_one_byte_past_it_at_each_place() {
         assert_eq!(get(port, &format!("/{}?n={}", route, l)), (200, (l - chars).to_string()), "{}", route);
         assert_eq!(get(port, &format!("/{}?n={}", route, l + 1)).0, 500, "{}", route);
     }
-    // A list by the room it grows to, 24 bytes a place (32 before FEEDBACK109.md, Q-1703):
-    // 43,690 places made at their number are the limit; one grown by twice stops at 32,768, as
-    // 65,536 are past it.
-    for (route, most) in [("range", 43_690), ("flatten", 43_690), ("spread", 43_690), ("push", 32_768), ("parse", 32_768)] {
+    // A list by the room it grows to, 16 bytes a place (32 before FEEDBACK109.md, Q-1703):
+    // 65,536 places are the limit, made at their number or grown by twice.
+    for (route, most) in [("range", 65_536), ("flatten", 65_536), ("spread", 65_536), ("push", 65_536), ("parse", 65_536)] {
         assert_eq!(get(port, &format!("/{}?n={}", route, most)), (200, most.to_string()), "{}", route);
         assert_eq!(get(port, &format!("/{}?n={}", route, most + 1)).0, 500, "{}", route);
     }
-    // A map by the room it grows to, 72 bytes an entry (80 before Q-1703): 14,336 entries fill
+    // A map by the room it grows to, 64 bytes an entry (80 before Q-1703): 14,336 entries fill
     // the table of 16,384 places, and the next grows it to 28,672, 2.1 MB.
     for route in ["sets", "counted", "object", "merge", "plusmap", "spreadmap"] {
         assert_eq!(get(port, &format!("/{}?n=14336", route)), (200, "14336".into()), "{}", route);
@@ -743,7 +744,7 @@ fn max_memory_holds_each_value_on_every_instance() {
     for _ in 0..3 {
         assert_eq!(get(port, "/grow?k=22"), (200, "67108864 bytes".into()));
         assert_eq!(get(port, "/grow?k=23").0, 500);
-        assert_eq!(get(port, "/push?n=4000000").0, 500);
+        assert_eq!(get(port, "/push?n=5000000").0, 500);
         assert_eq!(get(port, "/ok"), (200, "ok".into()));
     }
 }
@@ -971,10 +972,10 @@ const PROBES: &[(&str, &str, &str, &str, &str)] = &[
     ("join", "let s = \"x\".repeat(100000)\nlet l = range(0, 30).map((i) => s) + [1]\nprint(len(join(l, \",\")))\n", "1MB", "16MB", "3000031"),
     ("keytext", "let s = \"x\".repeat(100000)\nlet l = range(0, 30).map((i) => s)\nlet m = set({}, l, 1)\nprint(len(keys(m)[0]))\n", "1MB", "16MB", "3000120"),
     ("flatten", "let l = range(0, 300)\nlet ll = range(0, 300).map((i) => l)\nprint(len(flatten(ll)))\n", "1MB", "16MB", "90000"),
-    // A value takes 24 bytes (FEEDBACK109.md, Q-1703): 36,000 places and 14,000 entries, past 1 MB
-    // at 32, are under it now; 48,000 places and 28,000 entries are past it, at the spread and
+    // A value takes 16 bytes (FEEDBACK109.md, Q-1703): 36,000 places and 14,000 entries, past 1 MB
+    // at 32, are under it now; 72,000 places and 28,000 entries are past it, at the spread and
     // the merge.
-    ("spread", "let l = range(0, 4000)\nlet x = [...l, ...l, ...l, ...l, ...l, ...l, ...l, ...l, ...l, ...l, ...l, ...l]\nprint(len(x))\n", "1MB", "16MB", "48000"),
+    ("spread", "let l = range(0, 6000)\nlet x = [...l, ...l, ...l, ...l, ...l, ...l, ...l, ...l, ...l, ...l, ...l, ...l]\nprint(len(x))\n", "1MB", "16MB", "72000"),
     ("merge", "let a = {}\nlet b = {}\nfor i in range(0, 14000) { a = set(a, \"a\" + str(i), 1) }\nfor i in range(0, 14000) { b = set(b, \"b\" + str(i), 1) }\nprint(len(keys(merge(a, b))))\n", "1MB", "16MB", "28000"),
     ("mapplus", "let a = {}\nlet b = {}\nfor i in range(0, 14000) { a = set(a, \"a\" + str(i), 1) }\nfor i in range(0, 14000) { b = set(b, \"b\" + str(i), 1) }\nprint(len(keys(a + b)))\n", "1MB", "16MB", "28000"),
     ("spreadmap", "let a = {}\nlet b = {}\nfor i in range(0, 14000) { a = set(a, \"a\" + str(i), 1) }\nfor i in range(0, 14000) { b = set(b, \"b\" + str(i), 1) }\nprint(len(keys({...a, ...b, ...a})))\n", "1MB", "16MB", "28000"),
@@ -989,13 +990,14 @@ const PROBES: &[(&str, &str, &str, &str, &str)] = &[
     ("counts_int", "let m = {}\nfor i in range(0, 30000) {\n    m = set(m, i, get(m, i, 0) + 1)\n}\nprint(len(keys(m)))\n", "1MB", "16MB", "30000"),
     ("nested", "let m = {}\nfor i in range(0, 30000) {\n    m = set(m, str(i), get(m, str(i), []) | push(i))\n}\nprint(len(keys(m)))\n", "1MB", "16MB", "30000"),
     ("set2", "let g = { a: {} }\nfor i in range(0, 30000) {\n    g = set(g, \"a\", set(g[\"a\"], str(i), i))\n}\nprint(len(keys(g[\"a\"])))\n", "1MB", "16MB", "30000"),
-    ("listlist", "let g = [[]]\nfor i in range(0, 60000) {\n    g = set(g, 0, g[0] | push(i))\n}\nprint(len(g[0]))\n", "1MB", "16MB", "60000"),
+    // 80,000 places, grown past 65,536 of 16 bytes (60,000 of 32 bytes were past it; Q-1703).
+    ("listlist", "let g = [[]]\nfor i in range(0, 80000) {\n    g = set(g, 0, g[0] | push(i))\n}\nprint(len(g[0]))\n", "1MB", "16MB", "80000"),
     ("groupby", "print(len(keys(group_by(range(0, 30000), (i) => i))))\n", "1MB", "16MB", "30000"),
     ("groups", "let s = \"b\".repeat(3000)\nlet p = \"(a)?\".repeat(100)\nprint(len(re.find_all(s, p)))\n", "1MB", "16MB", "3001"),
     ("groups2", "let s = \"b\".repeat(3000)\nlet p = \"(a)?\".repeat(100)\nprint(len(re.replace(s, p, \"\")))\n", "1MB", "16MB", "3000"),
     ("groups3", "let s = \"b\".repeat(3000)\nlet p = \"(a)?\".repeat(100)\nprint(len(re.split(s, p)))\n", "1MB", "16MB", "3002"),
     ("rereplace", "print(len(re.replace(\"a\".repeat(1000), \"a\", \"x\".repeat(2000))))\n", "1MB", "16MB", "2000000"),
-    ("vec", "print(len(vec.zeros(50000)))\n", "1MB", "16MB", "50000"),
+    ("vec", "print(len(vec.zeros(70000)))\n", "1MB", "16MB", "70000"),
     ("guard", "fn big() -> str {\n    return \"x\".repeat(2000000)\n}\nprint(len([1].map((i) => big()) ?? []))\n", "1MB", "16MB", "1"),
     ("guard2", "fn big() -> str {\n    return \"x\".repeat(2000000)\n}\nlet r = parallel([() => big(), () => \"y\"]) ?? \"caught\"\nprint(len(r))\n", "1MB", "16MB", "2"),
     ("guard3", "let src = \"let s = \\\"xxxxxxxxxxxxxxxx\\\"\\nfor i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] {\\n    s = s + s\\n}\\nlen(s)\"\nprint(run_script(src) ?? \"caught\")\n", "64KB", "1MB", "131072"),

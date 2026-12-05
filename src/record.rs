@@ -1103,7 +1103,7 @@ fn same(x: &Value, y: &Value) -> bool {
         (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
         (Value::Dec(a), Value::Dec(b)) => a == b && a.scale() == b.scale(),
         (Value::Int(a), Value::Int(b)) => a == b,
-        (Value::Str(a) | Value::Css(a), Value::Str(b) | Value::Css(b)) => Arc::ptr_eq(a, b),
+        (Value::Str(a) | Value::Css(a), Value::Str(b) | Value::Css(b)) => crate::thin::ThinStr::ptr_eq(a, b),
         (Value::List(a), Value::List(b)) => Arc::ptr_eq(a, b),
         (Value::Map(a), Value::Map(b)) => Arc::ptr_eq(a, b),
         _ => false,

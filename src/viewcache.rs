@@ -149,7 +149,7 @@ fn same(a: &Value, b: &Value) -> bool {
         (Value::Dec(x), Value::Dec(y)) => x.mantissa() == y.mantissa() && x.scale() == y.scale(),
         // Trusted CSS is the same as trusted CSS of its text, not as text: a style writes them
         // apart (FEEDBACK79.md, Q-1250; branch feedback72-81).
-        (Value::Str(x), Value::Str(y)) | (Value::Html(x), Value::Html(y)) | (Value::Css(x), Value::Css(y)) => Arc::ptr_eq(x, y) || x == y,
+        (Value::Str(x), Value::Str(y)) | (Value::Html(x), Value::Html(y)) | (Value::Css(x), Value::Css(y)) => crate::thin::ThinStr::ptr_eq(x, y) || x == y,
         (Value::List(x), Value::List(y)) => Arc::ptr_eq(x, y),
         (Value::Map(x), Value::Map(y)) => Arc::ptr_eq(x, y),
         (Value::Func(x), Value::Func(y)) => Arc::ptr_eq(x, y),

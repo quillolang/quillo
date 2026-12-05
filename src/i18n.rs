@@ -175,7 +175,7 @@ fn translations(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         let mut keys: Vec<&String> = flat.keys().collect();
         keys.sort();
         for k in keys {
-            let texts: Vec<&Arc<str>> = match &flat[k] {
+            let texts: Vec<&ThinStr> = match &flat[k] {
                 Value::Str(t) | Value::Css(t) => vec![t],
                 Value::Map(forms) => forms.values().filter_map(|v| if let Value::Str(t) | Value::Css(t) = v { Some(t) } else { None }).collect(),
                 _ => Vec::new(),
@@ -413,7 +413,7 @@ impl Interp {
 /// without `translations`.
 fn locale(it: &mut Interp, _: Vec<Value>, _: u32) -> R {
     it.note_locale();
-    Ok(it.locale().map_or(Value::Nil, Value::Str))
+    Ok(it.locale().map_or(Value::Nil, |l| Value::str(&*l)))
 }
 
 /// `with_locale("fr", () => ...)`: runs the function in that locale (for an
@@ -461,7 +461,7 @@ fn translate(it: &mut Interp, args: Vec<Value>, line: u32, html: bool) -> R {
     let i18n = it.site.i18n.clone().expect("a locale means translations");
     // `table`: the text is the table's own, which `attr_spans` may keep its reading of.
     let mut table = true;
-    let text: Arc<str> = match i18n.entry(&l, &key) {
+    let text: ThinStr = match i18n.entry(&l, &key) {
         Some(Value::Str(s) | Value::Css(s)) => s.clone(),
         Some(Value::Map(forms)) => {
             // A count read from a form or a query is text, and an amount is a decimal: each is
@@ -480,9 +480,9 @@ fn translate(it: &mut Interp, args: Vec<Value>, line: u32, html: bool) -> R {
                 Some(Value::Str(s) | Value::Css(s)) => s.clone(),
                 Some(v) => {
                     table = false;
-                    Arc::from(v.display().as_ref())
+                    ThinStr::new(&v.display())
                 }
-                None => Arc::from(""),
+                None => ThinStr::from(""),
             }
         }
         // A key missing from every locale shows as itself: in the HTML form (`raw(t(...))`) as
@@ -677,7 +677,7 @@ pub const LT: u8 = 7;
 thread_local! {
     /// `attr_spans` of each text of the translation table, by its address (the text kept, so
     /// that its address is no other's), and how many bytes of text that is: up to `SPANS_BYTES`.
-    static SPANS: std::cell::RefCell<(HashMap<usize, (Arc<str>, Arc<[Span]>)>, usize)> = std::cell::RefCell::new((HashMap::new(), 0));
+    static SPANS: std::cell::RefCell<(HashMap<usize, (ThinStr, Arc<[Span]>)>, usize)> = std::cell::RefCell::new((HashMap::new(), 0));
 }
 
 const SPANS_BYTES: usize = 4 << 20;
@@ -685,7 +685,7 @@ const SPANS_BYTES: usize = 4 << 20;
 /// The attribute values to take care of in `text`, a text of the translation table (see `Span`),
 /// none if none: read once for each text, and only for one with a tag (`<`) and a placeholder
 /// (`{`) in it: a placeholder inside a tag no reading placed needs care too (Q-1176, recheck A1).
-pub fn attr_spans(text: &Arc<str>) -> Option<Arc<[Span]>> {
+pub fn attr_spans(text: &ThinStr) -> Option<Arc<[Span]>> {
     if !text.contains('<') || !text.contains('{') {
         return None;
     }

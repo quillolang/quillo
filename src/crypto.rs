@@ -32,7 +32,7 @@ pub fn install(m: &mut Map) {
     }
 }
 
-fn text(args: &[Value], i: usize, f: &str, line: u32) -> Result<std::sync::Arc<str>, Ctrl> {
+fn text(args: &[Value], i: usize, f: &str, line: u32) -> Result<crate::thin::ThinStr, Ctrl> {
     match args.get(i) {
         Some(Value::Str(s) | Value::Css(s)) => Ok(s.clone()),
         // In `quillo check`'s words, with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).

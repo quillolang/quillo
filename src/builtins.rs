@@ -349,7 +349,7 @@ pub(crate) fn text_said(s: &str) -> String {
     format!("{}…\" ({} characters)", &q[..q.len() - 1], n)
 }
 
-fn s_arg(args: &[Value], i: usize, f: &str, line: u32) -> Result<Arc<str>, Ctrl> {
+fn s_arg(args: &[Value], i: usize, f: &str, line: u32) -> Result<ThinStr, Ctrl> {
     // A builtin's own argument is never trusted CSS here: `Interp::call` made it text.
     want(args, i, f, "a str", line, |v| if let Value::Str(s) = v { Some(s.clone()) } else { None })
 }
@@ -542,9 +542,9 @@ fn print(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 #[inline(always)]
 pub(crate) fn small_int_str(n: i64) -> Option<Value> {
     if (0..=1024).contains(&n) {
-        static SMALL: std::sync::OnceLock<[Arc<str>; 1025]> = std::sync::OnceLock::new();
-        let pool = SMALL.get_or_init(|| std::array::from_fn(|i| Arc::from(i.to_string())));
-        return Some(Value::Str(Arc::clone(&pool[n as usize])));
+        static SMALL: std::sync::OnceLock<[ThinStr; 1025]> = std::sync::OnceLock::new();
+        let pool = SMALL.get_or_init(|| std::array::from_fn(|i| ThinStr::from(i.to_string())));
+        return Some(Value::Str(pool[n as usize].clone()));
     }
     None
 }
@@ -730,7 +730,7 @@ fn trim(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
 
 fn split(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let s = s_arg(&args, 0, "split", line)?;
-    let sep = if args.len() > 1 { s_arg(&args, 1, "split", line)? } else { Arc::from(" ") };
+    let sep = if args.len() > 1 { s_arg(&args, 1, "split", line)? } else { ThinStr::from(" ") };
     // The list of parts asked about first under `--max-memory`: a text of a million letters split
     // by "" is a million items (FEEDBACK71.md, Q-977; branch security). Counted only when the
     // list could be large, and the limit is set.
@@ -748,7 +748,7 @@ fn split(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
 
 fn join(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let l = l_arg(&args, 0, "join", line)?;
-    let sep = if args.len() > 1 { s_arg(&args, 1, "join", line)? } else { Arc::from("") };
+    let sep = if args.len() > 1 { s_arg(&args, 1, "join", line)? } else { ThinStr::from("") };
     // The text it makes is compared with `--max-memory` first, where a list that holds one long
     // text many times joins to a far longer one (FEEDBACK71.md, Q-977; branch security). Texts
     // only: their length summed as they are looked at, and one text made to it with nothing
@@ -3097,7 +3097,7 @@ fn site_headers(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 
 /// `tenant()`: the tenant the code runs for (see `tenant_from`), or null.
 fn tenant(it: &mut Interp, _: Vec<Value>, _: u32) -> R {
-    Ok(it.tenant().map_or(Value::Nil, |t| Value::Str(t)))
+    Ok(it.tenant().map_or(Value::Nil, |t| Value::str(&*t)))
 }
 
 /// `tenant_from("example.com")`, at the top of a program: each request's
@@ -6044,7 +6044,7 @@ fn join_on(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let rows = l_arg(&args, 0, "join_on", line)?;
     let others = l_arg(&args, 1, "join_on", line)?;
     let key = s_arg(&args, 2, "join_on", line)?;
-    let other_key: Arc<str> = match arg(&args, 3) {
+    let other_key: ThinStr = match arg(&args, 3) {
         Value::Nil => key.clone(),
         Value::Str(s) | Value::Css(s) => s,
         other => return fail(line, format!("`join_on`'s fourth argument is the others' key (a str), got {}", other.type_name())),
@@ -6309,7 +6309,7 @@ pub(crate) fn markdown(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
 fn highlight(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let code = s_arg(&args, 0, "highlight", line)?;
     let lang = match args.get(1) {
-        None | Some(Value::Nil) => Arc::from(""),
+        None | Some(Value::Nil) => ThinStr::from(""),
         Some(_) => s_arg(&args, 1, "highlight", line)?,
     };
     // A long text counts against `--max-compute` (FEEDBACK55.md, Q-706; branch feedback55).

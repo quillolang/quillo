@@ -2876,7 +2876,7 @@ impl Interp {
                 Ok(v) => {
                     let html = match &v {
                         Value::Html(h) => h.clone(),
-                        other => Arc::from(other.display()),
+                        other => crate::thin::ThinStr::from(other.display()),
                     };
                     let mut body = Vec::with_capacity(html.len() + 10);
                     body.extend_from_slice(b"{\"ok\":");
@@ -3740,7 +3740,7 @@ pub(crate) struct LoadKept {
     /// Where each is, in order, looked up before any text is.
     at: Vec<usize>,
     /// Held, so that none of `at` is let go and made again as something else.
-    _held: Vec<Arc<str>>,
+    _held: Vec<crate::thin::ThinStr>,
     /// The components rendered at load, for the page's bundle where a page shows one of these and
     /// renders no component itself.
     pub(crate) names: Vec<String>,
@@ -3751,7 +3751,7 @@ impl LoadKept {
     pub(crate) fn of(globals: &crate::value::Env, names: &[String]) -> Option<Arc<LoadKept>> {
         let attr = LOAD_NONCE.get()?.attr();
         let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let mut held: Vec<Arc<str>> = Vec::new();
+        let mut held: Vec<crate::thin::ThinStr> = Vec::new();
         let mut envs: Vec<crate::value::Env> = vec![globals.clone()];
         seen.insert(Arc::as_ptr(globals) as *const u8 as usize);
         let mut vals: Vec<Value> = Vec::new();
@@ -3759,7 +3759,7 @@ impl LoadKept {
             if let Some(v) = vals.pop() {
                 match &v {
                     Value::Html(h) => {
-                        if seen.insert(Arc::as_ptr(h) as *const u8 as usize) && h.contains(attr) {
+                        if seen.insert(crate::thin::ThinStr::as_ptr(h) as usize) && h.contains(attr) {
                             held.push(h.clone());
                         }
                     }
@@ -3799,15 +3799,15 @@ impl LoadKept {
         if held.is_empty() {
             return None;
         }
-        let mut at: Vec<usize> = held.iter().map(|h| Arc::as_ptr(h) as *const u8 as usize).collect();
+        let mut at: Vec<usize> = held.iter().map(|h| crate::thin::ThinStr::as_ptr(h) as usize).collect();
         at.sort_unstable();
         Some(Arc::new(LoadKept { at, _held: held, names: names.to_vec() }))
     }
 
     /// Whether `h` is one of them: the same value, not a copy of its text.
     #[inline]
-    pub(crate) fn holds(&self, h: &Arc<str>) -> bool {
-        self.at.binary_search(&(Arc::as_ptr(h) as *const u8 as usize)).is_ok()
+    pub(crate) fn holds(&self, h: &crate::thin::ThinStr) -> bool {
+        self.at.binary_search(&(crate::thin::ThinStr::as_ptr(h) as usize)).is_ok()
     }
 }
 

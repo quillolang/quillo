@@ -4951,7 +4951,7 @@ fn sql_arg(args: &[Value], name: &str, line: u32) -> Result<String, Ctrl> {
     }
 }
 
-fn sql_arg_arc(args: &[Value], name: &str, line: u32) -> Result<Arc<str>, Ctrl> {
+fn sql_arg_arc(args: &[Value], name: &str, line: u32) -> Result<ThinStr, Ctrl> {
     match args.first() {
         Some(Value::Str(s) | Value::Css(s)) => Ok(s.clone()),
         other => fail(line, format!("`{}` expects SQL text as its first argument, got {}", name, other.map_or("nothing", |v| v.type_name()))),
@@ -5757,9 +5757,9 @@ fn sqlite_exec(c: &Connection, scan: &crate::sql::Scan, sql: &str, params: &[Val
 }
 
 #[inline]
-fn scan_cached(it: &mut Interp, d: crate::sql::Dialect, sql: &Arc<str>) -> Arc<crate::sql::Scan> {
+fn scan_cached(it: &mut Interp, d: crate::sql::Dialect, sql: &ThinStr) -> Arc<crate::sql::Scan> {
     if let Some((ld, ls, sc)) = &it.scan_fast {
-        if *ld == d && (Arc::ptr_eq(sql, ls) || **ls == **sql) {
+        if *ld == d && (ThinStr::ptr_eq(sql, ls) || **ls == **sql) {
             return sc.clone();
         }
     }
@@ -5768,7 +5768,7 @@ fn scan_cached(it: &mut Interp, d: crate::sql::Dialect, sql: &Arc<str>) -> Arc<c
     sc
 }
 
-fn sql_arg_ref<'a>(args: &'a [Value], name: &str, line: u32) -> Result<&'a Arc<str>, Ctrl> {
+fn sql_arg_ref<'a>(args: &'a [Value], name: &str, line: u32) -> Result<&'a ThinStr, Ctrl> {
     match args.first() {
         Some(Value::Str(s) | Value::Css(s)) => Ok(s),
         other => fail(line, format!("`{}` expects SQL text as its first argument, got {}", name, other.map_or("nothing", |v| v.type_name()))),
@@ -5861,7 +5861,7 @@ fn exec_inner(
     on: Option<usize>,
     b: Arc<Backend>,
     scan: &crate::sql::Scan,
-    sql: &Arc<str>,
+    sql: &ThinStr,
     borrowed: &[Value],
     owned: Option<Vec<Value>>,
     line: u32,

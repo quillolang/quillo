@@ -183,7 +183,7 @@ struct Shape {
 struct Code {
     entry: Entry,
     /// The quoted texts in the loop (`"a"`), which its code points into.
-    _lits: Vec<Arc<str>>,
+    _lits: Vec<crate::thin::ThinStr>,
     /// Whether the code reads how many characters each of the run's texts has: one only
     /// added to is not counted (FEEDBACK55.md, string speed; branch feedback55).
     counted: Vec<bool>,
@@ -914,7 +914,7 @@ unsafe extern "C" fn text_add<const ASK: bool>(text: *mut Text, src: *const Text
     // changed while it is read.
     let held = (!src.is_null()).then(|| match unsafe { &(*src).value } {
         Value::Str(s) => s.clone(),
-        _ => Arc::from(""),
+        _ => crate::thin::ThinStr::from(""),
     });
     let t = unsafe { &mut *text };
     let mut buf = [0u8; 4];
@@ -949,7 +949,7 @@ unsafe extern "C" fn text_add<const ASK: bool>(text: *mut Text, src: *const Text
             let mut both = String::with_capacity(s.len() + add.len());
             both.push_str(s);
             both.push_str(add);
-            *s = Arc::from(both);
+            *s = crate::thin::ThinStr::from(both);
         }
         // Where each character starts, kept as `text_added` in src/interp.rs keeps it: once
         // one is not a byte, from then on.
@@ -1148,7 +1148,7 @@ struct Gen<'f> {
     /// Whether it reads how many characters each has.
     text_counted: Vec<bool>,
     /// The quoted texts in the loop (`"a"`) that its code points into.
-    lits: Vec<Arc<str>>,
+    lits: Vec<crate::thin::ThinStr>,
     sc: Vec<Vec<(Sym, Var)>>,
     /// Each list's kind, by its place.
     items: Vec<Option<Item>>,
@@ -1461,7 +1461,7 @@ impl Gen<'_> {
     }
 
     /// A quoted text, held with the code: where its bytes are, and how many.
-    fn lit(&mut self, s: &Arc<str>) -> (V, V) {
+    fn lit(&mut self, s: &crate::thin::ThinStr) -> (V, V) {
         self.lits.push(s.clone());
         let p = self.b.ins().iconst(self.ptr, s.as_ptr() as i64);
         let n = self.b.ins().iconst(types::I64, s.len() as i64);

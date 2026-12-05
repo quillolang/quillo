@@ -527,7 +527,7 @@ pub struct Interp {
     /// Bumped whenever `db` changes, so `backend(it)` avoids locking `db` on every SQL call.
     pub(crate) db_gen: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) db_fast: (u64, Option<Arc<crate::db::Backend>>),
-    pub(crate) scan_fast: Option<(crate::sql::Dialect, Arc<str>, Arc<crate::sql::Scan>)>,
+    pub(crate) scan_fast: Option<(crate::sql::Dialect, ThinStr, Arc<crate::sql::Scan>)>,
     db_default_ptr: usize,
     /// Databases besides `db` (`db.connect`): each with its label for live
     /// updates, shared by the program's forks.
@@ -1026,7 +1026,7 @@ const TEXT_SMALL: usize = 64;
 
 /// What is known of a text read by index.
 struct TextIndex {
-    text: Arc<str>,
+    text: ThinStr,
     chars: usize,
     /// Where each character starts, unless each is a byte.
     offsets: Option<Vec<u32>>,
@@ -2569,7 +2569,7 @@ fn island_value(j: &serde_json::Value, own: bool) -> Value {
                 // Trusted CSS's mark, read back from a store, a service or a page: its text,
                 // plain; from the server's own cache, trusted CSS (FEEDBACK79.md, Q-1250; branch
                 // feedback72-81).
-                ("$css", J::String(s)) if own => Value::Css(Arc::from(s.as_str())),
+                ("$css", J::String(s)) if own => Value::Css(ThinStr::from(s.as_str())),
                 ("$css", J::String(s)) => Value::str(s),
                 ("$quillo_err", x) => Value::err(next(x)),
                 // A map of one key that starts with `$` (see `island_json`).
@@ -6483,7 +6483,7 @@ impl Interp {
     /// `s[n]`: a character, from the end when negative. A long text is indexed once
     /// and kept, so a loop over it is not quadratic (FEEDBACK29.md, Q-355; branch
     /// feedback29-fixes).
-    fn char_at(&mut self, s: &Arc<str>, n: i64) -> Value {
+    fn char_at(&mut self, s: &ThinStr, n: i64) -> Value {
         let (chars, offsets) = self.text_index(s);
         let n = if n < 0 { chars as i64 + n } else { n };
         if n < 0 || n >= chars as i64 {
@@ -6500,9 +6500,9 @@ impl Interp {
     }
 
     /// How many characters `s` has, and where each is unless each is a byte.
-    fn text_index(&mut self, s: &Arc<str>) -> (usize, Option<&[u32]>) {
+    fn text_index(&mut self, s: &ThinStr) -> (usize, Option<&[u32]>) {
         const SMALL: usize = TEXT_SMALL;
-        let kept = matches!(&self.text, Some(t) if Arc::ptr_eq(&t.text, s));
+        let kept = matches!(&self.text, Some(t) if ThinStr::ptr_eq(&t.text, s));
         if !kept {
             let plain = s.is_ascii();
             if s.len() < SMALL {
@@ -6521,7 +6521,7 @@ impl Interp {
     }
 
     /// `len(s)`, with what `s[i]` keeps: `while i < len(s)` asks each round.
-    pub(crate) fn text_len(&mut self, s: &Arc<str>) -> usize {
+    pub(crate) fn text_len(&mut self, s: &ThinStr) -> usize {
         self.text_index(s).0
     }
 
@@ -6529,8 +6529,8 @@ impl Interp {
     /// (src/jitloop.rs): what was kept of it is taken, as holding it would make the loop's
     /// first `+=` a copy; worked out when nothing was and `want` says to (FEEDBACK55.md,
     /// string speed; branch feedback55).
-    pub(crate) fn text_index_take(&mut self, s: &Arc<str>, want: bool) -> Option<(usize, Option<Vec<u32>>)> {
-        if let Some(t) = self.text.take_if(|t| Arc::ptr_eq(&t.text, s)) {
+    pub(crate) fn text_index_take(&mut self, s: &ThinStr, want: bool) -> Option<(usize, Option<Vec<u32>>)> {
+        if let Some(t) = self.text.take_if(|t| ThinStr::ptr_eq(&t.text, s)) {
             return Some((t.chars, t.offsets));
         }
         if !want {
@@ -6545,7 +6545,7 @@ impl Interp {
 
     /// What `text_index_take` took, back after the loop, so the interpreter reading on does not
     /// work it out again.
-    pub(crate) fn text_index_back(&mut self, s: Arc<str>, chars: usize, offsets: Option<Vec<u32>>) {
+    pub(crate) fn text_index_back(&mut self, s: ThinStr, chars: usize, offsets: Option<Vec<u32>>) {
         if s.len() >= TEXT_SMALL {
             self.text = Some(TextIndex { text: s, chars, offsets });
         }
@@ -6671,9 +6671,9 @@ impl Interp {
         let mut index = None;
         let added = crate::value::with_slot(env, name, |slot| {
             let Value::Str(s) = slot else { return false };
-            let mut own = kept.take_if(|k| Arc::ptr_eq(&k.text, s));
+            let mut own = kept.take_if(|k| ThinStr::ptr_eq(&k.text, s));
             if let Some(k) = &mut own {
-                k.text = Arc::from("");
+                k.text = ThinStr::from("");
             }
             if !crate::value::append_text(s, t) {
                 return false;
@@ -8871,7 +8871,7 @@ impl Interp {
         let nonce = &mut self.island_nonce;
         let names = &mut self.island_names;
         let rendered = &mut self.rendered_island;
-        let mut rewrite_html = |h: &Arc<str>| {
+        let mut rewrite_html = |h: &ThinStr| {
             *rendered = true;
             for n in &kept.names {
                 if !names.contains(n) {
@@ -8880,7 +8880,7 @@ impl Interp {
             }
             let mut out = Held::with_capacity(h.len());
             crate::server::push_kept(h, *nonce.get_or_insert_with(crate::server::island_nonce), &mut out);
-            out.into_text().ok().map(|t| Value::Html(Arc::from(t)))
+            out.into_text().ok().map(|t| Value::Html(ThinStr::from(t)))
         };
         let mut mine = |v: &mut Value| match v {
             Value::Html(h) if kept.holds(h) => {
@@ -10938,7 +10938,7 @@ impl Interp {
             let same = |p: &Value| match (p, &*v) {
                 (Value::List(a), Value::List(b)) => Arc::ptr_eq(a, b) && !a.is_empty(),
                 (Value::Map(a), Value::Map(b)) => Arc::ptr_eq(a, b) && !a.is_empty(),
-                (Value::Str(a), Value::Str(b)) => Arc::ptr_eq(a, b) && a.len() > 64,
+                (Value::Str(a), Value::Str(b)) => crate::thin::ThinStr::ptr_eq(a, b) && a.len() > 64,
                 _ => false,
             };
             if let Some((name, _)) = props.iter().find(|(_, p)| same(p)) {
@@ -11196,7 +11196,7 @@ fn changed_fields(old: &Value, new: &Value) -> Vec<String> {
         match (a, b) {
             (Value::Map(x), Value::Map(y)) => Arc::ptr_eq(x, y) || (x.len() <= 32 && crate::value::equal(a, b)),
             (Value::List(x), Value::List(y)) => Arc::ptr_eq(x, y) || (x.len() <= 32 && crate::value::equal(a, b)),
-            (Value::Str(x), Value::Str(y)) => Arc::ptr_eq(x, y) || x == y,
+            (Value::Str(x), Value::Str(y)) => crate::thin::ThinStr::ptr_eq(x, y) || x == y,
             (Value::Func(x), Value::Func(y)) => Arc::ptr_eq(x, y),
             // Trusted CSS and text are written apart in a style, however equal (FEEDBACK79.md,
             // Q-1250; branch feedback72-81).

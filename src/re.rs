@@ -2272,7 +2272,7 @@ fn matches(r: &Regex, s: &str, most: usize) -> Result<Vec<Found>, Stop> {
             1
         } else {
             look(&mut out, s, pos, most, each, &mut may_read, &mut timed)?;
-            (out.len() + 64).min(most)
+            (out.len() + 64).min(most).min(out.capacity())
         };
         while pos <= s.len() && out.len() < until {
             let Some((start, end)) = r.captures_read_at(&mut locs, s, pos).map(|m| (m.start(), m.end())) else { break 'all };
@@ -2281,7 +2281,7 @@ fn matches(r: &Regex, s: &str, most: usize) -> Result<Vec<Found>, Stop> {
             pos = if end > start { end } else { end + s[end..].chars().next().map_or(1, char::len_utf8) };
         }
     }
-    Ok(out)
+    matches_kept(out, each)
 }
 
 /// `matches` for a pattern with no group, each match's start and end alone (`Span`), each search
@@ -2300,7 +2300,7 @@ fn spans(r: &Regex, s: &str, most: usize) -> Result<Vec<Span>, Stop> {
             1
         } else {
             look(&mut out, s, pos, most, Span::each(0), &mut may_read, &mut timed)?;
-            (out.len() + 64).min(most)
+            (out.len() + 64).min(most).min(out.capacity())
         };
         while pos <= s.len() && out.len() < until {
             let Some((start, end)) = r.find_at(s, pos).map(|m| (m.start(), m.end())) else { break 'all };
@@ -2308,7 +2308,7 @@ fn spans(r: &Regex, s: &str, most: usize) -> Result<Vec<Span>, Stop> {
             pos = if end > start { end } else { end + s[end..].chars().next().map_or(1, char::len_utf8) };
         }
     }
-    Ok(out)
+    matches_kept(out, Span::each(0))
 }
 
 /// `matches`, each search made by the guard (FEEDBACK75.md, Q-1075; branch feedback75), its caches
@@ -2327,7 +2327,7 @@ fn guarded_matches<K: Keeps>(s: &str, most: usize, g: &Guard, caps_ps: u64) -> R
             1
         } else {
             look(&mut out, s, pos, most, each, &mut may_read, &mut timed)?;
-            (out.len() + 64).min(most)
+            (out.len() + 64).min(most).min(out.capacity())
         };
         while pos <= s.len() && out.len() < until {
             let found = guarding.find(s, pos, false).map_err(|h| match h {
@@ -2340,7 +2340,7 @@ fn guarded_matches<K: Keeps>(s: &str, most: usize, g: &Guard, caps_ps: u64) -> R
             pos = if end > start { end } else { end + s[end..].chars().next().map_or(1, char::len_utf8) };
         }
     }
-    Ok(out)
+    matches_kept(out, each)
 }
 
 /// What a windowed search reads at once past where it starts (`windowed_matches`).
@@ -2394,7 +2394,7 @@ fn windowed_matches<K: Keeps>(r: &Regex, longest: usize, s: &str, most: usize) -
             // there (found running the tests).
             may_read = 0;
             look(&mut out, s, pos, most, K::each(0), &mut may_read, &mut timed)?;
-            (out.len() + 64).min(most)
+            (out.len() + 64).min(most).min(out.capacity())
         };
         while pos <= s.len() && out.len() < until {
             let end = window_end(s, pos, longest);
@@ -2415,7 +2415,7 @@ fn windowed_matches<K: Keeps>(r: &Regex, longest: usize, s: &str, most: usize) -
             }
         }
     }
-    Ok(out)
+    matches_kept(out, K::each(0))
 }
 
 /// `re.test` in windows (see `windowed_matches`): a match anywhere in a window is one in the text.
@@ -2458,9 +2458,37 @@ fn look<T>(out: &mut Vec<T>, s: &str, pos: usize, most: usize, each: usize, may_
     }
     if out.capacity() - out.len() < 64 {
         let want = (out.capacity() * 2).max(64).min(most.max(1));
-        crate::httpd::making(want.saturating_mul(each)).map_err(Stop::Memory)?;
+        if let Err(stop) = crate::httpd::making(want.saturating_mul(each)) {
+            return room_left(out, most, each, stop);
+        }
         out.reserve_exact(want.saturating_sub(out.len()));
     }
+    Ok(())
+}
+
+/// The matches found, unless they are past `--max-memory`: one more than its room is kept
+/// (`room_left`), so that the search can say whether there is one (FEEDBACK109.md, Q-1703).
+#[inline(always)]
+fn matches_kept<T>(out: Vec<T>, each: usize) -> Result<Vec<T>, Stop> {
+    crate::httpd::making(out.len().saturating_mul(each)).map_err(Stop::Memory)?;
+    Ok(out)
+}
+
+/// Twice the matches kept is past `--max-memory`: room for as many as it allows and one more,
+/// once, and the caller's next batch no longer than that room (`(out.len() + 64).min(out.capacity())`), so that
+/// the matches are refused where they pass the limit, not 64 before it: with a value and a match's
+/// span both 16 bytes, `re.find_all` was refused at 65,473 matches where its list of 65,536 fits
+/// (FEEDBACK109.md, Q-1703; branch feedback107-109).
+#[cold]
+#[inline(never)]
+fn room_left<T>(out: &mut Vec<T>, most: usize, each: usize, stop: crate::httpd::OverMemory) -> Result<(), Stop> {
+    // One past the room, to find whether there is one more match: kept, it is refused
+    // (`matches_kept`).
+    let room = (crate::httpd::most_bytes() / each.max(1)).saturating_add(1).min(most.max(1));
+    if room <= out.len() {
+        return Err(Stop::Memory(stop));
+    }
+    out.reserve_exact(room - out.len());
     Ok(())
 }
 
@@ -2595,7 +2623,7 @@ fn match_value<K: Keeps>(names: Names, s: &str, m: &K, chars: &mut (usize, usize
     Value::map(v)
 }
 
-fn text_arg(args: &[Value], f: &str, line: u32) -> Result<std::sync::Arc<str>, Ctrl> {
+fn text_arg(args: &[Value], f: &str, line: u32) -> Result<crate::thin::ThinStr, Ctrl> {
     match args.first() {
         Some(Value::Str(s) | Value::Css(s)) => Ok(s.clone()),
         // In `quillo check`'s words, with the value (FEEDBACK108.md, Q-1653; branch feedback107-109).
