@@ -844,13 +844,15 @@ component App() {
         <button id="single" @click={() => { s = str(json.parse(single)) }}>single</button>
         <button id="stray" @click={() => { s = str(json.parse(stray)) }}>stray</button>
         <button id="http" @click={() => { let _r = http.get("/nothing", { timeout: 5 }) }}>http</button>
+        <button id="zero" @click={() => { s = str(dec(big) / dec("0")) }}>zero</button>
+        <button id="fits" @click={() => { s = str(ids(json.parse("[1, 2]"))) }}>fits</button>
     </div>
 }
 route GET / = <html><body><App/></body></html>
 "#;
         let d = Dir::new("words", &[("main.qwe", main)]);
         let s = Served::new(&d, &["--watch"]);
-        let Some(r) = clicked(&s, &["#dec", "#miss", "#ret", "#swap", "#drop", "#single", "#stray", "#http"], &[]) else { return };
+        let Some(r) = clicked(&s, &["#dec", "#miss", "#ret", "#swap", "#drop", "#single", "#stray", "#http", "#zero", "#fits"], &[]) else { return };
         let said = lines(&r, "said").join("\n");
         let shown: Vec<String> = r["shown"].as_array().unwrap().iter().map(|v| v.as_str().unwrap_or("").to_string()).collect();
         let all = format!("{said}\n{}", shown.join("\n"));
@@ -862,9 +864,12 @@ route GET / = <html><body><App/></body></html>
             "has no method `lenn` (did you mean `len`?)",
             "text is written in double quotes, not single",
             "`@` is not a value",
+            "division by zero",
         ] {
             assert!(all.contains(want), "{want}\n--- said and shown ---\n{all}");
         }
+        // A result of its shape is given back as it is.
+        assert_eq!(shown.last().map(String::as_str), Some("[1, 2]"), "{all}");
         let warned = lines(&r, "warned").join("\n");
         assert!(warned.contains("`http.get`'s second argument is the headers, and `timeout` is an option: http.get(url, null, { timeout: … })"), "{warned}");
     }

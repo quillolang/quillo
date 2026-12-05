@@ -11941,7 +11941,7 @@ const shapeParts = (what) => {
     else if (c === '"') quoted = !quoted;
     else if (!quoted && r.startsWith(", got ", i)) return [r.slice(0, i), r.slice(i + 6)];
   }
-  return null;
+  // No ", got " outside quotes: none `ownWhyHere` writes; `shapeSaid` takes the undefined as null.
 };
 const shapeSaid = (w, p) => {
   const path = p === null ? w.path || "this" : w.path === "" || w.path[0] === "[" ? p + w.path : p + "." + w.path;
