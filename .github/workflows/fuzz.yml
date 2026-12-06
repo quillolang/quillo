@@ -33,6 +33,14 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
+      # cargo-fuzz builds for the target it was built for unless told: install-action falls back
+      # to cargo-binstall's static musl build, so every job built for x86_64-unknown-linux-musl,
+      # where sanitizers cannot go and whose std is not installed, and failed before fuzzing
+      # anything (every night from 2026-11-28 to 2026-12-06). The runner's own target, given to
+      # each cargo fuzz command.
+      - name: The runner's target
+        run: |
+          echo "FUZZ_TRIPLE=$(rustc -vV | sed -n 's/^host: //p')" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
@@ -50,19 +58,19 @@ jobs:
           if [ -z "$(ls -A fuzz/corpus/${{ matrix.target }} 2>/dev/null)" ]; then sh fuzz/seed.sh; fi
           echo "$(find fuzz/corpus/${{ matrix.target }} -type f | wc -l) inputs"
       - name: Build
-        run: cargo fuzz build ${{ matrix.target }}
+        run: cargo fuzz build --target "$FUZZ_TRIPLE" ${{ matrix.target }}
       # -timeout: one input running 30 s is a hang. -rss_limit_mb: 2 GB is a leak, on a runner
       # of 16 GB. QUILLO_FUZZ_STATS: `run` says how many programs it compared.
       - name: Fuzz for ${{ env.SECONDS_EACH }} s
         env:
           QUILLO_FUZZ_STATS: "1"
         run: >-
-          cargo fuzz run ${{ matrix.target }} --
+          cargo fuzz run --target "$FUZZ_TRIPLE" ${{ matrix.target }} --
           -max_total_time=${{ env.SECONDS_EACH }} -timeout=30 -rss_limit_mb=2048
           -print_final_stats=1
       - name: The corpus, smaller, for the next run
         if: always()
-        run: cargo fuzz cmin ${{ matrix.target }} -- -rss_limit_mb=2048 -timeout=30 || true
+        run: cargo fuzz cmin --target "$FUZZ_TRIPLE" ${{ matrix.target }} -- -rss_limit_mb=2048 -timeout=30 || true
       - name: Keep the corpus
         if: always()
         uses: actions/cache/save@v4
