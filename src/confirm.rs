@@ -4107,13 +4107,71 @@ fn real_item(h: &Hold, base: &Path, c: &str) -> Option<PathBuf> {
     r
 }
 
+/// Whether the confirmed item `c`, which has `{tenant}` in it as `quillo confirm` lists a
+/// tenant's database (`db.open("data/{tenant}.db")`), covers the path `p` (really `real`): one
+/// tenant's name, a plain name of one part, put in each `{tenant}` gives `p` as it is listed, or a
+/// folder of it where `c` is one, and that path really is `real`, links followed. Before, the
+/// item was compared as written, so `quillo confirm` wrote `data/{tenant}.db` and the held run
+/// refused `data/acme.db`, every tenant's database (found in the L2d work of FEEDBACK109; branch
+/// confirm-tenant). Not cached as `real_item` is: a key for each tenant would grow with them.
+fn tenant_covers(base: &Path, c: &str, p: &str, real: &Path) -> bool {
+    let rel = Path::new(p).strip_prefix(base).map_or_else(|_| p.to_string(), slashed);
+    let lp = listed(&rel);
+    let Some(at) = c.find("{tenant}") else { return false };
+    if !lp.starts_with(&c[..at]) {
+        return false;
+    }
+    let rest = &lp[at..];
+    let folder = c.ends_with('/');
+    // The name ends somewhere before the next `/`: each end tried, the whole path compared.
+    for end in rest.char_indices().skip(1).map(|(e, _)| e).chain(std::iter::once(rest.len())) {
+        let name = &rest[..end];
+        if name.contains(['/', '\\']) {
+            break;
+        }
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let filled = c.replace("{tenant}", name);
+        if !(filled == lp || (folder && lp.starts_with(&filled))) {
+            continue;
+        }
+        if real_under(base, &filled).is_some_and(|cr| *real == cr || (folder && real.starts_with(&cr))) && !link_from(base, &filled, at) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a part of `filled` (under `base`), from the one the tenant's name is in (at byte `at`)
+/// on, is a link. The folder before it was confirmed where it really is; the names after it are
+/// chosen as the program runs, so a link there (`data/wide.db` leading to `../wide.db`) was put
+/// there by no one who confirmed it, and was let through as the item, followed the same way, led
+/// where the link does (found by the test of tenant_covers; branch confirm-tenant).
+fn link_from(base: &Path, filled: &str, at: usize) -> bool {
+    let start = filled[..at].rfind('/').map_or(0, |i| i + 1);
+    let mut p = base.join(&filled[..start]);
+    for part in Path::new(&filled[start..]).components() {
+        p.push(part);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn path_in(h: &Hold, i: u32, cur_file: Option<&str>, base: &Path, p: &str, write: bool) -> Result<(), String> {
     let b = &h.blocks[i as usize];
     // A path through a link that leads nowhere is covered by nothing (`real_under`).
     let real = real_under(base, p);
     let covers = |items: &Items| {
         let Some(real) = &real else { return false };
-        items.keys().any(|c| real_item(h, base, c).is_some_and(|cr| *real == cr || (c.ends_with('/') && real.starts_with(&cr))))
+        items.keys().any(|c| {
+            if c.contains("{tenant}") {
+                return tenant_covers(base, c, p, real);
+            }
+            real_item(h, base, c).is_some_and(|cr| *real == cr || (c.ends_with('/') && real.starts_with(&cr)))
+        })
     };
     if covers(&b.writes) || (!write && covers(&b.files)) {
         return Ok(());

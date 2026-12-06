@@ -2470,6 +2470,52 @@ fn a_tenant_not_confirmed_makes_no_folder() {
     assert!(!d.join("tenants/acme").exists());
 }
 
+/// What `quillo confirm` lists for a tenant's database, `writes = ["data/{tenant}.db"]`, lets
+/// the held run make and open each tenant's (`data/acme.db`), in a folder of its own and with
+/// `{tenant}` twice too; a path no confirmed item gives is still refused and nothing made, and
+/// so is a tenant's file that is a link out of the folder. Before, the item was compared as
+/// written and every tenant's database was refused (src/confirm.rs tenant_covers; found in the
+/// L2d work of FEEDBACK109; branch confirm-tenant).
+#[cfg(unix)]
+#[test]
+fn what_confirm_lists_for_a_tenants_database_lets_it_be_made() {
+    let d = dir("c-tenant-listed");
+    write(
+        &d,
+        "main.qwe",
+        "db.open(\"data/{tenant}.db\")\nlet own = db.connect(\"tenants/{tenant}/app.db\")?\nlet two = db.connect(\"twice/{tenant}/{tenant}.db\")?\nprint(\"flat: \" + str(new_tenant(\"acme\", () => db.exec(\"create table t (x int)\"))))\nprint(\"folder: \" + str(with_tenant(\"acme\", () => own.exec(\"create table t (x int)\"))))\nprint(\"twice: \" + str(with_tenant(\"acme\", () => two.exec(\"create table t (x int)\"))))\nprint(\"link: \" + str(with_tenant(\"evil\", () => db.exec(\"create table t (x int)\"))))\nprint(\"real link: \" + str(with_tenant(\"wide\", () => db.exec(\"create table t (x int)\"))))\n",
+    );
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::os::unix::fs::symlink("../outside.db", d.join("data/evil.db")).unwrap();
+    write(&d, "wide.db", "");
+    std::os::unix::fs::symlink("../wide.db", d.join("data/wide.db")).unwrap();
+    let (code, out) = quillo(&d, &["confirm", "--yes"]);
+    assert_eq!(code, Some(0), "{}", out);
+    let confirmed = read(&d.join("quillo.confirmed"));
+    assert!(
+        confirmed.contains("writes = [\"data/{tenant}.db\", \"tenants/{tenant}/app.db\", \"twice/{tenant}/{tenant}.db\"]"),
+        "{}",
+        confirmed
+    );
+    let (code, out) = quillo(&d, &["run", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", out);
+    assert!(out.contains("flat: { changes: 0, last_id: null }"), "{}", out);
+    assert!(out.contains("folder: { changes: 0, last_id: null }"), "{}", out);
+    assert!(out.contains("twice: { changes: 0, last_id: null }"), "{}", out);
+    assert!(out.contains("link: err(\"db: tenant evil: data/evil.db is not confirmed for main.qwe (quillo confirm)\")"), "{}", out);
+    for f in ["data/acme.db", "tenants/acme/app.db", "twice/acme/acme.db"] {
+        assert!(d.join(f).is_file(), "{} not made: {}", f, out);
+    }
+    assert!(out.contains("real link: err(\"db: tenant wide: wide.db is not confirmed for main.qwe (quillo confirm)\")"), "{}", out);
+    assert!(!d.join("outside.db").exists());
+    assert_eq!(read(&d.join("wide.db")), "");
+    // A path no confirmed item gives: refused, nothing made.
+    write(&d, "main.qwe", "db.open(\"other/{tenant}.db\")\nprint(str(new_tenant(\"acme\", () => 1)))\n");
+    let (_, out) = quillo(&d, &["run", "main.qwe"]);
+    assert!(out.contains("`new_tenant`: other/acme.db is not confirmed for main.qwe (quillo confirm)"), "{}", out);
+    assert!(!d.join("other").exists());
+}
+
 // R3-4: an RTP port others reach is held as a UDP one is.
 #[test]
 fn an_rtp_port_others_reach_is_held() {

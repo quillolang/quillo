@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A tenant's database under a `quillo.confirmed`: `quillo confirm` lists `db.open("data/{tenant}.db")` as `writes = ["data/{tenant}.db"]`, and the held run then refused every tenant's file (`data/acme.db is not confirmed`). Now an item with `{tenant}` covers the path that one tenant's name gives. The folder before the name is judged where it really is, and a link from the name on is refused (`data/wide.db` leading to `../wide.db`).
+- `range(a, b, step)` past the integer limit no longer stops a debug build (release builds gave the right items).
+- A value nested 20,000 levels deep no longer runs the stack out while the browser code is built.
+
 ## 0.8.24 (2026-12-05)
 
 `quillo test`, the client cache and `quillo build --binary` hardened (`FEEDBACK107`, `Q-1576`–`Q-1598`); error messages that name the value, the place and the fix, in `quillo check`, at run time, on the server, on the command line and in the browser (`FEEDBACK108`, `Q-1600`–`Q-1696`); and memory: 16-byte values, small maps, spare stacks and freed heap given back (`FEEDBACK109`, `Q-1700`–`Q-1710`).
