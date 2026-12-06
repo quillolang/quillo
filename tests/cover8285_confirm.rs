@@ -2743,12 +2743,10 @@ fn fix_on_a_closed_pipe() {
     write(&d, "a.qwe", "fn x() {\n  return 1\n}\nuse b.qwe\n");
     write(&d, "b.qwe", "fn y() {\n  return 2\n}\n");
     // The pipe's other end closed before quillo writes to it.
-    let mut fds = [0; 2];
-    // SAFETY: pipe fills in two descriptors, each owned once below.
-    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    use std::os::fd::FromRawFd;
-    // SAFETY: the descriptors were just made, and are this test's.
-    let (r, w) = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
+    // std's pipe is made close-on-exec in one step: `libc::pipe`'s ends were not, and a child
+    // another test started at that moment kept the read end open, so the write went through and
+    // quillo fix ended 0, not 141 (CI's Linux runner on b56eba9; the code is the same).
+    let (r, w) = std::io::pipe().unwrap();
     drop(r);
     let err = d.join("err.log");
     let child = Command::new(env!("CARGO_BIN_EXE_quillo"))

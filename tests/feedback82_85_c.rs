@@ -2514,6 +2514,16 @@ fn what_confirm_lists_for_a_tenants_database_lets_it_be_made() {
     let (_, out) = quillo(&d, &["run", "main.qwe"]);
     assert!(out.contains("`new_tenant`: other/acme.db is not confirmed for main.qwe (quillo confirm)"), "{}", out);
     assert!(!d.join("other").exists());
+    // A folder more than the item has after the name: refused, nothing made.
+    write(&d, "main.qwe", "db.open(\"data/{tenant}/x.db\")\nprint(str(new_tenant(\"deep\", () => 1)))\n");
+    let (_, out) = quillo(&d, &["run", "main.qwe"]);
+    assert!(out.contains("`new_tenant`: data/deep/x.db is not confirmed for main.qwe (quillo confirm)"), "{}", out);
+    assert!(!d.join("data/deep").exists());
+    // An empty name covers nothing: `data/{tenant}`, written by hand, is not `data/` itself.
+    write(&d, "quillo.confirmed", "[\"main.qwe\"]\nwrites = [\"data/{tenant}\"]\n");
+    write(&d, "main.qwe", "print(str(write_file(\"data/\", \"x\")))\n");
+    let (_, out) = quillo(&d, &["run", "main.qwe"]);
+    assert!(out.contains("data is not confirmed for main.qwe (quillo confirm)"), "{}", out);
 }
 
 // R3-4: an RTP port others reach is held as a UDP one is.

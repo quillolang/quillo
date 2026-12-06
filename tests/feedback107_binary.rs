@@ -44,11 +44,19 @@ fn bin_path() -> PathBuf {
 
 /// Runs `cmd` to its end, killed after two minutes.
 fn run(cmd: &mut Command) -> Output {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // A binary a test just wrote can be held open for a moment by another test's fork, and Linux
+    // then will not run it (ETXTBSY, 26): tried again, as cover_feedback27_35 does. CI's Linux
+    // runner failed q1582_working_database_is_not_packed so on b56eba9; the binary is the same.
+    let mut child = (0..100)
+        .find_map(|_| match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            }
+            r => Some(r),
+        })
+        .expect("start: the binary stayed busy")
         .expect("start");
     let mut so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();

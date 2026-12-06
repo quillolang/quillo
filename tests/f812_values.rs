@@ -552,3 +552,32 @@ route GET /ping = "pong"
     assert!(srv_log.contains("computed for longer than"), "expected compute limit error in log:\n{}", srv_log);
     assert_eq!(support::send(port, "GET", "/ping", &[], "").body, "pong");
 }
+
+/// What `quillo build` prints and whether its browser code switches decimals on (`useDec();`),
+/// for `src` as main.qwe: built in the program's folder, under a deadline.
+fn built_with_dec(name: &str, src: &str) -> (String, bool) {
+    let d = dir(name, src);
+    let o = Command::new("timeout")
+        .args(["120", env!("CARGO_BIN_EXE_quillo"), "build", "main.qwe"])
+        .current_dir(&d)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    let js = std::fs::read_to_string(d.join(".quillo/client/quillo.js")).unwrap_or_default();
+    (out, js.contains("useDec();"))
+}
+
+/// A decimal that only a global holds, read from a `decimal_text` column with no decimal written
+/// in the program, still switches decimals on in the browser code; a plain number does not.
+/// val_has_dec walks the value with a list since feeeee0, and its decimal case had no test
+/// (src/client.rs val_has_dec, needs_dec_money; found by the 0.8.25 coverage run; branch main).
+#[test]
+fn a_decimal_only_a_global_holds_switches_decimals_on_in_the_browser() {
+    let page = "\ncomponent Price() {\n  state n = 0\n  return <button onclick={() => n = n + 1}>{str(n)}</button>\n}\n\nroute GET / = <html><body><Price/></body></html>\n";
+    let held = format!("db.exec(\"create table if not exists t (p decimal_text)\")\ndb.exec(\"delete from t\")\ndb.exec(\"insert into t values ('1.50')\")\nlet price = [{{ at: db.query(\"select p from t\")[0].p }}]\n{}", page);
+    let (out, dec) = built_with_dec("dec-held", &held);
+    assert!(dec, "{}", out);
+    let (out, dec) = built_with_dec("dec-none", &format!("let price = [{{ at: 3 }}]\n{}", page));
+    assert!(out.contains("whole bundle"), "{}", out);
+    assert!(!dec, "{}", out);
+}
