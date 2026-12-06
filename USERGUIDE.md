@@ -170,7 +170,7 @@ Their options, given after the command as `quillo run`'s are:
 | `quillo app --open PATH` | the page the window opens on (`/` by default); `app` takes `run`'s options but `--host`, `--register`, `--service`, `--port` and `--listen`: its window asks the program directly, with no socket (see [Desktop apps](#desktop-apps)); nor `--drain`: it stops with its window. It runs under the whole policy, `--policy` too, as `run` does, and a phone app under its `quillo.policy` *(since 0.8.11: neither read one, and `--policy` was taken and ignored)* |
 | `quillo serve <folder>` | `run`'s options, such as `--port` (see [Static files](#static-files)) |
 | `quillo fcgi <file.qwe>` | `run`'s options but `--split`, `--instances`, `--register` and `--join`; `--listen unix:PATH` or `--port` when no FastCGI manager hands it a socket (see [Quillo on a shared server](#quillo-on-a-shared-server-cpanel)) |
-| `quillo install --example`, `--update`, `--list [word]`, `--force`, `--dir DIR`, `--registry URL` | a plugin's example program too; the plugins here the catalog has newer; what the catalog has; replace a file changed by hand; install elsewhere; another catalog (see [Plugins from the catalog](#plugins-from-the-catalog)) |
+| `quillo install --example`, `--update`, `--list [word]`, `--force`, `--dir DIR`, `--registry URL`, `--registry-key KEY`, `--unsigned` | a plugin's example program too; the plugins here the catalog has newer; what the catalog has; replace a file changed by hand; install elsewhere; another catalog; the key that catalog is signed with; take it unchecked (see [Plugins from the catalog](#plugins-from-the-catalog)) |
 | `quillo repl -i` | keep the greeting and prompts when the input comes from a pipe (see [The REPL](#the-repl)) |
 | `quillo mcp <file.qwe>` | serve the program's tools to an AI client over stdin and stdout (see [Tools for AI clients](#tools-for-ai-clients)); takes `--env-file`, `--policy`, `--allow-path`, `--no-build`, `--drain` and `-- args`, and refuses the options of serving |
 | `quillo mcp <file.qwe> --serve [--port N]` *(since 0.8.11)* | when a tool uses the program's own pages: serve its routes too, in the same process, on 127.0.0.1 (`$PORT`, else 8080, unless `--port`); `--port` without `--serve` exits 2 |
@@ -11833,7 +11833,14 @@ quillo install --list pdf          # what the catalog has, matching "pdf"
 
 - It reads the catalog (`https://quillolang.org/plugins/index.json`; [`--registry`](#other-commands) or
   `QUILLO_REGISTRY` for another), downloads each file, and writes it only when its
-  SHA-256 and the `//! version:` line of its header match the catalog's. Each file is
+  SHA-256 and the `//! version:` line of its header match the catalog's.
+- The catalog is signed, and checked before anything is installed *(since 0.8.26)*:
+  quillolang.org's with the Ed25519 key built into Quillo (`plugins/index.json.sig`
+  beside it), so a catalog changed after it was signed, on the server or on the way, is
+  refused and nothing is written. Another registry needs the key it is signed with,
+  `--registry-key KEY` or `QUILLO_REGISTRY_KEY` (32 bytes in base64url), or `--unsigned`
+  to take it unchecked, which is said; a registry on this machine (`http://127.0.0.1:...`)
+  is taken as it is. Each file is
   written to a new temporary file of its own beside it, then renamed into place; a plugin or
   example file that is a symbolic link is neither read nor written *(since 0.8.7: it wrote
   through any file a link named `<name>.qwer.part` pointed to)*. A plugin that fails

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- `quillo install` checks the plugin catalog's signature before installing anything (`Q-1567`). quillolang.org's catalog is signed with an Ed25519 key whose public half is built into Quillo, so a catalog changed after signing, on the server or on the way, is refused. Another registry needs `--registry-key KEY` (or `QUILLO_REGISTRY_KEY`), or `--unsigned` to take it unchecked; a registry on this machine is taken as it is. Before, the catalog rested on the registry's TLS alone.
+
 ## 0.8.25 (2026-12-06)
 
 A tenant's database under a `quillo.confirmed` is made and opened as `quillo confirm` listed it, and two fixes CI's debug build found on 0.8.24. Nothing to change when upgrading from 0.8.24.

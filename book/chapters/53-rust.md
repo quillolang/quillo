@@ -233,7 +233,14 @@ quillo install --list pdf          # what the catalog has, matching "pdf"
 
 - It reads the catalog (`https://quillolang.org/plugins/index.json`; [`--registry`](#other-commands) or
   `QUILLO_REGISTRY` for another), downloads each file, and writes it only when its
-  SHA-256 and the `//! version:` line of its header match the catalog's. Each file is
+  SHA-256 and the `//! version:` line of its header match the catalog's.
+- The catalog is signed, and checked before anything is installed *(since 0.8.26)*:
+  quillolang.org's with the Ed25519 key built into Quillo (`plugins/index.json.sig`
+  beside it), so a catalog changed after it was signed, on the server or on the way, is
+  refused and nothing is written. Another registry needs the key it is signed with,
+  `--registry-key KEY` or `QUILLO_REGISTRY_KEY` (32 bytes in base64url), or `--unsigned`
+  to take it unchecked, which is said; a registry on this machine (`http://127.0.0.1:...`)
+  is taken as it is. Each file is
   written to a new temporary file of its own beside it, then renamed into place; a plugin or
   example file that is a symbolic link is neither read nor written *(since 0.8.7: it wrote
   through any file a link named `<name>.qwer.part` pointed to)*. A plugin that fails

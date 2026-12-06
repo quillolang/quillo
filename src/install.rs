@@ -13,6 +13,15 @@
 //!   quillo install csv --example       and its example program, csv.qwe
 //!   quillo install --update            every installed plugin the catalog has newer
 //!   quillo install --list [word]       what the catalog has
+//!
+//! The catalog is signed (Ed25519): quillolang.org's with the key below, whose private half
+//! is kept on the machine the website is built on, never in a repository; another registry's
+//! with the key given as `--registry-key` or `QUILLO_REGISTRY_KEY`, or taken unchecked with
+//! `--unsigned`, or as it is when it is on this machine (a loopback `http://` registry, as
+//! tests and local mirrors have). Before, the catalog's hashes were all there was, and the
+//! catalog itself rested on the registry's TLS alone: a server that served it, broken into, or
+//! a certificate wrongly issued, could hand out any plugin with a hash to match (FEEDBACK104.md,
+//! Q-1567; branch catalog-signing).
 
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -20,6 +29,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const REGISTRY: &str = "https://quillolang.org";
+/// The public half of the key `REGISTRY`'s catalog is signed with: Ed25519, base64url. Its
+/// signature is `plugins/index.json.sig`, made by the website's `tools/sign-catalog.mjs`.
+const CATALOG_KEY: &str = "gzuIv_3Ps2XytMlCikqoed1Glx270fYjXQEAFB4GcgM";
 /// No plugin, example or catalog is bigger than this.
 const MAX_DOWNLOAD: u64 = 8 << 20;
 
@@ -33,7 +45,9 @@ options:
   --example         also download each plugin's example program (<name>.qwe)
   --dir DIR         install into DIR instead of this folder
   --force           replace a file that was changed by hand, or is newer
-  --registry URL    another catalog (default $QUILLO_REGISTRY, then https://quillolang.org)";
+  --registry URL    another catalog (default $QUILLO_REGISTRY, then https://quillolang.org)
+  --registry-key K  the key that catalog is signed with (Ed25519, base64url; or $QUILLO_REGISTRY_KEY)
+  --unsigned        take that catalog without checking its signature";
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -57,6 +71,8 @@ struct Options {
     list: bool,
     dir: Option<PathBuf>,
     registry: Option<String>,
+    registry_key: Option<String>,
+    unsigned: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Options, String> {
@@ -89,6 +105,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--list" | "-l" => o.list = true,
             "--dir" => o.dir = Some(PathBuf::from(value("a folder")?)),
             "--registry" => o.registry = Some(value("a URL")?),
+            "--registry-key" => o.registry_key = Some(value("a key")?),
+            "--unsigned" => o.unsigned = true,
             "--help" | "-h" => return Err(String::new()),
             f if f.starts_with('-') => return Err(format!("unknown option `{}`", f)),
             name => o.names.push(name.to_string()),
@@ -149,9 +167,49 @@ fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn catalog(agent: &ureq::Agent, registry: &str) -> Result<Vec<Entry>, String> {
+/// The key `registry`'s catalog must be signed with, or None where it is taken as it comes:
+/// the one given (`--registry-key`, `QUILLO_REGISTRY_KEY`); quillolang.org's own for it;
+/// none with `--unsigned`, said, or for a registry on this machine; else it is refused before
+/// anything is fetched.
+fn catalog_key(registry: &str, given: Option<&str>, unsigned: bool) -> Result<Option<Vec<u8>>, String> {
+    if let Some(k) = given {
+        return match crate::crypto::unb64url(k.trim()) {
+            Some(raw) if raw.len() == 32 => Ok(Some(raw)),
+            _ => Err(format!("`{}` is not a registry key: an Ed25519 public key, 32 bytes in base64url (43 characters)", k)),
+        };
+    }
+    if registry == REGISTRY {
+        return Ok(Some(crate::crypto::unb64url(CATALOG_KEY).expect("CATALOG_KEY is base64url")));
+    }
+    if unsigned {
+        eprintln!("quillo install: the catalog at {} is taken unchecked (--unsigned)", registry);
+        return Ok(None);
+    }
+    if is_loopback_http(registry) {
+        return Ok(None);
+    }
+    Err(format!(
+        "the catalog at {} cannot be checked: pass the key it is signed with (--registry-key KEY, or QUILLO_REGISTRY_KEY), or --unsigned to take it as it comes",
+        registry
+    ))
+}
+
+/// Whether `sig` (the text of a `.sig`: base64url, a line end allowed) is `key`'s Ed25519
+/// signature of `bytes`.
+fn signed_by(bytes: &[u8], sig: &[u8], key: &[u8]) -> bool {
+    let Some(sig) = std::str::from_utf8(sig).ok().and_then(|t| crate::crypto::unb64url(t.trim())) else { return false };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key).verify(bytes, &sig).is_ok()
+}
+
+fn catalog(agent: &ureq::Agent, registry: &str, key: Option<&[u8]>) -> Result<Vec<Entry>, String> {
     let url = format!("{}/plugins/index.json", registry);
     let bytes = download(agent, &url)?;
+    if let Some(key) = key {
+        let sig = download(agent, &format!("{}.sig", url)).map_err(|e| format!("{}: the catalog's signature could not be read ({})", url, e))?;
+        if !signed_by(&bytes, &sig, key) {
+            return Err(format!("{}: the catalog is not signed with the registry's key: it was changed after it was signed, or is not the registry's; nothing was installed", url));
+        }
+    }
     let j: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: not a catalog ({})", url, e))?;
     if j["format"].as_u64() != Some(1) {
         return Err(format!("{}: a catalog in a format this quillo does not read; a newer quillo may", url));
@@ -405,8 +463,16 @@ pub fn main(args: &[String]) -> i32 {
         eprintln!("{}", USAGE);
         return 2;
     }
+    let given = o.registry_key.clone().or_else(|| std::env::var("QUILLO_REGISTRY_KEY").ok().filter(|k| !k.is_empty()));
+    let key = match catalog_key(&registry, given.as_deref(), o.unsigned) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("quillo install: {}", e);
+            return 1;
+        }
+    };
     let agent = agent();
-    let all = match catalog(&agent, &registry) {
+    let all = match catalog(&agent, &registry, key.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("quillo install: {}", e);
@@ -622,6 +688,66 @@ mod tests {
         assert_eq!(main(&["--registry".into(), newer, "--dir".into(), dir.display().to_string(), "--update".into()]), 0);
         assert_eq!(std::fs::read(dir.join("hi.qwer")).unwrap(), v2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FEEDBACK104 Q-1567: the catalog is signed. A registry on this machine serves a catalog
+    // signed with a key of the test's own, given as --registry-key: installed; the same catalog
+    // changed after signing, a signature that is not one, or none at all: refused, nothing
+    // written. quillolang.org's key is built in; another registry with no key is refused before
+    // anything is fetched, unless --unsigned (branch catalog-signing).
+    #[test]
+    fn q1567_the_catalog_is_signed() {
+        use ring::signature::KeyPair;
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let key = crate::crypto::b64url(pair.public_key().as_ref());
+        let v1 = b"//! Says hi.\n//! version: 1.0.0\n//!\npub fn hi() -> String { \"hi\".into() }\n".to_vec();
+        let index = serde_json::json!({ "format": 1, "plugins": [{ "name": "hi", "title": "Hi", "version": "1.0.0", "summary": "Says hi.",
+            "group": "Text", "sha256": hex_sha256(&v1), "file": "/plugins/files/hi.qwer", "example": "/plugins/files/hi.qwe", "files": [] }] })
+            .to_string()
+            .into_bytes();
+        let sig = format!("{}\n", crate::crypto::b64url(pair.sign(&index).as_ref())).into_bytes();
+        let dir = std::env::temp_dir().join(format!("quillo-install-signed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = |reg: String, sub: &str, extra: &[&str]| -> (i32, bool) {
+            let d = dir.join(sub);
+            let mut a: Vec<String> = vec!["--registry".into(), reg, "--dir".into(), d.display().to_string(), "hi".into()];
+            a.extend(extra.iter().map(|s| s.to_string()));
+            (main(&a), d.join("hi.qwer").exists())
+        };
+        let good = registry(vec![("/plugins/index.json", index.clone()), ("/plugins/index.json.sig", sig.clone()), ("/plugins/files/hi.qwer", v1.clone())]);
+        assert_eq!(run(good.clone(), "good", &["--registry-key", &key]), (0, true));
+        // Another key: refused.
+        let other = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let other = crate::crypto::b64url(ring::signature::Ed25519KeyPair::from_pkcs8(other.as_ref()).unwrap().public_key().as_ref());
+        assert_eq!(run(good.clone(), "other", &["--registry-key", &other]), (1, false));
+        // Changed after it was signed (one byte): refused.
+        let mut changed = index.clone();
+        let at = changed.iter().position(|&b| b == b'S').unwrap();
+        changed[at] = b's';
+        let tampered = registry(vec![("/plugins/index.json", changed), ("/plugins/index.json.sig", sig.clone()), ("/plugins/files/hi.qwer", v1.clone())]);
+        assert_eq!(run(tampered, "tampered", &["--registry-key", &key]), (1, false));
+        // No signature, or one that is not base64url: refused.
+        let none = registry(vec![("/plugins/index.json", index.clone()), ("/plugins/files/hi.qwer", v1.clone())]);
+        assert_eq!(run(none.clone(), "none", &["--registry-key", &key]), (1, false));
+        let junk = registry(vec![("/plugins/index.json", index.clone()), ("/plugins/index.json.sig", b"not a signature!".to_vec()), ("/plugins/files/hi.qwer", v1.clone())]);
+        assert_eq!(run(junk, "junk", &["--registry-key", &key]), (1, false));
+        // A key that is not one: refused before anything is fetched.
+        assert_eq!(run(good.clone(), "badkey", &["--registry-key", "abc"]), (1, false));
+        // On this machine with no key given: taken as it is, signed or not.
+        assert_eq!(run(none, "local", &[]), (0, true));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // quillolang.org's key is built in; another registry needs a key, or --unsigned.
+        assert_eq!(catalog_key(REGISTRY, None, false).unwrap().map(|k| k.len()), Some(32));
+        assert!(catalog_key("https://mirror.example", None, false).unwrap_err().contains("--registry-key KEY"));
+        assert_eq!(catalog_key("https://mirror.example", None, true).unwrap(), None);
+        assert_eq!(catalog_key("https://mirror.example", Some(&key), false).unwrap().map(|k| k.len()), Some(32));
+        assert!(catalog_key(REGISTRY, Some("x"), false).is_err());
+        // A real signature of quillolang.org's is checked against its key, and nothing else is.
+        let builtin = crate::crypto::unb64url(CATALOG_KEY).unwrap();
+        assert!(!signed_by(&index, &sig, &builtin));
+        assert!(signed_by(&index, &sig, pair.public_key().as_ref()));
     }
 
     // FEEDBACK104 Q-1567: catalog sub-URLs must not downgrade an https:// registry to http://.
