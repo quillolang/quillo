@@ -616,6 +616,26 @@ fn fastest(src: &str, env: &[(&str, &str)], runs: usize) -> (Duration, String) {
     (best, out)
 }
 
+/// `fastest` of two programs, their runs taken in turn (a, b, a, b, ...): a busy moment of the
+/// machine then falls on both, where the runs of one and then the other's let it fall on one
+/// only. The comparisons of this file failed so, though the code was as fast: on CI's runner
+/// (`a_big_frame_on_no_cycle_does_not_shrink_a_recursion_of_small_ones` in run 46899566598,
+/// `a_route_calling_a_big_frame_never_called_answers_as_with_small_ones` in run 47595338457's
+/// second attempt) and on a Mac with a load of 12 (three more). Every regression they were
+/// written for (2.4 to 10 times) shows the same, both sides measured alike.
+fn fastest_two(a: (&str, &[(&str, &str)]), b: (&str, &[(&str, &str)]), runs: usize) -> ((Duration, String), (Duration, String)) {
+    let (mut best, mut out) = ([Duration::MAX; 2], [String::new(), String::new()]);
+    for _ in 0..runs {
+        for (i, (src, env)) in [a, b].into_iter().enumerate() {
+            let t = Instant::now();
+            out[i] = quillo_run(src, env);
+            best[i] = best[i].min(t.elapsed());
+        }
+    }
+    let [o0, o1] = out;
+    ((best[0], o0), (best[1], o1))
+}
+
 #[test]
 fn the_report_s_forms_with_return_run_compiled_in_quillo_run() {
     // Through the binary, against the interpreter, so that it can be run against main's
@@ -628,8 +648,7 @@ fn the_report_s_forms_with_return_run_compiled_in_quillo_run() {
         ("fn f(x) {\n    if x % 2 == 0 {\n        return 1\n    }\n    return x % 7 + 1\n}\n", "2499997"),
     ] {
         let src = format!("{}{}", f, g);
-        let (fast, out) = fastest(&src, &[], 3);
-        let (slow, plain) = fastest(&src, &[("QUILLO_JIT", "0")], 2);
+        let ((fast, out), (slow, plain)) = fastest_two((&src, &[]), (&src, &[("QUILLO_JIT", "0")]), 3);
         assert_eq!((out.as_str(), plain.as_str()), (want, want), "{}", src);
         assert!(fast * 4 < slow, "compiled {:?}, interpreted {:?}\n{}", fast, slow, src);
     }
@@ -743,8 +762,7 @@ fn a_caller_of_a_function_compiled_on_its_own_runs_compiled_in_quillo_run() {
     // The report's loop, `f` called twice before it: on quillo-A `g` was never compiled
     // (0.60 s, Python's 0.63 s), here 0.02 s.
     let src = "fn f(x) {\n    if x % 2 == 0 {\n        return 1\n    }\n    return x % 7 + 1\n}\nfn g(n) {\n    let i = 0\n    let t = 0\n    while i < n {\n        t += f(i)\n        i += 1\n    }\n    return t\n}\nprint(f(3))\nprint(f(3))\nprint(g(1000000))\n";
-    let (fast, out) = fastest(src, &[], 3);
-    let (slow, plain) = fastest(src, &[("QUILLO_JIT", "0")], 2);
+    let ((fast, out), (slow, plain)) = fastest_two((src, &[]), (src, &[("QUILLO_JIT", "0")]), 3);
     assert_eq!((out.as_str(), plain.as_str()), ("4\n4\n2499997", "4\n4\n2499997"));
     assert!(fast * 4 < slow, "compiled {:?}, interpreted {:?}", fast, slow);
 }
@@ -789,8 +807,7 @@ fn a_call_too_deep_for_machine_code_is_followed_down_by_the_interpreter() {
     // branch feedback52): quillo-A6 fails it.
     let want = "9990 0 0 0\n9995 0 0 1\n9996 0 0 0\n9997 0 0 1\n9998 0 0 0\n9999 0 0 1\n10000 E E E\n100000 E E E";
     assert_eq!(both_ways(DEEPS), want);
-    let (fast, out) = fastest(DEEPS, &[], 3);
-    let (slow, _) = fastest(DEEPS, &[("QUILLO_JIT", "0")], 2);
+    let ((fast, out), (slow, _)) = fastest_two((DEEPS, &[]), (DEEPS, &[("QUILLO_JIT", "0")]), 3);
     assert_eq!(out, want);
     assert!(fast < slow * slack(), "compiled {:?}, interpreted {:?}", fast, slow);
     // Not caught, its error and where it was are the interpreter's.
@@ -885,8 +902,7 @@ fn a_call_too_deep_is_followed_down_past_another_function_called_at_its_depth() 
         let src = format!("{}fn r(d, x) {{\n    if d <= 0 {{\n        return x\n    }}\n    return r(d - 1, h(x % 3))\n}}\nprint(h(1))\nprint(h(2))\nfor k in 0..4 {{\n    print(r(100000, 1) ?? \"E\")\n}}\nprint(r(10, 1))\n", h);
         let want = "2\n3\nE\nE\nE\nE\n2";
         assert_eq!(both_ways(&src), want);
-        let (fast, out) = fastest(&src, &[], 3);
-        let (slow, _) = fastest(&src, &[("QUILLO_JIT", "0")], 2);
+        let ((fast, out), (slow, _)) = fastest_two((&src, &[]), (&src, &[("QUILLO_JIT", "0")]), 3);
         assert_eq!(out, want);
         assert!(fast < slow * slack(), "compiled {:?}, interpreted {:?}\n{}", fast, slow, src);
     }
@@ -1039,8 +1055,7 @@ fn a_call_too_deep_is_followed_down_past_its_own_calls_at_its_depth() {
     for (helper, call, first) in shapes {
         let src = format!("{}fn r(d, x) {{\n    if d <= 0 {{\n        return x\n    }}\n    return {}\n}}\nprint(r(3, 1))\nprint(r(3, 1))\nfor k in 0..4 {{\n    print(r(100000, 1) ?? \"E\")\n}}\n", helper, call);
         assert_eq!(both_ways(&src), format!("{}\nE\nE\nE\nE", first), "{}", src);
-        let (fast, _) = fastest(&src, &[], 3);
-        let (slow, _) = fastest(&src, &[("QUILLO_JIT", "0")], 2);
+        let ((fast, _), (slow, _)) = fastest_two((&src, &[]), (&src, &[("QUILLO_JIT", "0")]), 3);
         assert!(fast < slow * slack(), "compiled {:?}, interpreted {:?}\n{}", fast, slow, src);
     }
 }
@@ -1051,8 +1066,7 @@ fn a_function_looping_over_range_keeps_the_quick_call() {
     // 3 million numbers, quillo-B5 took 3 times the instructions of quillo-B4 (about 30% of
     // the interpreter's time, against 6% here). A sixth leaves room for a loaded machine.
     let src = "fn f(n) {\n    let s = 0\n    for i in range(3) {\n        s += i * n\n    }\n    s\n}\nprint(range(0, 3000000) | map(f) | sum())\n";
-    let (fast, out) = fastest(src, &[], 3);
-    let (slow, plain) = fastest(src, &[("QUILLO_JIT", "0")], 2);
+    let ((fast, out), (slow, plain)) = fastest_two((src, &[]), (src, &[("QUILLO_JIT", "0")]), 3);
     assert_eq!((out.as_str(), plain.as_str()), ("13499995500000", "13499995500000"));
     let part = if std::env::var_os("QUILLO_TEST_BIN").is_none() && cfg!(debug_assertions) { 2 } else { 6 };
     assert!(fast * part < slow, "compiled {:?}, interpreted {:?}", fast, slow);
@@ -1140,8 +1154,7 @@ fn a_chain_each_calling_its_caller_runs_compiled_in_quillo_run() {
     // took 1.3 times the interpreter's (2 million calls of `f1(2)`: 30,409 M instructions, the
     // interpreter 22,891 M).
     let src = format!("{}let c = 0\nfor i in 0..100000 {{\n    if f1(20) {{\n        c += 1\n    }}\n}}\nprint(c)\n", chain_back(5, "true", false, true));
-    let (fast, out) = fastest(&src, &[], 3);
-    let (slow, plain) = fastest(&src, &[("QUILLO_JIT", "0")], 2);
+    let ((fast, out), (slow, plain)) = fastest_two((&src, &[]), (&src, &[("QUILLO_JIT", "0")]), 3);
     assert_eq!((out.as_str(), plain.as_str()), ("100000", "100000"));
     assert!(fast * 2 < slow, "compiled {:?}, interpreted {:?}", fast, slow);
 }
@@ -1153,8 +1166,7 @@ fn a_chain_each_calling_its_caller_runs_compiled_in_quillo_run() {
 fn past_the_limit(forms: [&str; 2], want: &str) {
     for src in forms {
         assert_eq!(both_ways(src), want, "{}", src);
-        let (fast, out) = fastest(src, &[], 2);
-        let (slow, _) = fastest(src, &[("QUILLO_JIT", "0")], 2);
+        let ((fast, out), (slow, _)) = fastest_two((src, &[]), (src, &[("QUILLO_JIT", "0")]), 3);
         assert_eq!(out, want);
         assert!(fast < slow * slack(), "compiled {:?}, interpreted {:?}\n{}", fast, slow, src);
     }
@@ -1199,8 +1211,7 @@ fn calls_after_a_call_too_deep_are_compiled_again_in_quillo_run() {
     ] {
         let want = "E\nE\nE\nE\nh 2999700";
         assert_eq!(both_ways(&src), want, "{}", src);
-        let (fast, out) = fastest(&src, &[], 3);
-        let (slow, _) = fastest(&src, &[("QUILLO_JIT", "0")], 2);
+        let ((fast, out), (slow, _)) = fastest_two((&src, &[]), (&src, &[("QUILLO_JIT", "0")]), 3);
         assert_eq!(out, want);
         let (num, den) = if slack() > 2 { (3, 2) } else { (2, 1) };
         assert!(fast * num < slow * den, "compiled {:?}, interpreted {:?}\n{}", fast, slow, src);
@@ -1256,8 +1267,7 @@ fn the_floor_ends_with_the_call_that_went_too_deep() {
         let src = format!("{}print(d(10))\nprint({})\nlet xs = map([\"a\", \"b\", \"c\", \"d\", \"e\", \"f\"], (s) => fib(24))\nprint(xs[5])\nprint(len(str(<ul><Row n={{24}}/><Row n={{24}}/></ul>)))\n", AFTER_DEEP, deep);
         let want = "10\nE\n46368\n301";
         assert_eq!(both_ways(&src), want, "{}", src);
-        let (fast, out) = fastest(&src, &[], 3);
-        let (slow, _) = fastest(&src, &[("QUILLO_JIT", "0")], 2);
+        let ((fast, out), (slow, _)) = fastest_two((&src, &[]), (&src, &[("QUILLO_JIT", "0")]), 3);
         assert_eq!(out, want);
         assert!(fast * 4 < slow, "compiled {:?}, interpreted {:?}\n{}", fast, slow, src);
     }
@@ -1324,6 +1334,20 @@ fn fastest_get(port: u16, path: &str, n: usize) -> (Duration, u16, String) {
     (best, last.0, last.1)
 }
 
+/// `fastest_get` of several GETs (a server's port and a path each), sent in turn, round after
+/// round, for `fastest_two`'s reason: the fastest of `n` of each, with the status and body of its
+/// last.
+fn fastest_gets(gets: &[(u16, &str)], n: usize) -> Vec<(Duration, u16, String)> {
+    let mut got: Vec<(Duration, u16, String)> = gets.iter().map(|_| (Duration::MAX, 0, String::new())).collect();
+    for _ in 0..n {
+        for (g, &(port, path)) in got.iter_mut().zip(gets) {
+            let (t, status, body) = fastest_get(port, path, 1);
+            *g = (g.0.min(t), status, body);
+        }
+    }
+    got
+}
+
 #[test]
 fn a_route_after_one_whose_call_went_too_deep_is_compiled_again() {
     // `/deep` takes `d(100000)`'s error with `??` and answers. Its second time, `d` compiled
@@ -1364,16 +1388,15 @@ fn a_call_given_up_for_the_stack_left_keeps_the_calls_under_it_compiled() {
     // floor: left to the interpreter with none, as main, it went down in machine code at each
     // level, 120 ms against the interpreter's 10-23 ms.
     let src = "fn w(n) { if n < 2 { n } else { w(n - 1) + w(n - 2) } }\nfn r(k) { if k <= 0 { 0 } else { r(k - 1) + w(12) } }\nfn fact(n) { if n == 0 { 1 } else { n * fact(n - 1) } }\nroute GET /warm = str(fact(5) + fact(5))\nroute GET /par = str(parallel(() => r(2000), () => r(2000)))\nroute GET /pfact = str(parallel(() => fact(-1) ?? \"E\", () => fact(-1) ?? \"E\"))\n";
-    let times = |env: &[(&str, &str)]| {
-        let (_server, port) = served(src, &[], env);
-        let _ = fastest_get(port, "/warm", 2);
-        // The fastest of 7: of 3, beside this file's other tests, `/pfact`'s compiled time was
-        // three times its interpreted one in about one run in three, on quillo-A11 too, where
-        // alone it is 9-12 ms against 9-10 (Q-947 review 9).
-        (fastest_get(port, "/par", 3), fastest_get(port, "/pfact", 7))
-    };
-    let ((par, s1, b1), (pfact, s2, b2)) = times(&[]);
-    let ((par0, s3, b3), (pfact0, s4, b4)) = times(&[("QUILLO_JIT", "0")]);
+    let (_jit, on) = served(src, &[], &[]);
+    let (_interp, off) = served(src, &[], &[("QUILLO_JIT", "0")]);
+    let _ = fastest_gets(&[(on, "/warm"), (off, "/warm")], 2);
+    // The fastest of 7: of 3, beside this file's other tests, `/pfact`'s compiled time was
+    // three times its interpreted one in about one run in three, on quillo-A11 too, where
+    // alone it is 9-12 ms against 9-10 (Q-947 review 9). Both servers asked in turn.
+    let par = fastest_gets(&[(on, "/par"), (off, "/par")], 3);
+    let pfact = fastest_gets(&[(on, "/pfact"), (off, "/pfact")], 7);
+    let (((par, s1, b1), (par0, s3, b3)), ((pfact, s2, b2), (pfact0, s4, b4))) = ((par[0].clone(), par[1].clone()), (pfact[0].clone(), pfact[1].clone()));
     for (s, b, want) in [(s1, &b1, "[288000, 288000]"), (s3, &b3, "[288000, 288000]"), (s2, &b2, "[\"E\", \"E\"]"), (s4, &b4, "[\"E\", \"E\"]")] {
         assert_eq!((s, b.as_str()), (200, want));
     }
@@ -1470,12 +1493,12 @@ fn a_call_given_up_for_the_stack_and_then_otherwise_is_interpreted_once() {
     // `q` 188 against 121. With a floor, about the interpreter's time (Q-945 review 6).
     let src = "fn p(n) { if n == 0 { 1 } else { 3 * p(n - 1) } }\nfn q(n, x) { if n == 0 { 9007199254740993 < x } else { q(n - 1, x) } }\nroute GET /warm = str([p(3), p(3)]) + str(q(2, 1.5)) + str(q(2, 1.5))\nroute GET /par92 = str(parallel(() => p(9000) ?? \"E\", () => 1))\nroute GET /p2 = str(parallel(() => p(5000) ?? \"E\", () => p(5000) ?? \"E\"))\nroute GET /q2 = str(parallel(() => q(5000, 9007199254740992.0), () => q(5000, 9007199254740992.0)))\n";
     let paths = ["/par92", "/p2", "/q2"];
-    let times = |env: &[(&str, &str)]| {
-        let (_server, port) = served(src, &[], env);
-        let _ = fastest_get(port, "/warm", 2);
-        paths.map(|p| fastest_get(port, p, 3))
-    };
-    let (fast, slow) = (times(&[]), times(&[("QUILLO_JIT", "0")]));
+    let (_jit, on) = served(src, &[], &[]);
+    let (_interp, off) = served(src, &[], &[("QUILLO_JIT", "0")]);
+    let _ = fastest_gets(&[(on, "/warm"), (off, "/warm")], 2);
+    let both = paths.map(|p| fastest_gets(&[(on, p), (off, p)], 3));
+    let fast = both.clone().map(|b| b[0].clone());
+    let slow = both.map(|b| b[1].clone());
     for ((path, f), s) in paths.iter().zip(&fast).zip(&slow) {
         assert_eq!((f.1, &f.2), (s.1, &s.2), "{}", path);
         assert!(f.0 < s.0 * slack() + Duration::from_millis(10), "{}: compiled {:?}, interpreted {:?}", path, f.0, s.0);
@@ -1531,8 +1554,7 @@ fn as_fast_as_with_small_frames(src: impl Fn(usize, usize) -> String) {
         let got = both_ways(&src(k, 3));
         assert!(!got.contains("FAILED"), "{} lets: {}", k, got);
     }
-    let (big, _) = fastest(&src(60, 1000), &[], 3);
-    let (small, _) = fastest(&src(2, 1000), &[], 3);
+    let ((big, _), (small, _)) = fastest_two((&src(60, 1000), &[]), (&src(2, 1000), &[]), 5);
     assert!(big * 2 < small * (1 + slack()), "60 lets {:?}, 2 lets {:?}", big, small);
 }
 
@@ -1570,13 +1592,11 @@ fn a_route_calling_a_big_frame_never_called_answers_as_with_small_ones() {
         let (lets, total) = chained(k);
         format!("fn g(n, a) {{\n    if n <= 0 {{\n        a\n    }} else {{\n    {}\n    let r = g(n - 1, v{} * 0.25)\n    r + {}\n    }}\n}}\nfn f(n) {{ if n < 0 {{ g(1, 1.5) }} else if n == 0 {{ 0.0 }} else {{ f(n - 1) + 1.0 }} }}\nroute GET /warm = str(f(3) + f(3))\nroute GET /f = str(parallel(() => sum(map(range(0, 2000), (i) => f(600))), () => 1))\n", lets, k - 1, total)
     };
-    let time = |k: usize| {
-        let (_server, port) = served(&route(k), &[], &[]);
-        let _ = fastest_get(port, "/warm", 2);
-        fastest_get(port, "/f", 5)
-    };
-    let (big, s1, b1) = time(60);
-    let (small, s2, b2) = time(2);
+    let (_big, b) = served(&route(60), &[], &[]);
+    let (_small, sm) = served(&route(2), &[], &[]);
+    let _ = fastest_gets(&[(b, "/warm"), (sm, "/warm")], 2);
+    let both = fastest_gets(&[(b, "/f"), (sm, "/f")], 7);
+    let ((big, s1, b1), (small, s2, b2)) = (both[0].clone(), both[1].clone());
     assert_eq!((s1, b1.as_str(), s2, b2.as_str()), (200, "[1200000.0, 1]", 200, "[1200000.0, 1]"));
     assert!(big * 2 < small * (1 + slack()) + Duration::from_millis(4), "60 lets {:?}, 2 lets {:?}", big, small);
 }
@@ -1615,9 +1635,10 @@ fn a_recursion_of_small_frames_in_a_parallel_child_keeps_main_s_depth() {
     let src = format!("fn d(n) {{ if n <= 0 {{ 0 }} else {{ d(n - 1) + 1 }} }}\nroute GET /warm = str(d(3) + d(3))\n{}", [870, 880, 890, 900, 910].map(|n| format!("route GET /w{} = str(parallel(() => sum(map(range(0, 2000), (i) => d({}))), () => 1))\n", n, n)).join(""));
     let (_server, port) = served(&src, &[], &[]);
     let _ = fastest_get(port, "/warm", 2);
-    let (base, ..) = fastest_get(port, "/w870", 5);
     for n in [880, 890, 900, 910] {
-        let (t, status, body) = fastest_get(port, &format!("/w{}", n), 5);
+        let path = format!("/w{}", n);
+        let both = fastest_gets(&[(port, "/w870"), (port, &path)], 5);
+        let (base, (t, status, body)) = (both[0].0, both[1].clone());
         assert_eq!((status, body), (200, format!("[{}, 1]", 2000 * n)));
         assert!(t * 2 < base * (1 + slack()) + Duration::from_millis(4), "d({}) {:?}, d(870) {:?}", n, t, base);
     }

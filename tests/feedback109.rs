@@ -112,9 +112,14 @@ fn settled(s: &Served, warm: &[&str]) -> u64 {
 mod q1700_spare_stacks {
     use super::*;
 
+    // Each request waits a second at the bottom, so that all those sent at once are waiting
+    // together. With 200 ms, a debug build on a busy machine had the first done before the last
+    // began: their stacks were handed on, 23 mapped for 40 requests (a Linux debug run on the
+    // VPS, 1 in 8) and a stack shared by a deep request and a shallow one dropped with the deep
+    // (CI run 47595338457's first attempt: 30 kept of 39). The release's stacks were as kept.
     const DEEP: &str = r#"fn deepwait(n) {
     if n == 0 {
-        sleep(200)
+        sleep(1000)
         return 0
     }
     return 1 + deepwait(n - 1)
