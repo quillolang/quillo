@@ -1312,7 +1312,14 @@ mod q1705_small_maps {
         for i in 0..6 {
             assert_eq!(m.shift_remove(&format!("k{}", i) as &str).map(|v| v.repr()), Some(if i == 3 { "33".into() } else { i.to_string() }));
         }
-        assert_eq!((keys(&m), m.capacity()), (vec!["k6".to_string(), "k7".into(), "k8".into()], 14), "Q-1705: under 8 again");
+        assert_eq!(keys(&m), ["k6", "k7", "k8"], "Q-1705: under 8 again");
+        // Still a table: its bytes, as for 9 and more keys above. Not its capacity(), which after
+        // removals depends on where the keys hashed (each table has a random seed): a freed slot is
+        // free again or a tombstone, so it was 14, or 8 about one run in ten (FEEDBACK109, Q-1705;
+        // flaky on main 667d313).
+        let bytes = held(Value::map(m.clone()));
+        assert!(bytes > listed(3) + 3 * WORD + 9 * WORD, "Q-1705: under 8 again, {} bytes: no table?", bytes);
+        assert!(m.capacity() >= 3 && m.capacity() <= 14, "Q-1705: under 8 again, room {}", m.capacity());
         m.insert(k(0), Value::Int(0));
         assert_eq!(keys(&m), ["k6", "k7", "k8", "k0"]);
         // Each removal as it was, in both forms: `swap_remove` puts the last in its place,
