@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.8.24-informational.svg" alt="Version 0.8.24">
+  <img src="https://img.shields.io/badge/version-0.8.25-informational.svg" alt="Version 0.8.25">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -316,17 +316,18 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 94.89% of lines** run under the tests (126,184 lines, 6,448 not run), **94.15% of
-regions** (298,971, 17,477 not run).
+**Rust: 94.90% of lines** run under the tests (126,232 lines, 6,443 not run), **94.16% of
+regions** (299,090, 17,465 not run).
 **Browser runtime (`src/client/runtime.js`): 99.88% of lines** (8,050 lines, 10 not run).
-Both were measured together on 2026-12-06 on 0.8.24's code (7a1c369) on macOS, from 6,013
-tests with Chrome, PostgreSQL and MariaDB included; nine failed under the run's load (the
-checker's linear-time tests, two pages in Chrome, a UDP exchange) and passed run alone. Rust
-is 0.05 points under 0.8.23's 94.94%, with 8,013 more lines counted, and under the 97.90%
-floor below, as 0.8.23 already was: the files with the most lines not run are
-`src/packages.rs` (722), `src/binary.rs` (518), `src/h2srv.rs` (429),
-`src/check.rs` (382), `src/h3srv.rs` (330) and `src/builtins.rs` (309). Every runtime.js line
-changed since 0.8.23 runs; its 10 not run are defensive guards. The Rust figures are the Lines and Regions columns of `cargo llvm-cov`'s total. A line counts as
+Both were measured together on 2026-12-06 on 0.8.25's code (3e987a1) on macOS, from 6,024
+tests with Chrome, PostgreSQL and MariaDB included, the Chrome ones one at a time; six failed
+under the run's load (the checker's linear-time tests, a JIT timing, a UDP exchange on IPv6)
+or with no window to click (macOS's close button) and passed run alone. Rust is 0.01 points
+over 0.8.24's 94.89% and under the 97.90% floor below, as 0.8.23 and 0.8.24 already were: the
+files with the most lines not run are `src/packages.rs` (722), `src/binary.rs` (518),
+`src/h2srv.rs` (429), `src/check.rs` (381), `src/h3srv.rs` (330) and `src/builtins.rs` (308).
+Every Rust line changed since 0.8.24 runs; runtime.js is unchanged, its 10 not run defensive
+guards. The Rust figures are the Lines and Regions columns of `cargo llvm-cov`'s total. A line counts as
 run when any part of it ran, so `let x = f()?;` is run though `f` never failed; regions
 count each part, which is why they are lower (FEEDBACK49.md). The runtime's is V8's own
 coverage from headless Chrome and every Node a test starts, mapped back to runtime.js's

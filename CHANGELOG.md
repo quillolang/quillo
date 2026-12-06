@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.25 (2026-12-06)
+
+A tenant's database under a `quillo.confirmed` is made and opened as `quillo confirm` listed it, and two fixes CI's debug build found on 0.8.24. Nothing to change when upgrading from 0.8.24.
 
 ### Fixed
 
