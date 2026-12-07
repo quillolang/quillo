@@ -665,7 +665,13 @@ launch token of a phone app built the old way, on 127.0.0.1, never appears in it
 
 An error's text can hold what a visitor sent, so in a text line its control characters and
 line breaks are written as escapes (`\n`, `\x1b`): one request is one line, and no one can
-write a line of their own into the log or colour a terminal. A malformed request line is
+write a line of their own into the log or colour a terminal. What a program that serves
+prints is written the same way, as stdout and the log land in one journal under systemd or
+Docker: `print(v)` in a route, a server fn, a channel or a job writes one line, its line breaks
+and a terminal's controls as escapes, and under `--log json` a printed line that is a JSON
+object is written as `{"print": "..."}`, so that no visitor's value reads as a request line. A
+script's `print`, and a program's top level as it loads, write as they are *(since 0.8.26:
+`print(v)` of a visitor's value wrote whole lines of their own)*. A malformed request line is
 written escaped too, and under `--log json` it is an object of its own, `{"time",
 "status", "error", "line"}`. Quillo's own notices (`listening on`, warnings, `stopping`)
 are text lines on stderr in both modes.

@@ -69,7 +69,7 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("stdin", "", "All that is piped to a script, as text: `cat a.csv | quillo run tool.qwe`. Not while the program serves."),
     ("read_line", "", "The next line a script is given, without its line break; null at the end. Not while the program serves."),
     ("exit", "n", "Ends a script with status `n`, 0 to 255 (0 if left out), once what it printed is out. Not while the program serves."),
-    ("print", "values", "Writes the values as text, a space between, on stdout (the console in a page)."),
+    ("print", "values", "Writes the values as text, a space between, on stdout (the console in a page); in a server, one line, line breaks escaped."),
     ("str", "x", "`x` as text: a whole float as `2.0`, a list or map as Quillo writes it, null as `null`."),
     // What it takes of text, as it takes it (FEEDBACK79.md, Q-1253; branch feedback72-81).
     ("int", "x", "A number cut toward zero, `true` as 1, or text: digits with an optional sign, leading zeros and outer spaces; `\"1.0\"`, `\"1e3\"` are errors."),

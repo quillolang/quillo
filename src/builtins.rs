@@ -495,6 +495,51 @@ static STDOUT_GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// (FEEDBACK56.md, C.1; branch feedback56). A script's `print` goes to stdout as before.
 pub static PRINT_TO_STDERR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What `print` writes in a program that serves: one line, as Quillo's own log lines are, its
+/// line breaks and a terminal's controls written as escapes (`\n`, `\x1b`), and under `--log json`
+/// a line that is a JSON object given as `{"print": "..."}`. Written as it was, a visitor's value
+/// printed by a route wrote whole lines of its own into the journal (stdout and stderr together
+/// under systemd or Docker): a forged access line, text or JSON, or a recoloured terminal
+/// (FEEDBACK110.md, Q-1734; branch feedback110). A script's `print`, whose stdout is its output,
+/// and a program's top level, run as it loads, before anyone has sent it anything, write as before.
+pub(crate) fn server_print(line: &str) -> std::borrow::Cow<'_, str> {
+    if !crate::value::serving() || crate::value::loading() {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    // No control below U+0080 nor C1's (U+0080 to U+009F, 0xC2 first in UTF-8), nor a `{` that
+    // could begin a JSON line: written as it is, without a look at each character (a route that
+    // printed each request took 390 more instructions a request that way, 0.8%).
+    if !may_be_control(line.as_bytes()) && !line.trim_start().starts_with('{') {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let safe = crate::httpd::log_safe(line);
+    if crate::metrics::LOG.load(std::sync::atomic::Ordering::Relaxed) == crate::metrics::JSON
+        && safe.trim_start().starts_with('{')
+        && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&safe).is_ok()
+    {
+        return std::borrow::Cow::Owned(serde_json::json!({ "print": &*safe }).to_string());
+    }
+    safe
+}
+
+/// Whether `b` may hold a byte below 0x20 other than a tab, 0x7F, or 0xC2 (the first byte of
+/// C1's controls): eight bytes at a time, and exactly where a word may hold one.
+fn may_be_control(b: &[u8]) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let exact = |c: &[u8]| c.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f || b == 0xc2);
+    let zero = |x: u64| x.wrapping_sub(ONES) & !x & HIGH != 0;
+    let mut words = b.chunks_exact(8);
+    for w in &mut words {
+        let x = u64::from_le_bytes(w.try_into().unwrap());
+        // A byte under 0x20 (exact for limits up to 0x80), or one equal to 0x7F or 0xC2.
+        if (x.wrapping_sub(0x20 * ONES) & !x & HIGH != 0 || zero(x ^ (0x7f * ONES)) || zero(x ^ (0xc2 * ONES))) && exact(w) {
+            return true;
+        }
+    }
+    exact(words.remainder())
+}
+
 pub(crate) fn print_line(line: &str) {
     use std::io::Write;
     // What a test prints, under `quillo test`: indented, a terminal's controls escaped, so that no
@@ -504,11 +549,14 @@ pub(crate) fn print_line(line: &str) {
         let _ = writeln!(std::io::stdout().lock(), "{}", crate::testing::shown(line, crate::testing::PRINTED));
         return;
     }
-    if PRINT_TO_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
-        let _ = writeln!(std::io::stderr().lock(), "{}", line);
+    let to_stderr = PRINT_TO_STDERR.load(std::sync::atomic::Ordering::Relaxed);
+    if !to_stderr && STDOUT_GONE.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    if STDOUT_GONE.load(std::sync::atomic::Ordering::Relaxed) {
+    let shown = server_print(line);
+    let line: &str = &shown;
+    if to_stderr {
+        let _ = writeln!(std::io::stderr().lock(), "{}", line);
         return;
     }
     let mut out = std::io::stdout().lock();
@@ -7159,5 +7207,26 @@ mod tests {
         let other: &'static str = Box::leak("no_such_builtin".to_string().into_boxed_str());
         assert_eq!(most_args(other), usize::MAX);
         assert_eq!(most_args(other), usize::MAX);
+    }
+
+    /// Q-1734: `may_be_control`, eight bytes at a time, says what a look at each byte says, for
+    /// every byte value at every place in lines of 1 to 24 bytes (across words and the remainder).
+    #[test]
+    fn may_be_control_is_exact() {
+        let exact = |c: &[u8]| c.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f || b == 0xc2);
+        for len in 1..=24 {
+            for at in 0..len {
+                for v in 0..=255u8 {
+                    for fill in [b'a', b'\t', 0xc3, 0x80, b' '] {
+                        let mut line = vec![fill; len];
+                        line[at] = v;
+                        assert_eq!(super::may_be_control(&line), exact(&line), "{:?}", line);
+                    }
+                }
+            }
+        }
+        assert!(!super::may_be_control(b""));
+        // U+00A0 begins with 0xC2: a look, and log_safe writes it as it is.
+        assert!(!super::may_be_control("caf\u{e9} \u{2028}".as_bytes()) && super::may_be_control("\u{a0}".as_bytes()));
     }
 }

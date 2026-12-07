@@ -2919,9 +2919,11 @@ fn c1_stdout_carries_only_messages_while_the_program_prints() {
     let ids: Vec<Value> = lines.iter().map(|l| l["id"].clone()).collect();
     assert_eq!(ids, [json!(0), json!(1), json!(2), json!("wait")], "{:?}", lines);
     assert!(lines.iter().all(|l| l["jsonrpc"] == json!("2.0") && l["result"]["resultType"] == json!("complete")), "{:?}", lines);
-    // What the program printed, at the top level and in its tools, went to stderr.
+    // What the program printed, at the top level and in its tools, went to stderr. A client's line
+    // break printed by a tool is written `\n`, one line, as stderr is the program's log
+    // (FEEDBACK110.md, Q-1734; branch feedback110); the top level's own, as it was.
     let err = door.stderr();
-    for p in ["top level, to stderr\n", "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\n", "two\nlines\n", "adding a\n", "adding b\nc\n", "adding {\"jsonrpc\":\"2.0\",\"id\":98}\n", "waiting\n"] {
+    for p in ["top level, to stderr\n", "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\n", "two\nlines\n", "adding a\n", "adding b\\nc\n", "adding {\"jsonrpc\":\"2.0\",\"id\":98}\n", "waiting\n"] {
         assert!(err.contains(p), "{:?} not on stderr: {}", p, err);
     }
     // A script's `print` is on stdout, as before.

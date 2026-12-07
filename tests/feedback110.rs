@@ -742,3 +742,85 @@ fn one_client_holds_at_most_an_eighth_of_the_budget() {
     let at = two("127.0.0.1".into());
     assert!(at[1] < at[0] + Duration::from_millis(900), "127.0.0.1: the second body waited: {:?}", at);
 }
+
+/// `quillo run` on `d`'s main.qwe with `extra`, stdout and stderr both in `d/log`, as a journal
+/// has them; its guard and port.
+fn start_journal(d: &Path, extra: &[&str]) -> (support::Guard, u16) {
+    let log = std::fs::File::create(d.join("log")).unwrap();
+    let mut child: Child = Command::new(env!("CARGO_BIN_EXE_quillo"))
+        .args(["run", "--no-wt", "--port", "0"])
+        .args(extra)
+        .arg(d.join("main.qwe"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log))
+        .spawn()
+        .expect("start quillo");
+    let port = support::port_in_log(&mut child, &d.join("log"), Duration::from_secs(60));
+    (support::Guard(child), port)
+}
+
+fn get(port: u16, path: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    write!(s, "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+const PRINTS: &str = "print(\"top\\nof the program\")\nroute GET /log ? { v: str } { print(v)\n print(\"two:\", v)\n return \"ok\" }\n";
+
+/// Q-1734: what a program that serves prints is one line, as Quillo's own log lines are: a
+/// visitor's line breaks, carriage returns and a terminal's controls (ESC, and C1's CSI, U+009B)
+/// written as escapes, a tab and other text as they are. Its top level, run before anyone asks,
+/// prints as before.
+#[test]
+fn a_servers_print_writes_one_line_and_no_terminal_controls() {
+    let d = support::temp_dir("feedback110-print");
+    std::fs::write(d.join("main.qwe"), PRINTS).unwrap();
+    let (_g, port) = start_journal(&d, &[]);
+    assert!(get(port, "/log?v=a%0aGET%20/admin%20-%3E%20200%20(0.1ms)%0d%1b%5b31mRED%c2%9b2J%09tab%20%c3%a9t%c3%a9").ends_with("ok"));
+    let log = log_says(&d, "GET /log");
+    assert!(log.contains("top\nof the program\n"), "{}", log);
+    let want = "a\\nGET /admin -> 200 (0.1ms)\\r\\x1b[31mRED\\x9b2J\ttab été";
+    assert!(log.lines().any(|l| l == want), "{}", log);
+    assert!(log.lines().any(|l| l == format!("two: {}", want)), "{}", log);
+    assert!(!log.lines().any(|l| l.starts_with("GET /admin")), "a forged line: {}", log);
+    assert!(!log.contains('\u{1b}') && !log.contains('\u{9b}') && !log.contains('\r'), "{:?}", log);
+}
+
+/// Q-1734: under `--log json` a printed line that is a JSON object is given as `{"print": ...}`,
+/// so no access line can be written by a visitor; any other line (an array, text that begins
+/// with `{`) is written as it is, escaped.
+#[test]
+fn under_log_json_a_printed_object_is_given_as_a_print() {
+    let d = support::temp_dir("feedback110-print-json");
+    std::fs::write(d.join("main.qwe"), "route GET /log ? { v: str } { print(v)\n return \"ok\" }\n").unwrap();
+    let (_g, port) = start_journal(&d, &["--log", "json"]);
+    let forged = r#"{"time":"2026-01-01T00:00:00Z","method":"GET","path":"/admin","status":200}"#;
+    let q = |s: &str| s.bytes().map(|b| format!("%{:02x}", b)).collect::<String>();
+    for v in [forged, " {\"a\":1}", "[1,2]", "{not json", "{\"a\":\"x\ny\"}"] {
+        assert!(get(port, &format!("/log?v={}", q(v))).ends_with("ok"));
+    }
+    let last = serde_json::json!({ "print": "{\"a\":\"x\\ny\"}" }).to_string();
+    let log = log_says(&d, &last);
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(!lines.contains(&forged), "a forged line: {}", log);
+    let wrapped = serde_json::json!({ "print": forged }).to_string();
+    assert!(lines.contains(&wrapped.as_str()), "{}", log);
+    assert!(lines.contains(&serde_json::json!({ "print": " {\"a\":1}" }).to_string().as_str()), "{}", log);
+    assert!(lines.contains(&"[1,2]") && lines.contains(&"{not json"), "{}", log);
+    // Its line break escaped first, `{"a":"x\ny"}` is an object still: given as a print.
+    assert!(lines.contains(&last.as_str()), "{}", log);
+}
+
+/// Q-1734: a script's `print` is its output: line breaks and controls written as they are.
+#[test]
+fn a_scripts_print_is_as_it_was() {
+    let d = support::temp_dir("feedback110-print-script");
+    std::fs::write(d.join("s.qwe"), "print(\"a\\nb\\u{1b}[1m\")\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run"]).arg(d.join("s.qwe")).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "a\nb\u{1b}[1m\n");
+}

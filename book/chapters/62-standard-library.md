@@ -171,7 +171,7 @@ What each does at its edges, where the answer is not what another language would
 | `min([])`, `max([])`, `first([])` | `null`; `sum([])` is `0`, and a sum of decimals stays exact; `sum` adds numbers only, and text stops it at its item (`` `sum` adds numbers; got the str "12.50" at item 1: use `float(...)` or `dec(...)` first ``), where it was joined after a `0` |
 | `sqrt(-1)` | `NaN`, while `math.sqrt(-1)` is an error, as in Python |
 | `pow(2, 10)` | an int, exact, or an overflow as `*` gives (`pow(2, 63)`, and `pow(2, 4294967296)`: a power of 2^32 or more is exact for a base of -1, 0 or 1, and an overflow for any other); a float on either side, or a negative power, gives a float; a decimal to an int's power, a decimal (see [Decimals](#decimals)) |
-| `print(a, b)` | the values as text, a space between, on stdout (the console in a page) |
+| `print(a, b)` | the values as text, a space between, on stdout (the console in a page); in a program that serves, one line, as the log's are (see [Logs and metrics](#logs-and-metrics)) |
 | `now()` | milliseconds since 1970, an int |
 | `sleep(ms)` | no maximum; other requests run meanwhile, and a request's sleep of 5 ms or more holds no thread (a timer wakes it), so a hundred streams sleeping in their loops hold up nothing; in a scheduled job or a tick, ends it (status 503) when the server stops or the program is loaded again, so a loop that runs for ever stops; in a stream (`stream`, `events`), a stop ends it as its next `send` would, as a client gone (not in a transaction, which finishes); a request waits it out (it is answered at a stop, however long it takes unless [`--drain`](#options-of-quillo-run) gives a time, and finishes on its version at a reload) |
 | `random_int(lo, hi)` | both ends included |
