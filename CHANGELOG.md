@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.8.26 (2026-12-07)
+
+The server's entry and exit points audited (`FEEDBACK110`, `Q-1730`–`Q-1735`): HTTP/2, HTTP/3 and TLS handshakes held to the connection limits, request bodies in flight bounded by `--max-bodies`, `print` in a server written as one line, and Quillo's own cookie names kept from `set_cookie`; and the plugin catalog's signature checked by `quillo install` (`FEEDBACK104`, `Q-1567`).
+
+### Upgrading
+
+- `set_cookie` and `delete_cookie` with a name that begins with `quillo_` (after `__Host-`, `__Secure-` or a mounted program's `name.`) are errors, and `quillo check` stops on one written out: give the program's cookie another name; the session is `set_session` and `end_session`'s (`Q-1735`).
+- In a program that serves, a printed line's line breaks and terminal controls are written as escapes, and under `--log json` a printed JSON object is written as `{"print": "..."}`: a log reader that took several lines from one `print` sees one (`Q-1734`). Scripts print as before.
+- A server holds at most `--max-bodies` of request bodies at once (default: a quarter of the machine's memory, at least 256 MB); past it an upload waits rather than fails. HTTP/2 and HTTP/3 take 128 streams at once a connection (were 256 and 1,024) (`Q-1733`).
+- `quillo install` from a registry other than quillolang.org needs `--registry-key KEY` or `--unsigned` (`Q-1567`).
 
 ### Security
 
