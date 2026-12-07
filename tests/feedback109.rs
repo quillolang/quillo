@@ -235,9 +235,18 @@ route GET /hello = "hello"
 mod q1701_stack_per_call {
     use super::*;
 
+    /// The least of three `per_call_once`: one reading of a process's resident memory can take
+    /// in more than the stack. CI's x86_64 Linux runner read 4,788 bytes a level for the ternary
+    /// once on 670b65d (the 0.8.26 release), where x86_64 Linux reads 2,637 to 2,785 for 0.8.25's
+    /// binary and 0.8.26's alike, five times each, and fb6b5e8, the same code, passed. Changed
+    /// with a reason: the bounds are as they were; one stray reading no longer decides.
+    fn per_call(name: &str, program: &str) -> u64 {
+        (0..3).map(|_| per_call_once(name, program)).min().unwrap()
+    }
+
     /// A script that waits at the bottom of `down(100)`, then of `down(1100)`, on a line of
     /// stdin: what the process grows by between them is what 1,000 calls more take.
-    fn per_call(name: &str, program: &str) -> u64 {
+    fn per_call_once(name: &str, program: &str) -> u64 {
         let dir = support::temp_dir(&format!("feedback109-q1701-{}", name));
         let file = dir.join("main.qwe");
         std::fs::write(&file, program).unwrap();
