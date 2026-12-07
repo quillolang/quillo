@@ -157,6 +157,9 @@ pub fn render() -> String {
     let _ = writeln!(s, "quillo_requests_in_progress {}", IN_PROGRESS.load(Relaxed));
     s.push_str("# HELP quillo_connections Open client connections.\n# TYPE quillo_connections gauge\n");
     let _ = writeln!(s, "quillo_connections {}", CONNECTIONS.load(Relaxed));
+    // How much of --max-bodies is held (FEEDBACK110.md, Q-1733; branch feedback110).
+    s.push_str("# HELP quillo_request_body_bytes Bytes of request bodies held, of --max-bodies.\n# TYPE quillo_request_body_bytes gauge\n");
+    let _ = writeln!(s, "quillo_request_body_bytes {}", crate::httpd::bodies_held());
     s.push_str("# HELP quillo_udp_received_total UDP packets received on ports the program listens on.\n# TYPE quillo_udp_received_total counter\n");
     let _ = writeln!(s, "quillo_udp_received_total {}", crate::udp::RECEIVED.load(Relaxed));
     s.push_str("# HELP quillo_udp_dropped_total UDP packets dropped because their port's queue was full.\n# TYPE quillo_udp_dropped_total counter\n");

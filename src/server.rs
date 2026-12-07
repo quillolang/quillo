@@ -7209,8 +7209,18 @@ pub(crate) fn plain_response(status: u16, msg: &str) -> HttpResponse {
 /// socket for live data and a connection, and past the soft limit, often 1024,
 /// new visitors hang while those here carry on (FEEDBACK24.md, Q-195; branch
 /// feedback24-fixes). A limit still too low for the pages allowed is said.
+/// A quarter of the machine's memory for request bodies held at once, unless --max-bodies said
+/// (FEEDBACK110.md, Q-1730, Q-1732 and Q-1733; branch feedback110). Where every server starts, as
+/// `take_descriptors` is.
+fn body_budget() {
+    if crate::httpd::MAX_BODIES.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        crate::httpd::MAX_BODIES.store(crate::httpd::default_max_bodies(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[cfg(unix)]
 fn take_descriptors() {
+    body_budget();
     let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: `r` is a live rlimit for the call to write and read.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) } != 0 {
@@ -7274,7 +7284,9 @@ pub fn process_limit_note() -> String {
 }
 
 #[cfg(not(unix))]
-fn take_descriptors() {}
+fn take_descriptors() {
+    body_budget();
+}
 
 #[cfg(not(unix))]
 fn threads_allowed(_: usize) {}

@@ -454,7 +454,9 @@ mod imp {
         let mut transport = quinn::TransportConfig::default();
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
         transport.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into().unwrap()));
-        transport.max_concurrent_bidi_streams(1024u32.into());
+        // 128 streams, as HTTP/2's: 1,024 each read a body whole (FEEDBACK110.md, Q-1732; branch
+        // feedback110).
+        transport.max_concurrent_bidi_streams(128u32.into());
         transport.max_concurrent_uni_streams(64u32.into());
         transport.stream_receive_window((512 * 1024u32).into());
         transport.receive_window((4 * 1024 * 1024u32).into());
@@ -560,6 +562,11 @@ mod imp {
         init_rx.recv().unwrap_or_else(|_| Err("HTTP/3 listener failed to start".into()))
     }
 
+    /// Most streams of one connection whose bodies wait for room in --max-bodies: each may hold its
+    /// window (512 KB) of the connection's (4 MB) unread, and seven leave room for the streams let
+    /// in (FEEDBACK110.md, Q-1732; branch feedback110).
+    const H3_WAITING: usize = 7;
+
     async fn serve_h3_endpoint(endpoint: quinn::Endpoint, apps: Arc<Vec<Arc<App>>>) {
         let stop = crate::httpd::stop_notice().notified();
         tokio::pin!(stop);
@@ -592,6 +599,8 @@ mod imp {
                 let Ok(mut server_conn) = builder.build(h3_conn).await else { return };
                 let stop_conn = crate::httpd::stop_notice().notified();
                 tokio::pin!(stop_conn);
+                // Its streams whose bodies wait for room in --max-bodies (see `handle_h3_stream`).
+                let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 loop {
                     let accepted = tokio::select! {
                         biased;
@@ -605,9 +614,10 @@ mod imp {
                         Ok(Some(resolver)) => {
                             let apps = apps.clone();
                             let peer_ip = peer_ip.clone();
+                            let waiting = waiting.clone();
                             tokio::spawn(async move {
                                 let Ok((req, stream)) = resolver.resolve_request().await else { return };
-                                handle_h3_stream(req, stream, apps, 0, peer_ip).await;
+                                handle_h3_stream(req, stream, apps, 0, peer_ip, waiting).await;
                             });
                         }
                         Ok(None) | Err(_) => break,
@@ -623,6 +633,7 @@ mod imp {
         apps: Arc<Vec<Arc<App>>>,
         start: usize,
         peer_ip: Arc<str>,
+        waiting: Arc<std::sync::atomic::AtomicUsize>,
     ) where
         T: h3::quic::BidiStream<Bytes> + Send + 'static,
         T::RecvStream: Send,
@@ -640,6 +651,34 @@ mod imp {
         let mut body = Vec::new();
         let may_have_body = !matches!(parts.method, http::Method::GET | http::Method::HEAD)
             || parts.headers.contains_key(http::header::CONTENT_LENGTH);
+        // Its size set aside of --max-bodies before any of it is read, until the request ends, as
+        // HTTP/2's: unread meanwhile, so the client is given no more room to send. One connection
+        // held 679 MB under --max-memory 64MB (FEEDBACK110.md, Q-1732; the user's decision A;
+        // branch feedback110).
+        let mut held = if may_have_body {
+            let n = crate::httpd::body_set_aside(&hs, max_body);
+            match crate::httpd::take_body(n, &peer_ip, false) {
+                Some(h) => h,
+                None => {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    // As HTTP/2's (`h2srv::H2_WAITING`): a waiting stream's window (512 KB) stays
+                    // unread in the connection's (4 MB); past H3_WAITING of them the streams let in
+                    // would be sent nothing more. One more is refused as not taken
+                    // (H3_REQUEST_REJECTED), which a client may send again.
+                    if waiting.fetch_add(1, SeqCst) >= H3_WAITING {
+                        waiting.fetch_sub(1, SeqCst);
+                        stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
+                        stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+                        return;
+                    }
+                    let h = crate::httpd::wait_body(n, &peer_ip).await;
+                    waiting.fetch_sub(1, SeqCst);
+                    h
+                }
+            }
+        } else {
+            crate::httpd::BodyHeld::none()
+        };
         if may_have_body {
             let slow = std::time::Duration::from_secs(30);
             let body_started = std::time::Instant::now();
@@ -673,6 +712,7 @@ mod imp {
                     }
                 }
             }
+            held.fit(body.len());
         }
         let body = if body.is_empty() || !has_ce {
             body

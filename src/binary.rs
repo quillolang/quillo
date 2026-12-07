@@ -2321,7 +2321,7 @@ fn ensure_unpacked(data_dir: &Path, meta: &PayloadMeta, compressed: &[u8]) -> Re
 /// prints the usage.
 const FORWARDED_VALUE_OPTIONS: &[&str] = &[
     "--port", "--host", "--listen", "--socket-mode", "--workers", "--instances", "--base",
-    "--max-body", "--max-compute", "--max-memory", "--max-connections", "--connections-per-client",
+    "--max-body", "--max-bodies", "--max-compute", "--max-memory", "--max-connections", "--connections-per-client",
     "--live-per-client", "--max-tool-calls", "--log", "--drain", "--trust-proxy", "--allowed-hosts",
     "--tls-cert", "--tls-key", "--wt-port", "--h3-port",
 ];

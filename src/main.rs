@@ -112,6 +112,8 @@ options for `run`:
   --instances N  run the program N times over, each on a core of its own
   --max-compute 2s  end a request that computes this long without letting go, as a 500
   --max-memory 512MB  end a request that would make one value bigger than this, as a 500
+  --max-bodies 2GB  request bodies held at once, all told; past it an upload waits to be read
+                 (default: a quarter of the machine's memory)
   --drain 30s    on a stop, cut off what is still running after this long (default: wait for it all)
   --trust-proxy A,B believe X-Forwarded-For and X-Forwarded-Proto from these addresses or networks
   --client-cert-header NAME  request.client_cert from this header of a --trust-proxy proxy
@@ -307,7 +309,7 @@ fn missing_program(args: &[String]) -> Option<&str> {
 /// value, not the program.
 const VALUE_OPTIONS: &[&str] = &[
     "--host", "--port", "--listen", "--socket-mode", "--policy", "--workers", "--register", "--service", "--service-url", "--service-name", "--base",
-    "--max-body", "--max-compute", "--max-memory", "--drain", "--max-tool-calls", "--allow-path", "--trust-proxy", "--live-per-client", "--max-connections", "--connections-per-client", "--allowed-hosts", "--instances", "--wt-port", "--h3-port", "--tls-cert", "--tls-key", "--log", "--open", "--env-file",
+    "--max-body", "--max-bodies", "--max-compute", "--max-memory", "--drain", "--max-tool-calls", "--allow-path", "--trust-proxy", "--live-per-client", "--max-connections", "--connections-per-client", "--allowed-hosts", "--instances", "--wt-port", "--h3-port", "--tls-cert", "--tls-key", "--log", "--open", "--env-file",
     "--scale", "--join", "--with", "--allow-join", "--join-as", "--client-cert-header", "--user-header", "--program-root", "--max-js", "-o", "--output", "--data", "--target", "--seed", "--no-seed",
 ];
 
@@ -1660,6 +1662,14 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             // A size, as `--max-body` takes one, that no one value a request makes may pass
             // (FEEDBACK71.md, Q-977; branch security). Less than a large value is refused: it would
             // refuse every one, whatever it said.
+            // FEEDBACK110.md, Q-1730, Q-1732 and Q-1733 (the user's decision A; branch feedback110).
+            ("--max-bodies", Some(v)) => match quillo::policy::size(v) {
+                Some(n) if n >= 1 << 20 => quillo::httpd::MAX_BODIES.store(n, std::sync::atomic::Ordering::SeqCst),
+                _ => {
+                    eprintln!("quillo: --max-bodies is a size of 1MB or more, such as 512MB or 2GB (or a number of bytes), got {:?}", v);
+                    return Err(2);
+                }
+            },
             ("--max-memory", Some(v)) => match quillo::policy::size(v) {
                 Some(n) if n >= quillo::httpd::LARGE => quillo::httpd::limit_memory(n as u64),
                 _ => {

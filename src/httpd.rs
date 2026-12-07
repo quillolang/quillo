@@ -946,6 +946,12 @@ struct Conn {
     tls: Option<tokio_rustls::rustls::ServerConnection>,
     /// Whether the connection's first bytes have been checked for HTTP/2 prior-knowledge preface.
     h2_checked: bool,
+    /// What its body holds of `--max-bodies`, from when it begins to arrive until its answer is
+    /// written (FEEDBACK110.md, Q-1733; branch feedback110).
+    body: BodyHeld,
+    /// The bytes its body waits for in `--max-bodies` (0: none): meanwhile nothing more is read from
+    /// it, and its body's timers wait too (`sweep` lets it in when there is room).
+    waits: usize,
 }
 
 /// Room in a connection's input past the head and the body, for chunk
@@ -1842,6 +1848,8 @@ impl Loop {
             https,
             tls,
             h2_checked: https,
+            body: BodyHeld::none(),
+            waits: 0,
         }));
         crate::metrics::CONNECTIONS.fetch_add(1, SeqCst);
         // Its first request has often arrived with it.
@@ -1860,6 +1868,26 @@ impl Loop {
         let idle = idle();
         for i in 0..self.slots.len() {
             let Slot::Idle(c) = &mut self.slots[i] else { continue };
+            // A body waiting for room in --max-bodies: let in when there is some, its timers from
+            // then; meanwhile none of them runs (FEEDBACK110.md, Q-1733; branch feedback110).
+            if c.waits > 0 {
+                if let Some(h) = take_body(c.waits, &c.peer, false) {
+                    c.body = h;
+                    c.waits = 0;
+                    c.active = now;
+                    c.body_from = Some((now, c.got));
+                    self.ready.push_back(i);
+                }
+                continue;
+            }
+            // Room in an empty input past 1 MiB (a body in chunks, or one sent with the next
+            // request, copied out of it), let go of after a second without a read: kept, it
+            // stayed with the connection, counted nowhere in --max-bodies (FEEDBACK110.md,
+            // Q-1733; branch feedback110). Let go of as each body was taken out, a connection
+            // sending one after another wrote each into new pages: 2 MiB bodies 8% slower.
+            if c.input.is_empty() && c.input.capacity() > 1 << 20 && now.duration_since(c.active) >= Duration::from_secs(1) {
+                c.input = Vec::new();
+            }
             let stale = match c.receiving {
                 _ if c.lingering => now.duration_since(c.active) > LINGER,
                 // A head must come whole in time; a body may take as long as it keeps coming,
@@ -2006,6 +2034,21 @@ impl Loop {
             c.full = true;
             return self.start(i, c, items);
         }
+        // A body waiting for room in --max-bodies: nothing more is read until it has some
+        // (FEEDBACK110.md, Q-1733; branch feedback110).
+        if c.waits > 0 {
+            match take_body(c.waits, &c.peer, false) {
+                Some(h) => {
+                    c.body = h;
+                    c.waits = 0;
+                    c.body_from = Some((self.now, c.got));
+                }
+                None => {
+                    self.slots[i] = Slot::Idle(c);
+                    return;
+                }
+            }
+        }
         let mut ended = false;
         let told_end = self.ended.remove(&i);
         let chunk = &mut self.chunk;
@@ -2016,6 +2059,15 @@ impl Loop {
             // No more than a request can take: the rest waits in the socket
             // until the requests read so far are taken out.
             if c.input.len() >= cap {
+                c.full = true;
+                break;
+            }
+            // Where a whole body might not fit in --max-bodies, no more than a head and a small
+            // body before the head is read: a body that begins there is set aside, or waits,
+            // before the rest is read. Read to the end at once, a fast sender's 1 MiB was all in
+            // memory before it was counted (FEEDBACK110.md, Q-1733; branch feedback110). Each stop
+            // takes out a request or begins a body, so it cannot come round again for nothing.
+            if c.body_of.is_none() && c.input.len() >= MAX_HEAD + SMALL_BODY && bodies_tight(cap) {
                 c.full = true;
                 break;
             }
@@ -2216,6 +2268,12 @@ impl Loop {
                         }
                         self.workers.push(done.worker);
                         let mut conn = done.conn;
+                        // Its request has ended: what its body held of --max-bodies is given
+                        // back, unless the next request's body has begun, whose it then is
+                        // (FEEDBACK110.md, Q-1733; branch feedback110).
+                        if conn.body_of.is_none() {
+                            conn.body = BodyHeld::none();
+                        }
                         // A request that had partly arrived before these answers, and waited
                         // unread while they were made, is timed from their end, as its idleness
                         // is: timed from before them, a pipelined request behind an answer of over
@@ -2359,6 +2417,24 @@ fn take_requests(c: &mut Conn, max_body: usize, now: Instant) -> Vec<Item> {
                 if body && c.body_of.is_none() {
                     c.body_of = Some(request_line(&c.input));
                     c.body_from = Some((now, c.got));
+                    // Its size set aside of --max-bodies before more of it is read; where it does
+                    // not fit, the connection waits (`Loop::serve`, `Loop::sweep`). 100 uploads of
+                    // 8 MiB held 1.4 GB under --max-memory 64MB (FEEDBACK110.md, Q-1733; the
+                    // user's decision A; branch feedback110).
+                    let said = said_length(&c.input);
+                    let n = said.map_or(max_body, |n| n.min(max_body));
+                    match take_body(n, &c.peer, false) {
+                        Some(h) => c.body = h,
+                        None => c.waits = n,
+                    }
+                    // Let in, room for the head and the length it says, at once: the input goes
+                    // with a large body (`take_one_with`), and the next one's, grown by doubling,
+                    // was copied as it came (FEEDBACK110.md, Q-1733; branch feedback110).
+                    if let Some(n) = said.filter(|&n| c.waits == 0 && n > SMALL_BODY && n <= max_body) {
+                        if let Some(p) = c.input.windows(4).position(|w| w == b"\r\n\r\n") {
+                            c.input.reserve_exact((p + 4 + n).saturating_sub(c.input.len()));
+                        }
+                    }
                 }
                 if expects_continue && !c.continued {
                     c.continued = true;
@@ -2378,6 +2454,16 @@ fn take_requests(c: &mut Conn, max_body: usize, now: Instant) -> Vec<Item> {
                 break;
             }
             Taken::Item(item) => {
+                // A body that came whole with its head, read already: counted, whatever is held.
+                // One set aside as it began: given back to its size.
+                if let Item::Request { req, .. } = &item {
+                    let n = req.body.len();
+                    if c.body.bytes() > 0 {
+                        c.body.fit(n);
+                    } else if n > SMALL_BODY {
+                        c.body = take_body(n, &c.peer, true).unwrap_or_else(BodyHeld::none);
+                    }
+                }
                 c.receiving = None;
                 c.body_of = None;
                 c.body_from = None;
@@ -2393,6 +2479,16 @@ fn take_requests(c: &mut Conn, max_body: usize, now: Instant) -> Vec<Item> {
 enum Taken {
     Need { expects_continue: bool, body: bool },
     Item(Item),
+}
+
+/// The `Content-Length` the head at the start of `input` says, if it says one.
+fn said_length(input: &[u8]) -> Option<usize> {
+    let head = &input[..input.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(input.len())];
+    head.split(|&b| b == b'\n').skip(1).find_map(|l| {
+        let l = std::str::from_utf8(l).ok()?;
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+    })
 }
 
 /// A request's first line as the log writes it: at most 200 bytes, a launch token masked.
@@ -2483,9 +2579,23 @@ fn take_one_with(input: &mut Vec<u8>, chunked: &mut Option<Dechunk>, peer: &str,
             *chunked = None;
             Taken::Item(Item::Bad(status, why, line, detail))
         }
-        Parsed::Done { req, len, keep_alive, http10 } => {
+        Parsed::Done { mut req, len, keep_alive, http10, body_at } => {
             *chunked = None;
-            input.drain(..len);
+            match body_at {
+                // The body ends the input: the input itself, its head taken off the front, so the
+                // body is in memory once and the room goes with the request.
+                Some(at) if len == input.len() => {
+                    input.drain(..at);
+                    req.body = std::mem::take(input);
+                }
+                Some(at) => {
+                    req.body = input[at..len].to_vec();
+                    input.drain(..len);
+                }
+                None => {
+                    input.drain(..len);
+                }
+            }
             Taken::Item(Item::Request { req, keep_alive, http10 })
         }
     }
@@ -2952,6 +3062,202 @@ fn place_for(peer: &SocketAddr) -> Option<Place> {
     Some(Place(Some(key)))
 }
 
+/// `--max-bodies`: the bytes of request bodies the server holds at once, on every protocol, from
+/// when a body begins to arrive until its request ends. Past it a body waits to be read, so an
+/// upload slows down rather than fails: one HTTP/2 connection held 326 MB of bodies under
+/// `--max-memory 64MB`, an HTTP/3 one 679 MB, and 100 HTTP/1 uploads 1.4 GB (FEEDBACK110.md,
+/// Q-1730, Q-1732 and Q-1733; the user's decision A of 2026-12-07; branch feedback110). 0 until
+/// the server starts, which sets the default (`default_max_bodies`).
+pub static MAX_BODIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Bodies this small are not counted: one at a time per connection, and connections are limited,
+/// they are bounded already, and the ordinary request with a body (a form, some JSON) pays nothing.
+pub(crate) const SMALL_BODY: usize = 64 << 10;
+
+/// What one client (an address, or an IPv6 /64) may hold of `MAX_BODIES`: one that sends slowly
+/// (1 KiB/s is allowed) holds what it has reserved for as long as it takes, and must not hold it
+/// all and keep everyone's uploads waiting.
+const BODIES_SHARE: usize = 8;
+
+/// Body bytes held now, all told and by client (of those held to `BODIES_SHARE`).
+struct Bodies {
+    all: usize,
+    by_client: Option<HashMap<String, usize>>,
+}
+
+static BODIES: Mutex<Bodies> = Mutex::new(Bodies { all: 0, by_client: None });
+
+/// `BODIES.all` as last written, read without the lock: whether a whole body would fit anyway
+/// (`bodies_tight`), as an HTTP/1 connection reads.
+static BODIES_ALL: AtomicUsize = AtomicUsize::new(0);
+
+/// HTTP/2 and HTTP/3 streams waiting in `wait_body`: none, and a give-back wakes no one.
+static BODIES_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether `n` more bytes could fail to fit in `MAX_BODIES` now: an HTTP/1 connection then stops
+/// reading at a head and a small body, to set its body aside before the rest is read (`serve`).
+/// With room, it reads on, as before: stopping cost a request of 256 KiB 0.8%.
+fn bodies_tight(n: usize) -> bool {
+    let most = MAX_BODIES.load(std::sync::atomic::Ordering::Relaxed);
+    most != 0 && BODIES_ALL.load(std::sync::atomic::Ordering::Relaxed).saturating_add(n) > most
+}
+
+/// Woken each time body bytes are given back, for the HTTP/2 and HTTP/3 streams that wait; a loop's
+/// waiting connections are tried again as it sweeps (`Loop::sweep`).
+fn bodies_freed() -> &'static tokio::sync::Notify {
+    static FREED: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    FREED.get_or_init(tokio::sync::Notify::new)
+}
+
+/// The default `--max-bodies`: a quarter of the machine's memory, at least 256 MB.
+pub fn default_max_bodies() -> usize {
+    (physical_memory() / 4).max(256 << 20)
+}
+
+#[cfg(unix)]
+fn physical_memory() -> usize {
+    // SAFETY: sysconf reads a system value and has no other effect.
+    let (pages, size) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    if pages > 0 && size > 0 { (pages as usize).saturating_mul(size as usize) } else { 0 }
+}
+
+#[cfg(not(unix))]
+fn physical_memory() -> usize {
+    4 << 30
+}
+
+/// The client a connection from `ip` counts for under the limits by client, or None for this
+/// machine and the proxies `--trust-proxy` names, which bring many clients.
+fn client_held(ip: std::net::IpAddr) -> Option<String> {
+    let ip = match ip {
+        std::net::IpAddr::V6(a) => a.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+        v4 => v4,
+    };
+    if ip.is_loopback() || TRUSTED.get().is_some_and(|nets| trusted(ip, nets)) {
+        return None;
+    }
+    Some(crate::statics::client_of(&ip.to_string()))
+}
+
+/// The bytes a body holds of `MAX_BODIES`, given back when it is dropped: when its request ends,
+/// or when it is refused or cut off. Dropped, never left behind: a body counted for good would
+/// keep every upload after it waiting.
+pub(crate) struct BodyHeld {
+    n: usize,
+    client: Option<String>,
+}
+
+impl Drop for BodyHeld {
+    fn drop(&mut self) {
+        self.give_back(self.n);
+    }
+}
+
+impl BodyHeld {
+    /// None held: a body too small to count.
+    pub(crate) fn none() -> BodyHeld {
+        BodyHeld { n: 0, client: None }
+    }
+
+    /// What it holds.
+    pub(crate) fn bytes(&self) -> usize {
+        self.n
+    }
+
+    /// The body ended at `real` bytes, less than it set aside (`--max-body` for one whose length
+    /// was not said): the rest is given back.
+    pub(crate) fn fit(&mut self, real: usize) {
+        if real < self.n {
+            self.give_back(self.n - real);
+        }
+    }
+
+    fn give_back(&mut self, k: usize) {
+        if k == 0 {
+            return;
+        }
+        self.n -= k;
+        {
+            let mut b = BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            b.all = b.all.saturating_sub(k);
+            BODIES_ALL.store(b.all, std::sync::atomic::Ordering::Relaxed);
+            if let (Some(c), Some(m)) = (&self.client, b.by_client.as_mut()) {
+                match m.get(c).copied().unwrap_or(0) {
+                    held if held <= k => m.remove(c),
+                    held => m.insert(c.clone(), held - k),
+                };
+            }
+        }
+        if BODIES_WAITING.load(SeqCst) > 0 {
+            bodies_freed().notify_waiters();
+        }
+    }
+}
+
+/// `n` bytes of `MAX_BODIES` for a body from `peer` (an address), if they fit: in all, and in the
+/// client's share. One that does not fit is let in still when nothing else is held, in all or by
+/// its client, or a body larger than the budget, or than a share, would wait for good. `force`:
+/// counted whatever is held (a body that arrived whole, read already).
+pub(crate) fn take_body(n: usize, peer: &str, force: bool) -> Option<BodyHeld> {
+    if n <= SMALL_BODY {
+        return Some(BodyHeld::none());
+    }
+    let most = MAX_BODIES.load(SeqCst);
+    let client = peer.parse::<std::net::IpAddr>().ok().and_then(client_held);
+    let mut b = BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mine = client.as_ref().and_then(|c| b.by_client.as_ref().and_then(|m| m.get(c).copied())).unwrap_or(0);
+    let fits = most == 0 || b.all == 0 || b.all.saturating_add(n) <= most;
+    let in_share = most == 0 || mine == 0 || mine.saturating_add(n) <= most / BODIES_SHARE;
+    if !force && !(fits && in_share) {
+        return None;
+    }
+    b.all = b.all.saturating_add(n);
+    BODIES_ALL.store(b.all, std::sync::atomic::Ordering::Relaxed);
+    if let Some(c) = &client {
+        *b.by_client.get_or_insert_with(HashMap::new).entry(c.clone()).or_insert(0) += n;
+    }
+    Some(BodyHeld { n, client })
+}
+
+/// What a body sets aside of `MAX_BODIES` before it is read: the length its head says
+/// (`content-length`, as `hs` has it, lowercase), or `max_body` where it says none; never more
+/// than `max_body`, past which it is refused anyway.
+pub(crate) fn body_set_aside(hs: &[(String, String)], max_body: usize) -> usize {
+    hs.iter()
+        .find(|(k, _)| k == "content-length")
+        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        .map_or(max_body, |n| n.min(max_body))
+}
+
+/// `take_body`, waiting until the bytes fit: an HTTP/2 or HTTP/3 stream, whose data meanwhile stays
+/// with the connection, unread, so the client is given no more room to send.
+pub(crate) async fn wait_body(n: usize, peer: &str) -> BodyHeld {
+    struct Waiting;
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            BODIES_WAITING.fetch_sub(1, SeqCst);
+        }
+    }
+    // Counted before it looks, so a give-back after the look wakes it.
+    BODIES_WAITING.fetch_add(1, SeqCst);
+    let _waiting = Waiting;
+    loop {
+        // Asked to be woken before looking, so a give-back between the look and the wait is seen.
+        let freed = bodies_freed().notified();
+        tokio::pin!(freed);
+        freed.as_mut().enable();
+        if let Some(h) = take_body(n, peer, false) {
+            return h;
+        }
+        freed.await;
+    }
+}
+
+/// Body bytes held now, all told (the tests' and `/_quillo/metrics`' view).
+pub fn bodies_held() -> usize {
+    BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).all
+}
+
 /// Said in the log at most once a minute.
 fn refused_connection(why: &str) {
     static SAID: Mutex<Option<Instant>> = Mutex::new(None);
@@ -3176,7 +3482,9 @@ enum Parsed {
     /// More is needed; `body` when the head is read.
     Need { expects_continue: bool, body: bool },
     Bad(u16, &'static str),
-    Done { req: HttpRequest, len: usize, keep_alive: bool, http10: bool },
+    /// `body_at`: where in the input its body starts, when it is left there for the caller to
+    /// take out (`req.body` empty till then).
+    Done { req: HttpRequest, len: usize, keep_alive: bool, http10: bool, body_at: Option<usize> },
 }
 
 /// `chunked_so_far` is what is decoded of a chunked body arriving in `buf`
@@ -3260,6 +3568,7 @@ fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<De
         0 => connection.contains("keep-alive"),
         _ => !connection.contains("close"),
     };
+    let mut body_at = None;
     let (body, len) = if chunked {
         let d = chunked_so_far.get_or_insert_with(|| Dechunk::new(head));
         if d.head != head {
@@ -3279,7 +3588,19 @@ fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<De
         if buf.len() < head + n {
             return Parsed::Need { expects_continue, body: true };
         }
-        (buf[head..head + n].to_vec(), head + n)
+        // A large body not coded, with more than half of --max-bodies held, is left where it is
+        // for `take_one_with` to take out of the input: copied out here, it was in memory twice
+        // while its request ran, and the input's room stayed with the connection, counted nowhere
+        // in --max-bodies: 100 uploads of 8 MiB under --max-bodies 128MB held 400 MB
+        // (FEEDBACK110.md, Q-1733; branch feedback110). Below half, copied, as before: the input
+        // taken each time, a connection sending one after another wrote each into new pages and
+        // 2 MiB bodies were 8% slower.
+        if n > SMALL_BODY && bodies_tight(MAX_BODIES.load(std::sync::atomic::Ordering::Relaxed) / 2) && !hs.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")) {
+            body_at = Some(head);
+            (Vec::new(), head + n)
+        } else {
+            (buf[head..head + n].to_vec(), head + n)
+        }
     };
     // One `Host`, a host and a port, as RFC 9112 §3.2 asks: with two, a proxy routing by the first
     // and this server answering for the last disagree about whose site it is. A request in the
@@ -3329,6 +3650,7 @@ fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<De
         len,
         keep_alive,
         http10: version == 0,
+        body_at,
     }
 }
 

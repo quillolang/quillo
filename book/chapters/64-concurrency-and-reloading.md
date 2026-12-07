@@ -685,6 +685,7 @@ What it reports:
 | `quillo_requests_total` | requests answered, by status class |
 | `quillo_request_duration_seconds` | a histogram (1 ms, 2.5, 5, 10, 25, 50, 100, 250 ms, 1 s, 5 s) |
 | `quillo_requests_in_progress`, `quillo_connections` | now |
+| `quillo_request_body_bytes` | bytes of request bodies held now, of `--max-bodies` *(since 0.8.26)* |
 | `quillo_prefetches_total{result}` | pages asked for ahead of a click: `answered`, `refused`, `used` |
 | `quillo_later_total{result}` | tries of calls made later: `delivered`, `again`, `failed` (given up on) |
 | `quillo_live_pages`, `quillo_live_refused_total` | pages waiting for live data, and those refused a place |

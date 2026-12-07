@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const HOME: &str = "route GET / { return \"home\" }\n";
+const HOME: &str = "route GET / { return \"home\" }\nroute POST /up { sleep(1000)\n return `${len(request.body)}` }\nroute POST /echo { return request.body }\n";
 
 fn folder(name: &str) -> PathBuf {
     let d = support::temp_dir(&format!("feedback110-{}", name));
@@ -388,4 +388,357 @@ fn http3_connections_are_held_to_the_limit_while_they_last() {
     });
     let log = log_says(&d, "a connection is closed as it comes: 3 connections are open");
     assert!(log.contains("a connection is closed as it comes: 3 connections are open"), "{}", log);
+}
+
+/// HTTP/3 `POST /up` with a body of `n` bytes, its length said; the answer's status and text, and
+/// when it came. Within 60 s.
+async fn h3_post(ep: &quinn::Endpoint, port: u16, n: usize) -> Option<(u16, String, Instant)> {
+    let go = async {
+        let conn = ep.connect(format!("127.0.0.1:{}", port).parse().unwrap(), "localhost").ok()?.await.ok()?;
+        let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(conn.clone())).await.ok()?;
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let req = http::Request::post(format!("https://localhost:{}/up", port)).header("content-length", n.to_string()).body(()).unwrap();
+        let mut s = send.send_request(req).await.ok()?;
+        s.send_data(bytes::Bytes::from(vec![b'x'; n])).await.ok()?;
+        s.finish().await.ok()?;
+        let answer = s.recv_response().await.ok()?;
+        let mut got = Vec::new();
+        while let Some(mut chunk) = s.recv_data().await.ok()? {
+            use bytes::Buf;
+            got.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        let _keep = conn;
+        Some((answer.status().as_u16(), String::from_utf8_lossy(&got).into_owned(), Instant::now()))
+    };
+    tokio::time::timeout(Duration::from_secs(60), go).await.ok().flatten()
+}
+
+/// Q-1732's bodies, under `--max-bodies 3MB`: four bodies of 1 MiB at once, each held until its
+/// request ends (a second): three are read at once, the fourth waits for one of them to end, and
+/// none fails.
+#[test]
+fn http3_bodies_past_the_budget_wait_and_are_all_answered() {
+    let d = folder("h3-bodies");
+    let (cert, key) = tls_files(&d);
+    let (_g, port) = start(&d, &["--https", "--tls-cert", &cert, "--tls-key", &key, "--max-bodies", "3MB"]);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let ep = h3_endpoint();
+        // The UDP port is said after the TCP one: tried until it answers.
+        drop(h3_let_in_again(&ep, port).await);
+        let began = Instant::now();
+        let all: Vec<_> = (0..4).map(|_| { let ep = ep.clone(); tokio::spawn(async move { h3_post(&ep, port, 1 << 20).await }) }).collect();
+        let mut done = Vec::new();
+        for t in all {
+            done.push(t.await.unwrap().expect("an answer within 60 s"));
+        }
+        for (status, text, _) in &done {
+            assert_eq!((*status, text.as_str()), (200, "1048576"));
+        }
+        let mut at: Vec<Duration> = done.iter().map(|(_, _, t)| t.duration_since(began)).collect();
+        at.sort();
+        // Three ended after their second; the fourth was read only then, and ended a second later.
+        assert!(at[3] >= at[0] + Duration::from_millis(900), "the fourth body did not wait: {:?}", at);
+    });
+}
+
+/// One HTTP/3 connection's twelve bodies of 1 MiB under `--max-bodies 3MB`: three read at once,
+/// seven wait (the most one connection may: their unread data fills its window), and the other two
+/// are refused as not taken (H3_REQUEST_REJECTED), to be sent again; every one that waited is
+/// answered.
+#[test]
+fn one_http3_connections_bodies_wait_up_to_seven_and_the_rest_are_refused() {
+    let d = folder("h3-one");
+    let (cert, key) = tls_files(&d);
+    let (_g, port) = start(&d, &["--https", "--tls-cert", &cert, "--tls-key", &key, "--max-bodies", "3MB"]);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let ep = h3_endpoint();
+        drop(h3_let_in_again(&ep, port).await);
+        let conn = ep.connect(format!("127.0.0.1:{}", port).parse().unwrap(), "localhost").unwrap().await.unwrap();
+        let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(conn.clone())).await.unwrap();
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let began = Instant::now();
+        let all: Vec<_> = (0..12)
+            .map(|i| {
+                let mut send = send.clone();
+                tokio::spawn(async move {
+                    let go = async {
+                        let req = http::Request::post(format!("https://localhost:{}/up", port)).header("content-length", (1usize << 20).to_string()).body(()).unwrap();
+                        let mut s = send.send_request(req).await.map_err(|e| format!("send_request: {}", e))?;
+                        s.send_data(bytes::Bytes::from(vec![b'x'; 1 << 20])).await.map_err(|e| format!("send_data: {}", e))?;
+                        s.finish().await.map_err(|e| format!("finish: {}", e))?;
+                        let answer = s.recv_response().await.map_err(|e| format!("recv_response: {}", e))?;
+                        Ok::<_, String>((answer.status().as_u16(), began.elapsed()))
+                    };
+                    let r = tokio::time::timeout(Duration::from_secs(60), go).await.unwrap_or_else(|_| Err("no answer in 60 s".into()));
+                    eprintln!("stream {}: {:?}", i, r);
+                    r
+                })
+            })
+            .collect();
+        let mut answered = 0;
+        let mut refused = 0;
+        for t in all {
+            match t.await.unwrap() {
+                Ok((200, _)) => answered += 1,
+                Err(e) if e.contains("no answer") => panic!("a stream was never answered"),
+                _ => refused += 1,
+            }
+        }
+        assert_eq!((answered, refused), (10, 2));
+        let _keep = conn;
+    });
+}
+
+/// Q-1730's bodies on one h2c connection under `--max-bodies 3MB`: twelve of 1 MiB, each held until
+/// its request ends (a second). Three are read at once, three wait (the most one connection may:
+/// their unread data fills its window), the other six are refused as not taken (REFUSED_STREAM), to
+/// be sent again; every one that waited is answered. And on bodies of their own connections, the
+/// fourth waits for one of the first three to end.
+#[test]
+fn http2_bodies_past_the_budget_wait_up_to_three_a_connection() {
+    let d = folder("h2-bodies");
+    let (_g, port) = start(&d, &["--max-bodies", "3MB"]);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let post = |send: h2::client::SendRequest<bytes::Bytes>, began: Instant| async move {
+            let go = async {
+                let mut send = send.ready().await.map_err(|e| format!("ready: {}", e))?;
+                let req = http::Request::post("http://localhost/up").header("content-length", (1usize << 20).to_string()).body(()).unwrap();
+                let (answer, mut body) = send.send_request(req, false).map_err(|e| format!("send_request: {}", e))?;
+                let mut left = bytes::Bytes::from(vec![b'x'; 1 << 20]);
+                while !left.is_empty() {
+                    body.reserve_capacity(left.len());
+                    // None: the stream was reset; the answer says why.
+                    let Some(room) = std::future::poll_fn(|cx| body.poll_capacity(cx)).await else { break };
+                    let room = room.map_err(|e| format!("capacity: {}", e))?;
+                    let part = left.split_to(room.min(left.len()));
+                    body.send_data(part, left.is_empty()).map_err(|e| format!("send_data: {}", e))?;
+                }
+                let answer = answer.await.map_err(|e| format!("answer: {}", e))?;
+                let mut got = Vec::new();
+                let mut rb = answer.into_body();
+                while let Some(c) = rb.data().await {
+                    let c = c.map_err(|e| format!("data: {}", e))?;
+                    got.extend_from_slice(&c);
+                    let _ = rb.flow_control().release_capacity(c.len());
+                }
+                Ok::<_, String>((String::from_utf8_lossy(&got).into_owned(), began.elapsed()))
+            };
+            tokio::time::timeout(Duration::from_secs(60), go).await.unwrap_or_else(|_| Err("no answer in 60 s".into()))
+        };
+        // One connection, twelve bodies.
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (send, conn) = h2::client::handshake(tcp).await.unwrap();
+        let driver = tokio::spawn(async move { let _ = conn.await; });
+        let began = Instant::now();
+        let all: Vec<_> = (0..12).map(|_| tokio::spawn(post(send.clone(), began))).collect();
+        let (mut answered, mut refused) = (0, 0);
+        for t in all {
+            match t.await.unwrap() {
+                Ok((text, _)) => {
+                    assert_eq!(text, "1048576");
+                    answered += 1;
+                }
+                Err(e) if e.contains("no answer") => panic!("a stream was never answered"),
+                Err(e) => {
+                    assert!(e.contains("REFUSED_STREAM") || e.contains("refused"), "{}", e);
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!((answered, refused), (6, 6));
+        driver.abort();
+        // Four connections, a body each: the fourth waits for one of the first three to end.
+        let mut sends = Vec::new();
+        for _ in 0..4 {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let (send, conn) = h2::client::handshake(tcp).await.unwrap();
+            tokio::spawn(async move { let _ = conn.await; });
+            sends.push(send);
+        }
+        let began = Instant::now();
+        let all: Vec<_> = sends.into_iter().map(|s| tokio::spawn(post(s, began))).collect();
+        let mut at = Vec::new();
+        for t in all {
+            let (text, t) = t.await.unwrap().expect("answered");
+            assert_eq!(text, "1048576");
+            at.push(t);
+        }
+        at.sort();
+        assert!(at[3] >= at[0] + Duration::from_millis(900), "the fourth body did not wait: {:?}", at);
+    });
+}
+
+/// `quillo_request_body_bytes` on `/_quillo/metrics` (served with `--metrics`), once it reads `want`,
+/// within 30 s; what it last read.
+fn body_bytes_come_to(port: u16, want: i64) -> i64 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let n = support::send(port, "GET", "/_quillo/metrics", &[], "").body.lines().find_map(|l| l.strip_prefix("quillo_request_body_bytes ")).and_then(|n| n.parse().ok()).unwrap_or(-1);
+        if n == want || Instant::now() > deadline {
+            return n;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// HTTP/1.1 `POST /up` with `n` bytes, its length said, or in chunks; the answer's text and when it
+/// came.
+fn h1_post(port: u16, n: usize, chunked: bool) -> (String, Instant) {
+    h1_post_to("127.0.0.1", port, n, chunked)
+}
+
+fn h1_post_to(ip: &str, port: u16, n: usize, chunked: bool) -> (String, Instant) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect((ip, port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    if chunked {
+        write!(s, "POST /up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        for _ in 0..n / (64 << 10) {
+            write!(s, "{:x}\r\n", 64 << 10).unwrap();
+            s.write_all(&vec![b'x'; 64 << 10]).unwrap();
+            s.write_all(b"\r\n").unwrap();
+        }
+        s.write_all(b"0\r\n\r\n").unwrap();
+    } else {
+        write!(s, "POST /up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", n).unwrap();
+        s.write_all(&vec![b'x'; n]).unwrap();
+    }
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let out = String::from_utf8_lossy(&out).into_owned();
+    (out.split_once("\r\n\r\n").map_or(out.clone(), |(_, b)| b.to_string()), Instant::now())
+}
+
+/// Q-1733 on HTTP/1.1, under `--max-bodies 3MB`: four uploads of 1 MiB at once, each held until its
+/// request ends (a second): the fourth waits for one of the first three to end, and none fails. A
+/// body in chunks sets aside `--max-body` and gives back the rest; one cut off halfway gives back
+/// what it held; and nothing is left held after them.
+#[test]
+fn http1_bodies_past_the_budget_wait_and_nothing_is_left_held() {
+    let d = folder("h1-bodies");
+    let (_g, port) = start(&d, &["--max-bodies", "3MB", "--metrics"]);
+    let began = Instant::now();
+    let all: Vec<_> = (0..4).map(|_| std::thread::spawn(move || h1_post(port, 1 << 20, false))).collect();
+    let mut at = Vec::new();
+    for t in all {
+        let (text, t) = t.join().unwrap();
+        assert_eq!(text, "1048576");
+        at.push(t.duration_since(began));
+    }
+    at.sort();
+    assert!(at[3] >= at[0] + Duration::from_millis(900), "the fourth body did not wait: {:?}", at);
+    assert_eq!(body_bytes_come_to(port, 0), 0, "held after four uploads");
+    // In chunks: --max-body (10 MiB) set aside, which leaves the 3 MB budget none for another.
+    assert_eq!(h1_post(port, 1 << 20, true).0, "1048576");
+    assert_eq!(body_bytes_come_to(port, 0), 0, "held after a body in chunks");
+    // Cut off halfway: given back when the server sees the connection end.
+    {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(s, "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", 2 << 20).unwrap();
+        s.write_all(&vec![b'x'; 1 << 20]).unwrap();
+        assert_eq!(body_bytes_come_to(port, 2 << 20), 2 << 20, "a body under way not counted");
+    }
+    assert_eq!(body_bytes_come_to(port, 0), 0, "held after a body cut off");
+    // Over --max-body: 413, and what it set aside given back.
+    {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        write!(s, "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", 20 << 20).unwrap();
+        let _ = s.write_all(&vec![b'x'; 256 << 10]);
+        let mut out = vec![0u8; 64];
+        let n = s.read(&mut out).unwrap_or(0);
+        assert!(String::from_utf8_lossy(&out[..n]).starts_with("HTTP/1.1 413"), "{}", String::from_utf8_lossy(&out[..n]));
+    }
+    assert_eq!(body_bytes_come_to(port, 0), 0, "held after a body over --max-body");
+}
+
+/// One answer read off a kept-alive HTTP/1.1 connection: its body, by its Content-Length.
+fn h1_answer(s: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut got = Vec::new();
+    let mut one = [0u8; 1];
+    while !got.ends_with(b"\r\n\r\n") {
+        assert_eq!(s.read(&mut one).unwrap(), 1, "the connection ended: {}", String::from_utf8_lossy(&got));
+        got.push(one[0]);
+    }
+    let head = String::from_utf8_lossy(&got).to_lowercase();
+    let n: usize = head.split("content-length:").nth(1).and_then(|r| r.split("\r\n").next()).map(|v| v.trim().parse().unwrap()).unwrap();
+    let mut body = vec![0u8; n];
+    s.read_exact(&mut body).unwrap();
+    String::from_utf8(body).unwrap()
+}
+
+/// Q-1733: past half of `--max-bodies` a large body is taken out of its connection's input, not
+/// copied: whole and as sent when it ends the input, and when the next requests came with it (then
+/// copied out); below half, copied as before. The connection goes on after each.
+#[test]
+fn a_connection_goes_on_after_a_large_body() {
+    use std::io::Write;
+    let d = folder("h1-after");
+    for budget in ["4MB", "1GB"] {
+        let (_g, port) = start(&d, &["--metrics", "--max-bodies", budget]);
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let body = |n: usize, k: u8| (0..n).map(|i| b'a' + ((i * 7 + k as usize) % 26) as u8).collect::<Vec<u8>>();
+        let post = |b: &[u8]| {
+            let mut r = format!("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", b.len()).into_bytes();
+            r.extend_from_slice(b);
+            r
+        };
+        let get = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        for k in 0..2 {
+            let b = body(3 << 20, k);
+            s.write_all(&post(&b)).unwrap();
+            assert!(h1_answer(&mut s).as_bytes() == &b[..], "{}: body {} not as sent", budget, k);
+            s.write_all(get).unwrap();
+            assert_eq!(h1_answer(&mut s), "home");
+        }
+        let (b, small) = (body(3 << 20, 5), body(5, 9));
+        let mut both = post(&b);
+        both.extend_from_slice(get);
+        both.extend(post(&small));
+        s.write_all(&both).unwrap();
+        assert!(h1_answer(&mut s).as_bytes() == &b[..], "{}: a body sent with the next requests not as sent", budget);
+        assert_eq!(h1_answer(&mut s), "home");
+        assert_eq!(h1_answer(&mut s).as_bytes(), &small[..]);
+        assert_eq!(body_bytes_come_to(port, 0), 0, "{}: held after the connection's bodies", budget);
+    }
+}
+
+/// This machine's address on its network, if it has one: a client the limits by client hold.
+fn own_address() -> Option<String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("192.0.2.1:9").ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
+}
+
+/// Q-1733: one client holds at most an eighth of `--max-bodies` (8 MB: 1 MB), so one sending slowly
+/// cannot hold it all. From this machine's network address, two bodies of 1 MiB go one after the
+/// other; from 127.0.0.1, which is not held to it, at once.
+#[test]
+fn one_client_holds_at_most_an_eighth_of_the_budget() {
+    let Some(ip) = own_address() else {
+        eprintln!("skipping: no network address");
+        return;
+    };
+    let d = folder("share");
+    let (_g, port) = start(&d, &["--host", "0.0.0.0", "--max-bodies", "8MB"]);
+    let two = |ip: String| {
+        let began = Instant::now();
+        let all: Vec<_> = (0..2).map(|_| { let ip = ip.clone(); std::thread::spawn(move || h1_post_to(&ip, port, 1 << 20, false)) }).collect();
+        let mut at: Vec<Duration> = all.into_iter().map(|t| { let (text, t) = t.join().unwrap(); assert_eq!(text, "1048576"); t.duration_since(began) }).collect();
+        at.sort();
+        at
+    };
+    let at = two(ip.clone());
+    assert!(at[1] >= at[0] + Duration::from_millis(900), "{}: the second body did not wait: {:?}", ip, at);
+    let at = two("127.0.0.1".into());
+    assert!(at[1] < at[0] + Duration::from_millis(900), "127.0.0.1: the second body waited: {:?}", at);
 }

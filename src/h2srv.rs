@@ -312,7 +312,8 @@ fn configured_h2_server() -> h2::server::Builder {
     let mut b = h2::server::Builder::new();
     // Security bounds (HPACK size, concurrent streams, CVE-2023-44487 rapid-reset cap)
     // paired with wider flow-control windows and 32 KiB frames for high throughput.
-    b.max_concurrent_streams(256)
+    // 128 streams, as nginx: 256 each read a body whole (FEEDBACK110.md, Q-1730; branch feedback110).
+    b.max_concurrent_streams(128)
         .max_header_list_size(64 * 1024)
         .max_concurrent_reset_streams(64)
         .initial_window_size(256 * 1024)
@@ -923,6 +924,19 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
 }
 
 const H2_IDLE: Duration = Duration::from_secs(60);
+
+/// Most streams of one connection whose bodies wait for room in --max-bodies: each may hold its
+/// window (256 KB) of the connection's (1 MB) unread, and three leave room for the streams let in
+/// (FEEDBACK110.md, Q-1730; branch feedback110).
+const H2_WAITING: usize = 3;
+
+/// A stream counted among its connection's waiting ones until it is let in or given up.
+struct WaitingGuard(Arc<AtomicUsize>);
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 const H2_SLOW: Duration = Duration::from_secs(30);
 
 struct ActiveStreamGuard(Arc<AtomicUsize>);
@@ -1004,6 +1018,8 @@ where
         return;
     };
     let active_streams = Arc::new(AtomicUsize::new(0));
+    // Its streams whose bodies wait for room in --max-bodies (see `handle_h2_stream`).
+    let waiting = Arc::new(AtomicUsize::new(0));
     let mut shutdown_sent = false;
     let stop = crate::httpd::stop_notice().notified();
     tokio::pin!(stop);
@@ -1043,11 +1059,12 @@ where
         let apps = apps.clone();
         let start = if apps.len() == 1 { 0 } else { turn.fetch_add(1, Ordering::Relaxed) };
         let peer_ip = peer_ip.clone();
+        let waiting = waiting.clone();
         active_streams.fetch_add(1, Ordering::Relaxed);
         let guard = ActiveStreamGuard(active_streams.clone());
         tokio::spawn(async move {
             let _guard = guard;
-            handle_h2_stream(request, respond, apps, start, peer_ip, is_tls).await;
+            handle_h2_stream(request, respond, apps, start, peer_ip, is_tls, waiting).await;
         });
     }
 }
@@ -1097,6 +1114,7 @@ async fn handle_h2_stream(
     start: usize,
     peer_ip: String,
     is_tls: bool,
+    waiting: Arc<AtomicUsize>,
 ) {
     let (parts, mut recv_body) = request.into_parts();
     let (method, url, mut hs, has_ce) = match normalize_h2_h3_request(&parts) {
@@ -1108,7 +1126,37 @@ async fn handle_h2_stream(
     };
     let max_body = apps[start % apps.len()].max_body;
     let mut body = Vec::new();
-    if !recv_body.is_end_stream() {
+    // Its size set aside of --max-bodies before any of it is read, until the request ends: while
+    // it does not fit, its data stays with the connection, unread, and the client is given no more
+    // room to send; a stream the client resets meanwhile is given up. One connection held 326 MB of
+    // bodies under --max-memory 64MB (FEEDBACK110.md, Q-1730; the user's decision A; branch
+    // feedback110).
+    let has_body = !recv_body.is_end_stream();
+    let mut held = if has_body {
+        let n = crate::httpd::body_set_aside(&hs, max_body);
+        match crate::httpd::take_body(n, &peer_ip, false) {
+            Some(h) => h,
+            None => {
+                // What a waiting stream has been sent stays unread, in the connection's window,
+                // shared by its streams (1 MB): past H2_WAITING of them, the streams let in would be
+                // sent nothing more, and wait for good. One more is refused as not taken
+                // (REFUSED_STREAM), which a browser sends again by itself.
+                if waiting.fetch_add(1, Ordering::SeqCst) >= H2_WAITING {
+                    waiting.fetch_sub(1, Ordering::SeqCst);
+                    respond.send_reset(h2::Reason::REFUSED_STREAM);
+                    return;
+                }
+                let _waits = WaitingGuard(waiting);
+                tokio::select! {
+                    h = crate::httpd::wait_body(n, &peer_ip) => h,
+                    _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => return,
+                }
+            }
+        }
+    } else {
+        crate::httpd::BodyHeld::none()
+    };
+    if has_body {
         let body_started = std::time::Instant::now();
         loop {
             let next = match tokio::time::timeout(H2_SLOW, recv_body.data()).await {
@@ -1145,6 +1193,7 @@ async fn handle_h2_stream(
             }
             let _ = recv_body.flow_control().release_capacity(chunk.len());
         }
+        held.fit(body.len());
     }
     let body = if body.is_empty() || !has_ce {
         body
