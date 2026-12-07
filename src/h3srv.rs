@@ -576,6 +576,15 @@ mod imp {
             let apps = apps.clone();
             tokio::spawn(async move {
                 let Ok(Ok(conn)) = tokio::time::timeout(std::time::Duration::from_secs(10), incoming).await else { return };
+                // Held to the limits for as long as it lasts, as HTTP/1 and HTTP/2 are; past them
+                // closed as it comes. Once its handshake is done, when its address is proven: a
+                // QUIC Initial's can be made up, and places taken before it would let made-up
+                // addresses fill them, and keep out every visitor. Unheld, 20 of 20 got in under
+                // `--max-connections 4` (FEEDBACK110.md, Q-1732; branch feedback110).
+                let Some(_held) = crate::httpd::hold(&conn.remote_address()) else {
+                    conn.close(0x107u32.into(), b"too many connections");
+                    return;
+                };
                 let peer_ip: Arc<str> = Arc::from(conn.remote_address().ip().to_string());
                 let h3_conn = FastH3Conn::new(conn);
                 let mut builder = h3::server::builder();

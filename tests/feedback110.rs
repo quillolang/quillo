@@ -5,6 +5,9 @@
 //! for as long as they last, and give their places back when they end. h2c gave its place back as
 //! its preface was read, h2 over TLS and the handshakes never took one: 20 of 20 h2c and h2
 //! connections, and 2,000 of 2,000 silent TLS ones, under `--max-connections 4`.
+//!
+//! Q-1732: HTTP/3 connections the same, from the end of their handshake, when their address is
+//! proven (20 of 20 under `--max-connections 4`).
 
 mod support;
 
@@ -35,6 +38,18 @@ fn start(d: &Path, extra: &[&str]) -> (support::Guard, u16) {
         .expect("start quillo");
     let port = support::port_in_log(&mut child, &d.join("log"), Duration::from_secs(60));
     (support::Guard(child), port)
+}
+
+/// `d/log` once it holds `said` (the log is written within about a second), 30 s at most.
+fn log_says(d: &Path, said: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let log = std::fs::read_to_string(d.join("log")).unwrap_or_default();
+        if log.contains(said) || Instant::now() > deadline {
+            return log;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn tls_files(d: &Path) -> (String, String) {
@@ -222,8 +237,9 @@ fn h2c_connections_are_held_to_the_limit_while_they_last() {
         assert!(Instant::now() < deadline, "HTTP/1.1 never let in again");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let log = std::fs::read_to_string(d.join("log")).unwrap();
-    assert!(log.contains("a connection is closed as it comes: 3 connections are open, the most --max-connections allows"), "{}", log);
+    let said = "a connection is closed as it comes: 3 connections are open, the most --max-connections allows";
+    let log = log_says(&d, said);
+    assert!(log.contains(said), "{}", log);
 }
 
 /// Q-1730 and Q-1731 over TLS: h2 connections held for as long as they last; http/1.1 ones held
@@ -282,6 +298,94 @@ fn silent_tls_connections_are_held_to_the_limit_until_their_handshake_ends() {
     assert!(began.elapsed() >= Duration::from_secs(5), "let in before the silent connections' handshakes could end");
     drop(o);
     drop(silent);
-    let log = std::fs::read_to_string(d.join("log")).unwrap();
+    let log = log_says(&d, "a connection is closed as it comes: 3 connections are open");
+    assert!(log.contains("a connection is closed as it comes: 3 connections are open"), "{}", log);
+}
+
+/// An HTTP/3 connection, answered once ("home") and held: dropped, it ends.
+struct H3Open {
+    _conn: quinn::Connection,
+    _send: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+}
+
+fn h3_endpoint() -> quinn::Endpoint {
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let mut tls = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let cfg = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap()));
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(cfg);
+    ep
+}
+
+/// An HTTP/3 connection that `GET /` is answered on, held open; None if the server closed it as it
+/// came. Within 10 s either way.
+async fn h3_open(ep: &quinn::Endpoint, port: u16) -> Option<H3Open> {
+    let go = async {
+        let conn = ep.connect(format!("127.0.0.1:{}", port).parse().unwrap(), "localhost").ok()?.await.ok()?;
+        let (mut driver, mut send) = h3::client::new(h3_quinn::Connection::new(conn.clone())).await.ok()?;
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let req = http::Request::get(format!("https://localhost:{}/", port)).body(()).unwrap();
+        let mut s = send.send_request(req).await.ok()?;
+        s.finish().await.ok()?;
+        let answer = s.recv_response().await.ok()?;
+        let mut got = Vec::new();
+        while let Some(mut chunk) = s.recv_data().await.ok()? {
+            use bytes::Buf;
+            got.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+        }
+        (answer.status() == 200 && got == b"home").then_some(H3Open { _conn: conn, _send: send })
+    };
+    tokio::time::timeout(Duration::from_secs(10), go).await.ok().flatten()
+}
+
+async fn h3_let_in_again(ep: &quinn::Endpoint, port: u16) -> H3Open {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(o) = h3_open(ep, port).await {
+            return o;
+        }
+        assert!(Instant::now() < deadline, "HTTP/3: no place given back");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Q-1732: HTTP/3 connections held for as long as they last, beside the TCP port's: three leave
+/// no place for a fourth, nor for an h2 one; given back as they end.
+#[test]
+fn http3_connections_are_held_to_the_limit_while_they_last() {
+    let d = folder("h3");
+    let (cert, key) = tls_files(&d);
+    let (_g, port) = start(&d, &["--https", "--tls-cert", &cert, "--tls-key", &key, "--max-connections", "3"]);
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let ep = h3_endpoint();
+        // The UDP port is said after the TCP one: tried until it answers.
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(h3_let_in_again(&ep, port).await);
+        }
+        assert!(h3_open(&ep, port).await.is_none(), "HTTP/3: one more than 3 let in");
+        assert!(open(port, Kind::TlsH2).await.is_none(), "h2 let in while 3 HTTP/3 connections hold every place");
+        drop(held);
+        let mut back = Vec::new();
+        for _ in 0..3 {
+            back.push(h3_let_in_again(&ep, port).await);
+        }
+        drop(back);
+        // And the other way: three h2 connections leave HTTP/3 no place.
+        let mut h2 = Vec::new();
+        for _ in 0..3 {
+            h2.push(let_in_again(port, Kind::TlsH2).await);
+        }
+        assert!(h3_open(&ep, port).await.is_none(), "HTTP/3 let in while 3 h2 connections hold every place");
+    });
+    let log = log_says(&d, "a connection is closed as it comes: 3 connections are open");
     assert!(log.contains("a connection is closed as it comes: 3 connections are open"), "{}", log);
 }
