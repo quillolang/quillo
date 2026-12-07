@@ -73,6 +73,10 @@ async function main() {
     // first script on, for the tests' "errors" checks.
     await send("Page.enable");
     await send("Page.addScriptToEvaluateOnNewDocument", { source: "window.__quilloErrors = [];" });
+    // A test's own script that runs before the page's, from the same place, for one that changes
+    // what the runtime finds as it starts (QUILLO_PAGE_FIRST, a file): the script given above runs
+    // once the page is complete, and the runtime may have started before it (f812_pages, on CI).
+    if (process.env.QUILLO_PAGE_FIRST) await send("Page.addScriptToEvaluateOnNewDocument", { source: fs.readFileSync(process.env.QUILLO_PAGE_FIRST, "utf8") });
     // Measuring runtime.js's coverage (rtcover.js): what ran is taken often,
     // since what a page ran before it navigates goes with it.
     const coverDir = process.env.QUILLO_RUNTIME_COVERAGE;

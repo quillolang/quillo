@@ -309,12 +309,23 @@ fn chrome() -> Option<PathBuf> {
 
 /// `url` in headless Chrome, with `script` run in the page: what it stored in `data-result`.
 fn in_chrome(chrome: &Path, url: &str, script: &str) -> serde_json::Value {
+    in_chrome_first(chrome, url, None, script)
+}
+
+/// `first`: a script that runs before the page's own (run.js's QUILLO_PAGE_FIRST); `script` runs
+/// once the page is complete, when the runtime may have started.
+fn in_chrome_first(chrome: &Path, url: &str, first: Option<&str>, script: &str) -> serde_json::Value {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     let d = support::temp_dir("f812-pages-chrome");
     std::fs::write(d.join("t.js"), script).unwrap();
-    let out = Command::new("node").arg(root.join("browser/run.js")).arg(chrome).arg(url).arg(d.join("profile")).arg("30000").arg(d.join("t.js")).output().expect("node");
+    let mut cmd = Command::new("node");
+    if let Some(first) = first {
+        std::fs::write(d.join("first.js"), first).unwrap();
+        cmd.env("QUILLO_PAGE_FIRST", d.join("first.js"));
+    }
+    let out = cmd.arg(root.join("browser/run.js")).arg(chrome).arg(url).arg(d.join("profile")).arg("30000").arg(d.join("t.js")).output().expect("node");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{}: {}", e, String::from_utf8_lossy(&out.stdout)))
 }
@@ -587,11 +598,16 @@ fn bare_topics_are_refused_so_an_old_page_says_so() {
         eprintln!("skipping the browser half: no Chrome");
         return;
     };
-    // The page as a runtime before 0.8.12 makes its requests: its topics without their signatures.
-    let script = r#"(async () => {
+    // The page as a runtime before 0.8.12 makes its requests: its topics without their signatures,
+    // from its first request on. Put in before the page's scripts run: put in once the page was
+    // complete, the runtime had at times opened its socket, signed, before them, and the server
+    // took it, so nothing was refused (failed on CI, 47688912280; every time here with them 2 s late).
+    let first = r#"(() => {
   const bare = (u) => String(u).replace(/([?&]t=)([^&]*)/, (_, a, t) => a + encodeURIComponent(decodeURIComponent(t).split(",").map((x) => x).filter((x) => !/^~[A-Za-z0-9_-]{16}$/.test(x)).join(",")));
   { const Real = WebSocket; window.WebSocket = class extends Real { constructor(u, ...a) { super(bare(u), ...a); } }; }
   { const real = window.fetch.bind(window); window.fetch = (u, init) => real(String(u).includes("/_quillo/live") ? bare(u) : u, init); }
+})();"#;
+    let script = r#"(async () => {
   BOOTED
   for (let i = 0; i < 200 && !(window.__quilloErrors || []).length; i++) await tick(50);
   document.body.dataset.result = JSON.stringify({ errors: window.__quilloErrors || null });
@@ -599,7 +615,7 @@ fn bare_topics_are_refused_so_an_old_page_says_so() {
     .replace("BOOTED", BOOTED);
     // A page whose live state has seen a change (`since` past 0), as one open across the upgrade.
     assert_eq!(support::send(s.port, "POST", "/add", &[], "").body, "ok");
-    let r = in_chrome(&chrome, &format!("http://127.0.0.1:{}/", s.port), &script);
+    let r = in_chrome_first(&chrome, &format!("http://127.0.0.1:{}/", s.port), Some(first), &script);
     assert!(r["errors"].to_string().contains("live updates are not reaching this page"), "{}", r);
 }
 
