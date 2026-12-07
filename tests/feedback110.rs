@@ -743,6 +743,145 @@ fn one_client_holds_at_most_an_eighth_of_the_budget() {
     assert!(at[1] < at[0] + Duration::from_millis(900), "127.0.0.1: the second body waited: {:?}", at);
 }
 
+/// Q-1733: two bodies that fit one client's share together go at once, and the first to end gives
+/// back its part while the other is held (8 MB: a share of 1 MB, two of 256 KiB).
+#[test]
+fn two_bodies_within_a_clients_share_go_at_once() {
+    let Some(ip) = own_address() else {
+        eprintln!("skipping: no network address");
+        return;
+    };
+    let d = folder("share-two");
+    let (_g, port) = start(&d, &["--host", "0.0.0.0", "--max-bodies", "8MB", "--metrics"]);
+    let began = Instant::now();
+    let all: Vec<_> = [256 << 10, 300 << 10].into_iter().map(|n| { let ip = ip.clone(); std::thread::spawn(move || (n, h1_post_to(&ip, port, n, false))) }).collect();
+    let mut at = Vec::new();
+    for t in all {
+        let (n, (text, t)) = t.join().unwrap();
+        assert_eq!(text, n.to_string());
+        at.push(t.duration_since(began));
+    }
+    at.sort();
+    assert!(at[1] < at[0] + Duration::from_millis(900), "{}: the second body waited: {:?}", ip, at);
+    assert_eq!(body_bytes_come_to(port, 0), 0, "held after the two bodies");
+}
+
+/// Q-1733 under `--host ::`, where an IPv4 client comes as an IPv6 address that holds it
+/// (::ffff:a.b.c.d): this machine's network address is still one client, held to its share, and
+/// 127.0.0.1 still this machine, not held.
+#[test]
+fn under_host_any_an_ipv4_client_is_held_as_itself() {
+    let Some(ip) = own_address() else {
+        eprintln!("skipping: no network address");
+        return;
+    };
+    let d = folder("share-any");
+    let (_g, port) = start(&d, &["--host", "::", "--max-bodies", "8MB"]);
+    let two = |ip: String| {
+        let began = Instant::now();
+        let all: Vec<_> = (0..2).map(|_| { let ip = ip.clone(); std::thread::spawn(move || h1_post_to(&ip, port, 1 << 20, false)) }).collect();
+        let mut at: Vec<Duration> = all.into_iter().map(|t| { let (text, t) = t.join().unwrap(); assert_eq!(text, "1048576"); t.duration_since(began) }).collect();
+        at.sort();
+        at
+    };
+    let at = two(ip.clone());
+    assert!(at[1] >= at[0] + Duration::from_millis(900), "{}: the second body did not wait: {:?}", ip, at);
+    let at = two("127.0.0.1".into());
+    assert!(at[1] < at[0] + Duration::from_millis(900), "127.0.0.1: the second body waited: {:?}", at);
+}
+
+/// Q-1733: a body waiting for room is let in by its own next bytes as well as by the second's
+/// sweep. Under `--max-bodies 3MB`, three uploads of 1 MiB hold it a second; a fourth, sent in
+/// pieces every 50 ms, waits, then goes on as one of them ends, whole, and nothing is left held.
+#[test]
+fn a_waiting_body_is_let_in_by_its_own_next_bytes() {
+    use std::io::{Read, Write};
+    let d = folder("h1-waits");
+    let (_g, port) = start(&d, &["--max-bodies", "3MB", "--metrics"]);
+    let began = Instant::now();
+    let three: Vec<_> = (0..3).map(|_| std::thread::spawn(move || h1_post(port, 1 << 20, false))).collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    write!(s, "POST /up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", 1 << 20).unwrap();
+    for _ in 0..32 {
+        s.write_all(&vec![b'x'; 32 << 10]).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let out = String::from_utf8_lossy(&out).into_owned();
+    assert_eq!(out.split_once("\r\n\r\n").map(|(_, b)| b), Some("1048576"), "{}", out);
+    for t in three {
+        assert_eq!(t.join().unwrap().0, "1048576");
+    }
+    assert!(began.elapsed() >= Duration::from_millis(2000), "the fourth body did not wait: {:?}", began.elapsed());
+    assert_eq!(body_bytes_come_to(port, 0), 0, "held after the four uploads");
+}
+
+/// Q-1733: an idle connection's room for a large body (below half the budget the body is copied
+/// out and the input keeps its room) is let go of after a second without a read, and the
+/// connection goes on: another large body and a page, each as sent.
+#[test]
+fn an_idle_connections_room_is_let_go_and_it_goes_on() {
+    use std::io::Write;
+    let d = folder("h1-idle");
+    let (_g, port) = start(&d, &["--metrics"]);
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let post = |b: &[u8]| {
+        let mut r = format!("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", b.len()).into_bytes();
+        r.extend_from_slice(b);
+        r
+    };
+    let b: Vec<u8> = (0..3 << 20).map(|i| b'a' + (i % 26) as u8).collect();
+    s.write_all(&post(&b)).unwrap();
+    assert!(h1_answer(&mut s).as_bytes() == &b[..], "the first body not as sent");
+    // Other requests keep the server's loop turning, so its sweep comes while this one is idle.
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(support::send(port, "GET", "/", &[], "").body, "home");
+    }
+    let b2: Vec<u8> = (0..2 << 20).map(|i| b'z' - (i % 26) as u8).collect();
+    s.write_all(&post(&b2)).unwrap();
+    assert!(h1_answer(&mut s).as_bytes() == &b2[..], "the body after the idle second not as sent");
+    s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    assert_eq!(h1_answer(&mut s), "home");
+    assert_eq!(body_bytes_come_to(port, 0), 0, "held after the connection's bodies");
+}
+
+/// Q-1733: a body over 64 KiB read whole with its head, behind a request still running on the
+/// connection, is counted as it is taken and given back when it ends.
+#[test]
+fn a_large_body_read_whole_behind_a_running_request_is_given_back() {
+    use std::io::Write;
+    let d = folder("h1-behind");
+    let (_g, port) = start(&d, &["--metrics"]);
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    s.write_all(b"POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let b: Vec<u8> = (0..100 << 10).map(|i| b'a' + (i % 26) as u8).collect();
+    let mut r = format!("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", b.len()).into_bytes();
+    r.extend_from_slice(&b);
+    s.write_all(&r).unwrap();
+    assert_eq!(h1_answer(&mut s), "1");
+    assert!(h1_answer(&mut s).as_bytes() == &b[..], "the body behind not as sent");
+    assert_eq!(body_bytes_come_to(port, 0), 0, "held after the body behind");
+}
+
+/// `--max-bodies` takes a size of 1MB or more.
+#[test]
+fn max_bodies_takes_a_size_of_a_megabyte_or_more() {
+    let d = folder("max-bodies-arg");
+    for v in ["512KB", "x", "0"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "--port", "0", "--max-bodies", v]).arg(d.join("main.qwe")).output().unwrap();
+        assert_eq!(o.status.code(), Some(2), "{}", v);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains(&format!("quillo: --max-bodies is a size of 1MB or more, such as 512MB or 2GB (or a number of bytes), got {:?}", v)), "{}: {}", v, err);
+    }
+}
+
 /// `quillo run` on `d`'s main.qwe with `extra`, stdout and stderr both in `d/log`, as a journal
 /// has them; its guard and port.
 fn start_journal(d: &Path, extra: &[&str]) -> (support::Guard, u16) {

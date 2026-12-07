@@ -685,11 +685,6 @@ impl Hand {
         self.give_conn(stream, peer, false, None, None);
     }
 
-    /// Gives an HTTP/1.1 connection bridged from a TLS listener (`--https`).
-    pub fn give_https(&self, stream: std::net::TcpStream, peer: SocketAddr) {
-        self.give_conn(stream, peer, true, None, None);
-    }
-
     /// Gives an HTTP/1.1 connection with its completed `rustls::ServerConnection` directly to `httpd`,
     /// with the place it has held since before its handshake (see `Held`).
     pub(crate) fn give_tls(&self, stream: std::net::TcpStream, tls: tokio_rustls::rustls::ServerConnection, peer: SocketAddr, held: Held) {
