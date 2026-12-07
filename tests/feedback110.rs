@@ -824,3 +824,58 @@ fn a_scripts_print_is_as_it_was() {
     let out = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run"]).arg(d.join("s.qwe")).stdin(Stdio::null()).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "a\nb\u{1b}[1m\n");
 }
+
+/// Q-1735: `set_cookie` and `delete_cookie` refuse the names Quillo keeps for its own cookies
+/// (`quillo_` first, after `__Host-` or `__Secure-` or a mount's `name.`, in any case): a link
+/// naming the session cookie signed out whoever followed it. Names near them are the program's.
+#[test]
+fn set_cookie_refuses_quillos_own_names() {
+    let d = support::temp_dir("feedback110-cookies");
+    std::fs::write(
+        d.join("main.qwe"),
+        "route POST /in { set_session({ user: \"bob\" })\n return \"in\" }\nroute GET /who { return `user: ${session().user ?? \"none\"}` }\nroute GET /c ? { n: str } { set_cookie(n, \"1\")\n return \"ok\" }\nroute GET /d ? { n: str } { delete_cookie(n)\n return \"ok\" }\n",
+    )
+    .unwrap();
+    let (_g, port) = start(&d, &[]);
+    let ask = |method: &str, path: &str, cookie: &str| {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let c = if cookie.is_empty() { String::new() } else { format!("Cookie: {}\r\n", cookie) };
+        write!(s, "{} {} HTTP/1.1\r\nHost: localhost\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n", method, path, c).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    };
+    let signed = ask("POST", "/in", "");
+    let line = signed.lines().find(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).expect("a session cookie").to_string();
+    let session = line.splitn(2, ':').nth(1).unwrap().trim().split(';').next().unwrap().to_string();
+    assert!(ask("GET", "/who", &session).ends_with("user: bob"));
+    for n in ["__Host-quillo_session", "quillo_session", "__Secure-Quillo_tag", "QUILLO_LAUNCH", "__Host-shop.quillo_session", "quillo_pref"] {
+        for f in ["/c", "/d"] {
+            let got = ask("GET", &format!("{}?n={}", f, n), &session);
+            assert!(got.starts_with("HTTP/1.1 500"), "{} {}: {}", f, n, got);
+            assert!(!got.to_ascii_lowercase().contains("set-cookie"), "{} {}: {}", f, n, got);
+        }
+    }
+    assert!(ask("GET", "/who", &session).ends_with("user: bob"), "the session went");
+    let log = log_says(&d, "`delete_cookie` cannot write the cookie `quillo_pref`");
+    assert!(log.contains("`set_cookie` cannot write the cookie `__Host-quillo_session`: names that begin with `quillo_` are Quillo's own"), "{}", log);
+    for n in ["quillo", "quillo-pref", "myquillo_pref", "pref_quillo_x", "__Host-pref"] {
+        let got = ask("GET", &format!("/c?n={}", n), &session);
+        assert!(got.starts_with("HTTP/1.1 200") && got.contains(&format!("{}=1", n)), "{}: {}", n, got);
+    }
+}
+
+/// Q-1735: `quillo check` says so of a Quillo name written out, before it runs.
+#[test]
+fn check_refuses_a_quillo_cookie_name_written_out() {
+    let d = support::temp_dir("feedback110-cookie-check");
+    std::fs::write(d.join("main.qwe"), "route GET / { set_cookie(\"__Host-quillo_session\", \"1\")\n delete_cookie(\"quillo_tag\")\n set_cookie(\"theme\", \"dark\")\n return \"ok\" }\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["check"]).arg(d.join("main.qwe")).output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!out.status.success(), "{}", said);
+    assert!(said.contains("`set_cookie` cannot write the cookie `__Host-quillo_session`"), "{}", said);
+    assert!(said.contains("`delete_cookie` cannot write the cookie `quillo_tag`"), "{}", said);
+    assert!(!said.contains("`theme`"), "{}", said);
+}

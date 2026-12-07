@@ -13140,6 +13140,13 @@ impl Checker {
         if self.is_local(f) {
             return;
         }
+        // Quillo's own name, written out: refused when it runs (FEEDBACK110.md, Q-1735; branch
+        // feedback110).
+        if let Some(Expr::Lit(Lit::Str(n))) = args.first() {
+            if crate::session::quillos_cookie(n) {
+                self.error(crate::session::quillos_cookie_refused(f, n));
+            }
+        }
         if let Some(Expr::Map(entries)) = args.get(at) {
             for (k, v) in entries {
                 // A value not written out may be 0, which a deletion's `max_age` may be.

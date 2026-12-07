@@ -272,6 +272,34 @@ fn header(it: &mut Interp, name: &str) -> Option<String> {
     h.get(name).map(|v| v.display())
 }
 
+/// Whether `name` is kept for Quillo's own cookies, as `/_quillo/` is for its paths: `quillo_` first
+/// (`quillo_session`, `quillo_tag`, `quillo_launch`), after `__Host-` or `__Secure-`, or after a
+/// mounted program's `name.` (`__Host-shop.quillo_session`), in any case. `set_cookie(n, v)` with a
+/// visitor's `n` set the session cookie to a value no one signed: a link signed out whoever
+/// followed it, and a program's own cookie of that name ended its sessions with no word
+/// (FEEDBACK110.md, Q-1735, the user's decision of 2026-12-07: every Quillo name; branch
+/// feedback110).
+pub(crate) fn quillos_cookie(name: &str) -> bool {
+    // Bytes compared in place, in any case: lower-cased into a new text first, a route setting a
+    // cookie took 220 more instructions a request (0.36%).
+    fn strip<'a>(b: &'a [u8], p: &[u8]) -> Option<&'a [u8]> {
+        (b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p)).then(|| &b[p.len()..])
+    }
+    let b = name.as_bytes();
+    let n = strip(b, b"__host-").or_else(|| strip(b, b"__secure-")).unwrap_or(b);
+    let at = |i: usize| n.len() >= i + 7 && n[i..i + 7].eq_ignore_ascii_case(b"quillo_");
+    at(0) || n.iter().enumerate().any(|(i, &c)| c == b'.' && at(i + 1))
+}
+
+/// What `f` says of a name `quillos_cookie` keeps.
+pub(crate) fn quillos_cookie_refused(f: &str, name: &str) -> String {
+    format!(
+        "`{}` cannot write the cookie `{}`: names that begin with `quillo_` are Quillo's own; the session is `set_session` and `end_session`'s, and a cookie of the program's takes another name",
+        f,
+        name.escape_debug()
+    )
+}
+
 fn token_ok(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
@@ -547,6 +575,7 @@ fn opts(args: &[Value], i: usize, f: &str, line: u32) -> Result<Option<Map>, Ctr
 
 fn name_arg(args: &[Value], f: &str, line: u32) -> Result<String, Ctrl> {
     match args.first() {
+        Some(Value::Str(n) | Value::Css(n)) if quillos_cookie(n) => fail(line, quillos_cookie_refused(f, n)),
         Some(Value::Str(n) | Value::Css(n)) if token_ok(n) => Ok(n.to_string()),
         Some(v) => fail(line, format!("`{}` needs a cookie name of letters, digits and -_.!#$%&'*+^`|~, got {}", f, v.repr())),
         None => fail(line, format!("`{}` needs a cookie name", f)),

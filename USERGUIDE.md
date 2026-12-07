@@ -5350,6 +5350,11 @@ fn touch() {
   here: `` `set_cookie` has no option `sameSite`: write it `same_site` `` (`maxAge`,
   `Max-Age`, `httpOnly` alike); `expires` is told that `max_age` is how long it lasts.
   `delete_cookie` takes `max_age` only as 0.
+- Names that begin with `quillo_` are Quillo's own, as `/_quillo/` is: `set_cookie` and
+  `delete_cookie` refuse them, after `__Host-` or `__Secure-` and in any case too, when the
+  program runs and in `quillo check` for one written out. The session is `set_session` and
+  `end_session`'s *(since 0.8.26: `set_cookie(n, v)` with a visitor's `n` wrote the session
+  cookie, so a link signed out whoever followed it)*.
 - A cookie replaces another set in the same request only at the same name, path and
   domain (a domain in any case, with or without its leading `.`), as browsers keep them:
   `delete_cookie("theme", { path: "/old" })` and then `set_cookie("theme", "dark")` send
