@@ -42,13 +42,13 @@ fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_quillo"))
 }
 
-/// Runs `cmd` to its end, killed after two minutes.
-fn run(cmd: &mut Command) -> Output {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // A binary a test just wrote can be held open for a moment by another test's fork, and Linux
-    // then will not run it (ETXTBSY, 26): tried again, as cover_feedback27_35 does. CI's Linux
-    // runner failed q1582_working_database_is_not_packed so on b56eba9; the binary is the same.
-    let mut child = (0..100)
+/// Starts `cmd`. A binary a test just wrote can be held open for a moment by another test's fork,
+/// and Linux then will not run it (ETXTBSY, 26): tried again, as cover_feedback27_35 does. CI's
+/// Linux runner failed q1582_working_database_is_not_packed so on b56eba9, and
+/// q1595_socket_mode_at_start_works, which started its server without this, on 12c31b3 (the
+/// 0.8.26 release); the binary is the same.
+fn spawn(cmd: &mut Command) -> std::process::Child {
+    (0..100)
         .find_map(|_| match cmd.spawn() {
             Err(e) if e.raw_os_error() == Some(26) => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -57,7 +57,13 @@ fn run(cmd: &mut Command) -> Output {
             r => Some(r),
         })
         .expect("start: the binary stayed busy")
-        .expect("start");
+        .expect("start")
+}
+
+/// Runs `cmd` to its end, killed after two minutes.
+fn run(cmd: &mut Command) -> Output {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = spawn(cmd);
     let mut so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();
     let t1 = std::thread::spawn(move || {
@@ -1112,7 +1118,7 @@ mod q1595_start_options {
         let dir = setup("baked-opts", &[("main.qwe", "route GET / = \"baked\"\n")]);
         let (bin, _) = build(&dir, "app", &["--port", &port.to_string(), "--max-memory", "64MB"]);
         let (run_dir, iso) = isolate(&bin, "baked-opts");
-        let _s = Served(Command::new(&iso).args(["--drain", "1s"]).current_dir(&run_dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let _s = Served(spawn(Command::new(&iso).args(["--drain", "1s"]).current_dir(&run_dir).stdout(Stdio::null()).stderr(Stdio::null())));
         assert!(until(|| support::listening(port)), "not listening on the baked port {}", port);
         assert_eq!(support::send(port, "GET", "/", &[], "").body, "baked");
     }
@@ -1129,13 +1135,11 @@ mod q1595_start_options {
         let (run_dir, iso) = isolate(&bin, "sock");
         let sock = run_dir.join("s.sock");
         let listen = format!("unix:{}", sock.display());
-        let _s = Served(Command::new(&iso)
+        let _s = Served(spawn(Command::new(&iso)
             .args(["--listen", listen.as_str(), "--socket-mode", "660", "--trust-proxy", "127.0.0.1"])
             .current_dir(&run_dir)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap());
+            .stderr(Stdio::null())));
         assert!(until(|| sock.exists()), "no socket at {}", sock.display());
         assert_eq!(fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o660);
     }
@@ -1223,7 +1227,7 @@ mod q1595_split_services {
         assert!(c.status.success(), "{}", se(&c));
         let (bin, _) = build(&dir, "app", &["--split", "--port", &port.to_string()]);
         let (run_dir, iso) = isolate(&bin, "split");
-        let child = Command::new(&iso).current_dir(&run_dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let child = spawn(Command::new(&iso).current_dir(&run_dir).stdout(Stdio::null()).stderr(Stdio::null()));
         struct Kill(std::process::Child);
         impl Drop for Kill {
             fn drop(&mut self) {
