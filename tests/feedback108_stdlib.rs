@@ -185,6 +185,11 @@ struct Served {
     port: u16,
     lines: std::sync::mpsc::Receiver<String>,
     said: String,
+    // Lines said before the port's, which `until` looks at first: a line printed before the
+    // listening line (the Limer registration's, from its own thread) was taken while new() waited
+    // for the port, and `until` then waited 30 s for one that is said once (a CI race on a96d74e,
+    // the 0.8.26 release; branch main).
+    early: std::collections::VecDeque<String>,
 }
 
 impl Served {
@@ -220,13 +225,29 @@ impl Served {
                 }
             }
         });
-        let mut s = Served { _child: guard, port: 0, lines: rx, said: String::new() };
-        s.port = s.until(|l| support::port_said(l).is_some()).and_then(|l| support::port_said(&l)).unwrap_or_else(|| panic!("no port: {}", s.said));
+        let mut s = Served { _child: guard, port: 0, lines: rx, said: String::new(), early: Default::default() };
+        let mut early = std::collections::VecDeque::new();
+        s.port = s
+            .until(|l| {
+                let port = support::port_said(l);
+                if port.is_none() {
+                    early.push_back(l.to_string());
+                }
+                port.is_some()
+            })
+            .and_then(|l| support::port_said(&l))
+            .unwrap_or_else(|| panic!("no port: {}", s.said));
+        s.early = early;
         s
     }
 
     /// The first line `want` takes, within 30 s, or None.
-    fn until(&mut self, want: impl Fn(&str) -> bool) -> Option<String> {
+    fn until(&mut self, mut want: impl FnMut(&str) -> bool) -> Option<String> {
+        while let Some(l) = self.early.pop_front() {
+            if want(&l) {
+                return Some(l);
+            }
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match self.lines.recv_timeout(left) {
