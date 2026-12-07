@@ -207,9 +207,13 @@ route GET /items = str(len(db.query("select * from items")))
     .unwrap();
 
     let token = "feedback99-health-token-long-enough";
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_quillo"));
-    let port = support::free_port();
-    let child = cmd
+    // On --port 0, the port read from its own log line: with support::free_port() and a connect
+    // as the sign it was up, CI twice reached another process on that port (the test ended in
+    // 0.06 s, before a debug --watch server could answer; reset on connect on a96d74e, on read
+    // on f762c63, the 0.8.26 release). Changed with a reason: what the test asks of the server
+    // is as before.
+    let log = std::fs::File::create(d.join("server.log")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_quillo"))
         .args([
             "run",
             main.to_str().unwrap(),
@@ -217,7 +221,7 @@ route GET /items = str(len(db.query("select * from items")))
             "--query-stats",
             "--plain-http",
             "--port",
-            &port.to_string(),
+            "0",
             "--host",
             "127.0.0.1",
             "--log",
@@ -225,8 +229,11 @@ route GET /items = str(len(db.query("select * from items")))
         ])
         .env("QUILLO_HEALTH_TOKEN", token)
         .current_dir(&d)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(log))
         .spawn()
         .unwrap();
+    let port = support::port_in_log(&mut child, &d.join("server.log"), std::time::Duration::from_secs(60));
     struct Kill(std::process::Child);
     impl Drop for Kill {
         fn drop(&mut self) {
@@ -235,13 +242,6 @@ route GET /items = str(len(db.query("select * from items")))
         }
     }
     let _guard = Kill(child);
-    for _ in 0..80 {
-        if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
-            drop(stream);
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
 
     // F99-4: program route `/x/_quillo/live` answers the route, while `/_quillo/live` still works.
     let shadowed = send(port, "GET", "/x/_quillo/live", &[], "");
