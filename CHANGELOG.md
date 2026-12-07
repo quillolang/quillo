@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Quillo on Windows (`FEEDBACK112`, `Q-1770`–`Q-1771`), from a viewer's report that the first lesson's app was very slow there.
+
+### Fixed
+
+- Windows: a kept-alive HTTP/1.1 connection's next request was never read, so pages stalled on their stylesheets and scripts and on the next click (19 of 40 requests on one connection waited for good on a GitHub Windows runner; 0 of 40 on Linux). On Windows a socket is watched again only once a read finds nothing, and the server stopped at a short read; there it now reads until the socket is empty. Linux and macOS are unchanged. Since at least 0.8.6 (`Q-1770`).
+- A server on 127.0.0.1 (the default) listens on `[::1]` at the same port too, over HTTP and HTTPS, so `http://localhost:8080`, which Windows dials over IPv6 first, no longer waits 2 s a connection for `[::1]` to be refused (curl: 200 ms). Still this machine alone; where `[::1]` at that port is taken, or there is no IPv6, the server goes on on 127.0.0.1. A proxy that `--trust-proxy 127.0.0.1` names is trusted when it arrives over `[::1]` too (one that dials `localhost`, as nginx may, reaches it there) (`Q-1771`).
+
 ## 0.8.26 (2026-12-07)
 
 The server's entry and exit points audited (`FEEDBACK110`, `Q-1730`–`Q-1735`): HTTP/2, HTTP/3 and TLS handshakes held to the connection limits, request bodies in flight bounded by `--max-bodies`, `print` in a server written as one line, and Quillo's own cookie names kept from `set_cookie`; and the plugin catalog's signature checked by `quillo install` (`FEEDBACK104`, `Q-1567`).

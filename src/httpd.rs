@@ -710,6 +710,66 @@ impl Hand {
     }
 }
 
+/// A server on 127.0.0.1 listens on [::1] at the same port too, as the WebTransport one does:
+/// `localhost` is ::1 first on Windows, where a connection refused there takes 2 s before the
+/// next address is tried (curl: 200 ms), so each page at `http://localhost:8080`, which
+/// scripts/doctor.ps1 tells the user to open, began 2 s late (FEEDBACK112.md, Q-1771; branch
+/// feedback112). Still this machine only. `None` on any other address, and where [::1] has no
+/// room at that port (another program's, or no IPv6): the server goes on, on 127.0.0.1 alone.
+pub(crate) fn loopback_twin(listener: &std::net::TcpListener) -> Option<std::net::TcpListener> {
+    let at = listener.local_addr().ok()?;
+    if at.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+        return None;
+    }
+    std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, at.port())).ok()
+}
+
+/// Takes the connections of `loopback_twin`'s listener and gives them to the loops, as
+/// `take_connections` does; closed as the server stops, as a loop's own listener is (`Listed`).
+fn twin_connections(listener: std::net::TcpListener, hand: Hand) {
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut listener = TcpListener::from_std(listener);
+    let Ok(mut poll) = Poll::new() else { return };
+    if poll.registry().register(&mut listener, LISTENER, Interest::READABLE).is_err() {
+        return;
+    }
+    let listener = Some(listener);
+    // Dropped before the listener: out of `LISTENING` before its descriptor is closed.
+    let _listed = Listed::of(&listener);
+    let Some(listener) = &listener else { return };
+    let mut events = Events::with_capacity(4);
+    while !hand.stopping() {
+        if poll.poll(&mut events, Some(Duration::from_millis(100))).is_err() {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        // Each taken until none is left: on Windows, only then is the next one told (Q-1770).
+        loop {
+            match listener.accept() {
+                Ok((stream, peer)) => {
+                    if hand.stopping() {
+                        return;
+                    }
+                    if let Some(stream) = into_std(stream) {
+                        hand.give(stream, peer);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                // `stop`'s stand-in listens on nothing.
+                Err(_) if hand.stopping() => return,
+                Err(e) => {
+                    log(format!("quillo: cannot accept a connection: {}\n", e));
+                    std::thread::sleep(Duration::from_millis(100));
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Connections on a Unix socket (`--listen unix:PATH`), each given on as it is taken
 /// (FEEDBACK41.md, Q-479; branch feedback40-43).
 #[cfg(unix)]
@@ -1435,6 +1495,13 @@ pub fn serve_on(apps: Vec<Arc<App>>, listener: Listener, max_waiting: usize) -> 
     }
     let own = inboxes[0].clone();
     let first_busy = busy[0].clone();
+    // On 127.0.0.1, [::1] at the same port too (FEEDBACK112.md, Q-1771; branch feedback112).
+    if let Listener::Tcp(l) = &listener {
+        if let Some(twin) = loopback_twin(l) {
+            let hand = Hand { inboxes: inboxes.clone(), busy: busy.clone(), turn: Arc::new(AtomicUsize::new(0)) };
+            let _ = std::thread::Builder::new().name("quillo-accept-v6".into()).spawn(move || twin_connections(twin, hand));
+        }
+    }
     let listener = match listener {
         Listener::Tcp(listener) => {
             listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -2078,7 +2145,13 @@ impl Loop {
                     // arrives later raises a new event, so there is no need
                     // for another read just to be told so, unless the client
                     // has said it sends no more, which raises none: Q-600.)
-                    if !is_tls && n < chunk.len() && !told_end {
+                    // Not on Windows: there the socket is watched again only
+                    // once a read finds nothing (mio's `WouldBlock`), and a
+                    // kept-alive connection's next request was never seen: 19
+                    // of 40 waited forever, and pages stalled on their CSS and
+                    // the next click (FEEDBACK112.md, Q-1770; branch
+                    // feedback112). One more read a request, there only.
+                    if cfg!(not(windows)) && !is_tls && n < chunk.len() && !told_end {
                         break;
                     }
                 }
@@ -3395,10 +3468,22 @@ pub fn trust_nets(nets: Vec<(std::net::IpAddr, u32)>) -> bool {
 }
 
 fn trusted(ip: std::net::IpAddr, nets: &[(std::net::IpAddr, u32)]) -> bool {
+    // [::1] is the proxy that `--trust-proxy 127.0.0.1` names when it dials `localhost` and
+    // reaches the server's [::1] (`loopback_twin`): a proxy that tries both, as nginx does, had
+    // half its visitors taken for one, its X-Forwarded-For unread (FEEDBACK112.md, Q-1771, found
+    // in review; branch feedback112). No other process is let in: any on this machine could
+    // dial 127.0.0.1 too.
+    if ip == std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST) && in_nets(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), nets) {
+        return true;
+    }
     let ip = match ip {
         std::net::IpAddr::V6(a) => a.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
         v4 => v4,
     };
+    in_nets(ip, nets)
+}
+
+fn in_nets(ip: std::net::IpAddr, nets: &[(std::net::IpAddr, u32)]) -> bool {
     nets.iter().any(|(net, bits)| match (ip, net) {
         (std::net::IpAddr::V4(a), std::net::IpAddr::V4(n)) => u32::from(a).checked_shr(32 - bits).unwrap_or(0) == u32::from(*n).checked_shr(32 - bits).unwrap_or(0),
         (std::net::IpAddr::V6(a), std::net::IpAddr::V6(n)) => u128::from(a).checked_shr(128 - bits).unwrap_or(0) == u128::from(*n).checked_shr(128 - bits).unwrap_or(0),
@@ -4160,6 +4245,25 @@ mod tests {
         assert_eq!(super::named_address("[::1]"), "::1");
         assert_eq!(super::named_address(""), "");
         assert_eq!(super::named_address(&"1".repeat(100)).len(), 45);
+    }
+
+    // Q-1771 (FEEDBACK112.md, review; branch feedback112): a proxy that --trust-proxy names as
+    // 127.0.0.1 is trusted from [::1] too, where the server now listens as well; nothing else
+    // moves: a named [::1] is still itself, 127.0.0.1 is not [::1]'s, and others stay out.
+    #[test]
+    fn loopback_six_is_the_named_loopback_proxy() {
+        let ip = |a: &str| a.parse::<std::net::IpAddr>().unwrap();
+        let nets = |l: &str| crate::policy::nets(l).unwrap();
+        assert!(super::trusted(ip("::1"), &nets("127.0.0.1")));
+        assert!(super::trusted(ip("::1"), &nets("127.0.0.0/8")));
+        assert!(super::trusted(ip("127.0.0.1"), &nets("127.0.0.1")));
+        assert!(super::trusted(ip("::1"), &nets("::1")));
+        assert!(!super::trusted(ip("127.0.0.1"), &nets("::1")));
+        assert!(!super::trusted(ip("::1"), &nets("127.0.0.2")));
+        assert!(!super::trusted(ip("::1"), &nets("10.0.0.0/8")));
+        assert!(!super::trusted(ip("::2"), &nets("127.0.0.1")));
+        assert!(!super::trusted(ip("2001:db8::1"), &nets("127.0.0.1")));
+        assert!(super::trusted(ip("::ffff:127.0.0.1"), &nets("127.0.0.1")));
     }
 
     // Q-672: a client holds so many connections, all clients so many, this machine and the

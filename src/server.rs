@@ -7483,7 +7483,18 @@ fn https_listener_with_self(
     tls: Arc<tokio_rustls::rustls::ServerConfig>,
     apps: Vec<Arc<App>>,
 ) -> (crate::httpd::Listener, Option<std::net::SocketAddr>) {
+    // On 127.0.0.1, [::1] at the same port too, as over HTTP (FEEDBACK112.md, Q-1771; branch
+    // feedback112).
+    let twin = crate::httpd::loopback_twin(&listener).map(|l| crate::h2srv::https_connections(l, tls.clone(), apps.clone()));
     let https_take = crate::h2srv::https_connections(listener, tls, apps);
+    let https_take: Box<dyn FnOnce(crate::httpd::Hand) + Send> = match twin {
+        Some(twin) => Box::new(move |hand: crate::httpd::Hand| {
+            let h = hand.clone();
+            let _ = std::thread::Builder::new().name("quillo-accept-v6".into()).spawn(move || twin(h));
+            https_take(hand);
+        }),
+        None => https_take,
+    };
     #[cfg(unix)]
     if let Some((own_listener, stand_in)) = private_self_socket("quillo-https") {
         let selfs = crate::httpd::unix_connections(own_listener);

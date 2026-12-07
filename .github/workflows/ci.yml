@@ -94,6 +94,10 @@ jobs:
       - name: The check in PowerShell 7
         shell: pwsh
         run: ./scripts/doctor.ps1
+      # Kept-alive connections and localhost on Windows (FEEDBACK112.md, Q-1770 and Q-1771): a
+      # second request on one connection was never answered there, which no test here asked.
+      - name: Kept-alive connections and localhost
+        run: cargo test --release --test feedback112
 
   # Known vulnerabilities, licences and sources of dependencies (deny.toml).
   deny:
