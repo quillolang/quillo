@@ -4,6 +4,7 @@
 
 ### Security
 
+- HTTP/2 connections and TLS handshakes are held to `--max-connections` and `--connections-per-client` (and a provider policy's `run.max_connections` and `run.connections_per_client`) (`Q-1730`, `Q-1731`). An h2c connection gave its place back as soon as its preface was read, and h2 over TLS and connections still in their TLS handshake never took one: under `--max-connections 4`, 20 of 20 h2c and h2 connections got in, and 2,000 of 2,000 TCP connections that never sent a ClientHello were held for the handshake's 10 s each, a descriptor apiece. Each now counts from the moment it is accepted until it ends, and one more past the limit is closed as it comes, with the same line in the log.
 - `quillo install` checks the plugin catalog's signature before installing anything (`Q-1567`). quillolang.org's catalog is signed with an Ed25519 key whose public half is built into Quillo, so a catalog changed after signing, on the server or on the way, is refused. Another registry needs `--registry-key KEY` (or `QUILLO_REGISTRY_KEY`), or `--unsigned` to take it unchecked; a registry on this machine is taken as it is. Before, the catalog rested on the registry's TLS alone.
 
 ## 0.8.25 (2026-12-06)

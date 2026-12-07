@@ -649,7 +649,7 @@ fn take_connections(listener: std::net::TcpListener, inboxes: Vec<Arc<Inbox>>, b
                 let n = inboxes.len();
                 let to = (0..n).map(|k| (turn + k) % n).find(|i| free(&busy[*i])).unwrap_or(turn % n);
                 turn = to + 1;
-                lock(&inboxes[to].conns).push((TcpStream::from_std(stream), peer, false, None));
+                lock(&inboxes[to].conns).push((TcpStream::from_std(stream), peer, false, None, None));
                 let _ = inboxes[to].waker.wake();
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
@@ -682,20 +682,21 @@ impl Hand {
     /// A connection, as a `TcpStream` (a local socket's descriptor is one too: reads, writes and
     /// shutting down are the same calls), and who it is from.
     pub fn give(&self, stream: std::net::TcpStream, peer: SocketAddr) {
-        self.give_conn(stream, peer, false, None);
+        self.give_conn(stream, peer, false, None, None);
     }
 
     /// Gives an HTTP/1.1 connection bridged from a TLS listener (`--https`).
     pub fn give_https(&self, stream: std::net::TcpStream, peer: SocketAddr) {
-        self.give_conn(stream, peer, true, None);
+        self.give_conn(stream, peer, true, None, None);
     }
 
-    /// Gives an HTTP/1.1 connection with its completed `rustls::ServerConnection` directly to `httpd`.
-    pub(crate) fn give_tls(&self, stream: std::net::TcpStream, tls: tokio_rustls::rustls::ServerConnection, peer: SocketAddr) {
-        self.give_conn(stream, peer, true, Some(tls));
+    /// Gives an HTTP/1.1 connection with its completed `rustls::ServerConnection` directly to `httpd`,
+    /// with the place it has held since before its handshake (see `Held`).
+    pub(crate) fn give_tls(&self, stream: std::net::TcpStream, tls: tokio_rustls::rustls::ServerConnection, peer: SocketAddr, held: Held) {
+        self.give_conn(stream, peer, true, Some(tls), Some(held));
     }
 
-    fn give_conn(&self, stream: std::net::TcpStream, peer: SocketAddr, https: bool, tls: Option<tokio_rustls::rustls::ServerConnection>) {
+    fn give_conn(&self, stream: std::net::TcpStream, peer: SocketAddr, https: bool, tls: Option<tokio_rustls::rustls::ServerConnection>, held: Option<Held>) {
         let _ = stream.set_nonblocking(true);
         let n = self.inboxes.len();
         let free = |b: &Busy| {
@@ -705,7 +706,7 @@ impl Hand {
         let turn = self.turn.load(SeqCst);
         let to = (0..n).map(|k| (turn + k) % n).find(|i| free(&self.busy[*i])).unwrap_or(turn % n);
         self.turn.store(to + 1, SeqCst);
-        lock(&self.inboxes[to].conns).push((TcpStream::from_std(stream), peer, https, tls));
+        lock(&self.inboxes[to].conns).push((TcpStream::from_std(stream), peer, https, tls, held));
         let _ = self.inboxes[to].waker.wake();
     }
 
@@ -1366,7 +1367,7 @@ impl Pool {
 /// Connections handed to an instance by the one that accepts them
 /// (`--instances`), so each instance gets its share.
 struct Inbox {
-    conns: Mutex<Vec<(TcpStream, SocketAddr, bool, Option<tokio_rustls::rustls::ServerConnection>)>>,
+    conns: Mutex<Vec<(TcpStream, SocketAddr, bool, Option<tokio_rustls::rustls::ServerConnection>, Option<Held>)>>,
     waker: Arc<Waker>,
 }
 
@@ -1588,8 +1589,8 @@ impl Loop {
         crate::value::defer_drops();
         loop {
             let handed = std::mem::take(&mut *lock(&self.inbox.conns));
-            for (stream, peer, https, tls) in handed {
-                self.adopt(stream, peer, https, tls);
+            for (stream, peer, https, tls, held) in handed {
+                self.adopt(stream, peer, https, tls, held);
             }
             let done = std::mem::take(&mut *lock(&self.pool.done));
             for id in done {
@@ -1782,7 +1783,7 @@ impl Loop {
         loop {
             let Some(listener) = &self.listener else { return };
             match listener.accept() {
-                Ok((stream, peer)) => self.adopt(stream, peer, false, None),
+                Ok((stream, peer)) => self.adopt(stream, peer, false, None, None),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 // The stand-in `stop` put there listens on nothing.
@@ -1798,8 +1799,15 @@ impl Loop {
     }
 
     /// Takes a new connection into this loop.
-    fn adopt(&mut self, mut stream: TcpStream, peer: SocketAddr, https: bool, tls: Option<tokio_rustls::rustls::ServerConnection>) {
-        let Some(place) = place_for(&peer) else { return };
+    /// `held`: one already held to the limits (a TLS connection, since before its handshake).
+    fn adopt(&mut self, mut stream: TcpStream, peer: SocketAddr, https: bool, tls: Option<tokio_rustls::rustls::ServerConnection>, held: Option<Held>) {
+        let place = match held {
+            Some(h) => h.into_place(),
+            None => match place_for(&peer) {
+                Some(p) => p,
+                None => return,
+            },
+        };
         let _ = stream.set_nodelay(true);
         let i = self.free.pop().unwrap_or_else(|| {
             self.slots.push(Slot::Free);
@@ -2052,12 +2060,14 @@ impl Loop {
                 let _ = self.poll.registry().deregister(&mut c.stream);
                 self.slots[i] = Slot::Free;
                 self.free.push(i);
-                crate::metrics::CONNECTIONS.fetch_sub(1, SeqCst);
+                // Still counted, with its place, for as long as the HTTP/2 connection lasts
+                // (FEEDBACK110.md, Q-1730; branch feedback110).
+                let held = Held(Some(std::mem::replace(&mut c._place, Place(None))));
                 let prefix = std::mem::take(&mut c.input);
                 let peer = std::mem::take(&mut c.peer);
                 let https = c.https;
                 if let Some(stream) = into_std(c.stream) {
-                    crate::h2srv::spawn_plain(stream, prefix, self.all_apps.clone(), self.h2_turn.clone(), peer, https);
+                    crate::h2srv::spawn_plain(stream, prefix, self.all_apps.clone(), self.h2_turn.clone(), peer, https, held);
                 }
                 return;
             }
@@ -2886,6 +2896,33 @@ fn most_allowed(option: &str, key: &str, from: &std::sync::OnceLock<String>) -> 
         Some(f) => format!("the most the policy {} allows (run.{})", f, key),
         None => format!("the most {} allows", option),
     }
+}
+
+/// A connection held to the limits outside a loop's slots: an HTTP/2 one (h2c, or h2 over TLS) or
+/// a TLS handshake in progress, counted in `metrics::CONNECTIONS` with its client's place, both
+/// given back when it is dropped. h2c gave its place back as its preface was read, h2 over TLS
+/// and the handshakes never took one: any number of HTTP/2 connections and silent TLS ones were
+/// let in under `--max-connections 4` (FEEDBACK110.md, Q-1730 and Q-1731; branch feedback110).
+pub(crate) struct Held(Option<Place>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        crate::metrics::CONNECTIONS.fetch_sub(1, SeqCst);
+    }
+}
+
+impl Held {
+    /// Its place, for a loop's connection, which counts itself (`adopt`, `close`).
+    fn into_place(mut self) -> Place {
+        self.0.take().unwrap_or(Place(None))
+    }
+}
+
+/// A connection from `peer` held to the limits (see `Held`), if they leave a place.
+pub(crate) fn hold(peer: &SocketAddr) -> Option<Held> {
+    let place = place_for(peer)?;
+    crate::metrics::CONNECTIONS.fetch_add(1, SeqCst);
+    Some(Held(Some(place)))
 }
 
 /// A place for a connection from `peer`, if the limits leave one.

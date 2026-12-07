@@ -666,6 +666,11 @@ pub(crate) fn https_connections(
                                 continue;
                             }
                         };
+                        // Held to the limits from here: through its handshake, and over h2 for as
+                        // long as it lasts; an http/1.1 one takes its place on into the loop. Silent
+                        // connections waiting out the handshake's 10 s, and every h2 one, were
+                        // counted nowhere (FEEDBACK110.md, Q-1730 and Q-1731; branch feedback110).
+                        let Some(held) = crate::httpd::hold(&peer) else { continue };
                         let _ = tcp.set_nodelay(true);
                         let acceptor = acceptor.clone();
                         let apps = apps.clone();
@@ -678,10 +683,11 @@ pub(crate) fn https_connections(
                             let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
                             if is_h2 {
                                 serve_h2_io(tls_stream, apps, turn, peer.ip().to_string(), true).await;
+                                drop(held);
                             } else {
                                 let (tokio_tcp, tls_conn) = tls_stream.into_inner();
                                 if let Ok(std_tcp) = tokio_tcp.into_std() {
-                                    hand.give_tls(std_tcp, tls_conn, peer);
+                                    hand.give_tls(std_tcp, tls_conn, peer, held);
                                 }
                             }
                         });
@@ -868,11 +874,13 @@ pub(crate) fn bridge_detached_tls(
     });
 }
 
-/// Spawns a plain-TCP `h2c` prior-knowledge connection detached from `httpd::Loop`.
-pub(crate) fn spawn_plain(stream: std::net::TcpStream, prefix: Vec<u8>, apps: Arc<Vec<Arc<App>>>, turn: Arc<AtomicUsize>, peer: String, https: bool) {
+/// Spawns a plain-TCP `h2c` prior-knowledge connection detached from `httpd::Loop`, with the place
+/// it took there (`held`), given back when it ends (FEEDBACK110.md, Q-1730; branch feedback110).
+pub(crate) fn spawn_plain(stream: std::net::TcpStream, prefix: Vec<u8>, apps: Arc<Vec<Arc<App>>>, turn: Arc<AtomicUsize>, peer: String, https: bool, held: crate::httpd::Held) {
     let rt = crate::pg::runtime();
     let _ = stream.set_nonblocking(true);
     rt.spawn(async move {
+        let _held = held;
         let Ok(tcp) = tokio::net::TcpStream::from_std(stream) else { return };
         let _ = tcp.set_nodelay(true);
         let io = PrefixedIo { prefix, pos: 0, inner: tcp };
