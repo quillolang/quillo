@@ -1,0 +1,16 @@
+// Q-1792 a server fn that shows a component whose button alone sets a page state is refused by quillo check, though its render reads none and it runs
+// mode: check
+// open-when: server fn `clear_html` runs for no page (it sets it through `Clear`)
+// fixed-when: /\.qwe: ok/
+// From FEEDBACK113.md §Q-1792 (found on 13c1c2d, 0.8.27).
+
+state cart = []
+
+component Clear() {
+    <button onclick={() => { cart = [] }}>clear</button>
+}
+
+server fn clear_html() { return str(<Clear/>) }
+
+route GET /h = clear_html()
+route GET / = <html><body>{len(cart)}</body></html>

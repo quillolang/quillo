@@ -4457,11 +4457,18 @@ route GET / {
   <Account>, and it comes from ... ``): give the component what it shows, as a prop or a
   state of those fields alone.
 - **Not where no page is made**: a `server fn` reading one, or setting one, there or through
-  a function it calls, is an error (`quillo check` says so: `` `cart` is the page's state,
-  and server fn `save` runs for no page (it sets it through `remember`): pass it as an
-  argument ``), and so is a job, a timer or a channel's
-  handler reading one when it runs. A request to Quillo's own addresses (a `server fn`'s
-  call, live data) has none.
+  a function it calls or a component it shows, is an error (`quillo check` says so: `` `cart`
+  is the page's state, and server fn `save` runs for no page (it sets it through
+  `remember`): pass it as an argument ``). So is what the top level does as the program
+  loads (`let n = len(cart)`), what `every`, `schedule`, `ready`, `udp.listen` and
+  `channel.on` (its `join` and `leave` too) are given to run, and a tool (`fn mcp`) an AI
+  client calls; `quillo check` says each *(since 0.8.28: they failed when they ran, and
+  `let n = len(cart)` stopped `quillo run` at its start)*. A lambda the top level only keeps
+  (`let pick = () => cart`) runs where it is called. A component shown there reads as the
+  code it runs on the server: what its handlers and `@mount` do is the browser's, so a tick
+  that renders `<Clear/>`, whose button sets `cart`, is not one *(since 0.8.28: a `server fn`
+  that showed it was refused)*. A request to Quillo's own addresses (a `server fn`'s call,
+  live data) has none.
 - `state cart` and a `let` or `fn` named `cart` cannot both be; two `state cart` neither.
 
 ### On the server
@@ -9878,7 +9885,10 @@ tested fields bind used (`{ user.id: int, order.id: int } => id`), and a route b
 one name by two of its path, query and request patterns; and `every` and `schedule` as
 the start reads them, their written-out arguments (`every(0, f)`, a cron field `60`,
 `@reboot`) and a job or tick named twice where both calls surely run (see [Scheduled
-jobs](#scheduled-jobs)).
+jobs](#scheduled-jobs)); and a page state read where no page is made: in a `server fn`, at
+the top level as the program loads, in what `every`, `schedule`, `ready`, `udp.listen` and
+`channel.on` run, and in a `fn mcp` tool, there or through a function or a component it
+shows (see [Page state](#page-state)) *(since 0.8.28: a `server fn`'s alone)*.
 When a call to a function of your own named like a builtin (`notify`, `first`) has the
 wrong arguments, the error says so: this `notify` is the program's own, from line 1,
 which hides the builtin `notify`.

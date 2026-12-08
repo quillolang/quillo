@@ -1,0 +1,21 @@
+// Q-1790 quillo check says nothing of a page state read where no page is made: at the top level, or in what every, schedule, ready, udp.listen and channel.on run, there or through a component it shows
+// mode: check
+// open-when: /\.qwe: ok/
+// fixed-when: /:17: error: `cart` is the page.s state, and the top level runs for no page/
+// fixed-when: `every`'s function `tick` runs for no page (it reads it through `Badge`)
+// fixed-when: `channel.on`'s `join` runs for no page
+// From FEEDBACK113.md §Q-1790 (found on 13c1c2d, 0.8.27).
+
+state cart = []
+
+component Badge() {
+    <span>{len(cart)}</span>
+}
+
+fn tick() { print(str(<Badge/>)) }
+every(1000, tick)
+let n = len(cart)
+ready("cart", () => len(cart) == 0)
+channel.on("room", (msg, peer) => { print(msg) }, { join: (peer) => len(cart) == 0 })
+
+route GET / = <html><body><Badge/></body></html>

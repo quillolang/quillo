@@ -3237,7 +3237,7 @@ pub(crate) enum Met<'a> {
 /// 100,000 `let`s took 7.5 s to check or load, where 0.8.8 took 0.14 s, and a confined check of
 /// 850 KB 23.7 s past its 2 s (FEEDBACK75.md follow-up found by 0.8.9's coverage, Q-1127; branch
 /// feedback75).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Bound {
     names: Vec<String>,
     /// Past `BOUND_LISTED` names: the last bound of each hash of a name, and for each name the one
@@ -3265,6 +3265,14 @@ impl Bound {
     pub(crate) fn of(names: impl IntoIterator<Item = String>) -> Bound {
         let mut b = Bound::default();
         names.into_iter().for_each(|n| b.push(n));
+        b
+    }
+
+    /// These names bound, and `more` after them: a function's parameters where it is written
+    /// (FEEDBACK113.md, Q-1792; branch feedback113).
+    pub(crate) fn and(&self, more: impl IntoIterator<Item = String>) -> Bound {
+        let mut b = self.clone();
+        more.into_iter().for_each(|n| b.push(n));
         b
     }
 

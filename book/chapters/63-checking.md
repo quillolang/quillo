@@ -22,7 +22,10 @@ tested fields bind used (`{ user.id: int, order.id: int } => id`), and a route b
 one name by two of its path, query and request patterns; and `every` and `schedule` as
 the start reads them, their written-out arguments (`every(0, f)`, a cron field `60`,
 `@reboot`) and a job or tick named twice where both calls surely run (see [Scheduled
-jobs](#scheduled-jobs)).
+jobs](#scheduled-jobs)); and a page state read where no page is made: in a `server fn`, at
+the top level as the program loads, in what `every`, `schedule`, `ready`, `udp.listen` and
+`channel.on` run, and in a `fn mcp` tool, there or through a function or a component it
+shows (see [Page state](#page-state)) *(since 0.8.28: a `server fn`'s alone)*.
 When a call to a function of your own named like a builtin (`notify`, `first`) has the
 wrong arguments, the error says so: this `notify` is the program's own, from line 1,
 which hides the builtin `notify`.

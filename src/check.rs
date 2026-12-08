@@ -8098,13 +8098,23 @@ impl Checker {
             return;
         }
         let defs: Vec<(&Arc<str>, &Arc<FnDef>)> = order.iter().filter_map(|it| if let Stmt::Fn(d) = &it.stmt { Some((&it.file, d)) } else { None }).collect();
-        let graph = CallGraph::of(defs.iter().map(|(_, d)| *d), &|n| states.contains(n));
+        let graph = CallGraph::of(defs.iter().map(|(_, d)| *d), &|n| states.contains(n), true);
         // What each reaches: (the page state, through which function), from those that read one
         // themselves up to all who call them, once each: a fixpoint over every function took a
         // chain of 16,000 calls 4.5 s (FEEDBACK75.md, Q-1058, review; branch feedback75).
         let mut through: Vec<Option<usize>> = vec![None; defs.len()];
         graph.reach(&mut (0..defs.len()).filter(|&i| graph.reads[i].is_some()), &mut through);
         for (i, (file, d)) in defs.iter().enumerate() {
+            // A tool (`fn mcp`) an AI client calls runs for no page too, reading one itself or
+            // through what it calls; a `server fn mcp` is said as a `server fn` (FEEDBACK113.md,
+            // Q-1791; branch feedback113).
+            if !d.server && d.mcp {
+                if let Some(t) = through[i] {
+                    let msg = no_page_said(graph.reads[t].as_deref().unwrap_or_default(), &format!("tool `{}` (`fn mcp`)", d.name), Some((&graph, defs.as_slice(), t)).filter(|_| t != i), " when an AI client calls it: pass it as an argument");
+                    self.diag_at((*file).clone(), d.line, Severity::Error, msg);
+                }
+                continue;
+            }
             if !d.server {
                 continue;
             }
@@ -8113,6 +8123,12 @@ impl Checker {
                 let verb = if graph.sets_only[t] { "sets" } else { "reads" };
                 let msg = format!("`{}` is the page's state, and server fn `{}` runs for no page (it {} it through `{}`): pass it as an argument", state, d.name, verb, defs[t].1.name);
                 self.diag_at((*file).clone(), d.line, Severity::Error, msg);
+            }
+        }
+        let no_page = NoPage { states: &states, graph: &graph, through: &through, defs: &defs };
+        for it in order {
+            for (line, msg) in no_page.of_top(&it.stmt) {
+                self.diag_at(it.file.clone(), line, Severity::Error, msg);
             }
         }
     }
@@ -8129,7 +8145,7 @@ impl Checker {
         }
         let names: HashSet<&str> = states.iter().map(|s| s.1.as_str()).collect();
         let defs: Vec<&Arc<FnDef>> = order.iter().filter_map(|it| if let Stmt::Fn(d) = &it.stmt { Some(d) } else { None }).collect();
-        let graph = CallGraph::of(defs.iter().copied(), &|n| names.contains(n));
+        let graph = CallGraph::of(defs.iter().copied(), &|n| names.contains(n), false);
         let own_source: Vec<Option<&'static str>> = defs.iter().map(|d| server_source(&d.body)).collect();
         let mut source_of: Vec<Option<usize>> = vec![None; defs.len()];
         graph.reach(&mut (0..defs.len()).filter(|&i| own_source[i].is_some()), &mut source_of);
@@ -20135,7 +20151,11 @@ struct CallGraph<'a> {
 }
 
 impl<'a> CallGraph<'a> {
-    fn of(defs: impl Iterator<Item = &'a Arc<FnDef>>, state: &dyn Fn(&str) -> bool) -> CallGraph<'a> {
+    /// With `render`, what runs on the server as it does: a component's handlers, its `@mount`
+    /// and its timers run in the browser, so what they read and call is not its (`render_walk`);
+    /// a tick rendering `<Clear/>`, whose button alone sets the page state, ran (FEEDBACK113.md,
+    /// Q-1792; branch feedback113).
+    fn of(defs: impl Iterator<Item = &'a Arc<FnDef>>, state: &dyn Fn(&str) -> bool, render: bool) -> CallGraph<'a> {
         use crate::client::Met;
         let defs: Vec<&'a Arc<FnDef>> = defs.collect();
         let index: HashMap<&'a str, usize> = defs.iter().enumerate().map(|(i, d)| (d.name.as_str(), i)).collect();
@@ -20147,12 +20167,32 @@ impl<'a> CallGraph<'a> {
             let mut read: Vec<String> = Vec::new();
             let mut first_read: Option<String> = None;
             let mut calls = Vec::new();
-            called_names(&d.body, &mut calls);
-            crate::client::free_fn(d, &mut crate::client::Bound::new(), &mut |m, _| {
+            let own = render && d.component;
+            if !own {
+                called_names(&d.body, &mut calls);
+            }
+            let mut met = |m: Met<'_>, bound: &crate::client::Bound| {
                 let (n, reading) = match m {
                     Met::Expr(Expr::Ident(n, _)) => (n.as_str(), true),
                     Met::Assigned(n, _) => (n, false),
                     Met::Tag(t) if t.starts_with(|c: char| c.is_ascii_uppercase()) => return calls.push(t.to_string()),
+                    // Its own calls, which `called_names` would take from its handlers too.
+                    Met::Expr(Expr::Call(c, ..)) if own => {
+                        if let Expr::Ident(n, _) = &**c {
+                            if !bound.has(n.as_str()) {
+                                calls.push(n.to_string());
+                            }
+                        }
+                        return;
+                    }
+                    Met::Expr(Expr::Pipe(_, rhs, _)) if own => {
+                        if let Expr::Ident(n, _) = &**rhs {
+                            if !bound.has(n.as_str()) {
+                                calls.push(n.to_string());
+                            }
+                        }
+                        return;
+                    }
                     Met::Tag(_) | Met::Expr(_) => return,
                 };
                 if !state(n) {
@@ -20164,7 +20204,23 @@ impl<'a> CallGraph<'a> {
                 if !read.iter().any(|r| r == n) {
                     read.push(n.to_string());
                 }
-            });
+            };
+            if own {
+                // Its parameters' defaults and its body, with the functions it runs as it is drawn.
+                let mut later: HashSet<*const FnDef> = HashSet::new();
+                each_later(&d.body, &mut |l| {
+                    if let Expr::Lambda(f) = l {
+                        later.insert(&**f as *const FnDef);
+                    }
+                });
+                for x in d.params.iter().filter_map(|p| p.default.as_ref()) {
+                    render_walk(x, &mut crate::client::Bound::new(), &later, &mut met, 0);
+                }
+                let mut bound = crate::client::Bound::of(d.params.iter().map(|p| p.name.to_string()));
+                render_walk(&d.body, &mut bound, &later, &mut met, 0);
+            } else {
+                crate::client::free_fn(d, &mut crate::client::Bound::new(), &mut met);
+            }
             for c in calls {
                 if let Some(&j) = index.get(c.as_str()) {
                     if j != i && callers[j].last() != Some(&i) {
@@ -20199,6 +20255,208 @@ impl<'a> CallGraph<'a> {
             }
         }
     }
+}
+
+/// A component's code as the server runs it as the component is drawn: its body, and the
+/// functions in it that run then (`map`'s), each with the names bound around it; not those that
+/// run later, in the browser (`later`, from `each_later`: its handlers, `@mount`, what `every`,
+/// `channel.open` and the like are given) (FEEDBACK113.md, Q-1792; branch feedback113).
+fn render_walk<'a>(e: &'a Expr, bound: &mut crate::client::Bound, later: &HashSet<*const FnDef>, f: &mut dyn FnMut(crate::client::Met<'a>, &crate::client::Bound), depth: u32) {
+    use crate::client::Met;
+    crate::client::each_free(e, false, bound, &mut |m, b| {
+        if let Met::Expr(Expr::Lambda(d)) = m {
+            if !later.contains(&(&**d as *const FnDef)) {
+                for x in d.params.iter().filter_map(|p| p.default.as_ref()) {
+                    render_walk(x, &mut b.and([]), later, f, depth + 1);
+                }
+                let mut inner = b.and(d.params.iter().map(|p| p.name.to_string()));
+                if depth % 8 == 7 {
+                    crate::stack::maybe_grow(256 << 10, 4 << 20, || render_walk(&d.body, &mut inner, later, f, depth + 1));
+                } else {
+                    render_walk(&d.body, &mut inner, later, f, depth + 1);
+                }
+            }
+        }
+        f(m, b)
+    });
+}
+
+/// What a page state's error says of code that runs for no page: `who`, and the function or
+/// component it reaches it through, if not itself (FEEDBACK113.md, Q-1790; branch feedback113).
+fn no_page_said(state: &str, who: &str, through: Option<(&CallGraph, &[(&Arc<str>, &Arc<FnDef>)], usize)>, tail: &str) -> String {
+    let through = through.map_or(String::new(), |(graph, defs, t)| format!(" (it {} it through `{}`)", if graph.sets_only[t] { "sets" } else { "reads" }, defs[t].1.name));
+    format!("`{}` is the page's state, and {} runs for no page{}{}", state, who, through, tail)
+}
+
+/// Code at the top of a program that runs for no page reading a page state: what the top level
+/// does as the program loads (`let n = len(cart)` stopped `quillo run` at its start), and what it
+/// gives `every`, `schedule`, `ready`, `udp.listen` and `channel.on` (`join` and `leave` too),
+/// which run on a clock, for a health check or when a message comes. Each failed when it ran, and
+/// `quillo check` said nothing; a component it shows (`str(<Badge/>)`) reads as its code does. A
+/// lambda the top level only keeps (`let pick = () => cart`) runs where it is called, and a
+/// `server fn` is said as one (FEEDBACK113.md, Q-1790; branch feedback113).
+struct NoPage<'g, 'a> {
+    states: &'g HashSet<String>,
+    graph: &'g CallGraph<'a>,
+    through: &'g [Option<usize>],
+    defs: &'g [(&'a Arc<str>, &'a Arc<FnDef>)],
+}
+
+/// One read of a page state, for no page: the state, its line, and the function it is read
+/// through, if any.
+type NoPageRead = (String, u32, Option<usize>);
+
+impl NoPage<'_, '_> {
+    /// The errors of one statement at the top: its line and what is said.
+    fn of_top(&self, stmt: &Stmt) -> Vec<(u32, String)> {
+        use crate::client::{each_free, Bound};
+        let (e, start) = match stmt {
+            Stmt::Let(_, e, line) => (e, *line),
+            Stmt::Expr(e) => (e, 0),
+            Stmt::Assign(n, _, e, line) => {
+                if self.states.contains(n.as_str()) {
+                    return vec![(*line, self.said(&(n.to_string(), *line, None), "the top level", TOP))];
+                }
+                (e, *line)
+            }
+            _ => return Vec::new(),
+        };
+        let mut reads: Vec<NoPageRead> = Vec::new();
+        let mut given: Vec<(&'static str, &[Expr], u32)> = Vec::new();
+        let mut line = start;
+        each_free(e, false, &mut Bound::new(), &mut |m, bound| self.met(m, bound, &mut line, &mut reads, Some(&mut given)));
+        let mut out: Vec<(u32, String)> = first_of_each(reads).iter().map(|r| (r.1, self.said(r, "the top level", TOP))).collect();
+        for (to, args, line) in given {
+            let what = RUNS.iter().find(|(n, _)| *n == to).map_or("handler", |(_, w)| w);
+            let mut run: Vec<(String, &Expr)> = args.get(1).map(|f| vec![(format!("`{}`'s {}", to, what), f)]).unwrap_or_default();
+            if to == "channel.on" {
+                if let Some(Expr::Map(es)) = args.get(2) {
+                    run.extend(es.iter().filter(|(k, _)| k == "join" || k == "leave").map(|(k, f)| (format!("`channel.on`'s `{}`", k), f)));
+                }
+            }
+            let tail = if to == "channel.on" { ": have the page send what it needs, or keep it in a `let` or the database" } else { ": keep what it needs in a `let` or the database" };
+            for (who, f) in run {
+                for mut r in self.of_given(f, line) {
+                    let who = match f {
+                        Expr::Ident(n, _) => {
+                            // One of the program's that reads it itself: said as its own.
+                            if r.2.is_some_and(|t| self.defs[t].1.name == n.as_str()) {
+                                r.2 = None;
+                            }
+                            format!("{} `{}`", who, n)
+                        }
+                        _ => who.clone(),
+                    };
+                    out.push((r.1, self.said(&r, &who, tail)));
+                }
+            }
+        }
+        out
+    }
+
+    /// What a function given to run later reaches: a lambda's body, or one of the program's.
+    fn of_given(&self, f: &Expr, line: u32) -> Vec<NoPageRead> {
+        use crate::client::{free_fn, Bound};
+        match f {
+            Expr::Lambda(d) => {
+                let mut reads: Vec<NoPageRead> = Vec::new();
+                let mut at = d.line;
+                free_fn(d, &mut Bound::new(), &mut |m, bound| self.met(m, bound, &mut at, &mut reads, None));
+                first_of_each(reads)
+            }
+            Expr::Ident(n, _) => self.called(n, line).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// One thing met in code that runs for no page: a page state read or set, a function called
+    /// (or piped to), a component or view shown, and, at the top level, a function given to run
+    /// later.
+    fn met<'a>(&self, m: crate::client::Met<'a>, bound: &crate::client::Bound, line: &mut u32, reads: &mut Vec<NoPageRead>, given: Option<&mut Vec<(&'static str, &'a [Expr], u32)>>) {
+        use crate::client::Met;
+        match m {
+            Met::Expr(Expr::Ident(n, l)) => {
+                *line = *l;
+                if self.states.contains(n.as_str()) {
+                    reads.push((n.to_string(), *l, None));
+                }
+            }
+            Met::Assigned(n, l) => {
+                *line = l;
+                if self.states.contains(n) {
+                    reads.push((n.to_string(), l, None));
+                }
+            }
+            Met::Expr(Expr::Call(c, args, l)) => {
+                *line = *l;
+                let to = match &**c {
+                    Expr::Ident(n, _) if !bound.has(n.as_str()) => {
+                        if let Some(r) = self.called(n, *l) {
+                            reads.push(r);
+                        }
+                        RUNS.iter().find(|(r, _)| *r == n.as_str() && !self.graph.index.contains_key(r)).map(|(r, _)| *r)
+                    }
+                    Expr::Field(o, n, _) => match &**o {
+                        Expr::Ident(m, _) if !bound.has(m.as_str()) && m == "channel" && n == "on" => Some("channel.on"),
+                        Expr::Ident(m, _) if !bound.has(m.as_str()) && m == "udp" && n == "listen" => Some("udp.listen"),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let (Some(to), Some(given)) = (to, given) {
+                    given.push((to, args.as_slice(), *l));
+                }
+            }
+            Met::Expr(Expr::Html(_, l)) => *line = *l,
+            Met::Expr(Expr::Pipe(_, rhs, l)) => {
+                *line = *l;
+                if let Expr::Ident(n, _) = &**rhs {
+                    if let Some(r) = self.called(n, *l).filter(|_| !bound.has(n.as_str())) {
+                        reads.push(r);
+                    }
+                }
+            }
+            Met::Tag(t) => {
+                if let Some(r) = self.called(t, *line) {
+                    reads.push(r);
+                }
+            }
+            Met::Expr(_) => {}
+        }
+    }
+
+    /// A function or component of the program's, called or shown at `line`: the page state it
+    /// reaches and through which. A `server fn` is said as one.
+    fn called(&self, n: &str, line: u32) -> Option<NoPageRead> {
+        let &j = self.graph.index.get(n)?;
+        if self.defs[j].1.server {
+            return None;
+        }
+        let t = self.through[j]?;
+        Some((self.graph.reads[t].clone()?, line, Some(t)))
+    }
+
+    fn said(&self, r: &NoPageRead, who: &str, tail: &str) -> String {
+        no_page_said(&r.0, who, r.2.map(|t| (self.graph, self.defs, t)), tail)
+    }
+}
+
+/// What the top level does is done as the program loads.
+const TOP: &str = " as the program loads: read it in a route, a component or another page state's initializer";
+
+/// The builtins that run a function they are given for no page, and what it is to each (a
+/// `channel.on`'s is its handler); `udp.listen` and `channel.on` are a module's.
+const RUNS: [(&str, &str); 3] = [("every", "function"), ("schedule", "job"), ("ready", "check")];
+
+/// The first read of each page state, in order.
+fn first_of_each(reads: Vec<NoPageRead>) -> Vec<NoPageRead> {
+    let mut out: Vec<NoPageRead> = Vec::new();
+    for r in reads {
+        if !out.iter().any(|o| o.0 == r.0) {
+            out.push(r);
+        }
+    }
+    out
 }
 
 fn server_source(e: &Expr) -> Option<&'static str> {

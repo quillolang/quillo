@@ -1,0 +1,14 @@
+// Q-1791 a `fn mcp` tool that reads a page state passes quillo check and answers an AI client `internal error`
+// mode: check
+// open-when: /\.qwe: ok/
+// fixed-when: tool `cart_size` (`fn mcp`) runs for no page when an AI client calls it
+// From FEEDBACK113.md §Q-1791 (found on 13c1c2d, 0.8.27).
+
+state cart = []
+
+/// How many items are in the cart.
+fn mcp cart_size() -> int {
+    return len(cart)
+}
+
+route GET / = <html><body>{len(cart)}</body></html>
