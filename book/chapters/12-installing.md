@@ -17,6 +17,15 @@ Each [release](https://github.com/quillolang/quillo/releases) has `quillo` built
 | macOS, Intel | `quillo-<version>-x86_64-apple-darwin.tar.gz` |
 | Windows | `quillo-<version>-x86_64-pc-windows-msvc.zip` |
 
+Not sure which? `uname -sm` says: `Linux x86_64`, `Linux aarch64`, `Darwin arm64` or
+`Darwin x86_64`. A build for another system does not start (`cannot execute binary
+file`); in Git Bash on Windows, run `quillo.exe` from the Windows zip.
+
+On Windows, keep `quillo.exe` out of a folder OneDrive (or another sync tool) keeps:
+started from one, it took 0.7 s longer each time on a company laptop. `quillo` starts in
+about 10 ms on Windows itself; on a managed machine, security software that looks at each
+program as it starts can add a second or more, which your IT can lift for its folder.
+
 Unpack it and put `quillo` on your `PATH`. The Linux builds of 0.8.27 are linked against
 glibc 2.17, and start on CentOS 7, CloudLinux 7 and 8, AlmaLinux 8 and anything newer (see
 [Shared hosting](#shared-hosting)); 0.6.0's needed glibc 2.35 or later. They are built without `quillo app`

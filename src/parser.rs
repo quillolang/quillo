@@ -3305,14 +3305,21 @@ impl Parser {
                 }
             }
         }
+        // The query and request patterns are moved in and back out, not copied: a copy of one
+        // nested as deep as the parser takes overflowed 512 KiB in a debug build (FEEDBACK113.md,
+        // Q-1793; branch feedback113).
         let mut all: Vec<Pattern> = named.into_iter().map(|n| Pattern::Bind(n.clone().into())).collect();
-        all.extend(query.iter().cloned());
-        all.extend(body_pat.iter().cloned());
+        let (has_query, has_body) = (query.is_some(), body_pat.is_some());
+        all.extend(query);
+        all.extend(body_pat);
         let together = Pattern::List(all, None);
         if let Some(n) = bound_twice_in(&together, true) {
             return Err(QuilloError::new(format!("`{}` is bound twice by this route, by two of its path, its query pattern and its request pattern: name one apart with `as` (`? {{ {}: str as query_{} }}`)", n, n, n), line));
         }
         tested_once_in(&together, true, &[&body], line)?;
+        let Pattern::List(mut all, _) = together else { unreachable!("made as a list above") };
+        let body_pat = if has_body { all.pop() } else { None };
+        let query = if has_query { all.pop() } else { None };
         let uses_request = body_pat.is_some()
             || names_request(&body)
             || query.as_ref().map_or(false, pattern_names_request);

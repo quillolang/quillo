@@ -3245,6 +3245,9 @@ pub(crate) struct Bound {
     /// its hash alone, and no name is kept twice.
     last: Option<HashMap<u64, u32, crate::value::BuildFx>>,
     before: Vec<u32>,
+    /// How deep `each_free` is, through its helpers too (FEEDBACK113.md, Q-1793; branch
+    /// feedback113).
+    depth: u32,
 }
 
 /// How many names `Bound` looks through one by one before it keeps them by their hashes.
@@ -3329,6 +3332,22 @@ impl Bound {
 /// global of that name (FEEDBACK75.md, Q-1063 and Q-1058, review; branch feedback75). `bound` is
 /// as it was when it returns.
 pub(crate) fn each_free<'a>(e: &'a Expr, fns: bool, bound: &mut Bound, f: &mut dyn FnMut(Met<'a>, &Bound)) {
+    // Every 8th level, through the helpers too (`bound` goes everywhere the walk does), goes on
+    // more stack when this one runs low: a program nested as deep as the parser takes
+    // (`[[...1...]][0][0]...`) overflowed 512 KiB in a debug build (FEEDBACK113.md, Q-1793; branch
+    // feedback113). A thread-local counter cost 0.27% of checking the website; a field, nothing
+    // measurable.
+    bound.depth += 1;
+    if bound.depth % 8 == 0 {
+        crate::stack::maybe_grow(256 << 10, 4 << 20, || each_free_here(e, fns, bound, f));
+    } else {
+        each_free_here(e, fns, bound, f);
+    }
+    bound.depth -= 1;
+}
+
+/// `each_free`'s one level.
+fn each_free_here<'a>(e: &'a Expr, fns: bool, bound: &mut Bound, f: &mut dyn FnMut(Met<'a>, &Bound)) {
     match e {
         Expr::Ident(n, _) => {
             if !bound.has(n.as_str()) {

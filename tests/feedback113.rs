@@ -355,15 +355,15 @@ fn a_component_drawing_as_deep_as_allowed_is_checked_on_a_small_stack() {
 /// Two routes' query patterns are compared piece by piece: nested deep, lists and records, on a
 /// thread with less stack than a request's, the same pattern is said to cover and one that differs
 /// at its deepest piece is not, with no crash (FEEDBACK113.md, Q-1796; branch feedback113;
-/// AGENTS.md: a new recursive walk guards its stack; run in a debug build too). Lists go to the
-/// parser's limit; records from 200, as a debug build's parser overflows this stack on records
-/// nested about 250 deep before the check is reached (Q-1793; a release build parses them).
+/// AGENTS.md: a new recursive walk guards its stack; run in a debug build too). Both go to the
+/// parser's limit: records did not in a debug build, whose parser copied the pattern and
+/// overflowed this stack (Q-1793).
 #[test]
 fn query_patterns_as_deep_as_allowed_are_compared_on_a_small_stack() {
     let t = std::thread::Builder::new()
         .stack_size(512 << 10)
         .spawn(|| {
-            for (open, close, from) in [("[", "]", 256), ("{ a: ", " }", 200)] {
+            for (open, close, from) in [("[", "]", 256), ("{ a: ", " }", 256)] {
                 let mut said_at = 0;
                 for n in (1..=from).rev() {
                     let pat = |inner: &str| format!("{}{}{}", open.repeat(n), inner, close.repeat(n));
