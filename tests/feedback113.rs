@@ -646,7 +646,7 @@ fn the_route_named_as_reaching_first_is_the_first_of_all() {
 /// (FEEDBACK113.md, Q-1790 and Q-1792; branch feedback113).
 #[test]
 fn pipes_defaults_and_calls_of_no_name_are_followed_where_no_page_is() {
-    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/f113_no_page_shapes.qwe")).unwrap();
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/f113_no_page_shapes.qwe")).unwrap();
     assert_eq!(
         errors("shapes", &src, &[]),
         [
