@@ -7314,7 +7314,7 @@ pub fn serve_https(app: App, addr: &str, workers: usize, tls: Arc<tokio_rustls::
 /// `serve` with full TLS + HTTP/3 options.
 pub fn serve_tls(app: App, addr: &str, workers: usize, tls: ServeTls) -> Result<(), String> {
     take_descriptors();
-    let listener = std::net::TcpListener::bind(addr).map_err(|e| listen_failed(addr, &e))?;
+    let listener = bind_tcp(addr).map_err(|e| listen_failed(addr, &e))?;
     serve_listener(app, listener, addr, workers, Some(tls), |_| {})
 }
 
@@ -7322,8 +7322,33 @@ pub fn serve_tls(app: App, addr: &str, workers: usize, tls: ServeTls) -> Result<
 /// port 0, the port the system chose).
 pub fn serve_with(app: App, addr: &str, workers: usize, listening: impl FnOnce(std::net::SocketAddr)) -> Result<(), String> {
     take_descriptors();
-    let listener = std::net::TcpListener::bind(addr).map_err(|e| listen_failed(addr, &e))?;
+    let listener = bind_tcp(addr).map_err(|e| listen_failed(addr, &e))?;
     serve_listener(app, listener, addr, workers, None, listening)
+}
+
+/// Binds the server's address. With `--port 0` on 127.0.0.1, a port that [::1] has room at too,
+/// where this machine has IPv6, so that `httpd::loopback_twin` gets it: the system's choice is
+/// among the ports outgoing connections take, and one over [::1] (to `localhost`, Linux's ::1
+/// first) held the same number, so the server was on 127.0.0.1 alone (FEEDBACK112.md, Q-1771,
+/// found by CI on Linux; branch feedback112). A port given is bound as asked.
+pub fn bind_tcp(addr: &str) -> std::io::Result<std::net::TcpListener> {
+    let mut listener = std::net::TcpListener::bind(addr)?;
+    if addr.rsplit_once(':').is_none_or(|(_, p)| p != "0") || std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
+        return Ok(listener);
+    }
+    for _ in 0..16 {
+        match listener.local_addr() {
+            Ok(a) if a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) => {
+                if std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, a.port())).is_ok() {
+                    return Ok(listener);
+                }
+            }
+            _ => return Ok(listener),
+        }
+        // The next before this one goes, so that it is another port.
+        listener = std::net::TcpListener::bind(addr)?;
+    }
+    Ok(listener)
 }
 
 /// Why the address could not be listened on, in words and with what to do (FEEDBACK108.md,
@@ -7355,7 +7380,7 @@ pub fn serve_https_with(
     listening: impl FnOnce(std::net::SocketAddr),
 ) -> Result<(), String> {
     take_descriptors();
-    let listener = std::net::TcpListener::bind(addr).map_err(|e| listen_failed(addr, &e))?;
+    let listener = bind_tcp(addr).map_err(|e| listen_failed(addr, &e))?;
     serve_listener(app, listener, addr, workers, Some(ServeTls { tcp: Some(tls), h3: None }), listening)
 }
 
@@ -7824,7 +7849,7 @@ fn serve_many_with_tls(
     take_descriptors();
     crate::value::HIDING.store(true, std::sync::atomic::Ordering::Relaxed);
     crate::value::SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
-    let listener = std::net::TcpListener::bind(addr).map_err(|e| listen_failed(addr, &e))?;
+    let listener = bind_tcp(addr).map_err(|e| listen_failed(addr, &e))?;
     if let Ok(b) = listener.local_addr() {
         crate::platform::set_listening(&b.ip().to_string(), b.port());
     }

@@ -1226,7 +1226,7 @@ fn serve_beside(path: &Path, stem: String, tools: Vec<quillo::mcp::Tool>, mut o:
         Err(code) => return code,
     };
     let Some(mut interp) = app.fork_loaded() else { return 1 };
-    let listener = match std::net::TcpListener::bind(format!("{}:{}", host, port)) {
+    let listener = match quillo::server::bind_tcp(&format!("{}:{}", host, port)) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("quillo: {}", quillo::server::listen_failed(&format!("{}:{}", host, port), &e));
@@ -2721,7 +2721,7 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
         // Q-087; branch open-fixes). `--port 0`: bound before they start, so that they are told
         // the port the system gave, not 0 (FEEDBACK55.md, Q-843; branch feedback55).
         let port = if port.parse::<u16>() == Ok(0) {
-            let listener = match std::net::TcpListener::bind(format!("{}:{}", host, port)) {
+            let listener = match quillo::server::bind_tcp(&format!("{}:{}", host, port)) {
                 Ok(l) => l,
                 Err(e) => {
                     eprintln!("quillo: {}", quillo::server::listen_failed(&format!("{}:{}", host, port), &e));
@@ -2825,7 +2825,7 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
     if fcgi {
         let source = match (&listen, &o.port) {
             (Some(sock), _) => quillo::server::fcgi_unix(sock, o.socket_mode),
-            (None, Some(_)) => std::net::TcpListener::bind(format!("{}:{}", host, port)).map(quillo::fcgi::Source::Tcp).map_err(|e| quillo::server::listen_failed(&format!("{}:{}", host, port), &e)),
+            (None, Some(_)) => quillo::server::bind_tcp(&format!("{}:{}", host, port)).map(quillo::fcgi::Source::Tcp).map_err(|e| quillo::server::listen_failed(&format!("{}:{}", host, port), &e)),
             (None, None) => quillo::fcgi::from_fd0(),
         };
         return match source.and_then(|s| quillo::server::serve_fcgi(app, s, listen.as_deref(), o.workers)) {
@@ -2842,7 +2842,7 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
     // without one, where it stopped at once beside the app on 8080 it fed (FEEDBACK72.md, Q-1011,
     // the decision after review; branch feedback72-81).
     if !asked && listen.is_none() && bound.is_none() && !app.serves_http() {
-        match std::net::TcpListener::bind(format!("{}:{}", host, port)) {
+        match quillo::server::bind_tcp(&format!("{}:{}", host, port)) {
             Ok(listener) => bound = Some(listener),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 eprintln!("quillo: {} is taken; this program serves nothing over HTTP, so it runs without a port (give --port for /_quillo/health)", port);

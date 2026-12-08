@@ -362,3 +362,28 @@ fn a_stop_lets_go_of_ipv6_too() {
     get(&mut c, "/");
     assert_eq!(answer(&mut c, "the next server"), (200, PAGE.to_string()));
 }
+
+/// Q-1771, found by CI on Linux: `--port 0` on 127.0.0.1 gives a port that [::1] has room at
+/// too, though the system's choice is among those outgoing connections over [::1] hold; here,
+/// 50 at once, each held, with 50 connections over [::1] open meanwhile. A port given is bound
+/// as asked, and another address is left alone.
+#[test]
+fn any_free_port_is_free_on_ipv6_too() {
+    if !has_v6() {
+        eprintln!("no IPv6 loopback here: not tested");
+        return;
+    }
+    let server = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let at = server.local_addr().unwrap();
+    let outgoing: Vec<_> = (0..50).map(|_| TcpStream::connect(at).unwrap()).collect();
+    let held: Vec<_> = (0..50).map(|_| quillo::server::bind_tcp("127.0.0.1:0").unwrap()).collect();
+    for l in &held {
+        let port = l.local_addr().unwrap().port();
+        assert!(TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok(), "[::1]:{} taken", port);
+    }
+    drop(outgoing);
+    let given = held[0].local_addr().unwrap().port();
+    drop(held);
+    assert_eq!(quillo::server::bind_tcp(&format!("127.0.0.1:{}", given)).unwrap().local_addr().unwrap().port(), given);
+    assert!(quillo::server::bind_tcp("0.0.0.0:0").unwrap().local_addr().unwrap().ip().is_unspecified());
+}
