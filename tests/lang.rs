@@ -450,7 +450,11 @@ fn while_loops() {
 
 #[test]
 fn while_loops_in_scripts_count_their_steps() {
-    let r = ev(r#"run_script("let i = 0\nwhile true { i += 1 }\ni")"#);
+    // The script's most time (60 s), so that its steps end it on any machine: with the 100 ms it
+    // has by default, a loaded CI runner's debug build reached the time first, and the test
+    // failed with "the script took longer than its 100 ms" (CI run 48105021912, 2026-12-08; no
+    // FEEDBACK report; branch flaky-tests).
+    let r = ev(r#"run_script("let i = 0\nwhile true { i += 1 }\ni", {}, { timeout: "60s" })"#);
     assert!(r.contains("err(") && r.contains("steps"), "{}", r);
     assert_eq!(ev(r#"run_script("let i = 0\nwhile i < 10 { i += 1 }\ni")"#), "10");
 }

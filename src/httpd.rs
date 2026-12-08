@@ -721,7 +721,9 @@ pub(crate) fn loopback_twin(listener: &std::net::TcpListener) -> Option<std::net
     if at.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
         return None;
     }
-    std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, at.port())).ok()
+    // The one `bind_tcp` kept for `--port 0`, so that nothing takes the port between its choice
+    // and here (FEEDBACK112.md, Q-1771; branch flaky-tests).
+    crate::server::held_twin(at.port()).or_else(|| std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, at.port())).ok())
 }
 
 /// Takes the connections of `loopback_twin`'s listener and gives them to the loops, as

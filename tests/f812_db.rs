@@ -367,14 +367,23 @@ fn lane_resets(pg: &support::Pg) -> usize {
 }
 
 /// Until the database's watcher has answered: statements before it go after a reset. Calls `ping`
-/// until three in a row add none (no fixed wait).
+/// until sixteen in a row add none (no fixed wait).
+///
+/// Sixteen, not three: a shared connection that ran a statement after a reset runs its next one
+/// after a reset too, once, whatever is known by then (`pg::after_reset`'s `cleaned`), and a
+/// request takes the connection its number names, of four as a rule and of eight at most. With
+/// three, a watcher that answered before the first ping left the first request's connection
+/// unvisited, and its one reset came in the middle of what the test then counted: 3 for 2 in
+/// `q1060_a_database_whose_code_uses_no_session_keeps_its_pipelining` (CI run 48105021912,
+/// 2026-12-08, where the log shows the pings on three new connections and the reset on the
+/// first; no FEEDBACK report; branch flaky-tests). Sixteen visits each of eight twice.
 fn settled(pg: &support::Pg, ping: &dyn Fn()) {
     let mut quiet = 0;
     for _ in 0..2000 {
         let before = lane_resets(pg);
         ping();
         quiet = if lane_resets(pg) == before { quiet + 1 } else { 0 };
-        if quiet == 3 {
+        if quiet == 16 {
             return;
         }
     }

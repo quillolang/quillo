@@ -7326,9 +7326,46 @@ pub fn serve_with(app: App, addr: &str, workers: usize, listening: impl FnOnce(s
 /// among the ports outgoing connections take, and one over [::1] (to `localhost`, Linux's ::1
 /// first) held the same number, so the server was on 127.0.0.1 alone (FEEDBACK112.md, Q-1771,
 /// found by CI on Linux; branch feedback112). A port given is bound as asked.
+///
+/// [::1]'s listener at that port is kept from the moment it is found free (`HELD_TWINS`), and
+/// `httpd::loopback_twin` takes it: it was let go and bound again once the program had loaded,
+/// and whatever took the number between the two (another server's `--port 0`, a connection going
+/// out over [::1]) left the server on 127.0.0.1 alone, `connect to [::1]:38911: Connection
+/// refused` in `localhost_over_ipv6_is_served` (FEEDBACK112.md, Q-1771, seen in CI run
+/// 48105021912 on 2026-12-08; branch flaky-tests).
 pub fn bind_tcp(addr: &str) -> std::io::Result<std::net::TcpListener> {
     let v6 = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok();
-    bind_free_on_both(addr, |port| !v6 || std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).is_ok())
+    let found = std::cell::RefCell::new(None);
+    let listener = bind_free_on_both(addr, |port| {
+        if !v6 {
+            return true;
+        }
+        let twin = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).ok();
+        let free = twin.is_some();
+        *found.borrow_mut() = twin;
+        free
+    })?;
+    if let Some(twin) = found.into_inner() {
+        HELD_TWINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(twin);
+    }
+    Ok(listener)
+}
+
+/// [::1]'s listeners at the ports `bind_tcp` chose, each until `held_twin` takes it. One that is
+/// never taken would take connections and answer none, so a server that has no [::1] side
+/// (FastCGI over TCP) lets them go (`let_go_twins`).
+static HELD_TWINS: Mutex<Vec<std::net::TcpListener>> = Mutex::new(Vec::new());
+
+/// The listener `bind_tcp` kept on [::1] at `port`, if it kept one.
+pub(crate) fn held_twin(port: u16) -> Option<std::net::TcpListener> {
+    let mut held = HELD_TWINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = held.iter().position(|l| l.local_addr().is_ok_and(|a| a.port() == port))?;
+    Some(held.swap_remove(at))
+}
+
+/// Closes what `bind_tcp` kept on [::1]: for a server that serves 127.0.0.1 alone.
+pub(crate) fn let_go_twins() {
+    HELD_TWINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 }
 
 /// `bind_tcp`, with `free6` saying whether [::1] has room at a port.
@@ -7379,6 +7416,65 @@ mod feedback112_tests {
         let l = super::bind_free_on_both(&format!("127.0.0.1:{}", given), |_| panic!("asked about a port given")).unwrap();
         assert_eq!(l.local_addr().unwrap().port(), given);
         assert!(super::bind_free_on_both("0.0.0.0:0", |_| false).unwrap().local_addr().unwrap().ip().is_unspecified());
+    }
+
+    /// The two tests of what is kept, one at a time: the second lets go of all that is.
+    static KEPT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    // FEEDBACK112.md, Q-1771 (branch flaky-tests): the [::1] listener at the port `--port 0`
+    // chose is kept from that moment, so nothing else can take the port before the server does.
+    #[test]
+    fn the_port_chosen_keeps_its_ipv6_side_until_the_server_takes_it() {
+        use std::net::{Ipv6Addr, TcpListener, TcpStream};
+        let _one = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+            eprintln!("no IPv6 loopback here: not tested");
+            return;
+        }
+        let l = super::bind_tcp("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        // Another program asking for [::1] at that port is refused: the race that left the
+        // server on 127.0.0.1 alone.
+        let stolen = TcpListener::bind((Ipv6Addr::LOCALHOST, port));
+        assert_eq!(stolen.map(|_| ()).map_err(|e| e.kind()), Err(std::io::ErrorKind::AddrInUse));
+        // A connection made meanwhile waits for the server; it is not refused.
+        let early = TcpStream::connect((Ipv6Addr::LOCALHOST, port)).expect("[::1] takes a connection before the server starts");
+        // The server's twin is that listener, once: it has the early connection.
+        let twin = crate::httpd::loopback_twin(&l).expect("a twin on [::1]");
+        assert_eq!(twin.local_addr().unwrap().port(), port);
+        let (_, from) = twin.accept().unwrap();
+        assert_eq!(from, early.local_addr().unwrap());
+        assert!(super::held_twin(port).is_none(), "taken once");
+    }
+
+    // Edges: a port asked for and another address keep nothing; a server with no [::1] side lets
+    // go of what was kept, and the port answers "refused" again; two servers keep one each.
+    #[test]
+    fn nothing_is_kept_where_no_twin_follows() {
+        use std::net::{Ipv6Addr, TcpListener, TcpStream};
+        let _one = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+            eprintln!("no IPv6 loopback here: not tested");
+            return;
+        }
+        let any = super::bind_tcp("0.0.0.0:0").unwrap();
+        assert!(super::held_twin(any.local_addr().unwrap().port()).is_none());
+        let first = super::bind_tcp("127.0.0.1:0").unwrap();
+        let given = first.local_addr().unwrap().port();
+        let twin = super::held_twin(given).expect("kept for port 0");
+        drop((first, twin));
+        let asked = super::bind_tcp(&format!("127.0.0.1:{}", given)).unwrap();
+        assert!(super::held_twin(given).is_none(), "a port asked for is bound as asked, and [::1] left to `loopback_twin`");
+        assert!(crate::httpd::loopback_twin(&asked).is_some());
+        let (a, b) = (super::bind_tcp("127.0.0.1:0").unwrap(), super::bind_tcp("127.0.0.1:0").unwrap());
+        let (pa, pb) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+        assert_ne!(pa, pb);
+        assert_eq!(super::held_twin(pb).unwrap().local_addr().unwrap().port(), pb);
+        let c = super::bind_tcp("127.0.0.1:0").unwrap();
+        let pc = c.local_addr().unwrap().port();
+        super::let_go_twins();
+        assert!(super::held_twin(pa).is_none() && super::held_twin(pc).is_none());
+        assert!(TcpStream::connect((Ipv6Addr::LOCALHOST, pc)).is_err(), "let go: [::1] refuses again");
     }
 }
 
@@ -7602,6 +7698,9 @@ pub fn fcgi_unix(path: &Path, mode: u32) -> Result<crate::fcgi::Source, String> 
 #[cfg(unix)]
 pub fn serve_fcgi(app: App, source: crate::fcgi::Source, made: Option<&Path>, workers: usize) -> Result<(), String> {
     take_descriptors();
+    // FastCGI over TCP has no [::1] side: what `bind_tcp` kept there for `--port 0` would take
+    // connections and answer none (FEEDBACK112.md, Q-1771; branch flaky-tests).
+    let_go_twins();
     let shown = match &source {
         crate::fcgi::Source::Unix(_) => format!("FastCGI{}", made.map_or(String::new(), |p| format!(" at unix:{}", p.display()))),
         crate::fcgi::Source::Tcp(l) => format!("FastCGI at {}", l.local_addr().map_or("?".to_string(), |a| a.to_string())),

@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- `--port 0` on 127.0.0.1 keeps its port on [::1] from the moment the port is chosen, until the server listens there. The port was only found free, let go, and bound again once the program had loaded: another program that took the number meanwhile left the server on 127.0.0.1 alone, and `localhost` over IPv6 refused (FEEDBACK112.md, Q-1771; seen in CI). FastCGI over TCP, which has no [::1] side, keeps nothing there.
 - `quillo check` said nothing of a page state read where no page is made, other than in a `server fn`: `let n = len(cart)` at the top passed the check and stopped `quillo run` at its start; a tick, a job, a `ready` check, a UDP or channel handler (and a channel's `join` and `leave`) failed each time it ran (a `ready` check that failed made `/_quillo/ready` answer 503 with no line in the log); a `fn mcp` tool failed with `internal error` when an AI client called it. Each is now an error of the check's, at the line, with the function or component it goes through (`` `cart` is the page's state, and `every`'s function runs for no page (it reads it through `Badge`): keep what it needs in a `let` or the database ``) (`FEEDBACK113`, `Q-1790`, `Q-1791`).
 - A `server fn` that showed a component whose handler alone read or set a page state (`<button onclick={() => { cart = [] }}>`) was refused by `quillo check`, though its render reads none: a component's handlers, `@mount` and timers run in the browser, and what the server runs of it is what counts (`Q-1792`).
 

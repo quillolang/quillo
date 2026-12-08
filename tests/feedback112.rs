@@ -391,7 +391,12 @@ fn any_free_port_is_free_on_ipv6_too() {
     let held: Vec<_> = (0..50).map(|_| quillo::server::bind_tcp("127.0.0.1:0").unwrap()).collect();
     for l in &held {
         let port = l.local_addr().unwrap().port();
-        assert!(TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_ok(), "[::1]:{} taken", port);
+        // The port is kept on [::1] for the server from the moment it is chosen, so it takes a
+        // connection there and no one else can bind it. This line bound it a second time, which
+        // is the gap another program's port fell into in CI (`localhost_over_ipv6_is_served`,
+        // run 48105021912; FEEDBACK112.md, Q-1771; branch flaky-tests).
+        assert!(TcpStream::connect((Ipv6Addr::LOCALHOST, port)).is_ok(), "[::1]:{} is not the server's", port);
+        assert!(TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_err(), "[::1]:{} could be taken by another", port);
     }
     drop(outgoing);
     let given = held[0].local_addr().unwrap().port();
