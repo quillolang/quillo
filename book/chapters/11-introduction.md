@@ -143,21 +143,26 @@ same program inside an iOS app, served on the phone to the app's own web view (`
 
 ## Performance
 
+Measured with 0.8.27 (`13c1c2d`) on an Apple M-series laptop, December 2026
+([quillolang/benchmarks](https://github.com/quillolang/benchmarks) has the programs and
+every figure).
+
 **Components.** On js-framework-benchmark's operations, against plain JavaScript (1.00,
 the fastest):
 
 | Quillo | Solid | Svelte 5 | Vue 3 | Preact | React 19 |
 |---:|---:|---:|---:|---:|---:|
-| **1.07** | 1.04 | 1.15 | 1.78 | 1.94 | 2.08 |
+| **1.07** | 1.06 | 1.17 | 1.75 | 1.92 | 2.03 |
 
 **Server.** One process each, requests a second:
 
 | | Quillo | Bun 1.4 | Node 24 |
 |---|---:|---:|---:|
-| text | **262k** | 225k | 157k |
-| JSON | **258k** | 228k | 155k |
-| fortunes (sort, escape, render HTML) | **180k** | 169k | 89k |
-| arithmetic loop | **26.4k** | 23.4k | 24.4k |
+| text | **247k** | 225k | 153k |
+| JSON | **243k** | 230k | 152k |
+| fortunes (sort, escape, render HTML) | **179k** | 171k | 86k |
+| fortunes read from SQLite | **125k** | 115k | 55k |
+| arithmetic loop | **26.1k** | 23.6k | 24.1k |
 
 Waiting (on a database, another server, `sleep`) never blocks other requests, and code
 is written as if it simply waited.
