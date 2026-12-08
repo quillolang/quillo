@@ -638,3 +638,45 @@ fn the_route_named_as_reaching_first_is_the_first_of_all() {
     // None reaches another: no warning.
     assert_eq!(said("route GET /a = \"a\"\nroute GET /b = \"b\"\nroute GET /a/:x = \"c\"\nroute POST /a = \"d\"\nroute GET /:x/b = \"e\"\nroute GET /a/b/c = \"f\"\n"), Vec::<String>::new());
 }
+
+/// What a component runs as it is drawn, read where no page is: a function piped to, a parameter's
+/// default, a default of a function `map` runs; and what is not: a name its own parameter binds.
+/// At the top: a pipe to a function that reads one; and quiet, an assignment to a `let`, a call of
+/// what is no name, another module's function, and `every` given what a call returns
+/// (FEEDBACK113.md, Q-1790 and Q-1792; branch feedback113).
+#[test]
+fn pipes_defaults_and_calls_of_no_name_are_followed_where_no_page_is() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/f113_no_page_shapes.qwe")).unwrap();
+    assert_eq!(
+        errors("shapes", &src, &[]),
+        [
+            format!("16: `cart` is the page's state, and `every`'s function `tick` runs for no page (it reads it through `tally`){}", KEEP),
+            format!("18: `cart` is the page's state, and `every`'s function `tock` runs for no page (it reads it through `Defaulted`){}", KEEP),
+            format!("20: `cart` is the page's state, and `every`'s function `tuck` runs for no page (it reads it through `Inner`){}", KEEP),
+            format!("25: `cart` is the page's state, and the top level runs for no page (it reads it through `tally`){}", TOP),
+        ]
+    );
+}
+
+/// Query patterns alike in every kind of piece cover each other, and unlike ones do not: `_`,
+/// literals of each kind, alternatives, `as`; `5` is not `"5"`, a float literal is not compared,
+/// and a field of a path (`a.b`) is not judged against a link's query (FEEDBACK113.md, Q-1795 and
+/// Q-1796; branch feedback113). A `src`, a `navigate` and a redirect each say the 400 as theirs.
+#[test]
+fn query_patterns_of_every_kind_and_each_kind_of_link_are_compared() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/programs/f113_query_kinds.qwe")).unwrap();
+    let said = warnings("kinds", &src);
+    let never = |l: u32, at: &str, e: u32| format!("{}: this route is never reached: `GET {}` (line {}) takes every request it would", l, at, e);
+    assert_eq!(
+        said,
+        [
+            never(2, "/w", 1),
+            never(4, "/l", 3),
+            never(8, "/a", 7),
+            never(10, "/s", 9),
+            "14: `GET /search` takes `page` as int, and this `src` gives `page=x`, so it gets a 400".to_string(),
+            "15: `GET /search` takes `page` as int, and this redirect gives `page=z`, so it gets a 400".to_string(),
+            "18: `GET /search` takes `page` as int, and this `navigate` gives `page=y`, so it gets a 400".to_string(),
+        ]
+    );
+}

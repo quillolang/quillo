@@ -1,0 +1,32 @@
+state cart = []
+fn tally(xs) { return len(cart) }
+component Piped() {
+    <span>{[1] | tally}{json.stringify(1)}{len([1] | map((x) => x))}</span>
+}
+component Defaulted(n = len(cart)) {
+    <span>{n}</span>
+}
+component Inner() {
+    <ul>{map([1], (x, y = len(cart)) => <li>{x}</li>)}</ul>
+}
+component Bound() {
+    <ul>{map([(x) => x], (tally) => <li>{1 | tally}</li>)}</ul>
+}
+fn tick() { print(str(<Piped/>)) }
+every(1000, tick)
+fn tock() { print(str(<Defaulted/>)) }
+every(1000, tock)
+fn tuck() { print(str(<Inner/>)) }
+every(1000, tuck)
+fn quiet() { print(str(<Bound/>)) }
+every(1000, quiet)
+let total = 0
+total = 1 + 2
+let piped = [1] | tally
+let fns = [() => 1]
+print(fns[0]())
+print(json.stringify([1]))
+fn pick() { return () => 1 }
+every(1000, pick())
+route GET / = <html><body>{len(cart)}</body></html>
+let doubled = [1] | map((x) => x * 2)

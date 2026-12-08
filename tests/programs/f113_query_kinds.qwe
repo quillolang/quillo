@@ -1,0 +1,24 @@
+route GET /w ? { q: _ } = "a"
+route GET /w ? { q: _ } = "b"
+route GET /l ? { n: 5, s: "a", b: true, z: null } = "a"
+route GET /l ? { n: 5, s: "a", b: true, z: null } = "b"
+route GET /m ? { n: 5 } = "a"
+route GET /m ? { n: "5" } = "b"
+route GET /a ? { n: int | null } = "a"
+route GET /a ? { n: int | null } = "b"
+route GET /s ? { q: str as text } = text
+route GET /s ? { q: str as text } = text
+route GET /k ? { n: 1.5 } = "a"
+route GET /k ? { n: 1.5 } = "b"
+route GET /p ? { a.b: int } = "p"
+route GET / = <html><body><a href="/p?x=1">p</a><img alt="" src="/search?page=x"/><Nav/></body></html>
+route GET /r = redirect("/search?page=z")
+route GET /search ? { page: int } = `page ${page}`
+component Nav() {
+    <button onclick={() => navigate("/search?page=y")}>n</button>
+}
+type Service = "oil" | "tire"
+route GET /svc ? { s: Service } = s
+component Svc() {
+    <a href="/svc?s=x">svc</a>
+}
