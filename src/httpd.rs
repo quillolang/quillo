@@ -727,14 +727,7 @@ pub(crate) fn loopback_twin(listener: &std::net::TcpListener) -> Option<std::net
 /// Takes the connections of `loopback_twin`'s listener and gives them to the loops, as
 /// `take_connections` does; closed as the server stops, as a loop's own listener is (`Listed`).
 fn twin_connections(listener: std::net::TcpListener, hand: Hand) {
-    if listener.set_nonblocking(true).is_err() {
-        return;
-    }
-    let mut listener = TcpListener::from_std(listener);
-    let Ok(mut poll) = Poll::new() else { return };
-    if poll.registry().register(&mut listener, LISTENER, Interest::READABLE).is_err() {
-        return;
-    }
+    let Some((mut poll, listener)) = twin_poll(listener) else { return };
     let listener = Some(listener);
     // Dropped before the listener: out of `LISTENING` before its descriptor is closed.
     let _listed = Listed::of(&listener);
@@ -748,10 +741,9 @@ fn twin_connections(listener: std::net::TcpListener, hand: Hand) {
         // Each taken until none is left: on Windows, only then is the next one told (Q-1770).
         loop {
             match listener.accept() {
+                // One taken as the server stops goes to the loops, which close it, as one from
+                // their own listener.
                 Ok((stream, peer)) => {
-                    if hand.stopping() {
-                        return;
-                    }
                     if let Some(stream) = into_std(stream) {
                         hand.give(stream, peer);
                     }
@@ -768,6 +760,15 @@ fn twin_connections(listener: std::net::TcpListener, hand: Hand) {
             }
         }
     }
+}
+
+/// `loopback_twin`'s listener, non-blocking and watched by a poll of its own.
+fn twin_poll(listener: std::net::TcpListener) -> Option<(Poll, TcpListener)> {
+    listener.set_nonblocking(true).ok()?;
+    let mut listener = TcpListener::from_std(listener);
+    let poll = Poll::new().ok()?;
+    poll.registry().register(&mut listener, LISTENER, Interest::READABLE).ok()?;
+    Some((poll, listener))
 }
 
 /// Connections on a Unix socket (`--listen unix:PATH`), each given on as it is taken

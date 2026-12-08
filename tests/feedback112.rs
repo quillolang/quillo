@@ -323,6 +323,18 @@ fn https_on_localhost_over_ipv6_is_served() {
     std::fs::write(d.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
     let (c, k) = (d.join("cert.pem").display().to_string(), d.join("key.pem").display().to_string());
     let (_s, port) = start(&d, &["--https", "--no-http3", "--tls-cert", &c, "--tls-key", &k]);
+    let cert_for = |d: &Path| {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(d.join("cert.pem"), cert.cert.pem()).unwrap();
+        std::fs::write(d.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+        (d.join("cert.pem").display().to_string(), d.join("key.pem").display().to_string())
+    };
+    // On [::1] itself no twin is wanted: served there, as before.
+    let d6 = folder("https-v6");
+    let (c6, k6) = cert_for(&d6);
+    let (_s6, port6) = start(&d6, &["--https", "--no-http3", "--host", "::1", "--tls-cert", &c6, "--tls-key", &k6]);
+    let out = Command::new("curl").args(["-sk", "--max-time", "10", "-g", &format!("https://[::1]:{}/", port6)]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), PAGE, "--host ::1: {}", String::from_utf8_lossy(&out.stderr));
     for host in ["[::1]", "127.0.0.1"] {
         let out = Command::new("curl")
             .args(["-sk", "--max-time", "10", "-g", &format!("https://{}:{}/", host, port), &format!("https://{}:{}/", host, port)])

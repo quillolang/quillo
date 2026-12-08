@@ -7306,11 +7306,6 @@ pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), String> {
     serve_with(app, addr, workers, |_| {})
 }
 
-/// `serve`, over HTTPS (TLS + HTTP/2 ALPN + HTTP/1.1 fallback).
-pub fn serve_https(app: App, addr: &str, workers: usize, tls: Arc<tokio_rustls::rustls::ServerConfig>) -> Result<(), String> {
-    serve_https_with(app, addr, workers, tls, |_| {})
-}
-
 /// `serve` with full TLS + HTTP/3 options.
 pub fn serve_tls(app: App, addr: &str, workers: usize, tls: ServeTls) -> Result<(), String> {
     take_descriptors();
@@ -7332,23 +7327,59 @@ pub fn serve_with(app: App, addr: &str, workers: usize, listening: impl FnOnce(s
 /// first) held the same number, so the server was on 127.0.0.1 alone (FEEDBACK112.md, Q-1771,
 /// found by CI on Linux; branch feedback112). A port given is bound as asked.
 pub fn bind_tcp(addr: &str) -> std::io::Result<std::net::TcpListener> {
+    let v6 = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok();
+    bind_free_on_both(addr, |port| !v6 || std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).is_ok())
+}
+
+/// `bind_tcp`, with `free6` saying whether [::1] has room at a port.
+fn bind_free_on_both(addr: &str, free6: impl Fn(u16) -> bool) -> std::io::Result<std::net::TcpListener> {
     let mut listener = std::net::TcpListener::bind(addr)?;
-    if addr.rsplit_once(':').is_none_or(|(_, p)| p != "0") || std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
+    if addr.rsplit_once(':').is_none_or(|(_, p)| p != "0") {
         return Ok(listener);
     }
     for _ in 0..16 {
         match listener.local_addr() {
-            Ok(a) if a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) => {
-                if std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, a.port())).is_ok() {
-                    return Ok(listener);
-                }
+            Ok(a) if a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && !free6(a.port()) => {
+                // The next before this one goes, so that it is another port.
+                listener = std::net::TcpListener::bind(addr)?;
             }
             _ => return Ok(listener),
         }
-        // The next before this one goes, so that it is another port.
-        listener = std::net::TcpListener::bind(addr)?;
     }
     Ok(listener)
+}
+
+#[cfg(test)]
+mod feedback112_tests {
+    // FEEDBACK112.md, Q-1771 (branch feedback112): `--port 0` goes on to another port while
+    // [::1] has none at the one given, up to 16 tries; a port asked for, or another address, is
+    // bound as asked.
+    #[test]
+    fn any_port_is_tried_again_while_ipv6_has_no_room() {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let l = super::bind_free_on_both("127.0.0.1:0", |p| {
+            tried.borrow_mut().push(p);
+            tried.borrow().len() > 2
+        })
+        .unwrap();
+        let tried = tried.into_inner();
+        assert_eq!(tried.len(), 3);
+        assert_eq!(l.local_addr().unwrap().port(), tried[2]);
+        assert!(tried[0] != tried[1] && tried[1] != tried[2], "{:?}", tried);
+        let calls = std::cell::Cell::new(0);
+        let l = super::bind_free_on_both("127.0.0.1:0", |_| {
+            calls.set(calls.get() + 1);
+            false
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 16);
+        assert_ne!(l.local_addr().unwrap().port(), 0);
+        let given = l.local_addr().unwrap().port();
+        drop(l);
+        let l = super::bind_free_on_both(&format!("127.0.0.1:{}", given), |_| panic!("asked about a port given")).unwrap();
+        assert_eq!(l.local_addr().unwrap().port(), given);
+        assert!(super::bind_free_on_both("0.0.0.0:0", |_| false).unwrap().local_addr().unwrap().ip().is_unspecified());
+    }
 }
 
 /// Why the address could not be listened on, in words and with what to do (FEEDBACK108.md,
@@ -7369,19 +7400,6 @@ pub fn listen_failed(addr: &str, e: &std::io::Error) -> String {
         _ if lookup || e.kind() == K::InvalidInput => format!("--host {} is not an address or a host name this machine knows", host),
         _ => format!("cannot listen on {}: {}", addr, crate::builtins::io_words(e)),
     }
-}
-
-/// `serve_with`, over HTTPS (`--https`).
-pub fn serve_https_with(
-    app: App,
-    addr: &str,
-    workers: usize,
-    tls: Arc<tokio_rustls::rustls::ServerConfig>,
-    listening: impl FnOnce(std::net::SocketAddr),
-) -> Result<(), String> {
-    take_descriptors();
-    let listener = bind_tcp(addr).map_err(|e| listen_failed(addr, &e))?;
-    serve_listener(app, listener, addr, workers, Some(ServeTls { tcp: Some(tls), h3: None }), listening)
 }
 
 /// `serve` on a port bound already: `--split` binds the app's before it starts its services, to
