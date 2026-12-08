@@ -1,0 +1,74 @@
+# A measurement, on a branch that is deleted after (FEEDBACK113.md, Q-1797; branch
+# windows-measure2): how long quillo.exe 0.8.27 takes to start on a clean Windows machine,
+# against a tiny unsigned program and an unsigned one of quillo.exe's size, both built here and
+# uploaded to be timed on another Windows machine too.
+name: measure-windows
+on:
+  push:
+    branches: [windows-measure2]
+permissions:
+  contents: read
+jobs:
+  start:
+    runs-on: windows-latest
+    steps:
+      - name: Quillo 0.8.27, as released
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.8.27 -R ${{ github.repository }} -p 'quillo-v0.8.27-x86_64-pc-windows-msvc.zip' -D q
+          Expand-Archive q\quillo-v0.8.27-x86_64-pc-windows-msvc.zip q
+          $q = (Get-ChildItem -Recurse q -Filter quillo.exe | Select-Object -First 1).FullName
+          & $q --version
+          "QUILLO=$q" | Out-File -Append $env:GITHUB_ENV
+      - name: Two unsigned programs, a tiny one and one of quillo.exe's size
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory t | Out-Null
+          Set-Location t
+          cargo new --quiet --vcs none hello
+          cargo new --quiet --vcs none big
+          foreach ($p in "hello", "big") { Add-Content "$p\Cargo.toml" "`n[profile.release]`nstrip = true`n" }
+          Set-Content hello\src\main.rs 'fn main() { println!("hello"); }'
+          Copy-Item $env:QUILLO big\blob.bin
+          Set-Content big\src\main.rs @'
+          // quillo.exe's bytes as data, so the program is as large as it is.
+          static BLOB: &[u8] = include_bytes!("../blob.bin");
+          fn main() { println!("big {}", std::hint::black_box(BLOB).len()); }
+          '@
+          foreach ($p in "hello", "big") { Push-Location $p; cargo build --quiet --release; Pop-Location }
+          New-Item -ItemType Directory ..\out | Out-Null
+          Copy-Item hello\target\release\hello.exe, big\target\release\big.exe ..\out\
+          Get-ChildItem ..\out | Format-Table Name, Length
+      - name: Start times, 10 each
+        shell: pwsh
+        run: |
+          $q = $env:QUILLO
+          $hello = (Resolve-Path out\hello.exe).Path
+          $big = (Resolve-Path out\big.exe).Path
+          function T($name, [scriptblock]$sb) {
+            $ms = @(1..10 | ForEach-Object { (Measure-Command $sb).TotalMilliseconds })
+            $s = $ms | Sort-Object
+            "{0,-30} first {1,8:N1} ms   median {2,8:N1} ms   min {3,8:N1} ms" -f $name, $ms[0], $s[5], $s[0]
+          }
+          $r = @()
+          $r += "Windows: $((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version)"
+          $mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
+          $r += "Defender real-time protection: $($mp.RealTimeProtectionEnabled)"
+          foreach ($f in $q, $hello, $big, (Get-Command curl.exe).Source) {
+            $r += "{0}: {1:N0} bytes, signature {2}" -f (Split-Path $f -Leaf), (Get-Item $f).Length, (Get-AuthenticodeSignature $f).Status
+          }
+          $r += T "curl.exe --version" { curl.exe --version | Out-Null }
+          $r += T "hello.exe (tiny, unsigned)" { & $hello | Out-Null }
+          $r += T "big.exe (47 MB, unsigned)" { & $big | Out-Null }
+          $r += T "quillo --version" { & $q --version | Out-Null }
+          $r += T "quillo repl (1+1 piped in)" { "1+1" | & $q repl | Out-Null }
+          $r | Tee-Object out\results.txt
+          "``````" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          $r | Out-File -Append $env:GITHUB_STEP_SUMMARY
+          "``````" | Out-File -Append $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-start-test
+          path: out
