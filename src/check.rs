@@ -5648,6 +5648,7 @@ impl Checker {
             }
             own_top.extend(SQL_TRUSTED.iter().filter(|t| names.iter().any(|n| n == *t)));
         }
+        let top_fns: HashSet<&str> = defs.iter().map(|d| &*d.name).collect();
         let mut hidden: Vec<Option<(Vec<String>, HashSet<String>)>> = defs.iter().map(|_| None).collect();
         let mut queue = Worklist::new(&order_read);
         while let Some(i) = queue.next() {
@@ -5657,7 +5658,11 @@ impl Checker {
             }
             // Read once for each function, however often the list comes back to it.
             let (calls, binds) = hidden[i].get_or_insert_with(|| sql_names_hidden(d));
-            let own = |n: &str| binds.contains(n) || (SQL_TRUSTED.contains(&n) && own_top.contains(n));
+            // A name it binds is its own only where the rule would take a call of it for another's:
+            // a builtin's it trusts, or a function of the program's (which may be found safe). A
+            // call of any other name it binds (an inner `fn shout`, a callback given to it) is read
+            // by no rule, and a safe helper with one was warned of (tests/cover089_check.rs).
+            let own = |n: &str| (binds.contains(n) && (SQL_TRUSTED.contains(&n) || top_fns.contains(n))) || (SQL_TRUSTED.contains(&n) && own_top.contains(n));
             let written = !calls.iter().any(|n| own(n)) && gives_sql_safe(&d.body, &self.sql_name_fns, &mut graphs[i]);
             if !(written || (!SQL_TRUSTED.iter().any(|n| own(n)) && self.gives_sql_safe_join(d))) {
                 continue;
@@ -15145,6 +15150,8 @@ impl Checker {
         // As the databases read it (outside quoted text, names and comments), and not where
         // PostgreSQL takes an array: `= any(?)`, `?::int[]` (FEEDBACK55.md, Q-755; branch
         // feedback55).
+        // Nor where the first `?` is alone in `in (...)`, whose list is its items on every
+        // database (FEEDBACK114.md, Q-1814; branch feedback114).
         let marks = crate::sql::values_for_a_list(&sql);
         if marks == 0 {
             return;

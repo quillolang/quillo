@@ -671,6 +671,45 @@ fn commits_by_itself(f: &str, stmt: &str) -> String {
     )
 }
 
+/// A list given to a placeholder alone in `in (...)` (`where id in (?)`, `not in (:ids)`): the
+/// SQL with a placeholder for each item, read as the database reads it, and the values with the
+/// items in the list's place (`sql::Scan::with_lists`), on SQLite, PostgreSQL and MySQL alike, so
+/// that a program does not choose by database how a list is given (FEEDBACK114.md, Q-1814; branch
+/// feedback114). `None` for every other call, after one test of the statement as read.
+#[inline]
+fn lists_given(scan: &crate::sql::Scan, params: &[Value]) -> Result<Option<(Arc<crate::sql::Scan>, String, Vec<Value>)>, String> {
+    if !scan.has_lists() {
+        return Ok(None);
+    }
+    match scan.with_lists(params) {
+        None => Ok(None),
+        Some(Err(e)) => Err(e),
+        Some(Ok((sql, values))) => {
+            let read = crate::sql::scan(scan.dialect, &sql);
+            LISTED.with(|l| *l.borrow_mut() = Some((read.sql.clone(), scan.sql.clone())));
+            Ok(Some((read, sql, values)))
+        }
+    }
+}
+
+thread_local! {
+    /// The last statement this thread ran with a list's items written into it (`lists_given`),
+    /// and the SQL the program wrote: what a failure names (`as_written`).
+    static LISTED: std::cell::RefCell<Option<(Arc<str>, Arc<str>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A failure that quotes the statement, as SQLite's do (`no such column: nope in select ...`),
+/// quotes the SQL the program wrote, `in (?)`, not the one it was run as, a `?` for each item
+/// of the list: 15 KB of them in the log for 5,000 items, and no text the program has
+/// (FEEDBACK114.md, Q-1814, found in review; branch feedback114).
+#[cold]
+fn as_written(e: String) -> String {
+    LISTED.with(|l| match &*l.borrow() {
+        Some((read, written)) if e.contains(&**read) => e.replace(&**read, written),
+        _ => e,
+    })
+}
+
 /// The values a statement is given, as every database takes them: an error is given back, and
 /// a function refused, where it was stored as its text (FEEDBACK55.md, Q-727); one map where
 /// the SQL has no placeholder is no value (Q-747); and placeholders with no values are refused
@@ -793,7 +832,7 @@ fn db_err(e: impl std::fmt::Display) -> Value {
         // And a file SQLite was to open in the program's own `.quillo` (`quillo_open`).
         false => open_refused(e),
     };
-    Value::err(Value::str(format!("db: {}", e)))
+    Value::err(Value::str(format!("db: {}", as_written(e))))
 }
 
 /// SQLite's words `e`, or why `quillo_open` refused the file they say it could not open: out of
@@ -5946,6 +5985,16 @@ pub(crate) fn exec_fast(it: &mut Interp, args: &[Value], line: u32, discard: boo
     if can_borrow {
         return exec_inner(it, on, b, &scan, sql, rest, None, line, false, discard);
     }
+    match lists_given(&scan, rest) {
+        Ok(None) => {}
+        Ok(Some((scan, sql, values))) => {
+            return match given_values(&scan, values) {
+                Ok(p) => exec_inner(it, on, b, &scan, &ThinStr::from(sql.as_str()), &[], Some(p), line, false, discard),
+                Err(e) => Ok(db_err(e)),
+            };
+        }
+        Err(e) => return Ok(db_err(e)),
+    }
     let params = match given_values(&scan, rest.to_vec()) {
         Ok(p) => p,
         Err(e) => return Ok(db_err(e)),
@@ -5990,6 +6039,16 @@ fn exec_as(it: &mut Interp, args: Vec<Value>, line: u32, own: bool) -> R {
     it.wrote_req = Some(crate::httpd::request_number());
     let mut rest = args;
     rest.remove(0);
+    match lists_given(&scan, &rest) {
+        Ok(None) => {}
+        Ok(Some((scan, sql, values))) => {
+            return match given_values(&scan, values) {
+                Ok(p) => exec_inner(it, on, b, &scan, &ThinStr::from(sql.as_str()), &[], Some(p), line, own, discard),
+                Err(e) => Ok(db_err(e)),
+            };
+        }
+        Err(e) => return Ok(db_err(e)),
+    }
     let params = match given_values(&scan, rest) {
         Ok(p) => p,
         Err(e) => return Ok(db_err(e)),
@@ -6877,8 +6936,22 @@ fn select(it: &mut Interp, on: Option<usize>, sql: String, params: Vec<Value>, l
     select_in(it, on, b, &scan, sql, params, limit)
 }
 
-/// `select` on a database already found, its SQL read.
-fn select_in(
+/// `select` on a database already found, its SQL read: with `in (?)` given a list, as the SQL
+/// with its items' placeholders (`lists_given`; FEEDBACK114.md, Q-1814; branch feedback114). One
+/// test of the statement as read for every other call, with `select_read` as it was: the test
+/// inside it cost every read 60 instructions (measured, 900,000 statements).
+#[inline]
+fn select_in(it: &mut Interp, on: Option<usize>, b: Arc<Backend>, scan: &crate::sql::Scan, sql: String, params: Vec<Value>, limit: Option<usize>) -> Result<Vec<Value>, String> {
+    if scan.has_lists() {
+        if let Some((read, text, values)) = lists_given(scan, &params)? {
+            return select_read(it, on, b, &read, text, values, limit);
+        }
+    }
+    select_read(it, on, b, scan, sql, params, limit)
+}
+
+/// `select_in`, of the statement as the database is given it.
+fn select_read(
     it: &mut Interp,
     on: Option<usize>,
     b: Arc<Backend>,

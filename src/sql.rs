@@ -148,6 +148,9 @@ pub struct Scan {
     commits: Option<(usize, usize)>,
     /// PostgreSQL takes the first placeholder's value as an array.
     array_first: bool,
+    /// The placeholders that are a list's whole, `in (?)` and `in (:ids)`: given a list, each
+    /// takes its items (`with_lists`; FEEDBACK114.md, Q-1814; branch feedback114).
+    lists: Vec<InList>,
     /// The tables it reads and writes (live updates, replicas), read from these tokens
     /// (FEEDBACK55.md, Q-750; branch feedback55).
     pub tables: crate::sqlinfo::Tables,
@@ -188,6 +191,16 @@ pub struct Scan {
     /// state, where a shared connection's statement runs inside one with its reset, it runs apart
     /// (FEEDBACK75.md, Q-1060, the fourth review; branch feedback86-89).
     outside_tx: bool,
+}
+
+/// A placeholder alone in `in (...)`: which of `Scan::marks` it is, where the phrase is in the
+/// text (from `in`, or the `not` before it, to its `)`), and whether it is `not in`.
+#[derive(Clone, Copy, Debug)]
+struct InList {
+    mark: usize,
+    from: usize,
+    to: usize,
+    not: bool,
 }
 
 /// When what `set_config` sets ends.
@@ -965,6 +978,20 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// The placeholder at token `t`, if it is alone in the parentheses of an `in`: `in (?)`,
+    /// `not in (:ids)`. Where the phrase starts and ends in the text, and whether it is `not in`
+    /// (FEEDBACK114.md, Q-1814; branch feedback114).
+    fn in_list(&self, t: usize) -> Option<(usize, usize, bool)> {
+        if t < 2 || !matches!(self.kind(t), Some(Kind::Param(Mark::Question | Mark::Named))) {
+            return None;
+        }
+        if self.kind(t - 1) != Some(Kind::Open) || self.kind(t + 1) != Some(Kind::Close) || !self.is_word(t - 2, "in") {
+            return None;
+        }
+        let not = t >= 3 && self.is_word(t - 3, "not");
+        Some((self.toks[if not { t - 3 } else { t - 2 }].start, self.toks[t + 1].end, not))
+    }
+
     /// Whether PostgreSQL takes the value of the placeholder at token `t` as an array: in
     /// `any(?)`, `all(?)`, `unnest(?)`, `cardinality(?)`, or cast to one (`?::int[]`, `cast(?
     /// as text[])`).
@@ -1017,11 +1044,40 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// For each token, the `(` it is in, within its statement, and how many commas of those
+    /// parentheses are before it (the item it is, from 0): `None` outside any. Read once for a
+    /// statement, where `assigned_at` and `column_at` each walked back to the `(` for every
+    /// placeholder: 65,535 of them in one `in (...)`, which a list given to `in (?)` now writes,
+    /// took 3.7 seconds to read (FEEDBACK114.md, Q-1814; branch feedback114).
+    fn inside(&self) -> Vec<Option<(u32, u32)>> {
+        let mut out = vec![None; self.toks.len()];
+        let mut open: Vec<(u32, u32)> = Vec::new();
+        for sp in &self.spans {
+            open.clear();
+            for j in sp.from..sp.to {
+                out[j] = open.last().copied();
+                match self.toks[j].kind {
+                    Kind::Open => open.push((j as u32, 0)),
+                    Kind::Close => {
+                        open.pop();
+                    }
+                    Kind::Comma => {
+                        if let Some(o) = open.last_mut() {
+                            o.1 += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
     /// Whether the placeholder at token `t` is a column's value as written: an item of an
     /// `insert`'s `values (...)`, or the whole right side of `set col = ?` (in an `update`, an
     /// upsert's `do update set`), a cast after it or not. Elsewhere (a function's argument, a
     /// comparison) it is a value of an expression (FEEDBACK55.md, Q-733; branch feedback55).
-    fn assigned_at(&self, t: usize) -> bool {
+    fn assigned_at(&self, t: usize, inside: &[Option<(u32, u32)>]) -> bool {
         let Some(sp) = self.spans.iter().find(|sp| sp.from <= t && t < sp.to) else { return false };
         // After it, past a cast (`::jsonb`, `::varchar(10)[]`): where the item ends.
         let mut k = t + 1;
@@ -1043,19 +1099,8 @@ impl<'a> Reader<'a> {
         if !(k >= sp.to || matches!(self.kind(k), Some(Kind::Comma | Kind::Close | Kind::Word))) || t == sp.from {
             return false;
         }
-        // How deep in parentheses it is, and the `(` it is in.
-        let (mut depth, mut open) = (0usize, None);
-        for j in (sp.from..t).rev() {
-            match self.toks[j].kind {
-                Kind::Close => depth += 1,
-                Kind::Open if depth == 0 => {
-                    open = Some(j);
-                    break;
-                }
-                Kind::Open => depth -= 1,
-                _ => {}
-            }
-        }
+        // The `(` it is in.
+        let open = inside[t].map(|(o, _)| o as usize);
         let before = self.toks[t - 1].kind;
         match open {
             // `set col = ?`, `set a = 1, col = ?`.
@@ -1079,7 +1124,7 @@ impl<'a> Reader<'a> {
     /// beside it: `insert into t (a, b) values (?, ?)`, `set a = ?`, `a = ?`, `? <> a`, `a in (?,
     /// ?)`. Without a column's type a value has none of its own (a BIT's digits, a FLOAT's
     /// range: FEEDBACK55.md, Q-741; found in review, branch feedback55).
-    fn column_at(&self, t: usize) -> Option<Box<str>> {
+    fn column_at(&self, t: usize, inside: &[Option<(u32, u32)>]) -> Option<Box<str>> {
         let sp = self.spans.iter().find(|sp| sp.from <= t && t < sp.to)?;
         // A name as MySQL writes it: a word, or in backticks.
         let col = |k: usize| {
@@ -1114,22 +1159,7 @@ impl<'a> Reader<'a> {
             return col(a + 1);
         }
         // Inside parentheses: `a in (?, ?)`, or an insert's values by its column list.
-        let mut depth = 0usize;
-        let mut item = 0usize;
-        let mut open = None;
-        for j in (sp.from..t).rev() {
-            match self.toks[j].kind {
-                Kind::Close => depth += 1,
-                Kind::Open if depth == 0 => {
-                    open = Some(j);
-                    break;
-                }
-                Kind::Open => depth -= 1,
-                Kind::Comma if depth == 0 => item += 1,
-                _ => {}
-            }
-        }
-        let o = open?;
+        let (o, item) = inside[t].map(|(o, item)| (o as usize, item as usize))?;
         if !matches!(self.toks[t - 1].kind, Kind::Open | Kind::Comma) || !matches!(self.kind(t + 1), Some(Kind::Comma | Kind::Close)) {
             return None;
         }
@@ -1503,18 +1533,21 @@ impl Scan {
             None
         };
         let array_first = pg && marks.first().map_or(false, |&(t, _)| r.takes_an_array(t));
+        // Not in a statement that numbers its own values (`$1`), whose places are PostgreSQL's.
+        let lists: Vec<InList> = if numbered { Vec::new() } else { marks.iter().enumerate().filter_map(|(k, &(t, _))| r.in_list(t).map(|(from, to, not)| InList { mark: k, from, to, not })).collect() };
         let tables = crate::sqlinfo::tables_in(sql, &r.toks);
         let reads_only = r.reads_only(&tables);
         let vars = if d == Dialect::Mysql { r.vars() } else { Vec::new() };
         let tuple = r.tuple();
         let bars = d == Dialect::Mysql && r.toks.windows(2).any(|w| w[0].end == w[1].start && &sql[w[0].start..w[1].end] == "||");
         let ddl = if pg { r.ddl() } else { None };
+        let inside = if d != Dialect::Sqlite && !marks.is_empty() { r.inside() } else { Vec::new() };
         let mut columns: Vec<Option<Box<str>>> = Vec::new();
         if d == Dialect::Mysql {
             columns.resize(count, None);
             for &(t, slot) in &marks {
                 if slot >= 1 && slot <= count && columns[slot - 1].is_none() {
-                    columns[slot - 1] = r.column_at(t);
+                    columns[slot - 1] = r.column_at(t, &inside);
                 }
             }
         }
@@ -1522,7 +1555,7 @@ impl Scan {
         if pg {
             assigned.resize(count, false);
             for &(t, slot) in &marks {
-                if slot >= 1 && slot <= count && r.assigned_at(t) {
+                if slot >= 1 && slot <= count && r.assigned_at(t, &inside) {
                     assigned[slot - 1] = true;
                 }
             }
@@ -1565,6 +1598,7 @@ impl Scan {
             defines,
             commits,
             array_first,
+            lists,
             tables,
             reads_only,
             vars,
@@ -1602,6 +1636,120 @@ impl Scan {
     /// The SQL as the database takes it.
     pub fn native(&self) -> &str {
         self.native.as_deref().unwrap_or(&self.sql)
+    }
+
+    /// Whether a placeholder of this SQL is a list's whole (`in (?)`): see `with_lists`.
+    #[inline]
+    pub fn has_lists(&self) -> bool {
+        !self.lists.is_empty()
+    }
+
+    /// A list given to a placeholder alone in `in (...)` is that list's items: the SQL with a
+    /// placeholder for each item, and the values with the items in the list's place, as the
+    /// program would have written them out; `None` where no such placeholder is given a list, and
+    /// the call goes on as written. A list there was one value, its JSON text, which matches no
+    /// row, and each database has its own way to take a list (`= any(?)`, `json_each(?)`), which
+    /// the program then chose by database (FEEDBACK114.md, Q-1814; branch feedback114).
+    ///
+    /// Every item stays a value the database is given apart from the SQL: only placeholders are
+    /// written into the text. An empty list is no row for `in`, and every row for `not in`, in the
+    /// form each database takes (`in ()` is SQLite's alone). By name (`in (:ids)`), the items are
+    /// `:ids__1`, `:ids__2`, ..., added to a copy of the map; a map that has such a key already is
+    /// refused. A statement with `?NNN` beside its `?` is left as written.
+    #[cold]
+    #[inline(never)]
+    pub fn with_lists(&self, params: &[Value]) -> Option<Result<(String, Vec<Value>), String>> {
+        let by_name = self.by_names(params);
+        let value = |k: usize| -> Option<&Value> {
+            let slot = self.marks[k].2;
+            match by_name {
+                Some(m) => self.name_of(slot).and_then(|n| Scan::by_name(m, n)),
+                None => params.get(slot - 1),
+            }
+        };
+        if !self.lists.iter().any(|l| matches!(value(l.mark), Some(Value::List(_)))) {
+            return None;
+        }
+        // By place: one value for each `?`, in order; a wrong count is said as before.
+        if by_name.is_none() && (self.named || params.len() != self.count || self.marks.iter().any(|&(a, b, _)| &self.sql[a..b] != "?")) {
+            return None;
+        }
+        let empty = |not: bool| match (self.dialect, not) {
+            (Dialect::Sqlite, false) => "in ()",
+            (Dialect::Sqlite, true) => "not in ()",
+            (Dialect::Postgres, false) => "= any('{}')",
+            (Dialect::Postgres, true) => "<> all('{}')",
+            (Dialect::Mysql, false) => "in (select 1 from dual where false)",
+            (Dialect::Mysql, true) => "not in (select 1 from dual where false)",
+        };
+        // More values than the database takes in one statement is said here, of the SQL as the
+        // program wrote it: the database's own error names the SQL it was given, a placeholder
+        // for each item (98 KB of `?, ?, ?` in the log for 32,767 items).
+        let (most, whose) = match self.dialect {
+            Dialect::Sqlite => (32_766, "SQLite"),
+            Dialect::Postgres => (65_535, "PostgreSQL"),
+            Dialect::Mysql => (65_535, "MySQL"),
+        };
+        let total: usize = (0..self.marks.len())
+            .map(|k| match value(k) {
+                Some(Value::List(items)) if self.lists.iter().any(|l| l.mark == k) => items.len(),
+                _ => 1,
+            })
+            .sum();
+        if total > most {
+            return Some(Err(format!("a list for `in (...)` makes {} values in this statement, and {} takes {} at most: give the list in parts", total, whose, most)));
+        }
+        let mut sql = String::with_capacity(self.sql.len() + 3 * total);
+        let mut at = 0;
+        let mut out: Vec<Value> = Vec::with_capacity(total);
+        let mut named = by_name.cloned();
+        for (k, &(a, b, _)) in self.marks.iter().enumerate() {
+            let list = self.lists.iter().find(|l| l.mark == k);
+            let (l, items) = match (list, value(k)) {
+                (Some(l), Some(Value::List(items))) => (l, items),
+                _ => {
+                    if by_name.is_none() {
+                        out.push(params[k].clone());
+                    }
+                    continue;
+                }
+            };
+            if items.is_empty() {
+                sql.push_str(&self.sql[at..l.from]);
+                sql.push_str(empty(l.not));
+                at = l.to;
+                continue;
+            }
+            sql.push_str(&self.sql[at..a]);
+            let name = &self.sql[a..b];
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(", ");
+                }
+                match &mut named {
+                    Some(m) => {
+                        let key = format!("{}__{}", &name[1..], i + 1);
+                        sql.push_str(&name[..1]);
+                        sql.push_str(&key);
+                        // The same name in two lists gives the same items twice: only another's.
+                        if by_name.is_some_and(|given| given.contains_key(key.as_str()) || given.contains_key(format!("{}{}", &name[..1], key).as_str())) {
+                            return Some(Err(format!("`{}` is given a list, whose items go as `{}{}`: the map has a value of that name already", name, &name[..1], key)));
+                        }
+                        m.insert(key.as_str().into(), item.clone());
+                    }
+                    None => {
+                        sql.push('?');
+                        out.push(item.clone());
+                    }
+                }
+            }
+            at = b;
+        }
+        sql.push_str(&self.sql[at..]);
+        if let Some(m) = named {
+            out = vec![Value::map(m)];
+        }
+        Some(Ok((sql, out)))
     }
 
     /// The placeholders: where each is in the text, and the value (from 1) it takes.
@@ -2087,7 +2235,8 @@ pub fn count_said(d: Dialect, sql: &str, want: usize, got: usize) -> String {
 pub fn column_of(d: Dialect, sql: &str, slot: usize) -> Option<String> {
     let r = Reader::new(d, sql);
     let (marks, ..) = r.marks();
-    marks.iter().filter(|&&(_, s)| s == slot).find_map(|&(t, _)| r.column_at(t)).map(String::from)
+    let inside = r.inside();
+    marks.iter().filter(|&&(_, s)| s == slot).find_map(|&(t, _)| r.column_at(t, &inside)).map(String::from)
 }
 
 /// What a statement gives a column: a value of the program's (from 1), or one written in the SQL.
@@ -2133,7 +2282,8 @@ pub fn given_to(d: Dialect, sql: &str, column: &str, table_cols: &[String]) -> O
             return None;
         }
     }
-    if let Some(&(_, slot)) = marks.iter().find(|&&(t, _)| r.column_at(t).is_some_and(|c| c.eq_ignore_ascii_case(column))) {
+    let inside = r.inside();
+    if let Some(&(_, slot)) = marks.iter().find(|&&(t, _)| r.column_at(t, &inside).is_some_and(|c| c.eq_ignore_ascii_case(column))) {
         return Some(Given::Value(slot));
     }
     // An insert's row written out: `insert into t (a, b) values (1, 'x')`.
@@ -2350,6 +2500,11 @@ pub fn tx_control_everywhere(sql: &str) -> bool {
 /// list is right (FEEDBACK55.md, Q-755; branch feedback55).
 pub fn values_for_a_list(sql: &str) -> usize {
     if scan(Dialect::Postgres, sql).first_takes_an_array() {
+        return 0;
+    }
+    // `in (?)`: the list is its items, on every database (FEEDBACK114.md, Q-1814; branch
+    // feedback114).
+    if Dialect::ALL.iter().all(|d| scan(*d, sql).lists.first().is_some_and(|l| l.mark == 0)) {
         return 0;
     }
     Dialect::ALL.iter().map(|d| scan(*d, sql).count).min().unwrap_or(0)
@@ -2600,6 +2755,213 @@ mod tests {
         for sql in ["create temporary table t (a int)", "drop temporary table if exists t", "insert into t select 1", "select 'truncate'", "start transaction", "set @a = 1", "load data infile 'x' into table t"] {
             assert_eq!(commits(sql), None, "{}", sql);
         }
+    }
+
+    // FEEDBACK114.md, Q-1814 (branch feedback114): a list given to a placeholder alone in
+    // `in (...)` is its items, a placeholder each.
+    fn listed(d: Dialect, sql: &str, params: Vec<Value>) -> Option<Result<(String, String), String>> {
+        Scan::new(d, sql).with_lists(&params).map(|r| r.map(|(sql, values)| (sql, Value::list(values).repr())))
+    }
+
+    fn ints(xs: &[i64]) -> Value {
+        Value::list(xs.iter().map(|n| Value::Int(*n)).collect())
+    }
+
+    #[test]
+    fn a_list_in_in_is_a_placeholder_an_item() {
+        for d in Dialect::ALL {
+            let got = |sql: &str, params: Vec<Value>| listed(d, sql, params).unwrap().unwrap();
+            assert_eq!(got("select * from t where id in (?)", vec![ints(&[1, 3, 9])]), ("select * from t where id in (?, ?, ?)".into(), "[1, 3, 9]".into()));
+            // One item; any case and spacing; `not in`; the values around it keep their places.
+            assert_eq!(got("select * from t where id IN(?)", vec![ints(&[7])]), ("select * from t where id IN(?)".into(), "[7]".into()));
+            assert_eq!(got("delete from t where a = ? and id Not  In ( ? ) and b = ?", vec![Value::Int(1), ints(&[2, 3]), Value::str("z")]).0, "delete from t where a = ? and id Not  In ( ?, ? ) and b = ?");
+            assert_eq!(got("delete from t where a = ? and id not in (?) and b = ?", vec![Value::Int(1), ints(&[2, 3]), Value::str("z")]).1, "[1, 2, 3, \"z\"]");
+            // Two lists, and one of two given a list: the other is a value as before.
+            assert_eq!(got("select 1 where a in (?) or b in (?)", vec![ints(&[1, 2]), ints(&[3])]), ("select 1 where a in (?, ?) or b in (?)".into(), "[1, 2, 3]".into()));
+            assert_eq!(got("select 1 where a in (?) or b in (?)", vec![Value::Int(5), ints(&[3, 4])]), ("select 1 where a in (?) or b in (?, ?)".into(), "[5, 3, 4]".into()));
+            // An item is a value, whatever it is: text with a quote, null, a list of its own.
+            let odd = Value::list(vec![Value::str("it's"), Value::Nil, ints(&[1])]);
+            assert_eq!(got("select 1 where a in (?)", vec![odd]), ("select 1 where a in (?, ?, ?)".into(), "[\"it's\", null, [1]]".into()));
+            // Only the placeholder in the SQL: text and comments that look like it are left.
+            assert_eq!(got("select 'in (?)' /* in (?) */ where a in (?) -- in (?)", vec![ints(&[1, 2])]).0, "select 'in (?)' /* in (?) */ where a in (?, ?) -- in (?)");
+        }
+    }
+
+    #[test]
+    fn an_empty_list_is_no_row_in_each_databases_form() {
+        let sql = "select * from t where a = ? and id in (?) and b not in (?)";
+        let params = || vec![Value::Int(1), ints(&[]), ints(&[])];
+        let got = |d| listed(d, sql, params()).unwrap().unwrap();
+        assert_eq!(got(Dialect::Sqlite), ("select * from t where a = ? and id in () and b not in ()".into(), "[1]".into()));
+        assert_eq!(got(Dialect::Postgres), ("select * from t where a = ? and id = any('{}') and b <> all('{}')".into(), "[1]".into()));
+        assert_eq!(got(Dialect::Mysql).0, "select * from t where a = ? and id in (select 1 from dual where false) and b not in (select 1 from dual where false)");
+        // What the database is sent after it: one value, numbered from 1 for PostgreSQL.
+        assert_eq!(Scan::new(Dialect::Postgres, &got(Dialect::Postgres).0).native(), "select * from t where a = $1 and id = any('{}') and b <> all('{}')");
+        assert_eq!(Scan::new(Dialect::Postgres, &got(Dialect::Postgres).0).count, 1);
+    }
+
+    // (FEEDBACK114.md, Q-1814; branch feedback114)
+    #[test]
+    fn a_list_past_the_most_values_is_refused_in_few_words() {
+        for (d, most) in [(Dialect::Sqlite, 32_766usize), (Dialect::Postgres, 65_535), (Dialect::Mysql, 65_535)] {
+            let many = |n: usize| Value::list((0..n as i64).map(Value::Int).collect());
+            let sql = "select * from t where a = ? and id in (?)";
+            // The most, with the other value counted: taken.
+            let (text, _) = Scan::new(d, sql).with_lists(&[Value::Int(1), many(most - 1)]).unwrap().unwrap();
+            assert_eq!(Scan::new(d, &text).count, most, "{:?}", d);
+            // One more: refused, in a line, not with the SQL of a placeholder an item.
+            let e = Scan::new(d, sql).with_lists(&[Value::Int(1), many(most)]).unwrap().err().unwrap();
+            assert!(e.contains(&format!("makes {} values", most + 1)) && e.contains(&format!("takes {} at most", most)) && e.len() < 200, "{:?}: {}", d, e);
+            // By name, and two lists that are too many together.
+            let mut m = Map::new();
+            m.insert("ids".into(), many(most + 1));
+            assert!(Scan::new(d, "select 1 where id in (:ids)").with_lists(&[Value::map(m)]).unwrap().is_err(), "{:?}", d);
+            let half = most / 2 + 1;
+            assert!(Scan::new(d, "select 1 where a in (?) or b not in (?)").with_lists(&[many(half), many(half)]).unwrap().is_err(), "{:?}", d);
+            // A list that is not `in (?)`'s is one value, however long.
+            assert!(Scan::new(d, "select 1 where a = ? and b in (?)").with_lists(&[many(most + 5), ints(&[1])]).unwrap().is_ok(), "{:?}", d);
+        }
+    }
+
+    /// The `(` a token is in and the item it is, as `assigned_at` and `column_at` found them
+    /// by walking back from the token, before `Reader::inside`.
+    fn walked_back(r: &Reader, t: usize) -> Option<(u32, u32)> {
+        let sp = r.spans.iter().find(|sp| sp.from <= t && t < sp.to)?;
+        let (mut depth, mut item) = (0usize, 0u32);
+        for j in (sp.from..t).rev() {
+            match r.toks[j].kind {
+                Kind::Close => depth += 1,
+                Kind::Open if depth == 0 => return Some((j as u32, item)),
+                Kind::Open => depth -= 1,
+                Kind::Comma if depth == 0 => item += 1,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    // (FEEDBACK114.md, Q-1814; branch feedback114)
+    #[test]
+    fn the_parentheses_of_every_token_are_what_a_walk_back_found() {
+        let texts = [
+            "",
+            "?",
+            "select 1",
+            "select * from t where id in (?, ?, ?)",
+            "insert into t (a, b, c) values (?, ?, ?), (?, f(?, (1, 2)), ?)",
+            "update t set a = ?, b = coalesce(?, (select max(x, ?) from u where y in (?, ?))) where c = ?",
+            "select (((?))), ((?), ?), ()",
+            // Not balanced: more closed than opened, more opened than closed, and in the next statement.
+            "select ?) , ?) ( ?, ? ) ) ( ?",
+            "select ((( ?, ?",
+            "select (?, ?; select ?, (?, ?)); select ?) from (t, u, ?)",
+            "insert into t values (?, 'a, (b', \"c)\", ?) -- (,\n, (?, ?)",
+            "insert into caf\u{e9} (\u{e9}, b) values (?, ?)",
+        ];
+        for d in Dialect::ALL {
+            for sql in texts {
+                let r = Reader::new(d, sql);
+                let inside = r.inside();
+                assert_eq!(inside.len(), r.toks.len());
+                for t in 0..r.toks.len() {
+                    assert_eq!(inside[t], walked_back(&r, t), "{:?}: token {} of {}", d, t, sql);
+                }
+            }
+        }
+        // And what is read from it is as before: the columns MySQL is told, PostgreSQL's assigned.
+        let my = Scan::new(Dialect::Mysql, "insert into t (a, b, c) values (?, ?, ?), (?, ?, ?)");
+        assert_eq!((1..=6).map(|k| my.column(k).unwrap_or("-")).collect::<Vec<_>>(), ["a", "b", "c", "a", "b", "c"]);
+        let my = Scan::new(Dialect::Mysql, "select * from t where f(1, 2) = 3 and kind in (?, ?) and g(?, ?) > 0");
+        assert_eq!((1..=4).map(|k| my.column(k).unwrap_or("-")).collect::<Vec<_>>(), ["kind", "kind", "-", "-"]);
+        let pg = Scan::new(Dialect::Postgres, "insert into t (a, b) values (?, lower(?)), (?, ?)");
+        assert_eq!((1..=4).map(|k| pg.assigned(k)).collect::<Vec<_>>(), [true, false, true, true]);
+    }
+
+    // Eight times the placeholders is about eight times the reading, not sixty-four: each
+    // placeholder's parentheses were walked back to (3.7 s for 65,535 on PostgreSQL). Twenty-four
+    // times leaves room for a loaded machine (FEEDBACK114.md, Q-1814; branch feedback114).
+    #[test]
+    fn reading_a_long_list_grows_with_its_length() {
+        let text = |n: usize| format!("select id from t where id in ({})", vec!["?"; n].join(", "));
+        let (small, large) = (text(8_000), text(64_000));
+        for d in [Dialect::Postgres, Dialect::Mysql] {
+            let read = |sql: &str| {
+                (0..5)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        assert_eq!(Scan::new(d, sql).count, sql.matches('?').count());
+                        t.elapsed()
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let (a, b) = (read(&small), read(&large));
+            assert!(b < a * 24, "{:?}: 8,000 placeholders read in {:?}, 64,000 in {:?}", d, a, b);
+        }
+    }
+
+    #[test]
+    fn a_list_by_name_is_named_items() {
+        let map = |pairs: &[(&str, Value)]| {
+            let mut m = Map::new();
+            for (k, v) in pairs {
+                m.insert((*k).into(), v.clone());
+            }
+            vec![Value::map(m)]
+        };
+        for d in Dialect::ALL {
+            let (sql, values) = listed(d, "select * from t where id in (:ids) and kind = :kind", map(&[("ids", ints(&[4, 5])), ("kind", Value::str("a"))])).unwrap().unwrap();
+            assert_eq!(sql, "select * from t where id in (:ids__1, :ids__2) and kind = :kind");
+            assert_eq!(values, "[{ ids: [4, 5], kind: \"a\", ids__1: 4, ids__2: 5 }]");
+            // What the database is sent: every name a value, in order.
+            let read = Scan::new(d, &sql);
+            assert_eq!((read.count, read.named), (3, true));
+            // The same list twice is the same items twice.
+            let (sql, _) = listed(d, "select 1 where a in (:ids) or b in (:ids)", map(&[("ids", ints(&[4, 5]))])).unwrap().unwrap();
+            assert_eq!(sql, "select 1 where a in (:ids__1, :ids__2) or b in (:ids__1, :ids__2)");
+            // A name the items would take, there already: refused, naming it.
+            let taken = listed(d, "select 1 where a in (:ids)", map(&[("ids", ints(&[4])), ("ids__1", Value::Int(9))])).unwrap().unwrap_err();
+            assert_eq!(taken, "`:ids` is given a list, whose items go as `:ids__1`: the map has a value of that name already");
+            // Not a list: as written.
+            assert!(listed(d, "select 1 where a in (:ids)", map(&[("ids", Value::Int(4))])).is_none());
+        }
+        // SQLite's other signs keep theirs.
+        let (sql, _) = listed(Dialect::Sqlite, "select 1 where a in (@ids) or b in ($ids)", map(&[("ids", ints(&[1, 2]))])).unwrap().unwrap();
+        assert_eq!(sql, "select 1 where a in (@ids__1, @ids__2) or b in ($ids__1, $ids__2)");
+    }
+
+    #[test]
+    fn what_is_not_a_list_in_in_is_left_as_written() {
+        for d in Dialect::ALL {
+            // No list given; a list where the placeholder is not alone in an `in`; a wrong count.
+            for (sql, params) in [
+                ("select 1 where a in (?)", vec![Value::Int(1)]),
+                ("select 1 where a in (?)", vec![Value::str("[1, 2]")]),
+                ("select 1 where a in (?, ?)", vec![ints(&[1, 2]), Value::Int(3)]),
+                ("select 1 where a = ?", vec![ints(&[1, 2])]),
+                ("insert into t (a) values (?)", vec![ints(&[1, 2])]),
+                ("select 1 where a in (select ?)", vec![ints(&[1, 2])]),
+                ("select 1 where a in (lower(?))", vec![ints(&[1, 2])]),
+                ("select 1 where a in ((?))", vec![ints(&[1, 2])]),
+                ("select 1 where a in (?) and b = ?", vec![ints(&[1, 2])]),
+                ("select 1 where a in (?)", vec![ints(&[1, 2]), Value::Int(3)]),
+                ("select 1 where a in (?)", vec![]),
+                ("select 'a in (?)'", vec![ints(&[1, 2])]),
+                ("select 1 -- a in (?)", vec![ints(&[1, 2])]),
+            ] {
+                assert!(listed(d, sql, params.clone()).is_none(), "{:?} {} {:?}", d, sql, Value::list(params).repr());
+                assert_eq!(Scan::new(d, sql).has_lists(), sql.contains(" a in (?)") && !sql.contains('\'') && !sql.contains("--"), "{:?} {}", d, sql);
+            }
+        }
+        // A statement that numbers its own values keeps their places.
+        assert!(listed(Dialect::Postgres, "select 1 where a in ($1)", vec![ints(&[1, 2])]).is_none());
+        assert!(!Scan::new(Dialect::Postgres, "select 1 where a = $1 and b in (?)").has_lists());
+        assert!(listed(Dialect::Sqlite, "select 1 where a = ?1 and b in (?)", vec![Value::Int(1), ints(&[1, 2])]).is_none());
+        // `quillo check`'s warning of a list given as the values (Q-629) is not for `in (?)`.
+        assert_eq!(values_for_a_list("select * from t where id in (?)"), 0);
+        assert_eq!(values_for_a_list("select * from t where id not in (?)"), 0);
+        assert_eq!(values_for_a_list("select * from t where a = ? and id in (?)"), 2);
+        assert_eq!(values_for_a_list("select * from t where id in (?, ?)"), 2);
     }
 
     #[test]

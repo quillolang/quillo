@@ -1424,7 +1424,7 @@ impl Conn {
             return Ok(s.clone());
         }
         let s = self.client.prepare(sql).map_err(|e| self.failed(&e))?;
-        if self.stmts.len() >= 256 {
+        if kept_is_full(&self.stmts, sql.len()) {
             self.stmts.clear();
         }
         self.stmts.insert(sql.to_string(), s.clone());
@@ -1488,7 +1488,7 @@ impl Conn {
                 }
             }
         }
-        if self.typed.len() >= 256 {
+        if kept_is_full(&self.typed, key.len()) {
             self.typed.clear();
         }
         self.typed.insert(key, s.clone());
@@ -2006,7 +2006,7 @@ impl Lanes {
         // (FEEDBACK75.md, Q-1060, the third review; branch feedback86-89).
         let s = after_reset(lane, reset, lane.client.prepare(sql)).await?.map_err(|e| describe(&e))?;
         let mut g = lane.stmts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.len() >= 256 {
+        if kept_is_full(&g, sql.len()) {
             g.clear();
         }
         g.insert(sql.to_string(), s.clone());
@@ -2074,7 +2074,7 @@ impl Lanes {
             }
         }
         let mut g = lane.typed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.len() >= 256 {
+        if kept_is_full(&g, key.len()) {
             g.clear();
         }
         g.insert(key, s.clone());
@@ -2279,6 +2279,19 @@ fn as_sent_near(sql: &str, at: Option<usize>, sent: &[Type], want: &mut [Type]) 
         }
     }
     changed && want != sent
+}
+
+/// The most SQL text a connection keeps prepared statements for.
+const KEPT_SQL: usize = 8 << 20;
+
+/// Whether the statements kept are let go before one more of `more` bytes of SQL is kept: at
+/// 256 of them, as before, and at `KEPT_SQL` bytes of their text together. A list given to `in
+/// (?)` is a statement for each length of list, up to 65,535 placeholders (half a megabyte):
+/// 256 of those kept on each connection, and as many plans on the server, was memory a caller
+/// who chooses the lists could take (FEEDBACK114.md, Q-1814; branch feedback114). Counted when
+/// a statement is prepared, which is a round trip to the server.
+fn kept_is_full<V>(kept: &HashMap<String, V>, more: usize) -> bool {
+    kept.len() >= 256 || kept.keys().map(String::len).sum::<usize>() + more > KEPT_SQL
 }
 
 /// What `Conn::typed` keeps a statement by.
@@ -3020,6 +3033,38 @@ fn time_text(us: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // (FEEDBACK114.md, Q-1814; branch feedback114)
+    #[test]
+    fn what_is_kept_is_let_go_by_count_and_by_bytes() {
+        let mut kept: HashMap<String, ()> = HashMap::new();
+        assert!(!kept_is_full(&kept, 0) && !kept_is_full(&kept, KEPT_SQL));
+        assert!(kept_is_full(&kept, KEPT_SQL + 1));
+        // By count: 255 kept takes one more, 256 does not.
+        for k in 0..255 {
+            kept.insert(format!("select {}", k), ());
+        }
+        assert!(!kept_is_full(&kept, 10));
+        kept.insert("select 255".into(), ());
+        assert!(kept_is_full(&kept, 10) && kept_is_full(&kept, 0));
+        // By bytes: what is kept and the one more, to the byte; text of another script by its bytes.
+        let mut kept: HashMap<String, ()> = HashMap::new();
+        kept.insert("x".repeat(KEPT_SQL - 100), ());
+        kept.insert("\u{e9}".repeat(20), ());
+        assert!(!kept_is_full(&kept, 60));
+        assert!(kept_is_full(&kept, 61));
+        // Long lists of every length: never more than the bound is kept, as `prepare` keeps them.
+        let mut kept: HashMap<String, ()> = HashMap::new();
+        for n in 60_000..60_100 {
+            let sql = format!("select 1 where a in ({})", vec!["$1"; n].join(", "));
+            if kept_is_full(&kept, sql.len()) {
+                kept.clear();
+            }
+            kept.insert(sql, ());
+            assert!(kept.keys().map(String::len).sum::<usize>() <= KEPT_SQL);
+        }
+        assert!(kept.len() < 100);
+    }
 
     #[test]
     fn placeholders() {

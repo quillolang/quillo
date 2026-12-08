@@ -1276,6 +1276,30 @@ statement, so `$1` and `?` do not mix; a `?` right after a word that is not SQL'
 comments nest, as the server reads them. At most 32,766 values in a statement on SQLite,
 65,535 on the others.
 
+**A list for `in`.** A list given to a placeholder that is alone in the parentheses of an
+`in` is its items, on every database: `db.query("select * from books where id in (?)",
+ids)` reads as `in (?, ?, ?)` with three ids, and so do `not in (?)`, `in (:ids)` with a
+map, `db.one`, `db.exec`, each row of `db.exec_many` and a connection's own calls. A
+program does not choose by database how a list is given (`= any(?)` is PostgreSQL's,
+`json_each(?)` SQLite's; both still work where they did). Every item is a value given to
+the database apart from the SQL, as one value is: text that looks like SQL is text. A
+list with no item matches no row (`not in`: every row), where `in ()` written out is an
+error on PostgreSQL and MySQL; an item that is `null` matches nothing, as SQL has it.
+The items count toward the most values of a statement, and one more is an error value
+that says so (`a list for `in (...)` makes 32767 values in this statement, and SQLite
+takes 32766 at most: give the list in parts`), and a failure that quotes the statement
+quotes it as the program wrote it. Each length of list is a statement of its own to the
+database (PostgreSQL's kept statements are let go at 256 on a connection, or 8 MB of
+their SQL). A list anywhere else is one value as before (its JSON text,
+or an array where PostgreSQL takes one), and so is one given to `in (?, ?)`, `in (?1)`
+or a statement that numbers its values (`$1`, `?2`). By name the items are given as
+`:ids__1`, `:ids__2`, ...: a map that has such a key beside the list is refused.
+Mind what may be a list: a `server fn` parameter with a type (`code: str`) refuses a
+list sent in its place, but one with no type, and a field of a JSON body, is whatever
+the caller sent, and `where code in (?)` then matches each item of a list the caller
+chose. Give request values their types, or check `type_of` first, as before any query
+(FEEDBACK114.md, Q-1814; branch feedback114).
+
 A value is what it is on every database: an error value given as a parameter is not
 stored, but given back as the error it was (`value 2 cannot be stored: got error (it
 failed before this call, ...)`), so `int("4O")` never becomes a row; a function is
@@ -1773,7 +1797,7 @@ users.all("select count(*) as n from users")               // every shard's rows
 
 ```quillo
 let orders = db.query("select * from orders where day = ?", today)
-let people = accounts.query("select * from users where id = any(?)", orders | map((o) => o.user_id))
+let people = accounts.query("select * from users where id in (?)", orders | map((o) => o.user_id))
 join_on(orders, people, "user_id", "id")      // each order with `user`: its user, or null
 ```
 
