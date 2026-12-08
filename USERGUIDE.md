@@ -8152,7 +8152,10 @@ Safety built in:
   variable), choices between those (`if`, `match`), joins of them with `+`, and calls of
   the program's own functions that only return such text
   (`` fn table_of(id: int) = sql_name(`obj_${id}`) ``), and a `map` whose function gives
-  only such text on every way it returns, joined with `join`, is not warned about:
+  only such text on every way it returns, joined with `join` (in the function that runs the
+  query, or as the whole of a helper of its own:
+  `` fn where_sql(cols) = cols | map((c) => `${sql_name(c)} = ${sql_param(c)}`) | join(" and ") ``),
+  is not warned about:
   `let order = match sort { "new" => "created desc", _ => "score desc" }` and then
   `"select * from posts order by " + order`. A run-time set of columns, from a list the
   program wrote: `` `insert into t (${sql_name(cols)}) values (${sql_param(cols)})` `` with
@@ -8161,7 +8164,9 @@ Safety built in:
   one column): `` let set = cols | map((c) => `${sql_name(c)} = ${sql_param(c)}`) | join(", ") ``
   and then `` `update t set ${set} where id = :id` ``. Only the builtins are trusted:
   a `sql_name`, `sql_param`, `map` or `join` the program defines, or a name the lambda
-  binds again, is followed no further, and raw text in the lambda
+  binds again, is followed no further (nor is a helper that calls a `sql_name` of the
+  program's own, or one it takes as a parameter or binds with `let`: the query made with it
+  is warned of), and raw text in the lambda
   (`` keys(data) | map((c) => `${c} = 1`) ``) is warned of. Take the columns from
   the program, never from what the visitor sent: `keys(request.form)` names `is_admin`
   and `id` as well as `email`, which `sql_name` takes, as they are names, so a sign-up form

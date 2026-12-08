@@ -5632,10 +5632,34 @@ impl Checker {
         let callers = callers_by_name(&defs);
         let order_read = callees_first(&defs, &callers);
         let mut graphs: Vec<GraphSlot> = defs.iter().map(|_| GraphSlot::Unread).collect();
+        // The names these rules trust that the program defines itself at the top (`fn sql_name(x)
+        // = x`, `let join = ...`, an import): there they are not the builtins, and a helper calling
+        // one is not followed. So for a name a function calls that it binds itself, a parameter or a
+        // `let`, a safe function's name among them (`sql_names_hidden`). Such helpers were taken for safe, and SQL built from a value
+        // through one was not warned of (FEEDBACK114.md, Q-1817; branch feedback114).
+        let mut own_top: HashSet<&str> = HashSet::new();
+        for it in &order {
+            let mut names = Vec::new();
+            match &it.stmt {
+                Stmt::Fn(d) => names.push(d.name.to_string()),
+                Stmt::Let(p, _, _) => pattern_names(p, &mut names),
+                Stmt::Use(_, Some(pairs), _, _) => names.extend(pairs.iter().flat_map(|(a, b)| [a.clone(), b.clone()])),
+                _ => {}
+            }
+            own_top.extend(SQL_TRUSTED.iter().filter(|t| names.iter().any(|n| n == *t)));
+        }
+        let mut hidden: Vec<Option<(Vec<String>, HashSet<String>)>> = defs.iter().map(|_| None).collect();
         let mut queue = Worklist::new(&order_read);
         while let Some(i) = queue.next() {
             let d = defs[i];
-            if d.component || self.sql_name_fns.contains(&d.name) || !gives_sql_safe(&d.body, &self.sql_name_fns, &mut graphs[i]) {
+            if d.component || self.sql_name_fns.contains(&d.name) {
+                continue;
+            }
+            // Read once for each function, however often the list comes back to it.
+            let (calls, binds) = hidden[i].get_or_insert_with(|| sql_names_hidden(d));
+            let own = |n: &str| binds.contains(n) || (SQL_TRUSTED.contains(&n) && own_top.contains(n));
+            let written = !calls.iter().any(|n| own(n)) && gives_sql_safe(&d.body, &self.sql_name_fns, &mut graphs[i]);
+            if !(written || (!SQL_TRUSTED.iter().any(|n| own(n)) && self.gives_sql_safe_join(d))) {
                 continue;
             }
             self.sql_name_fns.insert(d.name.clone());
@@ -15964,6 +15988,30 @@ impl Checker {
         if other { None } else { service }
     }
 
+    /// Whether the program's function `d` is one `join` of SQL-safe items and nothing else, the
+    /// guide's pairs for an update moved into a helper:
+    /// `` fn where_sql(cols) = cols | map((c) => `${sql_name(c)} = ${sql_param(c)}`) | join(" and ") ``.
+    /// Written in the function that runs the query it was not warned of (Q-754); in a helper of
+    /// its own, every query made with it was, as SQL injection, where there is none
+    /// (FEEDBACK114.md, Q-1816; branch feedback114). Asked as the program's functions are first
+    /// read, with no scope open: a parameter is no variable of safe text there, so the separator
+    /// and the items must be written in the function, and `xs.map(f)` on a parameter (which may
+    /// hold a map with a `map` of its own) is not taken. A parameter named as what the rule
+    /// trusts (`fn f(cols, sql_name)`) would be taken for it, so such a function is not followed.
+    fn gives_sql_safe_join(&self, d: &FnDef) -> bool {
+        if d.params.iter().any(|p| SQL_TRUSTED.contains(&p.name.as_str()) || self.sql_name_fns.contains(p.name.as_str())) {
+            return false;
+        }
+        let body = match &d.body {
+            Expr::Block(stmts) => match stmts.as_slice() {
+                [Stmt::Expr(e)] => e,
+                _ => return false,
+            },
+            e => e,
+        };
+        self.sql_safe_join(body)
+    }
+
     /// `join(xs, sep)`, however written (`xs | join(sep)`, `xs.join(sep)`), where every item of
     /// `xs` is SQL-safe text (`sql_items`) and `sep` is too.
     fn sql_safe_join(&self, e: &Expr) -> bool {
@@ -22849,6 +22897,60 @@ fn names_in_text(src: &str) -> Vec<String> {
 /// arguments), text as written, a call of a function in `safe`, or a
 /// variable bound to one of those in the same block; or choices and joins
 /// of them.
+/// The builtins the SQL warning's rules trust by name: `sql_name`, `sql_param` and `db.sql_name`
+/// make names, `sql` is text as written, `join` and `map` put safe items together.
+const SQL_TRUSTED: [&str; 6] = ["sql_name", "sql_param", "sql", "join", "map", "db"];
+
+/// For `gives_sql_safe`, which reads a call by its name alone (`sql_name`, `sql_param`,
+/// `db.sql_name`, a function of the program's found safe): the names the function `d` calls so
+/// (`db` for `db.sql_name`), and every name it binds itself (a parameter, a `let`, a pattern's
+/// name, an inner function or its parameter), where the name is the function's own value and not
+/// what the rule takes it for (FEEDBACK114.md, Q-1817; branch feedback114).
+fn sql_names_hidden(d: &FnDef) -> (Vec<String>, HashSet<String>) {
+    let (mut calls, mut binds): (Vec<String>, HashSet<String>) = (Vec::new(), d.params.iter().map(|p| p.name.to_string()).collect());
+    walk_expr(&d.body, &mut |e| match e {
+        Expr::Call(f, _, _) => match &**f {
+            Expr::Ident(n, _) => calls.push(n.to_string()),
+            Expr::Field(o, n, _) if n == "sql_name" && matches!(&**o, Expr::Ident(m, _) if m == "db") => calls.push("db".to_string()),
+            _ => {}
+        },
+        Expr::Block(stmts) => {
+            for st in stmts {
+                match st {
+                    Stmt::Let(p, _, _) => {
+                        let mut names = Vec::new();
+                        pattern_names(p, &mut names);
+                        binds.extend(names);
+                    }
+                    Stmt::Assign(n, _, _, _) => {
+                        binds.insert(n.to_string());
+                    }
+                    Stmt::Fn(f) => {
+                        binds.insert(f.name.to_string());
+                    }
+                    Stmt::Use(_, Some(pairs), _, _) => binds.extend(pairs.iter().flat_map(|(a, b)| [a.clone(), b.clone()])),
+                    _ => {}
+                }
+            }
+        }
+        Expr::Match(_, arms, _) => {
+            for a in arms {
+                let mut names = Vec::new();
+                pattern_names(&a.pat, &mut names);
+                binds.extend(names);
+            }
+        }
+        Expr::For(p, _, _, _) => {
+            let mut names = Vec::new();
+            pattern_names(p, &mut names);
+            binds.extend(names);
+        }
+        Expr::Lambda(inner) => binds.extend(inner.params.iter().map(|p| p.name.to_string())),
+        _ => {}
+    });
+    (calls, binds)
+}
+
 fn gives_sql_safe<'e>(body: &'e Expr, safe: &HashSet<String>, graph: &mut GraphSlot<'e>) -> bool {
     fn ok(e: &Expr, safe: &HashSet<String>, vars: &HashSet<String>, assigned: &HashSet<String>) -> bool {
         match e {
