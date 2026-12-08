@@ -525,6 +525,8 @@ fn q1019_a_click_on_what_no_key_reaches_and_an_image_with_no_alt() {
 }
 route GET / = <html><body><Signup/></body></html>
 fn close() = null
+// The images, as the guide serves them (quillo check reads an `src` as a link since FEEDBACK113.md, Q-1794).
+route GET /*file = files("public", file)
 "#;
     says(
         src,
@@ -575,6 +577,8 @@ fn q1019_what_a_keyboard_or_a_reader_reaches_is_left_alone() {
     </section>
 }
 route GET / = <html><body><Box/></body></html>
+// The images, as the guide serves them (quillo check reads an `src` as a link since FEEDBACK113.md, Q-1794).
+route GET /*file = files("public", file)
 "#;
     says(src, &[]);
 }

@@ -1,0 +1,22 @@
+// Q-1794 quillo check says nothing of an `src` or a form `action` to an address no route answers, or a form sent with a method its route does not take
+// mode: check
+// open-when: /\.qwe: ok \(4 routes, 1 function, 0 components\)\s*$/
+// fixed-when: :12: warning: no route answers `/logo.pnj`, so this `src` is a 404 (did you mean `/logo.png`?)
+// fixed-when: :13: warning: no route answers `/sav`, so this form ends at a 404 (did you mean `/save`?)
+// fixed-when: :14: warning: only `POST /save` answers `/save`, and this form sends GET, so it gets a 405
+// fixed-when: :15: warning: no route answers `/about`, so this `src` is a 404 (did you mean `/abuot`?)
+// From FEEDBACK113.md §Q-1794 (found on 13c1c2d, 0.8.27). The server answers 404, 404, 405 and 404.
+
+fn home() {
+    return <html><body>
+        <img src="/logo.pnj" alt="Logo"/>
+        <form method="post" action="/sav"><button>Save</button></form>
+        <form action="/save"><button>Save</button></form>
+        <iframe src={"/ab" + "out"}></iframe>
+    </body></html>
+}
+
+route GET / = home()
+route GET /logo.png = file("logo.png")
+route POST /save = "saved"
+route GET /abuot = "about"

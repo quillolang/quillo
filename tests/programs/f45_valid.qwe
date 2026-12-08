@@ -45,3 +45,5 @@ fn loops() {
 }
 let one = 1
 let [p1] = [1.0]
+// The image the view shows (quillo check reads an `src` as a link since FEEDBACK113.md, Q-1794).
+route GET /a.png = file("a.png")

@@ -1699,15 +1699,57 @@ fn can_fail(d: &FnDef) -> bool {
     found
 }
 
+/// Whether every text a path parameter of type `u` takes, one of type `t` takes too, as `coerce`
+/// reads them: `int` within `float`, `num` and `dec`; `float` and `num` within each other; anything
+/// within `str`. Tested on hostile text in tests/feedback113.rs (Q-1796).
+pub fn type_covers(t: &str, u: &str) -> bool {
+    t == u || t == "str" || matches!((t, u), ("float" | "num" | "dec", "int") | ("float", "num") | ("num", "float"))
+}
+
+/// Whether two patterns are the same, written alike: one with a default (an expression) is not
+/// compared, and is not the same.
+fn pattern_same(a: &Pattern, b: &Pattern, depth: u32) -> bool {
+    let go = || match (a, b) {
+        (Pattern::Wild, Pattern::Wild) => true,
+        (Pattern::Bind(x), Pattern::Bind(y)) => x == y,
+        (Pattern::Type(x), Pattern::Type(y)) => x == y,
+        (Pattern::Lit(x), Pattern::Lit(y)) => match (x, y) {
+            (Lit::Nil, Lit::Nil) => true,
+            (Lit::Bool(x), Lit::Bool(y)) => x == y,
+            (Lit::Int(x), Lit::Int(y)) => x == y,
+            (Lit::Str(x), Lit::Str(y)) => x == y,
+            _ => false,
+        },
+        (Pattern::Alt(xs), Pattern::Alt(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| pattern_same(x, y, depth + 1)),
+        (Pattern::As(x, n), Pattern::As(y, m)) => n == m && pattern_same(x, y, depth + 1),
+        (Pattern::List(xs, r), Pattern::List(ys, s)) => r == s && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| pattern_same(x, y, depth + 1)),
+        (Pattern::Record(xs), Pattern::Record(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| x.path == y.path && x.default.is_none() && y.default.is_none() && pattern_same(&x.pat, &y.pat, depth + 1)),
+        _ => false,
+    };
+    if depth % 8 == 7 {
+        crate::stack::maybe_grow(256 << 10, 4 << 20, go)
+    } else {
+        go()
+    }
+}
+
 /// Whether every request route `r` takes, `e` takes first: its method (or `ANY`), a path that
 /// covers `r`'s piece by piece, and no pattern that could let a request through to `r`.
 fn route_covers(e: &RouteDef, r: &RouteDef) -> bool {
-    if e.query.is_some() || e.body_pat.is_some() || !e.guards.is_empty() || (e.method != r.method && e.method != "ANY") {
+    // A query pattern lets through what it does not match, unless `r`'s is the same pattern
+    // (FEEDBACK113.md, Q-1796; branch feedback113): compared last, once the method and the path
+    // cover, as a route is held against many before it (comparing first made a check of 2,000
+    // routes 5.6% slower; found in measuring).
+    if (e.query.is_some() && r.query.is_none()) || e.body_pat.is_some() || !e.guards.is_empty() || (e.method != r.method && e.method != "ANY") {
         return false;
     }
+    let query_covers = || match (&e.query, &r.query) {
+        (Some(a), Some(b)) => pattern_same(a, b, 0),
+        _ => true,
+    };
     for (i, es) in e.path.iter().enumerate() {
         if matches!(es, Seg::Rest(_)) {
-            return true;
+            return query_covers();
         }
         let Some(rs) = r.path.get(i) else { return false };
         let ok = match (es, rs) {
@@ -1718,8 +1760,11 @@ fn route_covers(e: &RouteDef, r: &RouteDef) -> bool {
             (Seg::Param(_, None, p), Seg::Lit(l)) => l.strip_prefix(p.as_str()).is_some_and(|v| p.is_empty() || !v.is_empty()),
             (Seg::Param(_, None, p), Seg::Param(_, _, q)) => q.starts_with(p.as_str()),
             // Typed, the prefix is part of the text checked: `/:id(int)` does not take `/~5`
-            // (found in review).
-            (Seg::Param(_, Some(t), p), Seg::Param(_, Some(u), q)) => t == u && (q == p || (t == "str" && q.starts_with(p.as_str()))),
+            // (found in review). A type takes another's every piece where all the text that one
+            // takes, it does too (`float` an `int`'s; `str` any piece, an untyped parameter's too)
+            // (FEEDBACK113.md, Q-1796; branch feedback113).
+            (Seg::Param(_, Some(t), p), Seg::Param(_, Some(u), q)) => type_covers(t, u) && (q == p || (t == "str" && q.starts_with(p.as_str()))),
+            (Seg::Param(_, Some(t), p), Seg::Param(_, None, q)) => t == "str" && q.starts_with(p.as_str()),
             (Seg::Param(_, Some(t), p), Seg::Lit(l)) => l.strip_prefix(p.as_str()).is_some_and(|v| (p.is_empty() || !v.is_empty()) && crate::interp::coerce(t, v).is_some()),
             _ => false,
         };
@@ -1727,7 +1772,7 @@ fn route_covers(e: &RouteDef, r: &RouteDef) -> bool {
             return false;
         }
     }
-    e.path.len() == r.path.len()
+    e.path.len() == r.path.len() && query_covers()
 }
 
 /// The middleware of the group a route is in, by name: its body's first call is `__answer`'s.
@@ -6930,6 +6975,29 @@ impl Checker {
                 _ => None,
             })
             .collect();
+        // The earlier routes that can cover one: those whose first piece is the same word, and
+        // those whose first is a parameter, the rest or none, each in order; a word covers no
+        // other first piece (`route_covers`). The first of both that covers is the first of all,
+        // and every route is not held against every one before it (FEEDBACK113.md, Q-1796; branch
+        // feedback113: a check of 2,000 routes was 3.4% slower with query patterns compared).
+        let mut by_word: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut open: Vec<usize> = Vec::new();
+        let mut first_covering = |i: usize, r: &RouteDef| -> Option<usize> {
+            let covers = |j: &&usize| route_covers(&routes[**j].1, r) && middleware_of(&routes[**j].1).is_none();
+            let word = match r.path.first() {
+                Some(Seg::Lit(l)) => by_word.get(l.as_str()).and_then(|js| js.iter().find(covers)).copied(),
+                _ => None,
+            };
+            let first = match open.iter().take_while(|j| word.is_none_or(|w| **j < w)).find(covers) {
+                Some(j) => Some(*j),
+                None => word,
+            };
+            match routes[i].1.path.first() {
+                Some(Seg::Lit(l)) => by_word.entry(l.as_str()).or_default().push(i),
+                _ => open.push(i),
+            }
+            first
+        };
         for (i, (file, r)) in routes.iter().enumerate() {
             if r.method == "HEAD" {
                 self.diag_at(file.clone(), r.line, Severity::Error, "`route HEAD` is never matched: a HEAD request is answered by the GET route, with its headers and no body");
@@ -6941,7 +7009,7 @@ impl Checker {
             // that matches answers. Dangerous when this one is in a guarded group and that one is
             // not, as a page left from before the group was added. Not one with middleware, whose
             // null says it does not match, and the next route is tried (FEEDBACK51.md, Q-651).
-            if let Some((efile, e)) = routes[..i].iter().find(|(_, e)| route_covers(e, r) && middleware_of(e).is_none()) {
+            if let Some((efile, e)) = first_covering(i, r).map(|j| &routes[j]) {
                 let mine = middleware_of(r);
                 let theirs = middleware_of(e);
                 let unguarded = match (&mine, &theirs) {
@@ -16746,11 +16814,22 @@ impl Checker {
         }
         // Where a link goes (FEEDBACK79.md, Q-1251; branch feedback72-81): an element's `href`, not a
         // view's or component's prop of that name, which may be anything (found in review).
+        // An element's `src`, which the browser asks for as the page loads, and a form's `action`, by
+        // the method it sends with, are read as links are (FEEDBACK113.md, Q-1794; branch
+        // feedback113).
         for (n, v) in el.attrs.iter().filter(|_| !is_view && !el.tag.eq_ignore_ascii_case("base")) {
-            if let (true, AttrVal::Expr(x)) = (n.eq_ignore_ascii_case("href"), v) {
-                if let Some((t, whole)) = link_start(x) {
-                    self.page_links.push((self.file.clone(), el.line, t, whole, "link"));
-                }
+            let AttrVal::Expr(x) = v else { continue };
+            let what = if n.eq_ignore_ascii_case("href") {
+                Some("link")
+            } else if n.eq_ignore_ascii_case("src") && SRC_TAGS.iter().any(|t| el.tag.eq_ignore_ascii_case(t)) {
+                Some("src")
+            } else if n.eq_ignore_ascii_case("action") && el.tag.eq_ignore_ascii_case("form") {
+                form_method(el)
+            } else {
+                None
+            };
+            if let (Some(what), Some((t, whole))) = (what, link_start(x)) {
+                self.page_links.push((self.file.clone(), el.line, t, whole, what));
             }
         }
         let mut given: Vec<(&str, T)> = Vec::new();
@@ -17292,6 +17371,9 @@ impl Checker {
             if !text.starts_with('/') || text.starts_with("//") || text.starts_with("/\\") {
                 continue;
             }
+            // The query a link written out whole gives, for the routes' query patterns; a form's
+            // comes from its fields (Q-1795).
+            let query = (end == LinkEnd::Whole && !what.starts_with("form-")).then(|| text.split('#').next().unwrap_or("").split_once('?').map_or("", |(_, q)| q));
             let (path, end) = match text.find(['?', '#']) {
                 Some(i) => (&text[..i], LinkEnd::Whole),
                 None => (text.as_str(), end),
@@ -17331,8 +17413,15 @@ impl Checker {
                 continue;
             }
             // A 307 or 308 keeps the method, so any route of the path takes it (found in review).
-            let gets = |r: &RouteDef| what == "redirect-same" || r.method == "GET" || r.method == "ANY";
+            let gets = |r: &RouteDef| match what {
+                "redirect-same" => true,
+                "form-post" => r.method == "POST" || r.method == "ANY",
+                _ => r.method == "GET" || r.method == "ANY",
+            };
             let mut other: Option<&RouteDef> = None;
+            // A route of the address and method whose query pattern the link's query cannot match,
+            // and why (Q-1795).
+            let mut refused: Option<(&RouteDef, (String, String))> = None;
             let taken = tree.find(&pieces, partial.as_deref(), last, &mut scratch, &mut |i| {
                 let r = routes[i];
                 // The tree matched a whole address piece by piece already.
@@ -17340,7 +17429,13 @@ impl Checker {
                     return false;
                 }
                 if gets(r) {
-                    return true;
+                    match query.and_then(|q| query_refused(r, q)) {
+                        Some(why) => {
+                            refused = refused.take().or(Some((r, why)));
+                            return false;
+                        }
+                        None => return true,
+                    }
                 }
                 other = other.or(Some(r));
                 false
@@ -17348,10 +17443,23 @@ impl Checker {
             if taken {
                 continue;
             }
+            if let Some((r, why)) = refused {
+                let this = match what {
+                    "link" => "this link",
+                    "src" => "this `src`",
+                    "navigate" => "this `navigate`",
+                    _ => "this redirect",
+                };
+                self.diag_at(file, line, Severity::Warning, format!("`{} {}` {}, and {} {}, so it gets a 400", r.method, route_path(r), why.0, this, why.1));
+                continue;
+            }
             let shown = if whole { path.to_string() } else { format!("{}…", path) };
             let asks = match what {
                 "link" => "a link asks with GET",
                 "redirect" => "a redirect is followed with GET",
+                "src" => "the browser asks for a `src` with GET",
+                "form-get" => "this form sends GET",
+                "form-post" => "this form sends POST",
                 _ => "`navigate` asks with GET",
             };
             if let Some(r) = other {
@@ -17435,6 +17543,8 @@ impl Checker {
             let ends = match what {
                 "link" => "this link is a 404",
                 "navigate" => "this `navigate` ends at a 404",
+                "src" => "this `src` is a 404",
+                "form-get" | "form-post" => "this form ends at a 404",
                 _ => "this redirect ends at a 404",
             };
             self.diag_at(file, line, Severity::Warning, format!("no route answers `{}`, so {}{}", shown, ends, near));
@@ -17809,7 +17919,110 @@ enum LinkEnd {
     Open,
 }
 
+/// Why a route's query pattern refuses a query written out whole, as the server reads it
+/// (`parse_urlencoded`, `coerce`, a bare `?on` true for `bool`): what the route takes, and what the
+/// query gives. A field of a plain type (`page: int`, `n: int | str`) whose one value none of its
+/// types takes; or one of a single type, with no default, left out. What this cannot tell is let
+/// through: a list, a field's path, a literal, a type the program names, a name given twice, and a
+/// missing or empty field of several types (`int | null` refused both, measured; FEEDBACK113.md,
+/// Q-1795; branch feedback113).
+fn query_refused(r: &RouteDef, q: &str) -> Option<(String, String)> {
+    let Some(Pattern::Record(fields)) = &r.query else { return None };
+    let mut given: Vec<(String, String, bool)> = Vec::new();
+    for pair in q.split('&').filter(|p| !p.is_empty()) {
+        let (k, v, bare) = match pair.split_once('=') {
+            Some((k, v)) => (k, v, false),
+            None => (pair, "", true),
+        };
+        given.push((crate::server::percent_decode(k, true), crate::server::percent_decode(v, true), bare));
+    }
+    const KNOWN: [&str; 8] = ["int", "float", "num", "dec", "date", "bool", "str", "any"];
+    for f in fields {
+        let [name] = f.path.as_slice() else { continue };
+        let (types, several): (Vec<&str>, bool) = match &f.pat {
+            Pattern::Type(t) => (vec![t.as_str()], false),
+            Pattern::Alt(ps) if ps.iter().all(|p| matches!(p, Pattern::Type(_) | Pattern::Lit(Lit::Nil))) => (ps.iter().filter_map(|p| if let Pattern::Type(t) = p { Some(t.as_str()) } else { None }).collect(), true),
+            _ => continue,
+        };
+        if types.is_empty() || types.iter().any(|t| !KNOWN.contains(t)) {
+            continue;
+        }
+        let said = types.join(" | ");
+        let mut mine = given.iter().filter(|g| g.0 == *name);
+        match (mine.next(), mine.next()) {
+            (None, _) if f.default.is_none() && !several => return Some((format!("needs `{}` ({})", name, said), "has none".to_string())),
+            (Some((_, v, bare)), None) => {
+                let takes = types.iter().any(|t| (*t == "bool" && *bare) || crate::interp::coerce(t, v).is_some());
+                if !takes && !(several && v.is_empty()) {
+                    let gives = if v.is_empty() { format!("gives `{}` no value", name) } else { format!("gives `{}={}`", name, v) };
+                    return Some((format!("takes `{}` as {}", name, said), gives));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The elements whose `src` the browser asks for (Q-1794).
+const SRC_TAGS: [&str; 9] = ["img", "script", "iframe", "source", "video", "audio", "embed", "track", "input"];
+
+/// How a form sends: its `method` written out (GET when there is none), or nothing for one that
+/// is a value or `dialog`, which sends nothing (Q-1794). Nor for one with a submit handler, which
+/// the runtime keeps from being sent (`preventDefault`), one given a spread, which may hold any
+/// of these, or one with a button of its own `formaction` or `formmethod` (found in review: the
+/// kit's demo `<form action="/cart" @submit=...>`). A button inside `{...}` is not looked into.
+fn form_method(el: &HtmlEl) -> Option<&'static str> {
+    let handled = |n: &str, v: &AttrVal| {
+        matches!(v, AttrVal::Spread(_)) || n.eq_ignore_ascii_case("onsubmit") || n.eq_ignore_ascii_case("@submit")
+    };
+    if el.attrs.iter().any(|(n, v)| handled(n, v)) {
+        return None;
+    }
+    // The form's elements, one level at a time (no recursion to guard).
+    let mut todo: Vec<&HtmlEl> = vec![el];
+    while let Some(e) = todo.pop() {
+        for c in &e.children {
+            if let HtmlChild::El(c) = c {
+                if c.attrs.iter().any(|(n, _)| n.eq_ignore_ascii_case("formaction") || n.eq_ignore_ascii_case("formmethod")) {
+                    return None;
+                }
+                todo.push(c);
+            }
+        }
+    }
+    match el.attrs.iter().find(|(n, _)| n.eq_ignore_ascii_case("method")) {
+        None => Some("form-get"),
+        Some((_, AttrVal::Expr(Expr::Lit(Lit::Str(m))))) if m.eq_ignore_ascii_case("get") => Some("form-get"),
+        Some((_, AttrVal::Expr(Expr::Lit(Lit::Str(m))))) if m.eq_ignore_ascii_case("post") => Some("form-post"),
+        _ => None,
+    }
+}
+
 fn link_start(e: &Expr) -> Option<(String, LinkEnd)> {
+    // Text joined of literals alone is the whole address (`"/users/" + "ann"`) (FEEDBACK113.md,
+    // Q-1794; branch feedback113).
+    if let Expr::Binary(BinOp::Add, ..) = e {
+        let mut whole = String::new();
+        let mut todo = vec![e];
+        let mut all = true;
+        while let Some(x) = todo.pop() {
+            match x {
+                Expr::Binary(BinOp::Add, a, b, _) => {
+                    todo.push(b);
+                    todo.push(a);
+                }
+                Expr::Lit(Lit::Str(s)) => whole.push_str(s),
+                _ => {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if all {
+            return Some((whole, LinkEnd::Whole));
+        }
+    }
     match e {
         Expr::Lit(Lit::Str(s)) => Some((s.to_string(), LinkEnd::Whole)),
         Expr::Template(parts) => match parts.as_slice() {

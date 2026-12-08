@@ -1,0 +1,15 @@
+// Q-1796 quillo check says nothing of a route never reached because an earlier one's type takes every piece it does, or the earlier one has the same query pattern
+// mode: check
+// open-when: /\.qwe: ok \(6 routes, 0 functions, 0 components\)\s*$/
+// fixed-when: :11: warning: this route is never reached: `GET /item/:x(str)` (line 10) takes every request it would
+// fixed-when: :13: warning: this route is never reached: `GET /price/:p(float)` (line 12) takes every request it would
+// fixed-when: :15: warning: this route is never reached: `GET /find` (line 14) takes every request it would
+// From FEEDBACK113.md §Q-1796 (found on 13c1c2d, 0.8.27). `/item/5`, `/price/5` and `/find?q=a`
+// are answered by the first route of each pair.
+
+route GET /item/:x(str) = `text ${x}`
+route GET /item/:id(int) = `number ${id}`
+route GET /price/:p(float) = `float ${p}`
+route GET /price/:n(int) = `int ${n}`
+route GET /find ? { q: str } = `first ${q}`
+route GET /find ? { q: str } = `second ${q}`

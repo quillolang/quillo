@@ -159,6 +159,7 @@ route GET / = <html><body><A/><B/><D t="x" on={true}/></body></html>
 }
 view Form(v) = <form method="post"><input name="q" value={v}/><textarea name="b" value={v}></textarea></form>
 route GET / = <html><body><OK t="y" open={false}/><Form v="z"/></body></html>
+route POST /x = "sent"
 "#,
     );
     assert!(!fine.contains("warning"), "{}", fine);

@@ -351,3 +351,290 @@ fn a_component_drawing_as_deep_as_allowed_is_checked_on_a_small_stack() {
         .unwrap();
     t.join().unwrap();
 }
+
+/// Two routes' query patterns are compared piece by piece: nested deep, lists and records, on a
+/// thread with less stack than a request's, the same pattern is said to cover and one that differs
+/// at its deepest piece is not, with no crash (FEEDBACK113.md, Q-1796; branch feedback113;
+/// AGENTS.md: a new recursive walk guards its stack; run in a debug build too). Lists go to the
+/// parser's limit; records from 200, as a debug build's parser overflows this stack on records
+/// nested about 250 deep before the check is reached (Q-1793; a release build parses them).
+#[test]
+fn query_patterns_as_deep_as_allowed_are_compared_on_a_small_stack() {
+    let t = std::thread::Builder::new()
+        .stack_size(512 << 10)
+        .spawn(|| {
+            for (open, close, from) in [("[", "]", 256), ("{ a: ", " }", 200)] {
+                let mut said_at = 0;
+                for n in (1..=from).rev() {
+                    let pat = |inner: &str| format!("{}{}{}", open.repeat(n), inner, close.repeat(n));
+                    let same = format!("route GET /d ? {{ q: {} }} = \"one\"\nroute GET /d ? {{ q: {} }} = \"two\"\n", pat("x"), pat("x"));
+                    let a = quillo::check::check_source(&same, "deep.qwe", Path::new("."));
+                    if a.diagnostics.iter().any(|d| d.message.contains("too deeply")) {
+                        continue;
+                    }
+                    let msgs: Vec<&String> = a.diagnostics.iter().map(|d| &d.message).collect();
+                    assert!(msgs.iter().any(|m| m.contains("this route is never reached")), "{} {}: {:?}", open, n, msgs);
+                    let apart = format!("route GET /d ? {{ q: {} }} = \"one\"\nroute GET /d ? {{ q: {} }} = \"two\"\n", pat("x"), pat("1"));
+                    let b = quillo::check::check_source(&apart, "deep.qwe", Path::new("."));
+                    assert!(b.diagnostics.is_empty(), "{} {}: {:?}", open, n, b.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>());
+                    said_at = n;
+                    break;
+                }
+                assert!(said_at >= 60, "{} refused from {} deep", open, said_at + 1);
+            }
+        })
+        .unwrap();
+    t.join().unwrap();
+}
+
+// ---- Q-1794..Q-1796: addresses no route answers, and routes never reached, by typos and types ----
+
+/// What `quillo check` warns of `src` (main.qwe in a folder of its own): "line: message".
+fn warnings(name: &str, src: &str) -> Vec<String> {
+    let (d, _gone) = dir(name);
+    std::fs::write(d.join("main.qwe"), src).unwrap();
+    let a = quillo::check::check_file_opts(&d.join("main.qwe"), HashMap::new(), quillo::check::Options::default());
+    a.diagnostics.iter().filter(|x| x.severity == quillo::check::Severity::Warning).map(|x| format!("{}: {}", x.line, x.message)).collect()
+}
+
+const SITE: &str = "route GET /about = \"about\"\nroute GET /users/:id(int) = `user ${id}`\nroute POST /save = \"saved\"\nroute GET /search ?{ page: int } = `page ${page}`\nroute GET /logo.png = \"png\"\nroute GET /b ?{ page: int = 1 } = `b ${page}`\nroute GET /c ?{ page: int | null } = `c ${page}`\nroute GET /d ?{ on: bool } = `d ${on}`\nroute GET /e ?{ tag: [str] } = `e ${len(tag)}`\nroute GET /g ?{ when: date } = `g ${when}`\n";
+
+/// The page of `links` (one per line, from line 2) and the routes of `SITE` after it.
+fn page(links: &[&str]) -> String {
+    format!("route GET / = <html><body>\n{}\n</body></html>\n{}", links.join("\n"), SITE)
+}
+
+const SAID: &[(&str, &str)] = &[
+    ("<form method=\"post\" action=\"/sav\"><button>x</button></form>", "no route answers `/sav`, so this form ends at a 404 (did you mean `/save`?)"),
+    ("<form method=\"POST\" action=\"/about\"><button>x</button></form>", "only `GET /about` answers `/about`, and this form sends POST, so it gets a 405"),
+    ("<form action=\"/save\"><button>x</button></form>", "only `POST /save` answers `/save`, and this form sends GET, so it gets a 405"),
+    ("<img alt=\"\" src=\"/logo.pnj\"/>", "no route answers `/logo.pnj`, so this `src` is a 404 (did you mean `/logo.png`?)"),
+    ("<script src=\"/app.js\"></script>", "no route answers `/app.js`, so this `src` is a 404"),
+    ("<a href={\"/users/\" + \"ann\"}>x</a>", "no route answers `/users/ann`, so this link is a 404 (did you mean `/users/:id(int)`?)"),
+    ("<a href=\"/search\">x</a>", "`GET /search` needs `page` (int), and this link has none, so it gets a 400"),
+    ("<a href=\"/search?page=abc\">x</a>", "`GET /search` takes `page` as int, and this link gives `page=abc`, so it gets a 400"),
+    ("<a href=\"/search?page=05#top\">x</a>", "`GET /search` takes `page` as int, and this link gives `page=05`, so it gets a 400"),
+    ("<a href=\"/search?page=\">x</a>", "`GET /search` takes `page` as int, and this link gives `page` no value, so it gets a 400"),
+    ("<a href=\"/b?page=x\">x</a>", "`GET /b` takes `page` as int, and this link gives `page=x`, so it gets a 400"),
+    ("<a href=\"/c?page=x\">x</a>", "`GET /c` takes `page` as int, and this link gives `page=x`, so it gets a 400"),
+    ("<a href=\"/d?on=maybe\">x</a>", "`GET /d` takes `on` as bool, and this link gives `on=maybe`, so it gets a 400"),
+    ("<a href=\"/d?on=\">x</a>", "`GET /d` takes `on` as bool, and this link gives `on` no value, so it gets a 400"),
+    ("<a href=\"/g?when=2026-13-01\">x</a>", "`GET /g` takes `when` as date, and this link gives `when=2026-13-01`, so it gets a 400"),
+];
+
+/// Where the server answers, or where what it answers cannot be told from what is written.
+const QUIET: &[&str] = &[
+    "<form method=\"post\" action=\"/save\"><button>x</button></form>",
+    "<form action=\"/search\"><input name=\"page\"/></form>",
+    "<form method=\"dialog\" action=\"/nowhere\"><button>x</button></form>",
+    "<form method={\"po\" + \"st\"} action=\"/nowhere\"><button>x</button></form>",
+    "<form><button>x</button></form>",
+    "<form method=\"post\" action=\"/nowhere\" @submit={(e) => { e.preventDefault() }}><button>x</button></form>",
+    "<form action=\"/nowhere\" onsubmit=\"return false\"><button>x</button></form>",
+    "<form action=\"/save\" {...{ method: \"post\" }}><button>x</button></form>",
+    "<form action=\"/save\"><p><button formmethod=\"post\">x</button></p></form>",
+    "<form action=\"/nowhere\"><input type=\"submit\" formaction=\"/save\" formmethod=\"post\"/></form>",
+    "<img alt=\"\" src=\"/logo.png\"/>",
+    "<img alt=\"\" src=\"https://example.com/x.png\"/>",
+    "<img alt=\"\" src=\"//cdn.example.com/x.png\"/>",
+    "<img alt=\"\" src=\"data:image/png;base64,AA==\"/>",
+    "<div src=\"/nowhere\"></div>",
+    "<a href={\"/users/\" + \"12\"}>x</a>",
+    "<a href={\"/users/\" + \"1\" + \"2\"}>x</a>",
+    "<a href={\"/users/\" + str(3)}>x</a>",
+    "<a href=\"/search?page=2\">x</a>",
+    "<a href=\"/search?page=%32\">x</a>",
+    "<a href=\"/search?page=2&extra=1\">x</a>",
+    "<a href=\"/search?page=1&page=x\">x</a>",
+    "<a href={`/search?page=${1 + 1}`}>x</a>",
+    "<a href=\"/b\">x</a>",
+    "<a href=\"/c\">x</a>",
+    "<a href=\"/c?page=\">x</a>",
+    "<a href=\"/d?on\">x</a>",
+    "<a href=\"/d?on=yes\">x</a>",
+    "<a href=\"/e?tag=a&tag=b\">x</a>",
+    "<a href=\"/g?when=2026-01-02\">x</a>",
+];
+
+#[test]
+fn forms_srcs_joined_text_and_query_values_are_read() {
+    let links: Vec<&str> = SAID.iter().map(|(l, _)| *l).chain(QUIET.iter().copied()).collect();
+    let said = warnings("links", &page(&links));
+    let want: Vec<String> = SAID.iter().enumerate().map(|(i, (_, w))| format!("{}: {}", i + 2, w)).collect();
+    assert_eq!(said, want);
+}
+
+/// Each warning is what the server answers: every link of `SAID` gets its 400, 404 or 405, every
+/// one of `QUIET` written out whole a 200.
+#[test]
+fn what_is_said_is_what_the_server_answers() {
+    let (d, _gone) = dir("answers");
+    std::fs::write(d.join("main.qwe"), page(&[])).unwrap();
+    let ask = |port: u16, method: &str, path: &str| -> u16 {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let origin = format!("http://127.0.0.1:{}", port);
+        write!(s, "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", method, path, port, origin).unwrap();
+        let mut text = String::new();
+        let _ = s.read_to_string(&mut text);
+        text.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+    };
+    let cases: &[(&str, &str, u16)] = &[
+        ("POST", "/sav", 404),
+        ("POST", "/about", 405),
+        ("GET", "/save", 405),
+        ("GET", "/logo.pnj", 404),
+        ("GET", "/app.js", 404),
+        ("GET", "/users/ann", 404),
+        ("GET", "/search", 400),
+        ("GET", "/search?page=abc", 400),
+        ("GET", "/search?page=05", 400),
+        ("GET", "/search?page=", 400),
+        ("GET", "/b?page=x", 400),
+        ("GET", "/c?page=x", 400),
+        ("GET", "/d?on=maybe", 400),
+        ("GET", "/d?on=", 400),
+        ("GET", "/g?when=2026-13-01", 400),
+        ("POST", "/save", 200),
+        ("GET", "/logo.png", 200),
+        ("GET", "/users/12", 200),
+        ("GET", "/search?page=2", 200),
+        ("GET", "/search?page=%32", 200),
+        ("GET", "/search?page=2&extra=1", 200),
+        ("GET", "/b", 200),
+        ("GET", "/d?on", 200),
+        ("GET", "/d?on=yes", 200),
+        ("GET", "/e?tag=a&tag=b", 200),
+        ("GET", "/g?when=2026-01-02", 200),
+    ];
+    let mut got: Vec<(String, u16)> = Vec::new();
+    let (status, log) = run_unchecked(&d, 0, |p| {
+        for (m, path, _) in cases {
+            got.push((format!("{} {}", m, path), ask(p, m, path)));
+        }
+    });
+    assert_eq!(status, None, "{}", log);
+    let want: Vec<(String, u16)> = cases.iter().map(|(m, p, c)| (format!("{} {}", m, p), *c)).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn routes_a_type_or_the_same_query_takes_first_are_never_reached() {
+    let src = "route GET / = \"home\"\n\
+               route GET /x/:s(str) = \"str\"\n\
+               route GET /x/:y = \"never\"\n\
+               route GET /f/:x(float) = \"float\"\n\
+               route GET /f/:n(int) = \"never\"\n\
+               route GET /m/:x(num) = \"num\"\n\
+               route GET /m/:n(int) = \"never\"\n\
+               route GET /m/:f(float) = \"never\"\n\
+               route GET /q ?{ page: int } = \"q\"\n\
+               route GET /q ?{ page: int } = \"never\"\n\
+               route GET /p/@:s(str) = \"str\"\n\
+               route GET /p/@:y = \"never\"\n";
+    let never = "takes every request it would";
+    let said: Vec<String> = warnings("never", src).into_iter().filter(|w| w.contains(never)).collect();
+    assert_eq!(
+        said,
+        vec![
+            format!("3: this route is never reached: `GET /x/:s(str)` (line 2) {}", never),
+            format!("5: this route is never reached: `GET /f/:x(float)` (line 4) {}", never),
+            format!("7: this route is never reached: `GET /m/:x(num)` (line 6) {}", never),
+            format!("8: this route is never reached: `GET /m/:x(num)` (line 6) {}", never),
+            format!("10: this route is never reached: `GET /q` (line 9) {}", never),
+            format!("12: this route is never reached: `GET /p/@:s(str)` (line 11) {}", never),
+        ]
+    );
+    // Running it, the routes said never answer.
+    let (d, _gone) = dir("never-run");
+    std::fs::write(d.join("main.qwe"), src).unwrap();
+    let mut got: Vec<String> = Vec::new();
+    let (status, log) = run_unchecked(&d, 0, |p| {
+        for path in ["/x/abc", "/x/5", "/f/5", "/f/1.5", "/m/5", "/m/1.5", "/q?page=1", "/p/@ann"] {
+            got.push(get(p, path).1);
+        }
+    });
+    assert_eq!(status, None, "{}", log);
+    assert_eq!(got, ["str", "str", "float", "float", "num", "num", "q", "str"]);
+    // Each reached by what the first does not take.
+    let reached = "route GET / = \"home\"\n\
+                   route GET /t/:x(date) = \"date\"\n\
+                   route GET /t/:s(str) = \"str\"\n\
+                   route GET /k/:a(int) = \"int\"\n\
+                   route GET /k/:b(float) = \"float\"\n\
+                   route GET /k/:c(str) = \"str\"\n\
+                   route GET /v/:a(dec) = \"dec\"\n\
+                   route GET /v/:b(float) = \"float\"\n\
+                   route GET /w/:a(float) = \"float\"\n\
+                   route GET /w/:b(dec) = \"dec\"\n\
+                   route GET /z/~:a(int) = \"int\"\n\
+                   route GET /z/:b(int) = \"int\"\n\
+                   route GET /r ?{ page: int } = \"int\"\n\
+                   route GET /r ?{ page: str } = \"str\"\n\
+                   route GET /r ?{ page: int = 1 } = \"default\"\n\
+                   route GET /r ?{ page: int = 1 } = \"defaults are not compared\"\n\
+                   route GET /s ?{ page: int } = \"q\"\n\
+                   route GET /s = \"no query\"\n";
+    let said: Vec<String> = warnings("reached", reached).into_iter().filter(|w| w.contains(never)).collect();
+    assert!(said.is_empty(), "{:?}", said);
+}
+
+/// Every text a path parameter of `u` takes, one of `t` takes, where `type_covers(t, u)`: on text
+/// meant to sit at the edges of each type.
+#[test]
+fn a_type_that_covers_another_takes_all_it_takes() {
+    let types = ["int", "float", "num", "dec", "str", "date"];
+    let texts = [
+        "0", "-0", "5", "-5", "05", "+5", " 5", "5 ", "1.5", "-1.5", "1.", ".5", "5.", "1e3", "2E-3", "1e400", "-1e400", "1e-400", "9223372036854775807", "9223372036854775808",
+        "-9223372036854775808", "-9223372036854775809", "99999999999999999999999999999", "123456789012345678901234567890.5", "0.1", "00", "1_000", "0x10", "١٢", "Ⅻ", "NaN", "nan",
+        "inf", "Infinity", "2026-01-02", "2026-13-01", "abc", "true", "1.0e10", "1e", "e5", "-", "", "0.000000000000000000000000000001",
+    ];
+    let mut covered = 0;
+    for t in types {
+        for u in types {
+            if !quillo::check::type_covers(t, u) {
+                continue;
+            }
+            covered += 1;
+            for s in texts {
+                if quillo::interp::coerce(u, s).is_some() && !s.is_empty() {
+                    assert!(quillo::interp::coerce(t, s).is_some(), "{} covers {}, but `{}` is a {} and not a {}", t, u, s, u, t);
+                }
+            }
+        }
+    }
+    // Each with itself (6), within `str` (5), and `int` within `float`, `num` and `dec`, `float`
+    // and `num` within each other (5).
+    assert_eq!(covered, 6 + 5 + 5);
+}
+
+/// Each route is held only against the earlier ones that can cover it, those of the same first
+/// word and those that start with a parameter, a rest or nothing: the route named is still the
+/// first of all that covers, whichever kind comes first, and a word covers no other word, another
+/// case of it, or a parameter (FEEDBACK113.md, Q-1796; branch feedback113).
+#[test]
+fn the_route_named_as_reaching_first_is_the_first_of_all() {
+    let said = |src: &str| -> Vec<String> {
+        warnings("first-of-all", src).into_iter().map(|w| w.replace("this route is never reached: ", "").replace(" takes every request it would", "")).collect()
+    };
+    // A word before a parameter, and a parameter before a word.
+    assert_eq!(
+        said("route GET /y = \"a\"\nroute GET /:p = \"b\"\nroute GET /y = \"c\"\nroute GET /w/:id(int) = \"d\"\nroute GET /:s/5 = \"e\"\nroute GET /w/5 = \"f\"\nroute GET /v/5 = \"g\"\nroute GET /@:name = \"h\"\nroute GET /@ann = \"i\"\nroute GET /ann = \"j\"\n"),
+        [
+            "3: `GET /y` (line 1)",
+            "6: `GET /w/:id(int)` (line 4)",
+            "7: `GET /:s/5` (line 5)",
+            "8: `GET /:p` (line 2)",
+            "9: `GET /:p` (line 2)",
+            "10: `GET /:p` (line 2)",
+        ]
+    );
+    // `/`, a rest, a method of its own, `ANY`, and words that differ (`/Z` from `/z/w`).
+    assert_eq!(
+        said("route GET / = \"f\"\nroute GET /z/w = \"i\"\nroute GET /Z = \"j\"\nroute POST /y = \"k\"\nroute GET /y = \"y\"\nroute ANY /q = \"l\"\nroute POST /q = \"m\"\nroute GET /*rest = \"g\"\nroute GET / = \"h\"\nroute GET /z = \"z\"\nroute GET /q = \"q\"\n"),
+        ["7: `ANY /q` (line 6)", "9: `GET /` (line 1)", "10: `GET /*rest` (line 8)", "11: `ANY /q` (line 6)"]
+    );
+    // None reaches another: no warning.
+    assert_eq!(said("route GET /a = \"a\"\nroute GET /b = \"b\"\nroute GET /a/:x = \"c\"\nroute POST /a = \"d\"\nroute GET /:x/b = \"e\"\nroute GET /a/b/c = \"f\"\n"), Vec::<String>::new());
+}

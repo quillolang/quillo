@@ -4757,7 +4757,10 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   written there is never called: `route GET /_quillo/stats = ...` answers 404, so put
   your own under another path (`/stats`, `/admin/stats`). `quillo check` refuses one, and
   a `route HEAD` too (a HEAD is answered by the GET route), and warns of a route an
-  earlier one with no pattern always takes first *(since 0.7)*.
+  earlier one with no pattern always takes first *(since 0.7)*, or with the same query
+  pattern, or with a type that takes every piece the later one's does (`/:x(str)` before
+  `/:x(int)`, `/:x(float)` before `/:x(int)`) *(since 0.8.28: only one with no pattern and
+  the same types)*.
 - **Order:** routes are tried in the order they are declared, and the first whose method, path and patterns all match handles the request. A later route can be the fallback.
   Routes are declared at the top level of a file: `quillo check` refuses one inside a
   function or a block.
@@ -9963,7 +9966,19 @@ It also warns of what a page does:
   `/about`?)``; and a redirect to a path only another method answers, as a redirect is
   followed with `GET` (a 307 or 308 keeps the method, and is not warned of). The nearest
   route is measured on the address the browser asks for: `/docs/../abuot` is `/abuot`, as
-  is `/%61buot`.
+  is `/%61buot`. The same is said *(since 0.8.28)* of an element's `src` (`<img>`,
+  `<script>`, `<iframe>`, `<source>`, `<video>`, `<audio>`, `<embed>`, `<track>`,
+  `<input>`), which the browser asks for with `GET` (``this `src` is a 404``), and of a
+  form's `action`, by the method it sends (`POST` for `method="post"`, `GET` otherwise; a
+  form with a submit handler, which the page keeps from being sent, is not judged:
+  ``no route answers `/sav`, so this form ends at a 404 (did you mean `/save`?)``, ``only
+  `POST /save` answers `/save`, and this form sends GET, so it gets a 405``). A text
+  joined of written parts (`"/ab" + "out"`) is read whole.
+- A link, `src`, `navigate` or redirect written out whole whose query the route's query
+  pattern refuses, as the server answers it *(since 0.8.28)*: a value missing that has no
+  default, or one its type does not take. For `route GET /search ? { page: int }`:
+  ``` `GET /search` takes `page` as int, and this link gives `page=abc`, so it gets a 400 ```.
+  A route of that path whose pattern the query does match, a later one, is not warned of.
 - Markup a keyboard can't reach: a click on an element with no role, `tabindex` or key
   handler around it (`` a `<div>` with onclick can't be reached with the keyboard: use a
   `<button>` ``), an `<img>` with no `alt` (`alt=""` for decoration), and `:focus {

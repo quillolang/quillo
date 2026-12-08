@@ -1,0 +1,16 @@
+// Q-1795 quillo check says nothing of a link whose query its route's query pattern refuses with a 400
+// mode: check
+// open-when: /\.qwe: ok \(4 routes, 0 functions, 0 components\)\s*$/
+// fixed-when: :10: warning: `GET /search` takes `page` as int, and this link gives `page=abc`, so it gets a 400
+// fixed-when: :11: warning: `GET /search` needs `page` (int), and this link has none, so it gets a 400
+// fixed-when: :12: warning: `GET /day` takes `when` as date, and this redirect gives `when=tomorrow`, so it gets a 400
+// From FEEDBACK113.md §Q-1795 (found on 13c1c2d, 0.8.27). The server answers 400 to each.
+
+route GET / = <html><body>
+    <a href="/search?page=abc">next</a>
+    <a href="/search?q=kites">kites</a>
+    {false ? <p/> : redirect("/day?when=tomorrow")}
+</body></html>
+route GET /search ? { page: int } = `page ${page}`
+route GET /day ? { when: date } = `${when}`
+route GET /ok = <a href="/search?page=2">page 2</a>

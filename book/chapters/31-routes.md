@@ -201,7 +201,10 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   written there is never called: `route GET /_quillo/stats = ...` answers 404, so put
   your own under another path (`/stats`, `/admin/stats`). `quillo check` refuses one, and
   a `route HEAD` too (a HEAD is answered by the GET route), and warns of a route an
-  earlier one with no pattern always takes first *(since 0.7)*.
+  earlier one with no pattern always takes first *(since 0.7)*, or with the same query
+  pattern, or with a type that takes every piece the later one's does (`/:x(str)` before
+  `/:x(int)`, `/:x(float)` before `/:x(int)`) *(since 0.8.28: only one with no pattern and
+  the same types)*.
 - **Order:** routes are tried in the order they are declared, and the first whose method, path and patterns all match handles the request. A later route can be the fallback.
   Routes are declared at the top level of a file: `quillo check` refuses one inside a
   function or a block.

@@ -6,6 +6,12 @@
 
 - `quillo check` (and so `quillo run`) stops on code that runs for no page reading or setting a page state: the top level as the program loads, what `every`, `schedule`, `ready`, `udp.listen` and `channel.on` (`join`, `leave`) are given, and a `fn mcp` tool, there, through a function or through a component it shows. Each failed when it ran; keep what it needs in a `let` or the database, or pass it as an argument (`Q-1790`, `Q-1791`).
 
+### Added
+
+- `quillo check` reads an element's `src` (`<img>`, `<script>`, `<iframe>`, `<source>`, `<video>`, `<audio>`, `<embed>`, `<track>`, `<input>`) and a form's `action` as it reads a link: one to an address no route answers is a warning, with the nearest route (``no route answers `/sav`, so this form ends at a 404 (did you mean `/save`?)``), and a form whose method no route of that address takes too (``only `POST /save` answers `/save`, and this form sends GET, so it gets a 405``). A text joined of written parts (`"/ab" + "out"`) is read whole (`FEEDBACK113`, `Q-1794`).
+- `quillo check` warns of a link, `src`, `navigate` or redirect written out whole whose query its route refuses with a 400, as the server does: a value missing with no default, or one the type does not take (for `route GET /search ? { page: int }`, `` `GET /search` takes `page` as int, and this link gives `page=abc`, so it gets a 400 ``) (`Q-1795`).
+- `quillo check` warns of a route never reached because an earlier one has the same query pattern, or a type that takes every piece it does (`/:x(str)` or `/:x(float)` before `/:x(int)`); it said so only where the earlier one had no pattern and the same type. Each route is held only against the earlier ones that can take its first piece, so checking 2,000 routes takes a third fewer instructions (`Q-1796`).
+
 ### Fixed
 
 - `quillo check` said nothing of a page state read where no page is made, other than in a `server fn`: `let n = len(cart)` at the top passed the check and stopped `quillo run` at its start; a tick, a job, a `ready` check, a UDP or channel handler (and a channel's `join` and `leave`) failed each time it ran (a `ready` check that failed made `/_quillo/ready` answer 503 with no line in the log); a `fn mcp` tool failed with `internal error` when an AI client called it. Each is now an error of the check's, at the line, with the function or component it goes through (`` `cart` is the page's state, and `every`'s function runs for no page (it reads it through `Badge`): keep what it needs in a `let` or the database ``) (`FEEDBACK113`, `Q-1790`, `Q-1791`).
