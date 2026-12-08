@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.8.27 (2026-12-08)
 
-Quillo on Windows (`FEEDBACK112`, `Q-1770`–`Q-1771`), from a viewer's report that the first lesson's app was very slow there.
+Quillo on Windows (`FEEDBACK112`, `Q-1770`–`Q-1771`), from a viewer's report that the first lesson's app was very slow there: a kept-alive connection's next request is read on Windows, and a server on 127.0.0.1 answers `localhost` over IPv6 at once.
+
+### Upgrading
+
+- A server on 127.0.0.1 (the default) also listens on `[::1]` at its port. Where another program has `[::1]` at that port, it keeps it and the server serves on 127.0.0.1 alone; a program that listened on `[::1]` beside Quillo at the same port should take another. `--trust-proxy 127.0.0.1` trusts that proxy over `[::1]` too. `--port 0` takes a port free on both (`Q-1771`).
 
 ### Fixed
 

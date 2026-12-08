@@ -32,7 +32,7 @@ options](#running-quillo) lists every one, `--watch` and `--split` included.
 | `--listen unix:PATH` | a Unix socket instead of a TCP port, for a web server on the same machine: mode 0600 (`--socket-mode 660` for the web server's group), removed when the server stops, at most 100 bytes. Give `--trust-proxy 127.0.0.1` with it |
 | `--no-build` | never build a `.qwer` file on the server: load only what `quillo build` made |
 | `--policy FILE` | narrow what the program may do (see [the policy](#the-policy)) |
-| `--host H` | the address to listen on. The default, `127.0.0.1`, takes connections from this machine only, which is right behind a proxy on the same machine; `localhost` is 127.0.0.1 too. `0.0.0.0` in a container |
+| `--host H` | the address to listen on. The default, `127.0.0.1`, takes connections from this machine only, which is right behind a proxy on the same machine; `localhost` is 127.0.0.1 too. On 127.0.0.1 the server takes `[::1]` at the same port as well, still this machine only, so a proxy or browser that dials `localhost` over IPv6 is answered at once *(since 0.8.27)*. `0.0.0.0` in a container |
 | `--instances N` | the program N times over, a core each (see [several cores](#several-cores-several-servers)) |
 | `--log json` | a JSON line per request, for log collectors |
 | `--reload` | reload when the program's files change, without dropping requests (see [new versions](#new-versions)); with `--instances`, each instance loads the change, and `--split` passes it to its services |
@@ -202,7 +202,9 @@ server {
 - **The visitor's address.** Behind a proxy, `request.ip` is the proxy's, and every
   visitor counts as one: only 256 pages then get live updates. `--trust-proxy 127.0.0.1`
   names the proxy, and `request.ip` and each client's limits are the visitor's, from the
-  `X-Forwarded-For` it adds. It is read from no other address, as a client can write it.
+  `X-Forwarded-For` it adds. It is read from no other address, as a client can write it;
+  a proxy named as `127.0.0.1` is trusted over `[::1]` too, where one that dials `localhost`
+  arrives *(since 0.8.27)*.
 - **Who the proxy says the visitor is.** A proxy that checks a client certificate, or signs
   people in with Kerberos, says who in a header: `--client-cert-header NAME` and
   `--user-header NAME` read it as `request.client_cert` and `request.remote_user`, only on
