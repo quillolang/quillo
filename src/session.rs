@@ -740,6 +740,12 @@ fn cookie(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     })
 }
 
+/// What `set_session` says of a map nested deeper than a request could read back.
+#[cold]
+fn too_deep() -> String {
+    format!("`set_session`'s map nests more than {} deep as it is stored, which no request could read back: keep it flatter, or the rest in the database", crate::value::JSON_NESTING)
+}
+
 /// `set_session(map, { max_age })`: replaces the session.
 fn set_session(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let data = match args.first() {
@@ -762,6 +768,11 @@ fn set_session(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             _ => return fail(line, format!("`set_session`'s max_age is seconds or a duration like \"30d\", got {}", v.repr())),
         },
     };
+    // Told before its tree is made: one nested 20,000 deep stopped the server as it was built
+    // and counted (FEEDBACK114.md, Q-1818; branch feedback114-q1818).
+    if data.nests_past(crate::value::JSON_NESTING) {
+        return fail(line, too_deep());
+    }
     let mut stored = serde_json::json!({ "e": now() + age, "d": crate::interp::island_json(&data) });
     // The program said how long it lasts: an MCP token made from it lasts as long (FEEDBACK56.md,
     // Q-859, found in review; branch feedback56).
@@ -771,7 +782,7 @@ fn set_session(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // Read back as JSON at most `JSON_NESTING` deep: one deeper was stored, and the next request
     // had no session (FEEDBACK55.md, Q-875's second review; branch feedback55).
     if crate::value::json_value_depth(&stored) > crate::value::JSON_NESTING {
-        return fail(line, format!("`set_session`'s map nests more than {} deep as it is stored, which no request could read back: keep it flatter, or the rest in the database", crate::value::JSON_NESTING));
+        return fail(line, too_deep());
     }
     let ctx = context(it);
     let seal = |stored: &serde_json::Value| {

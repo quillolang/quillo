@@ -270,15 +270,28 @@ impl Answer {
         Answer { h: hash(&text), value: Arc::new(value), text, err, gz: Mutex::new(None) }
     }
 
+    /// Whether `v` nests deeper than a `live` answer may (`value::DEEPEST`): its tree is kept
+    /// for patches, and serde's drops with no look at the stack, so one of 200,000 maps in a row
+    /// stopped the server. Asked before `of` (FEEDBACK114.md, Q-1818; branch feedback114-q1818).
+    pub fn too_deep(v: &crate::value::Value) -> bool {
+        v.nests_past(crate::value::DEEPEST)
+    }
+
+    /// What a `live` answer nested too deep is told.
+    #[cold]
+    pub fn too_deep_said() -> String {
+        format!("a `live` answer nests more than {} deep", crate::value::DEEPEST)
+    }
+
     /// `Answer::new(island_json(v), err)`, its text held to `--max-memory` where the limit is
     /// set: written first, with no tree made, and `None` past the limit; the tree, kept for
     /// patches, made only then (FEEDBACK71.md, Q-977, found in review: a live answer of 200 MB
     /// went out under an 8 MB limit; branch security).
     pub fn of(v: &crate::value::Value, err: bool) -> Option<Self> {
-        if !crate::httpd::MEMORY_LIMITED.load(std::sync::atomic::Ordering::Relaxed) {
-            return Some(Answer::new(crate::interp::island_json(v), err));
-        }
-        let text: Arc<str> = v.island_text_held()?.into();
+        debug_assert!(!Answer::too_deep(v));
+        // With no limit set, the same text by the writer that looks at the stack, not by serde's
+        // from the tree (FEEDBACK114.md, Q-1818; branch feedback114-q1818).
+        let text: Arc<str> = if crate::httpd::MEMORY_LIMITED.load(std::sync::atomic::Ordering::Relaxed) { v.island_text_held()? } else { v.island_text() }.into();
         Some(Answer { h: hash(&text), value: Arc::new(crate::interp::island_json(v)), text, err, gz: Mutex::new(None) })
     }
 }

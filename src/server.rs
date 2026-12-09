@@ -1529,7 +1529,8 @@ impl Interp {
                     m.insert(name.as_str().into(), v);
                 }
                 // As a component's `data-s` is: JSON, read by the runtime's `islandJSON`.
-                let json = crate::interp::island_json(&crate::server::for_visitor(Value::map(m))).to_string();
+                // (No tree of serde's: FEEDBACK114.md, Q-1818; branch feedback114-q1818.)
+                let json = crate::server::for_visitor(Value::map(m)).island_text();
                 let text = serde_json::Value::String(json).to_string();
                 // No `<` and no `&` in it, as in the i18n script and a component's JSON: read as
                 // an SVG script (a page whose raw markup left an <svg> open), `<img` would be an
@@ -3094,6 +3095,12 @@ impl Interp {
                 let answer = Arc::new(match res {
                     Ok(v) | Err(Ctrl::Return(v)) => match for_visitor(v) {
                         Value::Response(r) => return rpc_response(&self.base_dir, &self.base, name, &r),
+                        // (FEEDBACK114.md, Q-1818; branch feedback114-q1818.)
+                        v if crate::livecache::Answer::too_deep(&v) => {
+                            let e = crate::error::QuilloError::new(crate::livecache::Answer::too_deep_said(), c.def.line);
+                            server_fn_failed(&format!("server fn `{}`", name), &e);
+                            return rpc_failed(name, &e);
+                        }
                         // Held to `--max-memory` where it is set (FEEDBACK71.md, Q-977; branch security).
                         Value::Err(e, _, _) => match crate::livecache::Answer::of(&e, true) {
                             Some(a) => a,
@@ -4448,13 +4455,16 @@ fn json_response(status: u16, j: serde_json::Value) -> HttpResponse {
 /// its body held to `--max-memory`, with no tree made first: past it, a 500 that says so, as a
 /// route's answer is ended (FEEDBACK71.md, Q-977, found in review: the tree of a list of 200
 /// long texts took 408 MB first; branch security).
-fn answer_held(key: &str, v: &Value) -> HttpResponse {
-    if !crate::httpd::MEMORY_LIMITED.load(std::sync::atomic::Ordering::Relaxed) {
-        let mut r = json_response(200, serde_json::json!({ key: crate::interp::island_json(v) }));
-        r.headers.push((MARKED.into(), "1".into()));
-        return r;
-    }
+pub(crate) fn answer_held(key: &str, v: &Value) -> HttpResponse {
     let mut body = format!("{{\"{}\":", key).into_bytes();
+    // With no limit set, the same text by the same writer, not through a tree of serde's: that
+    // tree was walked, written and dropped with no look at the stack, and an answer nested
+    // 15,000 maps deep stopped the server (FEEDBACK114.md, Q-1818; branch feedback114-q1818).
+    if !crate::httpd::MEMORY_LIMITED.load(std::sync::atomic::Ordering::Relaxed) {
+        v.island_into(&mut body);
+        body.push(b'}');
+        return HttpResponse { status: 200, headers: vec![("content-type".into(), "application/json".into()), (MARKED.into(), "1".into())], body };
+    }
     if v.island_into_held(&mut body) && crate::value::bytes_room(&mut body, 1) {
         body.push(b'}');
         return HttpResponse { status: 200, headers: vec![("content-type".into(), "application/json".into()), (MARKED.into(), "1".into())], body };

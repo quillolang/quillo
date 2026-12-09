@@ -2536,6 +2536,17 @@ pub fn script_json(j: &serde_json::Value) -> String {
 /// browser, and on the server it was sent (FEEDBACK55.md, Q-875's review; branch
 /// feedback55).
 pub fn island_json(v: &Value) -> serde_json::Value {
+    island_json_at(v, 0)
+}
+
+/// `island_json`, `depth` levels down, each level through `value::deeper`: built with no look at
+/// the stack, a `live` answer nested 20,000 maps deep stopped the server (FEEDBACK114.md, Q-1818;
+/// branch feedback114-q1818). A scalar is made where it is, with no call.
+fn island_json_at(v: &Value, depth: usize) -> serde_json::Value {
+    let island_json = |x: &Value| match x {
+        Value::Err(..) | Value::List(_) | Value::Map(_) => crate::value::deeper(depth + 1, || island_json_at(x, depth + 1)),
+        _ => island_json_at(x, depth + 1),
+    };
     match v {
         Value::Err(e, _, _) => serde_json::json!({ "$quillo_err": island_json(e) }),
         Value::Dec(d) => serde_json::json!({ "$dec": d.to_string() }),
@@ -3334,7 +3345,10 @@ fn pattern_failed(word: &str, pat: &Pattern, v: &Value, item: Option<usize>) -> 
 }
 
 pub(crate) fn short(v: &Value) -> String {
-    let r = v.repr();
+    // 41 characters are 164 bytes at most: enough to tell whether there are more than the 40
+    // shown, with the rest of the value not written (FEEDBACK114.md, Q-1819; branch
+    // feedback114-q1818).
+    let r = v.repr_start(164);
     if r.chars().count() > 40 {
         format!("{}…", r.chars().take(40).collect::<String>())
     } else {

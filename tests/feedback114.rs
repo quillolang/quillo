@@ -4,7 +4,9 @@
 //! calls the program's own `sql_name` (one defined at the top, a parameter, a `let`) was taken for
 //! one that makes names, so SQL built from a value through it was not warned of. Q-1814: a list
 //! given to a placeholder alone in `in (...)` is its items, on SQLite, PostgreSQL and MySQL alike.
-//! Branch feedback114. Q-1810: the answer of a `server fn` or a tool, and a component's prop, declared
+//! Branch feedback114. Q-1818: a value nested very deep, answered by a `server fn`, given to
+//! `set_session` or answered `live`, stopped the server; Q-1819: a message that shows a value's
+//! start wrote the whole value first (branch feedback114-q1818). Q-1810: the answer of a `server fn` or a tool, and a component's prop, declared
 //! a record are that record, its fields and no other (branch feedback114-q1810).
 
 mod support;
@@ -803,5 +805,264 @@ route POST /login = set_session({ user: "ana" })
         let src = "type Public = { id: int, name: str }\nserver fn me() -> Public = { id: 1, name: \"a\", email: \"e\" }\nlet e = me().email\nprint(e)\n";
         let got = said("q1810-read", src);
         assert!(got.iter().any(|m| m.starts_with("3:") && m.contains("no field `email`")), "{:?}", got);
+    }
+}
+
+mod q1818_a_very_deep_value_at_a_door {
+    use super::*;
+
+    const PROGRAM: &str = r#"fn grown(n: int) {
+    let t = { v: 0, kids: [] }
+    for i in range(n) {
+        t = { v: i + 1, kids: [t] }
+    }
+    return t
+}
+server fn nested(n: int) = grown(n)
+server fn failed(n: int) = err(grown(n))
+server fn kinds() = { d: dec("1.50"), big: 9007199254740993, one: { "$x": [1, 2.5, null, true] }, text: "a\"b<é>", none: [], empty: {} }
+server fn once(n: int) with db = idempotent(() => grown(n))
+server fn once_failed(n: int) with db = idempotent(() => err(grown(n)))
+server fn once_alone(n: int) with db = idempotent({ transaction: false }, () => err(grown(n)))
+server fn once_mine(n: int) with db = idempotent({ user: "u7" }, () => grown(n))
+fn marks(n: int) {
+    let t = { "$a": 1 }
+    for i in range(n) {
+        t = { "$a": t }
+    }
+    return t
+}
+route POST /marks ? { n: int } {
+    set_session({ user: "a", data: marks(n) })
+    return "set"
+}
+route POST /session ? { n: int } {
+    set_session({ user: "a", data: grown(n) })
+    return "set"
+}
+server fn load(n: int, hidden: bool) {
+    let t = { v: 0, kids: if hidden { [int("x")] } else { [] } }
+    for i in range(n) {
+        t = { v: i + 1, kids: [t] }
+    }
+    return t
+}
+component Tree(n: int, hidden: bool) {
+    state t = live(load, n, hidden)
+    <button onclick={() => { t = null }}>{type_of(t)}</button>
+}
+route GET /tree ? { n: int, hidden: bool = false } = <html><body><Tree n={n} hidden={hidden}/></body></html>
+route GET / = "ok"
+"#;
+
+    struct App {
+        s: support::Server,
+        d: PathBuf,
+    }
+
+    impl Drop for App {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.d);
+        }
+    }
+
+    fn app(name: &str, opts: &[&str]) -> App {
+        let d = support::temp_dir(&format!("f114-q1818-{}", name));
+        std::fs::write(d.join("main.qwe"), format!("db.open(\"{}\")\n{}", d.join("app.db").to_str().unwrap(), PROGRAM)).unwrap();
+        let s = support::serve_with(&d.join("main.qwe"), opts);
+        App { s, d }
+    }
+
+    impl App {
+        fn call(&self, f: &str, body: &str, live: bool) -> (u16, String) {
+            self.call_with(f, body, if live { &[("x-quillo-live", "1")] } else { &[] })
+        }
+
+        fn call_with(&self, f: &str, body: &str, more: &[(&str, &str)]) -> (u16, String) {
+            let mut headers = vec![("content-type", "application/json"), ("sec-fetch-site", "same-origin")];
+            headers.extend_from_slice(more);
+            let r = support::send(self.s.port, "POST", &format!("/_quillo/rpc/{}", f), &headers, body);
+            (r.status, r.body)
+        }
+
+        /// The server answers still.
+        fn lives(&self) -> bool {
+            support::send(self.s.port, "GET", "/", &[], "").status == 200
+        }
+    }
+
+    /// How many maps deep an answer's JSON goes, by its `"v":`.
+    fn maps(text: &str) -> usize {
+        text.matches("\"v\":").count()
+    }
+
+    /// The report's repro: 20,000 maps, each in the list of the one above, answered whole, and
+    /// the server answers the next call. One map, none (a number), and an error's payload as
+    /// deep, with `--max-memory` and without: the same text either way.
+    #[test]
+    fn a_server_fn_answers_a_value_nested_very_deep() {
+        let plain = app("door", &[]);
+        let held = app("door-held", &["--max-memory", "512MB"]);
+        for n in [0, 1, 127, 128, 129, 2000] {
+            let (a, b) = (plain.call("nested", &format!("[{}]", n), false), held.call("nested", &format!("[{}]", n), false));
+            assert_eq!(a.0, 200, "{}", n);
+            assert_eq!(maps(&a.1), n + 1, "{}", n);
+            assert_eq!(a, b, "{}", n);
+        }
+        // Past what a debug build's stack took before (3,000) and a release build's (15,000).
+        for n in [3000, 20000] {
+            let (status, text) = plain.call("nested", &format!("[{}]", n), false);
+            assert_eq!((status, maps(&text)), (200, n + 1), "{}", n);
+            assert!(text.starts_with(&format!("{{\"ok\":{{\"v\":{},\"kids\":[{{\"v\":{},", n, n - 1)) && text.ends_with("]}}"), "{}", n);
+            let (status, text) = plain.call("failed", &format!("[{}]", n), false);
+            assert_eq!((status, maps(&text)), (200, n + 1), "{}", n);
+            assert!(text.starts_with("{\"err\":{\"v\":"), "{}", &text[..40]);
+            assert!(plain.lives(), "{}", n);
+        }
+        // Every mark an answer has is written as it was: a decimal, an int past what JavaScript
+        // holds, a one-key map whose key starts with `$`, quotes and other letters in a text.
+        let want = r#"{"ok":{"d":{"$dec":"1.50"},"big":{"$int":"9007199254740993"},"one":{"$":["$x",[1,2.5,null,true]]},"text":"a\"b<é>","none":[],"empty":{}}}"#;
+        assert_eq!(plain.call("kinds", "[]", false), (200, want.to_string()));
+        assert_eq!(held.call("kinds", "[]", false), (200, want.to_string()));
+    }
+
+    /// An answer kept by `idempotent` is written by the same writer: deep, and a second call
+    /// with the key gets the first one's.
+    #[test]
+    fn an_idempotent_answer_nested_very_deep() {
+        let a = app("idem", &[]);
+        for n in [1, 3000] {
+            // Its value, an error it wrote (in a transaction, which is not kept, and outside
+            // one, which is), and one kept for a user the program names.
+            for (f, starts) in [("once", "{\"ok\":{\"v\":"), ("once_failed", "{\"err\":{\"v\":"), ("once_alone", "{\"err\":{\"v\":"), ("once_mine", "{\"ok\":{\"v\":")] {
+                let (body, key) = (format!("[{}]", n), format!("key-{}-{}", f, n));
+                let first = a.call_with(f, &body, &[("idempotency-key", &key)]);
+                assert_eq!((first.0, maps(&first.1)), (200, n + 1), "{} {}", f, n);
+                assert!(first.1.starts_with(starts), "{} {}: {}", f, n, &first.1[..40]);
+                assert_eq!(a.call_with(f, &body, &[("idempotency-key", &key)]), first, "{} {}", f, n);
+                assert!(a.lives(), "{} {}", f, n);
+            }
+        }
+    }
+
+    /// A `live` answer: 4,999 maps (9,999 levels with their lists, and the last one's empty
+    /// list the 10,000th) is answered, one more is refused with `internal error`, 200,000 too,
+    /// and the server answers on.
+    #[test]
+    fn a_live_answer_is_held_to_the_deepest_a_value_goes() {
+        let a = app("live", &[]);
+        for n in [0, 3, 2000] {
+            let (status, text) = a.call("nested", &format!("[{}]", n), true);
+            assert_eq!((status, maps(&text)), (200, n + 1), "{}", n);
+            assert!(text.contains("\"topics\":"), "{}", n);
+        }
+        for n in [5000, 5001, 200000] {
+            let (status, text) = a.call("nested", &format!("[{}]", n), true);
+            assert_eq!(status, 500, "{}: {}", n, &text[..text.len().min(200)]);
+            assert!(text.contains("internal error") && !text.contains("\"v\""), "{}: {}", n, &text[..text.len().min(200)]);
+            assert!(a.lives(), "{}", n);
+        }
+        // An error's payload as deep is refused the same.
+        assert_eq!(a.call("failed", "[6000]", true).0, 500);
+        assert!(a.lives());
+        // In a page, where a component's state starts as the answer: the same limit, with a
+        // hidden error at the bottom of the value too (such a value is kept by another path).
+        for (n, hidden, want) in [(3, false, 200), (2000, false, 200), (4999, false, 200), (5000, false, 500), (200000, false, 500), (3, true, 200), (5000, true, 500)] {
+            let r = support::send(a.s.port, "GET", &format!("/tree?n={}&hidden={}", n, hidden), &[], "");
+            assert_eq!(r.status, want, "{} {}: {}", n, hidden, &r.body[..r.body.len().min(200)]);
+            assert!(a.lives(), "{} {}", n, hidden);
+        }
+    }
+
+    /// `set_session`: the deepest map a request can read back is stored (125 maps here: with
+    /// the session's own two levels, 127), one more is refused as before with what to do, and
+    /// 20,000 and 200,000 are refused the same where they stopped the server.
+    #[test]
+    fn a_session_nested_very_deep_is_refused_as_one_too_deep() {
+        let a = app("session", &[]);
+        let get = |n: usize| support::send(a.s.port, "POST", &format!("/session?n={}", n), &[("sec-fetch-site", "same-origin")], "");
+        let mut most = 0;
+        for n in [0, 1, 60, 61, 62, 63, 64, 125, 126, 127, 128, 129] {
+            let r = get(n);
+            assert!(r.status == 200 || r.status == 500, "{}: {}", n, r.status);
+            if r.status == 200 {
+                assert_eq!(most, if n == 0 { 0 } else { most }, "a deeper one was stored after a refusal: {}", n);
+            } else if most == 0 {
+                most = n;
+            }
+        }
+        // The limit is where it was: 62 maps are 124 levels of the 128 read back, 63 are 126,
+        // and the session's own map and its `data` take the rest.
+        assert!(most == 63 || most == 64, "{}", most);
+        for n in [20000, 200000] {
+            assert_eq!(get(n).status, 500, "{}", n);
+            assert!(a.lives(), "{}", n);
+        }
+        // A one-key map whose key starts with `$` is stored as two levels: 70 of them are 71
+        // levels as the program has them and past the 128 as stored, refused by the count of
+        // what is stored, as before; a few are stored.
+        let marks = |n: usize| support::send(a.s.port, "POST", &format!("/marks?n={}", n), &[("sec-fetch-site", "same-origin")], "").status;
+        assert_eq!((marks(0), marks(5), marks(70), marks(126), marks(127), marks(128), marks(20000)), (200, 200, 500, 500, 500, 500, 500));
+        assert!(a.lives());
+    }
+}
+
+mod q1819_the_start_of_a_value_in_a_message {
+    use super::*;
+    use quillo::value::Value;
+
+    /// `repr_start`: the first bytes of `repr`, cut at a character's end, for every kind of
+    /// value: at 0, 1, the length and ±1, and in the middle of a two-, three- and four-byte
+    /// character.
+    #[test]
+    fn the_start_is_what_repr_starts_with() {
+        let mut m = quillo::value::Map::new();
+        m.insert("名前".into(), Value::str("Zoë 🎉 \"q\"\n"));
+        m.insert("n".into(), Value::Int(-12345678901234));
+        m.insert("list".into(), Value::list(vec![Value::Nil, Value::Bool(true), Value::Float(1.5), Value::list(vec![]), Value::map(quillo::value::Map::new())]));
+        m.insert("e".into(), Value::own_err(Value::str("no")));
+        let samples = [Value::map(m.clone()), Value::list(vec![Value::map(m), Value::str("é".repeat(300))]), Value::str("🎉".repeat(50)), Value::Int(7), Value::Nil, Value::list(vec![])];
+        for v in &samples {
+            let whole = v.repr();
+            for most in (0..whole.len() + 3).chain([10_000]) {
+                let got = v.repr_start(most);
+                assert!(whole.starts_with(&got), "{} at {}: {}", whole, most, got);
+                // Cut at `most` or at the character's end after it; a number's digits and a
+                // closing mark already begun are written whole.
+                assert!(got.len() >= most.min(whole.len()) || whole.len() <= got.len() + 24, "{} at {}: {}", whole, most, got);
+                assert!(got.len() <= most + 24, "{} at {}: {}", whole, most, got.len());
+            }
+            assert_eq!(v.repr_start(whole.len() + 1), whole);
+        }
+    }
+
+    /// A wrong return's message shows the same 40 characters as before, for a value shorter,
+    /// just as long, one longer, and very long, with characters of several bytes.
+    #[test]
+    fn a_message_shows_the_same_40_characters() {
+        let d = support::temp_dir("f114-q1819");
+        let mut it = quillo::Interp::new(&d);
+        it.load_source("type Node = { v: int }\nfn given(x) -> Node = x\nfn long(n: int) = range(n) | map((i) => `item ${i} of a long list`)\n", "app.qwe").unwrap_or_else(|e| panic!("{}", e));
+        let mut eval = |e: &str| {
+            it.load_source(&format!("fn __t() {{\n{}\n}}\n", e), "case.qwe").unwrap_or_else(|x| panic!("{}\n{}", x, e));
+            match it.call(&quillo::value::lookup(&it.globals, "__t").unwrap(), vec![], 0) {
+                Ok(v) => v.repr(),
+                Err(quillo::interp::Ctrl::Error(e)) => e.msg,
+                Err(_) => "returned".into(),
+            }
+        };
+        for (given, shown) in [
+            ("\"x\"", "str \"x\""),
+            // 40 characters with its quotes, then 41.
+            ("\"12345678901234567890123456789012345678\"", "str \"12345678901234567890123456789012345678\""),
+            ("\"123456789012345678901234567890123456789\"", "str \"123456789012345678901234567890123456789…"),
+            ("\"ééééééééééééééééééééééééééééééééééééééé🎉\"", "str \"ééééééééééééééééééééééééééééééééééééééé…"),
+            ("long(3)", "list [\"item 0 of a long list\", \"item 1 of a l…"),
+            ("long(200000)", "list [\"item 0 of a long list\", \"item 1 of a l…"),
+            ("[]", "list []"),
+        ] {
+            assert_eq!(eval(&format!("return given({})", given)), format!("`given` must return Node, but returned {}", shown), "{}", given);
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

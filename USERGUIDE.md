@@ -3353,6 +3353,9 @@ grows on each. A note added from anywhere else (another tab, another visitor, a
   and in a component only as a `state` initializer: `state notes = live(load_notes)`.
   The checker refuses other forms. In a route or a view it calls the function once and
   follows nothing: live data is a component's.
+- A `live` answer nests 10,000 levels at most (lists, maps and errors, counted together);
+  a deeper one is a runtime error *(since 0.8.28; it stopped the server)*. A plain call
+  of a `server fn` answers a value of any depth.
 - Its arguments are followed too: `live(load, id)` runs `load` again with the new `id`
   when the prop or state it came from changes, and an answer still on its way for the
   old one is dropped. They are sent as JSON, so they must be data. Until the new answer

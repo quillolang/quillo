@@ -172,12 +172,7 @@ fn shape_parts(what: &str) -> Option<(&str, &str)> {
 }
 
 fn short(v: &Value) -> String {
-    let r = v.repr();
-    if r.chars().count() > 40 {
-        format!("{}…", r.chars().take(40).collect::<String>())
-    } else {
-        r
-    }
+    crate::interp::short(v)
 }
 
 /// The program's own values (`fits`: its functions' arguments and answers; a record's

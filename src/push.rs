@@ -84,7 +84,7 @@ fn now() -> u64 {
 
 /// Who a subscription is bound to, as it is kept: the user as JSON, so 7 and "7" are two.
 fn who_of(v: &Value) -> String {
-    crate::interp::island_json(v).to_string()
+    v.island_text()
 }
 
 /// `notification.user(x)`: `x`, sealed for `ask`'s `user:` option, for this place and for the

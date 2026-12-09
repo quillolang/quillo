@@ -1608,6 +1608,16 @@ impl Value {
         out
     }
 
+    /// The start of `repr`: its first `most` bytes or a few more, and no more written, for a
+    /// message that shows where a value begins. `repr` itself wrote the whole value first, 183
+    /// MB for a list of 3,000,000 texts of which 40 characters were shown (FEEDBACK114.md,
+    /// Q-1819; branch feedback114-q1818).
+    pub fn repr_start(&self, most: usize) -> String {
+        let mut out = Brief { s: String::new(), most };
+        self.repr_at(&mut out, 0);
+        out.s
+    }
+
     /// `repr`, written into `out`. A value nests as deeply as code may
     /// (`parser::MAX_NESTING`), and `str` of it runs on the caller's stack,
     /// so each level takes little: lists, maps and errors here, the rest
@@ -1889,6 +1899,30 @@ impl Value {
         self.tree_json_into::<false, false>(&mut out, true, 0);
         // SAFETY: only JSON text, which is UTF-8, was written.
         unsafe { String::from_utf8_unchecked(out) }
+    }
+
+    /// Whether lists, maps and errors nest more than `limit` levels in it: told at the first
+    /// place that does, so the walk goes `limit` levels down at most, whatever the value's depth
+    /// (FEEDBACK114.md, Q-1818; branch feedback114-q1818).
+    pub fn nests_past(&self, limit: usize) -> bool {
+        self.nests_past_at(limit, 0)
+    }
+
+    fn nests_past_at(&self, limit: usize, depth: usize) -> bool {
+        let below = |x: &Value| matches!(x, Value::List(_) | Value::Map(_) | Value::Err(..)) && deeper(depth + 1, || x.nests_past_at(limit, depth + 1));
+        match self {
+            _ if depth >= limit => matches!(self, Value::List(_) | Value::Map(_) | Value::Err(..)),
+            Value::List(l) => l.iter().any(below),
+            Value::Map(m) => m.values().any(below),
+            Value::Err(e, _, _) => below(e),
+            _ => false,
+        }
+    }
+
+    /// `island_text`, written onto the end of `out` (FEEDBACK114.md, Q-1818; branch
+    /// feedback114-q1818).
+    pub fn island_into(&self, out: &mut Vec<u8>) {
+        self.tree_json_into::<false, false>(out, true, 0);
     }
 
     /// `island_text`, held to `--max-memory` as it is written: `None` past it.
@@ -6089,6 +6123,41 @@ impl Text for String {
     #[inline(always)]
     fn push(&mut self, c: char) {
         String::push(self, c);
+    }
+}
+
+/// A text that takes what it is given until it holds `most` bytes, then nothing: a text given
+/// across that point is cut there, at a character's end (`Value::repr_start`).
+struct Brief {
+    s: String,
+    most: usize,
+}
+
+impl Text for Brief {
+    #[inline(always)]
+    fn room(&mut self, _: usize) -> bool {
+        self.s.len() < self.most
+    }
+    #[inline(always)]
+    fn is_over(&self) -> bool {
+        self.len() >= self.most
+    }
+    #[inline(always)]
+    fn text(&mut self) -> &mut String {
+        &mut self.s
+    }
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.s.len()
+    }
+    fn push_str(&mut self, t: &str) {
+        if self.len() < self.most {
+            let mut end = t.len().min(self.most - self.s.len());
+            while !t.is_char_boundary(end) {
+                end += 1;
+            }
+            self.s.push_str(&t[..end]);
+        }
     }
 }
 

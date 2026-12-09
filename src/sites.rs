@@ -187,7 +187,8 @@ pub fn call(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         return Ok(Value::err(Value::str(format!("site {}: not called: {}", name, why.display()))));
     }
     let url = site.get("$url").map(|v| v.display()).unwrap_or_default();
-    let body = serde_json::Value::Array(args.map(|a| crate::interp::island_json(&a)).collect()).to_string();
+    // (No tree of serde's: FEEDBACK114.md, Q-1818; branch feedback114-q1818.)
+    let body = Value::list(args.collect()).island_text();
     let keeps = keeps_cookies();
     let cookies = if keeps { jar(it, &name) } else { Vec::new() };
     let target = format!("{}/_quillo/rpc/{}", url, f);

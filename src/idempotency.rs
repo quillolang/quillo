@@ -230,11 +230,11 @@ fn idempotent(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let base = it.base.clone();
     let row_of = |owner: &str| sha256_hex(&[tenant.as_deref().unwrap_or("").as_bytes(), base.as_bytes(), owner.as_bytes(), key.as_bytes(), form_print.as_bytes()]);
     let bare = row_of("null");
-    let id = named.map_or_else(|| bare.clone(), |u| row_of(&crate::interp::island_json(u).to_string()));
+    let id = named.map_or_else(|| bare.clone(), |u| row_of(&u.island_text()));
     // Rows of before the key's row was the key's: they went by `session().user`. A retry that
     // spans the upgrade finds its first try there.
     let old_user = crate::session::old_user(it);
-    let old = old_user.as_ref().filter(|_| named.is_none()).map(|u| row_of(&crate::interp::island_json(u).to_string()));
+    let old = old_user.as_ref().filter(|_| named.is_none()).map(|u| row_of(&u.island_text()));
     let mut owners = says(named, &header, crate::session::arrived_owner(it));
     if owners.is_empty() {
         owners.push(NOBODY.to_string());
@@ -394,7 +394,7 @@ fn says(named: Option<&Value>, header: &dyn Fn(&str) -> Option<String>, session:
     let mark = |level: &str, kind: &str, value: &str| format!("{}{}", level, sha256_hex(&[kind.as_bytes(), value.as_bytes()]));
     let mut out = Vec::new();
     if let Some(u) = named {
-        out.push(mark(LEVELS[0], "user", &crate::interp::island_json(u).to_string()));
+        out.push(mark(LEVELS[0], "user", &u.island_text()));
     }
     if let Some(s) = session {
         out.push(mark(LEVELS[1], "session", &s));
@@ -495,8 +495,10 @@ fn render(rpc: Option<&str>, r: R) -> Result<HttpResponse, Ctrl> {
     Ok(match r {
         Ok(v) | Err(Ctrl::Return(v)) => match crate::server::for_visitor(v) {
             v @ Value::Response(_) => crate::server::finish(Ok(v)),
-            Value::Err(e, _, _) => marked(json(200, serde_json::json!({ "err": crate::interp::island_json(&e) }))),
-            v => marked(json(200, serde_json::json!({ "ok": crate::interp::island_json(&v) }))),
+            // As the server fn's own answer is written, by the writer that looks at the stack
+            // and holds to `--max-memory` (FEEDBACK114.md, Q-1818; branch feedback114-q1818).
+            Value::Err(e, _, _) => crate::server::answer_held("err", &e),
+            v => crate::server::answer_held("ok", &v),
         },
         Err(Ctrl::Reply(x)) => crate::server::finish(Err(Ctrl::Reply(x))),
         Err(Ctrl::Error(e)) => {
@@ -874,13 +876,6 @@ pub fn used_by_defs(defs: &std::collections::HashMap<String, std::sync::Arc<crat
 pub fn holds_form_key(body: &[u8]) -> bool {
     let name = FORM_FIELD.as_bytes();
     body.windows(name.len()).any(|w| w == name)
-}
-
-/// A server fn's own answer, marked as the server marks it (`server::MARKED`; FEEDBACK79.md,
-/// Q-1250, found in the review of the trusted CSS; branch feedback72-81).
-fn marked(mut r: HttpResponse) -> HttpResponse {
-    r.headers.push((crate::server::MARKED.into(), "1".into()));
-    r
 }
 
 #[cfg(test)]

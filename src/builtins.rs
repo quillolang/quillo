@@ -6651,6 +6651,8 @@ fn live(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             let nobody_elses = personal || did;
             // Held to `--max-memory` where it is set (FEEDBACK71.md, Q-977; branch security).
             let answer = match r.as_ref().ok().filter(|v| !matches!(v, Value::Err(..) | Value::Response(_)) && crate::server::hidden(v).is_none()) {
+                // (FEEDBACK114.md, Q-1818; branch feedback114-q1818.)
+                Some(v) if crate::livecache::Answer::too_deep(v) => return fail(line, crate::livecache::Answer::too_deep_said()),
                 Some(v) => Some(Arc::new(crate::value::js_numbers(false, || crate::livecache::Answer::of(v, false)).ok_or_else(|| crate::httpd::OverMemory.at(line))?)),
                 None => None,
             };
@@ -6681,6 +6683,7 @@ fn live(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         if !matches!(v, Value::Err(..)) {
             let a = match kept {
                 Some(a) => a,
+                None if crate::livecache::Answer::too_deep(v) => return fail(line, crate::livecache::Answer::too_deep_said()),
                 None => Arc::new(crate::value::js_numbers(false, || crate::livecache::Answer::of(v, false)).ok_or_else(|| crate::httpd::OverMemory.at(line))?),
             };
             // A viewer's value is theirs (FEEDBACK55.md, Q-884; branch feedback55); with no

@@ -3136,7 +3136,7 @@ pub(crate) fn end_tokens(it: &mut Interp, sessions: &[(String, Option<Value>)]) 
     }
     let place = crate::session::place(it);
     for (owner, user) in sessions {
-        let user = user.as_ref().map(|u| crate::interp::island_json(u).to_string());
+        let user = user.as_ref().map(|u| u.island_text());
         take_away(it, &Whose::Made { owner: owner.clone(), user }, &place, None)?;
     }
     Ok(())
@@ -3220,7 +3220,7 @@ pub(crate) fn record_ended_sessions(it: &mut Interp, sessions: &[(String, Option
         .iter()
         .filter(|(o, _)| o.starts_with("id "))
         .map(|(o, u)| {
-            let user_json = u.as_ref().map(|v| crate::interp::island_json(v).to_string());
+            let user_json = u.as_ref().map(|v| v.island_text());
             ended_key(o, user_json.as_deref())
         })
         .collect();
@@ -3333,7 +3333,7 @@ fn options_of<'a>(v: Option<&'a Value>, f: &str, takes: &[&str], line: u32) -> R
 /// The session's user, as a token's `who` holds one: None when it has none.
 fn user_of(session: &Value) -> Option<String> {
     match session {
-        Value::Map(m) => m.get("user").filter(|u| !matches!(u, Value::Nil)).map(|u| crate::interp::island_json(u).to_string()),
+        Value::Map(m) => m.get("user").filter(|u| !matches!(u, Value::Nil)).map(|u| u.island_text()),
         _ => None,
     }
 }
@@ -3342,7 +3342,7 @@ fn user_of(session: &Value) -> Option<String> {
 /// owner or its user); None when there is neither.
 fn whose(it: &mut Interp, o: Option<&crate::value::Map>) -> Option<Whose> {
     if let Some(u) = o.and_then(|m| m.get("user")).filter(|u| !matches!(u, Value::Nil)) {
-        return Some(Whose::User(crate::interp::island_json(u).to_string()));
+        return Some(Whose::User(u.island_text()));
     }
     let owner = crate::session::current_owner(it);
     let user = user_of(&crate::session::current(it));
@@ -3410,8 +3410,8 @@ fn mcp_token(it: &mut Interp, args: Vec<Value>, line: u32) -> Result<Value, Ctrl
         id: crate::service::new_id(16),
         owner,
         place: crate::session::place(it),
-        who: crate::interp::island_json(&user).to_string(),
-        session: crate::interp::island_json(&session).to_string(),
+        who: user.island_text(),
+        session: session.island_text(),
         made,
         expires: made.saturating_add(age_ms),
         seal: String::new(),
