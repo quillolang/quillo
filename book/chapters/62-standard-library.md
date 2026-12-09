@@ -1718,9 +1718,9 @@ notes.update(7, { done: true })                // the row after the change, or n
 notes.delete(7)                                // true when a row went
 ```
 
-- The declaration is one line at the top of a file: the table's name in the database, a
-  colon, the record its rows are. It creates nothing: the table is made by a migration, as
-  before. `table` is still a name anywhere else (`let table = 1`).
+- The declaration is at the top of a file: the table's name in the database, a colon, the
+  record its rows are. It creates nothing: the table is made by a migration, as before.
+  `table` is still a name anywhere else (`let table = 1`).
 - As the program starts, once its top level has run (`db.open`, `db.migrate()`), each
   declared table is held to the database's own list of tables and columns. A table that is
   not there, or a field the table has no column for, stops the start and says what the
@@ -1731,7 +1731,7 @@ notes.delete(7)                                // true when a row went
   tenant, shards); the first call says it then.
 - A filter is a map from column to value, and its parts are joined by `and`. `where`
   takes a second map: `order` (a column, `"-created"` for the newest first, or a list of
-  them), `limit`, and `offset` with a `limit`.
+  them), `limit`, `offset` with a `limit`, and `with` (related rows, below).
 - A row is the record: the statement asks for the record's fields and no other, so a
   column the type does not name (`password_hash`) is never read, and a `dec` kept as text
   comes back a `dec`. A field that may be null is left out when the column is null, and
@@ -1754,6 +1754,51 @@ notes.delete(7)                                // true when a row went
 - The cost, measured on SQLite: a call takes about 13% more instructions than the same
   statement written out with `db.one` or `db.query`. The SQL of each shape of call is made
   once and kept.
+
+**Related rows.** A table's block says what its rows belong to, and `where`'s `with` brings
+the related rows in one more statement for each relation, where a query in a loop makes one
+for every row:
+
+```quillo
+type Author = { id: int, name: str }
+type Book = { id: int, author_id: int, edited_by: int?, title: str }
+
+table authors: Author
+table books: Book {
+    author: authors                 // books.author_id holds an author's id
+    editor: authors by edited_by    // another column to the same table
+}
+
+books.where({}, { with: "author" })             // each book, and its author under `author` (or null)
+books.where({}, { with: ["author", "editor"] })
+authors.where({}, { with: "books.author" })     // each author, and the books they wrote under `books`
+```
+
+- A line of the block is a relation: its name, the table those rows are in, and after
+  `by` the column of this table that holds that table's `id`. With no `by` the column is
+  the name and `_id` (`author` is `author_id`). The other table may be declared further
+  down, and a table may belong to itself (`table cats: Cat { parent: cats }`). The names
+  `read` and `write` are kept for a later release.
+- `with` on the table that has the relation gives each row the one row it belongs to under
+  the relation's name, or null where the column is null or no such row is there. On the
+  other table it gives each row the list of the rows that belong to it, under that table's
+  name, in the order of their ids; an empty list where there are none. Where a table
+  belongs to another by several relations, say which: `"books.author"` or
+  `"books.editor"`. The rows go under `books` either way, so one call brings one of them.
+- A row with related rows is a map with one key more than the record: it is no longer the
+  record. The related rows are their own table's records. A door declared `-> list<Book>`
+  sends the record's fields and drops the related rows; declare the wider type to send
+  them (`type BookPage = { id: int, title: str, author: Author? }`).
+- It is two statements for one relation, however many rows: the rows, then the related
+  rows by a list of ids (`in (?)`). More than 10,000 ids are asked in parts. Measured on
+  SQLite, 200 authors with their 1,000 books: 6.9 million instructions a page with `with`,
+  21.9 million with one `books.where` for each author.
+- `quillo check` knows the relations: a relation to what is no table, by a column the
+  record has not, or with a field's name is an error where it is declared; `with: "writer"`
+  on a table with no such relation is an error at the call; and `b.author?.name` is typed,
+  so `b.author?.nmae` is an error too. A name that is no relation is refused before any
+  statement runs, so a `with` built from a request can name relations and nothing else.
+- `with` is `where`'s; it brings one level (a book's author, not the author's other books).
 
 ## Several databases {#standard-library-several-databases}
 

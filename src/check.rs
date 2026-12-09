@@ -2354,7 +2354,7 @@ const BUILTINS: &[(&str, &str, &str)] = &[
     ("files", "str, str | null=, map | null=", "response"),
     ("redirect", "str, int=", "response"),
     ("__site", "str, any", "any"),
-    ("__table", "str, str", "any"),
+    ("__table", "str, str, map=", "any"),
     ("__built", "str, fn", "response"),
     ("classes", "", "list"),
     ("accept_calls", "map", "null"),
@@ -4295,6 +4295,11 @@ struct Checker {
     /// The tables `table notes: Note` declares, each with its record's name (FEEDBACK114.md, the
     /// `table` layer; branch feedback114-table).
     tables: HashMap<String, String>,
+    /// Each table's relations, from its block: the name, the table its rows belong to, and the
+    /// column that says which (FEEDBACK114.md, question 7, form B; branch feedback114-table).
+    relations: HashMap<String, Vec<(String, String, String)>>,
+    /// Where each table with a block is declared, for what is said of the block.
+    table_at: Vec<(String, u32)>,
     /// Files' text to use instead of what is on disk.
     overrides: HashMap<PathBuf, String>,
     globals: HashMap<String, Var>,
@@ -4652,6 +4657,8 @@ impl Checker {
             written_gave_up: false,
             sites: HashSet::new(),
             tables: HashMap::new(),
+            relations: HashMap::new(),
+            table_at: Vec::new(),
             overrides: HashMap::new(),
             globals,
             scopes: Vec::new(),
@@ -5953,6 +5960,12 @@ impl Checker {
                     self.stmt(other, false);
                 }
             }
+        }
+        // Each table's block, now that every table is known: a relation may be to a table declared
+        // further down (FEEDBACK114.md, question 7; branch feedback114-table).
+        for (n, line) in std::mem::take(&mut self.table_at) {
+            self.line = line;
+            self.table_block_checked(&n);
         }
         // Function, component and route bodies run later, when everything
         // top-level exists.
@@ -11378,11 +11391,41 @@ impl Checker {
 
     /// `table notes: Note`, which the parser writes `let notes = __table("notes", "Note")`.
     fn table_declared(&mut self, n: &str, e: &Expr) {
-        if let Expr::Call(f, args, _) = e {
-            if let (Expr::Ident(s, _), [Expr::Lit(Lit::Str(_)), Expr::Lit(Lit::Str(ty))]) = (&**f, args.as_slice()) {
+        if let Expr::Call(f, args, line) = e {
+            if let (Expr::Ident(s, _), [Expr::Lit(Lit::Str(_)), Expr::Lit(Lit::Str(ty)), block @ ..]) = (&**f, args.as_slice()) {
                 if s == "__table" {
                     self.tables.insert(n.to_string(), ty.to_string());
+                    let text = |m: &[(String, Expr)], k: &str| m.iter().find(|(x, _)| x == k).and_then(|(_, v)| if let Expr::Lit(Lit::Str(t)) = v { Some(t.to_string()) } else { None });
+                    let rels: Vec<(String, String, String)> = match block {
+                        [Expr::Map(b)] => b.iter().filter_map(|(name, r)| if let Expr::Map(r) = r { Some((name.clone(), text(r, "table")?, text(r, "by")?)) } else { None }).collect(),
+                        _ => Vec::new(),
+                    };
+                    if !rels.is_empty() && !self.table_at.iter().any(|(t, _)| t == n) {
+                        self.table_at.push((n.to_string(), *line));
+                    }
+                    self.relations.insert(n.to_string(), rels);
                 }
+            }
+        }
+    }
+
+    /// A table's block, checked where it is declared, every table of the program known: each
+    /// relation is to a declared table whose record has an `id`, by a field of this table's
+    /// record, under a name that is not one of its fields.
+    fn table_block_checked(&mut self, n: &str) {
+        let (Some(ty), Some(rels)) = (self.tables.get(n).cloned(), self.relations.get(n).cloned()) else { return };
+        let fields_of = |ty: &str| record(ty).filter(|td| td.is_record()).map(|td| td.ty.fields.as_deref().unwrap_or(&[]).iter().map(|(k, _)| k.clone()).collect::<Vec<String>>());
+        let Some(names) = fields_of(&ty) else { return };
+        for (name, to, by) in rels {
+            let there = self.tables.get(&to).and_then(|t| fields_of(t)).is_some_and(|f| f.iter().any(|k| k == "id"));
+            if !there {
+                self.error(crate::table::rel_no_table_said(n, &ty, &name, &to));
+            }
+            if !names.contains(&by) {
+                self.error(crate::table::rel_no_column_said(n, &ty, &name, &to, &by));
+            }
+            if names.contains(&name) {
+                self.error(crate::table::rel_field_said(n, &ty, &name));
             }
         }
     }
@@ -11448,6 +11491,9 @@ impl Checker {
             _ => (None, ""),
         };
         let mut wrong: Vec<String> = Vec::new();
+        // The rows `with` brings, each under its relation's name with its type.
+        let mut brought: Vec<(String, Ty)> = Vec::new();
+        let mut open = false;
         if let Some(Expr::Map(m)) = cols {
             wrong.extend(m.iter().filter(|(k, _)| !names.contains(&k.as_str())).map(|(k, _)| crate::table::no_column_said(&s, f, what, k, &ty, &names)));
         }
@@ -11457,8 +11503,34 @@ impl Checker {
                     ("order", Expr::Lit(Lit::Str(t))) => vec![&**t],
                     ("order", Expr::List(l)) => l.iter().filter_map(|x| if let Expr::Lit(Lit::Str(t)) = x { Some(&**t) } else { None }).collect(),
                     ("order" | "limit" | "offset", _) => Vec::new(),
+                    ("with", v) => {
+                        let said: Vec<&str> = match v {
+                            Expr::Lit(Lit::Str(t)) => vec![&**t],
+                            Expr::List(l) if l.iter().all(|x| matches!(x, Expr::Lit(Lit::Str(_)))) => l.iter().filter_map(|x| if let Expr::Lit(Lit::Str(t)) = x { Some(&**t) } else { None }).collect(),
+                            // Names known only as the program runs: the rows are maps.
+                            _ => {
+                                open = true;
+                                Vec::new()
+                            }
+                        };
+                        for (i, name) in said.iter().enumerate() {
+                            let key = name.split_once('.').map_or(*name, |(k, _)| k);
+                            if said[..i].contains(name) {
+                                continue;
+                            }
+                            if let Some(earlier) = said[..i].iter().find(|w| w.split_once('.').map_or(**w, |(k, _)| k) == key) {
+                                wrong.push(crate::table::same_key_said(&s, earlier, name, key));
+                                continue;
+                            }
+                            match self.table_with(&s, &ty, &names, name) {
+                                Ok(t) => brought.push((key.to_string(), t)),
+                                Err(e) => wrong.push(e),
+                            }
+                        }
+                        Vec::new()
+                    }
                     (other, _) => {
-                        wrong.push(format!("`{}.where` has no option `{}`: it takes order, limit and offset", s, other));
+                        wrong.push(format!("`{}.where` has no option `{}`: it takes order, limit, offset and with", s, other));
                         Vec::new()
                     }
                 };
@@ -11473,7 +11545,19 @@ impl Checker {
         for w in wrong {
             self.error(w);
         }
-        let named = Ty { names: vec![ty.clone()], optional: false, elem: None, fields: None };
+        let mut named = Ty { names: vec![ty.clone()], optional: false, elem: None, fields: None };
+        if open {
+            named = Ty { names: vec!["map".into()], optional: false, elem: None, fields: None };
+        } else if !brought.is_empty() {
+            // The record's fields and one more for each relation: a map of that shape.
+            let mut fs: Vec<(String, Ty)> = td.ty.fields.clone().unwrap_or_default();
+            for (name, t) in brought {
+                if !fs.iter().any(|(k, _)| *k == name) {
+                    fs.push((name, t));
+                }
+            }
+            named = Ty { names: vec!["map".into()], optional: false, elem: None, fields: Some(fs) };
+        }
         let failed = T::error(STR);
         Some(match f {
             "where" => ty_t(&Ty { names: vec!["list".into()], optional: false, elem: Some(Box::new(named)), fields: None }).union(failed),
@@ -11482,6 +11566,43 @@ impl Checker {
             "count" => T::of(INT).union(failed),
             _ => T::of(BOOL).union(failed),
         })
+    }
+
+    /// What `with: "name"` brings on the table `s`: the type of the field its rows gain, or what
+    /// is wrong with it.
+    fn table_with(&self, s: &str, ty: &str, names: &[&str], name: &str) -> Result<Ty, String> {
+        let (key, which) = match name.split_once('.') {
+            Some((child, rel)) => (child, Some(rel)),
+            None => (name, None),
+        };
+        if names.contains(&key) {
+            return Err(crate::table::hides_said(s, key, ty));
+        }
+        let row = |t: &str| Ty { names: vec![t.to_string()], optional: false, elem: None, fields: None };
+        let own = self.relations.get(s).map(|r| r.as_slice()).unwrap_or(&[]);
+        if let Some((_, to, _)) = own.iter().find(|(n, _, _)| which.is_none() && n == name) {
+            // A relation to what is no table was said where it is declared.
+            return Ok(match self.tables.get(to) {
+                Some(t) => Ty { optional: true, ..row(t) },
+                None => row("any"),
+            });
+        }
+        let cols: Vec<&str> = self.relations.get(key).map(|r| r.iter().filter(|(n, to, _)| to == s && which.is_none_or(|w| w == n)).map(|(n, _, _)| n.as_str()).collect()).unwrap_or_default();
+        match (cols.as_slice(), self.tables.get(key)) {
+            ([_], Some(t)) => {
+                if !names.contains(&"id") {
+                    return Err(crate::table::no_id_said(s, "where", ty));
+                }
+                Ok(Ty { names: vec!["list".into()], optional: false, elem: Some(Box::new(row(t))), fields: None })
+            }
+            ([], _) | (_, None) => {
+                let own: Vec<&str> = own.iter().map(|(n, _, _)| n.as_str()).collect();
+                let mut theirs: Vec<&str> = self.relations.iter().filter(|(_, r)| r.iter().any(|(_, to, _)| to == s)).map(|(t, _)| t.as_str()).collect();
+                theirs.sort_unstable();
+                Err(crate::table::no_relation_said(s, name, &own, &theirs))
+            }
+            (rels, _) => Err(crate::table::twice_said(s, key, rels)),
+        }
     }
 
     // ---- patterns ------------------------------------------------------

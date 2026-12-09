@@ -921,6 +921,62 @@ impl Parser {
 
     // ---- token helpers -------------------------------------------------
 
+    /// The block of `table books: Book { author: authors, editor: authors by edited_by }`, after
+    /// its `{`: each line names a relation, the table its rows belong to and, after `by`, the
+    /// column that holds that table's `id` (`author_id` for `author` where none is said). Written
+    /// as a map from the relation's name to `{ table, by }` (FEEDBACK114.md, question 7, form B;
+    /// branch feedback114-table).
+    fn table_block(&mut self, table: &str, ty: &str) -> PResult<Vec<(String, Expr)>> {
+        let mut out: Vec<(String, Expr)> = Vec::new();
+        loop {
+            while matches!(self.peek()?, Tok::Newline | Tok::Semi | Tok::Comma) {
+                self.next()?;
+            }
+            let line = self.line()?;
+            let shape = || format!("a line of `table {}: {}`'s block is a relation, `author: authors` or `author: authors by writer_id`", table, ty);
+            let name = match self.peek()? {
+                Tok::RBrace => {
+                    self.next()?;
+                    return Ok(out);
+                }
+                Tok::Ident(n) => n,
+                Tok::Eof => return Err(QuilloError::new(format!("`table {}: {} {{` is not closed with `}}`", table, ty), line)),
+                _ => return Err(QuilloError::new(shape(), line)),
+            };
+            self.next()?;
+            if !self.at(&Tok::Colon)? {
+                return Err(QuilloError::new(shape(), line));
+            }
+            // The two names kept for who may call the table from a component (decision 3).
+            if name == "read" || name == "write" {
+                return Err(QuilloError::new(format!("`{}:` in `table {}: {}`'s block is kept for the rule of the table's calls in a component, which is not built yet: a relation takes another name", name, table, ty), line));
+            }
+            self.next()?;
+            let target = match self.peek()? {
+                Tok::Ident(t) if self.line()? == line && !KEYWORDS.contains(&t.as_str()) => t,
+                _ => return Err(QuilloError::new(format!("`{}:` in `table {}: {}`'s block is followed by the table those rows are in: `{}: authors`", name, table, ty, name), line)),
+            };
+            self.next()?;
+            let mut by = format!("{}_id", name);
+            if matches!(self.peek()?, Tok::Ident(b) if b == "by") && self.line()? == line {
+                self.next()?;
+                by = match self.peek()? {
+                    Tok::Ident(c) if self.line()? == line => c.to_string(),
+                    _ => return Err(QuilloError::new(format!("`by` is followed by the column of `{}` that holds the `id` of a row of `{}`: `{}: {} by writer_id`", table, target, name, target), line)),
+                };
+                self.next()?;
+            }
+            if !matches!(self.peek()?, Tok::Newline | Tok::Semi | Tok::Comma | Tok::RBrace | Tok::Eof) {
+                return Err(QuilloError::new(shape(), line));
+            }
+            if out.iter().any(|(k, _)| *k == *name) {
+                return Err(QuilloError::new(format!("`table {}: {}` names `{}` twice", table, ty, name), line));
+            }
+            let rel = vec![("table".to_string(), Expr::Lit(Lit::Str(target.as_str().into()))), ("by".to_string(), Expr::Lit(Lit::Str(by.as_str().into())))];
+            out.push((name.to_string(), Expr::Map(rel)));
+        }
+    }
+
     fn peek(&mut self) -> PResult<Tok> {
         Ok(self.peek_ref()?.tok.clone())
     }
@@ -1986,14 +2042,15 @@ impl Parser {
                                 _ => return Err(QuilloError::new(format!("`table {}:` is followed by the record its rows are, a type's name: `table {}: Note`", name, name), line)),
                             };
                             self.next()?;
+                            let mut args = vec![Expr::Lit(Lit::Str(name.as_str().into())), Expr::Lit(Lit::Str(ty.as_str().into()))];
+                            // `table books: Book { author: authors }`: the block says what the
+                            // table's rows belong to (FEEDBACK114.md, question 7, form B; branch
+                            // feedback114-table).
                             if self.at(&Tok::LBrace)? && self.line()? == line {
-                                return Err(QuilloError::new(format!("`table {}: {}` takes no block: a table is declared on one line", name, ty), line));
+                                self.next()?;
+                                args.push(Expr::Map(self.table_block(&name, &ty)?));
                             }
-                            let call = Expr::Call(
-                                Box::new(Expr::Ident("__table".into(), line)),
-                                vec![Expr::Lit(Lit::Str(name.as_str().into())), Expr::Lit(Lit::Str(ty.as_str().into()))],
-                                line,
-                            );
+                            let call = Expr::Call(Box::new(Expr::Ident("__table".into(), line)), args, line);
                             return Ok(Stmt::Let(Pattern::Bind(name.as_str().into()), call, line));
                         }
                     }

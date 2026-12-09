@@ -36,6 +36,14 @@ const NAME: &str = "$table";
 const TYPE: &str = "$type";
 /// The line of the declaration, for what the start says of it (`at_start`).
 const LINE: &str = "$line";
+/// The relations of the declaration's block, each `{ table, by }` under its name: `author:
+/// authors` in `books`' block is `author` to `{ table: "authors", by: "author_id" }`
+/// (FEEDBACK114.md, question 7, form B; branch feedback114-table).
+const WITH: &str = "$with";
+
+/// The most ids one statement of `with` is given: under every database's limit on a
+/// statement's values (32,766 on SQLite), so more rows than that are asked for in parts.
+const IDS: usize = 10_000;
 
 /// What a table is called with.
 pub const CALLS: &[&str] = &["find", "where", "count", "insert", "update", "delete"];
@@ -96,12 +104,29 @@ pub fn declare(_it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if !crate::value::loading() {
         return fail(line, "a table is declared at the top of a file, `table notes: Note`, and not made as the program runs");
     }
-    let (Some(Value::Str(name)), Some(Value::Str(ty))) = (args.first(), args.get(1)) else {
+    let (Some(Value::Str(name)), Some(Value::Str(ty)), None | Some(Value::Map(_)), true) = (args.first(), args.get(1), args.get(2), args.len() <= 3) else {
         return fail(
             line,
             "`table` takes a name and the record its rows are: table notes: Note",
         );
     };
+    let block = match args.get(2) {
+        Some(Value::Map(b)) => Some(b),
+        _ => None,
+    };
+    // A relation's table and column are written into SQL text, quoted: plain names only.
+    for (rel, to) in block.iter().flat_map(|b| b.iter()) {
+        let part = |k: &str| match to {
+            Value::Map(m) => match m.get(k) {
+                Some(Value::Str(s)) if plain(s) => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if part("table").is_none() || part("by").is_none() || matches!(to, Value::Map(m) if m.len() != 2) {
+            return fail(line, format!("`table {}: {}`: the relation `{}` names a table and a column of ASCII letters, digits and `_`: `{}: authors by writer_id`", &**name, &**ty, rel.as_str(), rel.as_str()));
+        }
+    }
     if !plain(name) {
         return fail(
             line,
@@ -115,6 +140,9 @@ pub fn declare(_it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     m.insert(NAME.into(), Value::Str(name.clone()));
     m.insert(TYPE.into(), Value::Str(ty.clone()));
     m.insert(LINE.into(), Value::Int(i64::from(line)));
+    if let Some(b) = block.filter(|b| b.len() > 0) {
+        m.insert(WITH.into(), Value::Map(b.clone()));
+    }
     // The same declaration run again (a reload, a script) is the one made before.
     let mut all = DECLARED
         .lock()
@@ -122,7 +150,9 @@ pub fn declare(_it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let same = |d: &Map, k: &str| matches!((d.get(k), m.get(k)), (Some(Value::Str(a)), Some(Value::Str(b))) if a == b);
     // (Declared on another line, after an edit and a reload, it is another: the start says the
     // line it is on now.)
-    let m = match all.iter().find(|d| same(d, NAME) && same(d, TYPE) && matches!((d.get(LINE), m.get(LINE)), (Some(Value::Int(a)), Some(Value::Int(b))) if a == b)) {
+    // (And with another block, it is another.)
+    let block_of = |d: &Map| d.get(WITH).map(|w| w.display());
+    let m = match all.iter().find(|d| same(d, NAME) && same(d, TYPE) && block_of(d) == block_of(&m) && matches!((d.get(LINE), m.get(LINE)), (Some(Value::Int(a)), Some(Value::Int(b))) if a == b)) {
         Some(d) => d.clone(),
         None => {
             let m = Arc::new(m.made(MARK));
@@ -218,6 +248,8 @@ pub fn too_many_said(table: &str, call: &str, got: usize) -> String {
 
 /// A call's table, its record and the call's name, taken off the front of the arguments.
 struct Call {
+    /// The value the declaration made: its relations are read off it.
+    decl: Arc<Map>,
     table: crate::thin::ThinStr,
     td: Arc<TypeDef>,
     name: crate::thin::ThinStr,
@@ -225,21 +257,22 @@ struct Call {
 }
 
 /// A table's own name and its record's, off the value a declaration made.
-fn named(v: Option<Value>) -> Option<(crate::thin::ThinStr, crate::thin::ThinStr)> {
+fn named(v: Option<Value>) -> Option<(Arc<Map>, crate::thin::ThinStr, crate::thin::ThinStr)> {
     let t = declared(v.as_ref()?)?;
     let (Value::Str(table), Value::Str(ty)) = (t.get(NAME)?, t.get(TYPE)?) else { return None };
-    Some((table.clone(), ty.clone()))
+    let (table, ty) = (table.clone(), ty.clone());
+    Some((t, table, ty))
 }
 
 fn head(it: &Interp, args: Vec<Value>, line: u32) -> Result<Call, Ctrl> {
     let mut args = args.into_iter();
-    let (Some((table, ty)), Some(Value::Str(name))) = (named(args.next()), args.next()) else {
+    let (Some((decl, table, ty)), Some(Value::Str(name))) = (named(args.next()), args.next()) else {
         return fail(line, "a table's call is made on a value a `table` declaration made");
     };
     let Some(td) = it.types.get(&*ty).filter(|td| td.is_record()).cloned() else {
         return fail(line, no_record_said(&table, &ty));
     };
-    Ok(Call { table, td, name, rest: args.collect() })
+    Ok(Call { decl, table, td, name, rest: args.collect() })
 }
 
 fn fields(td: &TypeDef) -> &[(String, crate::ast::Ty)] {
@@ -520,6 +553,8 @@ fn find(it: &mut Interp, c: &Call, d: Dialect, id: Value, line: u32) -> R {
 
 /// `where`'s second argument: `{ order: "-created", limit: 20, offset: 40 }`.
 struct Options {
+    /// The relations to bring with the rows.
+    with: Vec<String>,
     order: Vec<String>,
     limit: Option<Value>,
     offset: Option<Value>,
@@ -527,6 +562,7 @@ struct Options {
 
 fn options(c: &Call, line: u32) -> Result<Options, Ctrl> {
     let mut o = Options {
+        with: Vec::new(),
         order: Vec::new(),
         limit: None,
         offset: None,
@@ -549,9 +585,12 @@ fn options(c: &Call, line: u32) -> Result<Options, Ctrl> {
             ("order", Value::List(l)) if l.iter().all(|x| matches!(x, Value::Str(_))) => o.order.extend(l.iter().map(|x| x.display())),
             ("limit", Value::Int(n)) if *n >= 0 => o.limit = Some(v.clone()),
             ("offset", Value::Int(n)) if *n >= 0 => o.offset = Some(v.clone()),
+            ("with", Value::Str(s)) => o.with.push(s.to_string()),
+            ("with", Value::List(l)) if l.iter().all(|x| matches!(x, Value::Str(_))) => o.with.extend(l.iter().map(|x| x.display())),
+            ("with", _) => return fail(line, format!("`{}.where`: `with` is a relation's name or a list of them, `with: \"author\"`: got {}", c.table, v.type_name())),
             ("order", _) => return fail(line, format!("`{}.where`: `order` is a column or a list of them, `\"-created\"` for the newest first: got {}", c.table, v.type_name())),
             ("limit" | "offset", _) => return fail(line, format!("`{}.where`: `{}` is a whole number, 0 or more: got {}", c.table, k.as_str(), v.display())),
-            (other, _) => return fail(line, format!("`{}.where` has no option `{}`: it takes order, limit and offset", c.table, other)),
+            (other, _) => return fail(line, format!("`{}.where` has no option `{}`: it takes order, limit, offset and with", c.table, other)),
         }
     }
     if o.offset.is_some() && o.limit.is_none() {
@@ -597,8 +636,17 @@ fn read(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         }
         _ => {
             too_many(&c, line)?;
-            let v = select(it, &c, d, line)?;
-            rows(it, &c, v, line)
+            let mut o = options(&c, line)?;
+            // What `with` names is found before the first statement: a name that is no relation
+            // costs the database nothing.
+            if o.with.is_empty() {
+                let v = select(it, &c, d, o, line)?;
+                return rows(it, &c, v, line);
+            }
+            let plans = plans(it, &c, &std::mem::take(&mut o.with), line)?;
+            let v = select(it, &c, d, o, line)?;
+            let v = rows(it, &c, v, line)?;
+            related(it, d, v, plans, line)
         }
     }
 }
@@ -610,8 +658,7 @@ fn limit_one() -> Value {
 }
 
 /// `where`'s statement, run: the rows as the database gave them.
-fn select(it: &mut Interp, c: &Call, d: Dialect, line: u32) -> R {
-    let o = options(c, line)?;
+fn select(it: &mut Interp, c: &Call, d: Dialect, o: Options, line: u32) -> R {
     let mut vals = Vec::with_capacity(6);
     vals.push(Value::Nil);
     let sql = made(
@@ -664,6 +711,248 @@ fn select(it: &mut Interp, c: &Call, d: Dialect, line: u32) -> R {
     vals.extend(o.limit);
     vals.extend(o.offset);
     crate::db::query(it, vals, line)
+}
+
+// ---- `with`: related rows, in one more statement for each relation ----
+//
+// `authors.where({}, { with: "books" })` reads the authors, then their books by a list of ids
+// (Q-1814's `in (?)`), and puts each author's under `books`: two statements where a loop made one
+// a row (Q-1815: 0.44 ms against 7.74 ms a page of 200 on PostgreSQL). The rows that come back
+// carry one key more than the record, so they are maps and no longer marked that record.
+
+/// A relation as the block holds it, `{ table, by }` (`declare` let no other in).
+fn parts(r: &Value) -> Option<(crate::thin::ThinStr, crate::thin::ThinStr)> {
+    let Value::Map(r) = r else { return None };
+    let (Some(Value::Str(t)), Some(Value::Str(by))) = (r.get("table"), r.get("by")) else { return None };
+    Some((t.clone(), by.clone()))
+}
+
+/// A relation of a table's block: the table its rows belong to, and the column that says which.
+fn relation(decl: &Map, name: &str) -> Option<(crate::thin::ThinStr, crate::thin::ThinStr)> {
+    let Some(Value::Map(w)) = decl.get(WITH) else { return None };
+    parts(w.get(name)?)
+}
+
+/// The table declared as `name` in this program, as a call of its `where`.
+fn other(it: &Interp, name: &str) -> Option<Call> {
+    let (v, _) = crate::value::lookup_global(&it.globals, name)?;
+    let (decl, table, ty) = named(Some(v))?;
+    // The name a relation says is the table's own, not a second name given to its value.
+    if &*table != name {
+        return None;
+    }
+    let td = it.types.get(&*ty).filter(|td| td.is_record()).cloned()?;
+    Some(Call { decl, table, td, name: "where".into(), rest: Vec::new() })
+}
+
+/// The relations of `child` that say a row belongs to a row of `table`, each with its column.
+fn pointing(child: &Map, table: &str) -> Vec<(String, crate::thin::ThinStr)> {
+    let Some(Value::Map(w)) = child.get(WITH) else { return Vec::new() };
+    w.iter().filter_map(|(name, r)| parts(r).filter(|(t, _)| &**t == table).map(|(_, by)| (name.as_str().to_string(), by))).collect()
+}
+
+/// What `with` may name on a table: its own relations, and the tables whose rows belong to it.
+pub fn relations_said(own: &[&str], theirs: &[&str]) -> String {
+    let all: Vec<&str> = own.iter().chain(theirs).copied().collect();
+    if all.is_empty() {
+        return "it has no relation: one is declared in a table's block, `table books: Book { author: authors }`".to_string();
+    }
+    format!("it has {}", all.join(", "))
+}
+
+pub fn no_relation_said(table: &str, name: &str, own: &[&str], theirs: &[&str]) -> String {
+    format!("`{}.where`: `with` names `{}`, which is no relation of `{}`: {}", table, name, table, relations_said(own, theirs))
+}
+
+/// What to say of a relation to what is no table with an `id`.
+pub fn rel_no_table_said(table: &str, ty: &str, name: &str, to: &str) -> String {
+    format!("`table {}: {}`: the relation `{}` is to `{}`, which is no table declared here whose record has a field `id`", table, ty, name, to)
+}
+
+/// What to say of a relation by a column the record has not.
+pub fn rel_no_column_said(table: &str, ty: &str, name: &str, to: &str, by: &str) -> String {
+    format!("`table {}: {}`: the relation `{}` is by `{}`, which is not a field of {}: say the column that holds the id of a row of `{}`, as `{}: {} by writer_id`", table, ty, name, by, ty, to, name, to)
+}
+
+/// What to say of a relation with a field's name.
+pub fn rel_field_said(table: &str, ty: &str, name: &str) -> String {
+    format!("`table {}: {}`: the relation `{}` has the name of a field of {}, where the row `with` brings would go: give it another name and say the column, as `{}_row: users by {}`", table, ty, name, ty, name, name)
+}
+
+/// What to say of `with: "books"` where `books` belongs to the table by several relations.
+pub fn twice_said(table: &str, child: &str, rels: &[&str]) -> String {
+    let each: Vec<String> = rels.iter().map(|r| format!("`with: \"{}.{}\"`", child, r)).collect();
+    format!("`{}.where`: `{}` belongs to `{}` by {} relations: say which, {}", table, child, table, rels.len(), each.join(" or "))
+}
+
+/// What to say of two names of `with` whose rows go under the same key.
+pub fn same_key_said(table: &str, a: &str, b: &str, key: &str) -> String {
+    format!("`{}.where`: `with` names `{}` and `{}`, and the rows of both would go under `{}`: bring one, and read the other with its own `where`", table, a, b, key)
+}
+
+pub fn hides_said(table: &str, name: &str, ty: &str) -> String {
+    format!("`{}.where`: `with: \"{}\"` would hide the field `{}` of {}", table, name, name, ty)
+}
+
+/// An id as a key: the kinds an `id` column has.
+#[derive(PartialEq, Eq, Hash)]
+enum Id {
+    Int(i64),
+    Text(crate::thin::ThinStr),
+}
+
+fn id_of(v: Option<&Value>) -> Option<Id> {
+    match v {
+        Some(Value::Int(n)) => Some(Id::Int(*n)),
+        Some(Value::Str(s)) => Some(Id::Text(s.clone())),
+        _ => None,
+    }
+}
+
+/// The rows of `of` whose `col` is one of the values the rows have under `from`, asked in parts
+/// of `IDS`; an error value where the database gave one.
+fn fetch(it: &mut Interp, of: &mut Call, d: Dialect, base: &[Value], from: &str, col: &str, ordered: bool, line: u32) -> Result<Result<Vec<Value>, Value>, Ctrl> {
+    let mut seen: std::collections::HashSet<Id> = std::collections::HashSet::new();
+    let mut ids: Vec<Value> = Vec::new();
+    for r in base {
+        let Value::Map(m) = r else { continue };
+        let v = m.get(from);
+        if let Some(id) = id_of(v) {
+            if seen.insert(id) {
+                ids.extend(v.cloned());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for part in ids.chunks(IDS) {
+        let mut f = Map::new();
+        f.insert(col.into(), Value::list(part.to_vec()));
+        of.rest = vec![Value::map(f)];
+        if ordered {
+            let mut o = Map::new();
+            o.insert("order".into(), Value::str("id"));
+            of.rest.push(Value::map(o));
+        }
+        let o = options(of, line)?;
+        let v = select(it, of, d, o, line)?;
+        match rows(it, of, v, line)? {
+            Value::List(l) => out.extend(l.iter().cloned()),
+            failed => return Ok(Err(failed)),
+        }
+    }
+    Ok(Ok(out))
+}
+
+/// One relation to bring: the other table as a call of its `where`, the key its rows go under,
+/// and how the rows meet.
+struct Plan {
+    of: Call,
+    key: String,
+    /// The column of this table's rows whose value is looked for.
+    from: crate::thin::ThinStr,
+    /// The column of the other table it is looked for in.
+    col: crate::thin::ThinStr,
+    /// Whether each row gets a list (the rows that belong to it) or one row or null.
+    many: bool,
+}
+
+/// What `with` names, each found among the table's relations and the tables that belong to it.
+#[inline(never)]
+fn plans(it: &Interp, c: &Call, with: &[String], line: u32) -> Result<Vec<Plan>, Ctrl> {
+    let mut out: Vec<Plan> = Vec::with_capacity(with.len());
+    for (i, name) in with.iter().enumerate() {
+        if with[..i].contains(name) {
+            continue;
+        }
+        // `books.author`: the rows of `books` that belong to this table by their `author`.
+        let (key, which) = match name.split_once('.') {
+            Some((child, rel)) => (child, Some(rel)),
+            None => (name.as_str(), None),
+        };
+        if let Some(earlier) = with[..i].iter().find(|w| w.split_once('.').map_or(w.as_str(), |(k, _)| k) == key) {
+            return fail(line, same_key_said(&c.table, earlier, name, key));
+        }
+        if has(c, key) {
+            return fail(line, hides_said(&c.table, key, &c.td.name));
+        }
+        // The table's own relation: each row's one row of the other table, or null.
+        if let Some((table, by)) = which.is_none().then(|| relation(&c.decl, name)).flatten() {
+            let Some(of) = other(it, &table).filter(|o| has(o, "id")) else {
+                return fail(line, rel_no_table_said(&c.table, &c.td.name, name, &table));
+            };
+            if !has(c, &by) {
+                return fail(line, rel_no_column_said(&c.table, &c.td.name, name, &table, &by));
+            }
+            out.push(Plan { of, key: key.to_string(), from: by, col: "id".into(), many: false });
+            continue;
+        }
+        // A table whose rows belong to this one: each row's list of them.
+        let of = other(it, key);
+        let mut cols = of.as_ref().map(|o| pointing(&o.decl, &c.table)).unwrap_or_default();
+        if let Some(rel) = which {
+            cols.retain(|(r, _)| r == rel);
+        }
+        let (Some(of), [(rel, col)]) = (of, cols.as_slice()) else {
+            if cols.len() > 1 {
+                let rels: Vec<&str> = cols.iter().map(|(r, _)| r.as_str()).collect();
+                return fail(line, twice_said(&c.table, key, &rels));
+            }
+            let (own, theirs) = relations(it, c);
+            let (own, theirs): (Vec<&str>, Vec<&str>) = (own.iter().map(|s| s.as_str()).collect(), theirs.iter().map(|s| s.as_str()).collect());
+            return fail(line, no_relation_said(&c.table, name, &own, &theirs));
+        };
+        needs_id(c, line)?;
+        if !has(&of, col) {
+            return fail(line, rel_no_column_said(&of.table, &of.td.name, rel, &c.table, col));
+        }
+        out.push(Plan { key: key.to_string(), from: "id".into(), col: col.clone(), many: true, of });
+    }
+    Ok(out)
+}
+
+#[inline(never)]
+fn related(it: &mut Interp, d: Dialect, v: Value, plans: Vec<Plan>, line: u32) -> R {
+    // An error value of the first statement is the answer.
+    let Value::List(l) = v else { return Ok(v) };
+    let mut base = Arc::try_unwrap(l).map(crate::value::Items::into_vec).unwrap_or_else(|l| l.to_vec());
+    for mut p in plans {
+        // The rows that belong to a row come in the order of their ids, where they have one.
+        let ordered = p.many && has(&p.of, "id");
+        let got = match fetch(it, &mut p.of, d, &base, &p.from, &p.col, ordered, line)? {
+            Ok(got) => got,
+            Err(failed) => return Ok(failed),
+        };
+        let mut by_id: HashMap<Id, Vec<Value>> = HashMap::with_capacity(got.len());
+        for r in got {
+            if let Some(id) = id_of(if let Value::Map(m) = &r { m.get(&*p.col) } else { None }) {
+                by_id.entry(id).or_default().push(r);
+            }
+        }
+        for r in base.iter_mut() {
+            let Value::Map(m) = r else { continue };
+            let theirs = id_of(m.get(&*p.from)).and_then(|id| by_id.get(&id));
+            let v = match (p.many, theirs) {
+                (true, Some(rows)) => Value::list(rows.clone()),
+                (true, None) => Value::list(Vec::new()),
+                (false, Some(rows)) => rows[0].clone(),
+                (false, None) => Value::Nil,
+            };
+            Arc::make_mut(m).insert(p.key.as_str().into(), v);
+        }
+    }
+    Ok(Value::list(base))
+}
+
+/// The names `with` may say on a call's table: its own relations, and the tables declared here
+/// whose rows belong to it.
+fn relations(it: &Interp, c: &Call) -> (Vec<String>, Vec<String>) {
+    let own = match c.decl.get(WITH) {
+        Some(Value::Map(w)) => w.iter().map(|(k, _)| k.as_str().to_string()).collect(),
+        _ => Vec::new(),
+    };
+    let mut theirs: Vec<String> = crate::value::scope_vars(&it.globals).into_iter().filter(|(n, v)| declared(v).is_some_and(|d| matches!(d.get(NAME), Some(Value::Str(t)) if &**t == n.as_str()) && !pointing(&d, &c.table).is_empty())).map(|(n, _)| n).collect();
+    theirs.sort();
+    (own, theirs)
 }
 
 /// The columns and values of `insert`'s row or `update`'s fields.
@@ -779,12 +1068,14 @@ fn write(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                 _ => {
                     let given = Value::Map(Arc::new(m.clone()));
                     let again = Call {
+                        decl: c.decl.clone(),
                         table: c.table.clone(),
                         td: c.td.clone(),
                         name: "where".into(),
                         rest: vec![given, limit_one()],
                     };
-                    let v = select(it, &again, d, line)?;
+                    let o = options(&again, line)?;
+                    let v = select(it, &again, d, o, line)?;
                     first(it, &c, v, line)
                 }
             }

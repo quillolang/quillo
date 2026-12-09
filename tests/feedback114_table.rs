@@ -209,7 +209,7 @@ fn a_call_given_the_wrong_thing_says_what_it_takes() {
     refused(&mut it, "notes.where({}, { offset: 1 })", "`offset` goes with a `limit`");
     refused(&mut it, "notes.where({}, { order: 1 })", "`order` is a column or a list of them");
     refused(&mut it, "notes.where({}, { order: [1] })", "`order` is a column or a list of them");
-    refused(&mut it, "notes.where({}, { sort: \"id\" })", "has no option `sort`: it takes order, limit and offset");
+    refused(&mut it, "notes.where({}, { sort: \"id\" })", "has no option `sort`: it takes order, limit, offset and with");
     refused(&mut it, "notes.where({}, {}, 1)", "`notes.where` takes at most 2 arguments: got 3");
     refused(&mut it, "notes.count({}, {})", "`notes.count` takes at most 1 argument: got 2");
     refused(&mut it, "notes.find()", "`notes.find` takes the row's id, an int or text: got nothing");
@@ -317,7 +317,8 @@ fn the_declaration_and_what_else_table_can_be() {
     assert!(loads("table notes: note\n").contains("`table notes:` is followed by the record its rows are, a type's name: `table notes: Note`"));
     assert!(loads("table notes:\n").contains("is followed by the record its rows are"));
     assert!(loads("table notes: 5\n").contains("is followed by the record its rows are"));
-    assert!(loads("type Note = { id: int }\ntable notes: Note { read: all }\n").contains("`table notes: Note` takes no block"));
+    // (A block is the table's relations since question 7 was decided: tests/feedback114_with.rs.)
+    assert!(loads("type Note = { id: int }\ntable notes: Note { read: all }\n").contains("`read:` in `table notes: Note`'s block is kept for the rule"));
     assert!(loads("table if: Note\n") != "");
     // A name too long for a database, at the limit and one past it.
     let at = "a".repeat(63);
@@ -393,7 +394,7 @@ fn check_knows_a_tables_columns_and_calls() {
             "5: `notes.update`: the field `don` is not a field of Note, which has id, owner, text, done",
             "6: `notes.where`: the order's `created` is not a field of Note, which has id, owner, text, done",
             "7: `notes.where`: the order's `nope` is not a field of Note, which has id, owner, text, done",
-            "8: `notes.where` has no option `sort`: it takes order, limit and offset",
+            "8: `notes.where` has no option `sort`: it takes order, limit, offset and with",
         ]
     );
     // A call a table has not, too many arguments, and a call by id on a record with no `id`.
