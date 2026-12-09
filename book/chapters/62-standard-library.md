@@ -1854,6 +1854,11 @@ component Notes() {
 - **Where the table is declared.** A component calls a table declared above it in its own
   file. On the server (a route, a `server fn`, a view) a table's calls have no rule: there
   the code that calls it is the rule, as before.
+- **A component's own value of that name.** `state notes = live(notes.where({}))` is given
+  by the table, and from that line on `notes` is the component's list: `notes.find((n) =>
+  n.done)` is the list's `find`. A `let` with a table's name does the same, to the
+  component's end, and a `for`'s item or a function's parameter inside its own body. The
+  next component's `notes` is the table again.
 - **What a rule does not say.** A rule compares columns with values. A check it cannot say
   ("a thread that is not locked", "at most 10 a minute") stays a `server fn`. `read: all`
   with a `write:` rule is a public list only its owners change.

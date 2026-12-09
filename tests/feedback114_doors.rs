@@ -492,3 +492,75 @@ fn a_door_whose_table_lost_its_rule_is_shut() {
     it.load_source("let notes = __table(\"notes\", \"Note\", { \"$read\": () => 5 })\n", "app.qwe").unwrap();
     assert_eq!(eval(&mut it, &format!("return {}()", count)), "ERROR: `table notes`'s `read:` rule is the columns a row must have, a map");
 }
+
+/// A component's own value with a table's name is that value from where it is declared: the
+/// parser made every `notes.find(...)` in a component the table's door, so the list a `state
+/// notes = live(notes.where(...))` holds could not be called (`notes.find((n) => n.done)` was
+/// refused as a call that waits on the server).
+#[test]
+fn a_components_own_value_with_a_tables_name_is_that_value() {
+    const T: &str = "db.open(\":memory:\")\n\
+        db.exec(\"create table notes (id integer primary key, text text not null)\")\n\
+        db.exec(\"insert into notes (text) values ('a'), ('b')\")\n\
+        type Note = { id: int, text: str }\n\
+        table notes: Note { read: all, write: all }\n";
+    let d = support::temp_dir("f114d-own");
+    let mut it = Interp::new(&d);
+    let src = format!(
+        "{}\
+        component Before() {{\n    state n = notes.count()\n    <p>{{n}}</p>\n}}\n\
+        let early = str(<Before/>)\n\
+        component State() {{\n    state notes = live(notes.where({{}}, {{ order: \"id\" }}))\n    let second = notes.find((n) => n.id == 2)\n    <ul>{{for n in notes => <li>{{n.text}}</li>}}<li>{{second.text}}</li><li>{{notes.count((n) => n.id > 0)}}</li></ul>\n}}\n\
+        let shown = str(<State/>)\n\
+        component Let() {{\n    let notes = [{{ id: 1, text: \"mine\" }}, {{ id: 2, text: \"too\" }}]\n    <ul><li>{{notes.count((x) => x.id == 1)}}</li><li>{{notes.find((x) => x.id == 2).text}}</li></ul>\n}}\n\
+        component Taken() {{\n    let [notes, other] = [[5, 6, 7], 1]\n    <p>{{notes.count((x) => x > other)}}</p>\n}}\n\
+        component Each() {{\n    <ul>{{for notes in [[1, 2], [3]] => <li>{{notes.len()}}</li>}}{{[[7]].map((notes) => <b>{{notes.count((x) => x > 0)}}</b>)}}{{[[8, 9]].map(notes => <i>{{notes.len()}}</i>)}}</ul>\n}}\n\
+        component After() {{\n    state n = notes.count({{ id: 1 }})\n    state one = notes.find(2)\n    <p>{{n}} {{one.text}}</p>\n}}\n\
+        fn server_side() {{\n    let notes = [1, 2, 3]\n    return notes.count((x) => x > 1)\n}}\n",
+        T
+    );
+    it.load_source(&src, "app.qwe").unwrap_or_else(|e| panic!("{}\n{}", e, src));
+    // A door is known where a top level under its component shows that component: it is made
+    // before the component, not at the file's end.
+    assert!(eval(&mut it, "early").contains("<p>2</p>"), "{}", eval(&mut it, "early"));
+    // The state's own value is given by the table's door; from its declaration on, the name is
+    // the state's list.
+    let shown = eval(&mut it, "shown");
+    assert!(shown.contains("<ul><li>a</li><li>b</li><li>b</li><li>2</li></ul>"), "{}", shown);
+    // A `let`, a pattern's names, a `for`'s item, a function's parameter in both forms.
+    assert!(eval(&mut it, "str(<Let/>)").contains("<ul><li>1</li><li>too</li></ul>"));
+    assert!(eval(&mut it, "str(<Taken/>)").contains("<p>3</p>"));
+    assert!(eval(&mut it, "str(<Each/>)").contains("<ul><li>2</li><li>1</li><b>1</b><i>2</i></ul>"));
+    // The next component's `notes` is the table again; a function on the server is as it was.
+    assert!(eval(&mut it, "str(<After/>)").contains("<p>1 b</p>"));
+    assert_eq!(eval(&mut it, "server_side()"), "2");
+    // The doors: `count()` and `where` with an order from Before and State, `count({ id: 1 })`
+    // and `find` (its id is a value sent) from After, and none for a call on a component's own
+    // value.
+    let all = doors(&it);
+    let calls: Vec<(&str, usize)> = all.iter().map(|(c, _, n)| (c.as_str(), *n)).collect();
+    assert_eq!(calls, [("notes.count", 0), ("notes.count", 0), ("notes.find", 1), ("notes.where", 0)], "{:?}", all);
+    // After the name is the component's own, a table's call under it is the value's call, and
+    // refused as that: no door is made for a list.
+    let got = said("own-late", &format!("{}component Late() {{\n    state shown = 0\n    let notes = [1]\n    <button onclick={{() => {{ shown = notes.count({{ id: 1 }}) }}}}>{{shown}}</button>\n}}\nroute GET / = <Late/>\n", T));
+    assert_eq!(got, ["9: `count`'s `f` must be a function, got map: `xs.count((x) => …)`"]);
+    // A `for`'s item and a function's parameter hide the table in their own body only: after
+    // it, in the same component, the name is the table again, and its call a door.
+    let src = format!(
+        "{}component Mixed() {{\n    let sizes = [[1], [2, 3]].map((notes) => notes.len())\n    let more = [[4]].map(notes => notes.len())\n    let each = for notes in [[1, 2, 3]] => notes.len()\n    state n = notes.count()\n    <p>{{n}} {{sizes[1]}} {{more[0]}} {{each[0]}}</p>\n}}\n",
+        T
+    );
+    assert_eq!(said("own-inner", &format!("{}route GET / = <Mixed/>\n", src)), Vec::<String>::new());
+    let mut inner = Interp::new(&d);
+    inner.load_source(&src, "inner.qwe").unwrap_or_else(|e| panic!("{}\n{}", e, src));
+    assert!(eval(&mut inner, "str(<Mixed/>)").contains("<p>2 2 1 3</p>"));
+    // A `let` in a block of the component holds to the component's end: a table's call after
+    // it is not a door, and `quillo check` refuses it.
+    let got = said("own-block", &format!("{}component Blocked() {{\n    state n = 0\n    <button onclick={{() => {{\n        if n == 0 {{\n            let notes = [1]\n            n = notes.len()\n        }}\n        n = notes.count()\n    }}}}>{{n}}</button>\n}}\nroute GET / = <Blocked/>\n", T));
+    assert_eq!(got.len(), 1, "{:?}", got);
+    assert!(got[0].starts_with("13: `notes.count()` asks the database on the server, and <Blocked> also runs in the browser"), "{:?}", got);
+    // A parameter of the component, as before; and a name that is no table's hides nothing.
+    let got = said("own-param", &format!("{}component P(notes) {{\n    <p>{{notes.count((x) => x > 0)}}</p>\n}}\ncomponent Q() {{\n    let other = [1]\n    state n = notes.count()\n    <p>{{n}} {{other.len()}}</p>\n}}\nroute GET / = <div><P notes={{[1]}}/><Q/></div>\n", T));
+    assert_eq!(got, Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -355,10 +355,12 @@ pub struct Parser {
     /// the statement that gave them (branch route-groups).
     more: Vec<Stmt>,
     /// The tables declared so far in this file, each with whether its block has a `read:` and a
-    /// `write:` rule; and the doors made for the components' calls of them, which the program
-    /// takes at its end (FEEDBACK114.md, decisions 2 and 3; branch feedback114-table).
+    /// `write:` rule; and the doors made for the components' calls of them (FEEDBACK114.md,
+    /// decisions 2 and 3; branch feedback114-table): those not yet in the program (`doors`),
+    /// which takes each before the statement that calls it, and the name of every one made.
     tables: std::collections::HashMap<String, (bool, bool)>,
     doors: Vec<Stmt>,
+    door_names: Vec<String>,
     /// The file's `private` names, renamed once it is parsed (src/privacy.rs;
     /// branch public-private), and what their new names end in.
     privates: std::collections::HashSet<String>,
@@ -670,6 +672,10 @@ struct Styling {
     /// A component's body, or a helper's inside one: its elements carry the file's style's mark.
     component: bool,
     params: Vec<String>,
+    /// A component's own values that have a table's name, from where each is declared on: its
+    /// `state`, a `let`, a `for`'s item, a function's parameter. Such a name is that value there
+    /// and no table (FEEDBACK114.md, decisions 2 and 3; branch feedback114-table).
+    locals: Vec<String>,
     scope: Option<String>,
     /// Elements written so far: a `style` comes before them.
     els: u32,
@@ -909,7 +915,7 @@ impl Parser {
     }
 
     pub fn with_line(src: &str, line: u32) -> Self {
-        Parser { lx: Lexer::new(src, line), peeked: None, in_typedef: false, no_bare_arrow: 0, depth: 0, deepest: 0, ternaries: Default::default(), file: None, styling: None, file_style: None, file_styles: 0, components: 0, callers_ok: false, callers: None, view_next: false, open: Vec::new(), unclosed_at_end: None, top: false, more: Vec::new(), tables: Default::default(), doors: Vec::new(),
+        Parser { lx: Lexer::new(src, line), peeked: None, in_typedef: false, no_bare_arrow: 0, depth: 0, deepest: 0, ternaries: Default::default(), file: None, styling: None, file_style: None, file_styles: 0, components: 0, callers_ok: false, callers: None, view_next: false, open: Vec::new(), unclosed_at_end: None, top: false, more: Vec::new(), tables: Default::default(), doors: Vec::new(), door_names: Vec::new(),
                  privates: Default::default(), privacy_tag: crate::privacy::tag(None, src), implied_ext: false, block_of: "",
                  arrow_at: NO_ARROW, arrow_block: None, after_arrow: None, brace_wanted: None, trial: false, notes: 0, pending: Default::default(),
                  peeked_end: 0, last_end: 0, test_spans: Vec::new(), ret_type: false }
@@ -1016,10 +1022,39 @@ impl Parser {
     /// `$where`, which holds the rows to the table's `read:` or `write:` rule (src/table.rs).
     /// A call of a table with no such rule is left as written, for `quillo check` to refuse
     /// (FEEDBACK114.md, decisions 2 and 3; branch feedback114-table).
+    /// A component's own value is declared under `names`: one that is a table's name is that
+    /// value from here on in the component, and its calls are the value's (`state notes =
+    /// live(notes.where())`, then `notes.find((n) => n.done)` on the list). Said once the
+    /// value it is given is read, where the name was still the table. A `state` or a `let`
+    /// holds to the component's end, whatever block declared it (a call of the table after
+    /// it is left as written, which `quillo check` refuses); a `for`'s item and a function's
+    /// parameter to the end of that body: what is given back is how many names were hidden
+    /// before, for `shows_tables` (FEEDBACK114.md, decisions 2 and 3; branch feedback114-table).
+    fn hides_tables<'n>(&mut self, names: impl Iterator<Item = &'n str>) -> usize {
+        if self.tables.is_empty() {
+            return 0;
+        }
+        let Some(s) = self.styling.as_mut().filter(|s| s.component) else { return 0 };
+        let before = s.locals.len();
+        for n in names {
+            if self.tables.contains_key(n) {
+                s.locals.push(n.to_string());
+            }
+        }
+        before
+    }
+
+    /// The end of a body whose names `hides_tables` hid: the tables they hid are tables again.
+    fn shows_tables(&mut self, before: usize) {
+        if let Some(s) = self.styling.as_mut().filter(|s| s.locals.len() > before) {
+            s.locals.truncate(before);
+        }
+    }
+
     fn table_door(&mut self, callee: Box<Expr>, mut args: Vec<Expr>, line: u32) -> PResult<Expr> {
         // `live(notes.where(...))`, the door inside made already: `live(door, values...)`.
         if matches!(&*callee, Expr::Ident(l, _) if &**l == "live") && args.len() == 1 {
-            let is_door = |d: &Expr| matches!(d, Expr::Ident(d, _) if self.doors.iter().any(|s| matches!(s, Stmt::Fn(f) if f.name == **d)));
+            let is_door = |d: &Expr| matches!(d, Expr::Ident(d, _) if self.door_names.iter().any(|n| **n == **d));
             if matches!(&args[0], Expr::Call(door, _, _) if is_door(door)) {
                 if let Some(Expr::Call(door, values, _)) = args.pop() {
                     args.push(*door);
@@ -1043,7 +1078,7 @@ impl Parser {
         };
         // A call of a table with no rule for it is `quillo check`'s to refuse; and the
         // component's own value of that name is not the table.
-        if !ruled || self.styling.as_ref().is_some_and(|s| s.params.iter().any(|p| *p == table)) {
+        if !ruled || self.styling.as_ref().is_some_and(|s| s.params.iter().chain(&s.locals).any(|p| *p == table)) {
             return Ok(Expr::Call(callee, args, line));
         }
         // The values the browser sends, in the order written; the call's shape, for the name.
@@ -1114,7 +1149,8 @@ impl Parser {
             h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
         }
         let name = format!("__{}_{}_{:016x}", table, call, h);
-        if !self.doors.iter().any(|s| matches!(s, Stmt::Fn(f) if f.name == name)) {
+        if !self.door_names.contains(&name) {
+            self.door_names.push(name.clone());
             let params = (0..values.len()).map(|i| Param { name: format!("v{}", i).as_str().into(), ty: None, default: None }).collect();
             let on = Expr::Field(Box::new(Expr::Ident(table.as_str().into(), line)), format!("${}", call), line);
             let made = Expr::Call(Box::new(on), body, line);
@@ -1716,13 +1752,20 @@ impl Parser {
     fn program(&mut self) -> PResult<Vec<Stmt>> {
         let mut out = Vec::new();
         loop {
+            // The doors the last statement's table calls made, functions of the file as any
+            // other, go after it (a component, which makes them and runs nothing): at the
+            // program's end they were unknown names to a top level that shows the component
+            // (`print(str(<Notes/>))` under it), which runs before a function below it is made
+            // (FEEDBACK114.md, decisions 2 and 3, found trying a component's own value named as
+            // its table; branch feedback114-table).
+            if !self.doors.is_empty() {
+                out.append(&mut self.doors);
+            }
             self.skip_seps()?;
             if self.at(&Tok::Eof)? {
                 if self.file_style.is_some() && self.components == 0 {
                     return Err(QuilloError::new("a file's `style` styles the components declared in it, and this file has none", self.lx.line));
                 }
-                // The doors of the components' table calls, functions of the file as any other.
-                out.append(&mut self.doors);
                 // `private` names: renamed in the whole file (src/privacy.rs).
                 if !self.privates.is_empty() {
                     crate::privacy::rename(&mut out, &self.privates, &self.privacy_tag)?;
@@ -1951,6 +1994,11 @@ impl Parser {
                     }
                     self.expect(&Tok::Assign, "`=`")?;
                     let e = self.parse_expr()?;
+                    if !self.tables.is_empty() {
+                        let mut names = Vec::new();
+                        crate::check::pattern_names(&pat, &mut names);
+                        self.hides_tables(names.iter().map(String::as_str));
+                    }
                     return Ok(Stmt::Let(pat, e, line));
                 }
                 "fn" | "view" => {
@@ -2590,7 +2638,7 @@ impl Parser {
         // A helper written inside a styled component or view is part of it.
         let scope = if may { None } else { self.styling.as_ref().and_then(|s| s.scope.clone()) };
         let component = !may && self.styling.as_ref().is_some_and(|s| s.component);
-        let styling = Styling { owner: name.clone(), may, component, params: params.iter().map(|p| p.name.to_string()).collect(), scope, els: 0, marked: 0 };
+        let styling = Styling { owner: name.clone(), may, component, params: params.iter().map(|p| p.name.to_string()).collect(), locals: Vec::new(), scope, els: 0, marked: 0 };
         let outer = self.styling.replace(styling);
         let body = if self.eat(&Tok::Assign)? {
             self.measured(Self::parse_arrow_body)
@@ -2730,7 +2778,7 @@ impl Parser {
             }
         }
         self.expect(&Tok::RParen, "`)`")?;
-        let styling = Styling { owner: name.clone(), may: true, component: true, params: params.iter().map(|p| p.name.to_string()).collect(), scope: None, els: 0, marked: 0 };
+        let styling = Styling { owner: name.clone(), may: true, component: true, params: params.iter().map(|p| p.name.to_string()).collect(), locals: Vec::new(), scope: None, els: 0, marked: 0 };
         let outer = self.styling.replace(styling);
         let body = self.measured(|p| p.component_body(&name));
         let ours = std::mem::replace(&mut self.styling, outer);
@@ -2759,6 +2807,7 @@ impl Parser {
                 if let Some(n) = self.state_decl()? {
                     self.expect(&Tok::Assign, "`=` after the state name")?;
                     let e = self.parse_expr()?;
+                    self.hides_tables(std::iter::once(&*n));
                     stmts.push(Stmt::State(n, e, l));
                 } else {
                     stmts.push(self.parse_stmt()?);
@@ -3879,7 +3928,9 @@ impl Parser {
             Ok(Some((params, ret))) => {
                 // Where it starts: its `(`, just read (Q-1371; branch feedback86-89).
                 self.arrow_at = saved.0.pos.wrapping_sub(1);
+                let hidden = self.hides_tables(params.iter().map(|p| &*p.name));
                 let body = self.no_bare_arrow_off(|p| p.measured(Self::parse_arrow_body))?;
+                self.shows_tables(hidden);
                 Ok(Some(arrow(params, ret, body, line, self.file.clone())))
             }
             Err(e) if e.msg.starts_with(TOO_DEEP) => Err(e),
@@ -4474,7 +4525,9 @@ impl Parser {
                         self.next()?;
                         // Its start is not kept (Q-1371; branch feedback86-89).
                         self.arrow_at = ARROW_UNKNOWN;
+                        let hidden = self.hides_tables(std::iter::once(&*k));
                         let body = self.measured(Self::parse_arrow_body)?;
+                        self.shows_tables(hidden);
                         let params = vec![Param { name: k.clone().into(), ty: None, default: None }];
                         return Ok(arrow(params, None, body, line, self.file.clone()));
                     }
@@ -4844,6 +4897,12 @@ impl Parser {
         let iter = self.parse_expr();
         self.no_bare_arrow -= 1;
         let iter = iter?;
+        let mut hidden = usize::MAX;
+        if !self.tables.is_empty() {
+            let mut names = Vec::new();
+            crate::check::pattern_names(&pat, &mut names);
+            hidden = self.hides_tables(names.iter().map(String::as_str));
+        }
         let body = if self.eat(&Tok::FatArrow)? {
             // A body in braces ends at its `}`, as without the arrow, so
             // what follows applies to the list: `for x in xs => { ... } |
@@ -4862,6 +4921,7 @@ impl Parser {
             }
             return self.err_at("expected `=>` or `{` after the `for` list");
         };
+        self.shows_tables(hidden);
         tested_once(&pat, &[&body], line)?;
         Ok(Expr::For(pat, Box::new(iter), Box::new(body), line))
     }
