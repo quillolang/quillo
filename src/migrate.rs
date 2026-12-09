@@ -8,6 +8,7 @@
 
 use crate::db::Backend;
 use crate::pg;
+use crate::sql::Dialect;
 use crate::value::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -123,6 +124,304 @@ static FOLDERS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::ne
 
 pub(crate) fn folders() -> Vec<std::path::PathBuf> {
     FOLDERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// The name of a draft for `tables`, after the migrations `dir` has (`existing`, their names):
+/// `003_notes.sql.draft` after `002_tags.sql`, its number as wide as the last one's. Where the
+/// last has no number, or the next number would not sort after it (`1000_` after `999_`), the
+/// last one's name is kept in front: `init_then_notes.sql.draft`. `db.migrate()` reads `.sql`
+/// files only, so a draft runs once `.draft` is taken off its name, and then after every
+/// migration that was there (FEEDBACK114.md, question 8; branch feedback114-table).
+pub fn draft_name(existing: &[String], tables: &[String]) -> String {
+    let mut what = match tables {
+        [] => "tables".to_string(),
+        [a] => a.clone(),
+        [a, b] => format!("{}_{}", a, b),
+        [a, b, c] => format!("{}_{}_{}", a, b, c),
+        [a, rest @ ..] => format!("{}_and_{}_more", a, rest.len()),
+    };
+    if what.len() > 60 {
+        what = "tables".to_string();
+    }
+    let Some(last) = existing.iter().max() else { return format!("001_{}.sql.draft", what) };
+    let digits = last.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        // One more, as text: a number of any length.
+        let mut n: Vec<u8> = last.as_bytes()[..digits].to_vec();
+        let mut i = digits;
+        loop {
+            if i == 0 {
+                n.insert(0, b'1');
+                break;
+            }
+            i -= 1;
+            if n[i] == b'9' {
+                n[i] = b'0';
+            } else {
+                n[i] += 1;
+                break;
+            }
+        }
+        let name = format!("{}_{}.sql", String::from_utf8_lossy(&n), what);
+        if name.as_str() > last.as_str() {
+            return format!("{}.draft", name);
+        }
+    }
+    format!("{}_then_{}.sql.draft", last.strip_suffix(".sql").unwrap_or(last), what)
+}
+
+/// Writes a draft for `tables` in `dir`, made if it is not there: a new file, never one written
+/// over. A draft already there is the developer's to take or delete first: its number is the
+/// one a new draft would have.
+pub fn write_draft(dir: &Path, tables: &[String], text: &str) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
+    let mut existing = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".sql.draft") {
+            return Err(format!("{} is a draft already: take `.draft` off its name to have `db.migrate()` run it, or delete it, then draft again", dir.join(&name).display()));
+        }
+        if name.ends_with(".sql") {
+            existing.push(name);
+        }
+    }
+    let path = dir.join(draft_name(&existing, tables));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    std::io::Write::write_all(&mut f, text.as_bytes()).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+    Ok(path)
+}
+
+// ---- the migration a declaration's gaps need, drafted ----
+//
+// The user's decision 8 (2026-12-10): a command drafts the `create table` and `alter table ...
+// add column` the start asked for, into the folder `db.migrate()` reads, as a file to review
+// (FEEDBACK114.md, question 8; branch feedback114-table). The column types are the ones each
+// database's driver reads back as the field's type (`db.rs`'s `col_kind` on SQLite).
+
+/// What `drafted` wrote.
+pub struct Draft {
+    pub sql: String,
+    /// How many statements it holds.
+    pub statements: usize,
+    /// The fields left for the developer to write, as `notes.tags (list<str>)`.
+    pub left: Vec<String>,
+}
+
+/// The column type of a field declared `ty` on `d`; none for a type no column is drafted for.
+#[cold]
+#[inline(never)]
+fn column_type(d: Dialect, ty: &crate::ast::Ty) -> Option<&'static str> {
+    if ty.names.len() != 1 {
+        return None;
+    }
+    Some(match (ty.names[0].as_str(), d) {
+        ("int", Dialect::Sqlite) => "integer",
+        ("int", _) => "bigint",
+        ("str", _) => "text",
+        ("bool", _) => "boolean",
+        ("dec", Dialect::Postgres) => "numeric",
+        // The one SQLite keeps every digit of (`db.rs`'s warning for `decimal(...)` there).
+        ("dec", Dialect::Sqlite) => "decimal_text",
+        ("dec", Dialect::Mysql) => "decimal(38, 10)",
+        ("float", Dialect::Sqlite) => "real",
+        ("float", Dialect::Postgres) => "double precision",
+        ("float", Dialect::Mysql) => "double",
+        _ => return None,
+    })
+}
+
+/// A record's default as SQL, where it is a literal of the field's type that reads the same
+/// on every database.
+#[cold]
+#[inline(never)]
+fn default_sql(d: Dialect, ty: &str, e: Option<&crate::ast::Expr>) -> Option<String> {
+    use crate::ast::{Expr, Lit, UnOp};
+    // `-1` is written as the literal under a minus.
+    let (minus, e) = match e? {
+        Expr::Unary(UnOp::Neg, x, _) => ("-", &**x),
+        e => ("", e),
+    };
+    let Expr::Lit(l) = e else { return None };
+    match (ty, l) {
+        ("int", Lit::Int(n)) => Some(format!("{}{}", minus, n)),
+        ("float", Lit::Float(f)) if f.is_finite() => Some(format!("{}{:?}", minus, f)),
+        ("dec", Lit::Dec(n)) => Some(format!("{}{}", minus, n)),
+        ("bool", Lit::Bool(b)) if minus.is_empty() => Some(b.to_string()),
+        // A backslash is not the same character in every database's text. MySQL takes a
+        // `text` column's default in brackets only, which MariaDB reads too.
+        ("str", Lit::Str(s)) if minus.is_empty() && s.len() <= 200 && !s.chars().any(|c| c == '\\' || c.is_control()) => {
+            let text = format!("'{}'", s.replace('\'', "''"));
+            Some(if d == Dialect::Mysql { format!("({})", text) } else { text })
+        }
+        _ => None,
+    }
+}
+
+/// What a row already there is given in a new column that is never null: the nothing of a
+/// type `column_type` knows.
+#[cold]
+#[inline(never)]
+fn zero_sql(d: Dialect, ty: &str) -> &'static str {
+    match ty {
+        "bool" => "false",
+        "str" if d == Dialect::Mysql => "('')",
+        "str" => "''",
+        _ => "0",
+    }
+}
+
+/// Text for a `--` comment of the draft, on its one line: a column's name is the database's to
+/// give, and one with a line end in it would write the rest of itself as a statement of the
+/// file.
+#[cold]
+#[inline(never)]
+fn in_comment(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// The migration for `gaps` on `d`: a `create table` for each table that is not there, an
+/// `alter table ... add column` for each field with no column. A field whose type has no
+/// column type here (a list, a map, a date, a union) is left as a comment, and listed.
+#[cold]
+#[inline(never)]
+pub fn drafted(d: Dialect, gaps: &[crate::table::Gap], file: &str) -> Draft {
+    let file = &in_comment(file);
+    let mut sql = String::new();
+    let mut statements = 0;
+    let mut left = Vec::new();
+    // Quoted as a call's statement quotes a name (`quote`), written here apart: one caller more
+    // of that had the calls' own code laid out another way, 0.5% dearer for `find`.
+    let q = |name: &str| if d == Dialect::Mysql { format!("`{}`", name) } else { format!("\"{}\"", name) };
+    for g in gaps {
+        if !sql.is_empty() {
+            sql.push('\n');
+        }
+        if g.has.is_empty() {
+            sql.push_str(&format!("-- `table {}: {}` ({}:{}): the database has no table {}\n", g.table, g.ty, file, g.line, g.table));
+            // Each column, and what is said after it.
+            let mut cols: Vec<(String, &str)> = Vec::new();
+            let mut notes: Vec<String> = Vec::new();
+            for (f, fty, default) in &g.fields {
+                let name = fty.names.first().map_or("", String::as_str);
+                let mut said = "";
+                let col = match (f.as_str(), name, d) {
+                    _ if fty.names.len() != 1 => None,
+                    ("id", "int", Dialect::Sqlite) if !fty.optional => Some("integer primary key".to_string()),
+                    ("id", "int", Dialect::Postgres) if !fty.optional => Some("bigint generated by default as identity primary key".to_string()),
+                    ("id", "int", Dialect::Mysql) if !fty.optional => Some("bigint auto_increment primary key".to_string()),
+                    ("id", "str", Dialect::Mysql) if !fty.optional => Some("varchar(255) primary key".to_string()),
+                    ("id", "str", _) if !fty.optional => Some("text primary key".to_string()),
+                    _ => column_type(d, fty).map(|t| {
+                        let mut c = t.to_string();
+                        if !fty.optional {
+                            c.push_str(" not null");
+                        }
+                        match default_sql(d, name, default.as_ref()) {
+                            Some(v) => {
+                                c.push_str(" default ");
+                                c.push_str(&v);
+                            }
+                            // An `insert` that leaves the field out is given the column's
+                            // default, and this column has none.
+                            None if default.is_some() => said = " -- the record's default is not a plain value: write the column's",
+                            None => {}
+                        }
+                        c
+                    }),
+                };
+                match col {
+                    Some(c) => cols.push((format!("    {} {}", q(f), c), said)),
+                    None => {
+                        notes.push(format!("    -- {}: declared {}, a type no column is drafted for: write its column\n", f, fty.text()));
+                        left.push(format!("{}.{} ({})", g.table, f, fty.text()));
+                    }
+                }
+            }
+            if cols.is_empty() {
+                sql.push_str(&format!("-- create table {} (\n{}-- );\n", q(&g.table), notes.concat()));
+                continue;
+            }
+            let last = cols.len() - 1;
+            let cols: Vec<String> = cols.into_iter().enumerate().map(|(i, (c, said))| format!("{}{}{}\n", c, if i < last { "," } else { "" }, said)).collect();
+            sql.push_str(&format!("create table {} (\n{}{});\n", q(&g.table), cols.concat(), notes.concat()));
+            statements += 1;
+            continue;
+        }
+        sql.push_str(&format!("-- `table {}: {}` ({}:{}): the table has {}\n", g.table, g.ty, file, g.line, in_comment(&g.has.join(", "))));
+        for (f, fty, default) in &g.fields {
+            let name = fty.names.first().map_or("", String::as_str);
+            let Some(t) = column_type(d, fty).filter(|_| f != "id") else {
+                let why = if f == "id" { "the table's key is not added by a draft".to_string() } else { format!("declared {}, a type no column is drafted for", fty.text()) };
+                sql.push_str(&format!("-- {}: {}: write its column\n", f, why));
+                left.push(format!("{}.{} ({})", g.table, f, fty.text()));
+                continue;
+            };
+            let mut c = format!("alter table {} add column {} {}", q(&g.table), q(f), t);
+            let mut note = "";
+            if let Some(v) = default_sql(d, name, default.as_ref()) {
+                if !fty.optional {
+                    c.push_str(" not null");
+                }
+                c.push_str(" default ");
+                c.push_str(&v);
+            } else if !fty.optional {
+                // Never null, and rows may be there: they are given the type's nothing.
+                c.push_str(" not null");
+                c.push_str(" default ");
+                c.push_str(zero_sql(d, name));
+                note = if default.is_some() { " -- the record's default is not a plain value: the rows already there are given this one" } else { " -- the rows already there are given this default" };
+            }
+            sql.push_str(&format!("{};{}\n", c, note));
+            statements += 1;
+        }
+    }
+    Draft { sql, statements, left }
+}
+
+/// `quillo migrate draft`: the program's top level has run (`table::DRAFTING` set, so its gaps did not
+/// stop it); what its declared tables lack is written as a draft in the folder its
+/// `db.migrate()` reads (`migrations` beside the program where it calls none). What to tell
+/// the developer and whether a draft was written, or why none could be.
+#[cold]
+#[inline(never)]
+pub fn draft_to_file(it: &mut crate::interp::Interp, program: &Path) -> Result<(String, bool), String> {
+    let file = program.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let (d, gaps) = crate::table::gaps(it).map_err(|why| format!("nothing is drafted for {}: {}", file, why))?;
+    if gaps.is_empty() {
+        return Ok((format!("{}: the database has every declared table and a column for every field: nothing to draft", file), false));
+    }
+    let draft = drafted(d, &gaps, &file);
+    let base = program.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let called = it.site.migrations.clone();
+    let dir = called.clone().unwrap_or_else(|| base.join("migrations"));
+    let on = match d {
+        Dialect::Sqlite => "SQLite",
+        Dialect::Postgres => "PostgreSQL",
+        Dialect::Mysql => "MySQL or MariaDB",
+    };
+    let text = format!(
+        "-- Drafted by `quillo migrate draft` from the `table` declarations of {}, for {}.\n\
+         -- A draft: `db.migrate()` does not run a file named `.draft`. Read it, change what is\n\
+         -- not right (a column's type and default are a guess from the field's type), then\n\
+         -- take `.draft` off its name.\n\n{}",
+        in_comment(&file), on, draft.sql
+    );
+    let mut tables: Vec<String> = gaps.iter().map(|g| g.table.clone()).collect();
+    tables.dedup();
+    let path = write_draft(&dir, &tables, &text)?;
+    let mut said = format!("wrote {}: {} statement{} for {}", path.display(), draft.statements, if draft.statements == 1 { "" } else { "s" }, on);
+    if !draft.left.is_empty() {
+        said.push_str(&format!("\nleft for you to write, as comments in it: {}", draft.left.join(", ")));
+    }
+    if draft.statements == 0 {
+        said.push_str("\nit holds no statement yet: write those columns in it, then take `.draft` off its name");
+    } else {
+        said.push_str("\nread it, then take `.draft` off its name: `db.migrate()` runs it at the next start");
+    }
+    if called.is_none() {
+        said.push_str(&format!("\n{} does not call `db.migrate()` as it starts: add it after `db.open`, or the file is never run", file));
+    }
+    Ok((said, true))
 }
 
 /// Applies what `dir` has that the database has not; returns the names

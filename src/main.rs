@@ -93,6 +93,10 @@ usage:
                [PATH...] [--yes]    scripts, plugins) that is not confirmed yet:
                [--list]             asks, and writes quillo.confirmed, which
                                     `run` then holds the program to
+  quillo migrate draft [<file.qwe>] draft the migration the program's `table`
+               [--policy FILE]      declarations need: runs its top level, asks
+               [--env-file F]       its database, and writes NNN_name.sql.draft
+                                    in its migrations folder, to review
   quillo <file.qwe>                 same as `quillo run`
 
 The program is the first argument that is not an option, wherever the options
@@ -283,6 +287,7 @@ fn missing_program(args: &[String]) -> Option<&str> {
     let cmd = args.get(1)?;
     let from = match cmd.as_str() {
         "run" | "check" | "mcp" | "docs" | "build" | "confirm" | "test" | "fcgi" => 2,
+        "migrate" => 3,
         c if c.ends_with(".qwe") && !c.starts_with('-') => 1,
         _ => return None,
     };
@@ -603,6 +608,9 @@ fn real_main(args: Vec<String>) -> i32 {
         // What the program's files reach, confirmed once per project (FEEDBACK83.md, Q-1300, Part
         // D; branch feedback82-85).
         Some("confirm") => quillo::confirm::main(&args[2..]),
+        // The migration a program's declared tables need, drafted (FEEDBACK114.md, question 8;
+        // branch feedback114-table).
+        Some("migrate") => migrate_command(&args),
         // A program to start from (FEEDBACK34.md, Q-422; branch feedback27-35-fixes).
         Some("new") => quillo::new::main(&args[2..]),
         Some("serve") => serve(&args[2..]),
@@ -1008,7 +1016,124 @@ fn docs(args: &[String]) -> i32 {
 /// The commands, for the nearest to a misspelt one (FEEDBACK31.md, Q-389; `serve`, `classes` and
 /// `fcgi` too: FEEDBACK55.md, Q-852; branch feedback55; `mcp`: FEEDBACK56.md, C.1; branch
 /// feedback56).
-const COMMANDS: &[&str] = &["run", "check", "test", "docs", "build", "fix", "install", "add", "remove", "pack", "repl", "lsp", "dap", "app", "new", "serve", "classes", "fcgi", "mcp", "policy", "confirm", "version", "help"];
+const COMMANDS: &[&str] = &["run", "check", "test", "docs", "build", "fix", "install", "add", "remove", "pack", "repl", "lsp", "dap", "app", "new", "serve", "classes", "fcgi", "mcp", "policy", "confirm", "migrate", "version", "help"];
+
+const MIGRATE_USAGE: &str = "\
+usage: quillo migrate draft [<file.qwe>] [--policy FILE] [--env-file F] [--allow-path P] [--no-build]
+
+Drafts the migration the program's `table` declarations need. The program is checked and its
+top level run, as `quillo run` starts it (its `db.open`, and `db.migrate()` with the files that
+are there); its database is then asked for each declared table. For a table that is not there
+a `create table` is written, and for a field with no column an `alter table ... add column`,
+in the words of that database (SQLite, PostgreSQL, MySQL or MariaDB), into the folder
+`db.migrate()` reads, as NNN_name.sql.draft, numbered after the last migration.
+
+Nothing is run: `db.migrate()` reads `.sql` files only. Read the draft, change what is not
+right (a column's type and default are a guess from the field's type: int, str, bool, dec,
+float; a field of another type is left as a comment), then take `.draft` off its name.
+
+exit: 0 a draft was written, or there is nothing to draft; 1 the program does not check or
+start, its database cannot be asked, or a draft is there already; 2 the command is not right";
+
+/// The options of `quillo migrate draft`.
+const MIGRATE_OPTIONS: &[&str] = &["--env-file", "--policy", "--allow-path", "--no-build"];
+
+/// `quillo migrate draft [main.qwe]`: what the program's declared tables lack in its database,
+/// written as a migration to review (`migrate::draft_to_file`). The program is started as
+/// `quillo mcp` starts one: its policy, its `.env`, its quillo.confirmed, its check, then its
+/// top level, which opens the database and runs the migrations that are there. It serves
+/// nothing (FEEDBACK114.md, question 8, the user's decision of 2026-12-10; branch
+/// feedback114-table).
+fn migrate_command(args: &[String]) -> i32 {
+    match args.get(2).map(String::as_str) {
+        Some("draft") => {}
+        // `-h` and `--help` were answered before any command is read (`help_asked`).
+        Some(other) => {
+            eprintln!("quillo: `migrate` has one command, `draft`, not `{}`: quillo migrate draft [<file.qwe>]", other);
+            return 2;
+        }
+        None => {
+            eprintln!("{}", MIGRATE_USAGE);
+            return 2;
+        }
+    }
+    with_program(&args[3..], |file, flags| {
+        let mut i = 0;
+        while i < flags.len() {
+            let f = flags[i].as_str();
+            if !MIGRATE_OPTIONS.contains(&f) {
+                if f.starts_with('-') {
+                    eprintln!("quillo: unknown option `{}` for `migrate draft`{}", f, nearest(f, MIGRATE_OPTIONS.iter()));
+                } else {
+                    eprintln!("quillo: unknown argument `{}`: `migrate draft` takes one program", f);
+                }
+                return 2;
+            }
+            i += if VALUE_OPTIONS.contains(&f) { 2 } else { 1 };
+        }
+        let mut o = match run_options(flags) {
+            Ok(o) => o,
+            Err(code) => return code,
+        };
+        if let Err(code) = with_policy(Path::new(file), &o.policies, true) {
+            return code;
+        }
+        if let Err(code) = policy_run(&mut o, flags) {
+            return code;
+        }
+        quillo::policy::get().hold_limits();
+        if let Err(code) = before_the_program(file, &o) {
+            return code;
+        }
+        if let Err(code) = quillo::confirm::at_start(Path::new(file), false) {
+            return code;
+        }
+        if let Ok(files) = quillo::native::rust_files(Path::new(file)) {
+            quillo::native::prebuild(&files);
+        }
+        let path = Path::new(file);
+        let analysis = quillo::check::check_file_opts(path, Default::default(), quillo::check::Options::plain());
+        for d in &analysis.diagnostics {
+            eprintln!("{}", d);
+        }
+        if analysis.errors().next().is_some() {
+            return 1;
+        }
+        // The folder's layout (`.quillo`) was judged by `before_the_program`.
+        let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        // The gaps are this command's to read: they do not stop the top level's load.
+        quillo::table::DRAFTING.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut interp = Interp::new(base);
+        let loaded = interp.load_file(path);
+        // A top level that stopped may have stopped at the table that is not there (a row it
+        // puts in as it starts): what the tables declared before it lack is drafted all the same.
+        match (quillo::migrate::draft_to_file(&mut interp, path), loaded) {
+            (Ok((said, _)), Ok(_)) => {
+                println!("{}", said);
+                0
+            }
+            // Drafted: the stop is said, and may be the draft's to end.
+            (Ok((said, true)), Err(e)) => {
+                eprintln!("quillo: the program's top level stopped: {:#}", e);
+                println!("{}", said);
+                0
+            }
+            (Ok((_, false)), Err(e)) => {
+                eprintln!("quillo: {:#}", e);
+                1
+            }
+            (Err(why), Ok(_)) => {
+                eprintln!("quillo: {}", why);
+                1
+            }
+            (Err(why), Err(e)) => {
+                eprintln!("quillo: {:#}", e);
+                eprintln!("quillo: {}", why);
+                1
+            }
+        }
+    })
+}
 
 /// The options of `quillo policy`.
 const POLICY_OPTIONS: &[&str] = &["--policy"];
@@ -1298,6 +1423,7 @@ fn help_asked(args: &[String]) -> Option<&'static str> {
         "new" => quillo::new::USAGE,
         "confirm" => quillo::confirm::USAGE,
         "test" => quillo::testing::USAGE,
+        "migrate" => MIGRATE_USAGE,
         _ => USAGE,
     })
 }

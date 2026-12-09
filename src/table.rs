@@ -1499,6 +1499,62 @@ fn catalog(d: Dialect) -> &'static str {
     }
 }
 
+/// A declared table the database does not hold as declared.
+pub struct Gap {
+    pub line: u32,
+    pub table: String,
+    pub ty: String,
+    /// The columns the database has for it: none where it has no such table.
+    pub has: Vec<String>,
+    /// The record's fields with no column, all of them where there is no table: each with its
+    /// type and the default the record gives it.
+    pub fields: Vec<(String, crate::ast::Ty, Option<crate::ast::Expr>)>,
+}
+
+/// Each table the program declared against the database it opened: the tables that are not
+/// there and the fields with no column, in the order they are declared. An `Err` says why the
+/// database could not be asked.
+#[cold]
+#[inline(never)]
+pub fn gaps(it: &mut Interp) -> Result<(Dialect, Vec<Gap>), &'static str> {
+    let mut tables: Vec<Arc<Map>> = crate::value::scope_vars(&it.globals).into_iter().filter_map(|(_, v)| declared(&v)).collect();
+    if tables.is_empty() {
+        return Err("it declares no table");
+    }
+    let line_of = |t: &Map| if let Some(Value::Int(n)) = t.get(LINE) { *n as u32 } else { 0 };
+    tables.sort_by_key(|t| line_of(t));
+    tables.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    // A program that has opened no database is not given the default one here, which asking for
+    // it would open.
+    if it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
+        return Err("it opens no database as it starts");
+    }
+    let Ok(d) = crate::db::backend_on(it, None).map(|b| b.dialect()) else { return Err("its database is one for each tenant or several shards, and none is open as it starts") };
+    // SQLite and MySQL read a column's name in any case; PostgreSQL reads a quoted one exactly.
+    let exact = d == Dialect::Postgres;
+    let mut out = Vec::new();
+    for t in &tables {
+        let (Some(Value::Str(table)), Some(Value::Str(ty))) = (t.get(NAME), t.get(TYPE)) else { continue };
+        // A type that is no record is the first call's to say, and `quillo check`'s.
+        let Some(td) = it.types.get(&**ty).filter(|td| td.is_record()).cloned() else { continue };
+        let Ok(Value::List(rows)) = crate::db::query(it, vec![Value::str(catalog(d)), Value::Str(table.clone())], line_of(t)) else { continue };
+        let has: Vec<String> = rows.iter().filter_map(|r| if let Value::Map(m) = r { m.get("name").map(|n| n.display()) } else { None }).collect();
+        let fields: Vec<_> = fields(&td)
+            .iter()
+            .filter(|(f, _)| !has.iter().any(|c| if exact { c == f } else { c.eq_ignore_ascii_case(f) }))
+            .map(|(f, fty)| (f.clone(), fty.clone(), td.defaults.iter().find(|(n, _)| n == f).map(|(_, e)| e.clone())))
+            .collect();
+        // A table that is not there is a gap whatever the record holds, one of no field too.
+        if has.is_empty() || !fields.is_empty() {
+            out.push(Gap { line: line_of(t), table: table.to_string(), ty: ty.to_string(), has, fields });
+        }
+    }
+    Ok((d, out))
+}
+
+/// Set by `quillo migrate draft`, which reads the gaps itself: the start is not stopped by them.
+pub static DRAFTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Each table the program declared, held to the database it opened: a table that is not there,
 /// and a field of the record the table has no column for, stop the start, each said with what
 /// the database has. A program that declares no table asks nothing. Where the database cannot
@@ -1509,41 +1565,22 @@ pub fn at_start(it: &mut Interp) -> Result<(), crate::error::QuilloError> {
     if DECLARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
         return Ok(());
     }
-    let mut tables: Vec<Arc<Map>> = crate::value::scope_vars(&it.globals).into_iter().filter_map(|(_, v)| declared(&v)).collect();
-    if tables.is_empty() {
+    if DRAFTING.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
     }
-    let line_of = |t: &Map| if let Some(Value::Int(n)) = t.get(LINE) { *n as u32 } else { 0 };
-    tables.sort_by_key(|t| line_of(t));
-    tables.dedup_by(|a, b| Arc::ptr_eq(a, b));
-    // A program that has opened no database is not given the default one here, which asking for
-    // it would open.
-    if it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
-        return Ok(());
-    }
-    let Ok(d) = crate::db::backend_on(it, None).map(|b| b.dialect()) else { return Ok(()) };
-    // SQLite and MySQL read a column's name in any case; PostgreSQL reads a quoted one exactly.
-    let exact = d == Dialect::Postgres;
-    let mut wrong: Vec<(u32, String)> = Vec::new();
-    for t in &tables {
-        let (Some(Value::Str(table)), Some(Value::Str(ty))) = (t.get(NAME), t.get(TYPE)) else { continue };
-        // A type that is no record is the first call's to say, and `quillo check`'s.
-        let Some(td) = it.types.get(&**ty).filter(|td| td.is_record()).cloned() else { continue };
-        let Ok(Value::List(rows)) = crate::db::query(it, vec![Value::str(catalog(d)), Value::Str(table.clone())], line_of(t)) else { continue };
-        let has: Vec<String> = rows.iter().filter_map(|r| if let Value::Map(m) = r { m.get("name").map(|n| n.display()) } else { None }).collect();
-        if has.is_empty() {
-            wrong.push((line_of(t), format!("`table {}: {}`: the database has no table `{}` (a migration makes it: the declaration creates nothing)", table, ty, table)));
+    let Ok((_, gaps)) = gaps(it) else { return Ok(()) };
+    let Some(first) = gaps.first() else { return Ok(()) };
+    let mut said: Vec<String> = Vec::new();
+    for g in &gaps {
+        if g.has.is_empty() {
+            said.push(format!("`table {}: {}`: the database has no table `{}` (a migration makes it: the declaration creates nothing)", g.table, g.ty, g.table));
             continue;
         }
-        for (f, fty) in fields(&td) {
-            if !has.iter().any(|c| if exact { c == f } else { c.eq_ignore_ascii_case(f) }) {
-                wrong.push((line_of(t), format!("`table {}: {}`: `{}.{}` is declared {}; the database has no such column (`{}` has {})", table, ty, table, f, fty.text(), table, has.join(", "))));
-            }
+        for (f, fty, _) in &g.fields {
+            said.push(format!("`table {}: {}`: `{}.{}` is declared {}; the database has no such column (`{}` has {})", g.table, g.ty, g.table, f, fty.text(), g.table, g.has.join(", ")));
         }
     }
-    let Some((line, _)) = wrong.first() else { return Ok(()) };
-    let said: Vec<&str> = wrong.iter().map(|(_, m)| m.as_str()).collect();
-    Err(crate::error::QuilloError::new(said.join("\n"), *line))
+    Err(crate::error::QuilloError::new(said.join("\n"), first.line))
 }
 
 #[cfg(test)]
