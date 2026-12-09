@@ -9,7 +9,7 @@ use std::process::Command;
 
 const APP: &str = r#"db.open(":memory:")
 db.exec("create table notes (id integer primary key, owner int not null, text text not null, done boolean not null default false, secret text default 'argon2-SECRET')")
-db.exec("insert into notes (owner, text) values (1, 'first'), (2, 'not shown')")
+db.exec("insert into notes (owner, text) values (1, 'first'), (2, 'row-of-another')")
 type Note = { id: int, owner: int, text: str, done: bool = false }
 table notes: Note {
     read: { owner: 1 }
@@ -45,7 +45,11 @@ fn a_page_reads_and_writes_a_table_through_its_doors() {
         sent.push_str(&support::send(s.port, "GET", &format!("/_quillo/{}", src), &[], "").body);
     }
     assert!(sent.contains("__notes_where_") && sent.contains("__notes_insert_"), "{}", &sent[..sent.len().min(2000)]);
-    for absent in ["argon2", "secret", "select ", "insert into", "$read", "$write", "__table", "not shown"] {
+    // Words the runtime's own text does not hold: under QUILLO_RUNTIME_COVERAGE (CI) it is sent
+    // with its comments, which say "select " of the element and "not shown" of a node; the test
+    // first looked for those two and failed there (FEEDBACK114.md, decisions 2 and 3, found by
+    // CI; branch feedback114-table).
+    for absent in ["argon2", "secret", "select *", "select \"", "from \"notes\"", "delete from", "insert into", "$read", "$write", "__table", "row-of-another"] {
         assert!(!sent.contains(absent), "{} is in what the browser is sent", absent);
     }
     let script = r##"(async () => {
