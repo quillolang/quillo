@@ -9476,6 +9476,59 @@ MySQL and MariaDB take the MySQL driver's options:
   (`REQUIRE X509`).
 - `require_ssl=true` asks for TLS on this machine; `require_ssl=false` turns it off.
 
+### Tables
+
+`table` says that a table of the database holds one record, and gives it six calls, the
+same on SQLite, PostgreSQL and MySQL/MariaDB. Anything else stays SQL: `db.query` is not
+replaced.
+
+```quillo
+type Note = { id: int, owner: int, text: str, done: bool = false, price: dec? }
+table notes: Note
+
+fn open_notes(owner: int) -> list<Note> with db {
+    return notes.where({ owner: owner, done: false }, { order: "-id", limit: 20 })?
+}
+
+notes.find(7)                                  // the row with that id as a Note, or null
+notes.where({ id: [1, 3, 9] })                 // a list is its items: in (?, ?, ?)
+notes.where({ price: null })                   // null is `is null`
+notes.where()                                  // every row
+notes.count({ done: false })                   // an int
+notes.insert({ owner: 1, text: "milk" })       // the new row, with the id the database made
+notes.update(7, { done: true })                // the row after the change, or null
+notes.delete(7)                                // true when a row went
+```
+
+- The declaration is one line at the top of a file: the table's name in the database, a
+  colon, the record its rows are. It creates nothing: the table is made by a migration, as
+  before. `table` is still a name anywhere else (`let table = 1`).
+- A filter is a map from column to value, and its parts are joined by `and`. `where`
+  takes a second map: `order` (a column, `"-created"` for the newest first, or a list of
+  them), `limit`, and `offset` with a `limit`.
+- A row is the record: the statement asks for the record's fields and no other, so a
+  column the type does not name (`password_hash`) is never read, and a `dec` kept as text
+  comes back a `dec`. A field that may be null is left out when the column is null, and
+  one with a default takes it, as `Note(row)` has it. A row that is not the record (a null
+  where the type says `str`) is an error, not a wrong value.
+- `find`, `update` and `delete` go by the column `id`; a record with no `id` field has
+  `where`, `count` and `insert`.
+- `quillo check` knows the columns: `notes.where({ dne: 1 })`, `{ order: "created" }` on a
+  record with no such field, `notes.first()` and `n.txt` on a row are errors before the
+  program runs. A table's call needs the `db` effect, and a component cannot make one:
+  it calls a `server fn`.
+- A column's name reaches the SQL only when it is a field of the record, so a filter whose
+  columns come from a request (`notes.where(set({}, request.query.by, 1))`) cannot name
+  another column or carry SQL: it is refused, and the visitor sees `internal error`. It
+  can still name any field of the record, so do not put a field there that a visitor
+  should not search by.
+- A statement the database refuses (a duplicate key, a missing table) is an error value,
+  as `db.query`'s is. Calls inside `db.transaction` are part of it, and a `live` loader
+  that reads a table wakes when one of its calls writes to it.
+- The cost, measured on SQLite: a call takes about 13% more instructions than the same
+  statement written out with `db.one` or `db.query`. The SQL of each shape of call is made
+  once and kept.
+
 ### Several databases
 
 `db` is the program's database. `db.connect(target)` opens another, with the same

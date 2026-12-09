@@ -1964,6 +1964,41 @@ impl Parser {
                     }
                     self.restore(saved);
                 }
+                // `table notes: Note`: a table of the database whose rows are the record `Note`,
+                // called as `notes.where({ done: false })` (src/table.rs). A name, a colon and a
+                // type's name are nothing else at the start of a statement, so `table` stays a
+                // name (FEEDBACK114.md, the `table` layer; branch feedback114-table).
+                "table" if top => {
+                    let saved = self.save();
+                    self.next()?;
+                    let next = self.peek()?;
+                    let same_line = self.line()? == line;
+                    let name = match next {
+                        Tok::Ident(n) if same_line && !KEYWORDS.contains(&n.as_str()) => Some(n),
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        self.next()?;
+                        if self.at(&Tok::Colon)? && self.line()? == line {
+                            self.next()?;
+                            let ty = match self.peek()? {
+                                Tok::Ident(t) if self.line()? == line && crate::ast::is_type_name(&t) => t,
+                                _ => return Err(QuilloError::new(format!("`table {}:` is followed by the record its rows are, a type's name: `table {}: Note`", name, name), line)),
+                            };
+                            self.next()?;
+                            if self.at(&Tok::LBrace)? && self.line()? == line {
+                                return Err(QuilloError::new(format!("`table {}: {}` takes no block: a table is declared on one line", name, ty), line));
+                            }
+                            let call = Expr::Call(
+                                Box::new(Expr::Ident("__table".into(), line)),
+                                vec![Expr::Lit(Lit::Str(name.as_str().into())), Expr::Lit(Lit::Str(ty.as_str().into()))],
+                                line,
+                            );
+                            return Ok(Stmt::Let(Pattern::Bind(name.as_str().into()), call, line));
+                        }
+                    }
+                    self.restore(saved);
+                }
                 // `build "/app.css" = tailwind(...)`: made once the port is open, beside the requests,
                 // where top-level work held the port shut; a request for it that comes first waits for
                 // it (FEEDBACK37.md, Q-454; branch feedback36-39). Otherwise `build` is a name.

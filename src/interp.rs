@@ -7566,6 +7566,17 @@ impl Interp {
                     argv.push(Value::str(name.as_str()));
                     Value::Builtin(&("__site_call", crate::sites::call))
                 }
+                // `notes.where(...)` on a `table`: its call of that name, on a value a `table`
+                // declaration made and no other map (FEEDBACK114.md, the `table` layer; branch
+                // feedback114-table).
+                None if crate::table::is_table(&recv) => match crate::table::method(name) {
+                    Some(f) => {
+                        argv.push(recv);
+                        argv.push(Value::str(name.as_str()));
+                        Value::Builtin(f)
+                    }
+                    None => return fail(line, crate::table::no_call(&recv, name)),
+                },
                 None => match lookup(env, name).filter(|f| matches!(f, Value::Func(_) | Value::Builtin(..))) {
                     // `str.upper("a")`, `int.parse("5")`: the builtin of a type's name, used as a
                     // module (FEEDBACK108.md, Q-1626; branch feedback107-109).

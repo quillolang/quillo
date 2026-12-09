@@ -805,6 +805,13 @@ impl Map {
         self
     }
 
+    /// `made`, where the map is (FEEDBACK114.md, the `table` layer: a row the database gave is
+    /// marked as its record without a new map; branch feedback114-table).
+    #[inline(always)]
+    pub fn mark_made(&mut self, mark: u64) {
+        self.mark = (self.mark & NESTS) | mark;
+    }
+
     /// `IndexMap::insert`, which clears the record mark (a change) and notes a list or map put in
     /// (`NESTS`). In place of the `DerefMut` one, which would take any value for one.
     #[inline(always)]

@@ -225,7 +225,7 @@ const READS: &[&str] = &[
     "print", "now", "date.now", "date.today", "sleep", "env", "args", "platform", "file", "files", "read_file", "read_upload", "image.info", "check_program",
     // The database and the network, which say what they changed by themselves when it is a table
     // (`own_seqs`). A transaction is what is run in it.
-    "db.query", "db.one", "db.all", "db.on", "db.shards", "db.tenants", "db.tenant_exists", "db.sql_name", "db.error_kind", "db.system", "db.connect", "db.transaction",
+    "db.query", "db.one", "db.table_read", "db.all", "db.on", "db.shards", "db.tenants", "db.tenant_exists", "db.sql_name", "db.error_kind", "db.system", "db.connect", "db.transaction",
     "http.get", "later.status", "channel.peers", "media.streams",
 ];
 
@@ -236,7 +236,7 @@ const ACTS: &[&str] = &[
     "exit", "stdin", "read_line", "notify", "random", "random_int", "uuid", "crypto.token", "crypto.hash_password", "write_file", "delete_file", "save_upload",
     "image.convert", "run_script", "publish", "redirect", "respond", "stream", "events", "listen", "set_cookie", "delete_cookie", "set_session", "end_session", "idempotent",
     "mcp_token", "revoke_mcp_token", "http.post", "http.put", "http.patch", "http.delete", "http.request", "http.stream", "db.exec", "db.exec_many", "db.migrate", "db.open", "db.own_setup", "db.atomic", "new_tenant",
-    "__service", "__service_later", "__site_call", "__site", "__built", "__callers", "schedule", "translations", "locale_from", "tenant_from", "allow_cross_site", "moves_in_place", "site_headers",
+    "__service", "__service_later", "__site_call", "__site", "__table", "db.table_write", "__built", "__callers", "schedule", "translations", "locale_from", "tenant_from", "allow_cross_site", "moves_in_place", "site_headers",
     "page_head", "accept_calls", "style_with", "ready", "channel.on", "channel.send", "channel.broadcast", "channel.open", "receive", "media.rtp", "media.close", "media.on", "udp.listen",
     "udp.send", "udp.reply",
     // The browser's, and a message sent; a sealed user is for this session and time
@@ -290,7 +290,7 @@ mod tests {
         let env = crate::value::Scope::root();
         crate::builtins::install(&env);
         // Not in the scope: a site's functions, and those of what `db.shards` gives.
-        let mut out = vec!["__site_call", "db.on", "db.all"];
+        let mut out = vec!["__site_call", "db.on", "db.all", "db.table_read", "db.table_write"];
         for (_, v) in crate::value::scope_vars(&env) {
             match v {
                 Value::Builtin(&(n, _)) => out.push(n),

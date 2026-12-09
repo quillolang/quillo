@@ -2354,6 +2354,7 @@ const BUILTINS: &[(&str, &str, &str)] = &[
     ("files", "str, str | null=, map | null=", "response"),
     ("redirect", "str, int=", "response"),
     ("__site", "str, any", "any"),
+    ("__table", "str, str", "any"),
     ("__built", "str, fn", "response"),
     ("classes", "", "list"),
     ("accept_calls", "map", "null"),
@@ -4291,6 +4292,9 @@ struct Checker {
     written_gave_up: bool,
     /// The names `site` declared (FEEDBACK33.md, Q-412; branch feedback27-35-fixes).
     sites: HashSet<String>,
+    /// The tables `table notes: Note` declares, each with its record's name (FEEDBACK114.md, the
+    /// `table` layer; branch feedback114-table).
+    tables: HashMap<String, String>,
     /// Files' text to use instead of what is on disk.
     overrides: HashMap<PathBuf, String>,
     globals: HashMap<String, Var>,
@@ -4647,6 +4651,7 @@ impl Checker {
             returning: false,
             written_gave_up: false,
             sites: HashSet::new(),
+            tables: HashMap::new(),
             overrides: HashMap::new(),
             globals,
             scopes: Vec::new(),
@@ -5869,6 +5874,7 @@ impl Checker {
                         if matches!(&**f, Expr::Ident(s, _) if s == "__site") {
                             self.sites.insert(n.to_string());
                         }
+                        self.table_declared(n, e);
                     }
                     self.line = *line;
                     self.scopes.clear();
@@ -6373,6 +6379,12 @@ impl Checker {
                     called.insert(&**obj as *const Expr);
                     self.reach_builtin(&format!("{}.{}", m, f), first, true, r);
                 }
+                // A table's call reaches the database as the builtin it is (FEEDBACK114.md, the
+                // `table` layer; branch feedback114-table).
+                Expr::Ident(m, _) if self.table_call(m, f).is_some() => {
+                    called.insert(&**obj as *const Expr);
+                    self.reach_builtin(self.table_call(m, f).unwrap_or_default(), None, true, r);
+                }
                 // The program's own service: inside the program only when its code, read as a
                 // program of its own, stays inside (B.3, found in review).
                 Expr::Ident(m, _) if self.services.contains_key(m.as_str()) => {
@@ -6609,7 +6621,9 @@ impl Checker {
                 }
                 _ => note(&mut r.writes, format!("`{}` of a statement not written in the program", name)),
             },
-            "db.error_kind" | "db.sql_name" => {}
+            // A table's `find`, `where` and `count` are a `select` of its record's columns, made
+            // by Quillo (FEEDBACK114.md, the `table` layer; branch feedback114-table).
+            "db.error_kind" | "db.sql_name" | "db.table_read" => {}
             // `with_tenant` runs its function on another tenant's database, outside the
             // transaction a tool that only reads is run in.
             n if n.starts_with("db.") || n == "idempotent" || n == "later.status" || n == "with_tenant" => note(&mut r.writes, format!("`{}`", n)),
@@ -6902,6 +6916,7 @@ impl Checker {
             Expr::Ident(n, _) => program(n),
             Expr::Field(obj, f, _) => match &**obj {
                 Expr::Ident(m, _) if self.module_named(m) => builtin(&format!("{}.{}", m, f)),
+                Expr::Ident(m, _) if self.table_call(m, f).is_some() => builtin(self.table_call(m, f).unwrap_or_default()),
                 // A service's function runs with the call's asking: it asks the user when it does,
                 // and changes something unless it is seen whole to write nothing (FEEDBACK56.md,
                 // Part F; branch feedback56).
@@ -10028,6 +10043,7 @@ impl Checker {
                     if matches!(&**f, Expr::Ident(s, _) if s == "__site") {
                         self.sites.insert(n.to_string());
                     }
+                    self.table_declared(n, e);
                 }
                 if let Pattern::Bind(n) = p {
                     self.note_page_let(*n, e, s);
@@ -10614,6 +10630,9 @@ impl Checker {
                 // feedback51-fixes).
                 } else if (self.services.contains_key(m) || self.sites.contains(m)) && !d.params.iter().any(|p| p.name == m) {
                     mask |= crate::ast::effect_bit("http");
+                } else if self.tables.contains_key(m) && !d.params.iter().any(|p| p.name == m) {
+                    // A table's call, as the database's (FEEDBACK114.md; branch feedback114-table).
+                    mask |= crate::ast::effect_bit("db");
                 } else if self.sql_var(m) == SqlVar::Conn && !d.params.iter().any(|p| p.name == m) {
                     // A connection's call, as `db`'s (Q-488).
                     mask |= builtin_effect(&format!("db.{}", f));
@@ -10676,6 +10695,8 @@ impl Checker {
                                 builtin_effect(&rf.name)
                             } else if self.services.contains_key(m) || self.sites.contains(m) {
                                 crate::ast::effect_bit("http")
+                            } else if self.tables.contains_key(m) {
+                                crate::ast::effect_bit("db")
                             } else {
                                 0
                             };
@@ -10850,6 +10871,7 @@ impl Checker {
                     None => match rf.name.split_once('.') {
                         Some((m, _)) if MODULES.contains(&m) => builtin_effect(&rf.name),
                         Some((m, _)) if self.services.contains_key(m) || self.sites.contains(m) => crate::ast::effect_bit("http"),
+                        Some((m, _)) if self.tables.contains_key(m) => crate::ast::effect_bit("db"),
                         _ => 0,
                     },
                 };
@@ -10892,6 +10914,8 @@ impl Checker {
                         builtin_effect(&n)
                     } else if (self.services.contains_key(m) || self.sites.contains(m)) && !d.params.iter().any(|p| p.name == m) {
                         crate::ast::effect_bit("http")
+                    } else if self.tables.contains_key(m) && !d.params.iter().any(|p| p.name == m) {
+                        crate::ast::effect_bit("db")
                     } else if self.sql_var(m) == SqlVar::Conn && !d.params.iter().any(|p| p.name == m) {
                         // A connection's call, named as `db`'s is, as `fn_effects` reads it
                         // (FEEDBACK80.md, Q-1261, found by the coverage tests of feedback72-81;
@@ -11348,6 +11372,116 @@ impl Checker {
             None if crate::policy::ceiling() != ALL_EFFECTS => self.error(format!("`{}` needs {}, which {} does not allow", what, need, crate::policy::get().effects_source())),
             None => self.error(format!("`{}` needs {}, which is not allowed here", what, need)),
         }
+    }
+
+    // ---- tables (FEEDBACK114.md, the `table` layer; branch feedback114-table) ----
+
+    /// `table notes: Note`, which the parser writes `let notes = __table("notes", "Note")`.
+    fn table_declared(&mut self, n: &str, e: &Expr) {
+        if let Expr::Call(f, args, _) = e {
+            if let (Expr::Ident(s, _), [Expr::Lit(Lit::Str(_)), Expr::Lit(Lit::Str(ty))]) = (&**f, args.as_slice()) {
+                if s == "__table" {
+                    self.tables.insert(n.to_string(), ty.to_string());
+                }
+            }
+        }
+    }
+
+    /// The builtin `m.f(...)` is when `m` is a table: the one that reads or the one that writes,
+    /// by which every pass that knows `db.query` from `db.exec` knows a table's call.
+    fn table_call(&self, m: &str, f: &str) -> Option<&'static str> {
+        if !self.tables.contains_key(m) {
+            return None;
+        }
+        Some(match f {
+            "insert" | "update" | "delete" => "db.table_write",
+            _ => "db.table_read",
+        })
+    }
+
+    /// A call on a table, checked: that the table has the call, that it is not made in a
+    /// component, the effect, how many arguments, and each column written in the call against
+    /// the record's fields (Q-1812: a misspelt column was a 500 at the request). Its answer's
+    /// type, or None for a call that is not a table's.
+    fn table_called(&mut self, callee: &Expr, args: &[Expr]) -> Option<T> {
+        let Expr::Field(o, f, _) = callee else { return None };
+        let Expr::Ident(s, _) = &**o else { return None };
+        if self.is_local(s) {
+            return None;
+        }
+        let ty = self.tables.get(s.as_str())?.clone();
+        let (s, f) = (s.to_string(), f.as_str());
+        let line = self.line;
+        for a in args {
+            self.expr(a);
+        }
+        self.line = line;
+        if let Some(c) = self.in_component() {
+            self.error(format!("`{s}.{f}()` asks the database on the server, and <{c}> also runs in the browser: call it in a `server fn`"));
+        }
+        let db = crate::ast::effect_bit("db");
+        if let Some((allowed, restrictor)) = self.fns.last().map(|x| (x.allowed, x.restrictor.clone())) {
+            if db & !allowed != 0 {
+                self.effect_error(&format!("{}.{}", s, f), db, restrictor.as_ref());
+            }
+        }
+        if crate::table::method(f).is_none() {
+            self.error(crate::table::no_call_said(&s, f));
+            return Some(T::ANY);
+        }
+        let Some(td) = record(&ty).filter(|td| td.is_record()) else {
+            self.error(crate::table::no_record_said(&s, &ty));
+            return Some(T::ANY);
+        };
+        let names: Vec<&str> = td.ty.fields.as_deref().unwrap_or(&[]).iter().map(|(k, _)| k.as_str()).collect();
+        if args.len() > crate::table::most_args(f) {
+            self.error(crate::table::too_many_said(&s, f, args.len()));
+        }
+        if matches!(f, "find" | "update" | "delete") && !names.contains(&"id") {
+            self.error(crate::table::no_id_said(&s, f, &ty));
+        }
+        // The columns written in the call: a map's keys, and `order`'s text.
+        let (cols, what) = match f {
+            "where" | "count" => (args.first(), "the filter's"),
+            "insert" => (args.first(), "the row's"),
+            "update" => (args.get(1), "the field"),
+            _ => (None, ""),
+        };
+        let mut wrong: Vec<String> = Vec::new();
+        if let Some(Expr::Map(m)) = cols {
+            wrong.extend(m.iter().filter(|(k, _)| !names.contains(&k.as_str())).map(|(k, _)| crate::table::no_column_said(&s, f, what, k, &ty, &names)));
+        }
+        if let ("where", Some(Expr::Map(opts))) = (f, args.get(1)) {
+            for (k, v) in opts {
+                let texts: Vec<&str> = match (k.as_str(), v) {
+                    ("order", Expr::Lit(Lit::Str(t))) => vec![&**t],
+                    ("order", Expr::List(l)) => l.iter().filter_map(|x| if let Expr::Lit(Lit::Str(t)) = x { Some(&**t) } else { None }).collect(),
+                    ("order" | "limit" | "offset", _) => Vec::new(),
+                    (other, _) => {
+                        wrong.push(format!("`{}.where` has no option `{}`: it takes order, limit and offset", s, other));
+                        Vec::new()
+                    }
+                };
+                for t in texts {
+                    let col = t.strip_prefix('-').unwrap_or(t);
+                    if !names.contains(&col) {
+                        wrong.push(crate::table::no_column_said(&s, f, "the order's", col, &ty, &names));
+                    }
+                }
+            }
+        }
+        for w in wrong {
+            self.error(w);
+        }
+        let named = Ty { names: vec![ty.clone()], optional: false, elem: None, fields: None };
+        let failed = T::error(STR);
+        Some(match f {
+            "where" => ty_t(&Ty { names: vec!["list".into()], optional: false, elem: Some(Box::new(named)), fields: None }).union(failed),
+            "find" | "update" => ty_t(&named).union(T::of(NIL)).union(failed),
+            "insert" => ty_t(&named).union(failed),
+            "count" => T::of(INT).union(failed),
+            _ => T::of(BOOL).union(failed),
+        })
     }
 
     // ---- patterns ------------------------------------------------------
@@ -11978,7 +12112,12 @@ impl Checker {
                 // for the browser (`browser_global`; FEEDBACK108.md, Q-1622; branch feedback107-109).
                 let styling = matches!(&**callee, Expr::Ident(n, _) if n == "__style");
                 self.styling += u32::from(styling);
-                let t = self.call(callee, args, None);
+                // A table's call: what it is given and what it gives (FEEDBACK114.md, the `table`
+                // layer, Q-1812; branch feedback114-table).
+                let t = match self.table_called(callee, args) {
+                    Some(t) => t,
+                    None => self.call(callee, args, None),
+                };
                 self.styling -= u32::from(styling);
                 if job.is_some() {
                     self.job_arg = None;
@@ -20296,6 +20435,13 @@ impl<'a, 'c> GetWalk<'a, 'c> {
                             }
                             "udp.send" | "udp.reply" | "channel.send" | "channel.broadcast" => self.write(format!("`{}`", full), line),
                             _ => {}
+                        }
+                    }
+                    // A table's call that writes, as `db.exec` with a statement that does
+                    // (FEEDBACK114.md, the `table` layer; branch feedback114-table).
+                    None if self.ck.tables.contains_key(m.as_str()) && !self.cx.fns.contains_key(m.as_str()) => {
+                        if matches!(name.as_str(), "insert" | "update" | "delete") {
+                            self.write(format!("`{}.{}`", m, name), line);
                         }
                     }
                     // A call of another program, unless its code is read and does not surely write.

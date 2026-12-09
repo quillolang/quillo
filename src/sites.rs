@@ -24,10 +24,17 @@ static JARS: Mutex<Option<HashMap<String, Vec<(String, String)>>>> = Mutex::new(
 /// where they said, with the site's cookies (FEEDBACK51.md, Q-640; branch feedback51-fixes).
 static DECLARED: Mutex<Vec<Arc<Map>>> = Mutex::new(Vec::new());
 
+/// The mark a site's map carries where a record's carries its type's number (`Map::made_as`): no
+/// type has it, and a change to the map clears it.
+const MARK: u64 = (1 << 62) | 1;
+
 /// A value's site, if a `site` declaration made it.
 fn declared(v: &Value) -> Option<Arc<Map>> {
     let Value::Map(m) = v else { return None };
-    let ours = m.contains_key("$site") && DECLARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|d| Arc::ptr_eq(d, m));
+    // By its mark first, one compare where the search for a `$site` key cost every method call
+    // on a map; a table's value is told the same way (FEEDBACK114.md, the `table` layer, whose
+    // own compare this pays for: measured old against new; branch feedback114-table).
+    let ours = m.made_as() == MARK && DECLARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|d| Arc::ptr_eq(d, m));
     ours.then(|| m.clone())
 }
 
@@ -72,7 +79,7 @@ pub fn declare(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let m = match all.iter().find(|d| same(d, "$site") && same(d, "$url") && d.contains_key("$refused") == m.contains_key("$refused")) {
         Some(d) => d.clone(),
         None => {
-            let m = Arc::new(m);
+            let m = Arc::new(m.made(MARK));
             all.push(m.clone());
             m
         }

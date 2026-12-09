@@ -51,6 +51,7 @@ pub mod jobs;
 pub mod modules;
 pub mod policy;
 pub mod svcauth;
+pub mod table;
 pub mod txn;
 // What a program's files reach, and what was confirmed of it (FEEDBACK83.md, Q-1300; branch
 // feedback82-85).

@@ -3933,7 +3933,9 @@ pub fn public_env<'a>(callee: &Expr, args: &'a [Expr]) -> Option<&'a str> {
 /// public bundle: a vault's or a `.env` file's through a plugin, a generated signing key, a secret
 /// on the command line (FEEDBACK75.md, Q-1063; branch feedback75).
 /// And `uuid`, which makes a session id or a token as `crypto` does (Q-1063, review).
-pub(crate) const PRIVATE_SOURCES: &[&str] = &["env", "read_file", "file", "db", "http", "args", "read_line", "stdin", "run_script", "crypto", "__site", "uuid"];
+/// And a table (`table notes: Note` is `let notes = __table(...)`), whose calls ask the database
+/// (FEEDBACK114.md, the `table` layer; branch feedback114-table).
+pub(crate) const PRIVATE_SOURCES: &[&str] = &["env", "read_file", "file", "db", "http", "args", "read_line", "stdin", "run_script", "crypto", "__site", "__table", "uuid"];
 
 /// Top-level variables whose value comes, directly or through other such
 /// variables, from `PRIVATE_SOURCES`, a service, or a function that uses
@@ -4202,7 +4204,7 @@ fn source_does(n: &str) -> &'static str {
     match n {
         "read_file" | "file" => "reads a file",
         "env" => "reads the server's environment",
-        "db" => "uses the database",
+        "db" | "__table" => "uses the database",
         "http" | "__site" => "calls a site from the server",
         "args" | "read_line" | "stdin" => "reads the server's command line or input",
         "run_script" => "runs a script",
@@ -4222,6 +4224,9 @@ pub(crate) fn private_reason(name: &str, at: &PrivateAt, file: Option<&str>) -> 
         None => format!("line {}", l),
     };
     match at {
+        // A table, as its declaration is written and not as the parser passes it on
+        // (FEEDBACK114.md, the `table` layer; branch feedback114-table).
+        PrivateAt::Made(what, l) if what.starts_with("__table(") => format!("`{}` is a table of the database, declared on the server ({}), which would be sent to every browser", name, place(*l)),
         PrivateAt::Made(what, l) => format!("`{}` is made by `{}` on the server ({}), which would be sent to every browser", name, what, place(*l)),
         PrivateAt::From(what, l) => format!("`{}` comes from `{}` on the server ({}), which would be sent to every browser", name, what, place(*l)),
         PrivateAt::InFn(path, n, l) => {

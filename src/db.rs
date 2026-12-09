@@ -5854,7 +5854,7 @@ pub(crate) fn warn_lossy_columns(sql: &str) {
 
 /// `db.exec(sql, ...params)`: `{ changes, last_id }`. Without parameters the
 /// text may hold several statements (a schema, for example).
-fn exec(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+pub(crate) fn exec(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     exec_as(it, args, line, false)
 }
 
@@ -7085,12 +7085,12 @@ fn read_only_refusal(e: &str) -> bool {
 }
 
 /// `db.query(sql, ...params)`: every row, as maps from column to value.
-fn query(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+pub(crate) fn query(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     query_as(it, args, line, None, false)
 }
 
 /// `db.one(sql, ...params)`: the first row, or null.
-fn one(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+pub(crate) fn one(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     query_as(it, args, line, Some(1), false)
 }
 

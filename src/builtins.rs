@@ -93,6 +93,7 @@ pub fn install(env: &Env) {
         ("moves_in_place", moves_in_place),
         ("site_headers", site_headers),
         ("__site", crate::sites::declare),
+        ("__table", crate::table::declare),
         ("save_upload", save_upload),
         ("read_upload", read_upload),
         ("tenant", tenant),
