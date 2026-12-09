@@ -1741,8 +1741,8 @@ notes.delete(7)                                // true when a row went
   `where`, `count` and `insert`.
 - `quillo check` knows the columns: `notes.where({ dne: 1 })`, `{ order: "created" }` on a
   record with no such field, `notes.first()` and `n.txt` on a row are errors before the
-  program runs. A table's call needs the `db` effect, and a component cannot make one:
-  it calls a `server fn`.
+  program runs. A table's call needs the `db` effect. A component calls a table that has
+  a rule (below); one with no rule it cannot call.
 - A column's name reaches the SQL only when it is a field of the record, so a filter whose
   columns come from a request (`notes.where(set({}, request.query.by, 1))`) cannot name
   another column or carry SQL: it is refused, and the visitor sees `internal error`. It
@@ -1778,7 +1778,7 @@ authors.where({}, { with: "books.author" })     // each author, and the books th
   `by` the column of this table that holds that table's `id`. With no `by` the column is
   the name and `_id` (`author` is `author_id`). The other table may be declared further
   down, and a table may belong to itself (`table cats: Cat { parent: cats }`). The names
-  `read` and `write` are kept for a later release.
+  `read` and `write` are the table's rules (below), so no relation has them.
 - `with` on the table that has the relation gives each row the one row it belongs to under
   the relation's name, or null where the column is null or no such row is there. On the
   other table it gives each row the list of the rows that belong to it, under that table's
@@ -1799,6 +1799,67 @@ authors.where({}, { with: "books.author" })     // each author, and the books th
   so `b.author?.nmae` is an error too. A name that is no relation is refused before any
   statement runs, so a `with` built from a request can name relations and nothing else.
 - `with` is `where`'s; it brings one level (a book's author, not the author's other books).
+
+**In a component.** A component calls a table with no `server fn` between, once the table's
+block says who may read and write its rows:
+
+```quillo
+type Note = { id: int, owner: int, text: str, done: bool = false }
+
+table notes: Note {
+    read:  { owner: session().user }      // the rows a visitor is given
+    write: { owner: session().user }      // the rows a visitor may make, change and remove
+}
+
+component Notes() {
+    state shown = false
+    state mine = live(notes.where({ done: shown }, { order: "-id" }))
+    state draft = ""
+    <div>
+        <ul>{for n in mine ?? [] => <li key={n.id}>{n.text}<button onclick={() => notes.delete(n.id)}>x</button></li>}</ul>
+        <form onsubmit={() => { notes.insert({ text: draft }); draft = "" }}>
+            <input value={draft}/><button>Add</button>
+        </form>
+    </div>
+}
+```
+
+- **A rule** is `all` (every row, for anyone who can reach the page) or the columns a row
+  must have, a map made on the server at each call: `{ owner: session().user }`, or with a
+  list, `{ team: my_teams() }` for any of them. `read:` holds `find`, `where` and `count`;
+  `write:` holds `insert`, `update` and `delete`. A table with no `read:` cannot be read
+  from a component, and one with no `write:` cannot be written: `quillo check` says what to
+  write, and nothing is public by leaving a line out.
+- **Each call is a door made as the program loads.** `notes.where({ done: shown })` in a
+  component becomes a function on the server whose statement is fixed: the table, the
+  columns, the order and what `with` brings are as written in the source. The browser sends
+  the door's name and the values (`shown`), as it does for a `server fn`, to the same
+  address and under the same check of where a request comes from. It never sends a table, a
+  column or a filter, and nothing of the rule is in the page. Anyone can still send a door
+  any values, as with any `server fn`: a value is a value of the statement, never part of it.
+- **The rule is part of the statement.** A read is `... where done = ? and owner = ?`, so a
+  row the rule excludes never leaves the database. `update` and `delete` change a row only
+  if the rule gives it to the visitor; another's row answers as a row that is not there
+  (null, false). `insert` sets the rule's columns to the rule's values whatever the page
+  sent, so `notes.insert({ text: draft, owner: 5 })` makes the visitor's own row. `update`
+  cannot change a column of the `write:` rule. Rows brought by `with` are held to their own
+  table's `read:` rule, which that table must have.
+- **A null in a rule is no row.** `session().user` is null for a visitor who is not signed
+  in: they read nothing (an empty list, null, 0), change nothing, and an `insert` is
+  refused. A rule never becomes `owner is null`.
+- **What is written out.** In a component a filter, a row and the fields to change are maps
+  written in the call (`{ done: shown }`), and `order` and `with` are text written there:
+  what a visitor may filter by, order by or bring is fixed in the source. A value may be
+  any expression. A page that needs a filter built at run time calls a `server fn`.
+- **Where the table is declared.** A component calls a table declared above it in its own
+  file. On the server (a route, a `server fn`, a view) a table's calls have no rule: there
+  the code that calls it is the rule, as before.
+- **What a rule does not say.** A rule compares columns with values. A check it cannot say
+  ("a thread that is not locked", "at most 10 a minute") stays a `server fn`. `read: all`
+  with a `write:` rule is a public list only its owners change.
+- A door is listed where a `server fn` is, under a name made from the table, the call and
+  its shape (`__notes_where_...`), the same on every start; `quillo check` says it as the
+  call you wrote, `notes.where`.
 
 ## Several databases {#standard-library-several-databases}
 

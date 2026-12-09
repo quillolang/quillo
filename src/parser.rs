@@ -354,6 +354,11 @@ pub struct Parser {
     /// The routes of a group after its first, which the program takes after
     /// the statement that gave them (branch route-groups).
     more: Vec<Stmt>,
+    /// The tables declared so far in this file, each with whether its block has a `read:` and a
+    /// `write:` rule; and the doors made for the components' calls of them, which the program
+    /// takes at its end (FEEDBACK114.md, decisions 2 and 3; branch feedback114-table).
+    tables: std::collections::HashMap<String, (bool, bool)>,
+    doors: Vec<Stmt>,
     /// The file's `private` names, renamed once it is parsed (src/privacy.rs;
     /// branch public-private), and what their new names end in.
     privates: std::collections::HashSet<String>,
@@ -904,7 +909,7 @@ impl Parser {
     }
 
     pub fn with_line(src: &str, line: u32) -> Self {
-        Parser { lx: Lexer::new(src, line), peeked: None, in_typedef: false, no_bare_arrow: 0, depth: 0, deepest: 0, ternaries: Default::default(), file: None, styling: None, file_style: None, file_styles: 0, components: 0, callers_ok: false, callers: None, view_next: false, open: Vec::new(), unclosed_at_end: None, top: false, more: Vec::new(),
+        Parser { lx: Lexer::new(src, line), peeked: None, in_typedef: false, no_bare_arrow: 0, depth: 0, deepest: 0, ternaries: Default::default(), file: None, styling: None, file_style: None, file_styles: 0, components: 0, callers_ok: false, callers: None, view_next: false, open: Vec::new(), unclosed_at_end: None, top: false, more: Vec::new(), tables: Default::default(), doors: Vec::new(),
                  privates: Default::default(), privacy_tag: crate::privacy::tag(None, src), implied_ext: false, block_of: "",
                  arrow_at: NO_ARROW, arrow_block: None, after_arrow: None, brace_wanted: None, trial: false, notes: 0, pending: Default::default(),
                  peeked_end: 0, last_end: 0, test_spans: Vec::new(), ret_type: false }
@@ -933,7 +938,7 @@ impl Parser {
                 self.next()?;
             }
             let line = self.line()?;
-            let shape = || format!("a line of `table {}: {}`'s block is a relation, `author: authors` or `author: authors by writer_id`", table, ty);
+            let shape = || format!("a line of `table {}: {}`'s block is a relation, `author: authors` or `author: authors by writer_id`, or a rule, `read: all`", table, ty);
             let name = match self.peek()? {
                 Tok::RBrace => {
                     self.next()?;
@@ -947,11 +952,36 @@ impl Parser {
             if !self.at(&Tok::Colon)? {
                 return Err(QuilloError::new(shape(), line));
             }
-            // The two names kept for who may call the table from a component (decision 3).
-            if name == "read" || name == "write" {
-                return Err(QuilloError::new(format!("`{}:` in `table {}: {}`'s block is kept for the rule of the table's calls in a component, which is not built yet: a relation takes another name", name, table, ty), line));
-            }
             self.next()?;
+            // `read: all`, `write: { owner: session().user }`: who may call the table from a
+            // component, and for which rows (decision 3). The map is made at each call, on the
+            // server: written as a function of no argument.
+            if name == "read" || name == "write" {
+                let said = || format!("`{}:` in `table {}: {}`'s block is the rule of the table's calls in a component: `{}: all` for every row, or the columns a row must have, `{}: {{ owner: session().user }}`", name, table, ty, name, name);
+                let rule = match self.peek()? {
+                    Tok::Ident(w) if w == "all" && self.line()? == line => {
+                        self.next()?;
+                        Expr::Lit(Lit::Str("all".into()))
+                    }
+                    Tok::LBrace if self.line()? == line => {
+                        let (made, nesting) = self.measured(|p| p.parse_expr())?;
+                        match &made {
+                            Expr::Map(m) if !m.is_empty() => arrow(Vec::new(), None, (made, nesting), line, self.file.clone()),
+                            _ => return Err(QuilloError::new(said(), line)),
+                        }
+                    }
+                    _ => return Err(QuilloError::new(said(), line)),
+                };
+                if !matches!(self.peek()?, Tok::Newline | Tok::Semi | Tok::Comma | Tok::RBrace | Tok::Eof) {
+                    return Err(QuilloError::new(said(), line));
+                }
+                let key = format!("${}", name);
+                if out.iter().any(|(k, _)| *k == key) {
+                    return Err(QuilloError::new(format!("`table {}: {}` names `{}` twice", table, ty, name), line));
+                }
+                out.push((key, rule));
+                continue;
+            }
             let target = match self.peek()? {
                 Tok::Ident(t) if self.line()? == line && !KEYWORDS.contains(&t.as_str()) => t,
                 _ => return Err(QuilloError::new(format!("`{}:` in `table {}: {}`'s block is followed by the table those rows are in: `{}: authors`", name, table, ty, name), line)),
@@ -975,6 +1005,122 @@ impl Parser {
             let rel = vec![("table".to_string(), Expr::Lit(Lit::Str(target.as_str().into()))), ("by".to_string(), Expr::Lit(Lit::Str(by.as_str().into())))];
             out.push((name.to_string(), Expr::Map(rel)));
         }
+    }
+
+    /// A table's call written in a component, `notes.where({ done: shown })`, made a door: a
+    /// `server fn` of this file whose body is the call with its columns as written and its
+    /// values as parameters, and here a call of that function with the values. So the browser
+    /// sends a door's name and values, never a table, a column or a filter's shape, and the door
+    /// is one as any `server fn` is: the same address, the same check of where a request comes
+    /// from, the same lists (`quillo confirm`, the policy). The door's call of the table is
+    /// `$where`, which holds the rows to the table's `read:` or `write:` rule (src/table.rs).
+    /// A call of a table with no such rule is left as written, for `quillo check` to refuse
+    /// (FEEDBACK114.md, decisions 2 and 3; branch feedback114-table).
+    fn table_door(&mut self, callee: Box<Expr>, mut args: Vec<Expr>, line: u32) -> PResult<Expr> {
+        // `live(notes.where(...))`, the door inside made already: `live(door, values...)`.
+        if matches!(&*callee, Expr::Ident(l, _) if &**l == "live") && args.len() == 1 {
+            let is_door = |d: &Expr| matches!(d, Expr::Ident(d, _) if self.doors.iter().any(|s| matches!(s, Stmt::Fn(f) if f.name == **d)));
+            if matches!(&args[0], Expr::Call(door, _, _) if is_door(door)) {
+                if let Some(Expr::Call(door, values, _)) = args.pop() {
+                    args.push(*door);
+                    args.extend(values);
+                }
+            }
+            return Ok(Expr::Call(callee, args, line));
+        }
+        let named = match &*callee {
+            Expr::Field(on, call, _) => match &**on {
+                Expr::Ident(table, _) => self.tables.get(&**table).map(|rules| (table.to_string(), call.clone(), *rules)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((table, call, (read, write))) = named else { return Ok(Expr::Call(callee, args, line)) };
+        let ruled = match call.as_str() {
+            "find" | "where" | "count" => read,
+            "insert" | "update" | "delete" => write,
+            _ => false,
+        };
+        // A call of a table with no rule for it is `quillo check`'s to refuse; and the
+        // component's own value of that name is not the table.
+        if !ruled || self.styling.as_ref().is_some_and(|s| s.params.iter().any(|p| *p == table)) {
+            return Ok(Expr::Call(callee, args, line));
+        }
+        // The values the browser sends, in the order written; the call's shape, for the name.
+        let mut values: Vec<Expr> = Vec::new();
+        let mut shape = format!("{}\0{}.{}", self.file.as_deref().unwrap_or(""), table, call);
+        let fixed = |what: &str| QuilloError::new(format!("in a component `{}.{}` takes {} written out, `{{ done: shown }}`: its columns are fixed in the source, and only their values come from the browser (a `server fn` can build one)", table, call, what), line);
+        // Which arguments are maps of columns, and what each is called.
+        let maps: &[(usize, &str)] = match call.as_str() {
+            "where" => &[(0, "its filter"), (1, "its options")],
+            "count" => &[(0, "its filter")],
+            "insert" => &[(0, "the row")],
+            "update" => &[(1, "the fields")],
+            _ => &[],
+        };
+        let mut body: Vec<Expr> = Vec::with_capacity(args.len());
+        for (i, a) in args.into_iter().enumerate() {
+            shape.push('\0');
+            let what = maps.iter().find(|(at, _)| *at == i).map(|(_, w)| *w);
+            body.push(match (what, a) {
+                (Some(_), Expr::Lit(Lit::Nil)) => {
+                    shape.push_str("null");
+                    Expr::Lit(Lit::Nil)
+                }
+                (Some(what), Expr::Map(m)) => {
+                    let mut out = Vec::with_capacity(m.len());
+                    for (k, v) in m {
+                        shape.push_str(&k);
+                        shape.push('=');
+                        // What is written out stays in the door: a value, the columns of an order,
+                        // the relations to bring. Anything else is a value the browser sends.
+                        let literal = match &v {
+                            Expr::Lit(l) => Some(format!("{:?}", l)),
+                            Expr::List(items) if items.iter().all(|x| matches!(x, Expr::Lit(_))) => Some(format!("{:?}", items.iter().map(|x| if let Expr::Lit(l) = x { format!("{:?}", l) } else { String::new() }).collect::<Vec<_>>())),
+                            _ => None,
+                        };
+                        if what == "its options" && literal.is_none() && matches!(k.as_str(), "order" | "with") {
+                            return Err(QuilloError::new(format!("in a component `{}.where`'s `{}` is written out, `{}: \"{}\"`: what a visitor may order by or bring is fixed in the source", table, k, k, if k == "order" { "-id" } else { "author" }), line));
+                        }
+                        match literal {
+                            Some(l) => {
+                                shape.push_str(&l);
+                                out.push((k, v));
+                            }
+                            None => {
+                                shape.push('?');
+                                let p = format!("v{}", values.len());
+                                values.push(v);
+                                out.push((k, Expr::Ident(p.as_str().into(), line)));
+                            }
+                        }
+                        shape.push(';');
+                    }
+                    Expr::Map(out)
+                }
+                (Some(what), _) => return Err(fixed(what)),
+                (None, a) => {
+                    shape.push('?');
+                    let p = format!("v{}", values.len());
+                    values.push(a);
+                    Expr::Ident(p.as_str().into(), line)
+                }
+            });
+        }
+        // FNV-1a over the shape: the same call is the same door on every start, and a page made
+        // before an edit finds its door or none, never another's.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in shape.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+        let name = format!("__{}_{}_{:016x}", table, call, h);
+        if !self.doors.iter().any(|s| matches!(s, Stmt::Fn(f) if f.name == name)) {
+            let params = (0..values.len()).map(|i| Param { name: format!("v{}", i).as_str().into(), ty: None, default: None }).collect();
+            let on = Expr::Field(Box::new(Expr::Ident(table.as_str().into(), line)), format!("${}", call), line);
+            let made = Expr::Call(Box::new(on), body, line);
+            self.doors.push(Stmt::Fn(Arc::new(FnDef { name: name.clone(), params, ret: None, err: None, effects: None, server: true, mcp: false, component: false, test: false, body: made, line, nesting: 4, file: self.file.clone(), doc: None, hot: Default::default(), request_use: Default::default(), runs_by_itself: Default::default(), run: crate::script::parsing_run() })));
+        }
+        Ok(Expr::Call(Box::new(Expr::Ident(name.as_str().into(), line)), values, line))
     }
 
     fn peek(&mut self) -> PResult<Tok> {
@@ -1575,6 +1721,8 @@ impl Parser {
                 if self.file_style.is_some() && self.components == 0 {
                     return Err(QuilloError::new("a file's `style` styles the components declared in it, and this file has none", self.lx.line));
                 }
+                // The doors of the components' table calls, functions of the file as any other.
+                out.append(&mut self.doors);
                 // `private` names: renamed in the whole file (src/privacy.rs).
                 if !self.privates.is_empty() {
                     crate::privacy::rename(&mut out, &self.privates, &self.privacy_tag)?;
@@ -2046,10 +2194,14 @@ impl Parser {
                             // `table books: Book { author: authors }`: the block says what the
                             // table's rows belong to (FEEDBACK114.md, question 7, form B; branch
                             // feedback114-table).
+                            let mut rules = (false, false);
                             if self.at(&Tok::LBrace)? && self.line()? == line {
                                 self.next()?;
-                                args.push(Expr::Map(self.table_block(&name, &ty)?));
+                                let block = self.table_block(&name, &ty)?;
+                                rules = (block.iter().any(|(k, _)| k == "$read"), block.iter().any(|(k, _)| k == "$write"));
+                                args.push(Expr::Map(block));
                             }
+                            self.tables.insert(name.to_string(), rules);
                             let call = Expr::Call(Box::new(Expr::Ident("__table".into(), line)), args, line);
                             return Ok(Stmt::Let(Pattern::Bind(name.as_str().into()), call, line));
                         }
@@ -4138,7 +4290,11 @@ impl Parser {
                         p.expect(&Tok::RParen, "`)` after arguments")?;
                         Ok(args)
                     })?;
-                    e = Expr::Call(Box::new(e), args, line);
+                    e = if !self.tables.is_empty() && self.styling.as_ref().is_some_and(|s| s.component) {
+                        self.table_door(Box::new(e), args, line)?
+                    } else {
+                        Expr::Call(Box::new(e), args, line)
+                    };
                 }
                 Tok::Dot => {
                     self.next()?;

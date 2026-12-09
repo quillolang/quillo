@@ -4300,6 +4300,9 @@ struct Checker {
     relations: HashMap<String, Vec<(String, String, String)>>,
     /// Where each table with a block is declared, for what is said of the block.
     table_at: Vec<(String, u32)>,
+    /// Each table's rules, from its block: for `read:` and for `write:`, None where there is
+    /// none, and the columns the rule names (none for `all`) (decision 3).
+    table_rules: HashMap<String, [Option<Vec<String>>; 2]>,
     /// Files' text to use instead of what is on disk.
     overrides: HashMap<PathBuf, String>,
     globals: HashMap<String, Var>,
@@ -4659,6 +4662,7 @@ impl Checker {
             tables: HashMap::new(),
             relations: HashMap::new(),
             table_at: Vec::new(),
+            table_rules: HashMap::new(),
             overrides: HashMap::new(),
             globals,
             scopes: Vec::new(),
@@ -4792,6 +4796,8 @@ impl Checker {
         // A private name as it was written (src/privacy.rs; branch public-private), and an
         // old name without its mark.
         let msg = crate::privacy::demangle(&msg.into()).replace(OLD, "");
+        // A door of a component's table call by the call it was written as (src/table.rs).
+        let msg = crate::table::doors_as_written(msg);
         if !self.reported.insert((file.clone(), line, msg.clone())) {
             return;
         }
@@ -5851,8 +5857,12 @@ impl Checker {
                     } else {
                         SymbolKind::Function
                     };
-                    let detail = self.def_text_written(d);
-                    self.out.symbols.push(Symbol { name: d.name.clone(), kind, file: it.file.to_string(), line: d.line, detail });
+                    // A door the parser made for a component's table call is no function the
+                    // developer wrote: not in an editor's outline, nor counted (src/table.rs).
+                    if crate::table::door_of(&d.name).is_none() {
+                        let detail = self.def_text_written(d);
+                        self.out.symbols.push(Symbol { name: d.name.clone(), kind, file: it.file.to_string(), line: d.line, detail });
+                    }
                 }
                 Stmt::Service(name, _, _, _, _, _) => {
                     if let Some(g) = self.globals.get_mut(name) {
@@ -11400,9 +11410,21 @@ impl Checker {
                         [Expr::Map(b)] => b.iter().filter_map(|(name, r)| if let Expr::Map(r) = r { Some((name.clone(), text(r, "table")?, text(r, "by")?)) } else { None }).collect(),
                         _ => Vec::new(),
                     };
-                    if !rels.is_empty() && !self.table_at.iter().any(|(t, _)| t == n) {
+                    // A rule's columns: none for `all`, the keys of the map its function gives.
+                    let columns = |v: &Expr| -> Vec<String> {
+                        let Expr::Lambda(f) = v else { return Vec::new() };
+                        let Expr::Map(m) = &f.body else { return Vec::new() };
+                        m.iter().map(|(c, _)| c.clone()).collect()
+                    };
+                    let rule = |k: &str| match block {
+                        [Expr::Map(b)] => b.iter().find(|(x, _)| x == k).map(|(_, v)| columns(v)),
+                        _ => None,
+                    };
+                    let rules = [rule("$read"), rule("$write")];
+                    if (!rels.is_empty() || rules.iter().any(|r| r.is_some())) && !self.table_at.iter().any(|(t, _)| t == n) {
                         self.table_at.push((n.to_string(), *line));
                     }
+                    self.table_rules.insert(n.to_string(), rules);
                     self.relations.insert(n.to_string(), rels);
                 }
             }
@@ -11416,6 +11438,13 @@ impl Checker {
         let (Some(ty), Some(rels)) = (self.tables.get(n).cloned(), self.relations.get(n).cloned()) else { return };
         let fields_of = |ty: &str| record(ty).filter(|td| td.is_record()).map(|td| td.ty.fields.as_deref().unwrap_or(&[]).iter().map(|(k, _)| k.clone()).collect::<Vec<String>>());
         let Some(names) = fields_of(&ty) else { return };
+        // A rule's columns are the record's.
+        for (which, cols) in ["read", "write"].iter().zip(self.table_rules.get(n).cloned().unwrap_or_default()) {
+            let shown: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            for c in cols.iter().flatten().filter(|c| !names.contains(c)) {
+                self.error(crate::table::no_column_said(n, which, "the rule's", c, &ty, &shown));
+            }
+        }
         for (name, to, by) in rels {
             let there = self.tables.get(&to).and_then(|t| fields_of(t)).is_some_and(|f| f.iter().any(|k| k == "id"));
             if !there {
@@ -11436,7 +11465,8 @@ impl Checker {
         if !self.tables.contains_key(m) {
             return None;
         }
-        Some(match f {
+        // `$insert` is a door's `insert` (the parser's, for a component's call).
+        Some(match f.strip_prefix('$').unwrap_or(f) {
             "insert" | "update" | "delete" => "db.table_write",
             _ => "db.table_read",
         })
@@ -11453,14 +11483,24 @@ impl Checker {
             return None;
         }
         let ty = self.tables.get(s.as_str())?.clone();
-        let (s, f) = (s.to_string(), f.as_str());
+        // `$where`: a door's call, which the parser wrote for a component's `where` of a table
+        // with a rule. Checked as the call it is; the rule is the door's to hold.
+        let (s, door, f) = (s.to_string(), f.starts_with('$'), f.strip_prefix('$').unwrap_or(f));
         let line = self.line;
         for a in args {
             self.expr(a);
         }
         self.line = line;
+        // A table's call still written in a component is one the parser made no door for: the
+        // table has no rule for it, or is not declared above the component in its file.
         if let Some(c) = self.in_component() {
-            self.error(format!("`{s}.{f}()` asks the database on the server, and <{c}> also runs in the browser: call it in a `server fn`"));
+            let write = matches!(f, "insert" | "update" | "delete");
+            let ruled = self.table_rules.get(&s).is_some_and(|r| r[usize::from(write)].is_some());
+            if crate::table::method(f).is_some() && !ruled {
+                self.error(crate::table::no_rule_said(&s, f));
+            } else {
+                self.error(format!("`{s}.{f}()` asks the database on the server, and <{c}> also runs in the browser: a component calls a table declared above it in its own file (`table {s}` with its rule), or a `server fn`"));
+            }
         }
         let db = crate::ast::effect_bit("db");
         if let Some((allowed, restrictor)) = self.fns.last().map(|x| (x.allowed, x.restrictor.clone())) {
@@ -11496,6 +11536,11 @@ impl Checker {
         let mut open = false;
         if let Some(Expr::Map(m)) = cols {
             wrong.extend(m.iter().filter(|(k, _)| !names.contains(&k.as_str())).map(|(k, _)| crate::table::no_column_said(&s, f, what, k, &ty, &names)));
+            // A change from a component leaves the columns of the `write:` rule as they are.
+            if door && f == "update" {
+                let rule = self.table_rules.get(&s).and_then(|r| r[1].clone()).unwrap_or_default();
+                wrong.extend(m.iter().filter(|(k, _)| rule.contains(k)).map(|(k, _)| crate::table::rule_column_said(&s, k)));
+            }
         }
         if let ("where", Some(Expr::Map(opts))) = (f, args.get(1)) {
             for (k, v) in opts {
@@ -11515,6 +11560,14 @@ impl Checker {
                         };
                         for (i, name) in said.iter().enumerate() {
                             let key = name.split_once('.').map_or(*name, |(k, _)| k);
+                            // What a door brings is held to the other table's own `read:` rule.
+                            let other = match self.relations.get(&s).and_then(|r| r.iter().find(|(n, _, _)| n == name)) {
+                                Some((_, to, _)) => to.clone(),
+                                None => key.to_string(),
+                            };
+                            if door && self.tables.contains_key(&other) && !self.table_rules.get(&other).is_some_and(|r| r[0].is_some()) {
+                                wrong.push(format!("`{}.where`: `with: \"{}\"` brings rows of `{}` to a component, and `table {}` does not say who may read them: `read: all` for anyone, or the columns a row must have, `read: {{ owner: session().user }}`", s, name, other, other));
+                            }
                             if said[..i].contains(name) {
                                 continue;
                             }
@@ -20561,7 +20614,8 @@ impl<'a, 'c> GetWalk<'a, 'c> {
                     // A table's call that writes, as `db.exec` with a statement that does
                     // (FEEDBACK114.md, the `table` layer; branch feedback114-table).
                     None if self.ck.tables.contains_key(m.as_str()) && !self.cx.fns.contains_key(m.as_str()) => {
-                        if matches!(name.as_str(), "insert" | "update" | "delete") {
+                        let name = name.strip_prefix('$').unwrap_or(name);
+                        if matches!(name, "insert" | "update" | "delete") {
                             self.write(format!("`{}.{}`", m, name), line);
                         }
                     }

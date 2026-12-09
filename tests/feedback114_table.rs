@@ -317,8 +317,9 @@ fn the_declaration_and_what_else_table_can_be() {
     assert!(loads("table notes: note\n").contains("`table notes:` is followed by the record its rows are, a type's name: `table notes: Note`"));
     assert!(loads("table notes:\n").contains("is followed by the record its rows are"));
     assert!(loads("table notes: 5\n").contains("is followed by the record its rows are"));
-    // (A block is the table's relations since question 7 was decided: tests/feedback114_with.rs.)
-    assert!(loads("type Note = { id: int }\ntable notes: Note { read: all }\n").contains("`read:` in `table notes: Note`'s block is kept for the rule"));
+    // (A block is the table's relations and rules since question 7 and decision 3 were built:
+    // tests/feedback114_with.rs, tests/feedback114_doors.rs.)
+    assert_eq!(loads("type Note = { id: int }\ntable notes: Note { read: all }\n"), "");
     assert!(loads("table if: Note\n") != "");
     // A name too long for a database, at the limit and one past it.
     let at = "a".repeat(63);
@@ -444,7 +445,7 @@ fn check_holds_a_tables_call_to_the_database_effect_and_the_server() {
     assert!(got[0].starts_with("2: `notes.count` needs the db effect, but `f` is declared `with time`"), "{:?}", got);
     // In a component, which also runs in the browser: refused, with what to write.
     let got = checked("component", "component Notes() {\n state mine = notes.where({ done: false })\n <ul>{for n in mine => <li>{n.text}</li>}</ul>\n}\nroute GET / = <Notes/>\n");
-    assert!(got.contains(&"2: `notes.where()` asks the database on the server, and <Notes> also runs in the browser: call it in a `server fn`".to_string()), "{:?}", got);
+    assert!(got.contains(&"2: `notes.where` in a component needs `table notes` to say who may read its rows: `read: all` for anyone, or the columns a row must have, `read: { owner: session().user }`".to_string()), "{:?}", got);
     // A `server fn` is the door a component calls.
     let got = checked("door", "server fn mine() -> list<Note> {\n return notes.where({ done: false }) ?? []\n}\ncomponent Notes() {\n state rows = live(mine)\n <ul>{for n in rows ?? [] => <li>{n.text}</li>}</ul>\n}\nroute GET / = <Notes/>\n");
     assert_eq!(got, [] as [&str; 0]);
@@ -483,7 +484,7 @@ fn a_program_with_a_component_on_a_table_does_not_start() {
     let said = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
     let _ = std::fs::remove_dir_all(&d);
     assert!(!out.status.success(), "{}", said);
-    assert!(said.contains("`notes.where()` asks the database on the server, and <Notes> also runs in the browser: call it in a `server fn`"), "{}", said);
+    assert!(said.contains("`notes.where` in a component needs `table notes` to say who may read its rows: `read: all` for anyone, or the columns a row must have, `read: { owner: session().user }`"), "{}", said);
 }
 
 const SERVED: &str = r#"db.open(":memory:")

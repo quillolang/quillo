@@ -41,6 +41,14 @@ const LINE: &str = "$line";
 /// (FEEDBACK114.md, question 7, form B; branch feedback114-table).
 const WITH: &str = "$with";
 
+/// The rules of the declaration's block: `read:` holds the rows a component's `find`, `where`
+/// and `count` are given, `write:` the rows its `insert`, `update` and `delete` may make or
+/// change. Each is the text `all` or a function of no argument that gives the columns a row
+/// must have, `{ owner: session().user }`, made at each call on the server (FEEDBACK114.md,
+/// decision 3; branch feedback114-table).
+const READ: &str = "$read";
+const WRITE: &str = "$write";
+
 /// The most ids one statement of `with` is given: under every database's limit on a
 /// statement's values (32,766 on SQLite), so more rows than that are asked for in parts.
 const IDS: usize = 10_000;
@@ -116,6 +124,12 @@ pub fn declare(_it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     };
     // A relation's table and column are written into SQL text, quoted: plain names only.
     for (rel, to) in block.iter().flat_map(|b| b.iter()) {
+        if rel.as_str() == READ || rel.as_str() == WRITE {
+            if !matches!(to, Value::Func(_)) && !matches!(to, Value::Str(s) if &**s == "all") {
+                return fail(line, format!("`table {}: {}`: a rule is `all` or the columns a row must have: `read: {{ owner: session().user }}`", &**name, &**ty));
+            }
+            continue;
+        }
         let part = |k: &str| match to {
             Value::Map(m) => match m.get(k) {
                 Some(Value::Str(s)) if plain(s) => Some(s.clone()),
@@ -140,8 +154,20 @@ pub fn declare(_it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     m.insert(NAME.into(), Value::Str(name.clone()));
     m.insert(TYPE.into(), Value::Str(ty.clone()));
     m.insert(LINE.into(), Value::Int(i64::from(line)));
-    if let Some(b) = block.filter(|b| b.len() > 0) {
-        m.insert(WITH.into(), Value::Map(b.clone()));
+    let mut ruled = false;
+    if let Some(b) = block {
+        let mut with = Map::new();
+        for (k, v) in b.iter() {
+            if k.as_str() == READ || k.as_str() == WRITE {
+                ruled |= matches!(v, Value::Func(_));
+                m.insert(k.as_str().into(), v.clone());
+            } else {
+                with.insert(k.as_str().into(), v.clone());
+            }
+        }
+        if with.len() > 0 {
+            m.insert(WITH.into(), Value::map(with));
+        }
     }
     // The same declaration run again (a reload, a script) is the one made before.
     let mut all = DECLARED
@@ -151,8 +177,13 @@ pub fn declare(_it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // (Declared on another line, after an edit and a reload, it is another: the start says the
     // line it is on now.)
     // (And with another block, it is another.)
-    let block_of = |d: &Map| d.get(WITH).map(|w| w.display());
-    let m = match all.iter().find(|d| same(d, NAME) && same(d, TYPE) && block_of(d) == block_of(&m) && matches!((d.get(LINE), m.get(LINE)), (Some(Value::Int(a)), Some(Value::Int(b))) if a == b)) {
+    let block_of = |d: &Map| (d.get(WITH).map(|w| w.display()), d.get(READ).map(|w| w.display()), d.get(WRITE).map(|w| w.display()));
+    let at = all.iter().position(|d| same(d, NAME) && same(d, TYPE) && block_of(d) == block_of(&m) && matches!((d.get(LINE), m.get(LINE)), (Some(Value::Int(a)), Some(Value::Int(b))) if a == b));
+    // A rule written as a function is this load's own: the declaration made before holds the
+    // last load's function, and is not given again. (It stays a table for the program that
+    // made it, which may still run: one mounted beside this one.)
+    let at = at.filter(|_| !ruled);
+    let m = match at.map(|i| &all[i]) {
         Some(d) => d.clone(),
         None => {
             let m = Arc::new(m.made(MARK));
@@ -168,7 +199,8 @@ pub fn declare(_it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 pub fn method(name: &str) -> Option<&'static BuiltinDef> {
     static READ: BuiltinDef = ("db.table_read", read);
     static WRITE: BuiltinDef = ("db.table_write", write);
-    match name {
+    // `$where` is a door's `where` (see `Rule`).
+    match name.strip_prefix('$').unwrap_or(name) {
         "find" | "where" | "count" => Some(&READ),
         "insert" | "update" | "delete" => Some(&WRITE),
         _ => None,
@@ -254,6 +286,103 @@ struct Call {
     td: Arc<TypeDef>,
     name: crate::thin::ThinStr,
     rest: Vec<Value>,
+    /// Whether it is a door's call (`$where`), and what the table's rule lets it have: every
+    /// row for a call written on the server.
+    door: bool,
+    rule: Rule,
+}
+
+/// A door's call (`$where`, which the parser writes for a component's `where`), held to the
+/// table's rule.
+#[derive(Clone)]
+enum Rule {
+    /// No rule holds the call: one written on the server, or a rule that is `all`.
+    Open,
+    /// The rule had a null in it (`session().user` of a visitor not signed in): no row, as a
+    /// null in middleware is no match (FEEDBACK51.md). Never `is null`, which would give such
+    /// a visitor the rows nobody owns.
+    Deny,
+    /// The columns a row must have, and-ed into every statement of the call.
+    Only(Arc<Map>),
+}
+
+/// The table and the call of a door's name, `__notes_where_0123456789abcdef` (the parser's
+/// `table_door`): None for any other name.
+pub fn door_of(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("__")?;
+    let (rest, hash) = rest.rsplit_once('_')?;
+    if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (table, call) = rest.rsplit_once('_')?;
+    (CALLS.contains(&call) && !table.is_empty()).then_some((table, call))
+}
+
+/// A message with each door's name in it written as the call the door was made for,
+/// `notes.where`: what the developer wrote, and can find.
+pub fn doors_as_written(msg: String) -> String {
+    if !msg.contains("__") {
+        return msg;
+    }
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg.as_str();
+    while let Some(at) = rest.find("__") {
+        let end = rest[at..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(rest.len(), |n| at + n);
+        // A name starts where no letter comes before it.
+        let starts = !rest[..at].ends_with(|c: char| c.is_ascii_alphanumeric());
+        out.push_str(&rest[..at]);
+        match door_of(&rest[at..end]).filter(|_| starts) {
+            Some((table, call)) => {
+                out.push_str(table);
+                out.push('.');
+                out.push_str(call);
+            }
+            None => out.push_str(&rest[at..end]),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What to say of a component's `update` of a column the `write:` rule names.
+pub fn rule_column_said(table: &str, col: &str) -> String {
+    format!("`{}.update`: `{}` is a column of the `write:` rule, which a change from a component leaves as it is", table, col)
+}
+
+/// What to say of a door on a table with no rule for it (`quillo check` says the same before).
+pub fn no_rule_said(table: &str, call: &str) -> String {
+    let rule = if matches!(call, "insert" | "update" | "delete") { "write" } else { "read" };
+    format!("`{}.{}` in a component needs `table {}` to say who may {} its rows: `{}: all` for anyone, or the columns a row must have, `{}: {{ owner: session().user }}`", table, call, table, rule, rule, rule)
+}
+
+/// The rule that holds a door's call of `table`, made now: the rule's function is called, on
+/// the server, at each call.
+#[cold]
+#[inline(never)]
+fn rule_of(it: &mut Interp, decl: &Map, table: &str, td: &TypeDef, call: &str, line: u32) -> Result<Rule, Ctrl> {
+    let which = if matches!(call, "insert" | "update" | "delete") { WRITE } else { READ };
+    let f = match decl.get(which) {
+        Some(Value::Str(_)) => return Ok(Rule::Open),
+        Some(f @ Value::Func(_)) => f.clone(),
+        _ => return fail(line, no_rule_said(table, call)),
+    };
+    let Value::Map(m) = it.call(&f, Vec::new(), line)? else {
+        return fail(line, format!("`table {}`'s `{}:` rule is the columns a row must have, a map", table, &which[1..]));
+    };
+    let mut deny = false;
+    for (col, v) in m.iter() {
+        if !fields(td).iter().any(|(f, _)| f == col.as_str()) {
+            let names: Vec<&str> = fields(td).iter().map(|(f, _)| f.as_str()).collect();
+            return fail(line, no_column_said(table, call, &format!("the `{}:` rule's", &which[1..]), col.as_str(), &td.name, &names));
+        }
+        match v {
+            Value::Nil => deny = true,
+            Value::Map(_) | Value::Func(_) | Value::Builtin(..) | Value::Err(..) => return fail(line, format!("`table {}`'s `{}:` rule: `{}` is {}, which is no column's value", table, &which[1..], col.as_str(), v.type_name())),
+            _ => {}
+        }
+    }
+    Ok(if deny { Rule::Deny } else { Rule::Only(m) })
 }
 
 /// A table's own name and its record's, off the value a declaration made.
@@ -264,7 +393,7 @@ fn named(v: Option<Value>) -> Option<(Arc<Map>, crate::thin::ThinStr, crate::thi
     Some((t, table, ty))
 }
 
-fn head(it: &Interp, args: Vec<Value>, line: u32) -> Result<Call, Ctrl> {
+fn head(it: &mut Interp, args: Vec<Value>, line: u32) -> Result<Call, Ctrl> {
     let mut args = args.into_iter();
     let (Some((decl, table, ty)), Some(Value::Str(name))) = (named(args.next()), args.next()) else {
         return fail(line, "a table's call is made on a value a `table` declaration made");
@@ -272,7 +401,12 @@ fn head(it: &Interp, args: Vec<Value>, line: u32) -> Result<Call, Ctrl> {
     let Some(td) = it.types.get(&*ty).filter(|td| td.is_record()).cloned() else {
         return fail(line, no_record_said(&table, &ty));
     };
-    Ok(Call { decl, table, td, name, rest: args.collect() })
+    // `$where`: a door's call.
+    let (name, door, rule) = match name.strip_prefix('$') {
+        Some(plain) => (crate::thin::ThinStr::from(plain), true, rule_of(it, &decl, &table, &td, plain, line)?),
+        None => (name, false, Rule::Open),
+    };
+    Ok(Call { decl, table, td, name, rest: args.collect(), door, rule })
 }
 
 fn fields(td: &TypeDef) -> &[(String, crate::ast::Ty)] {
@@ -378,7 +512,10 @@ fn filter_key(
     line: u32,
 ) -> Result<(), Ctrl> {
     let m = match f {
-        None | Some(Value::Nil) => return Ok(()),
+        None | Some(Value::Nil) => {
+            rule_key(c, k, vals);
+            return Ok(());
+        }
         Some(Value::Map(m)) if !is_table(f.unwrap_or(&Value::Nil)) => m,
         Some(other) => return fail(
             line,
@@ -428,12 +565,55 @@ fn filter_key(
             }
         }
     }
+    rule_key(c, k, vals);
     Ok(())
+}
+
+/// A door's rule in the key and its values, after the filter's: each column the rule names, and
+/// whether its value is a list (`l`) or one value (`v`).
+#[inline(always)]
+fn rule_key(c: &Call, k: &mut String, vals: &mut Vec<Value>) {
+    if let Rule::Only(m) = &c.rule {
+        rule_key_of(m, k, vals);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn rule_key_of(m: &Map, k: &mut String, vals: &mut Vec<Value>) {
+    k.push_str("\0R");
+    for (col, v) in m.iter() {
+        k.push('\0');
+        k.push_str(col.as_str());
+        k.push_str(if matches!(v, Value::List(_)) { "\0l" } else { "\0v" });
+        vals.push(v.clone());
+    }
+}
+
+/// A door's rule in the statement: ` and "owner" = ?` for each column it names (` where ` for
+/// the first where nothing came before).
+#[inline(always)]
+fn rule_sql(c: &Call, d: Dialect, first: bool, out: &mut String) {
+    if let Rule::Only(m) = &c.rule {
+        rule_sql_of(m, d, first, out);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn rule_sql_of(m: &Map, d: Dialect, mut first: bool, out: &mut String) {
+    for (col, v) in m.iter() {
+        out.push_str(if first { " where " } else { " and " });
+        first = false;
+        quote(d, col.as_str(), out);
+        out.push_str(if matches!(v, Value::List(_)) { " in (?)" } else { " = ?" });
+    }
 }
 
 /// ` where "a" = ? and "b" in (?) and "c" is null`, or nothing.
 fn filter_sql(c: &Call, d: Dialect, f: Option<&Value>, out: &mut String) -> Result<(), String> {
     let Some(Value::Map(m)) = f else {
+        rule_sql(c, d, true, out);
         return Ok(());
     };
     for (i, (col, v)) in m.iter().enumerate() {
@@ -448,6 +628,7 @@ fn filter_sql(c: &Call, d: Dialect, f: Option<&Value>, out: &mut String) -> Resu
             _ => " = ?",
         });
     }
+    rule_sql(c, d, m.len() == 0, out);
     Ok(())
 }
 
@@ -546,8 +727,29 @@ fn find_sql(c: &Call, d: Dialect) -> String {
 }
 
 fn find(it: &mut Interp, c: &Call, d: Dialect, id: Value, line: u32) -> R {
-    let sql = made(c, d, |_| Ok(()), || Ok(find_sql(c, d)), line)?;
-    let v = crate::db::one(it, vec![sql, id], line)?;
+    // A call written on the server: the statement as it was before a rule could hold one.
+    if !c.door {
+        let sql = made(c, d, |_| Ok(()), || Ok(find_sql(c, d)), line)?;
+        let v = crate::db::one(it, vec![sql, id], line)?;
+        return first(it, c, v, line);
+    }
+    let mut vals = vec![Value::Nil, id];
+    let sql = made(
+        c,
+        d,
+        |k| {
+            rule_key(c, k, &mut vals);
+            Ok(())
+        },
+        || {
+            let mut s = find_sql(c, d);
+            rule_sql(c, d, false, &mut s);
+            Ok(s)
+        },
+        line,
+    )?;
+    vals[0] = sql;
+    let v = crate::db::one(it, vals, line)?;
     first(it, c, v, line)
 }
 
@@ -602,9 +804,32 @@ fn options(c: &Call, line: u32) -> Result<Options, Ctrl> {
     Ok(o)
 }
 
+#[cold]
+#[inline(never)]
+fn denied_read(c: &Call, line: u32) -> R {
+    too_many(c, line)?;
+    match &*c.name {
+        "find" => {
+            needs_id(c, line)?;
+            one_id(c, line)?;
+            Ok(Value::Nil)
+        }
+        "count" => Ok(Value::Int(0)),
+        _ => {
+            options(c, line)?;
+            Ok(Value::list(Vec::new()))
+        }
+    }
+}
+
 fn read(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let c = head(it, args, line)?;
     let d = dialect(it);
+    // The rule lets this visitor have no row: the call is checked as any other, and answers as
+    // an empty table would, with no statement run.
+    if matches!(c.rule, Rule::Deny) {
+        return denied_read(&c, line);
+    }
     match &*c.name {
         "find" => {
             too_many(&c, line)?;
@@ -643,7 +868,8 @@ fn read(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                 let v = select(it, &c, d, o, line)?;
                 return rows(it, &c, v, line);
             }
-            let plans = plans(it, &c, &std::mem::take(&mut o.with), line)?;
+            let with = std::mem::take(&mut o.with);
+            let plans = plans(it, &c, &with, line)?;
             let v = select(it, &c, d, o, line)?;
             let v = rows(it, &c, v, line)?;
             related(it, d, v, plans, line)
@@ -742,7 +968,7 @@ fn other(it: &Interp, name: &str) -> Option<Call> {
         return None;
     }
     let td = it.types.get(&*ty).filter(|td| td.is_record()).cloned()?;
-    Some(Call { decl, table, td, name: "where".into(), rest: Vec::new() })
+    Some(Call { decl, table, td, name: "where".into(), rest: Vec::new(), door: false, rule: Rule::Open })
 }
 
 /// The relations of `child` that say a row belongs to a row of `table`, each with its column.
@@ -858,7 +1084,8 @@ struct Plan {
 
 /// What `with` names, each found among the table's relations and the tables that belong to it.
 #[inline(never)]
-fn plans(it: &Interp, c: &Call, with: &[String], line: u32) -> Result<Vec<Plan>, Ctrl> {
+fn plans(it: &mut Interp, c: &Call, with: &[String], line: u32) -> Result<Vec<Plan>, Ctrl> {
+
     let mut out: Vec<Plan> = Vec::with_capacity(with.len());
     for (i, name) in with.iter().enumerate() {
         if with[..i].contains(name) {
@@ -897,7 +1124,7 @@ fn plans(it: &Interp, c: &Call, with: &[String], line: u32) -> Result<Vec<Plan>,
                 let rels: Vec<&str> = cols.iter().map(|(r, _)| r.as_str()).collect();
                 return fail(line, twice_said(&c.table, key, &rels));
             }
-            let (own, theirs) = relations(it, c);
+            let (own, theirs) = relations(&*it, c);
             let (own, theirs): (Vec<&str>, Vec<&str>) = (own.iter().map(|s| s.as_str()).collect(), theirs.iter().map(|s| s.as_str()).collect());
             return fail(line, no_relation_said(&c.table, name, &own, &theirs));
         };
@@ -906,6 +1133,14 @@ fn plans(it: &Interp, c: &Call, with: &[String], line: u32) -> Result<Vec<Plan>,
             return fail(line, rel_no_column_said(&of.table, &of.td.name, rel, &c.table, col));
         }
         out.push(Plan { key: key.to_string(), from: "id".into(), col: col.clone(), many: true, of });
+    }
+    // A door's call brings the rows the other table's own `read:` rule gives this visitor: a
+    // table with no rule gives a component nothing, brought or asked for.
+    if c.door {
+        for p in out.iter_mut() {
+            p.of.rule = rule_of(it, &p.of.decl, &p.of.table, &p.of.td, "where", line)?;
+            p.of.door = true;
+        }
     }
     Ok(out)
 }
@@ -918,9 +1153,12 @@ fn related(it: &mut Interp, d: Dialect, v: Value, plans: Vec<Plan>, line: u32) -
     for mut p in plans {
         // The rows that belong to a row come in the order of their ids, where they have one.
         let ordered = p.many && has(&p.of, "id");
-        let got = match fetch(it, &mut p.of, d, &base, &p.from, &p.col, ordered, line)? {
-            Ok(got) => got,
-            Err(failed) => return Ok(failed),
+        let got = match &p.of.rule {
+            Rule::Deny => Vec::new(),
+            _ => match fetch(it, &mut p.of, d, &base, &p.from, &p.col, ordered, line)? {
+                Ok(got) => got,
+                Err(failed) => return Ok(failed),
+            },
         };
         let mut by_id: HashMap<Id, Vec<Value>> = HashMap::with_capacity(got.len());
         for r in got {
@@ -994,9 +1232,65 @@ fn changed(v: &Value) -> bool {
     matches!(v, Value::Map(m) if matches!(m.get("changes"), Some(Value::Int(n)) if *n > 0))
 }
 
+/// What a door's `insert` is given, held to the `write:` rule: each column the rule names is
+/// the rule's value, whatever the browser sent; where the rule's value is a list, the row's own
+/// must be one of its items.
+fn ruled_row(c: &mut Call, line: u32) -> Result<(), Ctrl> {
+    let Rule::Only(rule) = &c.rule else { return Ok(()) };
+    let Some(Value::Map(given)) = c.rest.first() else { return Ok(()) };
+    let mut row = (**given).clone();
+    for (col, v) in rule.iter() {
+        match v {
+            Value::List(any) => {
+                let ok = row.get(col.as_str()).is_some_and(|x| any.iter().any(|a| a.repr() == x.repr()));
+                if !ok {
+                    return fail(line, format!("`{}.insert`: the `write:` rule holds `{}` to one of {} values, and the row's is not one of them", c.table, col.as_str(), any.len()));
+                }
+            }
+            v => {
+                row.insert(col.as_str().into(), v.clone());
+            }
+        }
+    }
+    c.rest[0] = Value::map(row);
+    Ok(())
+}
+
+/// A door's write, held to the `write:` rule before its statement: the answer where the rule
+/// lets this visitor change no row.
+#[cold]
+#[inline(never)]
+fn ruled_write(c: &mut Call, line: u32) -> Result<Option<Value>, Ctrl> {
+    // The rule lets this visitor change no row: a new row is refused, and a change or a removal
+    // finds no row, as of a row that is not there.
+    if matches!(c.rule, Rule::Deny) {
+        too_many(c, line)?;
+        return match &*c.name {
+            "insert" => fail(line, format!("`{}.insert`: the `write:` rule has a null in it for this visitor, so no row is theirs to make", c.table)),
+            "update" => Ok(Some(Value::Nil)),
+            _ => Ok(Some(Value::Bool(false))),
+        };
+    }
+    if &*c.name == "insert" {
+        ruled_row(c, line)?;
+    }
+    // A change may not move a row out of the rule: the columns the rule names stay.
+    if let (Rule::Only(rule), "update", Some(Value::Map(m))) = (&c.rule, &*c.name, c.rest.get(1)) {
+        if let Some((col, _)) = m.iter().find(|(col, _)| rule.contains_key(col.as_str())) {
+            return fail(line, rule_column_said(&c.table, col.as_str()));
+        }
+    }
+    Ok(None)
+}
+
 fn write(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
-    let c = head(it, args, line)?;
+    let mut c = head(it, args, line)?;
     let d = dialect(it);
+    if c.door {
+        if let Some(answer) = ruled_write(&mut c, line)? {
+            return Ok(answer);
+        }
+    }
     // MySQL has no `returning`: the row is read after the statement.
     let returning = d != Dialect::Mysql;
     match &*c.name {
@@ -1073,6 +1367,8 @@ fn write(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                         td: c.td.clone(),
                         name: "where".into(),
                         rest: vec![given, limit_one()],
+                        door: c.door,
+                        rule: c.rule.clone(),
                     };
                     let o = options(&again, line)?;
                     let v = select(it, &again, d, o, line)?;
@@ -1097,6 +1393,8 @@ fn write(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                 );
             }
             let mut vals = Vec::with_capacity(m.len() + 2);
+            // The rule's values go after the id, as its columns do in the statement.
+            let mut ruled = Vec::new();
             vals.push(Value::Nil);
             let sql = made(
                 &c,
@@ -1106,6 +1404,7 @@ fn write(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                         key_part(&c, k, '\0', col.as_str(), "the field", line)?;
                         vals.push(v.clone());
                     }
+                    rule_key(&c, k, &mut ruled);
                     Ok(())
                 },
                 || {
@@ -1125,6 +1424,7 @@ fn write(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                     s.push_str(" where ");
                     quote(d, "id", &mut s);
                     s.push_str(" = ?");
+                    rule_sql(&c, d, false, &mut s);
                     if returning {
                         s.push_str(" returning ");
                         columns(d, &c.td, &mut s);
@@ -1135,6 +1435,7 @@ fn write(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             )?;
             vals[0] = sql;
             vals.push(id.clone());
+            vals.extend(ruled);
             if returning {
                 let v = crate::db::query(it, vals, line)?;
                 return first(it, &c, v, line);
@@ -1154,21 +1455,27 @@ fn write(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             too_many(&c, line)?;
             needs_id(&c, line)?;
             let id = one_id(&c, line)?;
+            let mut vals = vec![Value::Nil, id];
             let sql = made(
                 &c,
                 d,
-                |_| Ok(()),
+                |k| {
+                    rule_key(&c, k, &mut vals);
+                    Ok(())
+                },
                 || {
                     let mut s = String::from("delete from ");
                     quote(d, &c.table, &mut s);
                     s.push_str(" where ");
                     quote(d, "id", &mut s);
                     s.push_str(" = ?");
+                    rule_sql(&c, d, false, &mut s);
                     Ok(s)
                 },
                 line,
             )?;
-            let done = crate::db::exec(it, vec![sql, id], line)?;
+            vals[0] = sql;
+            let done = crate::db::exec(it, vals, line)?;
             match &done {
                 Value::Map(_) => Ok(Value::Bool(changed(&done))),
                 _ => Ok(done),

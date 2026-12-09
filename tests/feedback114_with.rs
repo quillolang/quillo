@@ -249,7 +249,7 @@ fn the_block_and_what_it_takes() {
     // The block opens on the declaration's line; on the next it is a block of its own.
     assert_eq!(block("\n{ let x = 1 }"), "");
     // What is not a relation.
-    let shape = "a line of `table notes: Note`'s block is a relation, `author: authors` or `author: authors by writer_id`";
+    let shape = "a line of `table notes: Note`'s block is a relation, `author: authors` or `author: authors by writer_id`, or a rule, `read: all`";
     assert!(block("{ owner }").contains(shape));
     assert!(block("{ 5: users }").contains(shape));
     assert!(block("{ owner: users users }").contains(shape));
@@ -262,9 +262,10 @@ fn the_block_and_what_it_takes() {
     assert!(block("{ owner: users by 5 }").contains("`by` is followed by the column"));
     assert!(block("{ owner: users, owner: users by owner_id }").contains("`table notes: Note` names `owner` twice"));
     assert!(block("{ owner: users").contains("`table notes: Note {` is not closed with `}`"));
-    // The two names kept for the rules of a component's calls.
-    assert!(block("{ read: users }").contains("`read:` in `table notes: Note`'s block is kept for the rule"));
-    assert!(block("{ owner: users\n write: all }").contains("`write:` in `table notes: Note`'s block is kept for the rule"));
+    // The two names that are the rules of a component's calls (tests/feedback114_doors.rs): no
+    // relation has them, and a rule goes beside the relations.
+    assert!(block("{ read: users }").contains("`read:` in `table notes: Note`'s block is the rule of the table's calls in a component"));
+    assert_eq!(block("{ owner: users\n write: all }"), "");
     // A name the SQL text cannot hold, of the table or the column.
     assert!(block("{ owner: üsers }").contains("the relation `owner` names a table and a column of ASCII letters, digits and `_`: `owner: authors by writer_id`"));
     assert!(block("{ owner: users by ägare }").contains("the relation `owner` names a table and a column of ASCII letters"));
@@ -360,5 +361,5 @@ fn check_knows_what_with_brings() {
     assert_eq!(checked("narrow", "fn f() -> list<Book> with db = books.where({}, { with: \"author\" })?\n"), Vec::<String>::new());
     // In a component it is refused as any call of a table is.
     let got = checked("component", "component C() {\n    state bs = books.where({}, { with: \"author\" })\n    <p>{len(bs)}</p>\n}\nroute GET / = <C/>\n");
-    assert!(got.iter().any(|m| m.contains("`books.where()` asks the database on the server")), "{:?}", got);
+    assert!(got.iter().any(|m| m.contains("`books.where` in a component needs `table books` to say who may read its rows")), "{:?}", got);
 }
