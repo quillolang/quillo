@@ -302,6 +302,18 @@ match v {
   (or another service) are made as `User(v)` makes them: checked the same way, with
   defaults put in and fields the record does not have left out, so a page cannot add
   `is_admin` to the profile it saves.
+- What a `server fn` (or a tool, `fn mcp`) declared `-> User` answers is a `User` and no
+  more *(since 0.8.28)*: fields the record does not have are left out, so
+  `server fn me() -> Public = db.one("select * from users where id = ?", id)` sends
+  `Public`'s fields and not `password_hash`. The same in `list<User>`, `User?`, a union,
+  a record's field and a map shape's field (`-> { user: Public, n: int }`; the shape's own
+  other keys stay). So is a component's prop declared a record (`component Card(u: Public)`),
+  since the page's HTML holds its props. Only fields are dropped: no default is put in
+  and no number changed, and an answer that is not the type is refused as before. The
+  function gives the same narrowed value to code that calls it in the program, so the
+  page and the browser's call agree. A function that is not a `server fn` or a tool
+  returns its value whole, as before, and so does a door with no return type, `-> map`
+  or `-> list`.
 - A field the record does not have, read on a value `User(...)` makes or a function
   declared `-> User` returns, is an error in `quillo check` *(since 0.8.12; it read null)*,
   as it is on a parameter typed `User`; so is one read on any map whose fields are known

@@ -8895,9 +8895,34 @@ impl Interp {
                 if SHAPES.load(std::sync::atomic::Ordering::Relaxed) {
                     self.result_shape(c, &r)?;
                 }
+                // A door's answer declared a record is that record: its fields and no other
+                // (FEEDBACK114.md, Q-1810; branch feedback114-q1810).
+                if def.server | def.mcp {
+                    return self.door_answer(def, ty, r);
+                }
             }
         }
         Ok(r)
+    }
+
+    /// The answer of a `server fn` or a tool (`fn mcp`) whose type has a record in it: `-> Public`
+    /// over `select *` gives `Public`'s fields, not the row's every column, as a parameter of that
+    /// type takes them from a caller (`record::narrowed`). In the page that calls it too, so that
+    /// the page's HTML and the door say the same. A function that is no door answers as before
+    /// (FEEDBACK114.md, Q-1810, the user's decision 5; branch feedback114-q1810).
+    #[inline(never)]
+    fn door_answer(&self, def: &FnDef, ty: &Ty, r: Value) -> Result<Value, Ctrl> {
+        // `int`, `str`, `list<int>`: nothing to look at.
+        if !crate::record::may_narrow(ty) {
+            return Ok(r);
+        }
+        match crate::record::narrowed(&self.types, ty, &r) {
+            Ok(None) => Ok(r),
+            Ok(Some(x)) => Ok(x),
+            // Nested past the most a value is walked. Said without the value's start, which
+            // `wrong_return` shows by writing the value whole first.
+            Err(why) => fail(def.line, format!("{} must return {}, but returned {}{}", fn_said(def, &self.base_dir), ty_text(ty), r.type_name(), because(&why))),
+        }
     }
 
     /// A function's result that is not of the type it declares. Out of the way of every call, as
@@ -10980,6 +11005,17 @@ impl Interp {
             }
             let pos = given.iter().position(|(n, _)| n == &p.name);
             let v = pos.map(|i| given.remove(i).1);
+            // A component's prop declared a record travels as that record, its fields and no
+            // other: the page's HTML holds its props (FEEDBACK114.md, Q-1810; branch
+            // feedback114-q1810).
+            let v = match (&p.ty, v) {
+                (Some(ty), Some(v)) if component && crate::record::may_narrow(ty) => match crate::record::narrowed(&self.types, ty, &v) {
+                    Ok(None) => Some(v),
+                    Ok(Some(x)) => Some(x),
+                    Err(why) => return fail(line, format!("prop `{}` of <{}> cannot be sent to the browser{}", p.name, el.tag, because(&why))),
+                },
+                (_, v) => v,
+            };
             if let (true, Some(v)) = (component, &v) {
                 props.insert(p.name.as_str().into(), v.clone());
             }

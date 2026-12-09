@@ -987,6 +987,150 @@ fn alias_int(types: &Types, ty: &Ty, seen: &mut Seen) -> bool {
     })
 }
 
+/// Whether a type may have a record in it, told by its names alone with no type looked up: a
+/// capital letter, or a map shape. Asked of every door's answer, where `int`, `str` and
+/// `list<int>` say no in a few steps (FEEDBACK114.md, Q-1810; branch feedback114-q1810).
+#[inline]
+pub(crate) fn may_narrow(ty: &Ty) -> bool {
+    let mut t = ty;
+    loop {
+        if t.fields.is_some() || t.names.iter().any(|n| capital(n)) {
+            return true;
+        }
+        match t.elem.as_deref() {
+            Some(e) => t = e,
+            None => return false,
+        }
+    }
+}
+
+/// `v` as a door sends it where its type is `ty`: every map that is a record by its type keeps
+/// the fields the record names and loses the others, in a list, a map shape's field, a record's
+/// field, behind types naming types and in a union alike. Nothing else of the value changes: no
+/// default goes in, no number is made another kind, a null stays, and what `fits` took is taken.
+/// `None` where nothing is dropped, most answers, with nothing built. A map made by the record's
+/// constructor is as it is. In a union, the name the value fits says which record; where none
+/// does (a list's item is not checked to its end), the first record named, so that no map goes
+/// out whole because it is wrong. Past `value::DEEPEST` levels it is refused (FEEDBACK114.md,
+/// Q-1810, the user's decision 5; branch feedback114-q1810).
+pub(crate) fn narrowed(types: &Types, ty: &Ty, v: &Value) -> Result<Option<Value>, Why> {
+    narrow_at(types, ty, v, 0)
+}
+
+fn narrow_at(types: &Types, ty: &Ty, v: &Value, depth: usize) -> Result<Option<Value>, Why> {
+    if !matches!(v, Value::Map(_) | Value::List(_)) {
+        return Ok(None);
+    }
+    if depth > crate::value::DEEPEST {
+        return Err(too_deep_made());
+    }
+    let sure = ty.names.len() == 1;
+    // The first of the program's types the value did not fit.
+    let mut other: Option<&TypeDef> = None;
+    for n in &ty.names {
+        let Some(td) = types.get(n).filter(|_| capital(n)).map(|td| &**td) else {
+            // `list`, `map` and `any` by the kind of value alone: a list whose items do not fit
+            // is narrowed as the list it is.
+            if !crate::interp::type_name_matches(n, v) {
+                continue;
+            }
+            return match v {
+                Value::List(items) if n == "list" => match ty.elem.as_deref().filter(|e| may_narrow(e)) {
+                    Some(e) => crate::value::deeper(depth, || narrow_items(types, e, items, depth)),
+                    None => Ok(None),
+                },
+                Value::Map(m) if n == "map" && ty.fields.is_some() => crate::value::deeper(depth, || narrow_shape(types, ty, m, depth)),
+                _ => Ok(None),
+            };
+        };
+        if !sure && fits_name::<false>(types, n, ty, v, true, depth).is_err() {
+            if other.is_none() {
+                other = Some(td).filter(|td| !td.is_record() || matches!(v, Value::Map(_)));
+            }
+            continue;
+        }
+        return crate::value::deeper(depth, || narrow_named(types, td, v, depth));
+    }
+    match other {
+        Some(td) => crate::value::deeper(depth, || narrow_named(types, td, v, depth)),
+        None => Ok(None),
+    }
+}
+
+/// By one of the program's types: a record's fields, or the type it names.
+fn narrow_named(types: &Types, td: &TypeDef, v: &Value, depth: usize) -> Result<Option<Value>, Why> {
+    match v {
+        _ if !td.is_record() => narrow_at(types, &td.ty, v, depth + 1),
+        Value::Map(m) => narrow_record(types, td, m, depth),
+        _ => Ok(None),
+    }
+}
+
+fn narrow_record(types: &Types, td: &TypeDef, m: &Map, depth: usize) -> Result<Option<Value>, Why> {
+    // Made by this record's constructor, and unchanged since.
+    if m.made_as() == td.id {
+        return Ok(None);
+    }
+    let fields = td.ty.fields.as_deref().unwrap_or_default();
+    // How many of the map's keys the record names, each counted once by its place.
+    let (mut named, mut seen) = (0, 0u64);
+    for (k, _) in fields {
+        if let Some(i) = m.get_index_of(k.as_str()) {
+            if i >= 64 || seen & (1 << i) == 0 {
+                named += 1;
+            }
+            seen |= 1 << (i & 63);
+        }
+    }
+    if named == m.len() && m.len() <= 64 {
+        // No key to drop: the map itself, or a copy with what was narrowed inside it.
+        let mut out: Option<Map> = None;
+        for (k, fty) in fields {
+            if let Some(y) = field(m, k).map(|x| narrow_at(types, fty, x, depth + 1)).transpose()?.flatten() {
+                out.get_or_insert_with(|| m.clone()).insert(k.as_str().into(), y);
+            }
+        }
+        return Ok(out.map(Value::map));
+    }
+    let mut out = Map::with_capacity(named);
+    for (k, fty) in fields {
+        if let Some(x) = field(m, k) {
+            let y = narrow_at(types, fty, x, depth + 1)?.unwrap_or_else(|| x.clone());
+            out.insert(k.as_str().into(), y);
+        }
+    }
+    Ok(Some(Value::map(out)))
+}
+
+fn narrow_items(types: &Types, e: &Ty, items: &[Value], depth: usize) -> Result<Option<Value>, Why> {
+    let mut out: Option<Vec<Value>> = None;
+    for (i, x) in items.iter().enumerate() {
+        match (narrow_at(types, e, x, depth + 1)?, &mut out) {
+            (Some(y), Some(out)) => out.push(y),
+            (None, Some(out)) => out.push(x.clone()),
+            (Some(y), None) => {
+                let mut l = Vec::with_capacity(items.len());
+                l.extend_from_slice(&items[..i]);
+                l.push(y);
+                out = Some(l);
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(out.map(Value::list))
+}
+
+/// A map shape keeps every key: what its fields' types narrow is narrowed.
+fn narrow_shape(types: &Types, ty: &Ty, m: &Map, depth: usize) -> Result<Option<Value>, Why> {
+    let mut out: Option<Map> = None;
+    for (k, fty) in ty.fields.as_deref().unwrap_or_default() {
+        if let Some(y) = field(m, k).map(|x| narrow_at(types, fty, x, depth + 1)).transpose()?.flatten() {
+            out.get_or_insert_with(|| m.clone()).insert(k.as_str().into(), y);
+        }
+    }
+    Ok(out.map(Value::map))
+}
+
 /// What `req_to_make` says: a float may be in it; a record, a decimal or money may be.
 const MADE_FLOAT: u8 = 1;
 const MADE_OTHER: u8 = 2;

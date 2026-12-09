@@ -1203,6 +1203,18 @@ match v {
   (or another service) are made as `User(v)` makes them: checked the same way, with
   defaults put in and fields the record does not have left out, so a page cannot add
   `is_admin` to the profile it saves.
+- What a `server fn` (or a tool, `fn mcp`) declared `-> User` answers is a `User` and no
+  more *(since 0.8.28)*: fields the record does not have are left out, so
+  `server fn me() -> Public = db.one("select * from users where id = ?", id)` sends
+  `Public`'s fields and not `password_hash`. The same in `list<User>`, `User?`, a union,
+  a record's field and a map shape's field (`-> { user: Public, n: int }`; the shape's own
+  other keys stay). So is a component's prop declared a record (`component Card(u: Public)`),
+  since the page's HTML holds its props. Only fields are dropped: no default is put in
+  and no number changed, and an answer that is not the type is refused as before. The
+  function gives the same narrowed value to code that calls it in the program, so the
+  page and the browser's call agree. A function that is not a `server fn` or a tool
+  returns its value whole, as before, and so does a door with no return type, `-> map`
+  or `-> list`.
 - A field the record does not have, read on a value `User(...)` makes or a function
   declared `-> User` returns, is an error in `quillo check` *(since 0.8.12; it read null)*,
   as it is on a parameter typed `User`; so is one read on any map whose fields are known
@@ -3756,7 +3768,8 @@ run one after another; one that reads who the visitor is makes the answer privat
 Each call is a `POST /_quillo/rpc/<name>` with a JSON array of arguments (or, when an
 argument is a file, multipart: see [Uploads](#uploads)), checked against
 the parameter types all the way in (a `list<Role>`'s items, a record's fields; a 400
-otherwise), and records made as `User(v)` makes them (other fields left out); the answer is `{"ok": value}` or `{"err": payload}`.
+otherwise), and records made as `User(v)` makes them (other fields left out); the answer is `{"ok": value}` or `{"err": payload}`,
+with only a record's own fields where the return type names one (`-> Public`, `-> list<Public>`; see [Records](#records)).
 Only `server fn`s can be called, only with `content-type: application/json`, and only
 from the program's own pages: a request a browser marks as coming from another site
 (`Sec-Fetch-Site`, or an `Origin` naming another host) gets a 403. Inside one, `request`
@@ -4170,8 +4183,11 @@ Components and server code share a file, but not what they can touch:
   ```
 
 - What a `server fn` returns, and the props a page gives a component, reach the browser
-  in full: `db.one("select * from users where id = ?", id)` sends `password_hash` too.
-  Select the columns the page shows.
+  in full unless their type is a record: `db.one("select * from users where id = ?", id)`
+  sends `password_hash` too. Select the columns the page shows, or declare what is sent
+  (`server fn me() -> Public`, `component Card(u: Public)`): fields the record does not
+  have are then left out *(since 0.8.28)*. A component's `state` set from a query in the
+  component itself has no such type: select its columns.
 - A `server fn` that calls another site for the browser passes on what it is given: with
   a URL it takes from its arguments, anyone could have it fetch any address the server
   reaches. Write the host in the code (`` `https://api.example.com/users/${id}` ``), or
