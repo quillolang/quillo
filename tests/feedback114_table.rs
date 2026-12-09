@@ -583,3 +583,110 @@ fn a_component_on_a_table_run_unchecked_is_refused_as_it_loads() {
     assert!(said.contains("`notes` is a table of the database, declared on the server") && said.contains("<Notes> runs in the browser"), "{}", said);
     assert!(!said.contains("__table"), "{}", said);
 }
+
+/// What starting `src` from its file says: "" when it starts.
+fn starts(name: &str, src: &str) -> String {
+    let d = support::temp_dir(&format!("f114t-start-{}", name));
+    std::fs::write(d.join("main.qwe"), src).unwrap();
+    let mut it = Interp::new(&d);
+    let r = it.load_file(&d.join("main.qwe")).err().map_or(String::new(), |e| format!("{:#}", e));
+    let _ = std::fs::remove_dir_all(&d);
+    r
+}
+
+const AT_START: &str = "type Note = { id: int, owner: int, text: str, done: bool = false }\ntable notes: Note\ntype Tag = { name: str, uses: int }\ntable tags: Tag\n";
+
+/// The user's decision 4: a declared table is held to the database's own catalog as the
+/// program starts, and never created or altered.
+fn held_to_the_catalog(what: &str, url: &str, id: &str) {
+    // A folder of each database's own: the three run at once.
+    let starts = |name: &str, src: &str| starts(&format!("{}-{}", what, name), src);
+    let open = format!("db.open(\"{}\")\ndb.exec(\"drop table if exists notes\")\ndb.exec(\"drop table if exists tags\")\ndb.exec(\"drop view if exists tags\")\n", url);
+    let notes = format!("db.exec(\"create table notes (id {}, owner int not null, text varchar(200) not null, done boolean not null default false, extra int)\")\n", id);
+    let tags = "db.exec(\"create table tags (name varchar(40) primary key, uses int not null)\")\n";
+    // As declared, with a column more than the record names: it starts, and the calls answer.
+    assert_eq!(starts("ok", &format!("{}{}{}{}let n = notes.insert({{ owner: 1, text: \"a\" }})\nif n.id != 1 {{ exit(3) }}\n", AT_START, open, notes, tags)), "", "{}", what);
+    // The declarations after the tables are made, and a view in a table's place.
+    assert_eq!(starts("after", &format!("{}{}{}{}", open, notes, tags, AT_START)), "", "{}", what);
+    assert_eq!(starts("view", &format!("{}{}{}db.exec(\"create view tags as select text as name, owner as uses from notes\")\n", AT_START, open, notes)), "", "{}", what);
+    // A table that is not there: said with the declaration's file and line, and nothing made.
+    let got = starts("no-table", &format!("{}{}{}", AT_START, open, notes));
+    assert!(got.contains("main.qwe:4") && got.ends_with("`table tags: Tag`: the database has no table `tags` (a migration makes it: the declaration creates nothing)"), "{}: {}", what, got);
+    // Columns that are not there, each said, with what the table has; then the other table.
+    let got = starts("no-column", &format!("{}{}db.exec(\"create table notes (id {}, owner int, body text)\")\n", AT_START, open, id));
+    assert!(got.contains("main.qwe:2"), "{}: {}", what, got);
+    let lines: Vec<&str> = got.lines().collect();
+    assert_eq!(lines.len(), 3, "{}: {}", what, got);
+    assert!(lines[0].ends_with("`table notes: Note`: `notes.text` is declared str; the database has no such column (`notes` has id, owner, body)"), "{}: {}", what, got);
+    assert_eq!(lines[1], "`table notes: Note`: `notes.done` is declared bool; the database has no such column (`notes` has id, owner, body)", "{}", what);
+    assert_eq!(lines[2], "`table tags: Tag`: the database has no table `tags` (a migration makes it: the declaration creates nothing)", "{}", what);
+    // One field short, the last.
+    let got = starts("one", &format!("{}{}{}db.exec(\"create table tags (name varchar(40) primary key)\")\n", AT_START, open, notes));
+    assert!(got.ends_with("`table tags: Tag`: `tags.uses` is declared int; the database has no such column (`tags` has name)") && got.lines().count() == 1, "{}: {}", what, got);
+}
+
+#[test]
+fn at_start_on_sqlite() {
+    let d = support::temp_dir("f114t-start-db");
+    let url = d.join("start.db").display().to_string();
+    held_to_the_catalog("SQLite", &url, "integer primary key");
+    // A column's name in another case is the column, as SQLite reads it.
+    assert_eq!(starts("case", &format!("{}db.open(\":memory:\")\ndb.exec(\"create table notes (ID integer primary key, Owner int, TEXT text, done boolean)\")\ndb.exec(\"create table tags (name text, uses int)\")\n", AT_START)), "");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn at_start_on_postgresql() {
+    let Some(pg) = support::postgres("f114-start") else {
+        eprintln!("skipping: no PostgreSQL");
+        return;
+    };
+    let url = pg.database("f114_start");
+    held_to_the_catalog("PostgreSQL", &url, "serial primary key");
+    // A column made with a capital in quotes is not the field written small: a call would fail.
+    let got = starts("pg-case", &format!("{}db.open(\"{}\")\ndb.exec(\"drop table if exists notes\")\ndb.exec(\"drop table if exists tags\")\ndb.exec(\"create table notes (id serial primary key, \\\"Owner\\\" int, text text, done boolean)\")\ndb.exec(\"create table tags (NAME text, uses int)\")\n", AT_START, url));
+    assert!(got.ends_with("`notes.owner` is declared int; the database has no such column (`notes` has id, Owner, text, done)") && got.lines().count() == 1, "{}", got);
+}
+
+#[test]
+fn at_start_on_mariadb() {
+    let Some(my) = support::mariadb("f114start") else {
+        eprintln!("skipping: no MariaDB server (mariadbd, mariadb-install-db) was found");
+        return;
+    };
+    held_to_the_catalog("MariaDB", &my.url("f114_start"), "int auto_increment primary key");
+}
+
+#[test]
+fn at_start_nothing_is_asked_where_it_cannot_be() {
+    // No table declared; no database opened (the default one is not opened to ask it); a type
+    // that is no record, which the first call and `quillo check` say.
+    assert_eq!(starts("none", "db.open(\":memory:\")\nprint(1)\n"), "");
+    assert_eq!(starts("unopened", AT_START), "");
+    assert_eq!(starts("norecord", "type Id = int\ntable ids: Id\ndb.open(\":memory:\")\n"), "");
+    // A database for each tenant has none to ask as the program starts.
+    let d = support::temp_dir("f114t-start-tenants");
+    assert_eq!(starts("tenants", &format!("{}db.open(\"{}/{{tenant}}.db\")\n", AT_START, d.display())), "");
+    let _ = std::fs::remove_dir_all(&d);
+    // A file taken with `use` is not asked by itself: the program's start asks once, after its
+    // own top level has opened the database.
+    let d = support::temp_dir("f114t-start-use");
+    std::fs::write(d.join("models.qwe"), AT_START).unwrap();
+    std::fs::write(d.join("main.qwe"), "use \"models.qwe\"\ndb.open(\":memory:\")\ndb.exec(\"create table notes (id integer primary key, owner int, text text, done boolean)\")\n").unwrap();
+    let mut it = Interp::new(&d);
+    let got = it.load_file(&d.join("main.qwe")).err().map_or(String::new(), |e| format!("{:#}", e));
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(got.ends_with("`table tags: Tag`: the database has no table `tags` (a migration makes it: the declaration creates nothing)") && got.lines().count() == 1, "{}", got);
+}
+
+#[test]
+fn a_server_whose_table_is_not_the_databases_does_not_start() {
+    let d = support::temp_dir("f114t-start-run");
+    std::fs::write(d.join("main.qwe"), format!("{}db.open(\":memory:\")\ndb.exec(\"create table notes (id integer primary key, owner int, text text)\")\nroute GET / = \"up\"\n", AT_START)).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).arg("run").arg("--port").arg("0").arg(d.join("main.qwe")).stdin(std::process::Stdio::null()).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(!out.status.success(), "{}", said);
+    assert!(said.contains("`notes.done` is declared bool; the database has no such column (`notes` has id, owner, text)"), "{}", said);
+    assert!(said.contains("the database has no table `tags`") && !said.contains("listening"), "{}", said);
+}

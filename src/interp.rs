@@ -5169,6 +5169,11 @@ impl Interp {
         let keep = std::mem::replace(&mut self.keep_last, false);
         let r = self.load_source(&src, &path.display().to_string());
         self.keep_last = keep;
+        // Each `table` the program declared is held to the database it opened, once its top
+        // level has run (FEEDBACK114.md, the user's decision 4; branch feedback114-table).
+        if outermost && r.is_ok() {
+            crate::table::at_start(self).map_err(|e| e.in_file(&path.display().to_string()))?;
+        }
         r
     }
 

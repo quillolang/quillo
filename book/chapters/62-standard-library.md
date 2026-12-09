@@ -1721,6 +1721,14 @@ notes.delete(7)                                // true when a row went
 - The declaration is one line at the top of a file: the table's name in the database, a
   colon, the record its rows are. It creates nothing: the table is made by a migration, as
   before. `table` is still a name anywhere else (`let table = 1`).
+- As the program starts, once its top level has run (`db.open`, `db.migrate()`), each
+  declared table is held to the database's own list of tables and columns. A table that is
+  not there, or a field the table has no column for, stops the start and says what the
+  database has: ``main.qwe:2: `table notes: Note`: `notes.done` is declared bool; the
+  database has no such column (`notes` has id, owner, text)``. A column the record does
+  not name is fine, and so is a view. Only names are compared, not column types. Nothing
+  is asked where there is no one database to ask at start (none opened yet, one for each
+  tenant, shards); the first call says it then.
 - A filter is a map from column to value, and its parts are joined by `and`. `where`
   takes a second map: `order` (a column, `"-created"` for the newest first, or a list of
   them), `limit`, and `offset` with a `limit`.

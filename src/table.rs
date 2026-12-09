@@ -34,6 +34,8 @@ type R = Result<Value, Ctrl>;
 
 const NAME: &str = "$table";
 const TYPE: &str = "$type";
+/// The line of the declaration, for what the start says of it (`at_start`).
+const LINE: &str = "$line";
 
 /// What a table is called with.
 pub const CALLS: &[&str] = &["find", "where", "count", "insert", "update", "delete"];
@@ -112,12 +114,15 @@ pub fn declare(_it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let mut m = Map::new();
     m.insert(NAME.into(), Value::Str(name.clone()));
     m.insert(TYPE.into(), Value::Str(ty.clone()));
+    m.insert(LINE.into(), Value::Int(i64::from(line)));
     // The same declaration run again (a reload, a script) is the one made before.
     let mut all = DECLARED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let same = |d: &Map, k: &str| matches!((d.get(k), m.get(k)), (Some(Value::Str(a)), Some(Value::Str(b))) if a == b);
-    let m = match all.iter().find(|d| same(d, NAME) && same(d, TYPE)) {
+    // (Declared on another line, after an edit and a reload, it is another: the start says the
+    // line it is on now.)
+    let m = match all.iter().find(|d| same(d, NAME) && same(d, TYPE) && matches!((d.get(LINE), m.get(LINE)), (Some(Value::Int(a)), Some(Value::Int(b))) if a == b)) {
         Some(d) => d.clone(),
         None => {
             let m = Arc::new(m.made(MARK));
@@ -879,6 +884,68 @@ fn write(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             }
         }
     }
+}
+
+// ---- the declarations against the database, as the program starts ----
+//
+// The user's decision 4 (2026-12-09): a declared table is only checked against the database's
+// own catalog at start, after the top level (`db.open`, `db.migrate()`) has run. It is never
+// created or altered: migrations stay SQL files.
+
+/// The columns of `table` as the database's catalog has them; none where there is no such table.
+fn catalog(d: Dialect) -> &'static str {
+    match d {
+        Dialect::Sqlite => "select name from pragma_table_info(?)",
+        Dialect::Postgres => "select column_name as name from information_schema.columns where table_schema = current_schema() and table_name = ?",
+        Dialect::Mysql => "select column_name as name from information_schema.columns where table_schema = database() and table_name = ?",
+    }
+}
+
+/// Each table the program declared, held to the database it opened: a table that is not there,
+/// and a field of the record the table has no column for, stop the start, each said with what
+/// the database has. A program that declares no table asks nothing. Where the database cannot
+/// be asked as the program starts (none opened, one for each tenant, shards, a catalog it may
+/// not read), nothing is said: the first call will say it.
+pub fn at_start(it: &mut Interp) -> Result<(), crate::error::QuilloError> {
+    // No table was declared by any program here: the commonest start, and no look at the names.
+    if DECLARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
+        return Ok(());
+    }
+    let mut tables: Vec<Arc<Map>> = crate::value::scope_vars(&it.globals).into_iter().filter_map(|(_, v)| declared(&v)).collect();
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let line_of = |t: &Map| if let Some(Value::Int(n)) = t.get(LINE) { *n as u32 } else { 0 };
+    tables.sort_by_key(|t| line_of(t));
+    tables.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    // A program that has opened no database is not given the default one here, which asking for
+    // it would open.
+    if it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() {
+        return Ok(());
+    }
+    let Ok(d) = crate::db::backend_on(it, None).map(|b| b.dialect()) else { return Ok(()) };
+    // SQLite and MySQL read a column's name in any case; PostgreSQL reads a quoted one exactly.
+    let exact = d == Dialect::Postgres;
+    let mut wrong: Vec<(u32, String)> = Vec::new();
+    for t in &tables {
+        let (Some(Value::Str(table)), Some(Value::Str(ty))) = (t.get(NAME), t.get(TYPE)) else { continue };
+        // A type that is no record is the first call's to say, and `quillo check`'s.
+        let Some(td) = it.types.get(&**ty).filter(|td| td.is_record()).cloned() else { continue };
+        let Ok(Value::List(rows)) = crate::db::query(it, vec![Value::str(catalog(d)), Value::Str(table.clone())], line_of(t)) else { continue };
+        let has: Vec<String> = rows.iter().filter_map(|r| if let Value::Map(m) = r { m.get("name").map(|n| n.display()) } else { None }).collect();
+        if has.is_empty() {
+            wrong.push((line_of(t), format!("`table {}: {}`: the database has no table `{}` (a migration makes it: the declaration creates nothing)", table, ty, table)));
+            continue;
+        }
+        for (f, fty) in fields(&td) {
+            if !has.iter().any(|c| if exact { c == f } else { c.eq_ignore_ascii_case(f) }) {
+                wrong.push((line_of(t), format!("`table {}: {}`: `{}.{}` is declared {}; the database has no such column (`{}` has {})", table, ty, table, f, fty.text(), table, has.join(", "))));
+            }
+        }
+    }
+    let Some((line, _)) = wrong.first() else { return Ok(()) };
+    let said: Vec<&str> = wrong.iter().map(|(_, m)| m.as_str()).collect();
+    Err(crate::error::QuilloError::new(said.join("\n"), *line))
 }
 
 #[cfg(test)]
