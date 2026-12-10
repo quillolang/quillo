@@ -2,7 +2,7 @@
 name = "Quillo Calc"
 id = "org.quillolang.calculator"   # never changed once the app is published
 version = "1.0.0"
-build = 3
+build = 4
 icon = "icon.png"                  # drawn in icon.svg
 theme_color = "#000000"
 background_color = "#000000"       # the phone app too: behind the status bar

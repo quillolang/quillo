@@ -149,7 +149,7 @@ fn calc_press(before, k) {
 // what it held before each Save, the latest first, each with its own `at`: twenty at most.
 fn calc_history_add(history, done, at = 0) {
     let id = 1 + max([0] + for h in history => h.id)
-    let all = [{ id: id, expr: done.expr, result: done.result, value: done.value, name: "", locked: false, at: at, past: [], tags: [], items: null }] + history
+    let all = [{ id: id, expr: done.expr, result: done.result, value: done.value, name: "", locked: false, at: at, past: [], tags: [], items: null, remind: null }] + history
     if len(all) <= 50 { return all }
     // Over fifty: the oldest that is not locked goes. (No more than 49 can be locked, so
     // there is always one, and it is never the sum just added while another is free.)
@@ -321,6 +321,49 @@ fn calc_history_free(history, tag = null) {
     return len(filter(calc_history_with(history, tag), (h) => !h.locked))
 }
 
+// A sum may carry a reminder: `remind`, the time it is due (milliseconds since 1970), or
+// null. It is set for a time to come, a year ahead at most. Once that time has passed the
+// sum is due, and stays so until its reminder is removed or set again.
+fn calc_remind_at(at, now) {
+    if type_of(at) != "int" || type_of(now) != "int" { return null }
+    return at > now && at - now <= 31622400000 ? at : null
+}
+
+// Sets one sum's reminder. Nothing changes for a time that is not one to come.
+fn calc_history_remind(history, id, at, now) {
+    let due = calc_remind_at(at, now)
+    if due == null { return history }
+    return for h in history => h.id == id ? { ...h, remind: due } : h
+}
+
+fn calc_history_unremind(history, id) {
+    return for h in history => h.id == id ? { ...h, remind: null } : h
+}
+
+fn calc_is_due(h, now) {
+    return h.remind != null && h.remind <= now
+}
+
+// The sums whose reminder's time has passed.
+fn calc_due(history, now) {
+    return filter(history, (h) => calc_is_due(h, now))
+}
+
+// The whole seconds from now to a reminder, for the phone's notification: one at least.
+fn calc_remind_seconds(at, now) {
+    return at - now <= 1000 ? 1 : floor((at - now + 999) / 1000)
+}
+
+// What the phone's notification says of a sum.
+fn calc_remind_text(h) {
+    return h.name == "" ? `${h.expr} = ${h.result}` : `${h.name}: ${h.result}`
+}
+
+// A saved reminder, or null for what is not one. One whose time has passed stays: it is due.
+fn calc_remind_clean(saved) {
+    return type_of(saved) == "int" && saved > 0 ? saved : null
+}
+
 // Saved tags, held to what tags are.
 fn calc_tags_clean(saved) {
     if type_of(saved) != "list" { return [] }
@@ -348,7 +391,7 @@ fn calc_history_clean(saved) {
         let listed = items == null ? null : calc_listed(h, items, calc_at(h.at))
         let f = listed ?? h
         { items: listed == null ? null : items, id: n - i, expr: f.expr, result: f.result, value: f.value, name: type_of(h.name) == "str" ? calc_name(trim(h.name)) : "", locked: h.locked == true,
-          tags: calc_tags_clean(h.tags), at: calc_at(h.at), past: for v in past => { expr: v.expr, result: v.result, value: v.value, at: calc_at(v.at) } }
+          tags: calc_tags_clean(h.tags), remind: calc_remind_clean(h.remind), at: calc_at(h.at), past: for v in past => { expr: v.expr, result: v.result, value: v.value, at: calc_at(v.at) } }
     }
     // 49 locks at most, as calc_history_lock holds: the oldest locks past that are freed.
     let locks = 0

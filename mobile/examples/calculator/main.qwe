@@ -16,6 +16,9 @@
 // A sum can be made a list (the list icon on its row): items with a name each, such as
 // food, laundry, fare, and the sum is their total. With a list opened, Save adds the
 // answer on the screen to it as an item.
+// A sum can carry a reminder (the bell on its row): a date and time, a year ahead at most.
+// The phone app notifies at that time; in the dashboard the sum reads "due" from then on,
+// and the Dashboard button shows how many are, until the reminder is removed or set again.
 // A tap on the number shows Copy and Paste (in a browser, ⌘C/Ctrl+C and ⌘V/Ctrl+V too).
 //
 //   mobile/ios/build.sh mobile/examples/calculator --run      in the iOS simulator
@@ -84,6 +87,12 @@ fn icon_list() {
     return <svg width="22" height="22" style="display:block;margin:auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M9 6h11M9 12h11M9 18h11"/>
         <circle cx="4.5" cy="6" r="1.1" fill="currentColor"/><circle cx="4.5" cy="12" r="1.1" fill="currentColor"/><circle cx="4.5" cy="18" r="1.1" fill="currentColor"/>
+    </svg>
+}
+fn icon_bell(size: int = 22) {
+    return <svg width={size} height={size} style="display:block;margin:auto;flex:none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.500 2H4.500z"/>
+        <path d="M10 21a2.200 2.200 0 0 0 4 0"/>
     </svg>
 }
 fn icon_bin() {
@@ -232,6 +241,15 @@ component Calculator(native: bool = false) {
         .sumrow:active { background: #2c2c2e }
         .sumrow span { display: block; font-size: 17px; color: #8e8e93; overflow-wrap: anywhere }
         .sumrow b { display: block; font-size: 30px; font-weight: 300 }
+        .lens.due, .remind.due .set { color: #ff9f0a }
+        .remind { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 8px 10px 12px }
+        .set { display: inline-flex; align-items: center; gap: 6px; border: 0; border-radius: 14px; background: #2c2c2e; color: #d1c4ff;
+               font: inherit; font-size: 14px; padding: 5px 12px 5px 8px; touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+        .whenin { flex: 1; min-width: 190px; border: 0; border-radius: 10px; background: #2c2c2e; color: #fff; color-scheme: dark; outline: none;
+                  font: inherit; font-size: 16px; padding: 8px 10px; -webkit-user-select: text; user-select: text }
+        .remind .said { flex-basis: 100%; padding: 2px 4px; font-size: 14px }
+        .count { display: inline-block; min-width: 18px; margin-left: 6px; border-radius: 9px; background: #ff9f0a; color: #000;
+                 font-size: 13px; font-weight: 600; line-height: 18px; text-align: center; padding: 0 5px; box-sizing: border-box }
         .ask { display: flex; align-items: center; gap: 4px; margin: 4px 0 8px; padding: 6px 6px 6px 14px; border-radius: 14px;
                background: #2c2c2e }
         .ask p { flex: 1; margin: 0; font-size: 16px }
@@ -258,6 +276,9 @@ component Calculator(native: bool = false) {
     state item_name = ""        // the item being typed in that list
     state item_amount = ""
     state looking = null        // the id of the sum whose own history is shown
+    state reminding = null      // the id of the sum whose reminder is being set
+    state remind_text = ""      // the date and time typed for it, as the field writes it
+    state remind_said = ""      // why the last reminder was not set, or not notified
     let keep = (h) => {
         history = h
         js("localStorage.setItem", "calculator.history", json.stringify(h))
@@ -330,6 +351,28 @@ component Calculator(native: bool = false) {
     }
     // A time as the phone writes dates: "Dec 9, 2026 at 11:20 PM".
     let when = (at) => at == 0 ? "Date not known" : js_new("Date", at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })
+    // A time as a date-and-time field writes it, on the phone's own clock: "2026-12-11T09:30".
+    let local = (at) => slice(js_new("Date", at - js_new("Date", at).getTimezoneOffset() * 60000).toISOString(), 0, 16)
+    let due = calc_due(history, now())
+    let set_remind = (h) => {
+        let ms = js("Date.parse", remind_text)                  // the field's time is the phone's own
+        let at = type_of(ms) == "float" ? int(ms) : ms
+        let t = now()
+        if calc_remind_at(at, t) == null {
+            remind_said = "Pick a time to come, a year ahead at most"
+        } else {
+            keep(calc_history_remind(history, h.id, at, t))
+            reminding = null
+            remind_said = ""
+            if native {
+                let r = js("quilloNative.notify", "Quillo Calc", calc_remind_text(h), calc_remind_seconds(at, t))
+                if type_of(r) == "error" {                       // refused: it still shows here when due
+                    reminding = h.id
+                    remind_said = "Notifications are off for Quillo Calc: this one shows in the dashboard only"
+                }
+            }
+        }
+    }
     let seen = looking == null ? null : calc_history_find(history, looking)
     let list = listing == null ? null : calc_history_find(history, listing)
     let add_item = () => {
@@ -360,12 +403,16 @@ component Calculator(native: bool = false) {
             if p.what == "tag" { keep(calc_history_untag(history, p.id, p.tag)) }
             if p.what == "item" { keep(calc_history_item_remove(history, p.id, p.index, now())) }
             if p.what == "unlist" { keep(calc_history_unlist(history, p.id)) }
+            if p.what == "remind" {
+                keep(calc_history_unremind(history, p.id))
+                reminding = null
+            }
         }
     }
     let ask_delete = pending == null ? null : <div.ask data-pending role="alertdialog" aria-label="Delete?">
         <p>{pending.text}</p>
         <button.link type="button" data-pending-no onclick={() => { pending = null }}>Cancel</button>
-        <button.link.danger type="button" data-pending-yes onclick={delete_pending}>{pending.what == "unlist" || pending.what == "tag" ? "Remove" : "Delete"}</button>
+        <button.link.danger type="button" data-pending-yes onclick={delete_pending}>{pending.what == "unlist" || pending.what == "tag" || pending.what == "remind" ? "Remove" : "Delete"}</button>
     </div>
     let label = (h) => h.name == "" ? `${h.expr} = ${h.result}` : h.name
     let free = calc_history_free(history, only)
@@ -389,7 +436,8 @@ component Calculator(native: bool = false) {
                 pending = null
                 looking = null
                 listing = null
-            }}>Dashboard</button>
+                reminding = null
+            }}>Dashboard{len(due) == 0 ? null : <span.count data-due aria-label={len(due) == 1 ? "1 reminder is due" : `${len(due)} reminders are due`}>{len(due)}</span>}</button>
             {opened == null ? null : <div class={["title", opened.name == "" ? "unnamed" : null]} data-title>{opened.name == "" ? opened.expr : opened.name}</div>}
             {opened == null ? null : <button.link type="button" data-save disabled={draft == null} onclick={save}>{opened.items != null ? (saved ? "Added" : "Add to list") : saved ? "Saved" : "Save"}</button>}
             {opened == null ? null : <button.link type="button" data-close aria-label="Close this sum" onclick={() => { if draft == null { close() } else { closing = true } }}>Close</button>}
@@ -571,6 +619,14 @@ component Calculator(native: bool = false) {
                                onkeydown={(e) => { if e.key == "Enter" { add_tag(h.id, e) } }}
                                onblur={(e) => add_tag(h.id, e)}/>}
                         <span.tools>
+                            <button type="button" class={["lens", h.remind != null ? "on" : null, calc_is_due(h, now()) ? "due" : null]} data-bell={h.id}
+                                    aria-label={h.remind == null ? "Set a reminder for this sum" : `Reminder: ${when(h.remind)}`} onclick={() => {
+                                reminding = reminding == h.id ? null : h.id
+                                remind_text = local(h.remind != null && !calc_is_due(h, now()) ? h.remind : now() + 3600000)
+                                remind_said = ""
+                                asking = false
+                                pending = null
+                            }}>{icon_bell()}</button>
                             <button type="button" class={["lens", h.items != null ? "on" : null]} data-list={h.id}
                                     aria-label={h.items != null ? "This list's items" : "Make this sum a list"} onclick={() => {
                                 listing = h.id
@@ -587,6 +643,24 @@ component Calculator(native: bool = false) {
                             }}>{icon_lens()}</button>
                         </span>
                     </div>
+                    {reminding == h.id ? <div.remind data-remind={h.id}>
+                        <input.whenin type="datetime-local" data-remind-in value={remind_text} min={local(now())} aria-label="When to be reminded of this sum"
+                               oninput={(e) => { remind_text = e.value }}/>
+                        <button.link.strong type="button" data-remind-set disabled={remind_text == ""} onclick={() => set_remind(h)}>Set</button>
+                        {h.remind == null ? null : <button.link type="button" data-remind-off onclick={() => {
+                            pending = { what: "remind", id: h.id, text: `Remove the reminder (${when(h.remind)}) from ${label(h)}?` }
+                            asking = false
+                        }}>Remove</button>}
+                        {remind_said == "" ? null : <span.said data-remind-said role="status">{remind_said}</span>}
+                    </div> : h.remind == null ? null : <div class={["remind", calc_is_due(h, now()) ? "due" : null]} data-remind={h.id}>
+                        <button.set type="button" data-remind-open={h.id} onclick={() => {
+                            reminding = h.id
+                            remind_text = local(calc_is_due(h, now()) ? now() + 3600000 : h.remind)
+                            remind_said = ""
+                            asking = false
+                            pending = null
+                        }}>{icon_bell(16)}{calc_is_due(h, now()) ? `Due · ${when(h.remind)}` : when(h.remind)}</button>
+                    </div>}
                 </div>{h.locked ? null : <button.del type="button" data-delete={h.id} aria-label="Delete this sum"
                                                onclick={() => {
                                                    pending = { what: "sum", id: h.id, text: `Delete ${label(h)}?` }

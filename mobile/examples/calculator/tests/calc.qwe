@@ -106,7 +106,7 @@ test fn finished_sums() {
     assert_eq(typed("1 2 + 3 4 ac ac").expr, [])
 }
 fn sum_of(n) { return { expr: `${n} + 0`, result: str(n), value: str(n) } }
-fn row(id, n, name, locked) { return { id: id, expr: `${n} + 0`, result: str(n), value: str(n), name: name, locked: locked, at: 0, past: [], tags: [], items: null } }
+fn row(id, n, name, locked) { return { id: id, expr: `${n} + 0`, result: str(n), value: str(n), name: name, locked: locked, at: 0, past: [], tags: [], items: null, remind: null } }
 // A history of n sums, 1 the oldest.
 fn filled_with(n) {
     let h = []
@@ -173,7 +173,7 @@ test fn locks() {
 }
 test fn history_read_back() {
     let a = { expr: "1 + 1", result: "2", value: "2" }
-    let kept = { id: 1, expr: "1 + 1", result: "2", value: "2", name: "", locked: false, at: 0, past: [], tags: [], items: null }
+    let kept = { id: 1, expr: "1 + 1", result: "2", value: "2", name: "", locked: false, at: 0, past: [], tags: [], items: null, remind: null }
     assert_eq(calc_history_clean([a]), [kept])                      // a save from before names and locks
     assert_eq(calc_history_clean([]), [])
     assert_eq(calc_history_clean(null), [])
@@ -212,7 +212,7 @@ test fn save_over_an_opened_sum() {
     let done = typed("5 6 + 1 0 =").done
     let u = calc_history_update(h, 2, done)
     assert_eq(u[1], { id: 2, expr: "56 + 10", result: "66", value: "66", name: "Rent", locked: true, at: 0,
-                      past: [{ expr: "2 + 0", result: "2", value: "2", at: 0 }], tags: [], items: null })   // its name, lock and place stay
+                      past: [{ expr: "2 + 0", result: "2", value: "2", at: 0 }], tags: [], items: null, remind: null })   // its name, lock and place stay
     assert_eq(u[0], h[0])
     assert_eq(u[2], h[2])
     assert_eq(len(u), 3)
@@ -459,4 +459,88 @@ test fn a_sum_made_a_list() {
     assert_eq(len(calc_history_clean([{ ...d[1], items: for i in 0..60 => { name: "a", value: "1" } }])[0].items), 50)
     let toobig = calc_history_clean([{ ...d[1], items: [{ name: "a", value: "999999999999" }, { name: "b", value: "1" }] }])[0]
     assert_eq([toobig.items, toobig.result], [null, "1,463.5"])
+}
+
+// Reminders.
+let NOW = 1797000000000
+let YEAR = 31622400000
+
+test fn a_reminder_is_set_for_a_time_to_come() {
+    let h = calc_history_remind([row(2, 2, "rent", false), row(1, 1, "", false)], 2, NOW + 60000, NOW)
+    assert_eq(h[0].remind, NOW + 60000)
+    assert_eq(h[1].remind, null)                                    // only the one sum
+    assert_eq(h[0].name, "rent")                                    // and nothing else of it
+    // set again: the new time takes the old one's place
+    assert_eq(calc_history_remind(h, 2, NOW + 120000, NOW)[0].remind, NOW + 120000)
+    // a sum that is not there: nothing changes
+    assert_eq(calc_history_remind(h, 9, NOW + 60000, NOW), h)
+    assert_eq(calc_history_remind([], 1, NOW + 60000, NOW), [])
+}
+
+test fn a_reminder_is_refused_for_now_the_past_and_past_a_year() {
+    let h = [row(1, 1, "", false)]
+    assert_eq(calc_history_remind(h, 1, NOW + 1, NOW)[0].remind, NOW + 1)           // the nearest time to come
+    assert_eq(calc_history_remind(h, 1, NOW, NOW), h)                                // now is not to come
+    assert_eq(calc_history_remind(h, 1, NOW - 1, NOW), h)
+    assert_eq(calc_history_remind(h, 1, NOW + YEAR, NOW)[0].remind, NOW + YEAR)      // a year ahead, to the millisecond
+    assert_eq(calc_history_remind(h, 1, NOW + YEAR + 1, NOW), h)
+    // what is not a time: text, a fraction, nothing, a negative
+    assert_eq(calc_history_remind(h, 1, "tomorrow", NOW), h)
+    assert_eq(calc_history_remind(h, 1, 1797000060000.5, NOW), h)
+    assert_eq(calc_history_remind(h, 1, null, NOW), h)
+    assert_eq(calc_history_remind(h, 1, -5, NOW), h)
+    assert_eq(calc_remind_at(NOW + 5, null), null)
+}
+
+test fn a_reminder_is_due_once_its_time_has_passed() {
+    let h = calc_history_remind([row(3, 3, "", false), row(2, 2, "", false), row(1, 1, "", false)], 2, NOW + 1000, NOW)
+    assert_eq(calc_due(h, NOW), [])
+    assert_eq(calc_due(h, NOW + 999), [])
+    assert_eq(for d in calc_due(h, NOW + 1000) => d.id, [2])                         // at its time, to the millisecond
+    assert_eq(for d in calc_due(h, NOW + YEAR) => d.id, [2])                         // and it stays due
+    assert_eq(calc_is_due(h[0], NOW + YEAR), false)                                  // a sum with no reminder never is
+    assert_eq(calc_due([], NOW), [])
+    // removed: no longer due, and the sum stays
+    let off = calc_history_unremind(h, 2)
+    assert_eq(off[1].remind, null)
+    assert_eq(len(off), 3)
+    assert_eq(calc_due(off, NOW + YEAR), [])
+    assert_eq(calc_history_unremind(h, 9), h)
+}
+
+test fn a_reminder_stays_through_what_else_is_done_to_its_sum() {
+    let h = calc_history_remind([row(1, 1, "", false)], 1, NOW + 5000, NOW)
+    assert_eq(calc_history_rename(h, 1, "fare")[0].remind, NOW + 5000)
+    assert_eq(calc_history_lock(h, 1, true)[0].remind, NOW + 5000)
+    assert_eq(calc_history_tag(h, 1, "trip")[0].remind, NOW + 5000)
+    assert_eq(calc_history_update(h, 1, sum_of(4), NOW)[0].remind, NOW + 5000)
+    assert_eq(calc_history_list(h, 1, NOW)[0].remind, NOW + 5000)
+    assert_eq(calc_history_add(h, sum_of(2), NOW)[0].remind, null)              // a new sum has none
+    assert_eq(calc_history_remove(h, 1), [])                                         // and it goes with its sum
+}
+
+test fn a_notification_gets_whole_seconds_and_the_sums_words() {
+    assert_eq(calc_remind_seconds(NOW + 1, NOW), 1)                                  // one second at least
+    assert_eq(calc_remind_seconds(NOW + 1000, NOW), 1)
+    assert_eq(calc_remind_seconds(NOW + 1001, NOW), 2)                               // never early
+    assert_eq(calc_remind_seconds(NOW + 60000, NOW), 60)
+    assert_eq(calc_remind_seconds(NOW - 5000, NOW), 1)                               // a time already passed
+    assert_eq(type_of(calc_remind_seconds(NOW + YEAR, NOW)), "int")
+    assert_eq(calc_remind_text(row(1, 7, "", false)), "7 + 0 = 7")
+    assert_eq(calc_remind_text(row(1, 7, "Rent 🏠", false)), "Rent 🏠: 7")
+}
+
+test fn a_saved_reminder_is_read_back_or_left_out() {
+    let saved = (r) => [{ expr: "1 + 1", result: "2", value: "2", remind: r }]
+    assert_eq(calc_history_clean(saved(NOW))[0].remind, NOW)
+    assert_eq(calc_history_clean(saved(1))[0].remind, 1)                             // long passed: it is due
+    assert_eq(calc_history_clean(saved(0))[0].remind, null)
+    assert_eq(calc_history_clean(saved(-1))[0].remind, null)
+    assert_eq(calc_history_clean(saved("soon"))[0].remind, null)
+    assert_eq(calc_history_clean(saved(1.5))[0].remind, null)
+    assert_eq(calc_history_clean(saved({ at: NOW }))[0].remind, null)
+    assert_eq(calc_history_clean([{ expr: "1 + 1", result: "2", value: "2" }])[0].remind, null)    // a save from before reminders
+    // through the phone's storage and back
+    let h = calc_history_remind(calc_history_add([], sum_of(2), NOW), 1, NOW + 5000, NOW)
+    assert_eq(calc_history_clean(json.parse(json.stringify(h)))[0].remind, NOW + 5000)
 }
