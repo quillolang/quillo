@@ -728,18 +728,35 @@ impl Run {
 fn spawn(exe: &Path, file: &Path, port: u16, extra: &[&str], env: &[(&str, &str)]) -> Run {
     static N: AtomicUsize = AtomicUsize::new(0);
     let log = file.with_extension(format!("log{}", N.fetch_add(1, Ordering::SeqCst)));
-    let child = Command::new(exe)
-        .arg("run")
-        .arg(file)
-        .args(["--port", &port.to_string()])
-        .args(extra)
-        .env_remove("QUILLO_SERVICE_SECRET")
-        .envs(env.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&log).unwrap())
-        .spawn()
-        .expect("cannot start quillo");
+    // A test that runs a copy of quillo it has just written can find the copy still open
+    // for writing in a child another test's thread has forked and not yet exec'd: Linux
+    // then refuses to run it ("Text file busy"). That child closes it within moments, so
+    // this start is tried again; any other failure, and one that lasts, still stops the
+    // test (no FEEDBACK report: CI run 48517168979 on main 0ad80bb, 2026-12-10, where
+    // a_service_that_cannot_be_started_again_is_tried_later failed so; branch
+    // ci-text-file-busy).
+    let mut tries = 0;
+    let child = loop {
+        let started = Command::new(exe)
+            .arg("run")
+            .arg(file)
+            .args(["--port", &port.to_string()])
+            .args(extra)
+            .env_remove("QUILLO_SERVICE_SECRET")
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn();
+        match started {
+            Ok(child) => break child,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 200 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => panic!("cannot start quillo: {e:?}"),
+        }
+    };
     support::stop_with_tests(&child);
     Run { child, port, log }
 }
