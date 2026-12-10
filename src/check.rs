@@ -4043,6 +4043,43 @@ struct HeldTest {
 }
 
 /// One statement of the program, in the order the top level runs them.
+/// What one SQL text in a transaction's function does that `read_then_write` asks of: a
+/// `select` that locks nothing and the tables it reads, or an `update` or a `delete` and the
+/// tables it writes (FEEDBACK115.md, Q-1831; branch feedback115).
+struct TxSql {
+    line: u32,
+    reads: bool,
+    tables: Vec<String>,
+}
+
+impl TxSql {
+    /// The scan's tables are taken from it.
+    fn of(scan: &mut crate::sql::Scan, line: u32) -> Option<TxSql> {
+        if scan.reads_only() {
+            return (!scan.tables.reads.is_empty()).then(|| TxSql { line, reads: true, tables: std::mem::take(&mut scan.tables.reads) });
+        }
+        let changes = scan.heads().any(|(a, _)| a.eq_ignore_ascii_case("update") || a.eq_ignore_ascii_case("delete"));
+        (changes && !scan.tables.writes.is_empty()).then(|| TxSql { line, reads: false, tables: std::mem::take(&mut scan.tables.writes) })
+    }
+}
+
+/// `TxSql` of each `db.query`, `db.one` and `db.exec` with its SQL written out in a function
+/// given to `db.transaction` by its name, where `db` is the builtin.
+fn tx_sql_of(d: &FnDef) -> Vec<TxSql> {
+    use crate::client::{each_free, Bound, Met};
+    let mut out = Vec::new();
+    each_free(&d.body, true, &mut Bound::of(d.params.iter().map(|p| p.name.to_string())), &mut |m, bound| {
+        let Met::Expr(Expr::Call(c, args, line)) = m else { return };
+        if !matches!(&**c, Expr::Field(o, f, _) if matches!(f.as_str(), "query" | "one" | "exec") && matches!(&**o, Expr::Ident(db, _) if db == "db") && !bound.has("db")) {
+            return;
+        }
+        if let Some(Expr::Lit(Lit::Str(sql))) = args.first() {
+            out.extend(TxSql::of(&mut crate::sql::scan_apart(crate::sql::Dialect::Postgres, sql), *line));
+        }
+    });
+    out
+}
+
 struct Item {
     stmt: Stmt,
     file: Arc<str>,
@@ -4310,6 +4347,17 @@ struct Checker {
     fns: Vec<FnCtx>,
     /// > 0 while inferring a type: no diagnostics, no references.
     quiet: u32,
+    /// Each `db.transaction` that reads a table and then writes it with no lock: the file, the
+    /// read's line, the table, the write's line, the call's line (`read_then_write`;
+    /// FEEDBACK115.md, Q-1831).
+    tx_reads: Vec<(Arc<str>, u32, String, u32, u32)>,
+    /// How many `db.transaction` calls are having their arguments checked, and what the SQL
+    /// written out in them reads and writes, in the order checked.
+    in_tx: u32,
+    tx_facts: Vec<TxSql>,
+    /// Whether the program calls `db.open`, and whether any of its calls may open a server's
+    /// database (`db_opened`).
+    db_opens: (bool, bool),
     /// Checking top-level code as it runs (not a function or route body).
     sequential: bool,
     assigned: HashSet<String>,
@@ -4668,6 +4716,10 @@ impl Checker {
             scopes: Vec::new(),
             fns: Vec::new(),
             quiet: 0,
+            tx_reads: Vec::new(),
+            in_tx: 0,
+            tx_facts: Vec::new(),
+            db_opens: (false, false),
             sequential: true,
             assigned: HashSet::new(),
             first_t: HashMap::new(),
@@ -6095,6 +6147,7 @@ impl Checker {
         for (file, line, msg) in late {
             self.diag_at(file, line, Severity::Error, msg);
         }
+        self.read_then_write_said();
         self.out.walked = self.walked.get();
         // `order` ends here (`is_private`).
         self.private_from = None;
@@ -8449,6 +8502,104 @@ impl Checker {
             let msg = format!(
                 "the caller chooses the table `{}` reads or writes: its parameter `{}` is the table's name in the SQL, and whoever calls `{}` may name any table there, `users` too (test `{}` against the tables it may be, or declare the table, `table notes: Note {{ read: ... }}`, which a component calls with no name sent)",
                 door, p, door, p
+            );
+            self.diag_at(file, line, Severity::Warning, msg);
+        }
+    }
+
+    /// A `db.transaction` with no `isolation` whose function reads a table with a plain `select`
+    /// and then updates or deletes in it: on PostgreSQL and MySQL two requests at once both read
+    /// the row before either writes, so a limit the code tested between the two is passed (506
+    /// tickets sold of 500, measured on PostgreSQL 17), where SQLite runs one writer at a time.
+    /// Kept as the call is checked, and said at the end (`read_then_write_said`) wherever the
+    /// program's database may be a server's. Read from the SQL as written, like the injection
+    /// warning: SQL built as it runs, a write in a helper and a transaction on a connection of
+    /// its own are not seen, and neither is which branch runs.
+    ///
+    /// Nothing is read twice for it: `sql_call_mistakes` already reads each SQL text written
+    /// out, and keeps what it found (`tx_sql`) while a transaction's function is being checked
+    /// (`tx_begin`); `facts` are those from `from` on. A pass of its own over the program cost
+    /// 0.6% to 2.0% of a check, and reading the SQL again here 100,000 instructions a
+    /// transaction, both measured. Out of line and cold, as `module_call` is every module's
+    /// call (FEEDBACK115.md, Q-1831; branch feedback115).
+    #[cold]
+    #[inline(never)]
+    fn read_then_write(&mut self, args: &[Expr], piped: bool, from: usize) {
+        self.in_tx -= 1;
+        let facts: Vec<TxSql> = self.tx_facts.drain(from.min(self.tx_facts.len())..).collect();
+        // Facts of a transaction inside this one are its own, and were taken by it. `db` here
+        // is the builtin: a variable of that name does not come through `module_call`.
+        // A call is checked more than once where its function is (a component's render, a
+        // function read again for its callers), and while a type is worked out: said once.
+        if self.quiet > 0 || piped || self.tx_reads.iter().any(|(f, _, _, _, call)| *call == self.line && *f == self.file) {
+            return;
+        }
+        // Options that are not written out may give an isolation: nothing is said.
+        let (opts, f) = match args {
+            [f] => (None, f),
+            [Expr::Map(opts), f] => (Some(opts), f),
+            _ => return,
+        };
+        if opts.is_some_and(|o| o.iter().any(|(k, _)| k == "isolation")) {
+            return;
+        }
+        let facts = match f {
+            Expr::Lambda(_) => facts,
+            // A function given by its name is checked where it is written: read here.
+            Expr::Ident(n, _) if !self.is_local(n) => match self.bodies.get(n.as_str()) {
+                Some(d) => tx_sql_of(d),
+                None => return,
+            },
+            _ => return,
+        };
+        // The tables read so far by a `select` that locks nothing, and where first.
+        let mut read: Vec<(&str, u32)> = Vec::new();
+        for fact in &facts {
+            if fact.reads {
+                for t in &fact.tables {
+                    if !read.iter().any(|(r, _)| r.eq_ignore_ascii_case(t)) {
+                        read.push((t, fact.line));
+                    }
+                }
+            } else if let Some((t, at)) = read.iter().find(|(r, _)| fact.tables.iter().any(|w| w.eq_ignore_ascii_case(r))) {
+                self.tx_reads.push((self.file.clone(), *at, t.to_string(), fact.line, self.line));
+                return;
+            }
+        }
+    }
+
+    /// A `db.transaction` is about to have its arguments checked: where its SQL's facts start.
+    #[cold]
+    #[inline(never)]
+    fn tx_begin(&mut self) -> usize {
+        self.in_tx += 1;
+        self.tx_facts.len()
+    }
+
+    /// `db.open` as the check meets it: the database is SQLite alone when the program opens it
+    /// itself, each time at a place written out that is no server's. With no `db.open` it is
+    /// `$QUILLO_DB`, which a deploy may point at PostgreSQL (the user's decision 2 of
+    /// 2026-12-10; FEEDBACK115.md, Q-1831; branch feedback115).
+    #[cold]
+    #[inline(never)]
+    fn db_opened(&mut self, args: &[Expr], piped: bool) {
+        self.db_opens.0 = true;
+        self.db_opens.1 |= piped || !matches!(args.first(), Some(Expr::Lit(Lit::Str(at))) if !crate::db::is_server_url(at));
+    }
+
+    /// What `read_then_write` kept, said once the whole program is read, as only then is every
+    /// `db.open` known.
+    fn read_then_write_said(&mut self) {
+        let (opened, elsewhere) = self.db_opens;
+        if opened && !elsewhere {
+            return;
+        }
+        for (file, line, table, write, _) in std::mem::take(&mut self.tx_reads) {
+            let msg = format!(
+                "this `db.transaction` reads `{table}` here and writes it on line {write}, with no lock and no `isolation`: on PostgreSQL and MySQL two requests at once \
+                 can both read the same row before either writes, so a limit tested between the two is passed (SQLite lets one write at a time). \
+                 Put the test in the write (`update ... where sold < total`, then look at `.changes`), give `{{ isolation: \"serializable\", retries: 5 }}`, \
+                 or lock the read (`select ... for update`, which SQLite does not take)"
             );
             self.diag_at(file, line, Severity::Warning, msg);
         }
@@ -15487,6 +15638,10 @@ impl Checker {
         let mut argts: Vec<T> = pre.into_iter().collect();
         // `channel.open`'s callbacks run later (`PropCollect`).
         let later_call = m == "channel" && f == "open";
+        // What a transaction's function reads and writes is kept as it is checked
+        // (`read_then_write`; FEEDBACK115.md, Q-1831; branch feedback115).
+        let tx = m == "db" && f == "transaction";
+        let tx_from = if tx { self.tx_begin() } else { 0 };
         for a in args {
             let later = later_call && matches!(a, Expr::Lambda(_));
             self.prop.later += later as u32;
@@ -15494,6 +15649,9 @@ impl Checker {
             self.prop.later -= later as u32;
         }
         self.line = line;
+        if tx {
+            self.read_then_write(args, piped, tx_from);
+        }
         let Some((_, p, r)) = BUILTINS.iter().find(|(n, _, _)| *n == full) else {
             // `json.prase`: the module's nearest (FEEDBACK45.md, Q-517; branch feedback40-43).
             let prefix = format!("{}.", m);
@@ -15537,6 +15695,9 @@ impl Checker {
         }
         if m == "db" && matches!(f, "transaction" | "atomic") {
             self.sends_in_a_transaction(args);
+        }
+        if m == "db" && f == "open" {
+            self.db_opened(args, piped);
         }
         if m == "money" && !piped {
             self.money_literals(f, args);
@@ -15627,7 +15788,15 @@ impl Checker {
     /// values as the SQL takes, a map that has each name it takes, one statement where one runs
     /// (FEEDBACK108.md, Q-1670; branch feedback107-109). A list given is Q-629's (`sql_params`).
     fn sql_call_mistakes(&mut self, what: &str, sql: &str, given: &[Expr]) {
-        let scans: Vec<_> = crate::sql::Dialect::ALL.iter().map(|d| crate::sql::scan_apart(*d, sql)).collect();
+        let mut scans: Vec<_> = crate::sql::Dialect::ALL.iter().map(|d| crate::sql::scan_apart(*d, sql)).collect();
+        // In a transaction's function: what it reads or writes, as PostgreSQL reads it. Its
+        // tables' names are taken, not copied: nothing below asks for them
+        // (`read_then_write`; FEEDBACK115.md, Q-1831; branch feedback115).
+        if self.in_tx > 0 && what.starts_with("db.") {
+            if let Some(fact) = TxSql::of(&mut scans[1], self.line) {
+                self.tx_facts.push(fact);
+            }
+        }
         let s0 = &scans[0];
         let short = what.rsplit('.').next().unwrap_or(what);
         if scans.iter().all(|s| s.stmts.len() > 1) && (short != "exec" || !given.is_empty()) {

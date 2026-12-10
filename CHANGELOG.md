@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `quillo check` warns of a `db.transaction` with no `isolation` that reads a table with a plain `select` and then updates or deletes in it: `let e = db.one("select total, sold from events where id = 1")`, `if e.sold >= e.total { ... }`, `db.exec("update events set sold = sold + 1 where id = 1")`. On PostgreSQL and MySQL two requests at once both read the row before either writes, so the limit is passed (506 tickets sold of 500, measured on PostgreSQL 17); on SQLite the code is right. The warning is at the read and names the ways to write it: the test in the write (`update ... where sold < total`, then `.changes`), `{ isolation: "serializable", retries: 5 }`, or `select ... for update` where the database is never SQLite. It is not said where every `db.open` of the program is written out as a SQLite file; a program with no `db.open` is warned, as `$QUILLO_DB` may be a server's. The databases keep their own default isolation (`FEEDBACK115`, `Q-1830`, `Q-1831`).
+- The guide's "Isolation and retries" says that a transaction which reads, tests and writes is safe on SQLite and oversells on PostgreSQL, with what each database and each way of writing it sold, measured (`FEEDBACK115`, `Q-1832`).
+
 ## 0.8.28 (2026-12-10)
 
 The `table` layer (`FEEDBACK114`, `Q-1810`–`Q-1819`): a program declares `table name: Record` and reads and writes rows through six calls that the checker and the program's start hold to the record, with rules for what a component may call and `quillo migrate draft` for the SQL; and `quillo check` reaching further (`FEEDBACK113`, `Q-1790`–`Q-1796`): page state where no page is made, and routes nothing can reach.

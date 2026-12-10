@@ -126,7 +126,7 @@ fn sql_name_on(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 }
 
 /// A database on a server (not a SQLite file).
-fn is_server_url(s: &str) -> bool {
+pub(crate) fn is_server_url(s: &str) -> bool {
     pg::is_url(s) || is_mysql_url(s)
 }
 

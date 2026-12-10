@@ -9197,6 +9197,36 @@ fn withdraw(account: int, cents: int) -> map with db =
   MySQL; SQLite has no `for update`, and needs none). A balance kept as a running total
   is updated in place: `update accounts set balance = balance - ? where id = ? and
   balance >= ?`, checking `changes`.
+- **The same transaction is safe on SQLite and not on PostgreSQL.** A transaction with
+  no options that reads a value, tests it and writes it (`select sold, total ...`, `if
+  sold >= total`, `update ... set sold = sold + 1`) is right on SQLite as written, where
+  one transaction writes at a time. On PostgreSQL, whose default is read committed, two
+  requests at once both read the row before either writes, and both write: a limit
+  tested this way is passed. One ticket, two buyers at the same moment, measured:
+
+  | Database | Read, test, write | `isolation: "serializable"` | `select ... for update` | `update ... where sold < total` |
+  |---|---|---|---|---|
+  | SQLite | sold 1 | sold 1 | not SQLite's | sold 1 |
+  | PostgreSQL 17 | **sold 2** | sold 1 | sold 1 | sold 1 |
+  | MariaDB 12.3 | sold 1 | sold 1 | sold 1 | sold 1 |
+  | MariaDB 12.3, `innodb_snapshot_isolation` off | **sold 2** | sold 1 | sold 1 | sold 1 |
+
+  Under load, 500 tickets became 506 sold on PostgreSQL 17, and 500 on SQLite, in one
+  process and in two. MariaDB from 11.6 refuses the second write (a row changed since the
+  transaction's first read); with that setting off it lets it through, as earlier
+  MariaDB and MySQL do (those two were not run). So a program written and tested on
+  SQLite needs its transactions looked at again before its database becomes a server's:
+  put the test in the write (the fastest, and the same on every database), give
+  `isolation` with `retries`, or lock the read where the database is never SQLite.
+  `quillo check` warns of such a transaction, at the read: one given to `db.transaction`
+  with no `isolation`, whose `select` locks nothing and whose later `update` or `delete`
+  writes a table it read. It is read from the SQL written out in the function (or in a
+  function given by its name), so SQL built as it runs, a write made in a helper and a
+  connection's own `transaction` are not seen; and it is not said in a program whose
+  every `db.open` is written out as a SQLite file (`db.open("app.db")`), where the code
+  is right. A program with no `db.open` is warned: its database is `$QUILLO_DB`, which
+  a deploy may point at PostgreSQL (FEEDBACK115.md, Q-1830 to Q-1832; branch
+  feedback115).
 
 **Migrations.** `db.migrate("migrations")` (the folder is optional; that is its default)
 brings the schema up to date from SQL files applied in name order: `001_todos.sql`,
