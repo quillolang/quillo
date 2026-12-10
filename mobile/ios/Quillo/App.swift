@@ -250,6 +250,17 @@ let shellScript: String = {
     return String(cString: js)
 }()
 
+/// app.toml's `background_color`, which the build wrote in Info.plist as six hex digits:
+/// the colour, and whether it is dark (by its luminance, as the eye weighs red, green and
+/// blue). Nil when the program gave none, or anything that is not six hex digits.
+func backgroundColor(_ hex: String?) -> (color: UIColor, dark: Bool)? {
+    guard let hex, hex.utf8.count == 6, hex.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) || ($0 >= 65 && $0 <= 70) }),
+          let n = UInt32(hex, radix: 16) else { return nil }
+    let r = CGFloat((n >> 16) & 0xff) / 255, g = CGFloat((n >> 8) & 0xff) / 255, b = CGFloat(n & 0xff) / 255
+    return (UIColor(red: r, green: g, blue: b, alpha: 1), 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5)
+}
+let ownBackground = backgroundColor(Bundle.main.object(forInfoDictionaryKey: "QuilloBackground") as? String)
+
 final class ProgramViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
     private let launchScreen: UIScreen
     private let wire = Wire()
@@ -265,6 +276,12 @@ final class ProgramViewController: UIViewController, WKNavigationDelegate, WKUID
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    // The clock and the battery are drawn light over a dark background_color and dark
+    // over a light one; with none, as the system chooses.
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        guard let b = ownBackground else { return .default }
+        return b.dark ? .lightContent : .darkContent
+    }
     // `--eval <script>`: run in the page when it has loaded, for automation
     // (screenshots, tests). Given more than once, the scripts run in turn, one per page
     // loaded, so one can go to a page and the next act on it. Only launch arguments turn
@@ -276,7 +293,11 @@ final class ProgramViewController: UIViewController, WKNavigationDelegate, WKUID
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        // What shows around the web view, the strip behind the status bar above all, is
+        // app.toml's background_color when it gives one: it was the system's background,
+        // white in light mode, over a dark page (no FEEDBACK report: found building
+        // mobile/examples/calculator, 2026-12-10; branch feedback114-table).
+        view.backgroundColor = ownBackground?.color ?? .systemBackground
         let config = WKWebViewConfiguration()
         // A <video> of the camera plays in the page, not in the full-screen player.
         config.allowsInlineMediaPlayback = true
@@ -293,6 +314,12 @@ final class ProgramViewController: UIViewController, WKNavigationDelegate, WKUID
         web.navigationDelegate = self
         web.uiDelegate = self
         web.translatesAutoresizingMaskIntoConstraints = false
+        if let b = ownBackground {
+            // The web view too, until its page has drawn: no white flash at launch.
+            web.isOpaque = false
+            web.backgroundColor = b.color
+            web.scrollView.backgroundColor = b.color
+        }
         web.isInspectable = true
         view.addSubview(web)
         let g = view.safeAreaLayoutGuide

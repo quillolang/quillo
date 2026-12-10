@@ -1,0 +1,462 @@
+// quillo test mobile/examples/calculator
+use "../calc.qwe"
+
+fn typed(text) {
+    let c = calc_start()
+    for k in split(text, " ") { c = calc_press(c, k) }
+    return c
+}
+fn shows(text) { return calc_show(typed(text).entry) }
+
+test fn adds_and_chains() {
+    assert_eq(shows("1 + 2 ="), "3")
+    assert_eq(shows("2 + 3 * 4 ="), "20")          // left to right, as a pocket calculator
+    assert_eq(shows("2 + 3 *"), "5")
+    assert_eq(shows("9 - 1 0 ="), "-1")
+    assert_eq(shows("6 / 4 ="), "1.5")
+}
+test fn decimals_are_exact() {
+    assert_eq(shows(". 1 + . 2 ="), "0.3")
+    assert_eq(shows("1 / 3 ="), "0.33333333333")
+    assert_eq(shows("1 / 3 * 3 ="), "1")
+    assert_eq(shows("2 / 3 ="), "0.66666666667")
+    assert_eq(shows("1 . 5 0 + 1 ="), "2.5")
+}
+test fn typing() {
+    assert_eq(shows("0 0 7"), "7")
+    assert_eq(shows("1 . . 5"), "1.5")
+    assert_eq(shows("."), "0.")
+    assert_eq(shows("1 2 3 4 5 6 7 8 9 1"), "123,456,789")          // nine digits, the tenth is not taken
+    assert_eq(shows("1 2 3 4 5 6 7 8 . 9 1"), "12,345,678.9")
+    assert_eq(shows("1 2 3 4 del"), "123")
+    assert_eq(shows("5 del"), "0")
+    assert_eq(shows("5 neg del"), "0")
+    assert_eq(shows("del"), "0")
+    assert_eq(shows("1 + 2 = del"), "3")            // an answer is not edited
+    assert_eq(shows("1 + 2 = 4"), "4")
+}
+test fn sign_and_percent() {
+    assert_eq(shows("5 neg"), "-5")
+    assert_eq(shows("5 neg neg"), "5")
+    assert_eq(shows("neg 7"), "-7")
+    assert_eq(shows("5 0 pct"), "0.5")
+    assert_eq(shows("2 0 0 + 1 0 pct ="), "200.1")
+    assert_eq(shows("2 0 0 + 1 0 pct -"), "200.1")
+    assert_eq(shows("3 - 5 = neg"), "2")
+    assert_eq(shows("3 - 5 = neg + 1 ="), "3")
+    assert_eq(shows("0 neg ="), "0")
+}
+test fn equals_again_and_operator_swaps() {
+    assert_eq(shows("2 + 3 = ="), "8")
+    assert_eq(shows("2 * 3 = = ="), "54")
+    assert_eq(shows("5 + ="), "10")
+    assert_eq(shows("5 + * 2 ="), "10")             // the last operator pressed is the one
+    assert_eq(shows("="), "0")
+    assert_eq(shows("7 ="), "7")
+}
+test fn clearing() {
+    let c = typed("1 2 + 3 4")
+    assert_eq(calc_clear_label(c), "C")
+    assert_eq(shows("1 2 + 3 4 ac"), "0")
+    assert_eq(shows("1 2 + 3 4 ac 5 ="), "17")      // C took the number, not the sum
+    assert_eq(calc_clear_label(typed("1 2 + 3 4 ac")), "AC")
+    assert_eq(typed("1 2 + 3 4 ac ac").op, null)
+    assert_eq(calc_clear_label(calc_start()), "AC")
+}
+test fn no_answer() {
+    assert_eq(shows("1 / 0 ="), "Error")
+    assert_eq(shows("1 / 0 = + neg pct del ="), "Error")
+    assert_eq(shows("1 / 0 = ac"), "0")
+    assert_eq(shows("1 / 0 = 4 + 1 ="), "5")
+    assert_eq(shows("0 / 0 ="), "Error")
+    assert_eq(shows("9 9 9 9 9 9 * 9 9 9 9 9 9 ="), "999,998,000,001")
+    assert_eq(shows("9 9 9 9 9 9 * 9 9 9 9 9 9 9 ="), "Error")       // a thirteenth digit
+    assert_eq(shows("9 9 9 9 9 9 9 9 9 * 9 9 9 9 9 9 9 9 9 = ="), "Error")
+    assert_eq(shows("1 / 9 9 9 9 9 9 9 9 9 / 9 9 9 9 9 9 9 9 9 ="), "0")   // too small to show
+}
+test fn grouping() {
+    assert_eq(calc_show("0"), "0")
+    assert_eq(calc_show("999"), "999")
+    assert_eq(calc_show("1000"), "1,000")
+    assert_eq(calc_show("-1000"), "-1,000")
+    assert_eq(calc_show("-999"), "-999")
+    assert_eq(calc_show("1234567.1234"), "1,234,567.1234")
+    assert_eq(calc_show("100000."), "100,000.")
+    assert_eq(calc_show("-0"), "-0")
+}
+
+test fn finished_sums() {
+    let c = typed("2 + 3 * 4 =")
+    assert_eq(c.done, { expr: "2 + 3 × 4", result: "20", value: "20" })
+    assert_eq(c.expr, [])
+    assert_eq(typed("2 + 3 * 4 = 5").done, null)                    // only the key that finished it
+    assert_eq(typed("2 + 3").done, null)
+    assert_eq(typed("2 + 3 *").done, null)
+    assert_eq(typed("2 + 3 *").expr, ["2", "+", "3", "*"])
+    assert_eq(typed("5 + * - 2 =").done.expr, "5 − 2")              // a swapped operator is written once
+    assert_eq(typed("2 + 3 * - 1 =").done.expr, "2 + 3 − 1")
+    assert_eq(typed("2 + 3 = =").done, { expr: "5 + 3", result: "8", value: "8" })
+    assert_eq(typed("1 2 3 4 * 1 0 0 0 =").done, { expr: "1,234 × 1,000", result: "1,234,000", value: "1234000" })
+    assert_eq(typed("3 - 5 =").done, { expr: "3 − 5", result: "-2", value: "-2" })
+    assert_eq(typed("1 / 3 =").done.expr, "1 ÷ 3")
+    assert_eq(typed("7 =").done, null)                              // no sum, nothing to keep
+    assert_eq(typed("1 / 0 =").done, null)
+    assert_eq(typed("2 + 3 = ac").done, null)
+    assert_eq(typed("1 2 + 3 4 ac").expr, ["12", "+"])              // C keeps the sum
+    assert_eq(typed("1 2 + 3 4 ac ac").expr, [])
+}
+fn sum_of(n) { return { expr: `${n} + 0`, result: str(n), value: str(n) } }
+fn row(id, n, name, locked) { return { id: id, expr: `${n} + 0`, result: str(n), value: str(n), name: name, locked: locked, at: 0, past: [], tags: [], items: null } }
+// A history of n sums, 1 the oldest.
+fn filled_with(n) {
+    let h = []
+    for i in 1..(n + 1) { h = calc_history_add(h, sum_of(i)) }
+    return h
+}
+
+test fn history_list() {
+    assert_eq(calc_history_add([], sum_of(1)), [row(1, 1, "", false)])
+    assert_eq(calc_history_add(calc_history_add([], sum_of(1)), sum_of(2)), [row(2, 2, "", false), row(1, 1, "", false)])   // the newest first
+    assert_eq(len(filled_with(49)), 49)
+    assert_eq(len(filled_with(50)), 50)
+    let more = filled_with(51)
+    assert_eq(len(more), 50)
+    assert_eq(more[0].value, "51")
+    assert_eq(more[49].value, "2")                                  // the oldest went
+}
+test fn names() {
+    let h = filled_with(3)
+    assert_eq(calc_history_rename(h, 2, "Rent")[1].name, "Rent")
+    assert_eq(calc_history_rename(h, 2, "Rent")[0].name, "")
+    assert_eq(calc_history_rename(h, 2, "Rent")[2].name, "")
+    assert_eq(calc_history_rename(h, 9, "Rent"), h)                 // no such sum
+    assert_eq(calc_history_rename(h, 2, "two words ")[1].name, "two words ")   // a space typed stays, the next word follows
+    assert_eq(calc_history_rename(calc_history_rename(h, 2, "Rent"), 2, "")[1].name, "")
+    assert_eq(calc_history_rename(h, 1, "Upa sa bahay 🏠 ñ")[2].name, "Upa sa bahay 🏠 ñ")
+    assert_eq(len(split(calc_history_rename(h, 1, repeat("a", 40))[2].name, "")), 40)
+    assert_eq(len(split(calc_history_rename(h, 1, repeat("a", 41))[2].name, "")), 40)
+    assert_eq(len(split(calc_history_rename(h, 1, repeat("🏠", 41))[2].name, "")), 40)      // characters, not bytes
+    assert_eq(calc_history_rename(h, 1, "<b>x</b>")[2].name, "<b>x</b>")                   // kept as text
+    // a name stays with its sum as others arrive
+    assert_eq(calc_history_add(calc_history_rename(h, 2, "Rent"), sum_of(4))[2].name, "Rent")
+}
+test fn locks() {
+    let h = calc_history_lock(filled_with(3), 2, true)
+    assert_eq(h[1].locked, true)
+    assert_eq(h[0].locked, false)
+    assert_eq(calc_history_free(h), 2)
+    assert_eq(calc_history_clear(h), [row(2, 2, "", true)])         // Clear leaves the locked one
+    assert_eq(calc_history_clear(filled_with(3)), [])
+    assert_eq(calc_history_clear([]), [])
+    assert_eq(calc_history_lock(h, 2, false)[1].locked, false)
+    assert_eq(calc_history_lock(h, 9, true), h)
+    // a new sum after a clear does not take a locked sum's id
+    assert_eq(calc_history_add(calc_history_clear(h), sum_of(7))[0].id, 3)
+    // the oldest is locked: the fifty-first sum pushes out the next oldest
+    let full = calc_history_add(calc_history_lock(filled_with(50), 1, true), sum_of(51))
+    assert_eq(len(full), 50)
+    assert_eq(full[49].value, "1")
+    assert_eq(full[48].value, "3")
+    assert_eq(full[0].value, "51")
+    // 49 locks are taken, the fiftieth is refused, so a new sum always has a place
+    let l = filled_with(50)
+    for i in 1..50 { l = calc_history_lock(l, i, true) }
+    assert_eq(calc_history_free(l), 1)
+    assert_eq(calc_history_lock(l, 50, true), l)
+    assert_eq(calc_history_lock(l, 3, false)[47].locked, false)     // freeing is never refused
+    let next = calc_history_add(l, sum_of(51))
+    assert_eq(len(next), 50)
+    assert_eq(next[0].value, "51")
+    assert_eq(calc_history_free(next), 1)
+    assert_eq(len(calc_history_add(next, sum_of(52))), 50)
+    assert_eq(calc_history_add(next, sum_of(52))[0].value, "52")
+}
+test fn history_read_back() {
+    let a = { expr: "1 + 1", result: "2", value: "2" }
+    let kept = { id: 1, expr: "1 + 1", result: "2", value: "2", name: "", locked: false, at: 0, past: [], tags: [], items: null }
+    assert_eq(calc_history_clean([a]), [kept])                      // a save from before names and locks
+    assert_eq(calc_history_clean([]), [])
+    assert_eq(calc_history_clean(null), [])
+    assert_eq(calc_history_clean("x"), [])
+    assert_eq(calc_history_clean({ expr: "1" }), [])
+    assert_eq(calc_history_clean([a, 3, null, "s", [a], { expr: "1" }, { expr: 1, result: "2", value: "2" }, { ...a, value: "abc" }]), [kept])
+    assert_eq(calc_history_clean([{ ...a, extra: "<b>" }]), [kept])                 // only its own fields
+    assert_eq(len(calc_history_clean(for i in 0..60 => a)), 50)
+    assert_eq(calc_history_clean([{ ...a, name: "  Rent ", locked: true }]), [{ ...kept, name: "Rent", locked: true }])
+    assert_eq(calc_history_clean([{ ...a, name: 5, locked: "yes" }]), [kept])
+    assert_eq(len(split(calc_history_clean([{ ...a, name: repeat("x", 99) }])[0].name, "")), 40)
+    let two = calc_history_clean([{ ...a, id: 7 }, { ...a, id: 7 }])
+    assert_eq([two[0].id, two[1].id], [2, 1])                       // ids are given again, each its own
+    // what the page saves reads back the same
+    let h = calc_history_lock(calc_history_rename(filled_with(3), 2, "Rent"), 2, true)
+    assert_eq(calc_history_clean(json.parse(json.stringify(h))), h)
+    assert_eq(calc_history_free(calc_history_clean(for i in 0..50 => { ...a, locked: true })), 1)   // 49 locks at most
+}
+test fn recall() {
+    assert_eq(calc_show(calc_recall(calc_start(), "1234.5").entry), "1,234.5")
+    let c = calc_press(calc_recall(typed("1 0 +"), "5"), "=")
+    assert_eq(c.entry, "15")
+    assert_eq(c.done.expr, "10 + 5")
+    assert_eq(calc_press(calc_recall(calc_start(), "42"), "7").entry, "7")       // a digit starts a new number
+    assert_eq(calc_recall(typed("1 / 0 ="), "9").entry, "9")
+    assert_eq(calc_recall(typed("1 / 0 ="), "9").error, false)
+    assert_eq(calc_recall(typed("8"), "abc").entry, "8")
+    assert_eq(calc_recall(typed("8"), "-0.5").entry, "-0.5")
+}
+
+test fn save_over_an_opened_sum() {
+    let h = calc_history_lock(calc_history_rename(filled_with(3), 2, "Rent"), 2, true)
+    assert_eq(calc_history_find(h, 2).name, "Rent")
+    assert_eq(calc_history_find(h, 9), null)
+    assert_eq(calc_history_find([], 1), null)
+    let done = typed("5 6 + 1 0 =").done
+    let u = calc_history_update(h, 2, done)
+    assert_eq(u[1], { id: 2, expr: "56 + 10", result: "66", value: "66", name: "Rent", locked: true, at: 0,
+                      past: [{ expr: "2 + 0", result: "2", value: "2", at: 0 }], tags: [], items: null })   // its name, lock and place stay
+    assert_eq(u[0], h[0])
+    assert_eq(u[2], h[2])
+    assert_eq(len(u), 3)
+    assert_eq(calc_history_update(h, 9, done), h)                   // no such sum: nothing changes
+    assert_eq(calc_history_update([], 1, done), [])
+    assert_eq(calc_history_update(filled_with(1), 1, done)[0].name, "")
+    // opened, worked on, saved: what the page does
+    let c = calc_press(calc_press(calc_press(calc_recall(calc_start(), u[1].value), "*"), "2"), "=")
+    assert_eq(calc_history_update(u, 2, c.done)[1].result, "132")
+    assert_eq(calc_history_clean(json.parse(json.stringify(u))), u)
+}
+
+test fn delete_one() {
+    let h = calc_history_lock(calc_history_rename(filled_with(3), 2, "Rent"), 2, true)
+    assert_eq(for x in calc_history_remove(h, 3) => x.id, [2, 1])
+    assert_eq(for x in calc_history_remove(h, 1) => x.id, [3, 2])
+    assert_eq(calc_history_remove(h, 2), h)                         // locked: it stays
+    assert_eq(for x in calc_history_remove(calc_history_lock(h, 2, false), 2) => x.id, [3, 1])
+    assert_eq(calc_history_remove(h, 9), h)
+    assert_eq(calc_history_remove([], 1), [])
+    assert_eq(calc_history_remove(filled_with(1), 1), [])
+    assert_eq(calc_history_remove(h, 3)[0].name, "Rent")            // the others keep what they had
+    // the id of a deleted newest sum may be given again: nothing else holds it
+    assert_eq(calc_history_add(calc_history_remove(h, 3), sum_of(9))[0].id, 3)
+    assert_eq(len(calc_history_remove(filled_with(50), 25)), 49)
+}
+
+fn pasted(text) {
+    let c = calc_paste(calc_start(), text)
+    return c == null ? null : c.entry
+}
+test fn copy_and_paste() {
+    assert_eq(calc_copy(typed("1 2 3 4 5 6 7 . 5")), "1234567.5")   // no commas
+    assert_eq(calc_copy(typed("1 / 3 =")), "0.33333333333")
+    assert_eq(calc_copy(typed("5 neg")), "-5")
+    assert_eq(calc_copy(typed("1 .")), "1")
+    assert_eq(calc_copy(calc_start()), "0")
+    assert_eq(calc_copy(typed("1 / 0 =")), null)
+    assert_eq(pasted("42"), "42")
+    assert_eq(pasted("  1,234,567.50\n"), "1234567.5")
+    assert_eq(pasted("-0.5"), "-0.5")
+    assert_eq(pasted("−12"), "-12")                                 // the minus sign the screen shows
+    assert_eq(pasted(".5"), "0.5")
+    assert_eq(pasted("5."), "5")
+    assert_eq(pasted("007"), "7")
+    assert_eq(pasted("1 000"), "1000")
+    assert_eq(pasted("999999999999"), "999999999999")               // twelve digits: the most the screen takes
+    assert_eq(pasted("1000000000000"), null)
+    assert_eq(pasted("-999999999999"), "-999999999999")
+    assert_eq(pasted("0.123456789012345"), "0.12345678901")         // rounded as an answer is
+    assert_eq(pasted(""), null)
+    assert_eq(pasted("   "), null)
+    assert_eq(pasted("abc"), null)
+    assert_eq(pasted("12abc"), null)
+    assert_eq(pasted("1e3"), null)                                  // digits only: no exponents
+    assert_eq(pasted("1.2.3"), null)
+    assert_eq(pasted("--5"), null)
+    assert_eq(pasted("-"), null)
+    assert_eq(pasted("."), null)
+    assert_eq(pasted("٣"), null)
+    assert_eq(pasted("<b>5</b>"), null)
+    assert_eq(pasted(repeat("1", 61)), null)
+    assert_eq(calc_paste(calc_start(), null), null)
+    assert_eq(calc_paste(calc_start(), 5), null)
+    // a pasted number is the second number of a waiting sum, and clears an Error
+    assert_eq(calc_press(calc_paste(typed("1 0 *"), "2.5"), "=").entry, "25")
+    assert_eq(calc_paste(typed("1 / 0 ="), "8").entry, "8")
+    assert_eq(calc_press(calc_paste(calc_start(), "8"), "3").entry, "3")       // a digit after it starts a new number
+    // what Copy gives, Paste takes back
+    assert_eq(pasted(calc_copy(typed("1 2 3 4 . 5 neg"))), "-1234.5")
+}
+
+test fn a_sums_own_history() {
+    let h = calc_history_add([], typed("7 * 8 =").done, 1000)
+    assert_eq(h[0].at, 1000)
+    assert_eq(h[0].past, [])
+    assert_eq(calc_versions(h[0]), [{ expr: "7 × 8", result: "56", value: "56", at: 1000 }])
+    let u = calc_history_update(h, 1, typed("5 6 + 1 0 =").done, 2000)
+    assert_eq(u[0].at, 2000)
+    assert_eq(calc_versions(u[0]), [
+        { expr: "56 + 10", result: "66", value: "66", at: 2000 },
+        { expr: "7 × 8", result: "56", value: "56", at: 1000 }
+    ])
+    let w = calc_history_update(u, 1, typed("6 6 * 2 =").done, 3000)
+    assert_eq(for v in calc_versions(w[0]) => v.at, [3000, 2000, 1000])              // the latest first
+    assert_eq(for v in calc_versions(w[0]) => v.result, ["132", "66", "56"])
+    // twenty earlier ones are kept; the twenty-first Save lets the oldest go
+    let many = h
+    for i in 1..21 { many = calc_history_update(many, 1, sum_of(i), 1000 + i) }
+    assert_eq(len(many[0].past), 20)
+    assert_eq(many[0].past[19].at, 1000)
+    let over = calc_history_update(many, 1, sum_of(21), 1021)
+    assert_eq(len(over[0].past), 20)
+    assert_eq(over[0].past[19].at, 1001)
+    assert_eq(over[0].past[0].at, 1020)
+    assert_eq(over[0].at, 1021)
+    // another sum's history is not touched
+    let two = calc_history_add(u, sum_of(3), 2500)
+    assert_eq(calc_history_update(two, 2, sum_of(4), 2600)[1], u[0])
+    // it is saved and read back whole, with what is not a sum or a time left out
+    assert_eq(calc_history_clean(json.parse(json.stringify(w))), w)
+    let dirty = [{ ...w[0], at: "soon", past: [w[0].past[0], 5, { expr: "x" }, { ...w[0].past[1], at: -4, extra: 1 }] }]
+    let read = calc_history_clean(dirty)[0]
+    assert_eq(read.at, 0)
+    assert_eq(read.past, [w[0].past[0], { expr: "7 × 8", result: "56", value: "56", at: 0 }])
+    assert_eq(calc_history_clean([{ ...w[0], past: "none" }])[0].past, [])
+    assert_eq(len(calc_history_clean([{ ...w[0], past: for i in 0..30 => w[0].past[0] }])[0].past), 20)
+    assert_eq(calc_history_clean([{ ...w[0], at: 1.5 }])[0].at, 0)
+}
+
+test fn tags() {
+    assert_eq(calc_tag("rent"), "rent")
+    assert_eq(calc_tag("  #Rent "), "Rent")
+    assert_eq(calc_tag("two   words"), "two words")
+    assert_eq(calc_tag("a,b"), "a b")
+    assert_eq(calc_tag("##"), null)
+    assert_eq(calc_tag(""), null)
+    assert_eq(calc_tag("   "), null)
+    assert_eq(calc_tag(null), null)
+    assert_eq(calc_tag(5), null)
+    assert_eq(calc_tag("bahay 🏠 ñ"), "bahay 🏠 ñ")
+    assert_eq(len(split(calc_tag(repeat("a", 20)), "")), 20)
+    assert_eq(len(split(calc_tag(repeat("a", 21)), "")), 20)
+    assert_eq(len(split(calc_tag(repeat("🏠", 25)), "")), 20)
+    assert_eq(calc_tag(repeat("a", 19) + " b"), repeat("a", 19))     // no space left at the cut
+    assert_eq(calc_tag("<b>x</b>"), "<b>x</b>")                     // kept as text
+
+    let h = filled_with(3)
+    let t = calc_history_tag(h, 2, "rent")
+    assert_eq(t[1].tags, ["rent"])
+    assert_eq(t[0].tags, [])
+    assert_eq(calc_history_tag(t, 2, "Rent")[1].tags, ["rent"])     // once, whatever the capitals
+    assert_eq(calc_history_tag(t, 2, "#rent ")[1].tags, ["rent"])
+    assert_eq(calc_history_tag(t, 2, "  ")[1].tags, ["rent"])
+    assert_eq(calc_history_tag(t, 9, "x"), t)
+    assert_eq(calc_history_tag(t, 2, "May")[1].tags, ["rent", "May"])
+    let five = h
+    for x in ["a", "b", "c", "d", "e"] { five = calc_history_tag(five, 1, x) }
+    assert_eq(five[2].tags, ["a", "b", "c", "d", "e"])
+    assert_eq(calc_history_tag(five, 1, "f")[2].tags, ["a", "b", "c", "d", "e"])   // five at most
+    assert_eq(calc_history_untag(five, 1, "C")[2].tags, ["a", "b", "d", "e"])
+    assert_eq(calc_history_untag(five, 1, "zzz"), five)
+    assert_eq(calc_history_untag(five, 9, "a"), five)
+    assert_eq(calc_history_tag(calc_history_untag(five, 1, "a"), 1, "f")[2].tags, ["b", "c", "d", "e", "f"])
+}
+test fn tags_across_the_history() {
+    let h = calc_history_tag(calc_history_tag(calc_history_tag(calc_history_tag(filled_with(4), 1, "rent"), 2, "Food"), 3, "Rent"), 3, "bills")
+    assert_eq(calc_tags(h), ["bills", "Food", "Rent"])              // each once, as first written, in order
+    assert_eq(calc_tags([]), [])
+    assert_eq(calc_tags(filled_with(2)), [])
+    assert_eq(for x in calc_history_with(h, "RENT") => x.id, [3, 1])
+    assert_eq(for x in calc_history_with(h, "food") => x.id, [2])
+    assert_eq(calc_history_with(h, "none"), [])
+    assert_eq(calc_history_with(h, null), h)
+    // Clear with a tag takes only that tag's free sums
+    let l = calc_history_lock(h, 1, true)
+    assert_eq(calc_history_free(l), 3)
+    assert_eq(calc_history_free(l, "rent"), 1)
+    assert_eq(calc_history_free(l, "none"), 0)
+    assert_eq(for x in calc_history_clear(l, "rent") => x.id, [4, 2, 1])
+    assert_eq(for x in calc_history_clear(l) => x.id, [1])
+    assert_eq(calc_history_clear(l, "none"), l)
+    // tags stay through a Save, a rename and a lock, and are read back
+    let u = calc_history_update(h, 3, sum_of(9), 5)
+    assert_eq(u[1].tags, ["Rent", "bills"])
+    assert_eq(calc_history_rename(h, 3, "x")[1].tags, ["Rent", "bills"])
+    assert_eq(calc_history_clean(json.parse(json.stringify(h))), h)
+    let a = { expr: "1 + 1", result: "2", value: "2" }
+    assert_eq(calc_history_clean([a])[0].tags, [])                                    // a save from before tags
+    assert_eq(calc_history_clean([{ ...a, tags: "rent" }])[0].tags, [])
+    assert_eq(calc_history_clean([{ ...a, tags: ["rent", 5, "", "RENT", " #food ", null, ["x"]] }])[0].tags, ["rent", "food"])
+    assert_eq(len(calc_history_clean([{ ...a, tags: ["a", "b", "c", "d", "e", "f", "g"] }])[0].tags), 5)
+}
+
+test fn a_sum_made_a_list() {
+    let h = calc_history_add(calc_history_add([], typed("1 0 0 + 2 0 =").done, 1000), sum_of(7), 1100)
+    let l = calc_history_list(h, 1, 2000)
+    assert_eq(l[1].items, [{ name: "100 + 20", value: "120" }])     // what it held is the first item
+    assert_eq([l[1].expr, l[1].result, l[1].value, l[1].at], ["1 item", "120", "120", 2000])
+    assert_eq(l[1].past, [{ expr: "100 + 20", result: "120", value: "120", at: 1000 }])
+    assert_eq(l[0], h[0])                                           // the other sum is as it was
+    assert_eq(calc_history_list(l, 1, 3000), l)                     // already a list
+    assert_eq(calc_history_list(h, 9, 3000), h)
+
+    let a = calc_history_item_add(l, 1, "food", "250.50", 2100)
+    let b = calc_history_item_add(a, 1, " laundry ", "1,080", 2200)
+    let d = calc_history_item_add(b, 1, "fare", "13", 2300)
+    assert_eq(d[1].items, [{ name: "100 + 20", value: "120" }, { name: "food", value: "250.5" }, { name: "laundry", value: "1080" }, { name: "fare", value: "13" }])
+    assert_eq([d[1].expr, d[1].result, d[1].value, d[1].at], ["4 items", "1,463.5", "1463.5", 2300])
+    assert_eq(len(d[1].past), 1)                                    // items are not Saves
+    assert_eq(calc_history_item_add(d, 1, "refund", "-63.5", 1)[1].result, "1,400")
+    assert_eq(calc_history_item_add(d, 1, "", "5", 1)[1].items[4], { name: "", value: "5" })
+    assert_eq(calc_history_item_add(d, 1, "x", "abc", 1), d)        // not a number
+    assert_eq(calc_history_item_add(d, 1, "x", "", 1), d)
+    assert_eq(calc_history_item_add(d, 1, "x", "1e3", 1), d)
+    assert_eq(calc_history_item_add(d, 9, "x", "1", 1), d)
+    assert_eq(calc_history_item_add(d, 2, "x", "1", 1), d)          // not a list
+    assert_eq(calc_history_item_add(d, 1, "big", "999999999999", 1), d)             // the total would not fit
+    assert_eq(len(split(calc_history_item_add(d, 1, repeat("n", 60), "1", 1)[1].items[4].name, "")), 40)
+    assert_eq(calc_history_item_add(d, 1, "Pamasahe 🚌 ñ", "1", 1)[1].items[4].name, "Pamasahe 🚌 ñ")
+
+    assert_eq(calc_history_item_rename(d, 1, 0, "rent")[1].items[0], { name: "rent", value: "120" })
+    assert_eq(calc_history_item_rename(d, 1, 0, "rent")[1].result, "1,463.5")
+    assert_eq(calc_history_item_rename(d, 1, 9, "rent"), d)
+    assert_eq(calc_history_item_rename(d, 1, 1, "two words ")[1].items[1].name, "two words ")   // a space typed stays
+
+    let r = calc_history_item_remove(d, 1, 1, 2400)
+    assert_eq(for i in r[1].items => i.name, ["100 + 20", "laundry", "fare"])
+    assert_eq([r[1].expr, r[1].result, r[1].at], ["3 items", "1,213", 2400])
+    assert_eq(calc_history_item_remove(d, 1, 4, 1), d)
+    assert_eq(calc_history_item_remove(d, 1, -1, 1), d)
+    assert_eq(calc_history_item_remove(d, 9, 0, 1), d)
+    let none = calc_history_item_remove(calc_history_item_remove(calc_history_item_remove(r, 1, 0, 1), 1, 0, 1), 1, 0, 1)
+    assert_eq([none[1].items, none[1].expr, none[1].result, none[1].value], [[], "0 items", "0", "0"])   // an empty list is still a list
+    assert_eq(calc_history_item_add(none, 1, "one", "0.1", 1)[1].result, "0.1")
+
+    // decimals stay exact in a total
+    let cents = calc_history_item_add(calc_history_item_add(calc_history_list(calc_history_add([], typed(". 1 + 0 =").done), 1), 1, "b", "0.2"), 1, "c", "0.7")
+    assert_eq(cents[0].result, "1")
+
+    // fifty items at most
+    let full = l
+    for i in 1..50 { full = calc_history_item_add(full, 1, `i${i}`, "1", 1) }
+    assert_eq(len(full[1].items), 50)
+    assert_eq(calc_history_item_add(full, 1, "over", "1", 1), full)
+    assert_eq(len(calc_history_item_add(calc_history_item_remove(full, 1, 0, 1), 1, "again", "1", 1)[1].items), 50)
+
+    // a plain sum again: it keeps its total; name, tags, lock and Save go on working
+    let u = calc_history_unlist(d, 1)
+    assert_eq([u[1].items, u[1].result, u[1].expr], [null, "1,463.5", "4 items"])
+    assert_eq(calc_history_unlist(h, 1), h)
+    let t = calc_history_lock(calc_history_tag(calc_history_rename(d, 1, "March"), 1, "home"), 1, true)
+    assert_eq([t[1].name, t[1].tags, t[1].locked, len(t[1].items)], ["March", ["home"], true, 4])
+    assert_eq(len(calc_history_clear(t)[0].items), 4)
+
+    // saved and read back whole; what is not an item is left out
+    assert_eq(calc_history_clean(json.parse(json.stringify(d))), d)
+    let dirty = [{ ...d[1], result: "999", value: "999", items: [{ name: "ok", value: "5" }, 7, { name: 3, value: "1" }, { name: "bad", value: "x" }, { name: "  trim  ", value: "1,000" }] }]
+    let read = calc_history_clean(dirty)[0]
+    assert_eq(read.items, [{ name: "ok", value: "5" }, { name: "trim", value: "1000" }])
+    assert_eq([read.result, read.value, read.expr], ["1,005", "1005", "2 items"])     // the total is worked out again
+    assert_eq(calc_history_clean([{ ...d[1], items: "food" }])[0].items, null)
+    assert_eq(calc_history_clean([{ expr: "1 + 1", result: "2", value: "2" }])[0].items, null)   // a save from before lists
+    assert_eq(len(calc_history_clean([{ ...d[1], items: for i in 0..60 => { name: "a", value: "1" } }])[0].items), 50)
+    let toobig = calc_history_clean([{ ...d[1], items: [{ name: "a", value: "999999999999" }, { name: "b", value: "1" }] }])[0]
+    assert_eq([toobig.items, toobig.result], [null, "1,463.5"])
+}

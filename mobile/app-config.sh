@@ -100,6 +100,10 @@ if [ -n "$APP_CONFIG" ]; then
     # A site of the developer's that the web view keeps, with the bridge (FEEDBACK33.md, Q-410;
     # branch feedback27-35-fixes).
     APP_SITE=$(app_value site)
+    # The colour behind the web view: on iOS the strip behind the status bar, which was
+    # white over a dark page (no FEEDBACK report: found building mobile/examples/calculator,
+    # 2026-12-10; branch feedback114-table). The web's key, read here as six hex digits.
+    APP_BACKGROUND=$(app_value background_color)
 fi
 APP_NAME=${APP_NAME:-Quillo}
 APP_ID=${APP_ID:-org.quillolang.app}
@@ -126,7 +130,22 @@ if [ -n "$APP_SITE" ]; then
     echo "$APP_SITE" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$' ||
         app_fail "site \"$APP_SITE\" is an https address with no path, like https://app.example.com"
 fi
-export APP_NAME APP_ID APP_VERSION APP_BUILD APP_ICON APP_MAIN APP_CONFIG APP_SITE
+# background_color: "#rgb", "#rgba", "#rrggbb" or "#rrggbbaa" (the alpha is not used: the
+# app has nothing behind it). A colour by name, which a browser's manifest takes, is not
+# read here: the build says so and the system's own background stays.
+if [ -n "$APP_BACKGROUND" ]; then
+    hex=$(printf '%s' "$APP_BACKGROUND" | tr 'A-F' 'a-f')
+    case "$hex" in
+        \#[0-9a-f][0-9a-f][0-9a-f]|\#[0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+            APP_BACKGROUND=$(printf '%s' "$hex" | sed 's/^#\(.\)\(.\)\(.\).*$/\1\1\2\2\3\3/') ;;
+        \#[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]|\#[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+            APP_BACKGROUND=$(printf '%s' "$hex" | cut -c2-7) ;;
+        *)
+            echo "app.toml: background_color \"$APP_BACKGROUND\" is not read by the phone builds, which take #rgb or #rrggbb: the system's background is used" >&2
+            APP_BACKGROUND="" ;;
+    esac
+fi
+export APP_NAME APP_ID APP_VERSION APP_BUILD APP_ICON APP_MAIN APP_CONFIG APP_SITE APP_BACKGROUND
 
 # What of the program's folder goes into the app, for both systems: everything but what is
 # the server's or the machine's. A `.env` holds a server's secrets and every app can be

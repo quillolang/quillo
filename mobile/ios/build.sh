@@ -74,6 +74,9 @@ plutil -replace CFBundleVersion -string "$APP_BUILD" "$plist"
 plutil -replace CFBundleSupportedPlatforms -json "[\"$platform\"]" "$plist"
 plutil -replace QuilloMain -string "$APP_MAIN" "$plist"
 plutil -replace QuilloSite -string "${APP_SITE:-}" "$plist"
+# app.toml's background_color, as six hex digits or nothing (no FEEDBACK report: found
+# building mobile/examples/calculator, 2026-12-10; branch feedback114-table).
+plutil -replace QuilloBackground -string "${APP_BACKGROUND:-}" "$plist"
 cp "$here/Quillo/PrivacyInfo.xcprivacy" "$out/"
 
 # The icon: an asset catalog of one 1024-point image, compiled by actool, which also

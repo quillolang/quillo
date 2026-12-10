@@ -42,6 +42,11 @@ description = "Groceries in ten minutes."
   middle of one: the name whole when it fits, or when its first word is longer.
 - **`theme_color`** and **`background_color`**: CSS colours, `#rgb`, `#rgba`, `#rrggbb`,
   `#rrggbbaa` or a name in any case (`teal`, `Navy`). The background is white when left out.
+  The iOS app paints `background_color` behind the web view, so the strip behind the
+  status bar is the page's colour and not the system's white over a dark page, with the
+  clock drawn light over a dark colour and dark over a light one; the phone builds take
+  it as hex digits (`#rgb` to `#rrggbbaa`, the alpha unused) and say so of a name, which
+  they leave to the system's background.
 - **`display`**: `standalone` (the default: a window of its own), `fullscreen`,
   `minimal-ui`, or `browser`, which opens the app in a tab, so that browsers do not offer to
   install it (`quillo check` warns).

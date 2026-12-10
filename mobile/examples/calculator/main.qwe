@@ -1,0 +1,609 @@
+// Quillo Calc: a pocket calculator for the phone, all of it one component. The sums are
+// in calc.qwe (decimals, so 0.1 + 0.2 is 0.3), and run in the page: no request is made.
+// Its dashboard (the history: the last fifty sums) is kept in the page's localStorage, so on the phone
+// it is there at the next launch; an answer tapped in it goes back on the screen. A sum
+// there can be given a name, and locked: a locked sum stays when the history is cleared
+// and when newer sums push the oldest out. A sum tapped there is opened: its name shows
+// above the screen, and Save puts the next answer in its place in the history. A row
+// slid to the left shows its Delete button (not a locked one). Every delete asks first:
+// Clear, a row's Delete, a tag's and a list item's remove, a list made a plain sum.
+// The lens on a row shows that sum's own history: what it holds and what it held before
+// each Save, each with its date and time.
+// Close, with an answer not saved yet, asks: save it over the opened sum, keep it as a
+// new one, or go on.
+// A sum takes up to five tags, typed under its name; the tags in use are a strip at the
+// top of the history, and a tap on one shows only its sums (Clear then clears only those).
+// A sum can be made a list (the list icon on its row): items with a name each, such as
+// food, laundry, fare, and the sum is their total. With a list opened, Save adds the
+// answer on the screen to it as an item.
+// A tap on the number shows Copy and Paste (in a browser, ⌘C/Ctrl+C and ⌘V/Ctrl+V too).
+//
+//   mobile/ios/build.sh mobile/examples/calculator --run      in the iOS simulator
+//   quillo run mobile/examples/calculator/main.qwe --watch    in a browser
+//   quillo test mobile/examples/calculator                    the sums' tests
+
+use "calc.qwe"
+
+let PAGE_CSS = css`
+    html, body { height: 100%; margin: 0; background: #000; overscroll-behavior: none }
+    body { display: flex; justify-content: center; font-family: -apple-system, system-ui, "Helvetica Neue", sans-serif;
+           -webkit-user-select: none; user-select: none; -webkit-touch-callout: none }
+`
+
+// The keys, row by row: [key, what it shows, its kind].
+fn calc_rows() {
+    return [
+        [["ac", "AC", "fn"], ["neg", "±", "fn"], ["pct", "%", "fn"], ["/", "÷", "op"]],
+        [["7", "7", "num"], ["8", "8", "num"], ["9", "9", "num"], ["*", "×", "op"]],
+        [["4", "4", "num"], ["5", "5", "num"], ["6", "6", "num"], ["-", "−", "op"]],
+        [["1", "1", "num"], ["2", "2", "num"], ["3", "3", "num"], ["+", "+", "op"]],
+        [["del", "⌫", "num"], ["0", "0", "num"], [".", ".", "num"], ["=", "=", "op"]]
+    ]
+}
+
+// The icons, drawn as SVG in the text's colour (no emoji, no font's glyph: the same on
+// every phone). Each carries its own size: the component's style reaches only what the
+// component writes, and these are written here.
+fn icon_lock(closed: bool) {
+    return <svg width="24" height="24" style="display:block;margin:auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="5" y="11" width="14" height="10" rx="2.5"/>
+        <path d={closed ? "M8 11V7.5a4 4 0 0 1 8 0V11" : "M8 11V7.5a4 4 0 0 1 7.6-1.7"}/>
+        {closed ? <circle cx="12" cy="16" r="1.2" fill="currentColor" stroke="none"/> : null}
+    </svg>
+}
+fn icon_copy() {
+    return <svg width="18" height="18" style="display:inline-block;vertical-align:-3px;margin-right:6px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="9" y="9" width="11" height="11" rx="2"/>
+        <path d="M5 15V6a2 2 0 0 1 2-2h9"/>
+    </svg>
+}
+fn icon_paste() {
+    return <svg width="18" height="18" style="display:inline-block;vertical-align:-3px;margin-right:6px" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/>
+        <rect x="9" y="3" width="6" height="4" rx="1"/>
+    </svg>
+}
+fn icon_lens() {
+    return <svg width="22" height="22" style="display:block;margin:auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="10.5" cy="10.5" r="6.5"/>
+        <path d="M15.5 15.5L21 21"/>
+    </svg>
+}
+fn icon_tag() {
+    return <svg width="16" height="16" style="display:block;flex:none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3 4.5V11a2 2 0 0 0 .6 1.4l8 8a2 2 0 0 0 2.8 0l6-6a2 2 0 0 0 0-2.8l-8-8A2 2 0 0 0 11 3H4.500A1.500 1.500 0 0 0 3 4.500z"/>
+        <circle cx="7.500" cy="7.500" r="1.200" fill="currentColor" stroke="none"/>
+    </svg>
+}
+fn icon_x() {
+    return <svg width="12" height="12" style="display:block" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true">
+        <path d="M6 6l12 12M18 6L6 18"/>
+    </svg>
+}
+fn icon_list() {
+    return <svg width="22" height="22" style="display:block;margin:auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9 6h11M9 12h11M9 18h11"/>
+        <circle cx="4.5" cy="6" r="1.1" fill="currentColor"/><circle cx="4.5" cy="12" r="1.1" fill="currentColor"/><circle cx="4.5" cy="18" r="1.1" fill="currentColor"/>
+    </svg>
+}
+fn icon_bin() {
+    return <svg width="24" height="24" style="display:block;margin:auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+    </svg>
+}
+fn icon_delete() {
+    return <svg width="32" height="32" style="display:block;margin:auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9 5h10.5A1.5 1.5 0 0 1 21 6.5v11a1.5 1.5 0 0 1-1.5 1.5H9l-6-7z"/>
+        <path d="M12 9.5l5 5M17 9.5l-5 5"/>
+    </svg>
+}
+
+// A keyboard's key as one of the calculator's, or null.
+fn calc_key(name) {
+    if calc_is_digit(name) || contains(["+", "-", "*", "/", ".", "="], name) { return name }
+    if name == "Enter" { return "=" }
+    if name == "Backspace" { return "del" }
+    if name == "Escape" { return "ac" }
+    if name == "%" { return "pct" }
+    if name == "," { return "." }
+    return null
+}
+
+component Calculator(native: bool = false) {
+    style css`
+        .calc { box-sizing: border-box; width: 100%; max-width: 430px; height: 100%; display: flex; flex-direction: column;
+                justify-content: flex-end; outline: none; color: #fff; position: relative;
+                padding: env(safe-area-inset-top) 16px calc(env(safe-area-inset-bottom) + 20px) }
+        .sum { min-height: 28px; text-align: right; padding: 0 12px; font-size: 22px; color: #8e8e93;
+               font-variant-numeric: tabular-nums }
+        .screen { text-align: right; padding: 0 12px 14px; font-weight: 300; line-height: 1.1; white-space: nowrap;
+                  font-variant-numeric: tabular-nums; font-size: 88px }
+        .screen.m { font-size: 68px }
+        .screen.s { font-size: 52px }
+        .screen.xs { font-size: 42px }
+        .clip { display: flex; justify-content: flex-end; align-items: center; gap: 8px; min-height: 40px; padding: 0 8px 4px }
+        .chip { border: 0; border-radius: 20px; background: #2c2c2e; color: #fff; font: inherit; font-size: 16px;
+                padding: 9px 16px; touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+        .chip:active { background: #636366 }
+        .said { font-size: 16px; color: #b39dff; padding: 9px 8px }
+        /* minmax(0, 1fr): a column is a quarter of the row whatever its key asks for (WebKit
+           gave a key with an edge below it more, and the fourth column left the screen). The
+           rows stand further apart than the columns, by the height of a key's edge. */
+        .keys { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px 12px; padding-bottom: 6px }
+        /* The keys are raised: lit from above (a light rim at the top, a shade at the foot),
+           standing on a darker edge of their own colour, and they go down when pressed. */
+        .key { aspect-ratio: 1; border: 0; border-radius: 50%; font: inherit; font-size: 34px; color: #fff;
+               background-color: #2c2c2e; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+               background-image: linear-gradient(180deg, rgba(255, 255, 255, .22), rgba(255, 255, 255, 0) 48%, rgba(0, 0, 0, .28));
+               --glow: 255, 255, 255; --edge: #101012;
+               --solid: inset 0 2px 1px rgba(255, 255, 255, .3), inset 0 -5px 6px rgba(0, 0, 0, .38), 0 6px 0 var(--edge);
+               box-shadow: var(--solid); text-shadow: 0 -1px 1px rgba(0, 0, 0, .35); width: 100%; min-width: 0; margin: 0; padding: 0;
+               transition: background-color .25s, color .25s, transform .08s, box-shadow .08s }
+        .key:active { transform: translateY(5px);
+                      box-shadow: inset 0 2px 1px rgba(255, 255, 255, .2), inset 0 -3px 5px rgba(0, 0, 0, .45), 0 1px 0 var(--edge) }
+        .key.fn { background-color: #5a5a5f; font-size: 30px; --edge: #2b2b2f }
+        .key.op { background-color: #7c4dff; font-size: 40px; --glow: 150, 110, 255; --edge: #4420a8 }
+        /* A pressed key goes down, lights up and fades for a second. The two names are one
+           animation: pressing the same key again changes the name, which starts it again. */
+        .key.glow-a { animation: calc-glow-a 1.1s ease-out }
+        .key.glow-b { animation: calc-glow-b 1.1s ease-out }
+        @keyframes calc-glow-a {
+            from { transform: translateY(5px); box-shadow: var(--solid), 0 0 26px 6px rgba(var(--glow), .85); filter: brightness(1.9) }
+            18% { transform: translateY(0) }
+            to { transform: translateY(0); box-shadow: var(--solid), 0 0 0 0 rgba(var(--glow), 0); filter: brightness(1) }
+        }
+        @keyframes calc-glow-b {
+            from { transform: translateY(5px); box-shadow: var(--solid), 0 0 26px 6px rgba(var(--glow), .85); filter: brightness(1.9) }
+            18% { transform: translateY(0) }
+            to { transform: translateY(0); box-shadow: var(--solid), 0 0 0 0 rgba(var(--glow), 0); filter: brightness(1) }
+        }
+        @media (prefers-reduced-motion: reduce) { .key.glow-a, .key.glow-b { animation-duration: .2s } }
+        .key.op.on { background-color: #fff; color: #7c4dff; text-shadow: none; --edge: #b9b9c4 }
+        .bar { flex: 1; display: flex; align-items: flex-start; padding: 10px 4px 0 }
+        .title { flex: 1; min-width: 0; padding: 8px 4px; text-align: center; font-size: 17px; font-weight: 600;
+                 white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+        .title.unnamed { color: #8e8e93; font-weight: 400 }
+        .link { border: 0; background: none; font: inherit; font-size: 17px; color: #b39dff; padding: 8px;
+                touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+        .link:active { opacity: .5 }
+        .link:disabled { color: #48484a }
+        .past { position: absolute; inset: 0; z-index: 1; box-sizing: border-box; display: flex; flex-direction: column;
+                background: #1c1c1e; padding: env(safe-area-inset-top) 12px env(safe-area-inset-bottom) }
+        .past header { display: flex; align-items: center; justify-content: space-between; padding: 10px 4px 6px }
+        .past h2 { margin: 0; font-size: 17px; font-weight: 600 }
+        .past ol { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; list-style: none; margin: 0; padding: 0 }
+        .past li { border-bottom: 1px solid #2c2c2e }
+        /* A row slides to the left to show its Delete button: the row and the button sit
+           side by side in a strip that scrolls sideways and stops at either. */
+        .slide { display: flex; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; scrollbar-width: none;
+                 overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch }
+        .slide::-webkit-scrollbar { display: none }
+        .row { flex: none; width: 100%; display: flex; flex-wrap: wrap; align-items: center; scroll-snap-align: start }
+        .tags { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 8px 10px 12px; color: #636366 }
+        .tag { display: inline-flex; align-items: center; border-radius: 14px; background: #2c2c2e; color: #d1c4ff; font-size: 14px }
+        .tag.on { background: #7c4dff; color: #fff }
+        .tagname { border: 0; background: none; font: inherit; color: inherit; padding: 5px 4px 5px 10px;
+                   touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+        .tagoff { border: 0; background: none; color: #8e8e93; padding: 7px 9px 7px 4px;
+                  touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+        .tagin { flex: 1; min-width: 70px; max-width: 150px; border: 0; background: none; outline: none; font: inherit; font-size: 16px;
+                 color: #d1c4ff; padding: 4px 2px; -webkit-user-select: text; user-select: text }
+        .tagin::placeholder { color: #48484a }
+        .strip { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding: 2px 4px 10px; flex: none }
+        .strip::-webkit-scrollbar { display: none }
+        .pick { flex: none; border: 0; border-radius: 16px; background: #2c2c2e; color: #d1c4ff; font: inherit; font-size: 15px;
+                padding: 6px 14px; touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+        .pick.on { background: #7c4dff; color: #fff }
+        .del { flex: none; width: 84px; border: 0; background: #ff453a; color: #fff; scroll-snap-align: end;
+               touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+        .del:active { background: #c9342c }
+        .lock { flex: none; width: 44px; height: 44px; border: 0; border-radius: 50%; background: none; padding: 0;
+                color: #636366; touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+        .lock.on { color: #b39dff; background: #2c2c2e }
+        .name { flex: 1; min-width: 0; border: 0; background: none; outline: none; font: inherit; font-size: 17px;
+                color: #b39dff; padding: 10px 6px; -webkit-user-select: text; user-select: text }
+        .name::placeholder { color: #48484a }
+        .lens { flex: none; width: 40px; height: 44px; border: 0; background: none; padding: 0; color: #8e8e93;
+                touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+        .lens:active { color: #fff }
+        .lens.on { color: #b39dff }
+        .tools { margin-left: auto; display: flex }
+        .item { display: flex; align-items: center; padding: 2px 0 }
+        .item b { flex: none; font-size: 22px; font-weight: 300; padding: 0 4px 0 8px; font-variant-numeric: tabular-nums }
+        .amount { flex: none; width: 110px; border: 0; border-bottom: 1px solid #48484a; border-radius: 0; background: none; outline: none;
+                  font: inherit; font-size: 20px; color: #fff; text-align: right; padding: 8px 4px;
+                  -webkit-user-select: text; user-select: text }
+        .amount::placeholder { color: #48484a }
+        .adder { display: flex; align-items: center; gap: 6px; padding: 8px 0 4px 8px; border-top: 1px solid #2c2c2e }
+        .total { display: flex; align-items: baseline; justify-content: space-between; width: 100%; border: 0; background: none;
+                 font: inherit; color: #fff; padding: 12px; border-top: 1px solid #48484a;
+                 touch-action: manipulation; -webkit-tap-highlight-color: transparent }
+        .total span { font-size: 17px; color: #8e8e93 }
+        .total b { font-size: 34px; font-weight: 300; font-variant-numeric: tabular-nums }
+        .total:active { background: #2c2c2e }
+        .make { margin: auto; text-align: center; color: #8e8e93; font-size: 17px; padding: 0 24px }
+        .foot { display: flex; justify-content: center; padding: 4px 0 }
+        .sumrow.version { max-width: none; width: 100% }
+        .sumrow span.when { font-size: 14px; color: #b39dff }
+        .sumrow span.now { display: inline; font-size: 13px; color: #8e8e93; text-transform: uppercase; letter-spacing: .06em }
+        .sumrow { display: block; flex: none; max-width: 55%; border: 0; background: none; font: inherit; color: #fff; text-align: right;
+                  padding: 12px 12px; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+                  font-variant-numeric: tabular-nums }
+        .sumrow:active { background: #2c2c2e }
+        .sumrow span { display: block; font-size: 17px; color: #8e8e93; overflow-wrap: anywhere }
+        .sumrow b { display: block; font-size: 30px; font-weight: 300 }
+        .ask { display: flex; align-items: center; gap: 4px; margin: 4px 0 8px; padding: 6px 6px 6px 14px; border-radius: 14px;
+               background: #2c2c2e }
+        .ask p { flex: 1; margin: 0; font-size: 16px }
+        .link.strong { font-weight: 600 }
+        .ask p { overflow-wrap: anywhere }
+        .link.danger { color: #ff6b6b; font-weight: 600 }
+        .none { margin: auto; color: #8e8e93; font-size: 17px }
+    `
+    state c = calc_start()
+    state history = []
+    state open = false
+    state lit = ""              // the key pressed last, and which of the two glows it has
+    state glow = "glow-a"
+    state current = null        // the id of the sum opened from the history
+    state draft = null          // the last sum finished while one is open: what Save writes
+    state saved = false
+    state asking = false        // Clear was pressed, and waits for a yes
+    state menu = false          // Copy and Paste are showing
+    state said = ""             // what the last copy or paste came to
+    state pending = null        // a delete that waits for a yes: { what, id, tag, index, text }
+    state closing = false       // Close was pressed with an answer not saved, and waits for a choice
+    state picked = null         // the tag whose sums the history shows
+    state listing = null        // the id of the sum whose list is shown
+    state item_name = ""        // the item being typed in that list
+    state item_amount = ""
+    state looking = null        // the id of the sum whose own history is shown
+    let keep = (h) => {
+        history = h
+        js("localStorage.setItem", "calculator.history", json.stringify(h))
+        if current != null && calc_history_find(h, current) == null {       // the opened sum was cleared
+            current = null
+            draft = null
+        }
+    }
+    let press = (k) => {
+        c = calc_press(c, k)
+        saved = false
+        menu = false
+        closing = false
+        said = ""
+        glow = glow == "glow-a" ? "glow-b" : "glow-a"
+        lit = k
+        // A finished sum goes in the history, but with a sum open it waits for Save.
+        if c.done != null {
+            if current == null { keep(calc_history_add(history, c.done, now())) } else { draft = c.done }
+        }
+        if native { js("quilloNative.haptic", "light") }      // a tap felt, in the phone app
+    }
+    let opened = current == null ? null : calc_history_find(history, current)
+    let save = () => {
+        if current != null && draft != null {
+            // a list takes the answer as one more item; a plain sum takes its place
+            if opened.items != null {
+                keep(calc_history_item_add(history, current, "", draft.value, now()))
+            } else {
+                keep(calc_history_update(history, current, draft, now()))
+            }
+            draft = null
+            saved = true
+            if native { js("quilloNative.haptic", "success") }
+        }
+    }
+    // Closing the opened sum: an answer not saved over it is kept as a new sum.
+    let close = () => {
+        let left = draft
+        current = null
+        draft = null
+        saved = false
+        closing = false
+        if left != null { keep(calc_history_add(history, left, now())) }
+    }
+    let copy = () => {
+        menu = false
+        let text = calc_copy(c)
+        if text == null {
+            said = "Nothing to copy"
+        } else {
+            let r = js("navigator.clipboard.writeText", text)
+            said = type_of(r) == "error" ? "Copy was not allowed" : "Copied"
+        }
+    }
+    let paste = () => {
+        menu = false
+        let text = js("navigator.clipboard.readText")
+        if type_of(text) != "str" {
+            said = "Paste was not allowed"
+        } else {
+            let next = calc_paste(c, text)
+            if next == null {
+                said = trim(text) == "" ? "Nothing to paste" : "Not a number"
+            } else {
+                c = next
+                said = "Pasted"
+            }
+        }
+    }
+    // A time as the phone writes dates: "Dec 9, 2026 at 11:20 PM".
+    let when = (at) => at == 0 ? "Date not known" : js_new("Date", at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })
+    let seen = looking == null ? null : calc_history_find(history, looking)
+    let list = listing == null ? null : calc_history_find(history, listing)
+    let add_item = () => {
+        let before = list
+        keep(calc_history_item_add(history, listing, item_name, item_amount, now()))
+        let after = calc_history_find(history, listing)
+        if after != null && len(after.items) > len(before.items) {
+            item_name = ""
+            item_amount = ""
+            said = ""
+        } else {
+            said = calc_number(item_amount) == null ? "The amount is not a number" : len(before.items) >= 50 ? "A list takes fifty items" : "The total would be too large"
+        }
+    }
+    let tags = calc_tags(history)
+    let only = picked != null && len(calc_history_with(history, picked)) > 0 ? picked : null     // a tag no sum has is no filter
+    let listed = calc_history_with(history, only)
+    let add_tag = (id, e) => {
+        if calc_tag(e.value) != null { keep(calc_history_tag(history, id, e.value)) }
+        e.value = ""
+    }
+    // Every delete asks first; this does the one that was asked about.
+    let delete_pending = () => {
+        let p = pending
+        pending = null
+        if p != null {
+            if p.what == "sum" { keep(calc_history_remove(history, p.id)) }
+            if p.what == "tag" { keep(calc_history_untag(history, p.id, p.tag)) }
+            if p.what == "item" { keep(calc_history_item_remove(history, p.id, p.index, now())) }
+            if p.what == "unlist" { keep(calc_history_unlist(history, p.id)) }
+        }
+    }
+    let ask_delete = pending == null ? null : <div.ask data-pending role="alertdialog" aria-label="Delete?">
+        <p>{pending.text}</p>
+        <button.link type="button" data-pending-no onclick={() => { pending = null }}>Cancel</button>
+        <button.link.danger type="button" data-pending-yes onclick={delete_pending}>{pending.what == "unlist" || pending.what == "tag" ? "Remove" : "Delete"}</button>
+    </div>
+    let label = (h) => h.name == "" ? `${h.expr} = ${h.result}` : h.name
+    let free = calc_history_free(history, only)
+    let shown = calc_show(c.entry)
+    let size = len(shown) > 13 ? "xs" : len(shown) > 10 ? "s" : len(shown) > 7 ? "m" : ""
+    <div.calc tabindex="0" autofocus onmount={(el) => {
+        let saved = js("localStorage.getItem", "calculator.history")
+        if type_of(saved) == "str" { history = calc_history_clean(json.parse(saved)) }
+    }} onkeydown={(e) => {
+        let chord = e.metaKey || e.ctrlKey
+        let k = open ? (e.key == "Escape" ? "close" : null) : chord ? (e.key == "c" ? "copy" : e.key == "v" ? "paste" : null) : calc_key(e.key)
+        if k != null {
+            e.preventDefault()
+            if k == "close" { open = false } else if k == "copy" { copy() } else if k == "paste" { paste() } else { press(k) }
+        }
+    }}>
+        <div.bar>
+            <button.link type="button" data-history onclick={() => {
+                open = true
+                asking = false
+                pending = null
+                looking = null
+                listing = null
+            }}>Dashboard</button>
+            {opened == null ? null : <div class={["title", opened.name == "" ? "unnamed" : null]} data-title>{opened.name == "" ? opened.expr : opened.name}</div>}
+            {opened == null ? null : <button.link type="button" data-save disabled={draft == null} onclick={save}>{opened.items != null ? (saved ? "Added" : "Add to list") : saved ? "Saved" : "Save"}</button>}
+            {opened == null ? null : <button.link type="button" data-close aria-label="Close this sum" onclick={() => { if draft == null { close() } else { closing = true } }}>Close</button>}
+        </div>
+        {closing && opened != null && draft != null ? <div.ask data-closing role="alertdialog" aria-label="This answer is not saved">
+            <p>{`${opened.items != null ? "Add" : "Save"} ${draft.result} to ${opened.name == "" ? (opened.items != null ? "this list" : "this sum") : opened.name}?`}</p>
+            <button.link type="button" data-closing-cancel onclick={() => { closing = false }}>Cancel</button>
+            <button.link type="button" data-closing-new onclick={close}>Keep as new</button>
+            <button.link.strong type="button" data-closing-save onclick={() => {
+                save()
+                close()
+            }}>{opened.items != null ? "Add" : "Save"}</button>
+        </div> : null}
+        <div.sum data-sum>{calc_expr(c.expr)}</div>
+        <div.clip>
+            {menu ? <button.chip type="button" data-copy onclick={copy}>{icon_copy()}Copy</button> : null}
+            {menu ? <button.chip type="button" data-paste onclick={paste}>{icon_paste()}Paste</button> : null}
+            {!menu && said != "" ? <span.said data-said role="status">{said}</span> : null}
+        </div>
+        <div class={["screen", size]} data-screen aria-live="polite" role="button" aria-label={`${shown}: copy or paste`} onclick={() => {
+            menu = !menu
+            said = ""
+        }}>{shown}</div>
+        <div.keys>
+            {for row in calc_rows() => for [k, label, kind] in row =>
+                <button type="button" data-key={k} aria-label={k}
+                        class={["key", kind, c.op == k && c.fresh ? "on" : null, lit == k ? glow : null]}
+                        onclick={() => press(k)}>{k == "ac" ? calc_clear_label(c) : k == "del" ? icon_delete() : label}</button>}
+        </div>
+        {open && list == null && seen != null ? <section.past data-versions aria-label="History of this sum">
+            <header>
+                <button.link type="button" data-back onclick={() => { looking = null }}>Back</button>
+                <h2 class={["title", seen.name == "" ? "unnamed" : null]}>{seen.name == "" ? "History of this sum" : seen.name}</h2>
+                <button.link type="button" onclick={() => {
+                    open = false
+                    looking = null
+                }}>Done</button>
+            </header>
+            <ol>
+                {for [i, v] in for i in 0..len(calc_versions(seen)) => [i, calc_versions(seen)[i]] => <li key={i}>
+                    <button.sumrow.version type="button" data-version={v.value} onclick={() => {
+                        if current != null && current != seen.id { close() }
+                        c = calc_recall(c, v.value)
+                        current = seen.id
+                        draft = null
+                        saved = false
+                        open = false
+                        looking = null
+                    }}>
+                        <span.when data-when>{when(v.at)}{i == 0 ? <span.now>{"  ·  now"}</span> : null}</span>
+                        <span>{v.expr}</span><b>{v.result}</b>
+                    </button>
+                </li>}
+            </ol>
+        </section> : null}
+        {open && list != null ? <section.past data-list-view aria-label="The items of this list">
+            <header>
+                <button.link type="button" data-back onclick={() => {
+                    listing = null
+                    pending = null
+                }}>Back</button>
+                <h2 class={["title", list.name == "" ? "unnamed" : null]}>{list.name == "" ? "List" : list.name}</h2>
+                <button.link type="button" onclick={() => {
+                    open = false
+                    listing = null
+                }}>Done</button>
+            </header>
+            {ask_delete}
+            {list.items == null ? <div.make>
+                <p>A list holds items with a name each, such as food, laundry or fare. Its answer is their total. What this sum holds now ({list.result}) becomes the first item.</p>
+                <button.chip type="button" data-make-list onclick={() => keep(calc_history_list(history, list.id, now()))}>Make it a list</button>
+            </div> : null}
+            {list.items == null ? null : <ol>
+                {for i in 0..len(list.items) => <li key={i}><div.item>
+                    <input.name data-item-name={i} value={list.items[i].name} placeholder="Name" maxlength="40" enterkeyhint="done" autocomplete="off"
+                           aria-label="Name of this item" oninput={(e) => keep(calc_history_item_rename(history, list.id, i, e.value))}
+                           onkeydown={(e) => { if e.key == "Enter" { e.target.blur() } }}/>
+                    <b data-item-value={i}>{calc_show(list.items[i].value)}</b>
+                    <button.lens type="button" data-item-remove={i} aria-label="Remove this item"
+                                 onclick={() => {
+                                     pending = { what: "item", id: list.id, index: i, text: `Delete ${list.items[i].name == "" ? "this item" : list.items[i].name} (${calc_show(list.items[i].value)})?` }
+                                     said = ""
+                                 }}>{icon_bin()}</button>
+                </div></li>}
+            </ol>}
+            {list.items == null ? null : <div.adder>
+                <input.name data-new-name value={item_name} placeholder="food, laundry, fare…" maxlength="40" enterkeyhint="next" autocomplete="off"
+                       aria-label="Name of a new item" oninput={(e) => { item_name = e.value }}/>
+                <input.amount data-new-amount value={item_amount} placeholder="0" inputmode="decimal" maxlength="20" enterkeyhint="done" autocomplete="off"
+                       aria-label="Amount of the new item" oninput={(e) => { item_amount = e.value }}
+                       onkeydown={(e) => { if e.key == "Enter" { add_item() } }}/>
+                <button.link.strong type="button" data-new-add disabled={trim(item_amount) == ""} onclick={add_item}>Add</button>
+            </div>}
+            {list.items != null && said != "" ? <span.said data-list-said role="status">{said}</span> : null}
+            {list.items == null ? null : <button.total type="button" data-total onclick={() => {
+                if current != null && current != list.id { close() }
+                c = calc_recall(c, list.value)
+                current = list.id
+                draft = null
+                saved = false
+                open = false
+                listing = null
+            }}><span>{list.expr} · total</span><b>{list.result}</b></button>}
+            {list.items == null ? null : <div.foot>
+                <button.link type="button" data-unlist onclick={() => {
+                    pending = { what: "unlist", id: list.id, text: len(list.items) == 1 ? "Remove its 1 item? The total stays." : `Remove its ${len(list.items)} items? The total stays.` }
+                }}>Make it a plain sum</button>
+            </div>}
+        </section> : null}
+        {open && list == null && seen == null ? <section.past data-past aria-label="Dashboard">
+            <header>
+                <button.link type="button" data-clear disabled={free == 0 || asking} onclick={() => {
+                    asking = true
+                    pending = null
+                }}>Clear</button>
+                <h2>Dashboard</h2>
+                <button.link type="button" data-done onclick={() => {
+                    open = false
+                    asking = false
+                    pending = null
+                }}>Done</button>
+            </header>
+            {asking ? <div.ask data-ask role="alertdialog" aria-label="Clear the dashboard?">
+                <p>{free == 1 ? "Clear 1 sum" : `Clear ${free} sums`}{only == null ? "?" : ` tagged ${only}?`}{free < len(listed) ? " Locked sums stay." : ""}</p>
+                <button.link type="button" data-ask-no onclick={() => { asking = false }}>Cancel</button>
+                <button.link.danger type="button" data-ask-yes onclick={() => {
+                    keep(calc_history_clear(history, only))
+                    asking = false
+                    pending = null
+                }}>Clear</button>
+            </div> : null}
+            {ask_delete}
+            {len(tags) == 0 ? null : <div.strip data-strip role="group" aria-label="Show one tag">
+                <button type="button" class={["pick", only == null ? "on" : null]} data-pick="" onclick={() => {
+                    picked = null
+                    asking = false
+                    pending = null
+                }}>All</button>
+                {for t in tags => <button type="button" key={t} class={["pick", only != null && lower(only) == lower(t) ? "on" : null]} data-pick={t} onclick={() => {
+                    picked = only != null && lower(only) == lower(t) ? null : t
+                    asking = false
+                    pending = null
+                }}>{t}</button>}
+            </div>}
+            {len(history) == 0 ? <p.none>No sums yet.</p> : <ol>
+                {for h in listed => <li key={h.id}><div.slide data-slide={h.id}><div.row>
+                    <button type="button" class={["lock", h.locked ? "on" : null]} data-lock={h.id} aria-pressed={h.locked ? "true" : "false"}
+                            aria-label={h.locked ? "Locked: stays when the dashboard is cleared" : "Lock"}
+                            onclick={() => keep(calc_history_lock(history, h.id, !h.locked))}>{icon_lock(h.locked)}</button>
+                    <input.name data-name={h.id} value={h.name} placeholder="Name" maxlength="40" enterkeyhint="done" autocomplete="off"
+                           aria-label="Name of this sum" oninput={(e) => keep(calc_history_rename(history, h.id, e.value))}
+                           onkeydown={(e) => { if e.key == "Enter" { e.target.blur() } }}/>
+                    <button.sumrow type="button" data-value={h.value} onclick={() => {
+                    asking = false
+                    pending = null
+                    if current != null && current != h.id { close() }
+                    c = calc_recall(c, h.value)
+                    current = h.id
+                    draft = null
+                    saved = false
+                    open = false
+                }}><span>{h.expr}</span><b>{h.result}</b></button>
+                    <div.tags data-tags={h.id}>
+                        {icon_tag()}
+                        {for t in h.tags => <span.tag key={t}>
+                            <button.tagname type="button" data-tag={t} aria-label={`Show sums tagged ${t}`} onclick={() => {
+                                picked = t
+                                asking = false
+                                pending = null
+                            }}>{t}</button>
+                            <button.tagoff type="button" data-untag={t} aria-label={`Remove the tag ${t}`}
+                                           onclick={() => {
+                                               pending = { what: "tag", id: h.id, tag: t, text: `Remove the tag ${t} from ${label(h)}?` }
+                                               asking = false
+                                           }}>{icon_x()}</button>
+                        </span>}
+                        {len(h.tags) >= 5 ? null : <input.tagin data-tagin={h.id} placeholder="Add tag" maxlength="20" enterkeyhint="done"
+                               autocomplete="off" autocapitalize="none" aria-label="Add a tag to this sum"
+                               onkeydown={(e) => { if e.key == "Enter" { add_tag(h.id, e) } }}
+                               onblur={(e) => add_tag(h.id, e)}/>}
+                        <span.tools>
+                            <button type="button" class={["lens", h.items != null ? "on" : null]} data-list={h.id}
+                                    aria-label={h.items != null ? "This list's items" : "Make this sum a list"} onclick={() => {
+                                listing = h.id
+                                item_name = ""
+                                item_amount = ""
+                                said = ""
+                                asking = false
+                                pending = null
+                            }}>{icon_list()}</button>
+                            <button.lens type="button" data-lens={h.id} aria-label="This sum's history, with dates" onclick={() => {
+                                looking = h.id
+                                asking = false
+                                pending = null
+                            }}>{icon_lens()}</button>
+                        </span>
+                    </div>
+                </div>{h.locked ? null : <button.del type="button" data-delete={h.id} aria-label="Delete this sum"
+                                               onclick={() => {
+                                                   pending = { what: "sum", id: h.id, text: `Delete ${label(h)}?` }
+                                                   asking = false
+                                               }}>{icon_bin()}</button>}</div></li>}
+            </ol>}
+        </section> : null}
+    </div>
+}
+
+route GET / {
+    <html lang="en">
+        <head>
+            <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"/>
+            <title>Quillo Calc</title>
+            <style>{PAGE_CSS}</style>
+        </head>
+        <body><Calculator native={platform().runtime == "mobile"}/></body>
+    </html>
+}

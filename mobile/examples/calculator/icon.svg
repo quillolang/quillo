@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- The calculator's icon: four of its round keys. icon.png is this file at 1024 x 1024, with no
+       clear parts, as the phone builds ask (iOS rounds the corners itself). -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a2a2e"/>
+      <stop offset="1" stop-color="#09090b"/>
+    </linearGradient>
+    <linearGradient id="op" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9a74ff"/>
+      <stop offset="1" stop-color="#6a3df0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <g stroke-linecap="round" stroke-width="44" fill="none">
+    <circle cx="322" cy="322" r="170" fill="#5a5a5f"/>
+    <path d="M250 322h144M322 250v144" stroke="#fff"/>
+    <circle cx="702" cy="322" r="170" fill="#3a3a3e"/>
+    <path d="M630 322h144" stroke="#fff"/>
+    <circle cx="322" cy="702" r="170" fill="#3a3a3e"/>
+    <path d="M270 650l104 104M374 650l-104 104" stroke="#fff"/>
+    <circle cx="702" cy="702" r="170" fill="url(#op)"/>
+    <path d="M630 664h144M630 740h144" stroke="#fff"/>
+  </g>
+</svg>

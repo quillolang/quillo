@@ -158,9 +158,14 @@ A bad value stops the build with what is wrong. Without an `app.toml`, the app i
 (Android).
 
 The same file makes the program installable from a browser (the guide's "Installable
-apps"). The web's keys, `short_name`, `theme_color`, `background_color`, `display`,
+apps"). The web's keys, `short_name`, `theme_color`, `display`,
 `start_url` and `description`, are not read by the phone builds and change nothing in
-them; `name` and `icon` are shared, so the app on a phone and the site installed from a
+them. `background_color` is read: the iOS app paints it behind the web view, which is the
+strip behind the status bar (the system's background, white in light mode, when there is
+none), and draws the clock light over a dark colour and dark over a light one. The phone
+builds take it as hex digits, `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` with the alpha
+unused; a colour by name is said at the build and left to the system's background (the
+Android app does not use it yet); `name` and `icon` are shared, so the app on a phone and the site installed from a
 browser have one name and one icon. `id` stays the phone's bundle id: the site's manifest
 never takes it. `quillo check main.qwe` reads `app.toml` too, and says its mistakes at
 their lines; what the phone builds take is at most a warning there.
@@ -195,7 +200,7 @@ mobile/ios/build.sh app --device --run        # ... installed on a connected iPh
 ```
 
 A device build is what App Store Connect expects: arm64, iOS 17 or later, built with the
-installed SDK, the icon, the privacy manifest (`Quillo/PrivacyInfo.xcprivacy`: no tracking,
+installed SDK, the icon, its orientations named (an upload that names none is refused), the privacy manifest (`Quillo/PrivacyInfo.xcprivacy`: no tracking,
 no data collected by the app itself, file times and disk space read inside its container)
 and the build keys Xcode writes (`DTSDKName`, `DTXcode`, ...). It is signed when
 `QUILLO_IOS_IDENTITY` (the certificate, as `security find-identity -v -p codesigning` names

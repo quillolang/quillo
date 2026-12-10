@@ -13,9 +13,28 @@
     <key>MinimumOSVersion</key><string>17.0</string>
     <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
     <key>UILaunchScreen</key><dict/>
+    <!-- The orientations, written out: they are what iOS gave an app that named none (an
+         iPhone upright and on either side, an iPad every way), so nothing turns that did not
+         before. App Store Connect refuses an upload that names none: "No orientations were
+         specified ... To support iPad multitasking, specify ..." (90474). No FEEDBACK report:
+         the first upload, of mobile/examples/calculator, 2026-12-10; branch feedback114-table. -->
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
+    <key>UISupportedInterfaceOrientations~ipad</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
+        <string>UIInterfaceOrientationLandscapeLeft</string>
+        <string>UIInterfaceOrientationLandscapeRight</string>
+    </array>
     <key>UIApplicationSceneManifest</key>
     <dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
     <key>QuilloMain</key><string>main.qwe</string>
+    <key>QuilloBackground</key><string></string>
     <!-- Why the app asks, shown in each system prompt. A program that does not use one
          never asks for it. -->
     <key>NSCameraUsageDescription</key><string>For photos and video the program takes.</string>

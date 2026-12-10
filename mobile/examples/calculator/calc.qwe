@@ -1,0 +1,415 @@
+// The calculator itself: one value `c` (what the screen holds) and `calc_press(c, key)`,
+// which gives the next one. No state of its own, so the page (main.qwe) and the tests
+// (tests/calc.qwe) call the same code. Numbers are decimals, so 0.1 + 0.2 is 0.3.
+//
+// Keys: "0" to "9", ".", "+", "-", "*", "/", "=", "ac", "neg", "pct", "del".
+
+fn calc_start() {
+    // entry: the digits shown. val: the exact number they stand for, when it was worked
+    // out and not typed (1 / 3 shows 0.33333333333 and still times 3 gives 1).
+    // expr: the sum so far, as numbers and operators in turn ("2", "+", "3", "*"). done: the
+    // sum this key finished, { expr, result, value }, for the history; null after any other key.
+    return { entry: "0", val: null, acc: null, op: null, fresh: true, rep_op: null, rep_arg: null, error: false, expr: [], done: null }
+}
+
+// The largest number the screen takes: twelve digits.
+fn calc_fit(r) {
+    if abs(r) > 999999999999m { return null }
+    return r
+}
+
+// a op b, or null where there is no answer (a division by zero, too many digits).
+fn calc_apply(a, op, b) {
+    if op == "+" { return calc_fit(a + b) }
+    if op == "-" { return calc_fit(a - b) }
+    if op == "*" { return calc_fit(a * b) }
+    if b == 0 { return null }
+    return calc_fit(a / b)
+}
+
+// A number as the screen's digits: twelve at most, no zeros at the end.
+fn calc_text(d) {
+    let whole = len(str(abs(int(d))))
+    let places = max([0, 12 - whole])
+    let s = str(round(d, places, "half_up"))
+    if contains(s, ".") {
+        while ends_with(s, "0") { s = slice(s, 0, -1) }
+        if ends_with(s, ".") { s = slice(s, 0, -1) }
+    }
+    if s == "-0" { return "0" }
+    return s
+}
+
+// The number on the screen.
+fn calc_value(c) {
+    if c.val != null { return c.val }
+    let s = ends_with(c.entry, ".") ? slice(c.entry, 0, -1) : c.entry
+    return dec(s)
+}
+
+fn calc_digits(s) {
+    return len(replace(replace(s, "-", ""), ".", ""))
+}
+
+fn calc_is_digit(k) {
+    return contains("0123456789", k) && len(k) == 1
+}
+
+fn calc_failed(c) {
+    return { ...calc_start(), entry: "Error", error: true }
+}
+
+fn calc_show_result(c, r, more) {
+    if r == null { return calc_failed(c) }
+    return { ...c, entry: calc_text(r), val: r, fresh: true, ...more }
+}
+
+// What the clear key says: "C" while a number is being typed, "AC" otherwise.
+fn calc_clear_label(c) {
+    return !c.error && !c.fresh && c.entry != "0" ? "C" : "AC"
+}
+
+// A sum as it is shown: "2 + 3 × 4".
+fn calc_expr(tokens) {
+    return join(for t in tokens => contains(["+", "-", "*", "/"], t) ? calc_sign(t) : calc_show(t), " ")
+}
+
+// What the history keeps of a finished sum: how it reads, and the answer's own digits.
+fn calc_done(tokens, r) {
+    return { expr: calc_expr(tokens), result: calc_show(calc_text(r)), value: calc_text(r) }
+}
+
+fn calc_press(before, k) {
+    let c = before.done == null ? before : { ...before, done: null }
+    if c.error {
+        if k == "ac" { return calc_start() }
+        if !(calc_is_digit(k) || k == ".") { return c }
+        return calc_press(calc_start(), k)
+    }
+    let typing = !c.fresh && c.val == null
+    if calc_is_digit(k) {
+        if !typing { return { ...c, entry: k, val: null, fresh: false } }
+        if c.entry == "0" { return { ...c, entry: k } }
+        if c.entry == "-0" { return { ...c, entry: "-" + k } }
+        if calc_digits(c.entry) >= 9 { return c }
+        return { ...c, entry: c.entry + k }
+    }
+    if k == "." {
+        if !typing { return { ...c, entry: "0.", val: null, fresh: false } }
+        if contains(c.entry, ".") || calc_digits(c.entry) >= 9 { return c }
+        return { ...c, entry: c.entry + "." }
+    }
+    if k == "del" {
+        if !typing { return c }
+        let s = slice(c.entry, 0, -1)
+        return { ...c, entry: s == "" || s == "-" ? "0" : s }
+    }
+    if k == "ac" {
+        if calc_clear_label(c) == "C" { return { ...c, entry: "0", val: null, fresh: true } }
+        return calc_start()
+    }
+    if k == "neg" {
+        if c.val != null { return { ...c, entry: calc_text(0 - c.val), val: 0 - c.val, fresh: false } }
+        let s = starts_with(c.entry, "-") ? slice(c.entry, 1, len(c.entry)) : "-" + c.entry
+        return { ...c, entry: s, fresh: false }
+    }
+    if k == "pct" {
+        let r = calc_value(c) / 100
+        return { ...c, entry: calc_text(r), val: r, fresh: false }
+    }
+    if k == "=" {
+        let x = calc_value(c)
+        if c.op != null {
+            let r = calc_apply(c.acc, c.op, x)
+            if r == null { return calc_failed(c) }
+            return calc_show_result(c, r, { acc: null, op: null, rep_op: c.op, rep_arg: x, expr: [], done: calc_done(c.expr + [calc_text(x)], r) })
+        }
+        if c.rep_op != null {
+            let r = calc_apply(x, c.rep_op, c.rep_arg)
+            if r == null { return calc_failed(c) }
+            return calc_show_result(c, r, { done: calc_done([calc_text(x), c.rep_op, calc_text(c.rep_arg)], r) })
+        }
+        return calc_show_result(c, x, {})
+    }
+    // An operator. With one waiting and a second number given, that one is worked out first.
+    // Right after another operator, it takes that one's place.
+    if c.op != null && c.fresh { return { ...c, op: k, expr: slice(c.expr, 0, -1) + [k] } }
+    let x = calc_value(c)
+    if c.op != null {
+        let r = calc_apply(c.acc, c.op, x)
+        return calc_show_result(c, r, { acc: r, op: k, rep_op: null, rep_arg: null, expr: c.expr + [calc_text(x), k] })
+    }
+    return { ...c, entry: calc_text(x), val: x, acc: x, op: k, fresh: true, rep_op: null, rep_arg: null, expr: [calc_text(x), k] }
+}
+
+// The history: finished sums, the newest first, fifty at most. Each has an `id` (to be
+// told from the others), a `name` the person may give it, and `locked`: a locked sum
+// stays when the history is cleared, and is not the one dropped when a fifty-first comes.
+// `at` is when it was worked out (milliseconds since 1970, 0 when not known), and `past`
+// what it held before each Save, the latest first, each with its own `at`: twenty at most.
+fn calc_history_add(history, done, at = 0) {
+    let id = 1 + max([0] + for h in history => h.id)
+    let all = [{ id: id, expr: done.expr, result: done.result, value: done.value, name: "", locked: false, at: at, past: [], tags: [], items: null }] + history
+    if len(all) <= 50 { return all }
+    // Over fifty: the oldest that is not locked goes. (No more than 49 can be locked, so
+    // there is always one, and it is never the sum just added while another is free.)
+    let drop = null
+    for h in all { if !h.locked { drop = h.id } }
+    return filter(all, (h) => h.id != drop)
+}
+
+// A name as it is kept: forty characters at most.
+fn calc_name(text) {
+    return join(slice(split(text, ""), 0, 40))
+}
+
+fn calc_history_rename(history, id, name) {
+    return for h in history => h.id == id ? { ...h, name: calc_name(name) } : h
+}
+
+// Locks or frees one sum. A fiftieth lock is refused: one place stays free for new sums.
+fn calc_history_lock(history, id, on) {
+    if on && len(filter(history, (h) => h.locked)) >= 49 { return history }
+    return for h in history => h.id == id ? { ...h, locked: on } : h
+}
+
+// The sum with this id, or null.
+fn calc_history_find(history, id) {
+    return find(history, (h) => h.id == id)
+}
+
+// Save: a sum opened from the history takes a new sum's figures, and keeps its place,
+// its name and its lock. What it held goes to the front of its `past`.
+fn calc_history_update(history, id, done, at = 0) {
+    return for h in history => h.id == id ? { ...h, expr: done.expr, result: done.result, value: done.value, at: at,
+        past: slice([{ expr: h.expr, result: h.result, value: h.value, at: h.at }] + h.past, 0, 20) } : h
+}
+
+// A sum's own history: what it holds now, then what it held, the latest first.
+fn calc_versions(h) {
+    return [{ expr: h.expr, result: h.result, value: h.value, at: h.at }] + h.past
+}
+
+// A sum may be made a list: `items`, each a name ("food", "laundry", "fare") and an
+// amount, fifty at most. A list's answer is its items' total, and it reads "3 items".
+// `items` is null for a sum that is not a list.
+fn calc_list_total(items) {
+    return sum([0m] + for i in items => dec(i.value))
+}
+
+// A list's sum with these items, or null when their total is past what the screen takes.
+fn calc_listed(h, items, at) {
+    let total = calc_fit(calc_list_total(items))
+    if total == null { return null }
+    return { ...h, items: items, expr: len(items) == 1 ? "1 item" : `${len(items)} items`, result: calc_show(calc_text(total)), value: calc_text(total), at: at }
+}
+
+// Makes a sum a list: what it held is its first item, under the sum's own figures, and
+// goes to its `past` as at a Save.
+fn calc_history_list(history, id, at = 0) {
+    return for h in history {
+        if h.id != id || h.items != null { h } else {
+            let made = calc_listed(h, [{ name: h.expr, value: h.value }], at)
+            { ...made, past: slice([{ expr: h.expr, result: h.result, value: h.value, at: h.at }] + h.past, 0, 20) }
+        }
+    }
+}
+
+// A list made a plain sum again: it keeps its total.
+fn calc_history_unlist(history, id) {
+    return for h in history => h.id == id && h.items != null ? { ...h, items: null } : h
+}
+
+// Adds an item: the amount is text, as typed or as the screen's number. Nothing changes
+// when it is not a number, the list is full, or the total would not fit.
+fn calc_history_item_add(history, id, name, amount, at = 0) {
+    let d = calc_number(amount)
+    if d == null { return history }
+    return for h in history {
+        if h.id != id || h.items == null || len(h.items) >= 50 { h } else {
+            calc_listed(h, h.items + [{ name: calc_name(trim(name)), value: calc_text(d) }], at) ?? h
+        }
+    }
+}
+
+fn calc_history_item_rename(history, id, index, name) {
+    return for h in history {
+        if h.id != id || h.items == null { h } else {
+            { ...h, items: for i in 0..len(h.items) => i == index ? { ...h.items[i], name: calc_name(name) } : h.items[i] }
+        }
+    }
+}
+
+fn calc_history_item_remove(history, id, index, at = 0) {
+    return for h in history {
+        if h.id != id || h.items == null || index < 0 || index >= len(h.items) { h } else {
+            calc_listed(h, for i in filter(for i in 0..len(h.items) => i, (i) => i != index) => h.items[i], at) ?? h
+        }
+    }
+}
+
+// Saved items, held to what items are; null for what is not a list.
+fn calc_items_clean(saved) {
+    if type_of(saved) != "list" { return null }
+    let ok = filter(saved, (i) => type_of(i) == "map" && type_of(i.name) == "str" && type_of(i.value) == "str" && calc_number(i.value) != null)
+    return for i in slice(ok, 0, 50) => { name: calc_name(trim(i.name)), value: calc_text(calc_number(i.value)) }
+}
+
+// Whether a saved value is a sum's figures: three texts, the last a number.
+fn calc_is_sum(h) {
+    return type_of(h) == "map" && type_of(h.expr) == "str" && type_of(h.result) == "str" && type_of(h.value) == "str" && type_of(dec(h.value)) == "dec"
+}
+
+// A saved time, or 0 for one that is not a time.
+fn calc_at(at) {
+    return type_of(at) == "int" && at > 0 ? at : 0
+}
+
+// Delete: one sum goes. A locked one stays: it is freed first.
+fn calc_history_remove(history, id) {
+    return filter(history, (h) => h.id != id || h.locked)
+}
+
+// A tag as it is kept, or null for text that is none: no "#" in front, no commas, one
+// space between words, twenty characters at most.
+fn calc_tag(text) {
+    if type_of(text) != "str" { return null }
+    let words = filter(split(replace(replace(replace(text, "#", " "), ",", " "), "\n", " "), " "), (w) => trim(w) != "")
+    let t = trim(join(slice(split(join(for w in words => trim(w), " "), ""), 0, 20)))
+    return t == "" ? null : t
+}
+
+// Whether a sum has the tag: "Rent" and "rent" are one tag.
+fn calc_tagged(h, tag) {
+    return len(filter(h.tags, (t) => lower(t) == lower(tag))) > 0
+}
+
+// Tags one sum: five at most, each once.
+fn calc_history_tag(history, id, text) {
+    let tag = calc_tag(text)
+    if tag == null { return history }
+    return for h in history => h.id == id && len(h.tags) < 5 && !calc_tagged(h, tag) ? { ...h, tags: h.tags + [tag] } : h
+}
+
+fn calc_history_untag(history, id, tag) {
+    return for h in history => h.id == id ? { ...h, tags: filter(h.tags, (t) => lower(t) != lower(tag)) } : h
+}
+
+// Every tag in use, each once (as first written), in the alphabet's order.
+fn calc_tags(history) {
+    let seen = []
+    for h in history {
+        for t in h.tags {
+            if len(filter(seen, (s) => lower(s) == lower(t))) == 0 { seen = seen + [t] }
+        }
+    }
+    return sort_by(seen, (t) => lower(t))
+}
+
+// The sums with a tag; all of them when the tag is null.
+fn calc_history_with(history, tag) {
+    if tag == null { return history }
+    return filter(history, (h) => calc_tagged(h, tag))
+}
+
+// Clear: every sum goes but the locked ones. With a tag, only that tag's sums go.
+fn calc_history_clear(history, tag = null) {
+    return filter(history, (h) => h.locked || (tag != null && !calc_tagged(h, tag)))
+}
+
+fn calc_history_free(history, tag = null) {
+    return len(filter(calc_history_with(history, tag), (h) => !h.locked))
+}
+
+// Saved tags, held to what tags are.
+fn calc_tags_clean(saved) {
+    if type_of(saved) != "list" { return [] }
+    let out = []
+    for t in saved {
+        let tag = calc_tag(t)
+        if tag != null && len(out) < 5 && len(filter(out, (s) => lower(s) == lower(tag))) == 0 { out = out + [tag] }
+    }
+    return out
+}
+
+// What was read back from the phone's storage, held to what a history is: anything else
+// (another program's value under the same key, a broken save) is left out. A save from
+// before names and locks reads as unnamed and free, one from before dates as of no known
+// time with nothing before it, and the ids are given again.
+fn calc_history_clean(saved) {
+    if type_of(saved) != "list" { return [] }
+    let kept = slice(filter(saved, calc_is_sum), 0, 50)
+    let n = len(kept)
+    let out = for i in 0..n {
+        let h = kept[i]
+        let past = type_of(h.past) == "list" ? slice(filter(h.past, calc_is_sum), 0, 20) : []
+        let items = calc_items_clean(h.items)
+        // a list whose saved total would not fit is read as a plain sum
+        let listed = items == null ? null : calc_listed(h, items, calc_at(h.at))
+        let f = listed ?? h
+        { items: listed == null ? null : items, id: n - i, expr: f.expr, result: f.result, value: f.value, name: type_of(h.name) == "str" ? calc_name(trim(h.name)) : "", locked: h.locked == true,
+          tags: calc_tags_clean(h.tags), at: calc_at(h.at), past: for v in past => { expr: v.expr, result: v.result, value: v.value, at: calc_at(v.at) } }
+    }
+    // 49 locks at most, as calc_history_lock holds: the oldest locks past that are freed.
+    let locks = 0
+    return for h in out {
+        if h.locked { locks += 1 }
+        h.locked && locks > 49 ? { ...h, locked: false } : h
+    }
+}
+
+// An answer from the history, put on the screen as a number to go on with: a sum that
+// waits for its second number takes it.
+fn calc_recall(c, value) {
+    let d = dec(value)
+    if type_of(d) != "dec" { return c }
+    let to = c.error ? calc_start() : c
+    return { ...to, entry: calc_text(d), val: d, fresh: false, done: null }
+}
+
+// What Copy gives: the number's own digits, with no commas, so it pastes as a number
+// anywhere. Null while the screen says Error.
+fn calc_copy(c) {
+    if c.error { return null }
+    return calc_text(calc_value(c))
+}
+
+// Pasted text as a number on the screen, or null when it is not one the screen takes.
+// It may have spaces around it, commas between its thousands, and either minus sign;
+// decimals past what the screen shows are rounded, as an answer's are.
+fn calc_paste(c, text) {
+    let d = calc_number(text)
+    if d == null { return null }
+    return calc_recall(c, calc_text(d))
+}
+
+// Text as a number the screen takes, or null.
+fn calc_number(text) {
+    if type_of(text) != "str" || len(text) > 60 { return null }
+    let t = replace(replace(replace(trim(text), ",", ""), "−", "-"), " ", "")
+    if !re.test(t, "^-?([0-9]+\\.?[0-9]*|\\.[0-9]+)$") { return null }
+    let d = dec(t)
+    if type_of(d) != "dec" || calc_fit(d) == null { return null }
+    return d
+}
+
+// The digits with commas in the whole part: "-1234567.5" is "-1,234,567.5".
+fn calc_show(entry) {
+    if entry == "Error" { return entry }
+    let neg = starts_with(entry, "-")
+    let body = neg ? slice(entry, 1, len(entry)) : entry
+    let dot = index_of(body, ".")
+    let whole = dot == null ? body : slice(body, 0, dot)
+    let rest = dot == null ? "" : slice(body, dot, len(body))
+    let out = ""
+    while len(whole) > 3 {
+        out = "," + slice(whole, -3, len(whole)) + out
+        whole = slice(whole, 0, -3)
+    }
+    return (neg ? "-" : "") + whole + out + rest
+}
+
+// The sign an operator is shown with.
+fn calc_sign(op) {
+    return op == "*" ? "×" : op == "/" ? "÷" : op == "-" ? "−" : op
+}
