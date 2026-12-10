@@ -299,11 +299,13 @@ fn check_refuses_a_table_with_no_rule_in_a_component_and_holds_a_rule_to_the_rec
     // With both rules it is a door, and nothing is said.
     let ok = format!("{}table notes: Note {{ read: {{ owner: session().user }}, write: {{ owner: session().user }} }}\ncomponent C() {{\n    state a = notes.where({{}}, {{ order: \"id\" }})\n    <button onclick={{() => notes.insert({{ text: \"x\" }})}}>{{len(a ?? [])}}</button>\n}}\nroute GET / = <C/>\n", types);
     assert_eq!(said("ruled", &ok), Vec::<String>::new());
-    // A table declared below the component that calls it, and a call a table has not.
+    // A table declared below the component that calls it is a door too (FEEDBACK114.md, question
+    // 11, the user's decision of 2026-12-10; branch feedback114-q11: it was refused, "a table
+    // declared above it in its own file"); and a call a table has not.
     let got = said("below", &format!("{}component C() {{\n    state a = notes.where()\n    <p>x</p>\n}}\ntable notes: Note {{ read: all }}\nroute GET / = <C/>\n", types));
-    assert_eq!(got, vec!["5: `notes.where()` asks the database on the server, and <C> also runs in the browser: a component calls a table declared above it in its own file (`table notes` with its rule), or a `server fn`"]);
+    assert_eq!(got, Vec::<String>::new());
     let got = said("nocall", &format!("{}table notes: Note {{ read: all }}\ncomponent C() {{\n    state a = notes.first()\n    <p>x</p>\n}}\nroute GET / = <C/>\n", types));
-    assert!(got.iter().any(|m| m.contains("a table has no call `first`")) && got.iter().any(|m| m.contains("a component calls a table declared above it")), "{:?}", got);
+    assert!(got.iter().any(|m| m.contains("a table has no call `first`")) && got.iter().any(|m| m.contains("a component calls a table its file declares or takes from another file")), "{:?}", got);
     // A rule's columns are the record's; its values are checked as any code is.
     let got = said("columns", &format!("{}table notes: Note {{ read: {{ ownr: 1 }}, write: {{ owner: session().user, nope: 2 }} }}\ntable users: User {{ read: {{ id: nothing() }} }}\n", types));
     assert_eq!(

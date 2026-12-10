@@ -778,7 +778,10 @@ impl Drop for TestDeadline {
 static PARSED: Mutex<Vec<(Arc<str>, u64, Arc<Vec<Stmt>>)>> = Mutex::new(Vec::new());
 
 /// A file parsed, its names as `names` says they are called in the program (src/modules.rs).
-fn parse_cached(src: &str, abs: Option<Arc<str>>, file: &str, names: Option<&std::collections::HashMap<String, String>>) -> Result<Arc<Vec<Stmt>>, QuilloError> {
+/// And the tables with a rule it takes from other files (`tables`; FEEDBACK114.md, question 11;
+/// branch feedback114-q11): part of what a kept parse is kept by, as a table that gains or
+/// loses a rule in its own file changes the doors of the files that take it.
+fn parse_cached(src: &str, abs: Option<Arc<str>>, file: &str, names: Option<&std::collections::HashMap<String, String>>, tables: Option<&std::collections::HashMap<String, (bool, bool)>>) -> Result<Arc<Vec<Stmt>>, QuilloError> {
     let hash = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -786,6 +789,11 @@ fn parse_cached(src: &str, abs: Option<Arc<str>>, file: &str, names: Option<&std
         let mut renamed: Vec<_> = names.iter().flat_map(|m| m.iter()).collect();
         renamed.sort();
         renamed.hash(&mut h);
+        if let Some(tables) = tables {
+            let mut seen: Vec<_> = tables.iter().collect();
+            seen.sort();
+            seen.hash(&mut h);
+        }
         h.finish()
     };
     if let Some(abs) = &abs {
@@ -794,7 +802,7 @@ fn parse_cached(src: &str, abs: Option<Arc<str>>, file: &str, names: Option<&std
             return Ok(stmts.clone());
         }
     }
-    let mut stmts = Parser::new(src).in_file(abs.clone()).parse_program().map_err(|e| e.in_file(file))?;
+    let mut stmts = Parser::new(src).in_file(abs.clone()).with_tables(tables).parse_program().map_err(|e| e.in_file(file))?;
     if let Some(names) = names {
         crate::privacy::rename_as(&mut stmts, names, "a name another file has too").map_err(|e| e.in_file(file))?;
     }
@@ -811,7 +819,7 @@ fn parse_cached(src: &str, abs: Option<Arc<str>>, file: &str, names: Option<&std
 /// of a program's reach before it loads is not parsed twice (FEEDBACK83.md, Q-1300; branch
 /// feedback82-85).
 pub(crate) fn parse_kept(src: &str, full: &Path) -> Option<Arc<Vec<Stmt>>> {
-    parse_cached(src, source_path(full), &full.display().to_string(), None).ok()
+    parse_cached(src, source_path(full), &full.display().to_string(), None, None).ok()
 }
 
 fn source_path(file: &Path) -> Option<Arc<str>> {
@@ -4927,7 +4935,7 @@ impl Interp {
     pub fn load_source(&mut self, src: &str, file: &str) -> Result<Value, QuilloError> {
         let abs = source_path(Path::new(file));
         self.uses_atomic |= src.contains(".atomic");
-        let mut stmts = parse_cached(src, abs.clone(), file, None)?;
+        let mut stmts = parse_cached(src, abs.clone(), file, None, None)?;
         let src_dir = self.src_dir().to_path_buf();
         if self.test_mode {
             crate::check::apply_test_prelude(Arc::make_mut(&mut stmts), Path::new(file), &src_dir);
@@ -4936,13 +4944,15 @@ impl Interp {
         if stmts.iter().any(|s| matches!(s, Stmt::Use(p, ..) if !crate::ast::is_script(p))) {
             let links = crate::modules::link(Path::new(file), stmts.clone(), &src_dir, &mut |_, full| {
                 let src = crate::error::read_source(full).ok()?;
-                parse_cached(&src, source_path(full), &full.display().to_string(), None).ok()
+                parse_cached(&src, source_path(full), &full.display().to_string(), None, None).ok()
             });
             if let Some(p) = links.problems.first() {
                 return Err(QuilloError::new(p.message.clone(), p.line).in_file(&p.file.display().to_string()));
             }
-            if let Some(names) = links.renames(&crate::modules::key(Path::new(file))) {
-                stmts = parse_cached(src, abs.clone(), file, Some(names))?;
+            let key = crate::modules::key(Path::new(file));
+            let (names, tables) = (links.renames(&key), links.tables(&key));
+            if names.is_some() || tables.is_some() {
+                stmts = parse_cached(src, abs.clone(), file, names, tables)?;
                 if self.test_mode {
                     crate::check::apply_test_prelude(Arc::make_mut(&mut stmts), Path::new(file), &src_dir);
                 }
@@ -5515,7 +5525,7 @@ impl Interp {
         let abs = source_path(&full);
         self.uses_atomic |= src.contains(".atomic");
         let links = self.links.clone();
-        let stmts = parse_cached(&src, abs.clone(), &fname, links.renames(&key))?;
+        let stmts = parse_cached(&src, abs.clone(), &fname, links.renames(&key), links.tables(&key))?;
         Arc::make_mut(&mut self.program).push(stmts.clone());
         if let Some(f) = &abs {
             Arc::make_mut(&mut self.program_files).insert(Arc::as_ptr(&stmts) as usize, f.clone());

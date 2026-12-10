@@ -361,6 +361,13 @@ pub struct Parser {
     tables: std::collections::HashMap<String, (bool, bool)>,
     doors: Vec<Stmt>,
     door_names: Vec<String>,
+    /// The names a component called as a table (`notes.where(...)`) that were no table yet: one
+    /// the file declares further down, with its rule, has the file read again with its tables
+    /// known from the start (`parse_program`), so that a table may be declared below the
+    /// component that calls it; and whether this is that second reading (FEEDBACK114.md,
+    /// question 11; branch feedback114-q11).
+    missed: Vec<String>,
+    again: bool,
     /// The file's `private` names, renamed once it is parsed (src/privacy.rs;
     /// branch public-private), and what their new names end in.
     privates: std::collections::HashSet<String>,
@@ -909,13 +916,26 @@ pub(crate) fn is_use_path_char(c: char, first: bool) -> bool {
     is_path_char(c) || c == '/' || c == '\\' || (!first && matches!(c, ':' | '@' | '+' | '?' | '=' | '&' | '#' | '[' | ']'))
 }
 
+/// The name `callee` calls as a table would be called, `notes` of `notes.where`: a name and one
+/// of a table's six calls (FEEDBACK114.md, question 11; branch feedback114-q11).
+#[inline]
+fn may_be_a_table(callee: &Expr) -> Option<&str> {
+    match callee {
+        Expr::Field(on, call, _) if matches!(call.as_str(), "find" | "where" | "count" | "insert" | "update" | "delete") => match &**on {
+            Expr::Ident(table, _) => Some(&**table),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl Parser {
     pub fn new(src: &str) -> Self {
         Self::with_line(src, 1)
     }
 
     pub fn with_line(src: &str, line: u32) -> Self {
-        Parser { lx: Lexer::new(src, line), peeked: None, in_typedef: false, no_bare_arrow: 0, depth: 0, deepest: 0, ternaries: Default::default(), file: None, styling: None, file_style: None, file_styles: 0, components: 0, callers_ok: false, callers: None, view_next: false, open: Vec::new(), unclosed_at_end: None, top: false, more: Vec::new(), tables: Default::default(), doors: Vec::new(), door_names: Vec::new(),
+        Parser { lx: Lexer::new(src, line), peeked: None, in_typedef: false, no_bare_arrow: 0, depth: 0, deepest: 0, ternaries: Default::default(), file: None, styling: None, file_style: None, file_styles: 0, components: 0, callers_ok: false, callers: None, view_next: false, open: Vec::new(), unclosed_at_end: None, top: false, more: Vec::new(), tables: Default::default(), doors: Vec::new(), door_names: Vec::new(), missed: Vec::new(), again: false,
                  privates: Default::default(), privacy_tag: crate::privacy::tag(None, src), implied_ext: false, block_of: "",
                  arrow_at: NO_ARROW, arrow_block: None, after_arrow: None, brace_wanted: None, trial: false, notes: 0, pending: Default::default(),
                  peeked_end: 0, last_end: 0, test_spans: Vec::new(), ret_type: false }
@@ -928,6 +948,26 @@ impl Parser {
         }
         self.file = file;
         self
+    }
+
+    /// The tables the file takes from other files, by the names it calls them, each with whether
+    /// its block has a `read:` and a `write:` rule: a component of this file calls them through
+    /// doors as it does the file's own (src/modules.rs, `Links::tables`; FEEDBACK114.md,
+    /// question 11; branch feedback114-q11).
+    pub fn with_tables(mut self, seen: Option<&std::collections::HashMap<String, (bool, bool)>>) -> Self {
+        if let Some(seen) = seen {
+            self.tables.extend(seen.iter().map(|(n, rules)| (n.clone(), *rules)));
+        }
+        self
+    }
+
+    /// A component's call that may be a table's, of a name that is no table here (yet).
+    #[cold]
+    #[inline(never)]
+    fn note_missed(&mut self, table: &str) {
+        if !self.again && !self.missed.iter().any(|m| m == table) {
+            self.missed.push(table.to_string());
+        }
     }
 
     // ---- token helpers -------------------------------------------------
@@ -1070,7 +1110,12 @@ impl Parser {
             },
             _ => None,
         };
-        let Some((table, call, (read, write))) = named else { return Ok(Expr::Call(callee, args, line)) };
+        let Some((table, call, (read, write))) = named else {
+            if let Some(t) = may_be_a_table(&callee) {
+                self.note_missed(t);
+            }
+            return Ok(Expr::Call(callee, args, line));
+        };
         let ruled = match call.as_str() {
             "find" | "where" | "count" => read,
             "insert" | "update" | "delete" => write,
@@ -1655,7 +1700,15 @@ impl Parser {
     }
 
     pub fn parse_program(&mut self) -> PResult<Vec<Stmt>> {
-        match self.program() {
+        let r = self.program();
+        // A component called a table the file declares below it: read again, the file's tables
+        // known from its first line, so the call is the door it is when the table is above
+        // (FEEDBACK114.md, question 11; branch feedback114-q11).
+        let r = match r {
+            Ok(_) if !self.again && self.missed.iter().any(|m| self.tables.get(m).is_some_and(|(read, write)| *read || *write)) => self.program_again(),
+            r => r,
+        };
+        match r {
             Err(mut e) if !self.trial => {
                 if self.pending.borrow().is_some() {
                     self.judge_fix(&mut e);
@@ -1665,6 +1718,23 @@ impl Parser {
             }
             r => r,
         }
+    }
+
+    /// The file read a second time with the tables its first reading found (`parse_program`).
+    #[cold]
+    #[inline(never)]
+    fn program_again(&mut self) -> PResult<Vec<Stmt>> {
+        let text = self.lx.text();
+        let first = self.lx.line - text[..self.lx.pos.min(text.len())].iter().filter(|c| **c == '\n').count() as u32;
+        let src: String = text.iter().collect();
+        let mut again = Parser::with_line(&src, first);
+        again.file = self.file.take();
+        again.privacy_tag = std::mem::take(&mut self.privacy_tag);
+        again.trial = self.trial;
+        again.tables = std::mem::take(&mut self.tables);
+        again.again = true;
+        *self = again;
+        self.program()
     }
 
     /// The error leaving `parse_program`, said of what was left open or run together: a bracket
@@ -4344,6 +4414,10 @@ impl Parser {
                     e = if !self.tables.is_empty() && self.styling.as_ref().is_some_and(|s| s.component) {
                         self.table_door(Box::new(e), args, line)?
                     } else {
+                        // No table yet: one declared further down is found at the file's end.
+                        if let Some(t) = may_be_a_table(&e).filter(|_| self.styling.as_ref().is_some_and(|s| s.component)) {
+                            self.note_missed(t);
+                        }
                         Expr::Call(Box::new(e), args, line)
                     };
                 }

@@ -4881,7 +4881,7 @@ impl Checker {
             self.diag_at(Arc::from(shown), p.line, Severity::Warning, p.message);
         }
         let main_real = self.real_of(file).unwrap_or_else(|| PathBuf::from(file));
-        match self.renames_for(&main_real, src) {
+        match self.renames_or_tables(&main_real, src) {
             Some(names) => self.reparsed_written(src, &names, file, &main_real).map(Arc::new),
             None => Ok(stmts),
         }
@@ -4890,7 +4890,7 @@ impl Checker {
     /// `reparsed`, noting first where the file writes a name it took `as` another
     /// (`written_exprs`, `written_decls`): any alias of a name linking renames.
     fn reparsed_written(&mut self, src: &str, names: &HashMap<String, String>, file: &str, key: &Path) -> Result<Vec<Stmt>, crate::error::QuilloError> {
-        let mut stmts = Parser::new(src).parse_program()?;
+        let mut stmts = Parser::new(src).with_tables(self.links.tables(key)).parse_program()?;
         let base = std::path::Path::new(file).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
         let src_dir = crate::modules::source_dir_or(std::path::Path::new(file), base);
         apply_test_prelude(&mut stmts, std::path::Path::new(file), &src_dir);
@@ -4986,6 +4986,13 @@ impl Checker {
             }
         }
         (!names.is_empty()).then_some(names)
+    }
+
+    /// `renames_for`, and no names where the file is read again only for the tables with a rule
+    /// that it takes from other files: its parser is told them, so its components' calls of
+    /// them are the doors a run makes (FEEDBACK114.md, question 11; branch feedback114-q11).
+    fn renames_or_tables(&self, key: &Path, src: &str) -> Option<HashMap<String, String>> {
+        self.renames_for(key, src).or_else(|| self.links.tables(key).map(|_| HashMap::new()))
     }
 
     /// Lists statements in the order the top level runs them, following `use`.
@@ -5318,7 +5325,7 @@ impl Checker {
                     continue;
                 }
                 match text {
-                    Ok(src) => match match (self.renames_for(&key, &src), self.links.parsed.get(&key)) {
+                    Ok(src) => match match (self.renames_or_tables(&key, &src), self.links.parsed.get(&key)) {
                         (Some(names), _) => self.reparsed_written(&src, &names, &fname, &key).map(Arc::new),
                         (None, Some(parsed)) => Ok(parsed.clone()),
                         (None, None) => Parser::new(&src).parse_program().map(Arc::new),
@@ -11631,14 +11638,15 @@ impl Checker {
         }
         self.line = line;
         // A table's call still written in a component is one the parser made no door for: the
-        // table has no rule for it, or is not declared above the component in its file.
+        // table has no rule for it, or the component's file neither declares nor takes it
+        // (FEEDBACK114.md, question 11; branch feedback114-q11: it was "not declared above").
         if let Some(c) = self.in_component() {
             let write = matches!(f, "insert" | "update" | "delete");
             let ruled = self.table_rules.get(&s).is_some_and(|r| r[usize::from(write)].is_some());
             if crate::table::method(f).is_some() && !ruled {
                 self.error(crate::table::no_rule_said(&s, f));
             } else {
-                self.error(format!("`{s}.{f}()` asks the database on the server, and <{c}> also runs in the browser: a component calls a table declared above it in its own file (`table {s}` with its rule), or a `server fn`"));
+                self.error(format!("`{s}.{f}()` asks the database on the server, and <{c}> also runs in the browser: a component calls a table its file declares or takes from another file (`table {s}` with its rule), or a `server fn`"));
             }
         }
         let db = crate::ast::effect_bit("db");

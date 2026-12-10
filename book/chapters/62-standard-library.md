@@ -1867,9 +1867,13 @@ component Notes() {
   written in the call (`{ done: shown }`), and `order` and `with` are text written there:
   what a visitor may filter by, order by or bring is fixed in the source. A value may be
   any expression. A page that needs a filter built at run time calls a `server fn`.
-- **Where the table is declared.** A component calls a table declared above it in its own
-  file. On the server (a route, a `server fn`, a view) a table's calls have no rule: there
-  the code that calls it is the rule, as before.
+- **Where the table is declared.** Anywhere the component's file sees it: above the
+  component or below it in the same file, or in another file the component's file takes it
+  from (`import models.qwe use notes`, `use models.qwe`, or `... use notes as memos`, and
+  then the component writes `memos.where(...)`). The rule is the table's, wherever the call
+  is. A file that calls a table it has not taken is told so by `quillo check`. On the
+  server (a route, a `server fn`, a view) a table's calls have no rule: there the code that
+  calls it is the rule, as before.
 - **A component's own value of that name.** `state notes = live(notes.where({}))` is given
   by the table, and from that line on `notes` is the component's list: `notes.find((n) =>
   n.done)` is the list's `find`. A `let` with a table's name does the same, to the

@@ -64,6 +64,31 @@ pub struct Links {
     /// By file, what the names it takes from Rust files are defined as, where not as written:
     /// another name, or (`None`) none, as another of that name wins (FEEDBACK55.md, Q-816).
     rust: HashMap<PathBuf, HashMap<String, Option<String>>>,
+    /// By file, the tables it takes from other files that have a rule, by the name it writes
+    /// each, with whether the table's block has a `read:` and a `write:` rule: what its parser
+    /// is told, so a component there calls them through doors (FEEDBACK114.md, question 11;
+    /// branch feedback114-q11).
+    tables: HashMap<PathBuf, HashMap<String, (bool, bool)>>,
+}
+
+/// The tables a file declares that have a rule, `table notes: Note { read: all }`, as the parser
+/// writes them (`let notes = __table("notes", "Note", { $read: ... })`): each with whether it
+/// has a `read:` and a `write:` rule (FEEDBACK114.md, question 11; branch feedback114-q11).
+fn ruled_tables(stmts: &[Stmt]) -> HashMap<&str, (bool, bool)> {
+    let mut out = HashMap::new();
+    for s in stmts {
+        let Stmt::Let(Pattern::Bind(name), Expr::Call(f, args, _), _) = s else { continue };
+        if !matches!(&**f, Expr::Ident(f, _) if &**f == "__table") {
+            continue;
+        }
+        if let Some(Expr::Map(block)) = args.get(2) {
+            let rules = (block.iter().any(|(k, _)| k == "$read"), block.iter().any(|(k, _)| k == "$write"));
+            if rules.0 || rules.1 {
+                out.insert(&**name, rules);
+            }
+        }
+    }
+    out
 }
 
 /// How a file is known here, however a `use` writes its path.
@@ -355,6 +380,7 @@ pub fn link(main: &Path, stmts: Arc<Vec<Stmt>>, base: &Path, read: &mut dyn FnMu
         }
     }
     let final_of = |i: usize, n: &str| finals.get(&(i, n)).cloned().unwrap_or_else(|| n.to_string());
+    let ruled: Vec<HashMap<&str, (bool, bool)>> = files.iter().map(|(_, s)| ruled_tables(s)).collect();
 
     for (i, (file, stmts)) in files.iter().enumerate() {
         // A file's own names, and those it takes from a Rust file by name (Q-816); one it takes
@@ -383,6 +409,7 @@ pub fn link(main: &Path, stmts: Arc<Vec<Stmt>>, base: &Path, read: &mut dyn FnMu
         let mut whole: BTreeMap<&str, Vec<(String, usize)>> = BTreeMap::new();
         let mut named: HashMap<String, String> = HashMap::new();
         let mut renamed: Vec<(String, String)> = Vec::new();
+        let mut tables: HashMap<String, (bool, bool)> = HashMap::new();
         for s in stmts.iter() {
             let Stmt::Use(path, names, line, options) = s else { continue };
             if crate::ast::is_script(path) {
@@ -446,6 +473,9 @@ pub fn link(main: &Path, stmts: Arc<Vec<Stmt>>, base: &Path, read: &mut dyn FnMu
                             renamed.push((n.clone(), alias.clone()));
                         }
                         named.insert(alias.clone(), f.clone());
+                        if let Some(rules) = ruled[t].get(n.as_str()) {
+                            tables.insert(alias.clone(), *rules);
+                        }
                         imports.names.insert(f.clone());
                         if f != *alias {
                             map.insert(alias.clone(), f);
@@ -482,12 +512,18 @@ pub fn link(main: &Path, stmts: Arc<Vec<Stmt>>, base: &Path, read: &mut dyn FnMu
                 if f != n {
                     map.insert(n.to_string(), f.clone());
                 }
+                if let Some(rules) = ruled[from[0].1].get(n) {
+                    tables.insert(n.to_string(), *rules);
+                }
             } else {
                 imports.ambiguous.insert(n.to_string(), from.iter().map(|(_, t)| files[*t].0.clone()).collect());
             }
         }
         if !map.is_empty() {
             links.renames.insert(file.clone(), map);
+        }
+        if !tables.is_empty() {
+            links.tables.insert(file.clone(), tables);
         }
         links.imports.insert(file.clone(), imports);
     }
@@ -555,6 +591,11 @@ impl Links {
     /// What `file`'s names are called in the program, when any differ.
     pub fn renames(&self, file: &Path) -> Option<&HashMap<String, String>> {
         self.renames.get(file)
+    }
+
+    /// The tables with a rule that `file` takes from other files, by the names it writes them.
+    pub fn tables(&self, file: &Path) -> Option<&HashMap<String, (bool, bool)>> {
+        self.tables.get(file)
     }
 
     /// Whether `file` took `name`, which `from` defines.
