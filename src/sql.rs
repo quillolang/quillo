@@ -1313,6 +1313,11 @@ impl<'a> Reader<'a> {
             (k > from).then(|| (unquote(&self.sql[self.toks[from].start..self.toks[k - 1].end]), k))
         };
         let lossy_type = |k: usize| -> Option<Box<str>> {
+            // No token there: the text ends at the column's name (`create table t (a`), and
+            // reading its type one token on stopped the process, `quillo check` and a running
+            // program alike (no FEEDBACK report: found by the Fuzz run of 2026-12-09 on main,
+            // target `check`; branch fuzz-lossy-type).
+            self.toks.get(k)?;
             let w = self.text(k).to_ascii_lowercase();
             let open = self.kind(k + 1) == Some(Kind::Open);
             (self.kind(k) == Some(Kind::Word) && (w.starts_with("money") || w == "decimal" || w == "dec" || (w == "numeric" && open))).then(|| w.into())
