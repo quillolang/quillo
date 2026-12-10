@@ -5724,6 +5724,8 @@ impl Checker {
             self.out.symbols.push(Symbol { name: name.clone(), kind: SymbolKind::Variable, file: file.to_string(), line, detail });
             self.globals.insert(name, Var { t: T::of(ANY), sig: None, file, line, kind: Kind::Global, used: true, ready: true, decl: 0 });
         }
+        // After the names Rust files and scripts give are known: one may be `sql_name`.
+        self.callers_choose_tables(&order);
         // What browser code may not read or call, through the program's own functions and values
         // too: asked only of a program with a component (FEEDBACK108.md, Q-1622; branch
         // feedback107-109).
@@ -8305,6 +8307,143 @@ impl Checker {
                 );
                 self.diag_at(file.clone(), *line, Severity::Warning, msg);
             }
+        }
+    }
+
+    /// A door whose caller chooses the table: a `server fn` or a tool (`fn mcp`) that gives its own
+    /// parameter to `sql_name` where the SQL names a table (`from ${sql_name(table)}`). There is no
+    /// injection, so the injection warning is rightly silent; but any visitor can then name any
+    /// table, `users` and the database's own list of tables among them (measured in the report:
+    /// the hashes read, a row written, with one POST). Said as a warning, from reading the code:
+    /// advice, not the boundary, which is a `table` declaration with its rule, where no door
+    /// takes a table's name. Not said where the function tests the parameter (`==`, `!=`,
+    /// `contains`, `has`, a `match` on it, a look-up by it), which is how a list of tables is
+    /// held; nor of a name bound again in the function, nor through a helper of the program's
+    /// (FEEDBACK114.md, Q-1811; branch feedback114-table).
+    fn callers_choose_tables(&mut self, order: &[Item]) {
+        use crate::client::{each_free, Bound, Met};
+        let mut found: Vec<(Arc<str>, u32, String, String)> = Vec::new();
+        // `sql_name` and `db` that are the program's are not the builtins: a function or a `let`
+        // of its own at the top, in any of its files (the checker keeps the builtin's entry
+        // under such a name), or a name a script or a Rust file gives (known by now).
+        let mut own_sql_name = !self.builtin_in_scope("sql_name");
+        let mut own_db = !self.builtin_in_scope("db");
+        let mut own = |n: &str| {
+            own_sql_name |= n == "sql_name";
+            own_db |= n == "db";
+        };
+        for it in order {
+            match &it.stmt {
+                Stmt::Fn(d) => own(&d.name),
+                Stmt::Let(p, _, _) => {
+                    let mut names = Vec::new();
+                    pattern_names(p, &mut names);
+                    names.iter().for_each(|n| own(n));
+                }
+                _ => {}
+            }
+        }
+        for (k, it) in order.iter().enumerate() {
+            if budget_spent(k) {
+                return;
+            }
+            let Stmt::Fn(d) = &it.stmt else { continue };
+            // A door a visitor or an AI client calls, written by the program: not a table's own.
+            if !(d.server || d.mcp) || d.component || crate::table::door_of(&d.name).is_some() {
+                continue;
+            }
+            // A parameter that may be text: a number names no table.
+            let params: Vec<&str> = d.params.iter().filter(|p| p.ty.as_ref().is_none_or(|t| t.names.iter().any(|n| n == "str" || n == "any"))).map(|p| p.name.as_str()).collect();
+            if params.is_empty() {
+                continue;
+            }
+            // Few doors say `sql_name` at all: a plain walk finds that, and only such a door is
+            // read with the names it binds (the pass cost `quillo check` 0.56% on the website's
+            // 6,037 functions before this).
+            let mut says = false;
+            walk_expr(&d.body, &mut |x| says |= matches!(x, Expr::Ident(n, _) if n == "sql_name") || matches!(x, Expr::Field(_, n, _) if n == "sql_name"));
+            if !says {
+                continue;
+            }
+            // `sql_name(p)`, `db.sql_name(p)` or `p | sql_name`, given a parameter of the door: the
+            // parameter and the line. The program's own helper around `sql_name` is not followed:
+            // one may give text of its own whatever it is given.
+            let named = |x: &Expr, bound: &Bound| -> Option<(String, u32)> {
+                let makes = |c: &Expr| match c {
+                    Expr::Ident(n, _) => n == "sql_name" && !own_sql_name && !bound.has("sql_name"),
+                    Expr::Field(o, n, _) => n == "sql_name" && matches!(&**o, Expr::Ident(m, _) if m != "db" || (!own_db && !bound.has("db"))),
+                    _ => false,
+                };
+                let (arg, line) = match x {
+                    Expr::Call(c, args, line) if makes(c) && args.len() == 1 => (&args[0], *line),
+                    Expr::Pipe(a, b, line) if makes(b) || matches!(&**b, Expr::Call(c, args, _) if makes(c) && args.is_empty()) => (&**a, *line),
+                    _ => return None,
+                };
+                match arg {
+                    Expr::Ident(p, _) if params.contains(&p.as_str()) && !bound.has(p.as_str()) => Some((p.to_string(), line)),
+                    _ => None,
+                }
+            };
+            let mut hits: Vec<(String, u32)> = Vec::new();
+            let mut tested: Vec<String> = Vec::new();
+            each_free(&d.body, true, &mut Bound::new(), &mut |m, bound| {
+                let Met::Expr(e) = m else { return };
+                let mut test = |x: &Expr| {
+                    if let Expr::Ident(p, _) = x {
+                        if params.contains(&p.as_str()) && !bound.has(p.as_str()) {
+                            tested.push(p.to_string());
+                        }
+                    }
+                };
+                match e {
+                    Expr::Template(parts) => {
+                        for w in parts.windows(2) {
+                            if let [TPart::Lit(text), TPart::Expr(x)] = w {
+                                if names_a_table(text) {
+                                    hits.extend(named(x, bound));
+                                }
+                            }
+                        }
+                    }
+                    Expr::Binary(BinOp::Add, l, r, _) => {
+                        if text_end(l).is_some_and(names_a_table) {
+                            hits.extend(named(r, bound));
+                        }
+                    }
+                    Expr::Binary(BinOp::Eq | BinOp::Ne, l, r, _) => {
+                        test(l);
+                        test(r);
+                    }
+                    Expr::Match(on, _, _) => test(on),
+                    Expr::Index(_, by, _) => test(by),
+                    Expr::Call(c, args, _) => {
+                        let asks = match &**c {
+                            Expr::Ident(n, _) => matches!(n.as_str(), "contains" | "has" | "index_of"),
+                            Expr::Field(_, n, _) => matches!(n.as_str(), "contains" | "has" | "index_of"),
+                            _ => false,
+                        };
+                        if asks {
+                            args.iter().for_each(&mut test);
+                        }
+                    }
+                    Expr::Pipe(a, b, _) => {
+                        if matches!(&**b, Expr::Call(c, _, _) if matches!(&**c, Expr::Ident(n, _) if matches!(n.as_str(), "contains" | "has" | "index_of"))) {
+                            test(a);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            hits.retain(|(p, _)| !tested.contains(p));
+            hits.dedup();
+            found.extend(hits.into_iter().map(|(p, line)| (it.file.clone(), line, d.name.clone(), p)));
+        }
+        for (file, line, door, p) in found {
+            let msg = format!(
+                "the caller chooses the table `{}` reads or writes: its parameter `{}` is the table's name in the SQL, and whoever calls `{}` may name any table there, `users` too (test `{}` against the tables it may be, or declare the table, `table notes: Note {{ read: ... }}`, which a component calls with no name sent)",
+                door, p, door, p
+            );
+            self.diag_at(file, line, Severity::Warning, msg);
         }
     }
 
@@ -21696,6 +21835,35 @@ fn unused_classes(order: &[Item], base: &Path, unparsed: &[String], serves: bool
         }
     }
     out
+}
+
+/// Whether SQL text ends where a table's name follows: after `from`, `into`, `update`, `join`,
+/// `table` or `truncate`, in any case, with only spaces or an opening quote after it
+/// (`callers_choose_tables`).
+fn names_a_table(text: &str) -> bool {
+    let t = text.trim_end_matches(|c: char| c.is_whitespace() || c == '"' || c == '`' || c == '[');
+    ["from", "into", "update", "join", "table", "truncate"].iter().any(|k| {
+        t.len() >= k.len() && t.is_char_boundary(t.len() - k.len()) && t[t.len() - k.len()..].eq_ignore_ascii_case(k) && !t[..t.len() - k.len()].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// The text an expression's value ends with, where it is written: a text, a template's last
+/// part, the right side of a `+`, however many (`callers_choose_tables`). A loop, so that no
+/// depth of `+` is a depth of the stack.
+fn text_end(mut e: &Expr) -> Option<&str> {
+    loop {
+        match e {
+            Expr::Lit(Lit::Str(s)) => return Some(&**s),
+            Expr::Template(parts) => {
+                return match parts.last() {
+                    Some(TPart::Lit(t)) => Some(t.as_str()),
+                    _ => None,
+                }
+            }
+            Expr::Binary(BinOp::Add, _, r, _) => e = r,
+            _ => return None,
+        }
+    }
 }
 
 pub fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {

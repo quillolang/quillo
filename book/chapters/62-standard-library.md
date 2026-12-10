@@ -410,6 +410,22 @@ Safety built in:
   with `is_admin=1` made an admin (FEEDBACK51.md, Q-662). A record type, `{ form: Signup }`,
   keeps its fields only.
   It is a warning, not a proof.
+- **A door whose caller chooses the table.** `sql_name` makes a name safe to write; it does
+  not say which names a caller may use. A `server fn` or a tool that gives its own
+  parameter to `sql_name` where the SQL names a table is warned of by `quillo check`:
+
+  ```quillo
+  server fn rows_of(table: str) -> list with db {
+      return db.query(`select * from ${sql_name(table)}`)   // warning: the caller chooses the table
+  }
+  ```
+
+  Anyone can call it with `"users"`, or with the database's own list of tables. It is said
+  after `from`, `into`, `update`, `join`, `table` and `truncate`, for `sql_name`,
+  `db.sql_name` and a connection's. It is not said where the function tests the parameter
+  (`if !["notes", "tags"].contains(table) { ... }`, `==`, a `match`, a look-up by it), of a
+  name the function binds again, or through a helper of the program's. A [declared
+  table](#tables) needs none of this: a component calls it and no name is sent.
 - Inside `db.transaction` on SQLite, `sleep`, `http` and queries to another database
   (PostgreSQL, MySQL) hold up other requests instead of letting them read and write
   inside the open transaction *(since 0.7: a query to another database let them in)*.
