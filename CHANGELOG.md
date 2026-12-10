@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.28 (2026-12-10)
+
+The `table` layer (`FEEDBACK114`, `Q-1810`–`Q-1819`): a program declares `table name: Record` and reads and writes rows through six calls that the checker and the program's start hold to the record, with rules for what a component may call and `quillo migrate draft` for the SQL; and `quillo check` reaching further (`FEEDBACK113`, `Q-1790`–`Q-1796`): page state where no page is made, and routes nothing can reach.
 
 ### Upgrading
 

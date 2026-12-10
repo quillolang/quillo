@@ -425,7 +425,7 @@ Safety built in:
   `db.sql_name` and a connection's. It is not said where the function tests the parameter
   (`if !["notes", "tags"].contains(table) { ... }`, `==`, a `match`, a look-up by it), of a
   name the function binds again, or through a helper of the program's. A [declared
-  table](#tables) needs none of this: a component calls it and no name is sent.
+  table](#standard-library-tables) needs none of this: a component calls it and no name is sent.
 - Inside `db.transaction` on SQLite, `sleep`, `http` and queries to another database
   (PostgreSQL, MySQL) hold up other requests instead of letting them read and write
   inside the open transaction *(since 0.7: a query to another database let them in)*.
@@ -1710,7 +1710,7 @@ MySQL and MariaDB take the MySQL driver's options:
   (`REQUIRE X509`).
 - `require_ssl=true` asks for TLS on this machine; `require_ssl=false` turns it off.
 
-## Tables
+## Tables {#standard-library-tables}
 
 `table` says that a table of the database holds one record, and gives it six calls, the
 same on SQLite, PostgreSQL and MySQL/MariaDB. Anything else stays SQL: `db.query` is not

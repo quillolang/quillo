@@ -65,6 +65,20 @@ variable of the session, so a map with that name is refused: write `:name`. Rows
 maps from column names to values, so `todo.text` reads a column, and a list of rows
 goes straight into `for` in a page or out as JSON.
 
+A list given to a placeholder that is alone in the parentheses of an `in` is its items,
+the same on SQLite, PostgreSQL and MySQL *(since 0.8.28)*:
+
+```quillo
+let some = db.query("select * from todos where id in (?)", [1, 3, 9])       // as `in (?, ?, ?)`
+let rest = db.exec("delete from todos where id not in (:keep)", { keep: ids })
+```
+
+Each item is a value given to the database apart from the SQL, as one value is. A list
+with no item matches no row (`not in`: every row). Anywhere else a list is one value,
+as before. A `server fn` parameter with a type (`id: int`) refuses a list sent in its
+place; one with no type is whatever the caller sent, a list too, and `in (?)` then
+matches each of its items.
+
 `changes` and `last_id` mean the same on every database. `changes` is the rows the
 statement matched: an `update` that sets a value a row already has counts that row
 (MySQL's own count, of rows changed, is `?client_found_rows=false` in its URL), an
@@ -190,6 +204,92 @@ fn todos() -> list<Todo> with db = db.query("select id, text from todos order by
 See [Records](#records) for what a record checks and how it reports
 what is wrong.
 
+## Tables
+
+*(Since 0.8.28.)* `table` says that a table of the database holds one record, and gives it
+six calls, the same on SQLite, PostgreSQL and MySQL/MariaDB. Anything else stays SQL:
+`db.query` is not replaced.
+
+```quillo
+type Note = { id: int, owner: int, text: str, done: bool = false }
+table notes: Note
+
+notes.find(7)                                  // the row with that id as a Note, or null
+notes.where({ owner: 1, done: false }, { order: "-id", limit: 20 })
+notes.where({ id: [1, 3, 9] })                 // a list is its items: in (?, ?, ?)
+notes.count({ done: false })                   // an int
+notes.insert({ owner: 1, text: "milk" })       // the new row, with the id the database made
+notes.update(7, { done: true })                // the row after the change, or null
+notes.delete(7)                                // true when a row went
+```
+
+- The declaration creates nothing: the table is made by a migration, as before. As the
+  program starts, each declared table is held to the database's own list of tables and
+  columns, and a table that is not there, or a field with no column, stops the start and
+  says what the database has.
+- A row is the record: the statement asks for the record's fields and no other, so a
+  column the type does not name (`password_hash`) is never read.
+- `quillo check` knows the columns: `notes.where({ dne: 1 })` and `n.txt` on a row are
+  errors before the program runs. A column's name reaches the SQL only when it is a field
+  of the record.
+- `find`, `update` and `delete` go by the column `id`.
+
+A table's block says what its rows belong to, and `where`'s `with` brings the related rows
+in one more statement for each relation, where a query in a loop makes one for every row:
+
+```quillo
+type Author = { id: int, name: str }
+type Book = { id: int, author_id: int, edited_by: int?, title: str }
+
+table authors: Author
+table books: Book {
+    author: authors                 // books.author_id holds an author's id
+    editor: authors by edited_by    // another column to the same table
+}
+
+books.where({}, { with: "author" })             // each book, and its author under `author` (or null)
+authors.where({}, { with: "books.author" })     // each author, and the books they wrote under `books`
+```
+
+A component calls a table with no `server fn` between, once the table's block says who may
+read and write its rows:
+
+```quillo
+table notes: Note {
+    read:  { owner: session().user }      // the rows a visitor is given
+    write: { owner: session().user }      // the rows a visitor may make, change and remove
+}
+
+component Notes() {
+    state mine = live(notes.where({ done: false }, { order: "-id" }))
+    state draft = ""
+    <div>
+        <ul>{for n in mine ?? [] => <li key={n.id}>{n.text}</li>}</ul>
+        <form onsubmit={() => { notes.insert({ text: draft }); draft = "" }}>
+            <input value={draft}/><button>Add</button>
+        </form>
+    </div>
+}
+```
+
+- A rule is `all`, or the columns a row must have, a map made on the server at each call.
+  `read:` holds `find`, `where` and `count`; `write:` holds `insert`, `update` and
+  `delete`. A table with no rule cannot be called from a component: nothing is public by
+  leaving a line out.
+- Each call is a door made as the program loads, a function on the server whose statement
+  is fixed in the source. The browser sends the door's name and the values, never a table,
+  a column or a filter, and the rule is part of the statement, so a row the rule excludes
+  never leaves the database.
+- A null in a rule is no row: a visitor who is not signed in reads nothing, and an
+  `insert` is refused.
+- The table is declared anywhere the component's file sees it: above or below the
+  component, or in another file it is taken from (`import models.qwe use notes`).
+- On the server (a route, a `server fn`) a table's calls have no rule: there the code that
+  calls it is the rule.
+
+The whole of it, with what each call checks and costs, is under
+[Tables](#standard-library-tables).
+
 ## Transactions
 
 `db.transaction(f)` runs `f` and commits what it did, all or nothing:
@@ -279,6 +379,12 @@ db.migrate()
 - Under `--watch`, the folders `db.migrate` reads are watched *(since 0.8.6)*: a migration
   that arrives with a `git pull` is applied by the reload, and one that stopped the start is
   tried again once fixed.
+- `quillo migrate draft main.qwe` writes the migration that the program's declared
+  [tables](#tables) lack, as `migrations/003_notes_tags.sql.draft` *(since 0.8.28)*: a
+  `create table` for a table that is not there, an `alter table ... add column` for a field
+  with no column, in the words of the database the program opened. Nothing runs it:
+  `db.migrate()` reads `.sql` files only. Read it, change what is not right (a column's
+  type is a guess from the field's type), then take `.draft` off its name.
 
 ## Live data {#database-live-data}
 
@@ -433,7 +539,7 @@ the program:
 
 ```quillo
 let orders = db.query("select * from orders where day = ?", today)
-let people = accounts.query("select * from users where id = any(?)", orders | map((o) => o.user_id))
+let people = accounts.query("select * from users where id in (?)", orders | map((o) => o.user_id))
 
 join_on(orders, people, "user_id", "id")    // each order with `user`: its user, or null
     | filter((o) => o.user != null)          // only orders whose user was found
@@ -642,6 +748,7 @@ seconds before a write fails as a conflict.
 | `db.error_kind(e)` | `"unique"`, `"foreign_key"`, `"not_null"`, `"check"`, `"conflict"` or `null` |
 | `db.transaction(f)` | Runs `f`; commits, or rolls back on failure, error value or early reply |
 | `db.migrate(folder = "migrations")` | Applies the SQL files not yet applied, in name order |
+| `table name: Record` | Declares a table whose rows are a record: `find`, `where`, `count`, `insert`, `update`, `delete` |
 | `db.open(url, { replicas })` | Sends reads to replicas (also `db.connect`) |
 | `db.shards([target, ...])` | Data split by key: `.on(key)`, `.all(sql, ...)`, `.migrate()`, `.count` |
 | `db.atomic([db, ...], f)` | Runs `f` as one transaction over several databases |

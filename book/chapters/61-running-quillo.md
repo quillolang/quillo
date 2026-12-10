@@ -14,7 +14,7 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.27, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+This guide is for Quillo 0.8.28, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
 Features marked *(since 0.8.23)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
@@ -132,7 +132,7 @@ policy the program would run under, layer by layer; see [The policy](#the-policy
 confirm [main.qwe]` *(since 0.8.11)* (what the program's files reach, asked once and written to
 `quillo.confirmed`; see [What a program reaches](#what-a-program-reaches)), `quillo migrate
 draft [main.qwe]` (the migration the program's declared tables need, written as a file to
-review; see [Tables](#tables)), `quillo repl`, `quillo lsp`, `quillo dap`,
+review; see [Tables](#standard-library-tables)), `quillo repl`, `quillo lsp`, `quillo dap`,
 `quillo version` (or `--version`, `-V`), which names the commit: from a source archive
 it reads the `COMMIT` file `git archive` writes, else says `(commit unknown)`. `quillo
 <file.qwe>` is `quillo run <file.qwe>`, options and all, whatever the case of its
