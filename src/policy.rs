@@ -50,6 +50,7 @@
 //! split = false                  # off: no `--split` or `--scale`
 //! join = false                   # off: no `--join` or `--register`
 //! check = true                   # forced: no `--no-check`
+//! secure = true                  # forced: as `--secure` on every command (FEEDBACK116)
 //! instances = 2                  # ceilings: the least of the layers' and the option's
 //! max_connections = 200
 //! connections_per_client = 32
@@ -132,6 +133,9 @@ pub struct Run {
     pub off: Vec<(&'static str, PathBuf)>,
     /// `check = true`: `--no-check` is refused.
     pub check: bool,
+    /// `secure = true`: `--secure`, which no later layer and no command line turns off
+    /// (FEEDBACK116.md, Q-1852; branch feedback116).
+    pub secure: bool,
     /// `instances`, `max_connections`, `connections_per_client`, `live_per_client`, and `drain`
     /// in ms: the least of the layers'.
     pub ceilings: Vec<(&'static str, u64)>,
@@ -237,6 +241,29 @@ impl Default for Policy {
 }
 
 static POLICY: OnceLock<Policy> = OnceLock::new();
+
+/// `--secure` on the command line (FEEDBACK116.md, Q-1852; branch feedback116).
+static SECURE_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--secure` was given: for this process, as `[run] secure = true` is for every start.
+pub fn say_secure() {
+    SECURE_SAID.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process is held to `--secure`: by its command line, or by a layer of the policy
+/// in force (`[run] secure = true`). Read by every check this process makes, so the check of
+/// `quillo run`, of `quillo mcp` and of a build are held as `quillo check --secure` is.
+pub fn secure() -> bool {
+    SECURE_SAID.load(std::sync::atomic::Ordering::Relaxed) || get().run.secure
+}
+
+/// Where it was said, for a refusal's words: the option, or the policy's file.
+pub fn secure_from() -> String {
+    match get().origin_of("run.secure") {
+        Some(f) if get().run.secure => format!("the policy {} (run.secure = true)", f.display()),
+        _ => "--secure".to_string(),
+    }
+}
 
 /// The policy this process runs under: none until `set`.
 pub fn get() -> &'static Policy {
@@ -480,7 +507,7 @@ enum V {
 #[cold]
 fn wrong_kind(name: &str, v: &V) -> String {
     let takes = match name {
-        "require_path" | "plugins.build" | "http.private" | "packages.paid" | "run.with" | "run.watch" | "run.describe" | "run.plain_http" | "run.split" | "run.join" | "run.check" => "true or false".to_string(),
+        "require_path" | "plugins.build" | "http.private" | "packages.paid" | "run.with" | "run.watch" | "run.describe" | "run.plain_http" | "run.split" | "run.join" | "run.check" | "run.secure" => "true or false".to_string(),
         "plugins.catalog" => "true, false, or the path of a catalog's index in quotes".to_string(),
         "limits.workers" | "run.instances" | "run.max_connections" | "run.connections_per_client" | "run.live_per_client" | "limits.max_tool_calls" => {
             let flag = name.split('.').nth(1).unwrap_or(name).replace('_', "-");
@@ -968,6 +995,13 @@ impl Policy {
                         self.took("run.check", file);
                     }
                 }
+                // Forced as `check` is: `false` in a later layer takes nothing back.
+                ("run", "secure", V::Bool(b)) => {
+                    if *b && !self.run.secure {
+                        self.run.secure = true;
+                        self.took("run.secure", file);
+                    }
+                }
                 ("run", k @ ("instances" | "max_connections" | "connections_per_client" | "live_per_client"), V::Int(n)) if *n > 0 => {
                     let k: &'static str = ["instances", "max_connections", "connections_per_client", "live_per_client"].into_iter().find(|s| *s == k).unwrap_or("instances");
                     self.ceiling(k, *n as u64, file);
@@ -1048,7 +1082,7 @@ impl Policy {
                 (s, k, _) => {
                     let known = [
                         "plugins.build", "plugins.allow", "plugins.catalog", "packages.paid", "packages.vendors", "effects.allow", "http.private", "http.hosts", "env.names", "env.set", "limits.workers", "limits.max_compute", "limits.max_body", "limits.max_tool_calls", "limits.max_memory",
-                        "run.trust_proxy", "run.with", "run.watch", "run.describe", "run.plain_http", "run.split", "run.join", "run.check", "run.instances", "run.max_connections", "run.connections_per_client", "run.live_per_client",
+                        "run.trust_proxy", "run.with", "run.watch", "run.describe", "run.plain_http", "run.split", "run.join", "run.check", "run.secure", "run.instances", "run.max_connections", "run.connections_per_client", "run.live_per_client",
                         "run.drain", "run.socket_mode", "run.listen", "run.base", "run.log", "fs.paths",
                     ];
                     let name = format!("{}.{}", s, k);
@@ -1296,6 +1330,9 @@ impl Policy {
         if self.run.check {
             out.push("checked".into());
         }
+        if self.run.secure {
+            out.push("secure".into());
+        }
         for (k, n) in &self.run.ceilings {
             out.push(if *k == "drain" { format!("drain {}ms", n) } else { format!("{} {}", k, n) });
         }
@@ -1393,6 +1430,9 @@ impl Policy {
         }
         if self.run.check {
             said.push(format!("run.check = true{}", from(self.origin_of("run.check"))));
+        }
+        if self.run.secure {
+            said.push(format!("run.secure = true (--secure){}", from(self.origin_of("run.secure"))));
         }
         for (k, n) in &self.run.ceilings {
             let n = if *k == "drain" { format!("{}ms", n) } else { n.to_string() };

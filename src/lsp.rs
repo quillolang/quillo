@@ -757,9 +757,9 @@ impl Server {
                     }
                     open.insert(p, t.clone());
                 }
-                check::check_file_opts(&as_opened(&main, &path), open, self.opts)
+                check::check_file_opts(&as_opened(&main, &path), open, secure_of(&main, self.opts))
             }
-            None => check::check_source_opts(&text, &file, &base, self.opts),
+            None => check::check_source_opts(&text, &file, &base, secure_of(&path, self.opts)),
         };
         // Which open document a file is, by its real path.
         let real = |f: &str| Path::new(f).canonicalize().ok();
@@ -1152,7 +1152,7 @@ impl Server {
             let alone;
             if symbols.is_empty() {
                 let name = full.display().to_string();
-                alone = check::check_source_opts(&self.text_of(&name), &name, full.parent().unwrap_or(Path::new(".")), self.opts);
+                alone = check::check_source_opts(&self.text_of(&name), &name, full.parent().unwrap_or(Path::new(".")), secure_of(&full, self.opts));
                 symbols = alone.symbols.iter().filter(of).collect();
             }
             return symbols
@@ -1459,7 +1459,7 @@ impl Server {
             return None;
         }
         let open: HashMap<PathBuf, String> = self.docs.iter().map(|(u, d)| (uri_to_path(u), d.text.clone())).collect();
-        Some(f(&check::check_file_opts(&main, open, self.opts)))
+        Some(f(&check::check_file_opts(&main, open, secure_of(&main, self.opts))))
     }
 
     /// Every `.class` in the rules for it: file, line (from 0) and the
@@ -2160,4 +2160,13 @@ fn keyword_doc(w: &str) -> Option<String> {
         _ => return None,
     };
     Some(text.to_string())
+}
+
+/// `opts` for the program whose main file is `main`: with `secure` where a policy that applies
+/// to it says `[run] secure = true`, so the editor shows as errors what `quillo check` and the
+/// start refuse (FEEDBACK116.md, Q-1852; branch feedback116). A policy that does not read says
+/// nothing here: `quillo check` says why.
+fn secure_of(main: &Path, mut opts: check::Options) -> check::Options {
+    opts.secure |= crate::policy::load(main, &[]).is_ok_and(|p| p.run.secure);
+    opts
 }

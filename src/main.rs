@@ -149,6 +149,9 @@ options for `run`:
   --reload       reload when the program's files change (in production: no
                  errors shown on pages, no page refreshes)
   --no-check     skip the static checks before running
+  --secure       hold the program to its security checks: each warning of a
+                 security risk stops the start, as an error (also `[run]
+                 secure = true` in quillo.policy; `fcgi`, `mcp`, `build` too)
   --split        run each `service` the program declares as a process of
                  its own, on a port of its own (one process: the default)
   --service-url NAME=URL
@@ -323,7 +326,7 @@ const VALUE_OPTIONS: &[&str] = &[
 /// Options of `run`, `app` and `check` that take no value.
 const FLAG_OPTIONS: &[&str] = &[
     "--watch", "--watch=reload", "--reload", "--no-check", "--split", "--as-service", "--no-wt", "--no-prefetch", "--no-view-cache",
-    "--no-jobs", "--plain-http", "--https", "--http3", "--no-http3", "--metrics", "--query-stats", "--strict-null", "--describe", "--no-join", "--checked", "--no-build", "--client-cert-subject", "--binary",
+    "--no-jobs", "--plain-http", "--https", "--http3", "--no-http3", "--metrics", "--query-stats", "--strict-null", "--describe", "--no-join", "--checked", "--no-build", "--client-cert-subject", "--binary", "--secure",
 ];
 
 /// What an unknown option was probably meant to be: the nearest known one
@@ -807,6 +810,11 @@ fn build_cmd(args: &[String]) -> i32 {
                     i += 2;
                 }
                 _ if FLAG_OPTIONS.contains(&a) && !matches!(a, "--strict-null" | "--checked" | "--watch" | "--watch=reload" | "--reload") => {
+                    // The build's own check is held to it, and the program built starts with it
+                    // (FEEDBACK116.md, Q-1852; branch feedback116).
+                    if a == "--secure" {
+                        quillo::policy::say_secure();
+                    }
                     extra_run_opts.push(a.to_string());
                     i += 1;
                 }
@@ -819,6 +827,11 @@ fn build_cmd(args: &[String]) -> i32 {
                     return 2;
                 }
             }
+        }
+        // A plain build runs no check and starts nothing: nothing there for it to hold.
+        if !binary && extra_run_opts.iter().any(|o| o == "--secure") {
+            eprintln!("quillo: `--secure` goes with `--binary`: the build's check is then held to it, and the program built starts with it (to check alone: quillo check {} --secure)", f);
+            return 2;
         }
         if !binary && !extra_run_opts.is_empty() {
             let opt = &extra_run_opts[0];
@@ -1200,7 +1213,7 @@ fn policy_command(args: &[String]) -> i32 {
 }
 
 /// The options of `run` that `quillo mcp` takes: those about the program, not about serving it.
-const MCP_OPTIONS: &[&str] = &["--env-file", "--policy", "--allow-path", "--no-build", "--drain"];
+const MCP_OPTIONS: &[&str] = &["--env-file", "--policy", "--allow-path", "--no-build", "--drain", "--secure"];
 
 /// `quillo mcp main.qwe`: the program's tools (`fn mcp`, `server fn mcp`) for an AI client on this
 /// machine, which starts it, over stdio (FEEDBACK56.md, C.1; branch feedback56). Checked first and
@@ -1212,6 +1225,11 @@ const MCP_OPTIONS: &[&str] = &["--env-file", "--policy", "--allow-path", "--no-b
 /// needed a `quillo run` beside it (FEEDBACK85.md, Q-1347; branch feedback82-85).
 fn mcp(file: &str, flags: &[String]) -> i32 {
     let serve = flags.iter().any(|f| f == "--serve");
+    // Its check and its start are held as `quillo run --secure`'s (FEEDBACK116.md, Q-1852;
+    // branch feedback116).
+    if flags.iter().any(|f| f == "--secure") {
+        quillo::policy::say_secure();
+    }
     let flags: Vec<String> = flags.iter().filter(|f| *f != "--serve").cloned().collect();
     let flags = &flags[..];
     let mut i = 0;
@@ -1567,6 +1585,13 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             }
             // Every change reloads the open pages, as before a page kept what it could
             // (FEEDBACK54.md, Q-685; branch hmr).
+            // Each security warning of its check is an error, and a weak start is refused
+            // (FEEDBACK116.md, Q-1852; branch feedback116).
+            ("--secure", _) => {
+                quillo::policy::say_secure();
+                i += 1;
+                continue;
+            }
             ("--watch=reload", _) => {
                 o.watch = true;
                 quillo::server::PLAIN_RELOAD.store(true, std::sync::atomic::Ordering::Relaxed);

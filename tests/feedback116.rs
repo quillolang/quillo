@@ -525,3 +525,88 @@ fn q1851_each_form_is_named_and_one_in_a_component() {
     assert_eq!(m.len(), 2, "{:?}", m);
     assert!(m.iter().any(|x| x.starts_with("main.qwe:3: ")) && m.iter().any(|x| x.starts_with("main.qwe:7: ")), "{:?}", m);
 }
+
+// ---- Q-1852, slice 4: `[run] secure = true` in a policy, and `--secure` on each command --------
+
+/// `quillo <args>` in a folder of `files`, with no host policy read: its status and what it wrote.
+fn cli(name: &str, files: &[(&str, &str)], args: &[&str]) -> (Option<i32>, String) {
+    let files: Vec<(&str, String)> = files.iter().map(|(p, t)| (*p, t.to_string())).collect();
+    let d = folder(name, &files);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(args).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(std::process::Stdio::null()).output().unwrap();
+    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+const SQL_ERROR: &str = "main.qwe:1: error: `db.query` with SQL built from values";
+const SQL_WARNING: &str = "main.qwe:1: warning: `db.query` with SQL built from values";
+
+#[test]
+fn q1852_a_policy_that_says_secure_holds_quillo_check_to_it() {
+    let src = SECURITY[0].1;
+    // In the program's own quillo.policy: an error, with no option given.
+    let (code, said) = cli("pol-own", &[("main.qwe", src), ("quillo.policy", "[run]\nsecure = true\n")], &["check", "main.qwe"]);
+    assert_eq!(code, Some(1), "{}", said);
+    assert!(said.contains(SQL_ERROR) && said.contains("(--secure)\n"), "{}", said);
+    // `false` is what no policy says: a warning.
+    let (code, said) = cli("pol-false", &[("main.qwe", src), ("quillo.policy", "[run]\nsecure = false\n")], &["check", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(said.contains(SQL_WARNING), "{}", said);
+    // Forced: a layer before the program's says it, and the program's `false` takes nothing
+    // back; nor does the order of the two.
+    for (name, own, layer) in [("pol-layer", "[run]\nsecure = false\n", "[run]\nsecure = true\n"), ("pol-layer-2", "[run]\nsecure = true\n", "[run]\nsecure = false\n")] {
+        let (code, said) = cli(name, &[("main.qwe", src), ("quillo.policy", own), ("host.toml", layer)], &["check", "--policy", "host.toml", "main.qwe"]);
+        assert_eq!(code, Some(1), "{}: {}", name, said);
+        assert!(said.contains(SQL_ERROR), "{}: {}", name, said);
+    }
+    // What is not true or false is refused, with its line.
+    for wrong in ["\"yes\"", "1", "[\"true\"]"] {
+        let (code, said) = cli("pol-wrong", &[("main.qwe", src), ("quillo.policy", &format!("[run]\nsecure = {wrong}\n"))], &["check", "main.qwe"]);
+        assert_eq!(code, Some(2), "{}: {}", wrong, said);
+        assert!(said.contains("quillo.policy:2: `run.secure` is true or false, not"), "{}: {}", wrong, said);
+    }
+    // A program with no security warning passes under it.
+    let (code, said) = cli("pol-clean", &[("main.qwe", "route GET / = \"hello\"\n"), ("quillo.policy", "[run]\nsecure = true\n")], &["check", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", said);
+}
+
+#[test]
+fn q1852_quillo_policy_says_secure_and_the_file_that_said_it() {
+    let (code, said) = cli("pol-said", &[("main.qwe", "route GET / = \"hello\"\n"), ("quillo.policy", "[run]\nsecure = true\n")], &["policy", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(said.contains("  run.secure = true (--secure) (quillo.policy)"), "{}", said);
+    // The first layer that said it is named, not the program's after it.
+    let (_, said) = cli("pol-said-2", &[("main.qwe", "route GET / = \"hello\"\n"), ("quillo.policy", "[run]\nsecure = true\n"), ("host.toml", "[run]\nsecure = true\n")], &["policy", "--policy", "host.toml", "main.qwe"]);
+    assert!(said.contains("  run.secure = true (--secure) (host.toml)"), "{}", said);
+    // Not said: not shown.
+    let (_, said) = cli("pol-said-3", &[("main.qwe", "route GET / = \"hello\"\n"), ("quillo.policy", "[run]\nsecure = false\ncheck = true\n")], &["policy", "main.qwe"]);
+    assert!(said.contains("run.check = true") && !said.contains("run.secure"), "{}", said);
+}
+
+#[test]
+fn q1852_run_fcgi_mcp_and_a_binary_build_stop_on_a_security_warning_under_secure() {
+    let src = SECURITY[0].1;
+    for (name, args) in [
+        ("cmd-run", &["run", "main.qwe", "--secure", "--port", "18746"][..]),
+        ("cmd-run-first", &["run", "--secure", "main.qwe", "--port", "18746"]),
+        ("cmd-fcgi", &["fcgi", "main.qwe", "--secure"]),
+        ("cmd-mcp", &["mcp", "main.qwe", "--secure"]),
+        ("cmd-build", &["build", "main.qwe", "--binary", "--secure", "-o", "out"]),
+    ] {
+        let (code, said) = cli(name, &[("main.qwe", src)], args);
+        assert_eq!(code, Some(1), "{:?}: {}", args, said);
+        assert!(said.contains(SQL_ERROR) && said.contains("(--secure)"), "{:?}: {}", args, said);
+    }
+    // And by the policy alone, with no option.
+    for (name, args) in [("pol-run", &["run", "main.qwe", "--port", "18746"][..]), ("pol-fcgi", &["fcgi", "main.qwe"]), ("pol-mcp", &["mcp", "main.qwe"]), ("pol-build", &["build", "main.qwe", "--binary", "-o", "out"])] {
+        let (code, said) = cli(name, &[("main.qwe", src), ("quillo.policy", "[run]\nsecure = true\n")], args);
+        assert_eq!(code, Some(1), "{:?}: {}", args, said);
+        assert!(said.contains(SQL_ERROR), "{:?}: {}", args, said);
+    }
+    // A program that serves nothing and has no such warning runs to its end under it.
+    let (code, said) = cli("cmd-run-clean", &[("main.qwe", "print(\"done\")\n")], &["run", "main.qwe", "--secure"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(said.contains("done"), "{}", said);
+    // A plain build checks nothing and starts nothing: the option is refused there, with why.
+    let (code, said) = cli("cmd-build-plain", &[("main.qwe", src)], &["build", "main.qwe", "--secure"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("`--secure` goes with `--binary`") && said.contains("quillo check main.qwe --secure"), "{}", said);
+}

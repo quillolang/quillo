@@ -1079,3 +1079,38 @@ fn a_new_import_line_offers_the_names_of_a_file_not_yet_taken() {
     assert_eq!(typed(&mut c, &mut notes, "import lib/user.qwe use "), ["*", "unsaved"]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Under a policy that says `[run] secure = true`, the editor shows a security warning as the
+/// error `quillo check` and the start make of it (FEEDBACK116.md, Q-1852; branch feedback116).
+#[test]
+fn a_security_warning_is_an_error_under_a_policy_that_says_secure() {
+    let src = "route GET /find ? { q: str } = db.query(\"select body from notes where body like '%\" + q + \"%'\")\n";
+    for (name, policy, severity, marked) in [("secure", Some("[run]\nsecure = true\n"), 1, true), ("plain", None, 2, false), ("false", Some("[run]\nsecure = false\n"), 2, false), ("unread", Some("[run\n"), 2, false)] {
+        let dir = std::env::temp_dir().join(format!("quillo-lsp-f116-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let main = dir.join("main.qwe");
+        std::fs::write(&main, src).unwrap();
+        if let Some(p) = policy {
+            std::fs::write(dir.join("quillo.policy"), p).unwrap();
+        }
+        let uri = format!("file://{}", main.display());
+        let mut c = Client::start();
+        let mut notes = Vec::new();
+        c.request("initialize", json!({ "capabilities": {} }), &mut notes);
+        c.notify("initialized", json!({}));
+        c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri, "languageId": "quillo", "version": 1, "text": src } }));
+        let d = loop {
+            let m = c.recv();
+            if m["method"] == "textDocument/publishDiagnostics" && m["params"]["uri"] == json!(uri) {
+                break m["params"]["diagnostics"].clone();
+            }
+        };
+        let sql: Vec<&Value> = d.as_array().unwrap().iter().filter(|x| x["message"].as_str().unwrap().contains("SQL built from values")).collect();
+        assert_eq!(sql.len(), 1, "{}: {}", name, d);
+        assert_eq!(sql[0]["severity"], json!(severity), "{}: {}", name, d);
+        assert_eq!(sql[0]["message"].as_str().unwrap().ends_with("(--secure)"), marked, "{}: {}", name, d);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -3789,7 +3789,9 @@ fn check_source_in(src: &str, file: &str, base_dir: &Path, overrides: HashMap<Pa
     let mut c = Checker::new(file);
     c.main_key = std::fs::canonicalize(file).ok();
     c.strict_null = opts.strict_null;
-    c.secure = opts.secure;
+    // Or the process is held to it: `--secure` on `run`, `mcp` and `build`, or the policy's
+    // `[run] secure = true` (FEEDBACK116.md, Q-1852; branch feedback116).
+    c.secure = opts.secure || crate::policy::secure();
     c.confined = opts.confined;
     c.held = HELD.with(|h| h.get());
     c.references = opts.references;
