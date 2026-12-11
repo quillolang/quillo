@@ -1,0 +1,15 @@
+// Q-1734 `print` writes a visitor's text raw: a newline forges an access-log line (text and JSON), and an ESC sequence reaches the terminal
+// mode: script
+// script: steps.sh
+// open-when: forged text line: present
+// open-when: forged JSON line: present
+// open-when: raw ESC: present
+// fixed-when: forged text line: none
+// fixed-when: forged JSON line: none
+// fixed-when: raw ESC: none
+// From FEEDBACK110.md §Q-1734 (found on b56eba9 = 0.8.24). Quillo's own log lines escape what they show;
+// `print` (stdout) does not, and under systemd or Docker stdout and the log (stderr) land in one journal.
+// steps.sh runs this file with the text log and with --log json, stdout and stderr together as a journal
+// has them, and asks /log with a newline and a forged line, and with an ESC sequence.
+
+route GET /log ? { v: str } { print(v); "ok" }

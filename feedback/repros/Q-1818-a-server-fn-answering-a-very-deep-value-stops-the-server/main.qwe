@@ -1,0 +1,19 @@
+// Q-1818 A `server fn` that answers a value nested very deep stops the server
+// mode: script
+// script: steps.sh
+// open-when: second call: 000
+// fixed-when: second call: 200
+// From FEEDBACK114.md §Q-1818 (found on 0.8.27, bc9f6ab, while testing Q-1810). The answer is
+// written through a tree that is walked with no look at the stack, unless --max-memory is set.
+
+fn grown(n: int) {
+    let t = { v: 0, kids: [] }
+    for i in range(n) {
+        t = { v: i + 1, kids: [t] }
+    }
+    return t
+}
+
+server fn nested(n: int) = grown(n)
+
+route GET / = "ok"

@@ -1,0 +1,62 @@
+// Q-1830 A read, check and write in db.transaction sells one ticket twice on PostgreSQL, and once on SQLite
+// mode: script
+// script: steps.sh
+// open-when: postgres naive: sold 2 of 1
+// fixed-when: postgres naive: sold 1 of 1
+// From FEEDBACK115.md §Q-1830 (found on 0.8.27, ffe484d).
+//
+// One ticket, two buyers at the same moment. The sleep stands for the time a real handler
+// spends between its read and its write (other queries, a slow disk); under load the race
+// needs no sleep (FEEDBACK115.md: 506 sold of 500). steps.sh needs PostgreSQL's programs in
+// QUILLO_TEST_PG_BIN (or on the PATH) and MariaDB's in QUILLO_TEST_MYSQL_BIN (or
+// /opt/homebrew/bin); a database it does not find is said as skipped. MariaDB 11.6 and later refuse the second
+// write (innodb_snapshot_isolation); with that off, as before 11.6 and on MySQL, it sells twice.
+
+db.open(env("Q1830_DB", ":memory:"))
+db.exec("create table if not exists events (id integer primary key, total integer not null, sold integer not null)")
+db.exec("create table if not exists orders (event_id integer not null, buyer integer not null)")
+if db.one("select count(*) as n from events").n == 0 {
+    db.exec("insert into events (id, total, sold) values (1, 1, 0)")
+}
+
+fn buy(buyer: int, read: str) -> str with db, time {
+    let e = db.one(read)
+    sleep(200)
+    if e.sold >= e.total { return err("sold out") }
+    db.exec("insert into orders (event_id, buyer) values (1, ?)", buyer)?
+    db.exec("update events set sold = sold + 1 where id = 1")?
+    return "ok"
+}
+
+fn answer(r) {
+    if is_err(r) { reply 409 { error: "sold out" } }
+    reply 201 { ok: true }
+}
+
+// As it is first written: the read, the check and the write in one transaction.
+route POST /naive ? { buyer: int } =
+    answer(db.transaction(() => buy(buyer, "select total, sold from events where id = 1")))
+
+// The guide's three ways (Isolation and retries).
+route POST /serializable ? { buyer: int } =
+    answer(db.transaction({ isolation: "serializable", retries: 5 }, () => buy(buyer, "select total, sold from events where id = 1")))
+
+route POST /locked ? { buyer: int } =
+    answer(db.transaction(() => buy(buyer, "select total, sold from events where id = 1 for update")))
+
+route POST /guarded ? { buyer: int } =
+    answer(db.transaction(() => {
+        let u = db.exec("update events set sold = sold + 1 where id = 1 and sold < total")?
+        sleep(200)
+        if u.changes == 0 { return err("sold out") }
+        db.exec("insert into orders (event_id, buyer) values (1, ?)", buyer)?
+        return "ok"
+    }))
+
+route GET /sold = reply 200 str(db.one("select count(*) as n from orders").n)
+
+route POST /reset {
+    db.exec("delete from orders")
+    db.exec("update events set sold = 0 where id = 1")
+    reply 200 "reset"
+}

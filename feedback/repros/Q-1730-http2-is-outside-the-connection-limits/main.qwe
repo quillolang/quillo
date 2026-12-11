@@ -1,0 +1,15 @@
+// Q-1730 HTTP/2 connections (h2c on every plain port, h2 over TLS) are outside --max-connections and --connections-per-client, and one carries 256 bodies at once
+// mode: script
+// script: steps.sh
+// open-when: /h2c: (1\d|20) of 20/
+// open-when: /TLS h2: (1\d|20) of 20/
+// fixed-when: /h2c: [0-4] of 20/
+// fixed-when: /TLS h2: [0-4] of 20/
+// From FEEDBACK110.md §Q-1730 (found on b56eba9 = 0.8.24). steps.sh serves this file with --max-connections 4:
+// 20 HTTP/1.1 connections against 20 h2c ones, then over --https 20 http/1.1 against 20 h2 (ALPN), then
+// 60 bodies of 8 MiB on ONE h2c connection, with the server's peak memory under --max-memory 64MB.
+// Loopback is exempt from --connections-per-client, so the test uses --max-connections; the per-client
+// side is the same missing `place_for` (src/httpd.rs:2040-2062, src/h2srv.rs:634).
+
+route GET / { "hello" }
+route POST /up { "never reached: the bodies are not finished" }

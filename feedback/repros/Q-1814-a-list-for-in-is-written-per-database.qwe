@@ -1,0 +1,13 @@
+// Q-1814 A list of values for `in (...)` has no form that every database takes
+// mode: run
+// open-when: []
+// fixed-when: [1, 3]
+// From FEEDBACK114.md §Q-1814 (found on 0.8.27, 7560229).
+
+db.open(":memory:")
+db.exec("create table books (id integer primary key, title text not null)")
+db.exec_many("insert into books (title) values (?)", [["a"], ["b"], ["c"]])
+
+let ids = [1, 3, 9]
+let found = db.query("select id from books where id in (?) order by id", ids)
+print(is_err(found) ? found.error : (found | map((b) => b.id)))

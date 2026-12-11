@@ -1,0 +1,12 @@
+// Q-1735 `set_cookie` takes Quillo's own cookie names: a name from the request replaces the session cookie
+// mode: script
+// script: steps.sh
+// open-when: /set-cookie: __Host-quillo_session=1;/
+// fixed-when: refused: 1
+// From FEEDBACK110.md §Q-1735 (found on b56eba9 = 0.8.24). steps.sh signs in (POST /in), then follows a
+// crafted link (GET /c2?n=__Host-quillo_session) with the session cookie, and shows the cookie the answer
+// sets, and whether the session is still there.
+
+route POST /in { set_session({ user: "bob" }); "signed in" }
+route GET /who { `user: ${session().user ?? "none"}` }
+route GET /c2 ? { n: str } { set_cookie(n, "1"); "ok" }

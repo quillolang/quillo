@@ -1,0 +1,22 @@
+// Q-1811 A server fn whose parameter names the table reads every table; quillo check says nothing of it
+// mode: check
+// fixed-when: /warning: .*`table`/
+// From FEEDBACK114.md §Q-1811 (found on 0.8.27, 7560229). Open until `quillo check`
+// says that the caller chooses the table. Run it and POST ["users", {}] to
+// /_quillo/rpc/rows_of to read the hashes.
+
+db.open(":memory:")
+db.exec("create table notes (id integer primary key, owner int not null, text text not null)")
+db.exec("create table users (id integer primary key, name text not null, password_hash text not null)")
+
+server fn rows_of(table: str, filter: map) -> list with db {
+    let w = keys(filter) | map((c) => `${sql_name(c)} = ${sql_param(c)}`) | join(" and ")
+    db.query(`select * from ${sql_name(table)} where 1 = 1` + (w == "" ? "" : " and " + w), filter)
+}
+
+component Notes() {
+    state notes = live(rows_of, "notes", {})
+    <ul>{for n in notes => <li key={n.id}>{n.text}</li>}</ul>
+}
+
+route GET / = <html><body><Notes/></body></html>

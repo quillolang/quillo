@@ -1,0 +1,21 @@
+// Q-1810 A server fn declared `-> Public` sends every column of the row it returns
+// mode: serve
+// get: /
+// open-when: argon2-SECRET
+// fixed-when: Ada
+// From FEEDBACK114.md §Q-1810 (found on 0.8.27, 7560229).
+
+db.open(":memory:")
+db.exec("create table users (id integer primary key, name text not null, email text not null, password_hash text not null)")
+db.exec("insert into users (name, email, password_hash) values ('Ada', 'ada@example.com', 'argon2-SECRET')")
+
+type Public = { id: int, name: str }
+
+server fn me() -> Public = db.one("select * from users where id = 1")
+
+component Card() {
+    state u = me()
+    <p>{u.name}</p>
+}
+
+route GET / = <html><body><Card/></body></html>

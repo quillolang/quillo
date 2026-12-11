@@ -1,0 +1,26 @@
+// Q-1831 quillo check says nothing of a transaction that reads a row, checks it and writes it with no lock and no isolation
+// mode: check
+// open-when: /components\)\s*$/
+// fixed-when: /warning[^\n]*(isolation|for update)/
+// From FEEDBACK115.md §Q-1831 (found on 0.8.27, ffe484d).
+//
+// On PostgreSQL this sells more tickets than there are (Q-1830). The guide names three
+// ways to write it; check knows the SQL's text and that it is inside db.transaction.
+
+// No `db.open`: the database is $QUILLO_DB, which a deploy may point at PostgreSQL. With
+// `db.open(":memory:")` written here the program is SQLite's alone, where this code is right,
+// and the fixed check stays quiet (the user's decision of 2026-12-10).
+db.exec("create table events (id integer primary key, total integer not null, sold integer not null)")
+db.exec("create table orders (event_id integer not null, buyer integer not null)")
+
+route POST /buy ? { buyer: int } {
+    let r = db.transaction(() => {
+        let e = db.one("select total, sold from events where id = 1")
+        if e.sold >= e.total { return err("sold out") }
+        db.exec("insert into orders (event_id, buyer) values (1, ?)", buyer)?
+        db.exec("update events set sold = sold + 1 where id = 1")?
+        return "ok"
+    })
+    if is_err(r) { reply 409 { error: "sold out" } }
+    reply 201 { ok: true }
+}

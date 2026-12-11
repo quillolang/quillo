@@ -1,0 +1,12 @@
+// Q-1733 No process-wide bound on request bodies held: 100 HTTP/1.1 uploads of 8 MiB take the server near 1 GB under --max-memory 64MB
+// mode: script
+// script: steps.sh
+// open-when: /peak while 100 uploads wait: (3[2-9]\d|[4-9]\d\d|\d{4,}) MB/
+// fixed-when: /peak while 100 uploads wait: (\d{1,2}|[12]\d\d|3[01]\d) MB/
+// From FEEDBACK110.md §Q-1733 (found on b56eba9 = 0.8.24). --max-memory is per value, as documented; what
+// bounds bodies across requests is connections × --max-body (512 × 10 MB per address by default). steps.sh
+// sends 100 bodies of 8 MiB at once (100 connections, under the per-client 512) to a route that waits.
+// Fixed under --max-bodies 128MB (steps.sh): the budget, up to half again (a body copied out of its
+// connection's input below half the budget), and 100 heads: under 320 MB (1.5 GB before).
+
+route POST /slowpost { sleep(8000); "ok" }

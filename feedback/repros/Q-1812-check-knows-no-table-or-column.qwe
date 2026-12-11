@@ -1,0 +1,13 @@
+// Q-1812 quillo check knows no table or column: a misspelt column is a 500 at the request
+// mode: check
+// fixed-when: nmae
+// From FEEDBACK114.md §Q-1812 (found on 0.8.27, 7560229).
+
+db.open(":memory:")
+db.exec("create table users (id integer primary key, name text not null)")
+
+type Public = { id: int, name: str }
+
+server fn one_user() -> Public = db.one("select id, nmae from users where id = 1")
+
+route GET / = one_user()

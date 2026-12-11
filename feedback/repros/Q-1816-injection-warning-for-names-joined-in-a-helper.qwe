@@ -1,0 +1,17 @@
+// Q-1816 quillo check warns of SQL injection when the `map` of `sql_name` and `sql_param` is in a helper
+// mode: check
+// open-when: SQL injection
+// fixed-when: ok (0 routes, 3 functions, 0 components)
+// From FEEDBACK114.md §Q-1816 (found on 0.8.27, 7560229). `inline` is the same SQL and is not warned of.
+
+db.open(":memory:")
+
+fn where_sql(cols: list) -> str = cols | map((c) => `${sql_name(c)} = ${sql_param(c)}`) | join(" and ")
+
+fn helper(filter: map) -> list with db =
+    db.query("select * from notes where " + where_sql(keys(filter)), filter)
+
+fn inline(filter: map) -> list with db {
+    let w = keys(filter) | map((c) => `${sql_name(c)} = ${sql_param(c)}`) | join(" and ")
+    db.query(`select * from notes where ${w}`, filter)
+}

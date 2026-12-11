@@ -1,0 +1,12 @@
+// Q-1732 HTTP/3 connections are outside --max-connections and --connections-per-client, and one carries 1,024 bodies at once
+// mode: script
+// script: steps.sh
+// open-when: /h3 connections served: (1\d|20) of 20/
+// fixed-when: /h3 connections served: [0-4] of 20/
+// From FEEDBACK110.md §Q-1732 (found on b56eba9 = 0.8.24). Needs the HTTP/3 client built once: `sh build.sh` here
+// (offline, from the quinn/h3 crates Quillo pins; about 30 s). steps.sh serves this file with --https and
+// --max-connections 4, opens 20 HTTP/3 connections, then sends 60 bodies of 8 MiB on ONE connection and
+// prints the server's peak memory under --max-memory 64MB.
+
+route GET / { "hello" }
+route POST /up { "never reached: the bodies are not finished" }

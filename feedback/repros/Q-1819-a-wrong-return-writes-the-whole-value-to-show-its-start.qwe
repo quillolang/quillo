@@ -1,0 +1,13 @@
+// Q-1819 A wrong return's message writes the whole value to show its first 40 characters
+// mode: script
+// script: Q-1819-steps.sh
+// open-when: /costs [1-9][0-9]{2,} MB more/
+// fixed-when: /costs -?[0-9]{1,2} MB more/
+// From FEEDBACK114.md §Q-1819 (found on 0.8.27, bc9f6ab, while testing Q-1810). `given` is
+// declared `-> Node` and returns a list of 3,000,000 texts: the error shows 40 characters of it.
+
+type Node = { v: int, kids: list<Node> }
+fn rows(n: int) = range(n) | map((i) => `item ${i} of a long list`)
+fn given(x) -> Node = x
+fn made(n: int) = len(rows(n))
+fn wrong(n: int) = given(rows(n))

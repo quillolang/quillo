@@ -1,0 +1,10 @@
+// Q-1731 TLS handshakes in progress are not counted against --max-connections: silent TCP connections each hold a descriptor for 10 s
+// mode: script
+// script: steps.sh
+// open-when: /silent connections held by the server: (\d{4}) of 2000/
+// fixed-when: /silent connections held by the server: [0-9] of 2000/
+// From FEEDBACK110.md §Q-1731 (found on b56eba9 = 0.8.24). steps.sh serves this file with --https and
+// --max-connections 4, opens 2,000 TCP connections that never send a ClientHello, and counts the server's
+// TCP descriptors while they wait (src/h2srv.rs:656-687 accepts each and waits up to 10 s for its handshake).
+
+route GET / { "hello" }

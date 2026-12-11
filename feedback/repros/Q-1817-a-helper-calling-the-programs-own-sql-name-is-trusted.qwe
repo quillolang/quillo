@@ -1,0 +1,15 @@
+// Q-1817 SQL built from a value through a helper that calls the program's own `sql_name` is not warned of
+// mode: check
+// fixed-when: /:14: warning: `db.query` with SQL built from values/
+// fixed-when: /:15: warning: `db.query` with SQL built from values/
+// From FEEDBACK114.md §Q-1817 (found on 0.8.27, 7560229). Each query takes a visitor's text
+// into its SQL as it is: the helpers call a `sql_name` that is a parameter, or a `let`.
+
+db.open(":memory:")
+fn by_param(id, sql_name) = sql_name(id)
+fn by_let(id) {
+    let sql_name = (x) => x
+    sql_name(id)
+}
+server fn a(t: str) -> list with db = db.query("select * from " + by_param(t, (v) => v))
+server fn b(t: str) -> list with db = db.query("select * from " + by_let(t))
