@@ -19,6 +19,13 @@
 // A sum can carry a reminder (the bell on its row): a date and time, a year ahead at most.
 // The phone app notifies at that time; in the dashboard the sum reads "due" from then on,
 // and the Dashboard button shows how many are, until the reminder is removed or set again.
+// A reminder may repeat every day, week, month or year, with an end date or none: Done on
+// a due one moves it to its next time. The phone is given a cycle's next ten notifications,
+// and the ones after those each time the app is opened; when a reminder is changed or
+// removed, or its sum deleted, the ones it was given are taken back (quilloNative.cancel).
+// Save, with no sum opened, keeps the number on the screen as it is, with no sum worked:
+// type 250, Save, and name it in the dashboard. With a sum opened, a number typed is
+// saved over it (or added to its list) the same way.
 // A tap on the number shows Copy and Paste (in a browser, ⌘C/Ctrl+C and ⌘V/Ctrl+V too).
 //
 //   mobile/ios/build.sh mobile/examples/calculator --run      in the iOS simulator
@@ -247,6 +254,10 @@ component Calculator(native: bool = false) {
                font: inherit; font-size: 14px; padding: 5px 12px 5px 8px; touch-action: manipulation; -webkit-tap-highlight-color: transparent }
         .whenin { flex: 1; min-width: 190px; border: 0; border-radius: 10px; background: #2c2c2e; color: #fff; color-scheme: dark; outline: none;
                   font: inherit; font-size: 16px; padding: 8px 10px; -webkit-user-select: text; user-select: text }
+        .whenin.every { flex: none; min-width: 0; -webkit-appearance: none; appearance: none }
+        .until { display: inline-flex; align-items: center; gap: 6px; flex: 1; color: #8e8e93; font-size: 15px }
+        .until .whenin { min-width: 130px }
+        .set { text-align: left }
         .remind .said { flex-basis: 100%; padding: 2px 4px; font-size: 14px }
         .count { display: inline-block; min-width: 18px; margin-left: 6px; border-radius: 9px; background: #ff9f0a; color: #000;
                  font-size: 13px; font-weight: 600; line-height: 18px; text-align: center; padding: 0 5px; box-sizing: border-box }
@@ -266,6 +277,7 @@ component Calculator(native: bool = false) {
     state current = null        // the id of the sum opened from the history
     state draft = null          // the last sum finished while one is open: what Save writes
     state saved = false
+    state typed = false         // a key or a paste since the screen's number was last saved or recalled
     state asking = false        // Clear was pressed, and waits for a yes
     state menu = false          // Copy and Paste are showing
     state said = ""             // what the last copy or paste came to
@@ -279,7 +291,13 @@ component Calculator(native: bool = false) {
     state reminding = null      // the id of the sum whose reminder is being set
     state remind_text = ""      // the date and time typed for it, as the field writes it
     state remind_said = ""      // why the last reminder was not set, or not notified
+    state remind_every = ""     // its cycle: "", "day", "week", "month" or "year"
+    state remind_until = ""     // the cycle's end date, as the field writes it, or ""
+    state zone = "UTC"          // the phone's own time zone, read when the page starts
     let keep = (h) => {
+        // the notifications of a reminder that changed or went are taken back from the phone
+        let gone = calc_notes_gone(history, h)
+        if native && len(gone) > 0 { js("quilloNative.cancel", gone) }
         history = h
         js("localStorage.setItem", "calculator.history", json.stringify(h))
         if current != null && calc_history_find(h, current) == null {       // the opened sum was cleared
@@ -290,6 +308,7 @@ component Calculator(native: bool = false) {
     let press = (k) => {
         c = calc_press(c, k)
         saved = false
+        typed = true
         menu = false
         closing = false
         said = ""
@@ -302,28 +321,34 @@ component Calculator(native: bool = false) {
         if native { js("quilloNative.haptic", "light") }      // a tap felt, in the phone app
     }
     let opened = current == null ? null : calc_history_find(history, current)
+    // What Save would write: the answer that waits, or the number typed with no sum worked.
+    let plain = typed ? calc_plain(c) : null
+    let ready = current != null ? (draft ?? plain) : c.done == null ? plain : null       // a finished sum is in the dashboard already
     let save = () => {
-        if current != null && draft != null {
-            // a list takes the answer as one more item; a plain sum takes its place
-            if opened.items != null {
-                keep(calc_history_item_add(history, current, "", draft.value, now()))
+        if ready != null {
+            if current == null {
+                keep(calc_history_add(history, ready, now()))
+            } else if opened.items != null {
+                // a list takes the answer as one more item; a plain sum takes its place
+                keep(calc_history_item_add(history, current, "", ready.value, now()))
             } else {
-                keep(calc_history_update(history, current, draft, now()))
+                keep(calc_history_update(history, current, ready, now()))
             }
             draft = null
             saved = true
+            typed = false
             if native { js("quilloNative.haptic", "success") }
         }
     }
     // Closing the opened sum: an answer not saved over it is kept as a new sum.
-    let close = () => {
-        let left = draft
+    let close_with = (left) => {
         current = null
         draft = null
         saved = false
         closing = false
         if left != null { keep(calc_history_add(history, left, now())) }
     }
+    let close = () => close_with(draft)
     let copy = () => {
         menu = false
         let text = calc_copy(c)
@@ -346,6 +371,8 @@ component Calculator(native: bool = false) {
             } else {
                 c = next
                 said = "Pasted"
+                typed = true
+                saved = false
             }
         }
     }
@@ -354,24 +381,54 @@ component Calculator(native: bool = false) {
     // A time as a date-and-time field writes it, on the phone's own clock: "2026-12-11T09:30".
     let local = (at) => slice(js_new("Date", at - js_new("Date", at).getTimezoneOffset() * 60000).toISOString(), 0, 16)
     let due = calc_due(history, now())
+    let day = (at) => js_new("Date", at).toLocaleDateString([], { dateStyle: "medium" })
+    // What a reminder's pill says after its time: "every week until 31 Mar 2027".
+    let cycle = (h) => h.repeat == null ? "" : ` · every ${h.repeat.every}${h.repeat.until == null ? "" : ` until ${day(h.repeat.until)}`}`
+    // Gives the phone the notifications of one sum's reminder that it does not have yet:
+    // ten ahead at most for a cycle. False when the phone refused them.
+    let ahead = (id) => {
+        let h = calc_history_find(history, id)
+        if !native || h == null || h.remind == null { return true }
+        let t = now()
+        let times = filter(calc_upcoming(h, t, zone, 10), (x) => h.repeat == null || x > h.repeat.through)
+        let ok = true
+        let ids = []
+        for x in times {
+            if ok {
+                let r = js("quilloNative.notify", "Quillo Calc", calc_remind_text(h), calc_remind_seconds(x, t))
+                if type_of(r) == "str" { ids = ids + [r] } else { ok = false }
+            }
+        }
+        if len(ids) > 0 { keep(calc_history_notified(history, id, times[len(ids) - 1], ids)) }
+        return ok
+    }
     let set_remind = (h) => {
         let ms = js("Date.parse", remind_text)                  // the field's time is the phone's own
         let at = type_of(ms) == "float" ? int(ms) : ms
         let t = now()
+        let until = remind_every == "" || remind_until == "" ? null : calc_until(remind_until, zone)
         if calc_remind_at(at, t) == null {
             remind_said = "Pick a time to come, a year ahead at most"
+        } else if remind_every != "" && remind_until != "" && (until == null || until < at) {
+            remind_said = "The end date is before the reminder"
         } else {
-            keep(calc_history_remind(history, h.id, at, t))
+            keep(calc_history_remind(history, h.id, at, t, remind_every, until))
             reminding = null
             remind_said = ""
-            if native {
-                let r = js("quilloNative.notify", "Quillo Calc", calc_remind_text(h), calc_remind_seconds(at, t))
-                if type_of(r) == "error" {                       // refused: it still shows here when due
-                    reminding = h.id
-                    remind_said = "Notifications are off for Quillo Calc: this one shows in the dashboard only"
-                }
+            if !ahead(h.id) {                                    // refused: it still shows here when due
+                reminding = h.id
+                remind_said = "Notifications are off for Quillo Calc: this one shows in the dashboard only"
             }
         }
+    }
+    let open_remind = (h) => {
+        reminding = h.id
+        remind_text = local(h.remind != null && !calc_is_due(h, now()) ? h.remind : now() + 3600000)
+        remind_every = h.repeat == null ? "" : h.repeat.every
+        remind_until = h.repeat == null || h.repeat.until == null ? "" : slice(local(h.repeat.until), 0, 10)
+        remind_said = ""
+        asking = false
+        pending = null
     }
     let seen = looking == null ? null : calc_history_find(history, looking)
     let list = listing == null ? null : calc_history_find(history, listing)
@@ -421,6 +478,10 @@ component Calculator(native: bool = false) {
     <div.calc tabindex="0" autofocus onmount={(el) => {
         let saved = js("localStorage.getItem", "calculator.history")
         if type_of(saved) == "str" { history = calc_history_clean(json.parse(saved)) }
+        let z = js_new("Intl.DateTimeFormat").resolvedOptions().timeZone
+        zone = type_of(z) == "str" && date.valid_zone(z) ? z : calc_zone_offset(0 - int(js_new("Date", now()).getTimezoneOffset()))
+        // a cycle's notifications past the ten the phone was given
+        for h in filter(history, (h) => h.repeat != null) { ahead(h.id) }
     }} onkeydown={(e) => {
         let chord = e.metaKey || e.ctrlKey
         let k = open ? (e.key == "Escape" ? "close" : null) : chord ? (e.key == "c" ? "copy" : e.key == "v" ? "paste" : null) : calc_key(e.key)
@@ -439,13 +500,14 @@ component Calculator(native: bool = false) {
                 reminding = null
             }}>Dashboard{len(due) == 0 ? null : <span.count data-due aria-label={len(due) == 1 ? "1 reminder is due" : `${len(due)} reminders are due`}>{len(due)}</span>}</button>
             {opened == null ? null : <div class={["title", opened.name == "" ? "unnamed" : null]} data-title>{opened.name == "" ? opened.expr : opened.name}</div>}
-            {opened == null ? null : <button.link type="button" data-save disabled={draft == null} onclick={save}>{opened.items != null ? (saved ? "Added" : "Add to list") : saved ? "Saved" : "Save"}</button>}
-            {opened == null ? null : <button.link type="button" data-close aria-label="Close this sum" onclick={() => { if draft == null { close() } else { closing = true } }}>Close</button>}
+            {opened == null ? <div.title></div> : null}
+            <button.link type="button" data-save disabled={ready == null} onclick={save}>{opened != null && opened.items != null ? (saved ? "Added" : "Add to list") : saved ? "Saved" : "Save"}</button>
+            {opened == null ? null : <button.link type="button" data-close aria-label="Close this sum" onclick={() => { if ready == null { close() } else { closing = true } }}>Close</button>}
         </div>
-        {closing && opened != null && draft != null ? <div.ask data-closing role="alertdialog" aria-label="This answer is not saved">
-            <p>{`${opened.items != null ? "Add" : "Save"} ${draft.result} to ${opened.name == "" ? (opened.items != null ? "this list" : "this sum") : opened.name}?`}</p>
+        {closing && opened != null && ready != null ? <div.ask data-closing role="alertdialog" aria-label="This answer is not saved">
+            <p>{`${opened.items != null ? "Add" : "Save"} ${ready.result} to ${opened.name == "" ? (opened.items != null ? "this list" : "this sum") : opened.name}?`}</p>
             <button.link type="button" data-closing-cancel onclick={() => { closing = false }}>Cancel</button>
-            <button.link type="button" data-closing-new onclick={close}>Keep as new</button>
+            <button.link type="button" data-closing-new onclick={() => close_with(ready)}>Keep as new</button>
             <button.link.strong type="button" data-closing-save onclick={() => {
                 save()
                 close()
@@ -481,6 +543,7 @@ component Calculator(native: bool = false) {
                     <button.sumrow.version type="button" data-version={v.value} onclick={() => {
                         if current != null && current != seen.id { close() }
                         c = calc_recall(c, v.value)
+                        typed = false
                         current = seen.id
                         draft = null
                         saved = false
@@ -535,6 +598,7 @@ component Calculator(native: bool = false) {
             {list.items == null ? null : <button.total type="button" data-total onclick={() => {
                 if current != null && current != list.id { close() }
                 c = calc_recall(c, list.value)
+                typed = false
                 current = list.id
                 draft = null
                 saved = false
@@ -595,6 +659,7 @@ component Calculator(native: bool = false) {
                     pending = null
                     if current != null && current != h.id { close() }
                     c = calc_recall(c, h.value)
+                    typed = false
                     current = h.id
                     draft = null
                     saved = false
@@ -621,11 +686,7 @@ component Calculator(native: bool = false) {
                         <span.tools>
                             <button type="button" class={["lens", h.remind != null ? "on" : null, calc_is_due(h, now()) ? "due" : null]} data-bell={h.id}
                                     aria-label={h.remind == null ? "Set a reminder for this sum" : `Reminder: ${when(h.remind)}`} onclick={() => {
-                                reminding = reminding == h.id ? null : h.id
-                                remind_text = local(h.remind != null && !calc_is_due(h, now()) ? h.remind : now() + 3600000)
-                                remind_said = ""
-                                asking = false
-                                pending = null
+                                if reminding == h.id { reminding = null } else { open_remind(h) }
                             }}>{icon_bell()}</button>
                             <button type="button" class={["lens", h.items != null ? "on" : null]} data-list={h.id}
                                     aria-label={h.items != null ? "This list's items" : "Make this sum a list"} onclick={() => {
@@ -646,6 +707,14 @@ component Calculator(native: bool = false) {
                     {reminding == h.id ? <div.remind data-remind={h.id}>
                         <input.whenin type="datetime-local" data-remind-in value={remind_text} min={local(now())} aria-label="When to be reminded of this sum"
                                oninput={(e) => { remind_text = e.value }}/>
+                        <select.whenin.every data-remind-every aria-label="Repeat" onchange={(e) => { remind_every = calc_every(e.value) ?? "" }}>
+                            {for [v, t] in [["once", "Once"], ["day", "Every day"], ["week", "Every week"], ["month", "Every month"], ["year", "Every year"]] =>
+                                <option key={v} value={v} selected={remind_every == v || (v == "once" && remind_every == "")}>{t}</option>}
+                        </select>
+                        {remind_every == "" ? null : <label.until>until
+                            <input.whenin type="date" data-remind-until value={remind_until} min={slice(remind_text, 0, 10)} aria-label="The last day of the cycle, or none"
+                                   oninput={(e) => { remind_until = e.value }}/>
+                        </label>}
                         <button.link.strong type="button" data-remind-set disabled={remind_text == ""} onclick={() => set_remind(h)}>Set</button>
                         {h.remind == null ? null : <button.link type="button" data-remind-off onclick={() => {
                             pending = { what: "remind", id: h.id, text: `Remove the reminder (${when(h.remind)}) from ${label(h)}?` }
@@ -653,13 +722,11 @@ component Calculator(native: bool = false) {
                         }}>Remove</button>}
                         {remind_said == "" ? null : <span.said data-remind-said role="status">{remind_said}</span>}
                     </div> : h.remind == null ? null : <div class={["remind", calc_is_due(h, now()) ? "due" : null]} data-remind={h.id}>
-                        <button.set type="button" data-remind-open={h.id} onclick={() => {
-                            reminding = h.id
-                            remind_text = local(calc_is_due(h, now()) ? now() + 3600000 : h.remind)
-                            remind_said = ""
-                            asking = false
-                            pending = null
-                        }}>{icon_bell(16)}{calc_is_due(h, now()) ? `Due · ${when(h.remind)}` : when(h.remind)}</button>
+                        <button.set type="button" data-remind-open={h.id} onclick={() => open_remind(h)}>{icon_bell(16)}{calc_is_due(h, now()) ? `Due · ${when(h.remind)}` : when(h.remind)}{cycle(h)}</button>
+                        {h.repeat != null && calc_is_due(h, now()) ? <button.link.strong type="button" data-remind-done={h.id} aria-label="Done: move this reminder to its next time" onclick={() => {
+                            keep(calc_history_remind_done(history, h.id, now(), zone))
+                            ahead(h.id)
+                        }}>Done</button> : null}
                     </div>}
                 </div>{h.locked ? null : <button.del type="button" data-delete={h.id} aria-label="Delete this sum"
                                                onclick={() => {
