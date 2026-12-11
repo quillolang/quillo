@@ -3079,13 +3079,31 @@ pub enum Severity {
     Hint,
 }
 
+/// What a finding is about, apart from how grave it is: `--secure` makes each warning of a
+/// security risk an error, and which those are is said where each is made, not read from its
+/// words (FEEDBACK116.md, Q-1852; branch feedback116).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Concern {
+    #[default]
+    Plain,
+    /// A way in for someone else: SQL or CSS built from values, a host or a redirect a visitor
+    /// may choose, a secret in the source, a door a guard does not cover, a payment that can
+    /// be made twice.
+    Security,
+}
+
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub file: String,
     pub line: u32,
     pub severity: Severity,
     pub message: String,
+    /// See `Concern` (FEEDBACK116.md, Q-1852; branch feedback116).
+    pub kind: Concern,
 }
+
+/// What ends the words of a security warning that `--secure` made an error.
+pub const SECURE_MARK: &str = " (--secure)";
 
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -3447,11 +3465,14 @@ pub struct Options {
     /// sixth of a check of quillolang.org's site (the 0.8.10 release benchmark found `quillo check`
     /// 2.2% slower than 0.8.9's; branch feedback72-81).
     pub references: bool,
+    /// `--secure`, or a policy's `[run] secure = true`: each warning of a security risk
+    /// (`Concern::Security`) is an error (FEEDBACK116.md, Q-1852; branch feedback116).
+    pub secure: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { strict_null: false, confined: false, css: false, classes: false, time: None, references: true }
+        Options { strict_null: false, confined: false, css: false, classes: false, time: None, references: true, secure: false }
     }
 }
 
@@ -3607,6 +3628,7 @@ fn check_file_budgeted(path: &Path, overrides: HashMap<PathBuf, String>, opts: O
         Err(e) => {
             let mut a = Analysis::default();
             a.diagnostics.push(Diagnostic {
+                kind: Concern::Plain,
                 file: path.display().to_string(),
                 line: 0,
                 severity: Severity::Error,
@@ -3664,7 +3686,7 @@ fn check_source_budgeted(src: &str, file: &str, base_dir: &Path, overrides: Hash
     if DEPTH.with(|d| d.get()) >= MAX_PROGRAMS {
         let mut a = Analysis::default();
         let message = format!("programs mount or call each other more than {} deep", MAX_PROGRAMS);
-        a.diagnostics.push(Diagnostic { file: file.to_string(), line: 0, severity: Severity::Error, message });
+        a.diagnostics.push(Diagnostic { kind: Concern::Plain, file: file.to_string(), line: 0, severity: Severity::Error, message });
         // Not read, and a start runs it: a held one is refused (`untaken_at_load`; FEEDBACK83.md,
         // Q-1300, found by the coverage tests of 0038a97; branch feedback82-85).
         unread(&a.diagnostics[0], format!("a check reads programs {} deep, the main one among them: mount or call the deepest from a program nearer the main file", MAX_PROGRAMS));
@@ -3702,7 +3724,7 @@ fn check_source_budgeted(src: &str, file: &str, base_dir: &Path, overrides: Hash
     // back at once, not kept until the thread's next check.
     let over = outermost && OVER_BUDGET.with(|o| o.get());
     if over {
-        a.diagnostics = vec![Diagnostic { file: file.to_string(), line: 0, severity: Severity::Error, message: TOO_COMPLEX.to_string() }];
+        a.diagnostics = vec![Diagnostic { kind: Concern::Plain, file: file.to_string(), line: 0, severity: Severity::Error, message: TOO_COMPLEX.to_string() }];
         TABLES.with(|t| *t.borrow_mut() = Tables::default());
     }
     if outermost {
@@ -3738,17 +3760,17 @@ fn check_source_budgeted(src: &str, file: &str, base_dir: &Path, overrides: Hash
     // does not start with it (found in review).
     if outermost {
         if let Some((line, message)) = crate::mcp::unseen_in_block(src) {
-            a.diagnostics.push(Diagnostic { file: file.to_string(), line, severity: Severity::Error, message });
+            a.diagnostics.push(Diagnostic { kind: Concern::Plain, file: file.to_string(), line, severity: Severity::Error, message });
         }
         // Its file's name, told to AI clients as its name where it has tools (FEEDBACK71.md,
         // Q-980, found in review; branch security).
         if !a.tools.is_empty() || !a.service_tools.is_empty() {
             if let Some(message) = crate::mcp::unseen_in_name(file) {
-                a.diagnostics.push(Diagnostic { file: file.to_string(), line: 0, severity: Severity::Error, message });
+                a.diagnostics.push(Diagnostic { kind: Concern::Plain, file: file.to_string(), line: 0, severity: Severity::Error, message });
             }
         }
         if let Some((line, message)) = crate::mcp::instructions_warning(file, src, &a) {
-            a.diagnostics.push(Diagnostic { file: file.to_string(), line, severity: Severity::Warning, message });
+            a.diagnostics.push(Diagnostic { kind: Concern::Plain, file: file.to_string(), line, severity: Severity::Warning, message });
         }
         // The app.toml beside the program, when there is one: its mistakes before it runs, at
         // their lines (FEEDBACK67.md, B.1; branch pwa).
@@ -3767,6 +3789,7 @@ fn check_source_in(src: &str, file: &str, base_dir: &Path, overrides: HashMap<Pa
     let mut c = Checker::new(file);
     c.main_key = std::fs::canonicalize(file).ok();
     c.strict_null = opts.strict_null;
+    c.secure = opts.secure;
     c.confined = opts.confined;
     c.held = HELD.with(|h| h.get());
     c.references = opts.references;
@@ -4472,6 +4495,8 @@ struct Checker {
     hint: Option<Vec<T>>,
     /// Warn where a value may be null and null does not work (`--strict-null`).
     strict_null: bool,
+    /// `Options::secure`.
+    secure: bool,
     /// Whether the name being resolved is an HTML/view element tag (`<Div>` vs `Div`).
     in_tag: bool,
     /// See `Options::references`.
@@ -4769,6 +4794,7 @@ impl Checker {
             over_budget: false,
             hint: None,
             strict_null: false,
+            secure: false,
             in_tag: false,
             references: true,
             held: false,
@@ -4853,7 +4879,31 @@ impl Checker {
         if !self.reported.insert((file.clone(), line, msg.clone())) {
             return;
         }
-        self.out.diagnostics.push(Diagnostic { file: file.to_string(), line, severity, message: msg });
+        self.out.diagnostics.push(Diagnostic { kind: Concern::Plain, file: file.to_string(), line, severity, message: msg });
+    }
+
+    /// A warning of a security risk, at `file` and `line`: marked as one, and under `--secure`
+    /// an error whose words end `(--secure)`, so that a program with one does not pass the
+    /// check and does not start. Its words are the warning's own otherwise. Out of line: none
+    /// is on a checked program's usual path (FEEDBACK116.md, Q-1852; branch feedback116).
+    #[cold]
+    #[inline(never)]
+    fn security_at(&mut self, file: Arc<str>, line: u32, msg: impl Into<String>) {
+        let before = self.out.diagnostics.len();
+        if self.secure {
+            let mut msg: String = msg.into();
+            msg.push_str(SECURE_MARK);
+            self.diag_at(file, line, Severity::Error, msg);
+        } else {
+            self.diag_at(file, line, Severity::Warning, msg);
+        }
+        if let Some(d) = self.out.diagnostics.get_mut(before) {
+            d.kind = Concern::Security;
+        }
+    }
+
+    fn warn_security(&mut self, msg: impl Into<String>) {
+        self.security_at(self.file.clone(), self.line, msg);
     }
 
     fn error(&mut self, msg: impl Into<String>) {
@@ -4866,7 +4916,7 @@ impl Checker {
 
     fn options(&self) -> Options {
         // A sub-check's references are never read: no editor is shown them (see `Options::references`).
-        Options { strict_null: self.strict_null, confined: self.confined, css: false, classes: false, time: None, references: false }
+        Options { strict_null: self.strict_null, confined: self.confined, css: false, classes: false, time: None, references: false, secure: self.secure }
     }
 
     /// The file a `use`, `mount` or `service` names; when confined, none
@@ -5372,7 +5422,7 @@ impl Checker {
                     // Not read, and a start reads it: a held one is refused (`untaken_at_load`;
                     // FEEDBACK83.md, Q-1300, found by the coverage tests of 0038a97; branch
                     // feedback82-85).
-                    unread(&Diagnostic { file: file.to_string(), line: *line, severity: Severity::Error, message: message.clone() }, format!("a check follows a chain of `use` {} files long: take some of its files from one file", MAX_USES));
+                    unread(&Diagnostic { kind: Concern::Plain, file: file.to_string(), line: *line, severity: Severity::Error, message: message.clone() }, format!("a check follows a chain of `use` {} files long: take some of its files from one file", MAX_USES));
                     self.diag_at(file.clone(), *line, Severity::Error, message);
                     continue;
                 }
@@ -5534,7 +5584,7 @@ impl Checker {
         let hint = if said.contains(" is a folder: ") { String::new() } else { hint };
         let message = format!("{}{}", said, hint);
         if past {
-            unread(&Diagnostic { file: file.to_string(), line, severity: Severity::Error, message: message.clone() }, larger_files());
+            unread(&Diagnostic { kind: Concern::Plain, file: file.to_string(), line, severity: Severity::Error, message: message.clone() }, larger_files());
         }
         self.diag_at(file.clone(), line, Severity::Error, message);
     }
@@ -7211,7 +7261,7 @@ impl Checker {
                 self.diag_at(file.clone(), r.line, Severity::Warning, format!("`route offline {}` reads who the visitor is other than through `session()` ({}): its page is not kept for offline, and the offline page is shown in its place; read who they are with `session()`", r.shown(), why));
             }
             if let Some(line) = public_after_visitor(r, &fns) {
-                self.diag_at(file.clone(), line, Severity::Warning, "this route reads who the visitor is (the session, a cookie, a header) and its `cache-control` lets a shared cache keep the answer: Quillo sends it as `private`, as a cache in front would give it to the next visitor, and the time stays for the visitor's own browser. Write `private` in it to say so".to_string());
+                self.security_at(file.clone(), line, "this route reads who the visitor is (the session, a cookie, a header) and its `cache-control` lets a shared cache keep the answer: Quillo sends it as `private`, as a cache in front would give it to the next visitor, and the time stays for the visitor's own browser. Write `private` in it to say so".to_string());
             }
         }
         let mut told: HashSet<String> = HashSet::new();
@@ -7233,7 +7283,7 @@ impl Checker {
                     continue;
                 }
                 let file: Arc<str> = files.get(&d.name).cloned().unwrap_or_else(|| self.file.clone());
-                self.diag_at(file, d.line, Severity::Warning, format!(
+                self.security_at(file, d.line, format!(
                     "`{}` is called by `{}`'s page, which `{}` guards, but a group guards its routes, not the server fns their pages call: anyone can call it at POST /_quillo/rpc/{}; if it is not for everyone, check the request in it too, as `{}(request)`",
                     d.name, r.shown(), guard, d.name, guard.trim_end_matches("(...)")
                 ));
@@ -7404,7 +7454,7 @@ impl Checker {
             self.warn(msg);
         } else {
             let message = crate::privacy::demangle(&msg).replace(OLD, "");
-            UNTAKEN.with(|u| u.borrow_mut().push(Diagnostic { file: self.file.to_string(), line: self.line, severity: Severity::Error, message }));
+            UNTAKEN.with(|u| u.borrow_mut().push(Diagnostic { kind: Concern::Plain, file: self.file.to_string(), line: self.line, severity: Severity::Error, message }));
             self.error(msg);
         }
         self.out.imports.push(crate::check::Import {
@@ -8365,7 +8415,7 @@ impl Checker {
                     "`{}` is a page state that <{}> reads, so its whole value is written into each page that shows <{}>, and it comes from {}: give the component what it shows, as a prop or a state of those fields alone",
                     name, c.name, c.name, from
                 );
-                self.diag_at(file.clone(), *line, Severity::Warning, msg);
+                self.security_at(file.clone(), *line, msg);
             }
         }
     }
@@ -8503,7 +8553,7 @@ impl Checker {
                 "the caller chooses the table `{}` reads or writes: its parameter `{}` is the table's name in the SQL, and whoever calls `{}` may name any table there, `users` too (test `{}` against the tables it may be, or declare the table, `table notes: Note {{ read: ... }}`, which a component calls with no name sent)",
                 door, p, door, p
             );
-            self.diag_at(file, line, Severity::Warning, msg);
+            self.security_at(file, line, msg);
         }
     }
 
@@ -10511,7 +10561,7 @@ impl Checker {
                         let keyed = matches!(e, Expr::Call(f, args, _) if matches!(&**f, Expr::Ident(n, _) if n == "set")
                             && matches!(args.get(1), Some(Expr::Call(k, _, _)) if matches!(&**k, Expr::Ident(n, _) if n == "tenant")));
                         if self.tenants && v.kind == Kind::Global && !self.fns.is_empty() && self.in_component().is_none() && !keyed {
-                            self.warn(format!("`{}` is one copy for every tenant: keep a tenant's data in its database, or in a map keyed by tenant()", name));
+                            self.warn_security(format!("`{}` is one copy for every tenant: keep a tenant's data in its database, or in a map keyed by tenant()", name));
                         }
                         if v.kind == Kind::State {
                             let key = (v.file.clone(), v.line, name.to_string());
@@ -10659,7 +10709,7 @@ impl Checker {
                                     }
                                 }
                                 if let Some(what) = literal {
-                                    self.warn(format!("service {}: its `{}` is written in the source, where every copy of the program has it: read it with env(\"...\")", name, what));
+                                    self.warn_security(format!("service {}: its `{}` is written in the source, where every copy of the program has it: read it with env(\"...\")", name, what));
                                 }
                             }
                             self.expr(v);
@@ -11345,7 +11395,7 @@ impl Checker {
                     first, more
                 )
             };
-            self.diag_at(file, line, Severity::Warning, msg);
+            self.security_at(file, line, msg);
         }
     }
 
@@ -11372,7 +11422,10 @@ impl Checker {
         let (fns, files, conns) = get_program(order);
         let cx = GetCx { fns: &fns, files: &files, top_lets, conns: &conns };
         let mut seen = GetSeen::default();
-        let mut said: Vec<(Arc<str>, u32, String)> = Vec::new();
+        // Each with whether it is a security risk (a write another site can run with the
+        // visitor's session) or not (a prefetch that is refused) (FEEDBACK116.md, Q-1852; branch
+        // feedback116).
+        let mut said: Vec<(Arc<str>, u32, String, bool)> = Vec::new();
         let mut related: Vec<(Arc<str>, u32, Vec<(Arc<str>, u32, String)>)> = Vec::new();
         // The routes whose writes are the same, by those writes (in file and line order).
         let mut by_write: Vec<(Vec<GetWrite>, Vec<(Arc<str>, u32, String, String)>)> = Vec::new();
@@ -11388,7 +11441,7 @@ impl Checker {
                 said.push((it.file.clone(), r.line, format!(
                     "`route offline writes {}`: Quillo's service worker keeps an offline page ahead with a prefetch, which writes nothing, so this one is refused then, and a copy kept from a visit is shown offline without the write; drop `offline`, or `writes` and the write (a `POST` the page sends)",
                     r.shown()
-                )));
+                ), false));
             }
             if r.writes {
                 continue;
@@ -11449,7 +11502,8 @@ impl Checker {
         for (ws, routes) in by_write {
             if routes.len() < 3 {
                 for route in &routes {
-                    said.push(get_one(route, &listed(&ws)));
+                    let (file, line, msg) = get_one(route, &listed(&ws));
+                    said.push((file, line, msg, true));
                 }
                 continue;
             }
@@ -11464,7 +11518,7 @@ impl Checker {
             said.push((w.file.clone(), w.line, format!(
                 "{} ({}) {} done by {} GET routes that read who the visitor is: {} and {}. A link on another site, in an email or in a chat runs them with the visitor's session (`SameSite=Lax` cookies go with a followed link). Make them `POST`s, or, if the write is meant (a presence ping, a page's count of views), tag them: `route writes GET ...`, `routes writes /...`",
                 these, listed(&ws), are, routes.len(), list.join(", "), last
-            )));
+            ), true));
             related.push((w.file.clone(), w.line, routes.iter().map(|(f, l, shown, _)| (f.clone(), *l, format!("`{}`", shown))).collect()));
         }
         // A write as the prefetch's warning shows it: what, and where (`at line 7`, or the file's).
@@ -11479,7 +11533,7 @@ impl Checker {
                     said.push((file.clone(), *line, format!(
                         "`{}` writes ({}) but is not declared `route writes`: a hover's prefetch, or a move in place, runs it until that write is refused. Write `route writes {}`, or make it a `POST`",
                         shown, list.join("; "), shown
-                    )));
+                    ), false));
                 }
                 continue;
             }
@@ -11495,12 +11549,16 @@ impl Checker {
             said.push((w.file.clone(), w.line, format!(
                 "{} ({}) {} done by {} GET routes not declared `route writes`: {} and {}. A hover's prefetch, or a move in place, runs them until that write is refused. Tag them, `route writes GET ...`, `routes writes /...`, or make them `POST`s",
                 these, listed(&ws), are, routes.len(), list.join(", "), last
-            )));
+            ), false));
             related.push((w.file.clone(), w.line, routes.iter().map(|(f, l, shown, _)| (f.clone(), *l, format!("`{}`", shown))).collect()));
         }
         said.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        for (file, line, msg) in said {
-            self.diag_at(file, line, Severity::Warning, msg);
+        for (file, line, msg, security) in said {
+            if security {
+                self.security_at(file, line, msg);
+            } else {
+                self.diag_at(file, line, Severity::Warning, msg);
+            }
         }
         // Where each route of a grouped warning is, for an editor (`Analysis::related`).
         if self.quiet == 0 {
@@ -12280,7 +12338,7 @@ impl Checker {
                 if let Lit::Str(s) = l {
                     self.plain_dollar(s);
                     if crate::packages::looks_like_license_key(s) {
-                        self.warn("this looks like a license key written in source code: store it in the environment or site.env (never commit it)");
+                        self.warn_security("this looks like a license key written in source code: store it in the environment or site.env (never commit it)");
                     }
                 }
                 lit_t(l)
@@ -12561,7 +12619,7 @@ impl Checker {
                     };
                     let builtin = !self.is_local("file") && self.globals.get("file").map_or(false, |v| &*v.file == "<builtin>");
                     if n == "file" && made && builtin {
-                        self.warn("`file` serves the one file it is given, whatever its name: with a path from the request, `files(\"public\", path)` keeps `.env`, `.git` and the program's own files back");
+                        self.warn_security("`file` serves the one file it is given, whatever its name: with a path from the request, `files(\"public\", path)` keeps `.env`, `.git` and the program's own files back");
                     }
                 }
                 // The function a top-level `every` or `schedule` is given runs on the server
@@ -14102,7 +14160,7 @@ impl Checker {
             _ => false,
         };
         if bare {
-            self.warn("the file is saved under the name the visitor gave, where they choose it: put it in a folder of the program's, `save_upload(f, `uploads/${uuid()}.pdf`)`, and keep their name in the database");
+            self.warn_security("the file is saved under the name the visitor gave, where they choose it: put it in a folder of the program's, `save_upload(f, `uploads/${uuid()}.pdf`)`, and keep their name in the database");
         }
     }
 
@@ -14921,7 +14979,7 @@ impl Checker {
                     if let Some((_, Expr::Map(hs))) = opts.iter().find(|(k, _)| k == "headers") {
                         if let Some((_, loc)) = hs.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")) {
                             if !self.redirect_url_safe(loc) {
-                                self.warn("`respond` `location` header comes from a value: if a visitor can choose it, they can send users to another site (open redirect); pass it through `local_path(...) ?? \"/\"`");
+                                self.warn_security("`respond` `location` header comes from a value: if a visitor can choose it, they can send users to another site (open redirect); pass it through `local_path(...) ?? \"/\"`");
                             }
                         }
                     }
@@ -14931,7 +14989,7 @@ impl Checker {
                 if n == "redirect" && self.in_component().is_none() {
                     if let Some(target) = args.first() {
                         if !self.redirect_url_safe(target) {
-                            self.warn("`redirect` target comes from a value: if a visitor can choose it, they can send users to another site (open redirect); pass it through `local_path(...) ?? \"/\"`");
+                            self.warn_security("`redirect` target comes from a value: if a visitor can choose it, they can send users to another site (open redirect); pass it through `local_path(...) ?? \"/\"`");
                         }
                     }
                 }
@@ -15845,7 +15903,7 @@ impl Checker {
     }
 
     fn warn_sql(&mut self, name: &str) {
-        self.warn(format!(
+        self.warn_security(format!(
             "`{}` with SQL built from values: a value containing a quote can change the query \
              (SQL injection); write `?` in the SQL and pass the values after it",
             name
@@ -16030,7 +16088,7 @@ impl Checker {
                     if names.len() == 1 { "" } else { "s" }
                 ));
             } else if !says && !self.url_fixed(url) {
-                self.warn(format!(
+                self.warn_security(format!(
                     "the host `http.{}` goes to comes from a value: if a visitor can choose it, they can reach this \
                      server's own network (localhost, a cloud's metadata service). Pass {{ public_only: true }} as its options \
                      (or public_only: false, when it is meant to reach inside)",
@@ -16364,7 +16422,7 @@ impl Checker {
                 seen
             });
             if !reads {
-                self.warn(format!(
+                self.warn_security(format!(
                     "`{}(\"{}\")`'s `{}` never reads which stream is asked for: it is called as `(peer, name)`, and one that lets a page in for one `{}` stream lets it {} every one; check `name`, as `{}: (peer, name) => name == \"{}\" + session().user`",
                     fname, name, rule, prefix, does, rule, prefix
                 ));
@@ -18018,7 +18076,7 @@ impl Checker {
                 // one string, which nothing can take apart.
                 if let AttrVal::Expr(x @ Expr::Binary(BinOp::Add, ..)) = v {
                     if self.css_from_values(x) {
-                        self.warn("`style` built from values with `+`: a value containing `;` can add declarations (CSS injection); write a style map, `style={{ color: c }}`, whose values are written as CSS values");
+                        self.warn_security("`style` built from values with `+`: a value containing `;` can add declarations (CSS injection); write a style map, `style={{ color: c }}`, whose values are written as CSS values");
                     }
                 }
             }
@@ -18066,7 +18124,7 @@ impl Checker {
             for c in &el.children {
                 if let HtmlChild::Expr(x @ (Expr::Template(_) | Expr::Binary(BinOp::Add, ..))) = c {
                     if self.css_from_values(x) {
-                        self.warn("`<style>` with CSS built from values: a value containing `}` can add rules (CSS injection); write `` css`...` ``, which writes each `${...}` as one CSS value");
+                        self.warn_security("`<style>` with CSS built from values: a value containing `}` can add rules (CSS injection); write `` css`...` ``, which writes each `${...}` as one CSS value");
                     }
                 }
             }

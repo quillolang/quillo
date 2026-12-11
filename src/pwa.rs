@@ -785,7 +785,7 @@ fn icon_size(file: &Path, bytes: &[u8]) -> Result<(u32, u32), String> {
 pub fn check(dir: &Path, shown: &str) -> Vec<crate::check::Diagnostic> {
     use crate::check::{Diagnostic, Severity};
     let mut out = Vec::new();
-    let mut say = |line: u32, severity: Severity, message: String| out.push(Diagnostic { file: shown.to_string(), line, severity, message });
+    let mut say = |line: u32, severity: Severity, message: String| out.push(Diagnostic { kind: crate::check::Concern::Plain, file: shown.to_string(), line, severity, message });
     let app = match AppToml::read(dir) {
         None => return Vec::new(),
         Some(Ok(app)) => app,

@@ -2106,7 +2106,7 @@ struct Diag {
 
 impl Diag {
     fn shown(&self) -> String {
-        quillo::check::Diagnostic { file: self.file.clone(), line: self.line, severity: quillo::check::Severity::Error, message: self.message.clone() }.to_string()
+        quillo::check::Diagnostic { file: self.file.clone(), line: self.line, severity: quillo::check::Severity::Error, message: self.message.clone(), kind: Default::default() }.to_string()
     }
 }
 

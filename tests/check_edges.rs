@@ -78,7 +78,7 @@ impl Drop for App {
 
 #[test]
 fn a_diagnostic_prints_its_file_line_and_severity() {
-    let d = |line, severity| Diagnostic { file: "a.qwe".into(), line, severity, message: "no".into() };
+    let d = |line, severity| Diagnostic { file: "a.qwe".into(), line, severity, message: "no".into(), kind: Default::default() };
     assert_eq!(d(3, Severity::Error).to_string(), "a.qwe:3: error: no");
     assert_eq!(d(3, Severity::Warning).to_string(), "a.qwe:3: warning: no");
     assert_eq!(d(3, Severity::Hint).to_string(), "a.qwe:3: hint: no");

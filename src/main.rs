@@ -38,6 +38,8 @@ usage:
   quillo check <file.qwe>           check a program without running it, and
                [--strict-null]      warn where a value may be null and null
                                     does not work
+               [--secure]           make each warning of a security risk an
+                                    error
   quillo test [<file.qwe|dir>]      discover and run `test fn` cases in isolated
               [--filter PATTERN]    sandboxes (in-memory SQLite, no network)
               [--policy FILE]
@@ -567,12 +569,15 @@ fn real_main(args: Vec<String>) -> i32 {
                 }
                 i += 1;
             }
-            with_one_program(&rest, &["--strict-null"], |f, flags| {
+            with_one_program(&rest, &["--strict-null", "--secure"], |f, flags| {
                 if let Err(code) = with_policy(Path::new(f), &policies, !policies.is_empty()) {
                     return code;
                 }
                 let strict_null = flags.iter().any(|a| a == "--strict-null");
-                check(f, quillo::check::Options { strict_null, css: true, ..quillo::check::Options::plain() })
+                // Each warning of a security risk is an error (FEEDBACK116.md, Q-1852; branch
+                // feedback116).
+                let secure = flags.iter().any(|a| a == "--secure");
+                check(f, quillo::check::Options { strict_null, css: true, secure, ..quillo::check::Options::plain() })
             })
         }
         // The program's API as OpenAPI, from its source (FEEDBACK10.md, Q-077;

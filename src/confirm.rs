@@ -4605,7 +4605,7 @@ pub fn for_check(main: &Path, parsed: &HashMap<PathBuf, std::sync::Arc<Vec<Stmt>
                 Some((n, why)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (n.parse().unwrap_or(0), why.to_string()),
                 _ => (0, e),
             };
-            out.push(Diagnostic { file: shown, line, severity: Severity::Error, message });
+            out.push(Diagnostic { kind: crate::check::Concern::Plain, file: shown, line, severity: Severity::Error, message });
             return out;
         }
     };
@@ -4617,13 +4617,13 @@ pub fn for_check(main: &Path, parsed: &HashMap<PathBuf, std::sync::Arc<Vec<Stmt>
             // The program's texts `escaped`, as the listing has them (FEEDBACK83.md, Q-1300 D.2,
             // found by the coverage tests; branch feedback82-85).
             let message = if b.rust { format!("{} {}", escaped(file), escaped(note)) } else { escaped(note).into_owned() };
-            out.push(Diagnostic { file: shown(file), line: *line, severity: Severity::Warning, message });
+            out.push(Diagnostic { kind: crate::check::Concern::Plain, file: shown(file), line: *line, severity: Severity::Warning, message });
         }
         // A written address the policy refuses (FEEDBACK83.md, Q-1302; branch feedback82-85).
         for (host, lines) in &b.http {
             if let Some(why) = p.refuses_host(host) {
                 for l in lines {
-                    out.push(Diagnostic { file: shown(file), line: *l, severity: Severity::Error, message: format!("http: {}", why) });
+                    out.push(Diagnostic { kind: crate::check::Concern::Plain, file: shown(file), line: *l, severity: Severity::Error, message: format!("http: {}", why) });
                 }
             }
         }
@@ -4635,14 +4635,14 @@ pub fn for_check(main: &Path, parsed: &HashMap<PathBuf, std::sync::Arc<Vec<Stmt>
             // by the review of 4bc1ac9; branch feedback82-85).
             for (file, b) in &found.files {
                 for (line, g) in &b.grants {
-                    out.push(Diagnostic { file: shown(file), line: *line, severity: Severity::Warning, message: escaped(g).into_owned() });
+                    out.push(Diagnostic { kind: crate::check::Concern::Plain, file: shown(file), line: *line, severity: Severity::Warning, message: escaped(g).into_owned() });
                 }
             }
             // A Rust file that builds another file into it (`builds_in`; FEEDBACK83.md, Q-1305,
             // found by the review of 109f6b1; branch feedback82-85).
             for (file, b) in &found.files {
                 if let Some(why) = compiled_in_refused(file, b) {
-                    out.push(Diagnostic { file: shown(file), line: b.compiles.as_ref().map_or(0, |c| c.0), severity: Severity::Error, message: why });
+                    out.push(Diagnostic { kind: crate::check::Concern::Plain, file: shown(file), line: b.compiles.as_ref().map_or(0, |c| c.0), severity: Severity::Error, message: why });
                 }
             }
             let left = missing(&found, conf);
@@ -4654,22 +4654,22 @@ pub fn for_check(main: &Path, parsed: &HashMap<PathBuf, std::sync::Arc<Vec<Stmt>
                     format!("{} {}: not confirmed for this file ({}; `quillo confirm` lists it)", word, escaped(&m.item), FILE)
                 };
                 let line = m.lines.first().copied().unwrap_or(0);
-                out.push(Diagnostic { file: shown(&m.file), line, severity: Severity::Error, message });
+                out.push(Diagnostic { kind: crate::check::Concern::Plain, file: shown(&m.file), line, severity: Severity::Error, message });
             }
             if let (Some(layer), false) = (&layer, left.is_empty()) {
                 let (stop, line) = provider_line(layer, &format!("{} leaves {} out", FILE, plural(left.len(), "thing", "things")));
-                out.push(Diagnostic { file: path.display().to_string(), line: 0, severity: if stop { Severity::Error } else { Severity::Warning }, message: line });
+                out.push(Diagnostic { kind: crate::check::Concern::Plain, file: path.display().to_string(), line: 0, severity: if stop { Severity::Error } else { Severity::Warning }, message: line });
             }
         }
         None => {
             for (file, b) in &found.files {
                 if let Some(said) = compiled_in_said(b) {
-                    out.push(Diagnostic { file: shown(file), line: b.compiles.as_ref().map_or(0, |c| c.0), severity: Severity::Warning, message: format!("{} {}", escaped(file), said) });
+                    out.push(Diagnostic { kind: crate::check::Concern::Plain, file: shown(file), line: b.compiles.as_ref().map_or(0, |c| c.0), severity: Severity::Warning, message: format!("{} {}", escaped(file), said) });
                 }
             }
             if let Some(layer) = layer {
                 let (stop, line) = provider_line(&layer, &format!("{} has none", path.display()));
-                out.push(Diagnostic { file: main.display().to_string(), line: 0, severity: if stop { Severity::Error } else { Severity::Warning }, message: line });
+                out.push(Diagnostic { kind: crate::check::Concern::Plain, file: main.display().to_string(), line: 0, severity: if stop { Severity::Error } else { Severity::Warning }, message: line });
             }
         }
     }
