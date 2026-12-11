@@ -96,6 +96,11 @@ pub struct Block {
     /// visitor of the page was the main file's admin (FEEDBACK83.md, Q-1301, found by the review of
     /// bc460fd; branch feedback82-85).
     pub session: Items,
+    /// The doors of the program the project says move no money (`POST /refund-note`, a `server
+    /// fn`'s name): `quillo check`'s money rule is not said of them. Written only by `quillo
+    /// confirm --not-money`, in the main file's block, and kept by every later `quillo confirm`
+    /// (FEEDBACK116.md, Q-1850, the user's decision 1 of 2026-12-11; branch feedback116).
+    pub not_money: Items,
     /// A Rust file: its SHA-256, what its header says it does, and what a reading of it finds.
     pub rust: bool,
     pub sha256: Option<String>,
@@ -146,6 +151,7 @@ impl Block {
             "routes" => &self.routes,
             "site" => &self.site,
             "session" => &self.session,
+            "not_money" => &self.not_money,
             "env" => &self.env,
             "crates" => &self.crates,
             _ => &self.written,
@@ -164,6 +170,7 @@ impl Block {
             "routes" => &mut self.routes,
             "site" => &mut self.site,
             "session" => &mut self.session,
+            "not_money" => &mut self.not_money,
             "env" => &mut self.env,
             "crates" => &mut self.crates,
             _ => return None,
@@ -171,7 +178,7 @@ impl Block {
     }
 
     fn is_empty(&self) -> bool {
-        !self.rust && KINDS.iter().all(|(k, _)| self.items(k).is_empty())
+        !self.rust && self.not_money.is_empty() && KINDS.iter().all(|(k, _)| self.items(k).is_empty())
     }
 }
 
@@ -3421,7 +3428,7 @@ pub fn parse(text: &str) -> Result<Confirmed, String> {
                 let Some(items) = b.items_mut(k) else {
                     // The key it is closest to, not all fourteen (FEEDBACK108.md, Q-1678; branch
                     // feedback107-109).
-                    const SAYS: [&str; 14] = ["http", "files", "writes", "listens", "scripts", "loads", "calls", "routes", "site", "session", "sha256", "effects", "env", "crates"];
+                    const SAYS: [&str; 15] = ["http", "files", "writes", "listens", "scripts", "loads", "calls", "routes", "site", "session", "not_money", "sha256", "effects", "env", "crates"];
                     let close = SAYS.iter().map(|s| (crate::check::edit_distance(s, k), *s)).filter(|(d, s)| *d <= 2.max(s.len() / 4) && *d < k.len().max(1)).min_by_key(|(d, _)| *d);
                     return Err(err(&match close {
                         Some((_, s)) => format!("`{}` is not something quillo.confirmed says (did you mean `{}`?)", k, s),
@@ -3473,7 +3480,7 @@ pub fn render(c: &Confirmed) -> String {
                 s.push_str(&format!("effects = {}\n", quote(e)));
             }
         }
-        for k in ["http", "files", "writes", "listens", "scripts", "loads", "calls", "routes", "site", "session", "env", "crates"] {
+        for k in ["http", "files", "writes", "listens", "scripts", "loads", "calls", "routes", "site", "session", "not_money", "env", "crates"] {
             let items = b.items(k);
             if items.is_empty() {
                 continue;
@@ -3593,6 +3600,8 @@ pub fn merged(scan: &Scan, conf: &Confirmed, chosen: &dyn Fn(&str) -> bool) -> C
             }
         }
         if let Some(old) = conf.get(file) {
+            // An answer the project gave, which no reading of the files finds.
+            b.not_money = old.not_money.clone();
             for (u, h) in &old.integrity {
                 if b.scripts.contains_key(u) {
                     b.integrity.insert(u.clone(), h.clone());
@@ -4398,6 +4407,46 @@ fn path_within(c: &str, p: &str) -> bool {
 /// file no longer does, as the program's own `quillo.policy` never did, the rule library pins
 /// follow (`native::library_pin_met`; FEEDBACK83.md, question 5 as the user revised it on
 /// 2026-11-23; branch feedback82-85).
+/// The doors the program's `quillo.confirmed` says move no money, whichever block says it; none
+/// where there is no file or it does not read (`quillo check` says why, by `for_check`).
+pub fn not_money(main: &Path) -> HashSet<String> {
+    match read(&dir_of(main).join(FILE)) {
+        Ok(Some(c)) => c.values().flat_map(|b| b.not_money.keys().cloned()).collect(),
+        _ => HashSet::new(),
+    }
+}
+
+/// `quillo confirm --not-money DOOR...`: each must be a door `quillo check` finds to take money
+/// and write with no `idempotent`, so that a name misspelt, or of a door since given
+/// `idempotent`, is not kept as an answer to nothing. The exit status.
+fn not_money_command(main: &Path, doors: &[String]) -> i32 {
+    let a = crate::check::check_file_opts(main, HashMap::new(), crate::check::Options::plain());
+    if let Some(d) = doors.iter().find(|d| !a.money_doors.contains(d)) {
+        let named = if a.money_doors.is_empty() { "it names none".to_string() } else { format!("it names {}", a.money_doors.iter().map(|d| format!("`{}`", escaped(d))).collect::<Vec<_>>().join(", ")) };
+        eprintln!("quillo confirm: `{}` is not a door `quillo check` finds to take money and write with no `idempotent` ({}): nothing written", escaped(d), named);
+        return 2;
+    }
+    let dir = dir_of(main);
+    let path = dir.join(FILE);
+    let mut conf = match read(&path) {
+        Ok(c) => c.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("quillo confirm: {}", e);
+            return 2;
+        }
+    };
+    let block = conf.entry(name_from(&dir, main)).or_default();
+    for d in doors {
+        block.not_money.insert(d.clone(), Vec::new());
+    }
+    if let Err(e) = write(&path, &conf) {
+        eprintln!("quillo confirm: {}", e);
+        return 1;
+    }
+    println!("quillo: wrote {} ({} said to move no money: {})", path.display(), plural(doors.len(), "door", "doors"), doors.iter().map(|d| format!("`{}`", escaped(d))).collect::<Vec<_>>().join(", "));
+    0
+}
+
 pub fn asked_by() -> Option<PathBuf> {
     let p = crate::policy::get();
     p.files.iter().zip(p.kinds.iter()).find(|(_, k)| k.is_providers()).map(|(f, _)| f.clone())
@@ -4707,6 +4756,9 @@ options:
                     CI run `quillo check` instead, which fails on what is not
                     confirmed (--yes there would confirm whatever a change brought)
   --list            list everything each file reaches; write nothing
+  --not-money DOOR  say that a door `quillo check` finds to take money and write
+                    with no `idempotent` moves none (`--not-money \"POST /note\"`,
+                    or a server fn's name); kept in quillo.confirmed
   --effects FILE... what a reading of each Rust file finds it does, as an
                     `//! effects:` line, and where its own line leaves that out";
 
@@ -4722,8 +4774,17 @@ pub fn main(args: &[String]) -> i32 {
     let (mut yes, mut list) = (false, false);
     let mut program: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
-    for a in args {
+    let mut doors: Vec<String> = Vec::new();
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
         match a.as_str() {
+            "--not-money" => match args.next() {
+                Some(d) if !d.is_empty() => doors.push(d.clone()),
+                _ => {
+                    eprintln!("quillo confirm: `--not-money` needs a door, as `quillo check` names it: --not-money \"POST /pay\"");
+                    return 2;
+                }
+            },
             "--yes" | "-y" => yes = true,
             "--list" => list = true,
             o if o.starts_with('-') => {
@@ -4743,6 +4804,9 @@ pub fn main(args: &[String]) -> i32 {
     // The policy, to say what it refuses of what is confirmed: a list only narrows (D.1).
     if let Ok(p) = crate::policy::load(&main, &[]) {
         crate::policy::set(p);
+    }
+    if !doors.is_empty() {
+        return not_money_command(&main, &doors);
     }
     let found = scan(&main);
     if list {

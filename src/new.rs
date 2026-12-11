@@ -66,6 +66,16 @@ component Counter(start: int) {
 
 const GITIGNORE: &str = "*.db\n*.db-wal\n*.db-shm\n.env\n.env.*\n.quillo/\n";
 
+/// The new program's own policy: `--secure`, said once, in a file that is committed.
+const POLICY: &str = "# What this program holds itself to (`quillo policy` shows what is in force). Commit it.
+# secure: each warning of a security risk from `quillo check` is an error, and a start that
+# others can reach is refused when it is weak: no QUILLO_SECRET, plain HTTP with no --https
+# and no --trust-proxy, --watch, no complete quillo.confirmed. On your own machine
+# (127.0.0.1, no proxy) `quillo run --watch` works as ever.
+[run]
+secure = true
+";
+
 pub const USAGE: &str = "usage: quillo new <folder> [--minimal] [--binary]
   a new program in <folder>: the to-do app (a database, a component, files
   served), or with --minimal a page, a component and a function; --binary
@@ -172,6 +182,9 @@ pub fn files(name: &str, minimal: bool) -> Vec<(String, String)> {
             .collect()
     };
     out.push((".gitignore".into(), GITIGNORE.into()));
+    // New programs hold themselves to `--secure`; one written before opts in with the same line
+    // (FEEDBACK116.md, Q-1852, the user's decision 2 of 2026-12-11; branch feedback116).
+    out.push(("quillo.policy".into(), POLICY.into()));
     out
 }
 

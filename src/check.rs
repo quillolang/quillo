@@ -3237,6 +3237,10 @@ pub struct Analysis {
     /// its code was found to do, for the MCP door (src/mcp.rs; FEEDBACK56.md, Q-858; branch
     /// feedback56).
     pub tools: Vec<ToolFacts>,
+    /// The doors found to take money and write with no `idempotent` (`POST /pay`, a `server
+    /// fn`'s name), those quillo.confirmed answers for included: what `quillo confirm
+    /// --not-money` may name (FEEDBACK116.md, Q-1850; branch feedback116).
+    pub money_doors: Vec<String>,
     /// The program's named types, when it has tools: their schemas (src/mcp.rs).
     pub types: crate::record::Types,
     /// Checked as another program's service: what each of its `server fn`s was found to do, so a
@@ -11615,6 +11619,7 @@ impl Checker {
         let mut uses: HashMap<String, MoneyUse> = HashMap::new();
         let mut flow = MoneyFlow { fns: cx.fns, words: &words, made: HashMap::new(), open: Vec::new() };
         let mut found: Vec<(Arc<str>, u32, String)> = Vec::new();
+        let mut answered: Option<HashSet<String>> = None;
         // The routes that answer through `idempotent`, for the forms that post to them.
         let mut keyed: HashSet<usize> = HashSet::new();
         for it in order {
@@ -11699,14 +11704,23 @@ impl Checker {
             }
             let facts = self.get_facts(&root, &it.file, cx, seen, true);
             let Some(write) = facts.writes.iter().find(|w| !passing_write(&w.what)) else { continue };
+            // A door the project answered for, once, in its quillo.confirmed (`quillo confirm
+            // --not-money`; the user's decision 1 of 2026-12-11): read only where a door would be
+            // named, and never by a confined check, which reads no file of the machine's.
+            self.out.money_doors.push(shown.clone());
+            let confined = self.confined;
+            let main = self.main.clone();
+            if answered.get_or_insert_with(|| if confined { HashSet::new() } else { crate::confirm::not_money(Path::new(&*main)) }).contains(&shown) {
+                continue;
+            }
             let msg = match kind {
                 DoorKind::Route(_) => format!(
-                    "`{}` takes money ({}) and writes ({}) with no `idempotent`: a second click, or a form the browser sends again after a timeout, pays twice. Answer through `idempotent(() => {{ ... }})` and give its form the `idempotent` attribute (`<form method=\"post\" idempotent>`); if no money moves here, `quillo confirm` keeps that answer (`not_money`)",
-                    shown, why, write.shown()
+                    "`{}` takes money ({}) and writes ({}) with no `idempotent`: a second click, or a form the browser sends again after a timeout, pays twice. Answer through `idempotent(() => {{ ... }})` and give its form the `idempotent` attribute (`<form method=\"post\" idempotent>`); if no money moves here, `quillo confirm --not-money \"{}\"` keeps that answer",
+                    shown, why, write.shown(), shown
                 ),
                 DoorKind::ServerFn => format!(
-                    "`{}` (a `server fn`) takes money ({}) and writes ({}) with no `idempotent`: a call sent twice pays twice. Do its work in `idempotent(() => {{ ... }})`, for which a page's call sends the key itself; if no money moves here, `quillo confirm` keeps that answer (`not_money`)",
-                    shown, why, write.shown()
+                    "`{}` (a `server fn`) takes money ({}) and writes ({}) with no `idempotent`: a call sent twice pays twice. Do its work in `idempotent(() => {{ ... }})`, for which a page's call sends the key itself; if no money moves here, `quillo confirm --not-money \"{}\"` keeps that answer",
+                    shown, why, write.shown(), shown
                 ),
             };
             found.push((it.file.clone(), line, msg));

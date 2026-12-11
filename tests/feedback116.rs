@@ -355,7 +355,7 @@ fn q1850_a_route_and_a_server_fn_that_take_money_and_write_are_named() {
     let src = format!("route POST /pay {{ form: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    redirect(\"/\")\n}}\nserver fn charge(to: str, price: money) = {{\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(price.amount))\n    \"paid\"\n}}\n");
     let m = money_doors("report", &src);
     assert_eq!(m.len(), 2, "{:?}", m);
-    assert!(m[0].starts_with("main.qwe:2: `POST /pay` takes money (its `amount` is `dec`) and writes (") && m[0].contains("with no `idempotent`") && m[0].contains("`quillo confirm` keeps that answer (`not_money`)"), "{}", m[0]);
+    assert!(m[0].starts_with("main.qwe:2: `POST /pay` takes money (its `amount` is `dec`) and writes (") && m[0].contains("with no `idempotent`") && m[0].contains("`quillo confirm --not-money \"POST /pay\"` keeps that answer"), "{}", m[0]);
     assert!(m[1].starts_with("main.qwe:6: `charge` (a `server fn`) takes money (its parameter `price` is `money`) and writes ("), "{}", m[1]);
     // It is a security warning: an error under `--secure`, with the same words.
     let f = found("report-secure", &format!("{TABLE}{src}"), Options { secure: true, ..Options::default() });
@@ -944,4 +944,93 @@ fn part3_without_secure_a_request_with_no_key_runs_as_before_and_a_policy_says_i
     let a = send(port, "POST", "/pay", &[FORM], "to=bob");
     assert_eq!(a.status, 400, "{}", a.body);
     assert_eq!(send(port, "GET", "/count", &[], "").body, "0");
+}
+
+// ---- Slice 7: `quillo confirm --not-money`, and what `quillo new` writes ------------------------
+
+#[test]
+fn q1850_a_door_said_to_move_no_money_is_kept_in_quillo_confirmed_and_not_named_again() {
+    let src = format!("{TABLE}route POST /pay {{ form: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    redirect(\"/\")\n}}\nserver fn charge(to: str, price: money) = {{\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(price.amount))\n    \"paid\"\n}}\n");
+    let d = folder("not-money", &[("main.qwe", src.clone())]);
+    let named = |d: &std::path::Path| said_of(d).into_iter().filter(|m| m.contains("takes money")).count();
+    assert_eq!(named(&d), 2);
+    // A name that is no such door: refused, with the doors there are, and nothing written.
+    for wrong in ["POST /pya", "post /pay", "GET /pay", "pay"] {
+        let (code, said) = start_in(&d, None, &["confirm", "--not-money", wrong]);
+        assert_eq!(code, Some(2), "{}: {}", wrong, said);
+        assert!(said.contains(&format!("`{wrong}` is not a door `quillo check` finds to take money")) && said.contains("(it names `POST /pay`, `charge`): nothing written"), "{}: {}", wrong, said);
+        assert!(!d.join("quillo.confirmed").exists());
+    }
+    // The option with nothing after it.
+    let (code, said) = start_in(&d, None, &["confirm", "--not-money"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("`--not-money` needs a door"), "{}", said);
+    // One door: written, and `quillo check` names the other alone.
+    let (code, said) = start_in(&d, None, &["confirm", "--not-money", "POST /pay"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(said.contains("1 door said to move no money: `POST /pay`"), "{}", said);
+    let file = std::fs::read_to_string(d.join("quillo.confirmed")).unwrap();
+    assert!(file.contains("[\"main.qwe\"]\nnot_money = [\"POST /pay\"]\n"), "{}", file);
+    let left: Vec<String> = said_of(&d).into_iter().filter(|m| m.contains("takes money")).collect();
+    assert_eq!(left.len(), 1, "{:?}", left);
+    assert!(left[0].contains("`charge` (a `server fn`)") && left[0].contains("`quillo confirm --not-money \"charge\"` keeps that answer"), "{}", left[0]);
+    // A later `quillo confirm` keeps the answer; and the second door joins it.
+    assert_eq!(start_in(&d, None, &["confirm", "--yes"]).0, Some(0));
+    assert_eq!(named(&d), 1);
+    let (code, said) = start_in(&d, None, &["confirm", "--not-money", "charge", "--not-money", "POST /pay"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(std::fs::read_to_string(d.join("quillo.confirmed")).unwrap().contains("not_money = [\"POST /pay\", \"charge\"]"));
+    assert_eq!(named(&d), 0);
+    // Under `--secure` the program then passes, and the answer is for those doors alone.
+    let (code, said) = start_in(&d, None, &["check", "main.qwe", "--secure"]);
+    assert_eq!(code, Some(0), "{}", said);
+    std::fs::write(d.join("main.qwe"), format!("{src}route POST /pay2 {{ form: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    redirect(\"/\")\n}}\n")).unwrap();
+    let (code, said) = start_in(&d, None, &["check", "main.qwe", "--secure"]);
+    assert_eq!(code, Some(1), "{}", said);
+    assert!(said.contains("error: `POST /pay2` takes money") && said.matches("takes money").count() == 1, "{}", said);
+}
+
+#[test]
+fn q1850_not_money_is_a_list_and_a_door_given_idempotent_is_no_longer_one_to_answer_for() {
+    let keyed = format!("{TABLE}route POST /pay {{ form: {{ to: str, amount: dec }} }} = idempotent(() => {{\n    {INSERT}\n    redirect(\"/\")\n}})\n");
+    let d = folder("not-money-keyed", &[("main.qwe", keyed)]);
+    let (code, said) = start_in(&d, None, &["confirm", "--not-money", "POST /pay"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("(it names none): nothing written"), "{}", said);
+    // What is not a list of texts does not read, and `quillo check` says where.
+    let d = folder("not-money-wrong", &[("main.qwe", "route GET / = \"x\"\n".to_string()), ("quillo.confirmed", "[\"main.qwe\"]\nnot_money = \"POST /pay\"\n".to_string())]);
+    let (code, said) = start_in(&d, None, &["check", "main.qwe"]);
+    assert_eq!(code, Some(1), "{}", said);
+    assert!(said.contains("quillo.confirmed:2: error: `not_money` is a list"), "{}", said);
+    // A key close to it is told so.
+    std::fs::write(d.join("quillo.confirmed"), "[\"main.qwe\"]\nnot_mony = [\"POST /pay\"]\n").unwrap();
+    let (_, said) = start_in(&d, None, &["check", "main.qwe"]);
+    assert!(said.contains("did you mean `not_money`?"), "{}", said);
+    // An answer for a door that is not there is read and changes nothing.
+    std::fs::write(d.join("quillo.confirmed"), "[\"main.qwe\"]\nnot_money = [\"POST /gone\"]\n").unwrap();
+    let (code, said) = start_in(&d, None, &["check", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", said);
+}
+
+#[test]
+fn q1852_quillo_new_writes_a_policy_that_says_secure_and_its_programs_pass_under_it() {
+    for (name, args) in [("todo", &["new", "app"][..]), ("minimal", &["new", "app", "--minimal"])] {
+        let d = folder(&format!("new-{name}"), &[]);
+        let (code, said) = start_in(&d, None, args);
+        assert_eq!(code, Some(0), "{}", said);
+        let app = d.join("app");
+        let policy = std::fs::read_to_string(app.join("quillo.policy")).unwrap();
+        assert!(policy.ends_with("[run]\nsecure = true\n"), "{}", policy);
+        // In force, by the program's own file; and the program passes its check under it.
+        let (code, said) = start_in(&app, None, &["policy"]);
+        assert_eq!(code, Some(0), "{}", said);
+        assert!(said.contains("run.secure = true (--secure)"), "{}", said);
+        let (code, said) = start_in(&app, None, &["check"]);
+        assert_eq!(code, Some(0), "{}", said);
+        assert!(!said.contains("warning") && !said.contains("error"), "{}", said);
+        // A start others reach, as it stands, is refused by that file.
+        let (code, said) = start_in(&app, None, &["run", "--host", "0.0.0.0", "--port", "18747"]);
+        assert_eq!(code, Some(2), "{}", said);
+        assert!(said.contains("--host 0.0.0.0 is refused under the policy") && said.contains("quillo.policy (run.secure = true)"), "{}", said);
+    }
 }

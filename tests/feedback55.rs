@@ -7662,7 +7662,11 @@ fn split_on_any_port_tells_the_services_the_port_given() {
     // An address that cannot be listened on is said before any service starts.
     let (code, _, err) = quillo_in(&d, &["run", "app.qwe", "--split", "--port", "0", "--host", "203.0.113.1"], b"");
     assert_eq!(code, Some(1), "{}", err);
-    assert!(err.starts_with("quillo: cannot listen on 203.0.113.1:0: ") && !err.contains("service billing"), "{}", err);
+    // Since FEEDBACK116 (Q-1854) a start beyond loopback over plain HTTP, and one with a
+    // `service` and no QUILLO_SECRET, say so first: the refusal is the line after those, and
+    // still before any service starts.
+    let refusal = err.lines().find(|l| !l.ends_with("refused under --secure)")).unwrap_or("");
+    assert!(refusal.starts_with("quillo: cannot listen on 203.0.113.1:0: ") && !err.contains("service billing"), "{}", err);
 }
 
 // Q-837: `quillo fix` wrote its import before a file's byte-order mark, and the file no longer
@@ -8103,10 +8107,10 @@ fn quillo_new_builds_inside_an_empty_folder_whose_parent_it_cannot_write() {
     let (code, out, err) = quillo_in(&d.join("locked/empty"), &["new", ".", "--minimal"], b"");
     let made = |dir: &Path| std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect::<std::collections::BTreeSet<_>>();
     assert_eq!(code, Some(0), "{}{}", out, err);
-    assert_eq!(made(&d.join("locked/empty")), [".gitignore", "lib", "main.qwe", "ui"].iter().map(|s| s.to_string()).collect());
+    assert_eq!(made(&d.join("locked/empty")), [".gitignore", "lib", "main.qwe", "quillo.policy", "ui"].iter().map(|s| s.to_string()).collect());
     let (code, _, err) = quillo_in(&d.join("locked"), &["new", "withgit", "--minimal"], b"");
     assert_eq!(code, Some(0), "{}", err);
-    assert_eq!(made(&d.join("locked/withgit")), [".git", ".gitignore", "lib", "main.qwe", "ui"].iter().map(|s| s.to_string()).collect());
+    assert_eq!(made(&d.join("locked/withgit")), [".git", ".gitignore", "lib", "main.qwe", "quillo.policy", "ui"].iter().map(|s| s.to_string()).collect());
     // One that is not there needs the parent, and says so.
     if !writable {
         let (code, _, err) = quillo_in(&d.join("locked"), &["new", "fresh"], b"");
@@ -8129,7 +8133,7 @@ fn quillo_new_builds_inside_an_empty_folder_whose_parent_it_cannot_write() {
     std::fs::create_dir_all(d.join(format!("stale/.quillo-new-{}/lib", gone))).unwrap();
     let (code, _, err) = quillo_in(&d.join("stale"), &["new", ".", "--minimal"], b"");
     assert_eq!(code, Some(0), "{}", err);
-    assert_eq!(made(&d.join("stale")), [".gitignore", "lib", "main.qwe", "ui"].iter().map(|s| s.to_string()).collect());
+    assert_eq!(made(&d.join("stale")), [".gitignore", "lib", "main.qwe", "quillo.policy", "ui"].iter().map(|s| s.to_string()).collect());
     let busy = format!(".quillo-new-{}", std::process::id());
     std::fs::create_dir_all(d.join("busy").join(&busy)).unwrap();
     let (code, _, err) = quillo_in(&d.join("busy"), &["new", ".", "--minimal"], b"");
