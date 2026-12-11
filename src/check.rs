@@ -16080,12 +16080,124 @@ impl Checker {
                 _ => self.redirect_url_safe(a) && self.url_fixed(e),
             },
             Expr::Call(f, _, _) if matches!(&**f, Expr::Ident(n, _) if n == "local_path") && self.builtin_in_scope("local_path") => true,
+            // The program's own function whose every answer is a path of this site
+            // (FEEDBACK116.md, Q-1853; branch feedback116).
+            Expr::Call(f, _, _) if matches!(&**f, Expr::Ident(n, _) if !self.is_local(n) && self.bodies.get(n.as_str()).is_some_and(|d| self.answers_local(d, 0))) => true,
             Expr::Coalesce(a, b) => self.redirect_url_safe(a) && self.redirect_url_safe(b),
             Expr::If(_, a, b) => self.redirect_url_safe(a) && b.as_deref().map_or(true, |b| self.redirect_url_safe(b)),
             Expr::Match(_, arms, _) => arms.iter().all(|a| self.redirect_url_safe(&a.body)),
             Expr::Block(stmts) => matches!(stmts.last(), Some(Stmt::Expr(inner)) if self.redirect_url_safe(inner)),
             _ => self.url_fixed(e),
         }
+    }
+
+    /// Whether every value the program's function `d` can answer is a path of this site: text
+    /// written out, `local_path(...)`, or another such function's answer, at its end and at each
+    /// `return`. The warning said "pass it through `local_path(...) ?? \"/\"`", and warned again
+    /// of a helper that did: 16 warnings in 8 of the 13 programs of `app/`, each of code that
+    /// was right. A parameter given back, a value read from anywhere, or a `return` in a place
+    /// not followed here (a loop, a lambda) is not known, and the warning stays. Names the
+    /// function binds hide `local_path` and the program's functions, so they are kept as the
+    /// code is read. `hops` is how many functions deep: one that calls itself ends there
+    /// (FEEDBACK116.md, Q-1853; branch feedback116).
+    #[cold]
+    #[inline(never)]
+    fn answers_local(&self, d: &FnDef, hops: u32) -> bool {
+        if hops > 8 || d.component {
+            return false;
+        }
+        let mut bound: Vec<String> = d.params.iter().map(|p| p.name.to_string()).collect();
+        let mut judged = 0u32;
+        if !self.local_value(&d.body, &mut bound, &mut judged, hops, 0) {
+            return false;
+        }
+        // A `return` this did not come to (in a loop, a lambda, a `match` used as a statement)
+        // may give anything.
+        let mut written = 0u32;
+        walk_expr(&d.body, &mut |e| {
+            if let Expr::Block(stmts) = e {
+                written += stmts.iter().filter(|s| matches!(s, Stmt::Return(..))).count() as u32;
+            }
+        });
+        written == judged
+    }
+
+    /// `e`, where its value is the function's answer.
+    fn local_value(&self, e: &Expr, bound: &mut Vec<String>, judged: &mut u32, hops: u32, depth: u32) -> bool {
+        if depth % 8 == 7 {
+            return crate::stack::maybe_grow(256 << 10, 4 << 20, || self.local_value_here(e, bound, judged, hops, depth + 1));
+        }
+        self.local_value_here(e, bound, judged, hops, depth + 1)
+    }
+
+    fn local_value_here(&self, e: &Expr, bound: &mut Vec<String>, judged: &mut u32, hops: u32, depth: u32) -> bool {
+        let local_prefix = |s: &str| s.starts_with('/') && !s.starts_with("//") && !s.starts_with("/\\");
+        match e {
+            Expr::Lit(Lit::Str(_)) => true,
+            Expr::Template(parts) => match parts.as_slice() {
+                [TPart::Expr(x)] => self.local_value(x, bound, judged, hops, depth),
+                [TPart::Lit(p), ..] => local_prefix(p),
+                _ => false,
+            },
+            Expr::Binary(BinOp::Add, a, _, _) => matches!(&**a, Expr::Lit(Lit::Str(p)) if local_prefix(p)),
+            Expr::Call(f, _, _) => match &**f {
+                Expr::Ident(n, _) if bound.iter().any(|b| b == n.as_str()) => false,
+                Expr::Ident(n, _) if n == "local_path" => self.builtin_in_scope("local_path"),
+                Expr::Ident(n, _) => self.bodies.get(n.as_str()).is_some_and(|d| self.answers_local(d, hops + 1)),
+                _ => false,
+            },
+            Expr::Coalesce(a, b) => self.local_value(a, bound, judged, hops, depth) && self.local_value(b, bound, judged, hops, depth),
+            Expr::If(_, a, b) => self.local_value(a, bound, judged, hops, depth) && b.as_deref().is_some_and(|b| self.local_value(b, bound, judged, hops, depth)),
+            Expr::Match(_, arms, _) => arms.iter().all(|arm| {
+                let mark = bound.len();
+                pattern_names(&arm.pat, bound);
+                let ok = self.local_value(&arm.body, bound, judged, hops, depth);
+                bound.truncate(mark);
+                ok
+            }),
+            Expr::Block(stmts) => self.local_block(stmts, bound, judged, hops, depth, true),
+            _ => false,
+        }
+    }
+
+    /// A block's statements: each `return` judged, each name bound kept, and, where the block's
+    /// value is the answer (`last`), its last expression judged too. An `if` used as a statement
+    /// is read for its `return`s.
+    fn local_block(&self, stmts: &[Stmt], bound: &mut Vec<String>, judged: &mut u32, hops: u32, depth: u32, last: bool) -> bool {
+        let mark = bound.len();
+        let mut ok = true;
+        for (i, s) in stmts.iter().enumerate() {
+            let ends = i + 1 == stmts.len();
+            ok = match s {
+                Stmt::Return(e, _) => {
+                    *judged += 1;
+                    e.as_ref().is_some_and(|e| self.local_value(e, bound, judged, hops, depth))
+                }
+                Stmt::Let(p, _, _) => {
+                    pattern_names(p, bound);
+                    !(ends && last)
+                }
+                Stmt::Fn(f) => {
+                    bound.push(f.name.clone());
+                    !(ends && last)
+                }
+                Stmt::State(n, _, _) => {
+                    bound.push(n.clone());
+                    !(ends && last)
+                }
+                Stmt::Expr(e) if ends && last => self.local_value(e, bound, judged, hops, depth),
+                Stmt::Expr(Expr::If(_, a, b)) => [Some(&**a), b.as_deref()].into_iter().flatten().all(|branch| match branch {
+                    Expr::Block(inner) => self.local_block(inner, bound, judged, hops, depth + 1, false),
+                    _ => true,
+                }),
+                _ => !(ends && last),
+            };
+            if !ok {
+                break;
+            }
+        }
+        bound.truncate(mark);
+        ok
     }
 
     /// The variables of the environment `e` reads, when it holds nothing but what `env()` with a
