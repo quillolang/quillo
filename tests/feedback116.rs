@@ -1034,3 +1034,27 @@ fn q1852_quillo_new_writes_a_policy_that_says_secure_and_its_programs_pass_under
         assert!(said.contains("--host 0.0.0.0 is refused under the policy") && said.contains("quillo.policy (run.secure = true)"), "{}", said);
     }
 }
+
+#[test]
+fn q1854_a_socket_in_port_and_as_service_by_hand_are_judged_as_any_start() {
+    // Found in this branch's review. A process manager's socket path in `$PORT` is a start
+    // others reach: with no secret, refused.
+    let d = folder("review-port", &[("main.qwe", SESSIONS.to_string())]);
+    assert_eq!(start_in(&d, None, &["confirm", "--yes"]).0, Some(0));
+    for port in ["unix:q.sock", "/tmp/quillo-f116-q.sock"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "main.qwe", "--secure"]).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").env_remove("QUILLO_SECRET").env("PORT", port).stdin(std::process::Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(2), "{}: {}", port, said);
+        assert!(said.contains("a start with no QUILLO_SECRET is refused under --secure"), "{}: {}", port, said);
+    }
+    // A port's number there is a port on loopback, as before: it starts.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "main.qwe", "--secure"]).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").env_remove("QUILLO_SECRET").env("PORT", "18748").stdin(std::process::Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    // `--as-service` written by hand is not a service its app started: no way around.
+    let (code, said) = start_in(&d, Some(KEY), &["run", "main.qwe", "--secure", "--as-service", "--host", "0.0.0.0"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("--host 0.0.0.0 is refused under --secure"), "{}", said);
+    let (code, said) = start_in(&d, Some(KEY), &["run", "main.qwe", "--secure", "--as-service", "--no-check"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("--no-check is refused under --secure"), "{}", said);
+}

@@ -2578,13 +2578,19 @@ fn loopback_host(host: &str) -> bool {
 /// and after (`env_read`), for its secret.
 fn secure_start(file: &str, o: &RunOptions, flags: &[String], listens: bool, env_read: bool) -> Result<(), i32> {
     // A service its app started apart: the app was held, and it listens where the app says.
-    if o.as_service {
+    // Only one the app started (as `--checked` is believed only from it): `--as-service` given
+    // by hand is judged as any start, or it would be the way around every refusal here (found
+    // in this branch's review).
+    if o.as_service && WITH_APP.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
     let secure = quillo::policy::secure();
     let fcgi = FCGI.load(std::sync::atomic::Ordering::Relaxed);
     let host = o.host.as_deref().unwrap_or("127.0.0.1");
-    let socket = o.listen.is_some() || fcgi;
+    // A socket's path in `$PORT`, as a process manager passes it, is a socket too (as `run`
+    // reads it; found in this branch's review: such a start was taken for a developer's).
+    let port_socket = o.port.is_none() && std::env::var("PORT").is_ok_and(|p| p.starts_with("unix:") || p.starts_with('/'));
+    let socket = o.listen.is_some() || port_socket || fcgi;
     let beyond = listens && !socket && !loopback_host(host);
     let proxied = quillo::httpd::trusts_proxies();
     let open = beyond || socket || (listens && proxied);
