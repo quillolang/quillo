@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.29 (2026-12-11)
+
+`quillo check` warns of a transaction that reads a table and then writes it with no lock, which is safe on SQLite and oversells on PostgreSQL and MySQL (`FEEDBACK115`, `Q-1830`–`Q-1832`); and a phone app can take back a notification it scheduled. Nothing to change when upgrading: the warning is new, and no program runs differently.
 
 ### Added
 

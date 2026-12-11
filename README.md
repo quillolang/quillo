@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.8.28-informational.svg" alt="Version 0.8.28">
+  <img src="https://img.shields.io/badge/version-0.8.29-informational.svg" alt="Version 0.8.29">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -321,19 +321,21 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.08% of lines** run under the tests (130,016 lines, 6,393 not run), **94.35% of
-regions** (308,839, 17,456 not run).
-**Browser runtime (`src/client/runtime.js`): 99.89% of lines** (8,050 lines, 9 not run).
-Both were measured together on 2026-12-10 on 0.8.28's code (0ad80bb) on macOS, from 6,189
-tests with Chrome, PostgreSQL and MariaDB included, the Chrome ones one at a time; three failed
-under the run's load (two of the checker's linear-time tests, a call that outlives a deploy)
-and passed run alone. Rust is 0.13 points over 0.8.27's 94.95% and under the 97.90% floor
-below, as 0.8.23 to 0.8.27 already were: the files with the most lines not run are
+**Rust: 95.08% of lines** run under the tests (130,119 lines, 6,397 not run), **94.35% of
+regions** (309,075, 17,478 not run).
+**Browser runtime (`src/client/runtime.js`): 99.68% of lines** (8,050 lines, 26 not run).
+Both were measured together on 2026-12-11 on 0.8.29's code (3480f81) on macOS, from 6,203
+tests with Chrome, PostgreSQL and MariaDB included, the Chrome ones one at a time; eight failed
+under the run's load (linear-time and growth tests of the checker and the SQL reader, two of
+the compiler's stack tests, a call that outlives a deploy) and passed run alone. Rust is where
+0.8.28's 95.08% was, and under the 97.90% floor
+below, as 0.8.23 to 0.8.28 already were: the files with the most lines not run are
 `src/packages.rs` (722), `src/binary.rs` (518), `src/h2srv.rs` (420), `src/check.rs` (390),
-`src/h3srv.rs` (327) and `src/udp.rs` (286). Every Rust line changed since 0.8.27 runs
-(FEEDBACK113's and FEEDBACK114's, each checked by an instrumented run as it was built, and
-again by this run). runtime.js is unchanged, its 9 not run defensive
-guards. The Rust figures are the Lines and Regions columns of `cargo llvm-cov`'s total. A line counts as
+`src/h3srv.rs` (327) and `src/udp.rs` (287). Every Rust line changed since 0.8.28 runs
+(FEEDBACK115's, checked by an instrumented run as it was built, and
+again by this run). runtime.js is unchanged since 0.8.28, where 9 lines were not run: this
+run missed 17 more of the same file (value and live-data lines that 0.8.28's run reached),
+which is the run and not the code. The Rust figures are the Lines and Regions columns of `cargo llvm-cov`'s total. A line counts as
 run when any part of it ran, so `let x = f()?;` is run though `f` never failed; regions
 count each part, which is why they are lower (FEEDBACK49.md). The runtime's is V8's own
 coverage from headless Chrome and every Node a test starts, mapped back to runtime.js's

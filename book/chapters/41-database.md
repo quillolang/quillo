@@ -310,6 +310,16 @@ fn transfer(from: int, to: int, amount: int) -> map with db =
 - `db.transaction({ isolation, retries }, f)` takes those two options; another is an
   error, when it runs and in `quillo check` (`` `db.transaction` has no option
   `isolaton` (did you mean `isolation`?) ``).
+- A transaction with no options that reads a value, tests it and writes it (`select
+  sold, total ...`, `if sold >= total`, `update ... set sold = sold + 1`) is right on
+  SQLite, where one transaction writes at a time, and not on PostgreSQL or MySQL: two
+  requests at once both read the row before either writes, and 500 tickets became 506
+  sold on PostgreSQL 17 (measured). Put the test in the write (`update events set sold
+  = sold + 1 where id = ? and sold < total`, then look at `changes`), which is the
+  fastest and the same on every database; or give `{ isolation: "serializable",
+  retries: 5 }`; or lock the read (`select ... for update`) where the database is never
+  SQLite. `quillo check` warns of such a transaction at its read, unless every `db.open`
+  of the program is written out as a SQLite file *(since 0.8.29)*.
 - On MySQL and MariaDB a statement that commits by itself (`truncate`, `create table`,
   `alter`, `drop`) is refused inside a transaction and in `db.exec_many`, before it
   runs, so what ran before it can still be rolled back: run it before or after.
