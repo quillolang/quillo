@@ -273,7 +273,7 @@ before it ships, since under `--secure` a false alarm stops a deploy (see Q-1853
 `quillo.policy`, so that new programs are secure by default and old ones opt in? The
 alternative is opt-in for all.
 
-**Answered (the user, 2026-12-11):** `quillo new` writes it; old programs opt in. **Fixed** on branch `feedback116`: slices 1 and 2 (5a0c78f), 4 (f0a30aa), 5 (b39fbe7), 6 (1356606) and 7 (8e8f554). Three warnings beyond the table of "The answer" are marked as security too: a table's name from a value (Q-1811), `file` with a request's path, an upload saved under the visitor's name. Part 3 was built wider than written here, and is to confirm: a running server does not know which doors the check classed as money, so under `--secure` every `idempotent` that does not say `{ required: false }` refuses a request with no key.
+**Answered (the user, 2026-12-11):** `quillo new` writes it; old programs opt in. **Fixed** on branch `feedback116`: slices 1 and 2 (5a0c78f), 4 (f0a30aa), 5 (b39fbe7), 6 (1356606) and 7 (8e8f554). Three warnings beyond the table of "The answer" are marked as security too: a table's name from a value (Q-1811), `file` with a request's path, an upload saved under the visitor's name. Part 3 was built wider than written here (confirmed by the user, 2026-12-11): a running server does not know which doors the check classed as money, so under `--secure` every `idempotent` that does not say `{ required: false }` refuses a request with no key.
 
 ### Q-1853. The open-redirect warning is given for the program's own helper that returns `local_path(...)`
 
@@ -348,7 +348,7 @@ combined.
 `--trust-proxy` alone (Quillo trusts that the proxy ends TLS), or only when the proxy's
 `X-Forwarded-Proto` says `https` on the requests themselves, with plain ones refused?
 
-**Answered (the user, 2026-12-11):** `--trust-proxy` alone is enough, judged at the start; no request is checked. **Fixed** on branch `feedback116` (b39fbe7): an open start over plain HTTP, or with no `QUILLO_SECRET` in a program that uses sessions, `notification` or a `service`, says so once in every mode, and is refused under `--secure`. Built so, and to confirm: `--watch`, a missing secret and a missing `quillo.confirmed` are refused only where others can reach the start (a host beyond loopback, a proxy trusted, a Unix socket, FastCGI), so that a program `quillo new` made with `secure = true` can be worked on under `--watch`.
+**Answered (the user, 2026-12-11):** `--trust-proxy` alone is enough, judged at the start; no request is checked. **Fixed** on branch `feedback116` (b39fbe7): an open start over plain HTTP, or with no `QUILLO_SECRET` in a program that uses sessions, `notification` or a `service`, says so once in every mode, and is refused under `--secure`. Built so (confirmed by the user, 2026-12-11): `--watch`, a missing secret and a missing `quillo.confirmed` are refused only where others can reach the start (a host beyond loopback, a proxy trusted, a Unix socket, FastCGI), so that a program `quillo new` made with `secure = true` can be worked on under `--watch`.
 
 ## Where the AI struggled
 

@@ -848,6 +848,10 @@ route POST /must { form: { to: str } } = idempotent({ required: true }, () => {
     keep(to)
     \"must\"
 })
+route POST /aged { form: { to: str } } = idempotent({ max_age: \"1h\" }, () => {
+    keep(to)
+    \"aged\"
+})
 server fn charge() = idempotent(() => {
     keep(\"rpc\")
     \"charged\"
@@ -924,6 +928,14 @@ fn part3_under_secure_a_request_with_no_key_is_refused_and_nothing_is_written() 
     assert_eq!(a.status, 400);
     assert!(a.body.contains("this request needs an Idempotency-Key header") && !a.body.contains("--secure"), "{}", a.body);
     assert_eq!(count(), "5");
+    // Options that say nothing of `required` leave it to `--secure`: refused with no key, run with one.
+    let a = send(port, "POST", "/aged", &[FORM], "to=ed");
+    assert_eq!(a.status, 400, "{}", a.body);
+    assert!(a.body.contains("this request needs an Idempotency-Key header") && a.body.contains("--secure"), "{}", a.body);
+    assert_eq!(count(), "5");
+    let a = send(port, "POST", "/aged", &[FORM, ("idempotency-key", "k-aged")], "to=ed");
+    assert_eq!((a.status, a.body.as_str()), (200, "aged"));
+    assert_eq!(count(), "6");
 }
 
 #[test]
@@ -1058,3 +1070,226 @@ fn q1854_a_socket_in_port_and_as_service_by_hand_are_judged_as_any_start() {
     assert_eq!(code, Some(2), "{}", said);
     assert!(said.contains("--no-check is refused under --secure"), "{}", said);
 }
+
+// ---- Forms the coverage run found no test for (each line changed runs) -------------------------
+
+#[test]
+fn q1853_a_helpers_template_of_one_value_and_its_own_inner_names_are_read() {
+    // A template that is one value alone is that value.
+    assert_eq!(redirects("cov-one", "fn safe_next(next) -> str = `${local_path(next) ?? \"/\"}`", "safe_next(next)"), Vec::<String>::new());
+    assert_eq!(redirects("cov-one-raw", "fn safe_next(next) -> str = `${next}`", "safe_next(next)").len(), 1);
+    // A function written inside the helper hides the builtin of its name from there on.
+    let inner = "fn safe_next(next) -> str {\n    fn local_path(x) = x\n    local_path(next) ?? \"/\"\n}";
+    assert_eq!(redirects("cov-inner-fn", inner, "safe_next(next)").len(), 1);
+    // A statement that is neither a `let` nor a return does not end the reading.
+    let stmt = "fn safe_next(next) -> str {\n    print(next)\n    if next == \"\" { print(\"empty\") }\n    local_path(next) ?? \"/\"\n}";
+    assert_eq!(redirects("cov-stmt", stmt, "safe_next(next)"), Vec::<String>::new());
+}
+
+#[test]
+fn q1850_money_reached_through_an_assignment_a_loop_a_match_and_helpers_called_twice() {
+    let door = |body: &str| format!("route POST /pay {{ form: {{ to: str, amount: str }} }} = {{\n{body}\n    \"ok\"\n}}\n");
+    let write = "    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, \"x\")";
+    for (name, src) in [
+        ("assign", door(&format!("    let a = \"\"\n    a = amount\n    let d = dec(a)\n{write}"))),
+        ("for", door(&format!("    for a in [amount] {{\n        print(str(dec(a)))\n    }}\n{write}"))),
+        ("match", door(&format!("    let d = match amount {{ a => dec(a) }}\n{write}"))),
+        // A helper of two parameters whose second alone is made money.
+        ("second", format!("fn pair(label, t) = dec(t)\n{}", door(&format!("    let d = pair(\"x\", amount)\n{write}")))),
+    ] {
+        let m = money_doors(&format!("cov-flow-{name}"), &src);
+        assert_eq!(m.len(), 1, "{}: {:?}", name, m);
+        assert!(m[0].contains("its `amount` reaches `dec(...)`"), "{}: {}", name, m[0]);
+    }
+    for (name, src) in [
+        // The first parameter is given the amount, and only the second is made money.
+        ("first", format!("fn pair(label, t) = dec(t)\n{}", door(&format!("    let d = pair(amount, \"1\")\n{write}")))),
+        // A helper that makes none of its parameter, beside money made of a constant.
+        ("plain-helper", format!("fn same(t) = t\n{}", door(&format!("    let d = dec(\"1\")\n    let e = same(amount)\n{write}")))),
+        // Helpers in a ring with a maker in it end, and are read as making none.
+        ("ring-maker", format!("fn a(x) = b(x)\nfn b(x) = dec(a(x))\n{}", door(&format!("    let d = a(\"1\")\n{write}")))),
+        // An input named as the builtin hides it.
+        ("hidden", format!("route POST /pay {{ form: {{ to: str, dec: str }} }} = {{\n    let d = dec(to)\n{write}\n    \"ok\"\n}}\n")),
+        // A write through a field of a value is no table's.
+        ("field-delete", format!("type Pm = {{ id: int, amount: dec }}\ntable pays: Pm\nroute POST /pay {{ form: {{ to: str }} }} = {{\n    let box = {{ pays: {{ a: 1 }} }}\n    box.pays.delete(\"a\")\n{write}\n    \"ok\"\n}}\n")),
+        // A map's own `delete`, of a name that is no table.
+        ("map-delete", format!("type Pm = {{ id: int, amount: dec }}\ntable pays: Pm\nroute POST /pay {{ form: {{ to: str }} }} = {{\n    let m = {{ a: 1 }}\n    m.delete(\"a\")\n{write}\n    \"ok\"\n}}\n")),
+    ] {
+        assert_eq!(money_doors(&format!("cov-quiet-{name}"), &src), Vec::<String>::new(), "{}", name);
+    }
+    // One helper, two doors: read once, and both are named.
+    let two = format!("fn cents(t) = money.from_minor(int(t), \"USD\")\nroute POST /a {{ form: {{ to: str, amount: str }} }} = {{\n    let d = cents(amount)\n{write}\n    \"ok\"\n}}\nroute POST /b {{ form: {{ to: str, amount: str }} }} = {{\n    let d = cents(amount)\n{write}\n    \"ok\"\n}}\n");
+    assert_eq!(money_doors("cov-twice", &two).len(), 2);
+}
+
+#[test]
+fn q1850_not_money_is_not_written_into_a_file_that_does_not_read_or_through_a_link() {
+    let src = format!("{TABLE}route POST /pay {{ form: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    redirect(\"/\")\n}}\n");
+    // A quillo.confirmed that does not read: said, and left as it is.
+    let d = folder("cov-nm-bad", &[("main.qwe", src.clone()), ("quillo.confirmed", "[\"main.qwe\"\n".to_string())]);
+    let (code, said) = start_in(&d, None, &["confirm", "--not-money", "POST /pay"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.starts_with("quillo confirm: "), "{}", said);
+    assert_eq!(std::fs::read_to_string(d.join("quillo.confirmed")).unwrap(), "[\"main.qwe\"\n");
+    // One that is a link is not written through.
+    #[cfg(unix)]
+    {
+        let d = folder("cov-nm-link", &[("main.qwe", src), ("real.confirmed", String::new())]);
+        std::os::unix::fs::symlink(d.join("real.confirmed"), d.join("quillo.confirmed")).unwrap();
+        let (code, said) = start_in(&d, None, &["confirm", "--not-money", "POST /pay"]);
+        assert_eq!(code, Some(1), "{}", said);
+        assert!(said.contains("is a symbolic link: nothing written"), "{}", said);
+        assert_eq!(std::fs::read_to_string(d.join("real.confirmed")).unwrap(), "");
+    }
+}
+
+#[test]
+fn q1850_money_piped_to_by_name_alone_and_in_a_pattern_of_several_or_a_named_one() {
+    let write = "    db.exec(\"insert into payments (who, amount) values (?, ?)\", \"x\", \"y\")";
+    // Found covering this branch's lines: `amount | dec`, with no brackets, made no money.
+    for (name, made, why) in [
+        ("dec", "amount | dec", "its `amount` reaches `dec(...)`"),
+        ("trim-dec", "amount | trim | dec", "its `amount` reaches `dec(...)`"),
+        ("parse", "amount | money.parse", "its `amount` reaches `money.parse"),
+    ] {
+        let src = format!("route POST /pay {{ form: {{ to: str, amount: str }} }} = {{\n    let d = {made}\n    print(str(d))\n{write}\n    \"ok\"\n}}\n");
+        let all = said(&format!("cov-bare-{name}"), &format!("{TABLE}{src}"));
+        assert!(!all.iter().any(|m| m.contains("error")), "{}: {:?}", name, all);
+        let m: Vec<_> = all.iter().filter(|m| m.contains("takes money")).collect();
+        assert_eq!(m.len(), 1, "{}: {:?}", name, all);
+        assert!(m[0].contains(why), "{}: {}", name, m[0]);
+    }
+    // Piped by name to what makes none, and to the program's own `dec`: not named.
+    for (name, src) in [
+        ("trim", format!("route POST /pay {{ form: {{ to: str, amount: str }} }} = {{\n    let d = amount | trim\n    print(d)\n{write}\n    \"ok\"\n}}\n")),
+        ("own-dec", format!("fn dec(t) = t\nroute POST /pay {{ form: {{ to: str, amount: str }} }} = {{\n    let d = amount | dec\n    print(d)\n{write}\n    \"ok\"\n}}\n")),
+    ] {
+        let all = said(&format!("cov-bare-quiet-{name}"), &format!("{TABLE}{src}"));
+        assert!(!all.iter().any(|m| m.contains("error") || m.contains("takes money")), "{}: {:?}", name, all);
+    }
+    // The input's pattern named whole (`as`), and one of several.
+    for (name, pat) in [("as", "{ to: str, amount: dec } as f"), ("alt", "{ to: str, amount: dec } | { to: str, amount: int }"), ("alt-second", "{ to: str, amount: int } | { to: str, amount: dec }")] {
+        let src = format!("route POST /pay {{ form: {pat} }} = {{\n{write}\n    \"ok\"\n}}\n");
+        let all = said(&format!("cov-pat-{name}"), &format!("{TABLE}{src}"));
+        assert!(!all.iter().any(|m| m.contains("error")), "{}: {:?}", name, all);
+        assert_eq!(all.iter().filter(|m| m.contains("takes money (its `amount` is `dec`)")).count(), 1, "{}: {:?}", name, all);
+    }
+    // Several, none of them money.
+    let src = format!("route POST /pay {{ form: {{ to: str, amount: int }} | {{ to: str, amount: str }} }} = {{\n{write}\n    \"ok\"\n}}\n");
+    assert_eq!(money_doors("cov-pat-none", &src), Vec::<String>::new());
+}
+
+#[test]
+fn q1851_a_keyed_form_to_a_route_that_takes_no_post_or_to_none_keeps_its_own_warning() {
+    let src = "route POST /pay { form: { to: str } } = idempotent(() => { \"ok\" })\nroute GET /see = \"x\"\ncomponent A() { <form method=\"post\" action=\"/see\" idempotent><input name=\"to\"/></form> }\ncomponent B() { <form method=\"post\" action=\"/nowhere\" idempotent><input name=\"to\"/></form> }\nroute GET / = <div><A/><B/></div>\n";
+    let all = said("cov-keyed-miss", src);
+    assert!(all.iter().any(|m| m.contains("only `GET /see` answers `/see`, and this form sends POST, so it gets a 405")), "{:?}", all);
+    assert!(all.iter().any(|m| m.contains("no route answers `/nowhere`, so this form ends at a 404")), "{:?}", all);
+    assert!(!all.iter().any(|m| m.contains("this form posts to")), "{:?}", all);
+}
+
+#[test]
+fn q1850_a_later_confirm_of_new_reaches_keeps_not_money() {
+    let src = format!("{TABLE}route POST /pay {{ form: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    redirect(\"/\")\n}}\n");
+    let d = folder("cov-nm-kept", &[("main.qwe", src.clone())]);
+    assert_eq!(start_in(&d, None, &["confirm", "--not-money", "POST /pay"]).0, Some(0));
+    // The program then asks another site: one more thing to confirm.
+    std::fs::write(d.join("main.qwe"), format!("{src}route GET /far = http.get(\"https://example.com/a\").body\n")).unwrap();
+    let (code, said) = start_in(&d, None, &["confirm", "--yes"]);
+    assert_eq!(code, Some(0), "{}", said);
+    let file = std::fs::read_to_string(d.join("quillo.confirmed")).unwrap();
+    assert!(file.contains("not_money = [\"POST /pay\"]") && file.contains("http = [\"example.com\"]"), "{}", file);
+    assert_eq!(said_of(&d).into_iter().filter(|m| m.contains("takes money")).count(), 0);
+}
+
+#[test]
+fn q1854_a_service_needs_a_secret_and_one_its_app_started_is_not_judged_again() {
+    // A program with a `service`: its calls are signed, so an open start with no secret is refused.
+    let d = folder("cov-service", &[("main.qwe", "service billing = \"billing.qwe\"\nprint(\"done\")\n".to_string()), ("billing.qwe", "fn total() = 1\n".to_string())]);
+    assert_eq!(start_in(&d, None, &["confirm", "--yes"]).0, Some(0));
+    let (code, said) = start_in(&d, None, &["run", "main.qwe", "--secure", "--trust-proxy", "127.0.0.1"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("a start with no QUILLO_SECRET is refused under --secure: it has a `service`, whose calls are signed") && !said.contains("done"), "{}", said);
+    // A service its app started (the app holds its input, and was itself held): not refused for
+    // what the app chose. By hand, the same line is refused (the review's test above).
+    let d = folder("cov-with-app", &[("main.qwe", "print(\"done\")\n".to_string())]);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "main.qwe", "--secure", "--as-service", "--no-check"]).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").env_remove("QUILLO_SECRET").env_remove("PORT").env("QUILLO_STOP_WITH_APP", "1").stdin(std::process::Stdio::null()).output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(!said.contains("refused"), "{}", said);
+    assert_ne!(out.status.code(), Some(2), "{}", said);
+}
+
+#[test]
+fn q1850_a_money_door_that_calls_a_service_is_named_by_what_the_service_does() {
+    // Found measuring this branch: the rule had each service a money door calls checked a second
+    // time, whole. What its server fns do is now asked of the check the service gets anyway, where
+    // a door of the program may take money; the answers are the same.
+    let svc = "db.exec(\"create table if not exists ledger (id integer primary key, who text, cents integer)\")\nserver fn deposit(who: str, cents: int) {\n    db.exec(\"insert into ledger (who, cents) values (?, ?)\", who, cents)\n    return true\n}\nserver fn balance(who: str) {\n    return len(db.query(\"select cents from ledger where who = ?\", who))\n}\n";
+    let head = "service accounts = \"svc.qwe\"\n";
+    let doors = |d: &std::path::Path| -> Vec<String> { said_of(d).into_iter().filter(|m| m.contains("takes money")).collect() };
+    for (name, main, named) in [
+        // Each way the program is seen to maybe take money: a route's field, a `server fn`'s
+        // parameter, a record type, the address's own, and `dec` or `money` named in its code.
+        ("route", "route POST /pay { form: { to: str, amount: dec } } = {\n    accounts.deposit(to, 1)\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay` takes money (its `amount` is `dec`) and writes (`accounts.deposit`, a call of the service `accounts`)"]),
+        ("param", "server fn charge(to: str, price: money) {\n    accounts.deposit(to, 1)\n    return \"ok\"\n}\n".to_string(), vec!["`charge` (a `server fn`) takes money (its parameter `price` is `money`) and writes (`accounts.deposit`, a call of the service `accounts`)"]),
+        ("type", "type Pay = { to: str, amount: dec }\nroute POST /pay { json: { p: Pay } } = {\n    accounts.deposit(p.to, 1)\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay` takes money (its `p` is a `Pay`, which holds money)"]),
+        ("path", "route POST /pay/:to/:amount(dec) = {\n    accounts.deposit(to, 1)\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay/:to/:amount(dec)` takes money (its `amount` is `dec`)"]),
+        ("named", "route POST /pay { form: { to: str, amount: str } } = {\n    let d = dec(amount)\n    accounts.deposit(to, int(d))\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay` takes money (its `amount` reaches `dec(...)`)"]),
+        ("module", "route POST /pay { form: { to: str, amount: str } } = {\n    let d = money.parse(amount, \"USD\")\n    accounts.deposit(to, d.minor)\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay` takes money (its `amount` reaches `money.parse"]),
+        // A service function that surely writes nothing: the door is not named.
+        ("reads", "route POST /see { form: { to: str, amount: dec } } = {\n    str(accounts.balance(to))\n}\n".to_string(), vec![]),
+        // Both, in one program: the writer alone.
+        ("both", "route POST /see { form: { to: str, amount: dec } } = {\n    str(accounts.balance(to))\n}\nroute POST /pay { form: { to: str, amount: dec } } = {\n    accounts.deposit(to, 1)\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay` takes money"]),
+        // No money anywhere, and money with no door but a GET: nothing is named.
+        ("plain", "route POST /pay { form: { to: str } } = {\n    accounts.deposit(to, 1)\n    \"ok\"\n}\n".to_string(), vec![]),
+        ("get-only", "route GET /show = str(dec(\"1.5\")) + str(accounts.balance(\"x\"))\n".to_string(), vec![]),
+    ] {
+        let d = folder(&format!("svc-{name}"), &[("main.qwe", format!("{head}{main}")), ("svc.qwe", svc.to_string())]);
+        let all = said_of(&d);
+        assert!(!all.iter().any(|m| m.contains(": error")), "{}: {:?}", name, all);
+        let m = doors(&d);
+        assert_eq!(m.len(), named.len(), "{}: {:?}", name, all);
+        for (got, want) in m.iter().zip(&named) {
+            assert!(got.contains(want), "{}: {}", name, got);
+        }
+    }
+    // A service file that does not read: its own error is said, and the call counts as a write.
+    let d = folder("svc-broken", &[("main.qwe", format!("{head}route POST /pay {{ form: {{ to: str, amount: dec }} }} = {{\n    accounts.deposit(to, 1)\n    \"ok\"\n}}\n")), ("svc.qwe", "server fn deposit(who: str, cents: int) {\n    return (\n".to_string())]);
+    let all = said_of(&d);
+    assert!(all.iter().any(|m| m.starts_with("svc.qwe:")), "{:?}", all);
+    assert_eq!(doors(&d).len(), 1, "{:?}", all);
+    // Two services, one of which the money door calls: each answers for its own function.
+    let d = folder("svc-two", &[
+        ("main.qwe", "service accounts = \"svc.qwe\"\nservice notes = \"notes.qwe\"\nroute POST /note { form: { to: str, amount: dec } } = {\n    str(notes.count(to))\n}\nroute POST /pay { form: { to: str, amount: dec } } = {\n    accounts.deposit(to, 1)\n    \"ok\"\n}\n".to_string()),
+        ("svc.qwe", svc.to_string()),
+        ("notes.qwe", "server fn count(who: str) {\n    return len(who)\n}\n".to_string()),
+    ]);
+    let m = doors(&d);
+    assert_eq!(m.len(), 1, "{:?}", said_of(&d));
+    assert!(m[0].contains("`POST /pay` takes money"), "{}", m[0]);
+}
+
+#[test]
+fn q1850_idempotent_found_in_one_helper_ends_the_walk_and_a_record_is_read_three_types_deep() {
+    let write = "    db.exec(\"insert into payments (who, amount) values (?, ?)\", \"x\", \"y\")";
+    // Two helpers, the one read first answering through `idempotent`: the door is not named, in
+    // either order of the calls.
+    for (name, body) in [("last", "    note(to)\n    settle(to)"), ("first", "    settle(to)\n    note(to)")] {
+        let src = format!("fn note(t) {{\n    print(t)\n}}\nfn settle(t) {{\n    return idempotent(() => {{\n{write}\n        \"ok\"\n    }})\n}}\nroute POST /pay {{ form: {{ to: str, amount: dec }} }} = {{\n{body}\n}}\n");
+        let all = said(&format!("cov-idem-{name}"), &format!("{TABLE}{src}"));
+        assert!(!all.iter().any(|m| m.contains(": error") || m.contains("takes money")), "{}: {:?}", name, all);
+    }
+    // A record that holds money in a record of its own, and one type further, is read; types
+    // that name each other end, and hold none.
+    let door = format!("route POST /pay {{ json: {{ p: Outer }} }} = {{\n{write}\n    \"ok\"\n}}\n");
+    let one = format!("type Inner = {{ amount: dec }}\ntype Outer = {{ inner: Inner }}\n{door}");
+    assert_eq!(money_doors("cov-deep-one", &one).len(), 1);
+    let near = format!("type Inner = {{ amount: dec }}\ntype Mid = {{ inner: Inner }}\ntype Outer = {{ mid: Mid }}\n{door}");
+    let m = money_doors("cov-deep-near", &near);
+    assert_eq!(m.len(), 1, "{:?}", m);
+    assert!(m[0].contains("its `p` is a `Outer`, which holds money"), "{}", m[0]);
+    let ring = format!("type Inner = {{ outer: Outer? }}\ntype Outer = {{ inner: Inner? }}\n{door}");
+    let all = said("cov-deep-ring", &format!("{TABLE}{ring}"));
+    assert!(!all.iter().any(|m| m.contains("takes money")), "{:?}", all);
+}
+

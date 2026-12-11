@@ -3853,7 +3853,8 @@ fn check_source_in(src: &str, file: &str, base_dir: &Path, overrides: HashMap<Pa
             }
             let mut order = Vec::new();
             c.expand(stmts, main, &src_dir, &mut seen, &mut order);
-            c.services_read();
+            c.may_money = may_take_money(&order);
+            c.services_read(c.may_money);
             // A script beside an app is not the app (FEEDBACK72.md, Q-1012; branch feedback72-81).
             let serves = serves_pages(&order);
             let mut focus = Vec::new();
@@ -4477,6 +4478,10 @@ struct Checker {
     /// None where its code could not be read (FEEDBACK56.md, Q-853, B.3, found in review; Part F;
     /// branch feedback56).
     service_closed: std::cell::RefCell<HashMap<String, Option<HashMap<String, ServiceFn>>>>,
+    /// Whether a door of the program may take money (`may_take_money`): where none may, and no
+    /// form posts without a key, `money_doors_said` reads nothing (FEEDBACK116.md, Q-1850; branch
+    /// feedback116).
+    may_money: bool,
     /// What each function's own code and each record's defaults were found to do, read once a
     /// check however many tools reach them, and how many were read (found in review).
     reached_fns: std::cell::RefCell<HashMap<usize, Arc<Reached>>>,
@@ -4791,6 +4796,7 @@ impl Checker {
             services_elsewhere: HashSet::new(),
             service_files: HashMap::new(),
             service_closed: Default::default(),
+            may_money: false,
             reached_fns: Default::default(),
             reached_all: Default::default(),
             ordered: Default::default(),
@@ -5476,7 +5482,7 @@ impl Checker {
     /// being checked, a type a `use` after the `service` line brings among them (found in review;
     /// FEEDBACK87.md, Q-1370, and FEEDBACK89.md, Q-1393; branch feedback86-89).
     #[allow(clippy::type_complexity)]
-    fn services_read(&mut self) {
+    fn services_read(&mut self, facts: bool) {
         let pending = std::mem::take(&mut self.services_pending);
         if pending.is_empty() {
             return;
@@ -5498,8 +5504,18 @@ impl Checker {
             // Read again only when a tool calls it (`service_stays_inside`).
             self.service_files.insert(name.clone(), full.clone());
             if first {
+                // Where a door of this program may take money, what each of the service's server
+                // fns does is asked of this check, the one it gets anyway: the money rule would
+                // otherwise check the file a second time, whole, for it (`service_fn`; +15% of
+                // `quillo check app/bank/main.qwe`, measured) (FEEDBACK116.md, Q-1850; branch
+                // feedback116).
+                let asked = SERVER_FN_FACTS.with(|x| x.replace(facts));
                 let sub = check_file_opts(&full, HashMap::new(), self.options());
+                SERVER_FN_FACTS.with(|x| x.set(asked));
                 SERVICE_CHECKS.with(|c| c.borrow_mut().remove(&key));
+                if facts {
+                    self.service_closed.borrow_mut().insert(name.clone(), Some(service_fns(&sub)));
+                }
                 SERVICE_RECORDS.with(|c| c.borrow_mut().insert(key.clone(), Arc::new(sub.records.clone())));
                 // `service mcp /billing`: billing's own tools are this program's too,
                 // as `billing.<name>`, a name MCP allows (FEEDBACK56.md, Part F, B.1;
@@ -6678,16 +6694,7 @@ impl Checker {
             SERVER_FN_FACTS.with(|x| x.set(asked));
             SERVICE_CHECKS.with(|c| c.borrow_mut().remove(&key));
             self.walked.set(self.walked.get() + sub.walked);
-            let net = crate::ast::effect_bit("net");
-            Some(
-                sub.server_fns
-                    .iter()
-                    .map(|x| {
-                        let sure = x.uncertain.is_none();
-                        (x.def.name.clone(), ServiceFn { inside: sure && x.open.is_none() && x.effects & net == 0, asks: x.asks, writes: x.writes.is_some(), sure, sure_writes: x.sure_writes.is_some() })
-                    })
-                    .collect::<HashMap<_, _>>(),
-            )
+            Some(service_fns(&sub))
         });
         let found = read.as_ref().and_then(|m| m.get(f)).copied();
         self.service_closed.borrow_mut().insert(s.to_string(), read);
@@ -11599,7 +11606,7 @@ impl Checker {
     #[inline(never)]
     fn money_doors_said(&mut self, order: &[Item], cx: &GetCx, seen: &mut GetSeen) {
         let keyless = std::mem::take(&mut self.keyless_posts);
-        if self.quiet > 0 {
+        if !self.may_money && keyless.is_empty() {
             return;
         }
         // The builtin, where the program has no function of that name (its own is used everywhere).
@@ -11616,7 +11623,16 @@ impl Checker {
                 Some((var.clone(), format!("whose record `{}` has `{}: {}`", ty, name, t.text())))
             })
             .collect();
-        let mut uses: HashMap<String, MoneyUse> = HashMap::new();
+        // The program's functions by number, each one's own code read once (`uses`, with the numbers
+        // of those it names), and the door that last reached each (`reached`): a door's walk of
+        // what it reaches then copies no name (measured: this walk was most of the rule's cost
+        // in a program with no money door).
+        let names: Vec<&String> = cx.fns.keys().collect();
+        let ids: HashMap<&str, u32> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i as u32)).collect();
+        let mut uses: Vec<Option<(MoneyUse, Vec<u32>)>> = Vec::new();
+        uses.resize_with(names.len(), || None);
+        let mut reached: Vec<u32> = vec![0; names.len()];
+        let mut door_n = 0u32;
         let mut flow = MoneyFlow { fns: cx.fns, words: &words, made: HashMap::new(), open: Vec::new() };
         let mut found: Vec<(Arc<str>, u32, String)> = Vec::new();
         let mut answered: Option<HashSet<String>> = None;
@@ -11649,21 +11665,24 @@ impl Checker {
             // feedback56.rs's q858 counts those reads).
             let is_fn = |n: &str| cx.fns.contains_key(n);
             let mut all = money_use(&code, &params, &words, &money_tables, &is_fn, None);
-            let mut todo: Vec<String> = std::mem::take(&mut all.calls);
-            let mut done: HashSet<String> = HashSet::new();
-            while let Some(name) = todo.pop() {
+            let mut todo: Vec<u32> = all.calls.iter().filter_map(|c| ids.get(c.as_str()).copied()).collect();
+            door_n += 1;
+            while let Some(i) = todo.pop() {
                 if all.idempotent {
                     break;
                 }
-                let Some(d) = cx.fns.get(name.as_str()) else { continue };
-                if !done.insert(name.clone()) {
+                let at = i as usize;
+                if std::mem::replace(&mut reached[at], door_n) == door_n {
                     continue;
                 }
-                let u = uses.entry(name.clone()).or_insert_with(|| {
+                let (u, calls) = uses[at].get_or_insert_with(|| {
+                    let d = &cx.fns[names[at]];
                     let params: Vec<String> = d.params.iter().map(|p| p.name.to_string()).collect();
-                    money_use(&fn_code(d), &params, &words, &money_tables, &is_fn, Some(&name))
+                    let u = money_use(&fn_code(d), &params, &words, &money_tables, &is_fn, Some(names[at]));
+                    let calls = u.calls.iter().filter_map(|c| ids.get(c.as_str()).copied()).collect();
+                    (u, calls)
                 });
-                todo.extend(u.calls.iter().cloned());
+                todo.extend_from_slice(calls);
                 all.idempotent |= u.idempotent;
                 all.maker |= u.maker;
                 if all.money.is_none() {
@@ -16424,15 +16443,8 @@ impl Checker {
                     bound.push(f.name.clone());
                     !(ends && last)
                 }
-                Stmt::State(n, _, _) => {
-                    bound.push(n.clone());
-                    !(ends && last)
-                }
                 Stmt::Expr(e) if ends && last => self.local_value(e, bound, judged, hops, depth),
-                Stmt::Expr(Expr::If(_, a, b)) => [Some(&**a), b.as_deref()].into_iter().flatten().all(|branch| match branch {
-                    Expr::Block(inner) => self.local_block(inner, bound, judged, hops, depth + 1, false),
-                    _ => true,
-                }),
+                Stmt::Expr(Expr::If(_, a, b)) => [Some(&**a), b.as_deref()].into_iter().flatten().all(|branch| if let Expr::Block(inner) = branch { self.local_block(inner, bound, judged, hops, depth + 1, false) } else { true }),
                 _ => !(ends && last),
             };
             if !ok {
@@ -20760,6 +20772,55 @@ fn pattern_takes(p: &Pattern) -> Option<String> {
     }
 }
 
+/// What each `server fn` of a service does, from its check (`Checker::service_fn`).
+fn service_fns(sub: &Analysis) -> HashMap<String, ServiceFn> {
+    let net = crate::ast::effect_bit("net");
+    sub.server_fns
+        .iter()
+        .map(|x| {
+            let sure = x.uncertain.is_none();
+            (x.def.name.clone(), ServiceFn { inside: sure && x.open.is_none() && x.effects & net == 0, asks: x.asks, writes: x.writes.is_some(), sure, sure_writes: x.sure_writes.is_some() })
+        })
+        .collect()
+}
+
+/// Whether a door of the program may take money, read from its text alone and widely: it has a
+/// door (a route that is not a GET, a `server fn`) and names `dec` or `money` somewhere, in a
+/// type or in its code. Where it may, its services' checks are asked what their server fns do
+/// (`Checker::services_read`); where it may not, `money_doors_said` asks nothing of them
+/// (FEEDBACK116.md, Q-1850; branch feedback116).
+fn may_take_money(order: &[Item]) -> bool {
+    let door = |s: &Stmt| match s {
+        Stmt::Route(r) => r.method != "GET" && r.method != crate::ast::GUARD_METHOD,
+        Stmt::Fn(d) => d.server,
+        _ => false,
+    };
+    if !order.iter().any(|it| door(&it.stmt)) {
+        return false;
+    }
+    let none = HashMap::new();
+    let typed = |s: &Stmt| match s {
+        Stmt::Type(t) => ty_is_money(&t.ty, &none, 0),
+        Stmt::Route(r) => {
+            [&r.body_pat, &r.query].into_iter().flatten().chain(r.guards.iter()).any(|p| pattern_money(p, &none, 0).is_some())
+                || r.path.iter().any(|s| matches!(s, Seg::Param(_, Some(t), _) if t == "dec" || t == "money"))
+        }
+        Stmt::Fn(d) => d.params.iter().any(|p| p.ty.as_ref().is_some_and(|t| ty_is_money(t, &none, 0))),
+        _ => false,
+    };
+    if order.iter().any(|it| typed(&it.stmt)) {
+        return true;
+    }
+    let mut named = false;
+    for it in order {
+        walk_stmts(std::slice::from_ref(&it.stmt), &mut |e| named |= matches!(e, Expr::Ident(n, _) if n == "dec" || n == "money"));
+        if named {
+            break;
+        }
+    }
+    named
+}
+
 /// One route's warning: its write(s) and its read of who the visitor is.
 /// Which of `idempotent`, `dec` and the `money` module are Quillo's own in this program, and not
 /// a name of the program's that hides them (`Checker::money_doors_said`).
@@ -20804,7 +20865,12 @@ fn money_use(code: &[&Expr], params: &[String], words: &MoneyWords, tables: &Has
                     u.calls.push(n.to_string());
                 }
             }
-            let Expr::Call(f, _, _) = x else { return };
+            let f = match x {
+                Expr::Call(f, _, _) => f,
+                // Piped to by its name alone (`amount | dec`).
+                Expr::Pipe(_, f, _) if !matches!(&**f, Expr::Call(..)) => f,
+                _ => return,
+            };
             match &**f {
                 Expr::Ident(n, _) if n == "idempotent" && words.idempotent && !own("idempotent") => u.idempotent = true,
                 Expr::Ident(n, _) if n == "dec" && words.dec => u.maker = true,
@@ -21011,12 +21077,14 @@ impl MoneyFlow<'_> {
 }
 
 /// Whether a type is, or holds, `money` or `dec`: itself, a list's items, a record's fields,
-/// and one of the program's record types by its name, three deep at most.
+/// and one of the program's record types by its name, six deep at most: a record whose field is
+/// a record whose field is money is read (three deep read no named record's own fields, found
+/// covering this branch's lines), and types that name each other end.
 fn ty_is_money(t: &Ty, types: &HashMap<&str, &TypeDef>, depth: u32) -> bool {
     if t.names.iter().any(|n| n == "money" || n == "dec") {
         return true;
     }
-    if depth >= 3 {
+    if depth >= 6 {
         return false;
     }
     t.elem.as_deref().is_some_and(|e| ty_is_money(e, types, depth + 1))
