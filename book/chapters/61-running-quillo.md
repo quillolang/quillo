@@ -53,6 +53,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--policy FILE` *(since 0.7)* | before a deploy, or on a server you share: narrow what the program may do, after the host's layers (`/etc/quillo/policy.toml`, what it includes, `policy.d/`, `$QUILLO_POLICY_PATH`) and before the `quillo.policy` beside it; may be given more than once (see [The policy](#the-policy)). `quillo policy` shows what is in force |
 | `--no-build` *(since 0.7)* | on a server with no Rust, or one that must never run cargo: load only libraries `quillo build` made, as `.quillo/plugins.lock` names them (see [Rust](#rust)) |
 | `--no-check` | when the program is known to check (a deploy that ran `quillo check` already) and starting must be quick: skip the static checks |
+| `--secure` *(since 0.8.30)* | in production, and in CI: each warning of a security risk stops the start as an error, a weak start is refused, and a request with no key does not run `idempotent`; the same as `[run] secure = true` in `quillo.policy` (see [Held to its security checks](#held-to-its-security-checks---secure)); `fcgi`, `mcp` and `build --binary` take it too |
 | `--max-body N` | when visitors send larger files or bodies than 10MB: the largest request body to accept, a size such as `50MB` (`KB`, `MB` and `GB`, in any case, are 1024-based) or bytes; default 10MB; a larger body gets 413 (see [Uploads](#uploads)) |
 | `--max-compute 2s` *(since 0.7)* | when a request that computes for long must not hold up the others: end one that computes this long without letting go, as a 500 (see [Concurrency](#concurrency-and-reloading)) |
 | `--max-memory 512MB` *(since 0.8.7)* | end a request that would make one value (a text, a list, a map, a body or file read, a fetched answer) bigger than this, as a 500; sizes as `--max-body`, at least `64KB`; unset, nothing is checked (see [Concurrency](#concurrency-and-reloading)) |
@@ -101,7 +102,9 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 eight files of `app/`: a database with a migration, a component, files served.
 `--minimal` writes three: `main.qwe`, `lib/greet.qwe` and `ui/page.qwe`, a page, a
 component and a function both sides use. Both get a `.gitignore` (`*.db`, `*.db-wal`,
-`*.db-shm`, `.env`, `.env.*`, `.quillo/`), and `--binary` copies this `quillo` into
+`*.db-shm`, `.env`, `.env.*`, `.quillo/`) and, since 0.8.30, a `quillo.policy` that says
+`[run] secure = true` (see [Held to its security checks](#held-to-its-security-checks---secure)),
+and `--binary` copies this `quillo` into
 `<folder>/.quillo/bin/quillo`. It refuses a folder that is not empty (an empty one, or one
 holding only `.git`, is used) and a name Windows refuses (`con`, `aux`, `nul`, `prn`,
 `com1` to `com9`, `lpt1` to `lpt9`, any of `<>:"|?*\`, a trailing dot or space, a line
@@ -161,6 +164,7 @@ Their options, given after the command as `quillo run`'s are:
 | Command and option | What it does, and when to give it |
 |---|---|
 | `quillo check --strict-null` | to find where a value may be null and null does not work (see [Checking](#checking)); `check` only, not `run` |
+| `quillo check --secure` *(since 0.8.30)* | in CI: each warning of a security risk is an error, and the check fails (see [Held to its security checks](#held-to-its-security-checks---secure)); not needed where `quillo.policy` says `secure = true` |
 | `quillo check --policy FILE` *(since 0.7)* | before a deploy to a server with a policy: check the program as it would run under it (see [The policy](#the-policy)) |
 | `quillo test [<path>] [--filter PATTERN]` | discover and run `test fn` tests in the program and its `tests/` folder in fresh sandboxes (in-memory SQLite; no live DB or network; see [Testing](#testing)) |
 | `quillo build --binary`, `-o FILE`, `--target TRIPLE`, `--data DIR`, `--max-js BYTES` *(since 0.8.21)* | prebuild client bundles (`.quillo/client/`) and Rust plugins, or pack a single self-extracting binary; refuse `--binary` client JS over `--max-js` |

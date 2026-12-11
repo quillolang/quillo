@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+`--secure`: one switch that holds a program to the security checks Quillo already makes (`FEEDBACK116`, `Q-1850`–`Q-1854`).
+
+### Added
+
+- `--secure` on `quillo check`, `run`, `fcgi`, `mcp` and `build --binary`, and `[run] secure = true` in a policy file (a forced value, as `check = true` is; `quillo policy` shows the file that said it). Under it each warning of a security risk is an error, its words unchanged and ` (--secure)` after them; a weak start is refused, exit 2, naming the option or the variable; and a request that reaches `idempotent` with no key is answered 400 unless the call says `{ required: false }`. The editor shows those warnings as errors where the program's policy says so. See "Held to its security checks: `--secure`" in the guide (`FEEDBACK116`, `Q-1852`).
+- `quillo check` warns of a route that is not a `GET`, or a `server fn`, that takes money and writes with no `idempotent`: a field, an address parameter or a parameter typed `dec` or `money` (itself or through a record type), a value of the request that reaches `dec(...)`, `money.of`, `money.parse` or `money.from_minor`, or a write to a `table` whose record holds money. Names are not read. Where no money moves, `quillo confirm --not-money "POST /weigh"` keeps that answer in `quillo.confirmed` (`Q-1850`).
+- `quillo check` warns of a form without the `idempotent` attribute that posts to a route which answers through `idempotent`: it sends no key, so the route runs each time (`Q-1851`).
+- A start that listens beyond this machine over plain HTTP (no `--https`, no `--trust-proxy`, `--plain-http` not said), or with no `QUILLO_SECRET` in a program that uses sessions, `notification` or a `service`, says so once. Under `--secure` it is refused (`Q-1854`).
+- `quillo new` writes a `quillo.policy` with `[run] secure = true` into the new program. A program written before opts in with the same two lines. On `127.0.0.1` with no proxy, `--watch`, a key made at start and no `quillo.confirmed` stay allowed under it.
+
+### Changed
+
+- Under `--secure` only: refused are `--no-check`, `--plain-http`, `--allow-path /` and a `QUILLO_SECRET` shorter than 32 bytes; and, where others can reach the start (a host beyond loopback, a proxy trusted, a Unix socket, FastCGI), `--watch`, plain HTTP with no `--https` and no `--trust-proxy`, `--describe` and `--metrics` beyond loopback, no `QUILLO_SECRET` where the program needs one, and no complete `quillo.confirmed`. Without `--secure` nothing that started before is refused.
+
+### Fixed
+
+- The open-redirect warning is no longer given for a call of the program's own function whose every answer is a path of this site: `local_path(...) ?? "/"`, paths written out, or another such function. The warning's own advice, put in a function, was warned of again (`Q-1853`).
+
 ## 0.8.29 (2026-12-11)
 
 `quillo check` warns of a transaction that reads a table and then writes it with no lock, which is safe on SQLite and oversells on PostgreSQL and MySQL (`FEEDBACK115`, `Q-1830`–`Q-1832`); and a phone app can take back a notification it scheduled. Nothing to change when upgrading: the warning is new, and no program runs differently.

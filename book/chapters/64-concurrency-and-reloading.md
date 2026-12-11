@@ -705,6 +705,104 @@ What it reports:
 
 It is off by default, since anyone who can reach the server could read it.
 
+## Held to its security checks: `--secure`
+
+Quillo warns of what it can see is a security risk: SQL built from values, a redirect to
+where a visitor says, a `GET` that writes for whoever is signed in, a secret written in the
+source. A warning can be skipped. `--secure` makes them a gate, in three parts:
+
+| Part | When | What it does |
+|---|---|---|
+| The check | `quillo check --secure`, and the check `quillo run`, `quillo fcgi`, `quillo mcp` and `quillo build --binary` make with `--secure` | each warning of a security risk is an error, its words unchanged and ` (--secure)` after them; other warnings (an unused name, a link to no page) stay warnings |
+| The start | `quillo run`, `quillo fcgi`, `quillo mcp --serve` | a start that is weak is refused, exit 2, naming the option or the variable (below) |
+| Each request | a request that reaches [`idempotent`](#idempotent-requests) with no key | answered 400, and nothing runs, where the program did not say `{ required: false }` |
+
+It is said in one of two places, with the same meaning:
+
+```
+quillo run main.qwe --secure
+```
+
+```toml
+# quillo.policy, beside main.qwe: committed, so CI's `quillo check`, the editor and every
+# deploy hold the program to it
+[run]
+secure = true
+```
+
+The line in the [policy](#the-policy) is a forced value, as `check = true` is: no later
+layer and no command line turns it off, and a provider's layer holds every account to it.
+`quillo policy` shows the file that said it. `quillo new` writes that `quillo.policy` into
+a new program; a program written before opts in with the same two lines. A binary built
+with `quillo build --binary --secure` starts with it.
+
+**The warnings that become errors:** SQL built from values (`db.query`, `db.exec`, a table's
+name from a value); an `http.*` host from a value; `redirect` or a `location` header from a
+value (a function of the program's that answers `local_path(...) ?? "/"` or paths written
+out is followed, and is fine); `style` or `<style>` built from values; `file` with a
+request's path; an upload saved under the visitor's name; a group that guards its routes
+but not the `server fn`s their pages call; a `GET` that writes and reads who the visitor
+is; a visitor's answer with a `cache-control` a shared cache may keep; a `media.on` rule
+that never reads which stream is asked for; a page state from `env`, `read_file` or a
+`select *` row; a global written in a tenant's request; a `key` or `client_secret` written
+out; `idempotent` that reaches `http.post` or another program; and the two below.
+
+**A door that takes money.** `quillo check` warns of a route that is not a `GET`, or a
+`server fn`, that takes money and writes with no `idempotent`: sent twice (a second click,
+a form the browser sends again after a timeout) it pays twice.
+
+```quillo
+route POST /pay { form: { to: str, amount: dec } } = {
+    db.exec("insert into payments (who, amount) values (?, ?)", to, str(amount))
+    redirect("/")
+}
+```
+
+```
+main.qwe:1: warning: `POST /pay` takes money (its `amount` is `dec`) and writes (`db.exec("insert into payments (who, amount) values (?, ?)")`) with no `idempotent`: ...
+```
+
+A door takes money when a field of its pattern, a parameter of its address or a parameter
+of the function is typed `dec` or `money` (itself, or through a record type); when what the
+request gives it reaches `dec(...)`, `money.of`, `money.parse` or `money.from_minor`; or
+when it writes a [`table`](#standard-library-tables) whose record holds money. Names are not read: `amount`
+typed `str` and never made money is text. The fix is `idempotent(() => { ... })` around the
+work and the `idempotent` attribute on its form. A form without the attribute that posts
+to a route which answers through `idempotent` is warned of too, on the form's line: it
+sends no key, so the route would run each time.
+
+Where no money moves (a `dec` that is a weight), the project says so once, and the answer
+is kept in [`quillo.confirmed`](#what-a-program-reaches):
+
+```
+quillo confirm --not-money "POST /weigh"
+```
+
+The door is named as the warning names it (a `server fn` by its name), and must be one the
+check finds; later `quillo confirm`s keep the answer.
+
+**The starts that are refused.** On any listener: `--no-check`, `--plain-http`,
+`--allow-path /`, and a `QUILLO_SECRET` shorter than 32 bytes. And where others can reach
+the start (a `--host` beyond loopback, a proxy named by `--trust-proxy`, a Unix socket,
+FastCGI):
+
+| Start | Why |
+|---|---|
+| `--watch`, `--watch=reload` | errors are shown on its pages (`--reload` is allowed) |
+| a `--host` beyond loopback with no `--https` and no `--trust-proxy` | plain HTTP to the network; `--trust-proxy` alone is enough: Quillo takes it that the proxy ends TLS |
+| `--describe`, `--metrics` on a `--host` beyond loopback | anyone who reaches the server reads them |
+| no `QUILLO_SECRET`, in a program that uses sessions, `notification` or a `service` | the key is made at start: a restart signs everyone out, and two servers do not share it |
+| no complete `quillo.confirmed` | what the program reaches is not confirmed (`quillo confirm` writes it) |
+
+A start on `127.0.0.1` with no proxy is your own machine: `--watch`, a key made at start
+and no `quillo.confirmed` stay allowed there, so a program held to `--secure` is worked on
+as any other. Without `--secure`, a start beyond loopback over plain HTTP, or with no
+`QUILLO_SECRET` in a program that needs one, says so once and starts.
+
+**What it does not do.** It adds no headers (`x-content-type-options`, `x-frame-options`
+and `SameSite=Lax` are sent already; a content security policy is the program's, with
+`site_headers`), no rate limits (the catalog's plugin does that), and it reads no names.
+
 ## The policy
 
 `with` limits what a function may do, from inside the program. A policy limits what the
@@ -832,7 +930,7 @@ set = { APP_ENV = "production" }  # what env("APP_ENV") gives, whatever .env say
 | Kind | Keys | |
 |---|---|---|
 | Off switches, `false` | `with` (`--with`), `watch` (`--watch`, `-w`, `--watch=reload`, `--reload`), `describe` (`--describe`), `plain_http` (`--plain-http`), `split` (`--split`, `--scale`, `--as-service`), `join` (`--join`, `--register`, `--allow-join`, `--join-as`, `--service`) | the option is refused with exit 2, naming the file: `quillo: --watch is turned off by the policy host.toml (run.watch = false)` |
-| Forced values | `check = true`, `log` (`"text"`, `"json"` or `"off"`), `base` (`"/shop"`), `listen = "unix"`, `trust_proxy` (a list of networks) | `check` refuses `--no-check`, and a start under `--watch` whose check fails stops; `base` refuses `--split`, whose services each take their own; `listen = "unix"` takes only `--listen unix:PATH` or `quillo fcgi`, with WebTransport off; `trust_proxy` is what every layer allows, and `--trust-proxy` may only name networks inside it |
+| Forced values | `check = true`, `secure = true` *(since 0.8.30)*, `log` (`"text"`, `"json"` or `"off"`), `base` (`"/shop"`), `listen = "unix"`, `trust_proxy` (a list of networks) | `secure` is [`--secure`](#held-to-its-security-checks---secure) on every command; `check` refuses `--no-check`, and a start under `--watch` whose check fails stops; `base` refuses `--split`, whose services each take their own; `listen = "unix"` takes only `--listen unix:PATH` or `quillo fcgi`, with WebTransport off; `trust_proxy` is what every layer allows, and `--trust-proxy` may only name networks inside it |
 | Ceilings | `instances`, `max_connections`, `connections_per_client`, `live_per_client`, `drain` (`"30s"`), `socket_mode` (`"660"`) | the least of the layers' and the option's holds, as `[limits]`' do; `max_connections` replaces the default the file descriptors give. A connection closed at a policy's connection ceiling names its file in the log: `quillo: a connection is closed as it comes: 500 connections are open, the most the policy /etc/quillo/policy.toml allows (run.max_connections)` |
 
 A plugin pinned by its hash *(since 0.8.11)*: `allow = ["qr@sha256:9f86d0..."]` lets `qr` load

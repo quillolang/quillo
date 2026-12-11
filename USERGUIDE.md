@@ -58,6 +58,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--policy FILE` *(since 0.7)* | before a deploy, or on a server you share: narrow what the program may do, after the host's layers (`/etc/quillo/policy.toml`, what it includes, `policy.d/`, `$QUILLO_POLICY_PATH`) and before the `quillo.policy` beside it; may be given more than once (see [The policy](#the-policy)). `quillo policy` shows what is in force |
 | `--no-build` *(since 0.7)* | on a server with no Rust, or one that must never run cargo: load only libraries `quillo build` made, as `.quillo/plugins.lock` names them (see [Rust](#rust)) |
 | `--no-check` | when the program is known to check (a deploy that ran `quillo check` already) and starting must be quick: skip the static checks |
+| `--secure` *(since 0.8.30)* | in production, and in CI: each warning of a security risk stops the start as an error, a weak start is refused, and a request with no key does not run `idempotent`; the same as `[run] secure = true` in `quillo.policy` (see [Held to its security checks](#held-to-its-security-checks---secure)); `fcgi`, `mcp` and `build --binary` take it too |
 | `--max-body N` | when visitors send larger files or bodies than 10MB: the largest request body to accept, a size such as `50MB` (`KB`, `MB` and `GB`, in any case, are 1024-based) or bytes; default 10MB; a larger body gets 413 (see [Uploads](#uploads)) |
 | `--max-compute 2s` *(since 0.7)* | when a request that computes for long must not hold up the others: end one that computes this long without letting go, as a 500 (see [Concurrency](#concurrency-and-reloading)) |
 | `--max-memory 512MB` *(since 0.8.7)* | end a request that would make one value (a text, a list, a map, a body or file read, a fetched answer) bigger than this, as a 500; sizes as `--max-body`, at least `64KB`; unset, nothing is checked (see [Concurrency](#concurrency-and-reloading)) |
@@ -106,7 +107,9 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 eight files of `app/`: a database with a migration, a component, files served.
 `--minimal` writes three: `main.qwe`, `lib/greet.qwe` and `ui/page.qwe`, a page, a
 component and a function both sides use. Both get a `.gitignore` (`*.db`, `*.db-wal`,
-`*.db-shm`, `.env`, `.env.*`, `.quillo/`), and `--binary` copies this `quillo` into
+`*.db-shm`, `.env`, `.env.*`, `.quillo/`) and, since 0.8.30, a `quillo.policy` that says
+`[run] secure = true` (see [Held to its security checks](#held-to-its-security-checks---secure)),
+and `--binary` copies this `quillo` into
 `<folder>/.quillo/bin/quillo`. It refuses a folder that is not empty (an empty one, or one
 holding only `.git`, is used) and a name Windows refuses (`con`, `aux`, `nul`, `prn`,
 `com1` to `com9`, `lpt1` to `lpt9`, any of `<>:"|?*\`, a trailing dot or space, a line
@@ -166,6 +169,7 @@ Their options, given after the command as `quillo run`'s are:
 | Command and option | What it does, and when to give it |
 |---|---|
 | `quillo check --strict-null` | to find where a value may be null and null does not work (see [Checking](#checking)); `check` only, not `run` |
+| `quillo check --secure` *(since 0.8.30)* | in CI: each warning of a security risk is an error, and the check fails (see [Held to its security checks](#held-to-its-security-checks---secure)); not needed where `quillo.policy` says `secure = true` |
 | `quillo check --policy FILE` *(since 0.7)* | before a deploy to a server with a policy: check the program as it would run under it (see [The policy](#the-policy)) |
 | `quillo test [<path>] [--filter PATTERN]` | discover and run `test fn` tests in the program and its `tests/` folder in fresh sandboxes (in-memory SQLite; no live DB or network; see [Testing](#testing)) |
 | `quillo build --binary`, `-o FILE`, `--target TRIPLE`, `--data DIR`, `--max-js BYTES` *(since 0.8.21)* | prebuild client bundles (`.quillo/client/`) and Rust plugins, or pack a single self-extracting binary; refuse `--binary` client JS over `--max-js` |
@@ -5831,7 +5835,9 @@ curl -i localhost:8080/_quillo/rpc/transfer -H "Idempotency-Key: k-77" --json '[
   own, so two accounts may use one key; clients sharing keys without it get the 409, so
   pass `{ user }` or use unique keys. A header key and a form field's key are two keys,
   and rows from before 0.8 have no owners.
-- Without the header, `f` simply runs; `{ required: true }` answers 400 instead.
+- Without the header, `f` simply runs; `{ required: true }` answers 400 instead. Under
+  [`--secure`](#held-to-its-security-checks---secure) *(since 0.8.30)* a request with no
+  key is answered 400 unless the call says `{ required: false }`.
   Outside a request (a script, a job), `f` runs.
 - **A plain form** cannot send a header, so `<form method="post" idempotent>` carries a key
   of its own, made as the page is rendered, in a hidden field (`_idempotency_key`) that
@@ -11219,6 +11225,104 @@ What it reports:
 
 It is off by default, since anyone who can reach the server could read it.
 
+### Held to its security checks: `--secure`
+
+Quillo warns of what it can see is a security risk: SQL built from values, a redirect to
+where a visitor says, a `GET` that writes for whoever is signed in, a secret written in the
+source. A warning can be skipped. `--secure` makes them a gate, in three parts:
+
+| Part | When | What it does |
+|---|---|---|
+| The check | `quillo check --secure`, and the check `quillo run`, `quillo fcgi`, `quillo mcp` and `quillo build --binary` make with `--secure` | each warning of a security risk is an error, its words unchanged and ` (--secure)` after them; other warnings (an unused name, a link to no page) stay warnings |
+| The start | `quillo run`, `quillo fcgi`, `quillo mcp --serve` | a start that is weak is refused, exit 2, naming the option or the variable (below) |
+| Each request | a request that reaches [`idempotent`](#idempotent-requests) with no key | answered 400, and nothing runs, where the program did not say `{ required: false }` |
+
+It is said in one of two places, with the same meaning:
+
+```
+quillo run main.qwe --secure
+```
+
+```toml
+# quillo.policy, beside main.qwe: committed, so CI's `quillo check`, the editor and every
+# deploy hold the program to it
+[run]
+secure = true
+```
+
+The line in the [policy](#the-policy) is a forced value, as `check = true` is: no later
+layer and no command line turns it off, and a provider's layer holds every account to it.
+`quillo policy` shows the file that said it. `quillo new` writes that `quillo.policy` into
+a new program; a program written before opts in with the same two lines. A binary built
+with `quillo build --binary --secure` starts with it.
+
+**The warnings that become errors:** SQL built from values (`db.query`, `db.exec`, a table's
+name from a value); an `http.*` host from a value; `redirect` or a `location` header from a
+value (a function of the program's that answers `local_path(...) ?? "/"` or paths written
+out is followed, and is fine); `style` or `<style>` built from values; `file` with a
+request's path; an upload saved under the visitor's name; a group that guards its routes
+but not the `server fn`s their pages call; a `GET` that writes and reads who the visitor
+is; a visitor's answer with a `cache-control` a shared cache may keep; a `media.on` rule
+that never reads which stream is asked for; a page state from `env`, `read_file` or a
+`select *` row; a global written in a tenant's request; a `key` or `client_secret` written
+out; `idempotent` that reaches `http.post` or another program; and the two below.
+
+**A door that takes money.** `quillo check` warns of a route that is not a `GET`, or a
+`server fn`, that takes money and writes with no `idempotent`: sent twice (a second click,
+a form the browser sends again after a timeout) it pays twice.
+
+```quillo
+route POST /pay { form: { to: str, amount: dec } } = {
+    db.exec("insert into payments (who, amount) values (?, ?)", to, str(amount))
+    redirect("/")
+}
+```
+
+```
+main.qwe:1: warning: `POST /pay` takes money (its `amount` is `dec`) and writes (`db.exec("insert into payments (who, amount) values (?, ?)")`) with no `idempotent`: ...
+```
+
+A door takes money when a field of its pattern, a parameter of its address or a parameter
+of the function is typed `dec` or `money` (itself, or through a record type); when what the
+request gives it reaches `dec(...)`, `money.of`, `money.parse` or `money.from_minor`; or
+when it writes a [`table`](#tables) whose record holds money. Names are not read: `amount`
+typed `str` and never made money is text. The fix is `idempotent(() => { ... })` around the
+work and the `idempotent` attribute on its form. A form without the attribute that posts
+to a route which answers through `idempotent` is warned of too, on the form's line: it
+sends no key, so the route would run each time.
+
+Where no money moves (a `dec` that is a weight), the project says so once, and the answer
+is kept in [`quillo.confirmed`](#what-a-program-reaches):
+
+```
+quillo confirm --not-money "POST /weigh"
+```
+
+The door is named as the warning names it (a `server fn` by its name), and must be one the
+check finds; later `quillo confirm`s keep the answer.
+
+**The starts that are refused.** On any listener: `--no-check`, `--plain-http`,
+`--allow-path /`, and a `QUILLO_SECRET` shorter than 32 bytes. And where others can reach
+the start (a `--host` beyond loopback, a proxy named by `--trust-proxy`, a Unix socket,
+FastCGI):
+
+| Start | Why |
+|---|---|
+| `--watch`, `--watch=reload` | errors are shown on its pages (`--reload` is allowed) |
+| a `--host` beyond loopback with no `--https` and no `--trust-proxy` | plain HTTP to the network; `--trust-proxy` alone is enough: Quillo takes it that the proxy ends TLS |
+| `--describe`, `--metrics` on a `--host` beyond loopback | anyone who reaches the server reads them |
+| no `QUILLO_SECRET`, in a program that uses sessions, `notification` or a `service` | the key is made at start: a restart signs everyone out, and two servers do not share it |
+| no complete `quillo.confirmed` | what the program reaches is not confirmed (`quillo confirm` writes it) |
+
+A start on `127.0.0.1` with no proxy is your own machine: `--watch`, a key made at start
+and no `quillo.confirmed` stay allowed there, so a program held to `--secure` is worked on
+as any other. Without `--secure`, a start beyond loopback over plain HTTP, or with no
+`QUILLO_SECRET` in a program that needs one, says so once and starts.
+
+**What it does not do.** It adds no headers (`x-content-type-options`, `x-frame-options`
+and `SameSite=Lax` are sent already; a content security policy is the program's, with
+`site_headers`), no rate limits (the catalog's plugin does that), and it reads no names.
+
 ### The policy
 
 `with` limits what a function may do, from inside the program. A policy limits what the
@@ -11346,7 +11450,7 @@ set = { APP_ENV = "production" }  # what env("APP_ENV") gives, whatever .env say
 | Kind | Keys | |
 |---|---|---|
 | Off switches, `false` | `with` (`--with`), `watch` (`--watch`, `-w`, `--watch=reload`, `--reload`), `describe` (`--describe`), `plain_http` (`--plain-http`), `split` (`--split`, `--scale`, `--as-service`), `join` (`--join`, `--register`, `--allow-join`, `--join-as`, `--service`) | the option is refused with exit 2, naming the file: `quillo: --watch is turned off by the policy host.toml (run.watch = false)` |
-| Forced values | `check = true`, `log` (`"text"`, `"json"` or `"off"`), `base` (`"/shop"`), `listen = "unix"`, `trust_proxy` (a list of networks) | `check` refuses `--no-check`, and a start under `--watch` whose check fails stops; `base` refuses `--split`, whose services each take their own; `listen = "unix"` takes only `--listen unix:PATH` or `quillo fcgi`, with WebTransport off; `trust_proxy` is what every layer allows, and `--trust-proxy` may only name networks inside it |
+| Forced values | `check = true`, `secure = true` *(since 0.8.30)*, `log` (`"text"`, `"json"` or `"off"`), `base` (`"/shop"`), `listen = "unix"`, `trust_proxy` (a list of networks) | `secure` is [`--secure`](#held-to-its-security-checks---secure) on every command; `check` refuses `--no-check`, and a start under `--watch` whose check fails stops; `base` refuses `--split`, whose services each take their own; `listen = "unix"` takes only `--listen unix:PATH` or `quillo fcgi`, with WebTransport off; `trust_proxy` is what every layer allows, and `--trust-proxy` may only name networks inside it |
 | Ceilings | `instances`, `max_connections`, `connections_per_client`, `live_per_client`, `drain` (`"30s"`), `socket_mode` (`"660"`) | the least of the layers' and the option's holds, as `[limits]`' do; `max_connections` replaces the default the file descriptors give. A connection closed at a policy's connection ceiling names its file in the log: `quillo: a connection is closed as it comes: 500 connections are open, the most the policy /etc/quillo/policy.toml allows (run.max_connections)` |
 
 A plugin pinned by its hash *(since 0.8.11)*: `allow = ["qr@sha256:9f86d0..."]` lets `qr` load

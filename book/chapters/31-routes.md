@@ -1247,7 +1247,9 @@ curl -i localhost:8080/_quillo/rpc/transfer -H "Idempotency-Key: k-77" --json '[
   own, so two accounts may use one key; clients sharing keys without it get the 409, so
   pass `{ user }` or use unique keys. A header key and a form field's key are two keys,
   and rows from before 0.8 have no owners.
-- Without the header, `f` simply runs; `{ required: true }` answers 400 instead.
+- Without the header, `f` simply runs; `{ required: true }` answers 400 instead. Under
+  [`--secure`](#held-to-its-security-checks---secure) *(since 0.8.30)* a request with no
+  key is answered 400 unless the call says `{ required: false }`.
   Outside a request (a script, a job), `f` runs.
 - **A plain form** cannot send a header, so `<form method="post" idempotent>` carries a key
   of its own, made as the page is rendered, in a hidden field (`_idempotency_key`) that
