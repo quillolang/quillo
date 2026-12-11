@@ -591,13 +591,19 @@ fn q1852_run_fcgi_mcp_and_a_binary_build_stop_on_a_security_warning_under_secure
         ("cmd-mcp", &["mcp", "main.qwe", "--secure"]),
         ("cmd-build", &["build", "main.qwe", "--binary", "--secure", "-o", "out"]),
     ] {
-        let (code, said) = cli(name, &[("main.qwe", src)], args);
+        // FastCGI is a start others reach: with what such a start needs (a complete
+        // quillo.confirmed), it gets as far as its check.
+        let d = folder(name, &[("main.qwe", src.to_string())]);
+        assert_eq!(start_in(&d, None, &["confirm", "--yes"]).0, Some(0));
+        let (code, said) = start_in(&d, Some(KEY), args);
         assert_eq!(code, Some(1), "{:?}: {}", args, said);
         assert!(said.contains(SQL_ERROR) && said.contains("(--secure)"), "{:?}: {}", args, said);
     }
     // And by the policy alone, with no option.
     for (name, args) in [("pol-run", &["run", "main.qwe", "--port", "18746"][..]), ("pol-fcgi", &["fcgi", "main.qwe"]), ("pol-mcp", &["mcp", "main.qwe"]), ("pol-build", &["build", "main.qwe", "--binary", "-o", "out"])] {
-        let (code, said) = cli(name, &[("main.qwe", src), ("quillo.policy", "[run]\nsecure = true\n")], args);
+        let d = folder(name, &[("main.qwe", src.to_string()), ("quillo.policy", "[run]\nsecure = true\n".to_string())]);
+        assert_eq!(start_in(&d, None, &["confirm", "--yes"]).0, Some(0));
+        let (code, said) = start_in(&d, Some(KEY), args);
         assert_eq!(code, Some(1), "{:?}: {}", args, said);
         assert!(said.contains(SQL_ERROR), "{:?}: {}", args, said);
     }
@@ -609,4 +615,217 @@ fn q1852_run_fcgi_mcp_and_a_binary_build_stop_on_a_security_warning_under_secure
     let (code, said) = cli("cmd-build-plain", &[("main.qwe", src)], &["build", "main.qwe", "--secure"]);
     assert_eq!(code, Some(2), "{}", said);
     assert!(said.contains("`--secure` goes with `--binary`") && said.contains("quillo check main.qwe --secure"), "{}", said);
+}
+
+// ---- Part 2 and Q-1854, slice 5: the starts `--secure` refuses, and what every start says ------
+
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+/// A program that uses sessions and serves nothing: a start that is not refused runs to its end.
+const SESSIONS: &str = "fn who() = session().user\nprint(\"done\")\n";
+
+/// `quillo <args>` in the folder `d`, with `QUILLO_SECRET` as given and no host policy.
+fn start_in(d: &std::path::Path, secret: Option<&str>, args: &[&str]) -> (Option<i32>, String) {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_quillo"));
+    c.args(args).current_dir(d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").env_remove("QUILLO_SECRET").env_remove("PORT").stdin(std::process::Stdio::null());
+    if let Some(s) = secret {
+        c.env("QUILLO_SECRET", s);
+    }
+    let out = c.output().unwrap();
+    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// `quillo run main.qwe <args>` of `src`, in a folder of its own; `confirmed`: with a complete
+/// `quillo.confirmed`.
+fn start(name: &str, src: &str, confirmed: bool, secret: Option<&str>, args: &[&str]) -> (Option<i32>, String) {
+    let d = folder(name, &[("main.qwe", src.to_string())]);
+    if confirmed {
+        let (code, said) = start_in(&d, None, &["confirm", "--yes"]);
+        assert_eq!(code, Some(0), "{}", said);
+    }
+    let all: Vec<&str> = ["run", "main.qwe"].into_iter().chain(args.iter().copied()).collect();
+    start_in(&d, secret, &all)
+}
+
+#[test]
+fn q1854_under_secure_weak_options_are_refused_on_any_listener() {
+    for (name, args, what) in [
+        ("no-check", &["--secure", "--no-check"][..], "quillo: --no-check is refused under --secure: "),
+        ("plain-http", &["--secure", "--plain-http"], "quillo: --plain-http is refused under --secure: "),
+        ("allow-root", &["--secure", "--allow-path", "/"], "quillo: --allow-path / is refused under --secure: "),
+        ("allow-root-2", &["--allow-path", "/usr/..", "--secure"], "quillo: --allow-path / is refused under --secure: "),
+    ] {
+        let (code, said) = start(&format!("weak-{name}"), SESSIONS, true, Some(KEY), args);
+        assert_eq!(code, Some(2), "{}: {}", name, said);
+        assert!(said.contains(what) && !said.contains("done"), "{}: {}", name, said);
+    }
+    // A folder that is not the root is the policy's and the option's own matter.
+    let (code, said) = start("weak-allow-here", SESSIONS, true, Some(KEY), &["--secure", "--allow-path", "."]);
+    assert_eq!(code, Some(0), "{}", said);
+    // Without `--secure` each is taken as before.
+    let (code, said) = start("weak-plain", SESSIONS, false, Some(KEY), &["--no-check", "--plain-http"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(said.contains("done"), "{}", said);
+}
+
+#[test]
+fn q1854_under_secure_a_short_secret_is_refused_at_31_bytes_and_taken_at_32() {
+    for short in ["x", &KEY[..31]] {
+        let (code, said) = start("short", SESSIONS, false, Some(short), &["--secure"]);
+        assert_eq!(code, Some(2), "{}", said);
+        assert!(said.contains("quillo: this start is refused under --secure: QUILLO_SECRET is ") && said.contains("at least 32 random bytes") && !said.contains("done"), "{}", said);
+    }
+    let (code, said) = start("short-32", SESSIONS, false, Some(KEY), &["--secure"]);
+    assert_eq!(code, Some(0), "{}", said);
+    // In the program's `.env`, read before it is judged.
+    let d = folder("short-env", &[("main.qwe", SESSIONS.to_string()), (".env", "QUILLO_SECRET=abc\n".to_string())]);
+    let (code, said) = start_in(&d, None, &["run", "main.qwe", "--secure"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("QUILLO_SECRET is 3 bytes"), "{}", said);
+    // Without `--secure` it is the warning it was.
+    let (code, said) = start("short-plain", SESSIONS, false, Some("x"), &[]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(said.contains("QUILLO_SECRET is 1 byte;") && said.contains("done"), "{}", said);
+}
+
+#[test]
+fn q1854_under_secure_a_start_others_reach_is_refused_when_weak() {
+    for (name, args, what) in [
+        // Plain HTTP beyond this machine: no `--https`, no proxy trusted.
+        ("host", &["--secure", "--host", "0.0.0.0"][..], "quillo: --host 0.0.0.0 is refused under --secure: it would serve plain HTTP beyond this machine"),
+        ("host-6", &["--secure", "--host", "::"], "quillo: --host :: is refused under --secure: "),
+        ("host-lan", &["--secure", "--host", "192.168.1.20"], "quillo: --host 192.168.1.20 is refused under --secure: "),
+        // `--watch`, wherever others reach it.
+        ("watch-host", &["--secure", "--watch", "--host", "0.0.0.0"], "quillo: --watch is refused under --secure: "),
+        ("watch-proxy", &["--secure", "--watch", "--trust-proxy", "127.0.0.1"], "quillo: --watch is refused under --secure: "),
+        ("watch-reload", &["--secure", "--watch=reload", "--trust-proxy", "127.0.0.1"], "quillo: --watch is refused under --secure: "),
+        ("watch-socket", &["--secure", "--watch", "--listen", "unix:q.sock"], "quillo: --watch is refused under --secure: "),
+        // What the program tells of itself, to anyone who reaches it.
+        ("describe", &["--secure", "--host", "0.0.0.0", "--trust-proxy", "10.0.0.1", "--describe"], "quillo: --describe is refused under --secure: anyone who reaches --host 0.0.0.0 would read it"),
+        ("metrics", &["--secure", "--host", "0.0.0.0", "--trust-proxy", "10.0.0.1", "--metrics"], "quillo: --metrics is refused under --secure: "),
+    ] {
+        let (code, said) = start(&format!("open-{name}"), SESSIONS, true, Some(KEY), args);
+        assert_eq!(code, Some(2), "{}: {}", name, said);
+        assert!(said.contains(what) && !said.contains("done"), "{}: {}", name, said);
+        // Nothing was made for a run that did not start.
+        assert!(!said.contains(".quillo-secret"), "{}: {}", name, said);
+    }
+}
+
+#[test]
+fn q1854_under_secure_a_proxy_trusted_is_enough_and_loopback_is_the_developers() {
+    // Decision 3 (2026-12-11): `--trust-proxy` alone, judged at the start.
+    for (name, args) in [
+        ("proxy", &["--secure", "--trust-proxy", "127.0.0.1"][..]),
+        ("proxy-host", &["--secure", "--host", "0.0.0.0", "--trust-proxy", "10.0.0.1"]),
+        ("proxy-reload", &["--secure", "--reload", "--trust-proxy", "127.0.0.1"]),
+        ("proxy-describe", &["--secure", "--trust-proxy", "127.0.0.1", "--describe"]),
+        ("local", &["--secure"]),
+        ("local-name", &["--secure", "--host", "localhost"]),
+        ("local-6", &["--secure", "--host", "::1"]),
+        ("local-127", &["--secure", "--host", "127.0.0.2", "--metrics"]),
+    ] {
+        let (code, said) = start(&format!("ok-{name}"), SESSIONS, true, Some(KEY), args);
+        assert_eq!(code, Some(0), "{}: {}", name, said);
+        assert!(said.contains("done"), "{}: {}", name, said);
+    }
+    // On loopback with no proxy: no secret and no quillo.confirmed are the developer's own.
+    let (code, said) = start("ok-dev", SESSIONS, false, None, &["--secure"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(said.contains("done"), "{}", said);
+}
+
+#[test]
+fn q1854_under_secure_a_start_others_reach_needs_a_secret_where_the_program_uses_one() {
+    for (name, src, why) in [
+        ("session", SESSIONS, "it uses sessions (`session`)"),
+        ("set", "fn enter() = set_session({ user: 1 })\nprint(\"done\")\n", "it uses sessions (`session`)"),
+        ("end", "route POST /out = { end_session()\n \"bye\" }\nprint(\"done\")\n", "it uses sessions (`session`)"),
+        ("deep", "component Who() {\n    <p>{if true { str(session().user) } else { \"\" }}</p>\n}\nprint(\"done\")\n", "it uses sessions (`session`)"),
+    ] {
+        let (code, said) = start(&format!("secret-{name}"), src, true, None, &["--secure", "--trust-proxy", "127.0.0.1"]);
+        assert_eq!(code, Some(2), "{}: {}", name, said);
+        assert!(said.contains(&format!("quillo: a start with no QUILLO_SECRET is refused under --secure: {why}")) && !said.contains("done"), "{}: {}", name, said);
+        // An empty one is none.
+        let (code, _) = start(&format!("secret-empty-{name}"), src, true, Some(""), &["--secure", "--trust-proxy", "127.0.0.1"]);
+        assert_eq!(code, Some(2), "{}", name);
+    }
+    // In another file of the program.
+    let d = folder("secret-lib", &[("main.qwe", "use \"lib.qwe\"\nprint(\"done\")\n".to_string()), ("lib.qwe", "fn who() = session().user\n".to_string())]);
+    assert_eq!(start_in(&d, None, &["confirm", "--yes"]).0, Some(0));
+    let (code, said) = start_in(&d, None, &["run", "main.qwe", "--secure", "--trust-proxy", "127.0.0.1"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("a start with no QUILLO_SECRET is refused"), "{}", said);
+    // The same program with the secret in its `.env` starts.
+    std::fs::write(d.join(".env"), format!("QUILLO_SECRET={KEY}\n")).unwrap();
+    let (code, said) = start_in(&d, None, &["run", "main.qwe", "--secure", "--trust-proxy", "127.0.0.1"]);
+    assert_eq!(code, Some(0), "{}", said);
+    // A program that signs nothing needs none.
+    let (code, said) = start("secret-none", "print(\"done\")\n", true, None, &["--secure", "--trust-proxy", "127.0.0.1"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(said.contains("done"), "{}", said);
+}
+
+#[test]
+fn q1854_under_secure_a_start_others_reach_needs_a_complete_confirmed_file() {
+    // None.
+    let (code, said) = start("conf-none", SESSIONS, false, Some(KEY), &["--secure", "--trust-proxy", "127.0.0.1"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("quillo: --secure asks for a complete quillo.confirmed, and ") && said.contains("has none: so it does not start (`quillo confirm` writes it)") && !said.contains("done"), "{}", said);
+    // One that leaves out what the program now reaches.
+    let d = folder("conf-part", &[("main.qwe", SESSIONS.to_string())]);
+    assert_eq!(start_in(&d, None, &["confirm", "--yes"]).0, Some(0));
+    std::fs::write(d.join("main.qwe"), format!("{SESSIONS}fn far() = http.get(\"https://example.com/x\")\n")).unwrap();
+    let (code, said) = start_in(&d, Some(KEY), &["run", "main.qwe", "--secure", "--trust-proxy", "127.0.0.1"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("--secure asks for a complete quillo.confirmed, and quillo.confirmed leaves 1 thing out"), "{}", said);
+    // Confirmed again, it starts; and without `--secure` the same file only says what is left.
+    assert_eq!(start_in(&d, None, &["confirm", "--yes"]).0, Some(0));
+    let (code, said) = start_in(&d, Some(KEY), &["run", "main.qwe", "--secure", "--trust-proxy", "127.0.0.1"]);
+    assert_eq!(code, Some(0), "{}", said);
+    let (code, said) = start("conf-plain", SESSIONS, false, Some(KEY), &["--trust-proxy", "127.0.0.1"]);
+    assert_eq!(code, Some(0), "{}", said);
+}
+
+#[test]
+fn q1854_a_policy_that_says_secure_refuses_the_same_starts_and_names_its_file() {
+    let d = folder("pol-start", &[("main.qwe", SESSIONS.to_string()), ("quillo.policy", "[run]\nsecure = true\n".to_string())]);
+    assert_eq!(start_in(&d, None, &["confirm", "--yes"]).0, Some(0));
+    let (code, said) = start_in(&d, Some(KEY), &["run", "main.qwe", "--host", "0.0.0.0"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("quillo: --host 0.0.0.0 is refused under the policy quillo.policy (run.secure = true): "), "{}", said);
+    let (code, said) = start_in(&d, None, &["run", "main.qwe", "--trust-proxy", "127.0.0.1"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("a start with no QUILLO_SECRET is refused under the policy quillo.policy (run.secure = true): "), "{}", said);
+    // FastCGI is reached through a web server: held as a start behind a proxy is.
+    let (code, said) = start_in(&d, None, &["fcgi", "main.qwe"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("a start with no QUILLO_SECRET is refused"), "{}", said);
+    // And on loopback it starts.
+    let (code, said) = start_in(&d, None, &["run", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", said);
+}
+
+#[test]
+fn q1854_without_secure_an_open_start_says_what_is_weak_once_and_starts() {
+    let plain = "serves plain HTTP beyond this machine";
+    let unset = "quillo: QUILLO_SECRET is not set, and it uses sessions (`session`): the key is made at this start";
+    // The report's start: both, and it starts.
+    let (code, said) = start("warn-both", SESSIONS, false, None, &["--host", "0.0.0.0"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(said.contains(&format!("quillo: --host 0.0.0.0 {plain}")) && said.contains(unset) && said.contains("done"), "{}", said);
+    assert_eq!(said.matches(plain).count(), 1, "{}", said);
+    assert_eq!(said.matches("QUILLO_SECRET is not set").count(), 1, "{}", said);
+    // With a secret: the first alone. With `--plain-http`, said on purpose: the second alone.
+    let (_, said) = start("warn-plain", SESSIONS, false, Some(KEY), &["--host", "0.0.0.0"]);
+    assert!(said.contains(plain) && !said.contains("QUILLO_SECRET is not set"), "{}", said);
+    let (_, said) = start("warn-asked", SESSIONS, false, None, &["--host", "0.0.0.0", "--plain-http"]);
+    assert!(!said.contains(plain) && said.contains(unset), "{}", said);
+    // A proxy trusted: neither the first, nor, on loopback, the second.
+    let (_, said) = start("warn-proxy", SESSIONS, false, None, &["--trust-proxy", "127.0.0.1"]);
+    assert!(!said.contains(plain) && !said.contains("QUILLO_SECRET is not set"), "{}", said);
+    // On loopback, and in a program that signs nothing: not a word more than before.
+    let (_, said) = start("warn-local", SESSIONS, false, None, &[]);
+    assert_eq!(said, "done\n");
+    let (_, said) = start("warn-none", "print(\"done\")\n", false, None, &["--host", "0.0.0.0", "--plain-http"]);
+    assert_eq!(said, "done\n");
 }

@@ -1287,7 +1287,7 @@ fn mcp(file: &str, flags: &[String]) -> i32 {
     // how long a message may be (found in review: they were not read here).
     let policy = quillo::policy::get();
     policy.hold_limits();
-    if let Err(code) = before_the_program(file, &o) {
+    if let Err(code) = secure_start(file, &o, flags, serve, false).and_then(|()| before_the_program(file, &o)).and_then(|()| secure_start(file, &o, flags, serve, true)) {
         return code;
     }
     // Held to its quillo.confirmed as `quillo run` is; never asked, as stdin is the client's
@@ -2554,6 +2554,115 @@ fn run_instances(path: &Path, mut o: RunOptions, addr: &str) -> i32 {
     }
 }
 
+/// Whether `host` is this machine alone: a loopback address or its name.
+fn loopback_host(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// A start that is open and weak (FEEDBACK116.md, part 2 and Q-1854; branch feedback116). In
+/// every mode, one that listens beyond this machine over plain HTTP, or with no `QUILLO_SECRET`
+/// in a program that needs one, is said once: the log was `2 routes listening on
+/// http://0.0.0.0:PORT` and nothing else. Under `--secure` (the option, or a policy's `[run]
+/// secure = true`) such a start is refused, exit 2, naming the option or the variable and who
+/// asked: `--no-check`, `--plain-http`, `--allow-path /`, a `QUILLO_SECRET` shorter than 32
+/// bytes; and, where others can reach it (a host beyond loopback, a proxy trusted, a Unix
+/// socket, FastCGI), `--watch`, plain HTTP with no `--https` and no `--trust-proxy` (the user's
+/// decision 3 of 2026-12-11: `--trust-proxy` alone is enough, judged here and not on each
+/// request), `--describe` and `--metrics` beyond loopback, no `QUILLO_SECRET` where the program
+/// needs one, and no complete `quillo.confirmed`. A start on loopback with no proxy is the
+/// developer's own machine: `--watch` and a key made at start stay allowed there, so a program
+/// `quillo new` made with `secure = true` can be worked on. `listens`: it serves on a port
+/// (`quillo run`, `quillo mcp --serve`), not stdio alone. Called twice: before the program's
+/// `.env` is read, for its options, so that nothing is made or started for a run that is refused;
+/// and after (`env_read`), for its secret.
+fn secure_start(file: &str, o: &RunOptions, flags: &[String], listens: bool, env_read: bool) -> Result<(), i32> {
+    // A service its app started apart: the app was held, and it listens where the app says.
+    if o.as_service {
+        return Ok(());
+    }
+    let secure = quillo::policy::secure();
+    let fcgi = FCGI.load(std::sync::atomic::Ordering::Relaxed);
+    let host = o.host.as_deref().unwrap_or("127.0.0.1");
+    let socket = o.listen.is_some() || fcgi;
+    let beyond = listens && !socket && !loopback_host(host);
+    let proxied = quillo::httpd::trusts_proxies();
+    let open = beyond || socket || (listens && proxied);
+    let plain = beyond && !o.https && !proxied;
+    let no_secret = std::env::var("QUILLO_SECRET").map_or(true, |s| s.is_empty());
+    // What the program needs a secret for: read only where it matters, a start with none that
+    // others reach.
+    let needs = || {
+        let mut why = None;
+        let _ = quillo::native::walk_program(Path::new(file), &mut |_, stmts| {
+            if why.is_none() {
+                why = quillo::check::needs_secret(stmts);
+            }
+        });
+        why
+    };
+    let needs = if env_read && no_secret && (beyond || (secure && open)) { needs() } else { None };
+    if !secure {
+        if !env_read {
+            return Ok(());
+        }
+        if plain && given(flags, &["--plain-http"]).is_none() {
+            eprintln!("quillo: --host {} serves plain HTTP beyond this machine: anyone on the network reads what is sent, a session's cookie too; give --https, or --trust-proxy with the address of the proxy that ends TLS (refused under --secure)", host);
+        }
+        if let (true, Some(why)) = (beyond, needs) {
+            eprintln!("quillo: QUILLO_SECRET is not set, and {}: the key is made at this start, so a restart signs everyone out and two servers do not share it; set QUILLO_SECRET (`openssl rand -hex 32` makes one; refused under --secure)", why);
+        }
+        return Ok(());
+    }
+    let from = quillo::policy::secure_from();
+    let refuse = |what: &str, why: &str| {
+        eprintln!("quillo: {} is refused under {}: {}", what, from, why);
+        Err(2)
+    };
+    if !env_read && given(flags, &["--no-check"]).is_some() {
+        return refuse("--no-check", "the check is what holds the program to it");
+    }
+    if !env_read && given(flags, &["--plain-http"]).is_some() {
+        return refuse("--plain-http", "cookies would be sent without `Secure`; give --https, or --trust-proxy for the proxy that ends TLS");
+    }
+    let mut i = if env_read { flags.len() } else { 0 };
+    while i < flags.len() {
+        if flags[i] == "--allow-path" && flags.get(i + 1).is_some_and(|v| Path::new(v).canonicalize().is_ok_and(|p| p.parent().is_none())) {
+            return refuse("--allow-path /", "every file of the machine would be the program's; name the folders it reads");
+        }
+        i += if VALUE_OPTIONS.contains(&flags[i].as_str()) { 2 } else { 1 };
+    }
+    // Once the program's `.env` is read: its secret.
+    if env_read {
+        if let Some(short) = quillo::crypto::secret_problems(|k| if k == "QUILLO_SECRET" { std::env::var(k).ok() } else { None }).first() {
+            return refuse("this start", short);
+        }
+        if let (true, Some(why)) = (open, needs) {
+            return refuse("a start with no QUILLO_SECRET", &format!("{}, and a key made at start signs everyone out at a restart; set QUILLO_SECRET (`openssl rand -hex 32` makes one)", why));
+        }
+        if open {
+            quillo::confirm::secure_asks();
+        }
+        return Ok(());
+    }
+    // Before it, so that nothing is made or started for a run that does not start: its options.
+    if !open {
+        return Ok(());
+    }
+    if o.watch {
+        return refuse("--watch", "it shows the program's errors on its pages, and this start can be reached by others (--reload is allowed)");
+    }
+    if plain {
+        return refuse(&format!("--host {}", host), "it would serve plain HTTP beyond this machine; give --https, or --trust-proxy with the address of the proxy that ends TLS");
+    }
+    if beyond {
+        if let Some((option, _)) = given(flags, &["--describe", "--metrics"]) {
+            return refuse(option, &format!("anyone who reaches --host {} would read it; listen on loopback or a Unix socket", host));
+        }
+    }
+    Ok(())
+}
+
 /// Signing secrets too short to be safe are warned about.
 fn warn_of_secrets() {
     for w in quillo::crypto::secret_problems(|k| std::env::var(k).ok()) {
@@ -2787,7 +2896,7 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
     if let Err(code) = policy_in_force(&mut o, flags) {
         return code;
     }
-    if let Err(code) = before_the_program(file, &o) {
+    if let Err(code) = secure_start(file, &o, flags, true, false).and_then(|()| before_the_program(file, &o)).and_then(|()| secure_start(file, &o, flags, true, true)) {
         return code;
     }
     // Held to its quillo.confirmed, asked on a terminal, before any plugin is built

@@ -4403,6 +4403,24 @@ pub fn asked_by() -> Option<PathBuf> {
     p.files.iter().zip(p.kinds.iter()).find(|(_, k)| k.is_providers()).map(|(f, _)| f.clone())
 }
 
+/// A start under `--secure` that others can reach asks for a complete `quillo.confirmed` too,
+/// and does not start without one (FEEDBACK116.md, part 2; branch feedback116).
+static SECURE_ASKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn secure_asks() {
+    SECURE_ASKS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stops such a start: `what` is missing.
+#[cold]
+fn secure_stop(what: &str) -> Result<(), i32> {
+    if !SECURE_ASKS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    eprintln!("quillo: {} asks for a complete {}, and {}: so it does not start (`quillo confirm` writes it)", crate::policy::secure_from(), FILE, what);
+    Err(2)
+}
+
 /// What a provider's policy says of a program that is not completely confirmed: `what` is missing.
 fn provider_line(layer: &Path, what: &str) -> (bool, String) {
     let stop = stops(env!("CARGO_PKG_VERSION"));
@@ -4443,7 +4461,7 @@ pub fn at_start_in(main: &Path, dir: &Path, ask: bool) -> Result<(), i32> {
                 return Err(2);
             }
         }
-        return Ok(());
+        return secure_stop(&format!("{} has none", dir.join(FILE).display()));
     };
     // A link is read and trusted as the file is, and said once, with where it leads: what holds
     // the program is then a file elsewhere, which a provider may want to know (FEEDBACK83.md,
@@ -4480,6 +4498,7 @@ pub fn at_start_in(main: &Path, dir: &Path, ask: bool) -> Result<(), i32> {
                 return Err(2);
             }
         }
+        secure_stop(&format!("{} leaves {} out", FILE, plural(left.len(), "thing", "things")))?;
     }
     // Rust does not load unconfirmed, and the start stops (the user's decision, question 3).
     if let Some(m) = left.iter().find(|m| m.kind == "sha256") {

@@ -22873,6 +22873,28 @@ pub(crate) fn each_expr_of(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
     walk_stmts(stmts, f)
 }
 
+/// What of a program needs a secret that lasts (`QUILLO_SECRET`), the first found, in words: a
+/// `service` (its calls are signed), sessions, or push. Read from its statements alone, for a
+/// start with no secret: a session key made at start signs everyone out at a restart, and two
+/// servers do not share it (FEEDBACK116.md, Q-1854; branch feedback116). A name of the program's
+/// own that hides one of these still counts: the start then asks for a secret it could do without.
+pub fn needs_secret(stmts: &[Stmt]) -> Option<&'static str> {
+    if stmts.iter().any(|s| matches!(s, Stmt::Service(..))) {
+        return Some("it has a `service`, whose calls are signed");
+    }
+    let mut found = None;
+    walk_stmts(stmts, &mut |e| {
+        if let (None, Expr::Ident(n, _)) = (found, e) {
+            found = match &n[..] {
+                "session" | "set_session" | "end_session" => Some("it uses sessions (`session`)"),
+                "notification" => Some("it sends push notifications (`notification`)"),
+                _ => None,
+            };
+        }
+    });
+    found
+}
+
 fn walk_stmts(stmts: &[Stmt], f: &mut dyn FnMut(&Expr)) {
     for s in stmts {
         match s {
