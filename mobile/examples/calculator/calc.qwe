@@ -149,7 +149,7 @@ fn calc_press(before, k) {
 // what it held before each Save, the latest first, each with its own `at`: twenty at most.
 fn calc_history_add(history, done, at = 0) {
     let id = 1 + max([0] + for h in history => h.id)
-    let all = [{ id: id, expr: done.expr, result: done.result, value: done.value, name: "", locked: false, at: at, past: [], tags: [], items: null, remind: null }] + history
+    let all = [{ id: id, expr: done.expr, result: done.result, value: done.value, name: "", locked: false, at: at, past: [], tags: [], items: null, remind: null, repeat: null, notes: [] }] + history
     if len(all) <= 50 { return all }
     // Over fifty: the oldest that is not locked goes. (No more than 49 can be locked, so
     // there is always one, and it is never the sum just added while another is free.)
@@ -329,15 +329,132 @@ fn calc_remind_at(at, now) {
     return at > now && at - now <= 31622400000 ? at : null
 }
 
-// Sets one sum's reminder. Nothing changes for a time that is not one to come.
-fn calc_history_remind(history, id, at, now) {
+// A reminder may repeat: `repeat` is { every, from, until, through }, or null for one
+// that comes once. `every` is a day, a week, a month or a year; `from` the first time, which
+// the later ones are counted from (so the 31st stays the 31st after a February); `until`
+// the last moment one may come, or null for no end; `through` the time up to which the
+// phone has been given its notifications.
+fn calc_every(text) {
+    return contains(["day", "week", "month", "year"], text) ? text : null
+}
+
+fn calc_two(n) {
+    return n < 10 ? `0${n}` : str(n)
+}
+
+// The nth time of a cycle after its first, at the same hour on the zone's own clock
+// (daylight saving included). A day past a month's end is that month's last day.
+fn calc_occurrence(from, every, n, tz) {
+    if n == 0 { return from }
+    let t = date.from_ms(from, tz)
+    let d = date.date_in(t, tz)
+    let p = date.parts(t)
+    let to = every == "day" ? date.add_days(d, n) : every == "week" ? date.add_days(d, 7 * n) : every == "month" ? date.add_months(d, n) : date.add_years(d, n)
+    return date.ms(date.at(to, `${calc_two(p.hour)}:${calc_two(p.minute)}`, tz)) + p.second * 1000 + from % 1000
+}
+
+// The first time of a cycle that is later than `after`.
+fn calc_remind_after(from, every, after, tz) {
+    // the longest a cycle's step can be: counting by it never starts past the answer
+    let span = every == "day" ? 90000000 : every == "week" ? 608400000 : every == "month" ? 2682000000 : 31626000000
+    let n = max([0, floor((after - from) / span)])
+    while calc_occurrence(from, every, n, tz) <= after { n += 1 }
+    return calc_occurrence(from, every, n, tz)
+}
+
+// Sets one sum's reminder, once or as a cycle with an end or none. Nothing changes for a
+// time that is not one to come, or an end that is before the first time.
+fn calc_history_remind(history, id, at, now, every = null, until = null) {
     let due = calc_remind_at(at, now)
     if due == null { return history }
-    return for h in history => h.id == id ? { ...h, remind: due } : h
+    let cycle = calc_every(every)
+    if cycle != null && until != null && (type_of(until) != "int" || until < due) { return history }
+    let repeat = cycle == null ? null : { every: cycle, from: due, until: until, through: 0 }
+    return for h in history => h.id == id ? { ...h, remind: due, repeat: repeat, notes: [] } : h
 }
 
 fn calc_history_unremind(history, id) {
-    return for h in history => h.id == id ? { ...h, remind: null } : h
+    return for h in history => h.id == id ? { ...h, remind: null, repeat: null, notes: [] } : h
+}
+
+// Done: a due reminder that repeats moves to its next time to come. Past its end it is
+// over, and goes. One that comes once, or is not due, is left as it is.
+fn calc_history_remind_done(history, id, now, tz) {
+    return for h in history {
+        if h.id != id || h.repeat == null || !calc_is_due(h, now) { h } else {
+            let next = calc_remind_after(h.repeat.from, h.repeat.every, now, tz)
+            h.repeat.until != null && next > h.repeat.until ? { ...h, remind: null, repeat: null, notes: [] } : { ...h, remind: next }
+        }
+    }
+}
+
+// The times to come of a sum's reminder, the nearest first: one for a reminder that comes
+// once, `count` at most for one that repeats, none past its end.
+fn calc_upcoming(h, now, tz, count) {
+    if h.remind == null { return [] }
+    if h.repeat == null { return h.remind > now ? [h.remind] : [] }
+    let out = []
+    let t = calc_remind_after(h.repeat.from, h.repeat.every, now, tz)
+    while len(out) < count && (h.repeat.until == null || t <= h.repeat.until) {
+        out = out + [t]
+        t = calc_remind_after(h.repeat.from, h.repeat.every, t, tz)
+    }
+    return out
+}
+
+// Notes what the phone was given for one sum's reminder: the ids of its notifications
+// (`notes`, the twenty latest: the ones before those have come), by which they are taken
+// back when the reminder changes or goes, and for a cycle the time they reach.
+fn calc_history_notified(history, id, through, ids = []) {
+    return for h in history {
+        if h.id != id || h.remind == null { h } else {
+            let notes = slice(h.notes + filter(ids, (i) => type_of(i) == "str" && i != ""), -20, len(h.notes) + len(ids))
+            { ...h, notes: len(h.notes) + len(ids) <= 20 ? h.notes + filter(ids, (i) => type_of(i) == "str" && i != "") : notes,
+              repeat: h.repeat == null ? null : { ...h.repeat, through: through } }
+        }
+    }
+}
+
+// Every notification id the history holds.
+fn calc_notes(history) {
+    let out = []
+    for h in history { out = out + h.notes }
+    return out
+}
+
+// The ids a change left behind: in the history before it and in none of its sums after.
+// These are the notifications to take back from the phone.
+fn calc_notes_gone(before, after) {
+    let kept = calc_notes(after)
+    return filter(calc_notes(before), (i) => !contains(kept, i))
+}
+
+// Saved ids, held to what ids are; none for a sum with no reminder.
+fn calc_notes_clean(saved, remind) {
+    if remind == null || type_of(saved) != "list" { return [] }
+    return slice(filter(saved, (i) => type_of(i) == "str" && i != "" && len(i) <= 64), 0, 20)
+}
+
+// An end date ("2027-03-31", as a date field writes it) as the last moment of that day
+// in the zone, or null for text that is no date.
+fn calc_until(text, tz) {
+    if type_of(text) != "str" || !date.valid(text, "date") { return null }
+    return date.ms(date.at(text, "23:59", tz)) + 59999
+}
+
+// A zone for a phone that does not name its own: the minutes its clock is ahead of UTC
+// (behind, when negative) as an offset, "+08:00".
+fn calc_zone_offset(minutes) {
+    if type_of(minutes) != "int" || minutes == 0 || abs(minutes) > 1439 { return "UTC" }
+    return `${minutes < 0 ? "-" : "+"}${calc_two(floor(abs(minutes) / 60))}:${calc_two(abs(minutes) % 60)}`
+}
+
+// A saved cycle, or null for what is not one (and for a sum with no reminder).
+fn calc_repeat_clean(saved, remind) {
+    if remind == null || type_of(saved) != "map" || calc_every(saved.every) == null { return null }
+    if type_of(saved.from) != "int" || saved.from <= 0 { return null }
+    let until = type_of(saved.until) == "int" && saved.until >= saved.from ? saved.until : null
+    return { every: saved.every, from: saved.from, until: until, through: type_of(saved.through) == "int" && saved.through > 0 ? saved.through : 0 }
 }
 
 fn calc_is_due(h, now) {
@@ -391,7 +508,7 @@ fn calc_history_clean(saved) {
         let listed = items == null ? null : calc_listed(h, items, calc_at(h.at))
         let f = listed ?? h
         { items: listed == null ? null : items, id: n - i, expr: f.expr, result: f.result, value: f.value, name: type_of(h.name) == "str" ? calc_name(trim(h.name)) : "", locked: h.locked == true,
-          tags: calc_tags_clean(h.tags), remind: calc_remind_clean(h.remind), at: calc_at(h.at), past: for v in past => { expr: v.expr, result: v.result, value: v.value, at: calc_at(v.at) } }
+          tags: calc_tags_clean(h.tags), remind: calc_remind_clean(h.remind), repeat: calc_repeat_clean(h.repeat, calc_remind_clean(h.remind)), notes: calc_notes_clean(h.notes, calc_remind_clean(h.remind)), at: calc_at(h.at), past: for v in past => { expr: v.expr, result: v.result, value: v.value, at: calc_at(v.at) } }
     }
     // 49 locks at most, as calc_history_lock holds: the oldest locks past that are freed.
     let locks = 0
@@ -399,6 +516,15 @@ fn calc_history_clean(saved) {
         if h.locked { locks += 1 }
         h.locked && locks > 49 ? { ...h, locked: false } : h
     }
+}
+
+// The number on the screen as a sum of its own, to be saved with no sum worked: "250" is
+// kept as 250. Null while the screen says Error, and in the middle of a sum (an operator
+// waits for its second number): that one is saved by finishing it.
+fn calc_plain(c) {
+    if c.error || c.op != null { return null }
+    let text = calc_text(calc_value(c))
+    return { expr: calc_show(text), result: calc_show(text), value: text }
 }
 
 // An answer from the history, put on the screen as a number to go on with: a sum that

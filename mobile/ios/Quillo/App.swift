@@ -166,7 +166,7 @@ enum Program {
 let bridgeScript = """
 window.quilloNative = (() => {
   const call = (name, ...args) => window.webkit.messageHandlers.quillo.postMessage({ name, args });
-  const names = ["haptic", "battery", "location", "notify", "keepAwake", "brightness", "share", "openSettings", "info"];
+  const names = ["haptic", "battery", "location", "notify", "cancel", "keepAwake", "brightness", "share", "openSettings", "info"];
   const api = Object.fromEntries(names.map((n) => [n, (...a) => call(n, ...a)]));
   // A pause, which a Quillo component cannot make itself.
   api.wait = (ms) => new Promise((done) => setTimeout(() => done(true), Math.max(0, Math.min(60000, Number(ms) || 0))));
@@ -429,6 +429,7 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, CLLocationManager
         case "battery": battery(replyHandler)
         case "location": location(replyHandler)
         case "notify": notify(args, replyHandler)
+        case "cancel": cancel(args, replyHandler)
         case "keepAwake":
             UIApplication.shared.isIdleTimerDisabled = (args.first as? Bool) ?? true
             replyHandler(UIApplication.shared.isIdleTimerDisabled, nil)
@@ -437,7 +438,7 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, CLLocationManager
         case "openSettings":
             UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!)
             replyHandler(true, nil)
-        case "info": replyHandler(["bridge": 1, "calls": ["haptic", "battery", "location", "notify", "keepAwake", "brightness", "share", "openSettings"]], nil)
+        case "info": replyHandler(["bridge": 1, "calls": ["haptic", "battery", "location", "notify", "cancel", "keepAwake", "brightness", "share", "openSettings"]], nil)
         default: replyHandler(nil, "no native call \(name)")
         }
     }
@@ -529,6 +530,26 @@ final class Bridge: NSObject, WKScriptMessageHandlerWithReply, CLLocationManager
                     DispatchQueue.main.async { error == nil ? reply(id, nil) : reply(nil, error!.localizedDescription) }
                 }
             }
+        }
+    }
+
+    /// Takes back notifications that `notify` scheduled and that have not come yet: the ids it
+    /// answered with, each an argument or a list of them. Answers how many it took back; an
+    /// id it does not know (one that has come, another app's, anything not text) counts for
+    /// nothing. Without it a program that changed or removed a reminder could not stop the
+    /// one already scheduled (no FEEDBACK report: found building mobile/examples/calculator's
+    /// reminders, 2026-12-10; branch main).
+    private func cancel(_ args: [Any], _ reply: @escaping (Any?, String?) -> Void) {
+        var ids: [String] = []
+        for a in args {
+            if let one = a as? String { ids.append(one) } else if let many = a as? [Any] { ids += many.compactMap { $0 as? String } }
+        }
+        let asked = Set(ids.prefix(1000))
+        let center = UNUserNotificationCenter.current()
+        center.getPendingNotificationRequests { pending in
+            let found = pending.map { $0.identifier }.filter { asked.contains($0) }
+            center.removePendingNotificationRequests(withIdentifiers: found)
+            DispatchQueue.main.async { reply(found.count, nil) }
         }
     }
 

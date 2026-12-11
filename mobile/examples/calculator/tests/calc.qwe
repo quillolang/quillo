@@ -106,7 +106,7 @@ test fn finished_sums() {
     assert_eq(typed("1 2 + 3 4 ac ac").expr, [])
 }
 fn sum_of(n) { return { expr: `${n} + 0`, result: str(n), value: str(n) } }
-fn row(id, n, name, locked) { return { id: id, expr: `${n} + 0`, result: str(n), value: str(n), name: name, locked: locked, at: 0, past: [], tags: [], items: null, remind: null } }
+fn row(id, n, name, locked) { return { id: id, expr: `${n} + 0`, result: str(n), value: str(n), name: name, locked: locked, at: 0, past: [], tags: [], items: null, remind: null, repeat: null, notes: [] } }
 // A history of n sums, 1 the oldest.
 fn filled_with(n) {
     let h = []
@@ -173,7 +173,7 @@ test fn locks() {
 }
 test fn history_read_back() {
     let a = { expr: "1 + 1", result: "2", value: "2" }
-    let kept = { id: 1, expr: "1 + 1", result: "2", value: "2", name: "", locked: false, at: 0, past: [], tags: [], items: null, remind: null }
+    let kept = { id: 1, expr: "1 + 1", result: "2", value: "2", name: "", locked: false, at: 0, past: [], tags: [], items: null, remind: null, repeat: null, notes: [] }
     assert_eq(calc_history_clean([a]), [kept])                      // a save from before names and locks
     assert_eq(calc_history_clean([]), [])
     assert_eq(calc_history_clean(null), [])
@@ -212,7 +212,7 @@ test fn save_over_an_opened_sum() {
     let done = typed("5 6 + 1 0 =").done
     let u = calc_history_update(h, 2, done)
     assert_eq(u[1], { id: 2, expr: "56 + 10", result: "66", value: "66", name: "Rent", locked: true, at: 0,
-                      past: [{ expr: "2 + 0", result: "2", value: "2", at: 0 }], tags: [], items: null, remind: null })   // its name, lock and place stay
+                      past: [{ expr: "2 + 0", result: "2", value: "2", at: 0 }], tags: [], items: null, remind: null, repeat: null, notes: [] })   // its name, lock and place stay
     assert_eq(u[0], h[0])
     assert_eq(u[2], h[2])
     assert_eq(len(u), 3)
@@ -543,4 +543,244 @@ test fn a_saved_reminder_is_read_back_or_left_out() {
     // through the phone's storage and back
     let h = calc_history_remind(calc_history_add([], sum_of(2), NOW), 1, NOW + 5000, NOW)
     assert_eq(calc_history_clean(json.parse(json.stringify(h)))[0].remind, NOW + 5000)
+}
+
+// Saving the number on the screen, with no sum worked.
+test fn the_number_on_the_screen_is_a_sum_of_its_own() {
+    assert_eq(calc_plain(typed("2 5 0")), { expr: "250", result: "250", value: "250" })
+    assert_eq(calc_plain(typed("1 2 3 4 5 6 7 . 5")), { expr: "1,234,567.5", result: "1,234,567.5", value: "1234567.5" })
+    assert_eq(calc_plain(calc_start()).value, "0")                               // nothing typed: 0
+    assert_eq(calc_plain(typed("5 .")).value, "5")                               // a dot with nothing after it
+    assert_eq(calc_plain(typed(". 5 0")).value, "0.5")                           // zeros that say nothing
+    assert_eq(calc_plain(typed("7 neg")).value, "-7")
+    assert_eq(calc_plain(typed("0 neg")).value, "0")                             // no "-0"
+    assert_eq(calc_plain(typed("5 0 pct")).value, "0.5")
+    assert_eq(calc_plain(typed("9 9 9 9 9 9 9 9 9 9")).value, "999999999")           // nine digits are typed, a tenth is not taken
+    assert_eq(calc_plain(typed("1 2 del")).value, "1")
+    assert_eq(calc_plain(typed("1 + 1 =")).value, "2")                           // an answer is a number too
+}
+
+test fn no_number_is_saved_from_an_error_or_the_middle_of_a_sum() {
+    assert_eq(calc_plain(typed("1 / 0 =")), null)
+    assert_eq(calc_plain(typed("2 +")), null)
+    assert_eq(calc_plain(typed("2 + 3")), null)
+    assert_eq(calc_plain(typed("2 + 3 = 4")).value, "4")                         // a new number after an answer
+    assert_eq(calc_plain(typed("1 / 0 = 8")).value, "8")                         // and after an error
+    assert_eq(calc_plain(typed("2 + ac")).value, "0")
+}
+
+test fn a_saved_number_is_kept_like_any_sum() {
+    let h = calc_history_add([], calc_plain(typed("2 5 0")), NOW)
+    assert_eq(h[0].expr, "250")
+    assert_eq(h[0].value, "250")
+    assert_eq(h[0].at, NOW)
+    assert_eq(calc_history_clean(json.parse(json.stringify(h)))[0].value, "250")         // through the phone's storage
+    assert_eq(calc_recall(calc_start(), h[0].value).entry, "250")                        // and back on the screen
+    // over an opened sum, and as a list's item
+    let u = calc_history_update(h, 1, calc_plain(typed("3 0 0")), NOW)
+    assert_eq(u[0].result, "300")
+    assert_eq(u[0].past[0].value, "250")
+    let l = calc_history_item_add(calc_history_list(h, 1, NOW), 1, "fare", calc_plain(typed("1 2 . 5")).value, NOW)
+    assert_eq(l[0].value, "262.5")
+}
+
+// Reminders that repeat. T0 is Thursday 2026-12-10 09:30 in Manila (01:30 UTC).
+let MNL = "Asia/Manila"
+let NYC = "America/New_York"
+let DAY = 86400000
+fn at_mnl(d, hm) { return date.ms(date.at(d, hm, MNL)) }
+fn at_nyc(d, hm) { return date.ms(date.at(d, hm, NYC)) }
+
+test fn a_cycle_steps_by_the_calendar() {
+    let t0 = at_mnl("2026-12-10", "09:30")
+    assert_eq(calc_occurrence(t0, "day", 0, MNL), t0)
+    assert_eq(calc_occurrence(t0, "day", 1, MNL), at_mnl("2026-12-11", "09:30"))
+    assert_eq(calc_occurrence(t0, "week", 1, MNL), at_mnl("2026-12-17", "09:30"))
+    assert_eq(calc_occurrence(t0, "week", 4, MNL), at_mnl("2027-01-07", "09:30"))       // over the year's end
+    assert_eq(calc_occurrence(t0, "month", 1, MNL), at_mnl("2027-01-10", "09:30"))
+    assert_eq(calc_occurrence(t0, "year", 1, MNL), at_mnl("2027-12-10", "09:30"))
+    // the 31st: February's last day, then the 31st again (counted from the first time)
+    let end = at_mnl("2027-01-31", "08:00")
+    assert_eq(calc_occurrence(end, "month", 1, MNL), at_mnl("2027-02-28", "08:00"))
+    assert_eq(calc_occurrence(end, "month", 2, MNL), at_mnl("2027-03-31", "08:00"))
+    assert_eq(calc_occurrence(end, "month", 3, MNL), at_mnl("2027-04-30", "08:00"))
+    // 29 February, yearly
+    let leap = at_mnl("2028-02-29", "12:00")
+    assert_eq(calc_occurrence(leap, "year", 1, MNL), at_mnl("2029-02-28", "12:00"))
+    assert_eq(calc_occurrence(leap, "year", 4, MNL), at_mnl("2032-02-29", "12:00"))
+    // the same hour on the clock when daylight saving starts (8 March 2026 in New York): 23 hours later
+    let before = at_nyc("2026-03-07", "09:00")
+    assert_eq(calc_occurrence(before, "day", 1, NYC), at_nyc("2026-03-08", "09:00"))
+    assert_eq(calc_occurrence(before, "day", 1, NYC) - before, 23 * 3600000)
+    // seconds and milliseconds are kept
+    assert_eq(calc_occurrence(t0 + 42123, "day", 1, MNL), at_mnl("2026-12-11", "09:30") + 42123)
+    assert_eq(calc_occurrence(t0, "day", 1, "+08:00"), at_mnl("2026-12-11", "09:30"))   // a zone given as an offset
+}
+
+test fn the_next_time_of_a_cycle_is_the_first_one_later() {
+    let t0 = at_mnl("2026-12-10", "09:30")
+    assert_eq(calc_remind_after(t0, "day", t0 - 1, MNL), t0)                            // not begun: its first time
+    assert_eq(calc_remind_after(t0, "day", t0, MNL), t0 + DAY)                          // at a time: the one after
+    assert_eq(calc_remind_after(t0, "day", t0 + 1, MNL), t0 + DAY)
+    assert_eq(calc_remind_after(t0, "day", t0 + DAY - 1, MNL), t0 + DAY)
+    assert_eq(calc_remind_after(t0, "day", t0 + 1000 * DAY + 5, MNL), t0 + 1001 * DAY)  // left for years
+    assert_eq(calc_remind_after(t0, "week", t0 + 15 * DAY, MNL), t0 + 21 * DAY)
+    assert_eq(calc_remind_after(t0, "month", at_mnl("2027-02-10", "09:30"), MNL), at_mnl("2027-03-10", "09:30"))
+    assert_eq(calc_remind_after(t0, "year", at_mnl("2030-06-01", "00:00"), MNL), at_mnl("2030-12-10", "09:30"))
+    assert_eq(calc_remind_after(at_nyc("2026-03-01", "09:00"), "day", at_nyc("2026-11-20", "10:00"), NYC), at_nyc("2026-11-21", "09:00"))   // across both clock changes
+}
+
+test fn a_reminder_is_set_to_repeat_with_an_end_or_none() {
+    let h = [row(1, 1, "", false)]
+    let t = NOW + 60000
+    assert_eq(calc_history_remind(h, 1, t, NOW, "week")[0].repeat, { every: "week", from: t, until: null, through: 0 })
+    assert_eq(calc_history_remind(h, 1, t, NOW, "day", t + 10 * DAY)[0].repeat.until, t + 10 * DAY)
+    assert_eq(calc_history_remind(h, 1, t, NOW, "day", t)[0].repeat.until, t)             // an end at the first time: once
+    assert_eq(calc_history_remind(h, 1, t, NOW, "day", t - 1), h)                         // an end before it: refused
+    assert_eq(calc_history_remind(h, 1, t, NOW, "day", "never"), h)
+    // no cycle, or a word that is none: it comes once, and an end means nothing
+    assert_eq(calc_history_remind(h, 1, t, NOW)[0].repeat, null)
+    assert_eq(calc_history_remind(h, 1, t, NOW, "fortnight")[0].repeat, null)
+    assert_eq(calc_history_remind(h, 1, t, NOW, "", t - 1)[0].remind, t)
+    // set again without a cycle: the cycle goes
+    let weekly = calc_history_remind(h, 1, t, NOW, "week")
+    assert_eq(calc_history_remind(weekly, 1, t + 5, NOW)[0].repeat, null)
+    // a past first time is refused for a cycle too
+    assert_eq(calc_history_remind(h, 1, NOW, NOW, "day"), h)
+    // removed: the cycle goes with it
+    assert_eq(calc_history_unremind(weekly, 1)[0].repeat, null)
+    assert_eq(calc_history_unremind(weekly, 1)[0].remind, null)
+}
+
+test fn done_moves_a_due_cycle_to_its_next_time() {
+    let t0 = at_mnl("2026-12-10", "09:30")
+    let h = calc_history_remind([row(2, 2, "", false), row(1, 1, "", false)], 2, t0, t0 - 1000, "day", t0 + 2 * DAY)
+    assert_eq(calc_history_remind_done(h, 2, t0 - 1, MNL), h)                             // not due yet: nothing
+    assert_eq(calc_history_remind_done(h, 2, t0, MNL)[0].remind, t0 + DAY)
+    assert_eq(calc_history_remind_done(h, 2, t0 + DAY + 5, MNL)[0].remind, t0 + 2 * DAY)  // one missed: the next to come, not the missed one
+    assert_eq(calc_history_remind_done(h, 2, t0, MNL)[0].repeat.from, t0)                 // still counted from the first
+    // its last time is the end itself
+    let last = calc_history_remind_done(h, 2, t0 + DAY, MNL)
+    assert_eq(last[0].remind, t0 + 2 * DAY)
+    // past the end: over, and the sum stays
+    let over = calc_history_remind_done(last, 2, t0 + 2 * DAY, MNL)
+    assert_eq(over[0].remind, null)
+    assert_eq(over[0].repeat, null)
+    assert_eq(len(over), 2)
+    // no end: it goes on
+    let ever = calc_history_remind([row(1, 1, "", false)], 1, t0, t0 - 1000, "year")
+    assert_eq(calc_history_remind_done(ever, 1, t0 + 400 * DAY, MNL)[0].remind, at_mnl("2028-12-10", "09:30"))
+    // one that comes once, and a sum that is not there
+    let once = calc_history_remind([row(1, 1, "", false)], 1, t0, t0 - 1000)
+    assert_eq(calc_history_remind_done(once, 1, t0 + 5, MNL), once)
+    assert_eq(calc_history_remind_done(h, 9, t0 + 5, MNL), h)
+}
+
+test fn the_times_to_come_are_listed_for_the_phone() {
+    let t0 = at_mnl("2026-12-10", "09:30")
+    let plain = row(1, 1, "", false)
+    assert_eq(calc_upcoming(plain, t0, MNL, 10), [])                                      // no reminder
+    let once = calc_history_remind([plain], 1, t0, t0 - 1000)[0]
+    assert_eq(calc_upcoming(once, t0 - 1000, MNL, 10), [t0])
+    assert_eq(calc_upcoming(once, t0, MNL, 10), [])                                       // passed
+    let daily = calc_history_remind([plain], 1, t0, t0 - 1000, "day")[0]
+    assert_eq(calc_upcoming(daily, t0 - 1000, MNL, 3), [t0, t0 + DAY, t0 + 2 * DAY])
+    assert_eq(calc_upcoming(daily, t0, MNL, 2), [t0 + DAY, t0 + 2 * DAY])
+    assert_eq(calc_upcoming(daily, t0, MNL, 0), [])
+    assert_eq(len(calc_upcoming(daily, t0, MNL, 10)), 10)
+    let ending = calc_history_remind([plain], 1, t0, t0 - 1000, "day", t0 + DAY)[0]
+    assert_eq(calc_upcoming(ending, t0 - 1000, MNL, 10), [t0, t0 + DAY])                  // none past the end
+    assert_eq(calc_upcoming(ending, t0 + DAY, MNL, 10), [])
+    // what the phone has been given is noted on the cycle only
+    assert_eq(calc_history_notified([daily], 1, t0 + DAY)[0].repeat.through, t0 + DAY)
+    assert_eq(calc_history_notified([once], 1, t0 + DAY), [once])
+}
+
+test fn an_end_date_is_the_last_moment_of_its_day() {
+    assert_eq(calc_until("2026-12-31", MNL), at_mnl("2026-12-31", "23:59") + 59999)
+    assert_eq(calc_until("2026-12-31", MNL) + 1, at_mnl("2027-01-01", "00:00"))
+    assert_eq(calc_until("", MNL), null)
+    assert_eq(calc_until("2026-02-30", MNL), null)
+    assert_eq(calc_until("2026-12-31T10:00", MNL), null)
+    assert_eq(calc_until("soon", MNL), null)
+    assert_eq(calc_until(null, MNL), null)
+    assert_eq(calc_zone_offset(480), "+08:00")
+    assert_eq(calc_zone_offset(-210), "-03:30")
+    assert_eq(calc_zone_offset(0), "UTC")
+    assert_eq(calc_zone_offset(845), "+14:05")
+    assert_eq(calc_zone_offset(1440), "UTC")
+    assert_eq(calc_zone_offset("x"), "UTC")
+    assert_eq(date.valid_zone(calc_zone_offset(-570)), true)
+}
+
+test fn a_saved_cycle_is_read_back_or_left_out() {
+    let saved = (remind, repeat) => calc_history_clean([{ expr: "1 + 1", result: "2", value: "2", remind: remind, repeat: repeat }])[0]
+    let ok = { every: "month", from: NOW, until: NOW + DAY, through: NOW }
+    assert_eq(saved(NOW, ok).repeat, ok)
+    assert_eq(saved(NOW, { every: "day", from: NOW }).repeat, { every: "day", from: NOW, until: null, through: 0 })
+    assert_eq(saved(null, ok).repeat, null)                                               // no reminder: no cycle
+    assert_eq(saved(NOW, { every: "hour", from: NOW }).repeat, null)
+    assert_eq(saved(NOW, { every: "day", from: "x" }).repeat, null)
+    assert_eq(saved(NOW, { every: "day", from: 0 }).repeat, null)
+    assert_eq(saved(NOW, { every: "day", from: NOW, until: NOW - 1 }).repeat.until, null) // an end before the first time
+    assert_eq(saved(NOW, { every: "day", from: NOW, through: -3 }).repeat.through, 0)
+    assert_eq(saved(NOW, "weekly").repeat, null)
+    assert_eq(saved(NOW, [1, 2]).repeat, null)
+    assert_eq(saved(NOW, null).repeat, null)
+    assert_eq(saved(NOW, ok).remind, NOW)
+    let h = calc_history_remind(calc_history_add([], sum_of(2), NOW), 1, NOW + 5000, NOW, "week", NOW + 30 * DAY)
+    assert_eq(calc_history_clean(json.parse(json.stringify(h)))[0].repeat, h[0].repeat)   // through the phone's storage
+}
+
+// The ids of the phone's notifications, kept to take them back.
+test fn a_reminders_notification_ids_are_kept_and_taken_back() {
+    let t = NOW + 60000
+    let h = calc_history_remind([row(2, 2, "", false), row(1, 1, "", false)], 2, t, NOW, "day")
+    assert_eq(h[0].notes, [])
+    let n = calc_history_notified(h, 2, t + DAY, ["a", "b"])
+    assert_eq(n[0].notes, ["a", "b"])
+    assert_eq(n[0].repeat.through, t + DAY)
+    assert_eq(calc_history_notified(n, 2, t + 2 * DAY, ["c"])[0].notes, ["a", "b", "c"])          // more are added
+    assert_eq(calc_history_notified(n, 2, t, [5, null, "", "d"])[0].notes, ["a", "b", "d"])       // only ids
+    assert_eq(calc_history_notified(n, 1, t, ["x"]), n)                                           // a sum with no reminder holds none
+    assert_eq(calc_history_notified(n, 9, t, ["x"]), n)
+    // one that comes once keeps its id too
+    let once = calc_history_notified(calc_history_remind(h, 1, t, NOW), 1, 0, ["z"])
+    assert_eq(once[1].notes, ["z"])
+    assert_eq(once[1].repeat, null)
+    // the twenty latest are kept: 20 stay as they are, a 21st pushes the oldest out
+    let ids = for i in 0..20 => `n${i}`
+    let full = calc_history_notified(h, 2, t, ids)
+    assert_eq(full[0].notes, ids)
+    let over = calc_history_notified(full, 2, t, ["last"])
+    assert_eq(len(over[0].notes), 20)
+    assert_eq(over[0].notes[0], "n1")
+    assert_eq(over[0].notes[19], "last")
+    // what a change leaves behind is what to take back
+    assert_eq(calc_notes(n), ["a", "b"])
+    assert_eq(calc_notes_gone(n, n), [])
+    assert_eq(calc_notes_gone(n, calc_history_remind(n, 2, t + 5, NOW)), ["a", "b"])              // set again
+    assert_eq(calc_notes_gone(n, calc_history_unremind(n, 2)), ["a", "b"])                        // removed
+    assert_eq(calc_notes_gone(n, calc_history_remove(n, 2)), ["a", "b"])                          // its sum deleted
+    assert_eq(calc_notes_gone(n, calc_history_clear(n)), ["a", "b"])                              // the dashboard cleared
+    assert_eq(calc_notes_gone(n, calc_history_clear(calc_history_lock(n, 2, true))), [])          // a locked sum stays, with its reminder
+    assert_eq(calc_notes_gone(n, calc_history_rename(n, 2, "rent")), [])                          // nothing else takes any back
+    assert_eq(calc_notes_gone(n, calc_history_remind_done(n, 2, t, MNL)), [])                     // Done keeps the ones to come
+    assert_eq(calc_notes_gone(full, over), ["n0"])
+    assert_eq(calc_notes_gone([], n), [])
+    // a cycle that is over gives its ids back
+    let ending = calc_history_notified(calc_history_remind(h, 2, t, NOW, "day", t), 2, t, ["e"])
+    assert_eq(calc_notes_gone(ending, calc_history_remind_done(ending, 2, t, MNL)), ["e"])
+}
+
+test fn saved_notification_ids_are_read_back_or_left_out() {
+    let saved = (remind, notes) => calc_history_clean([{ expr: "1 + 1", result: "2", value: "2", remind: remind, notes: notes }])[0].notes
+    assert_eq(saved(NOW, ["a", "b"]), ["a", "b"])
+    assert_eq(saved(null, ["a"]), [])                                                             // no reminder: none
+    assert_eq(saved(NOW, "a"), [])
+    assert_eq(saved(NOW, null), [])
+    assert_eq(saved(NOW, [1, "", null, { id: "x" }, "ok"]), ["ok"])
+    assert_eq(len(saved(NOW, for i in 0..30 => `n${i}`)), 20)
+    assert_eq(saved(NOW, [join(for i in 0..64 => "x"), join(for i in 0..65 => "x")]), [join(for i in 0..64 => "x")])   // an id is 64 characters at most
+    assert_eq(calc_history_clean([{ expr: "1 + 1", result: "2", value: "2" }])[0].notes, [])      // a save from before
 }

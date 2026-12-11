@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A phone app (iOS and Android) can take back a notification it scheduled: `js("quilloNative.cancel", id)`, with the id `js("quilloNative.notify", ...)` answered with, or a list of them. It answers how many it took back; an id it does not know (one that has come, anything that is not text) counts for nothing, and one that has come stays where the phone shows it. Before it, a program that changed or removed a reminder could not stop the notification already scheduled. An app built before this answers an error value; `js("quilloNative.info").calls` says which calls an app has. On Android, two notifications asked for in the same millisecond now get two ids (before, the second replaced the first). Found building reminders in `mobile/examples/calculator` (no FEEDBACK report).
+
 ## 0.8.28 (2026-12-10)
 
 The `table` layer (`FEEDBACK114`, `Q-1810`–`Q-1819`): a program declares `table name: Record` and reads and writes rows through six calls that the checker and the program's start hold to the record, with rules for what a component may call and `quillo migrate draft` for the SQL; and `quillo check` reaching further (`FEEDBACK113`, `Q-1790`–`Q-1796`): page state where no page is made, and routes nothing can reach.

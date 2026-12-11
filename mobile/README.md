@@ -28,7 +28,8 @@ origin and app.toml's `site` only, in the main frame), for what a web view canno
 | `js("quilloNative.location")` | `{ lat, lon, accuracy, altitude, speed, course, at }` from the phone's location services, asking the person the first time |
 | `js("quilloNative.haptic", "success")` | a tap felt: `light`, `medium`, `heavy`, `rigid`, `soft`, `success`, `warning`, `error`, `selection` |
 | `js("quilloNative.battery")` | `{ level, state, low_power }`; `level` is null when the system does not say |
-| `js("quilloNative.notify", title, body, seconds)` | a local notification, asking the person the first time |
+| `js("quilloNative.notify", title, body, seconds)` | a local notification, asking the person the first time; the answer is its id |
+| `js("quilloNative.cancel", id)`, `("quilloNative.cancel", [id, id])` | takes back notifications that have not come yet, by the ids `notify` answered with: how many it took back (an id it does not know, or one that has come, counts for nothing; what has come stays where the phone shows it). An app built before the call was added answers an error value, `no native call cancel`; `js("quilloNative.info").calls` says which calls an app has |
 | `js("quilloNative.keepAwake", true)` | the screen stays on while the app is open |
 | `js("quilloNative.brightness")`, `("quilloNative.brightness", 0.8)` | the screen's brightness, read or set, 0 to 1; on Android `null` gives it back to the system, as iOS does when the app leaves the screen |
 | `js("quilloNative.share", text, url)` | the system's share sheet: `{ shared, to }`, whether it was sent and where (an activity's name on iOS; both `null` on Android, which does not say) |

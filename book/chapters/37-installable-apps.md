@@ -501,7 +501,9 @@ Where there is no push, `ask`, `state` and `stop` say `"unsupported"`:
 - **An iPhone or iPad** gives push only to a web app added to the Home Screen; in a Safari tab
   there is none.
 - **The phone apps and `quillo app`**, for now: a phone app shows local notifications with
-  `js("quilloNative.notify", ...)`, through the app's bridge. Push through Apple's and
+  `js("quilloNative.notify", ...)`, through the app's bridge, which answers with the
+  notification's id; `js("quilloNative.cancel", id)` takes back one that has not come
+  yet (a reminder the person changed or removed). Push through Apple's and
   Google's services is to come.
 
 `ask` on a page of a mounted program says `"unsupported"` too, as the mounted program has

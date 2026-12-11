@@ -124,6 +124,7 @@ class Bridge(private val activity: MainActivity, private val web: WebView) {
                 "battery" -> battery(answer)
                 "location" -> location(answer)
                 "notify" -> notify(args, answer)
+                "cancel" -> cancel(args, answer)
                 "keepAwake" -> {
                     val on = if (args.length() > 0) args.optBoolean(0, true) else true
                     if (on) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -210,17 +211,50 @@ class Bridge(private val activity: MainActivity, private val web: WebView) {
         val perms = if (Build.VERSION.SDK_INT >= 33) arrayOf(android.Manifest.permission.POST_NOTIFICATIONS) else arrayOf()
         activity.ask(perms) { ok ->
             if (!ok) return@ask answer(null, "notifications are turned off for this app")
-            val id = (SystemClock.elapsedRealtime() % Int.MAX_VALUE).toInt()
+            // Two calls in one millisecond get two ids: with one id the second took the
+            // first's alarm, and `cancel` of either took both (no FEEDBACK report: found
+            // building mobile/examples/calculator's reminders, 2026-12-11; branch main).
+            val id = maxOf((SystemClock.elapsedRealtime() % Int.MAX_VALUE).toInt(), if (lastId == Int.MAX_VALUE) 1 else lastId + 1)
+            lastId = id
             val i = Intent(activity, NotifyReceiver::class.java).putExtra("title", title).putExtra("body", body).putExtra("id", id)
-            val pi = PendingIntent.getBroadcast(activity, id, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             if (seconds <= 0.0) {
                 activity.sendBroadcast(i)
             } else {
+                // One shot: the system forgets it once the alarm has gone off, which is how
+                // `cancel` tells a notification still to come from one that has come.
+                val pi = PendingIntent.getBroadcast(activity, id, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
                 val am = activity.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                 am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + (seconds * 1000).toLong(), pi)
             }
             answer(id.toString(), null)
         }
+    }
+
+    // Takes back notifications that have not come yet, by the ids `notify` answered with:
+    // one id, a list of them, or several. The answer is how many it took back, as on iOS:
+    // an id it does not know, one that has come, or anything that is not text counts for
+    // nothing, and one that has come stays in the notification shade. No permission is
+    // asked for. Before it, a program that changed or removed a reminder could not stop
+    // the alarm already set (no FEEDBACK report: found building
+    // mobile/examples/calculator's reminders, 2026-12-11; branch main).
+    private fun cancel(args: JSONArray, answer: (Any?, String?) -> Unit) {
+        val ids = LinkedHashSet<Int>()
+        val take = { a: Any? -> if (a is String && ids.size < 1000) a.toIntOrNull()?.let { if (it > 0) ids.add(it) } }
+        for (n in 0 until args.length()) {
+            val a = args.opt(n)
+            if (a is JSONArray) for (k in 0 until a.length()) take(a.opt(k)) else take(a)
+        }
+        val am = activity.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        var found = 0
+        for (id in ids) {
+            // The same flags as `notify` set it with: the system looks one up by them too.
+            val pi = PendingIntent.getBroadcast(activity, id, Intent(activity, NotifyReceiver::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_NO_CREATE) ?: continue
+            am.cancel(pi)
+            pi.cancel()
+            found++
+        }
+        answer(found, null)
     }
 
     // The app window's brightness, 0 to 1: read, or set while the app is on the screen.
@@ -249,7 +283,9 @@ class Bridge(private val activity: MainActivity, private val web: WebView) {
     }
 
     companion object {
-        val CALLS = listOf("haptic", "battery", "location", "notify", "keepAwake", "brightness", "share", "openSettings")
+        private var lastId = 0
+
+        val CALLS = listOf("haptic", "battery", "location", "notify", "cancel", "keepAwake", "brightness", "share", "openSettings")
 
         // The page's side: each call a Promise, answered by the app's reply.
         val SCRIPT = """
@@ -270,7 +306,7 @@ class Bridge(private val activity: MainActivity, private val web: WebView) {
                 waiting.set(id, { ok, no });
                 port.postMessage(JSON.stringify({ id, name, args }));
               });
-              const names = ["haptic", "battery", "location", "notify", "keepAwake", "brightness", "share", "openSettings", "info"];
+              const names = ["haptic", "battery", "location", "notify", "cancel", "keepAwake", "brightness", "share", "openSettings", "info"];
               const api = Object.fromEntries(names.map((n) => [n, (...a) => call(n, ...a)]));
               api.wait = (ms) => new Promise((done) => setTimeout(() => done(true), Math.max(0, Math.min(60000, Number(ms) || 0))));
               return Object.freeze(api);

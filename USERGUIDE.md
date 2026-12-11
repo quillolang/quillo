@@ -346,7 +346,7 @@ make builds for the stores;
 `mobile/README.md` says how, and what a phone build leaves out (compiled numbers,
 WebTransport, `.qwer` plugins built at run time, anything that starts a process). The
 app puts `window.quilloNative` on the program's pages for what a web view cannot reach:
-`js("quilloNative.location")`, `.haptic`, `.battery`, `.notify`, `.keepAwake`,
+`js("quilloNative.location")`, `.haptic`, `.battery`, `.notify`, `.cancel`, `.keepAwake`,
 `.brightness`, `.share`, `.openSettings`, `.wait`. Both apps answer `.share` as `{ shared,
 to }` (on Android both `null`, as it cannot tell), on Android `.brightness(null)` gives the
 screen back to the system (iOS does when the app leaves the screen), and a `tel:`, `sms:`, `mailto:` or maps link opens what the phone opens it with
@@ -899,7 +899,9 @@ Where there is no push, `ask`, `state` and `stop` say `"unsupported"`:
 - **An iPhone or iPad** gives push only to a web app added to the Home Screen; in a Safari tab
   there is none.
 - **The phone apps and `quillo app`**, for now: a phone app shows local notifications with
-  `js("quilloNative.notify", ...)`, through the app's bridge. Push through Apple's and
+  `js("quilloNative.notify", ...)`, through the app's bridge, which answers with the
+  notification's id; `js("quilloNative.cancel", id)` takes back one that has not come
+  yet (a reminder the person changed or removed). Push through Apple's and
   Google's services is to come.
 
 `ask` on a page of a mounted program says `"unsupported"` too, as the mounted program has
