@@ -14,6 +14,7 @@
 
 ### Changed
 
+- Every TLS connection, in and out, offers and takes the post-quantum hybrid key exchange `X25519MLKEM768` first: `--https` (HTTP/1.1, HTTP/2, HTTP/3) and WebTransport as a server; `http.get` and the other `http` calls, calls between services, PostgreSQL and MySQL/MariaDB links, push, `quillo install` and `quillo add` as a client. A peer that does not know it gets X25519 or a NIST curve as before, and TLS 1.2 is still taken. A recording of today's traffic could otherwise be read once a large quantum computer exists. Quillo's rustls now runs on aws-lc-rs in place of ring (`FEEDBACK117`, `Q-1870`, `Q-1871`): building from source still needs a C compiler and nothing more; the binary is about 1.8 MB larger; a start costs about 1.1 million instructions more, and a handshake with a client that knows P-256 alone about 6% more of the server's work.
 - Under `--secure` only: refused are `--no-check`, `--plain-http`, `--allow-path /` and a `QUILLO_SECRET` shorter than 32 bytes; and, where others can reach the start (a host beyond loopback, a proxy trusted, a Unix socket, FastCGI), `--watch`, plain HTTP with no `--https` and no `--trust-proxy`, `--describe` and `--metrics` beyond loopback, no `QUILLO_SECRET` where the program needs one, and no complete `quillo.confirmed`. Without `--secure` nothing that started before is refused.
 
 ### Fixed

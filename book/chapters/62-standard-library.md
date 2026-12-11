@@ -1689,6 +1689,11 @@ database, and are additionally held per file when a `quillo.confirmed` *(since 0
 
 ### TLS to the database
 
+The link's key exchange offers the post-quantum hybrid `X25519MLKEM768` first, as every
+outbound TLS connection of Quillo's does (`http.get`, calls between services, push), and
+settles on X25519 or a NIST curve with a server that does not know it. Which one a database
+takes is its own TLS library's matter (OpenSSL 3.5 or later has the hybrid).
+
 Some hosted databases sign their certificates with a certificate authority (CA) of
 their own: Amazon RDS and Aurora, Google Cloud SQL (the instance's `server-ca.pem`), and
 a company's servers with its private CA. The public CAs that are trusted by default do not know those, so the

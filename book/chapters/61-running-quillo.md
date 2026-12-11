@@ -89,7 +89,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--register URL`, `--service S` | to run several servers behind limer: join its pool at its admin address (the pool named `S`, else the file's name), and share live updates with its other servers; needs `LIMER_ADMIN_SECRET` (see [Several servers](#several-servers)) |
 | `--wt-port N` | when the UDP port of the HTTP port's number is taken or not open (when `--https`/`--http3` uses that UDP port for HTTP/3 without `--wt-port`, WebTransport moves to the next free UDP port automatically): the UDP port pages connect to over WebTransport (see [Channels](#channels)) |
 | `--allowed-hosts A,B` | hostnames and `.domain` suffixes the server answers for under `--watch` (besides localhost/loopback) or via `page_url()` (see [The page's address](#the-pages-address)) |
-| `--https` | serve HTTPS directly (TLS 1.2/1.3, HTTP/2 ALPN, HTTP/1.1, and HTTP/3 over QUIC with `Alt-Svc`) using `--tls-cert` and `--tls-key`, or an auto-generated local dev certificate under `--watch` |
+| `--https` | serve HTTPS directly (TLS 1.2/1.3, HTTP/2 ALPN, HTTP/1.1, and HTTP/3 over QUIC with `Alt-Svc`) using `--tls-cert` and `--tls-key`, or an auto-generated local dev certificate under `--watch`. The key exchange takes the post-quantum hybrid `X25519MLKEM768` from a client that offers it (current browsers do, first), and X25519 or a NIST curve from one that does not |
 | `--http3` | also listen for HTTP/3 over QUIC on UDP (`--h3-port` or `--port`, with `--tls-cert`/`--tls-key` or `--watch` dev cert) |
 | `--h3-port N` | the UDP port HTTP/3 listens on (default: the HTTP port) |
 | `--no-http3` | with `--https`, disable the HTTP/3 QUIC UDP listener |
