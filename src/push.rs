@@ -1035,7 +1035,7 @@ fn agent(public_only: bool, proxy: Option<String>, fresh: bool) -> Result<ureq::
         return Ok(a.clone());
     }
     let kept = if fresh { 0 } else { WORKERS };
-    let b = ureq::AgentBuilder::new()
+    let b = crate::tls::agent()
         .timeout_connect(std::time::Duration::from_secs(10))
         .redirects(0)
         .max_idle_connections(kept * 16)

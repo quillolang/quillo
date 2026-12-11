@@ -329,7 +329,7 @@ fn catalog_cache_path(dir: &Path) -> PathBuf {
 }
 
 fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    crate::tls::agent()
         .timeout_connect(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .user_agent(concat!("quillo/", env!("CARGO_PKG_VERSION"), " (packages)"))

@@ -1817,7 +1817,7 @@ fn contracts() -> &'static Mutex<HashMap<(String, String), String>> {
 fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
+        crate::tls::agent()
             .timeout_connect(Duration::from_secs(5))
             .timeout(Duration::from_secs(60))
             .redirects(0)
@@ -3855,7 +3855,7 @@ fn pass_agent(base: &str) -> ureq::Agent {
         static AGENTS: std::cell::RefCell<Vec<(String, ureq::Agent, Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let made = || {
-        ureq::AgentBuilder::new()
+        crate::tls::agent()
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(Duration::from_secs(60))
             .timeout_write(Duration::from_secs(60))

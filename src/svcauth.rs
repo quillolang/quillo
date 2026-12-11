@@ -271,7 +271,7 @@ pub fn agent_for(mtls: Option<&(Option<String>, Option<String>, Option<String>)>
     if let Some(a) = agents.get(&key) {
         return Ok(a.clone());
     }
-    let b = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(60)).redirects(0).user_agent(concat!("quillo/", env!("CARGO_PKG_VERSION")));
+    let b = crate::tls::agent().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(60)).redirects(0).user_agent(concat!("quillo/", env!("CARGO_PKG_VERSION")));
     let b = match mtls {
         Some((ca, cert, k)) => b.tls_config(crate::fetch::client_tls(ca.as_deref(), cert.as_deref(), k.as_deref())?),
         None => b,

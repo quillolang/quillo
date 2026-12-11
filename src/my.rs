@@ -118,6 +118,9 @@ fn opts_of(url: &str) -> Result<Opts, String> {
         (Some(c), Some(k)) => Some(mysql_async::ClientIdentity::new(c.into(), k.into())),
         _ => return Err("ssl_cert and ssl_key go together: a certificate, and its key".into()),
     };
+    // The driver asks rustls for the process's provider: named here, before it does
+    // (FEEDBACK117.md, Q-1871; branch feedback117).
+    crate::tls::provider();
     let ssl = mysql_async::SslOpts::default()
         .with_danger_accept_invalid_certs(!verify_ca)
         // As the mysql client's --ssl-ca: those CAs, not the public ones too.

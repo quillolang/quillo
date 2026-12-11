@@ -119,7 +119,7 @@ fn remote_ready(url: &str) -> bool {
         return seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(url).is_some_and(|(_, ok)| *ok);
     };
     // The connection too: ureq's own wait for it was 30 s.
-    let agent = ureq::AgentBuilder::new().timeout_connect(WAIT).timeout(WAIT).redirects(0).build();
+    let agent = crate::tls::agent().timeout_connect(WAIT).timeout(WAIT).redirects(0).build();
     let ok = matches!(agent.get(&format!("{}/_quillo/ready", url)).call(), Ok(r) if r.status() == 200);
     seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(url.to_string(), (Instant::now(), ok));
     ok

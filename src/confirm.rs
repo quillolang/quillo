@@ -4630,7 +4630,7 @@ pub fn write(path: &Path, conf: &Confirmed) -> Result<(), String> {
 /// Each confirmed script with no integrity hash yet, fetched once for its SHA-384 (FEEDBACK83.md,
 /// Q-1304; branch feedback82-85). One that cannot be fetched is confirmed without, and said.
 pub fn fetch_integrity(conf: &mut Confirmed) {
-    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(20)).build();
+    let agent = crate::tls::agent().timeout(std::time::Duration::from_secs(20)).build();
     for b in conf.values_mut() {
         let urls: Vec<String> = b.scripts.keys().filter(|u| !b.integrity.contains_key(*u) && is_address(u)).cloned().collect();
         for u in urls {

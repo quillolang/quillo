@@ -1444,7 +1444,7 @@ fn obtain_runner(target: TargetSpec) -> Result<Vec<u8>, String> {
     let archive_url = format!("{}/{}", base, asset);
     let sha_url = format!("{}/{}.sha256", base, asset);
 
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::tls::agent()
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(120))
         .user_agent(concat!("quillo/", env!("CARGO_PKG_VERSION"), " (binary-runner)"))

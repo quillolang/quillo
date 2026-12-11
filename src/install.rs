@@ -147,7 +147,7 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    crate::tls::agent()
         .timeout_connect(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .user_agent(concat!("quillo/", env!("CARGO_PKG_VERSION"), " (install)"))

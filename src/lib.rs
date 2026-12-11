@@ -122,6 +122,7 @@ pub mod testing;
 pub mod udp;
 pub mod upload;
 pub mod thin;
+pub mod tls;
 pub mod value;
 pub mod viewcache;
 pub mod ws;

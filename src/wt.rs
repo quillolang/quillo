@@ -70,7 +70,7 @@ pub fn tls_pair_problem(cert: &std::path::Path, key: &std::path::Path) -> Option
     match rustls::sign::CertifiedKey::from_der(
         chain,
         private,
-        &rustls::crypto::ring::default_provider(),
+        &crate::tls::provider(),
     ) {
         Err(rustls::Error::InconsistentKeys(_)) => Some(format!(
             "--tls-cert {} and --tls-key {} are no pair: the key is not the certificate's",

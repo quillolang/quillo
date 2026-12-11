@@ -226,7 +226,7 @@ pub fn load_certified_key(cert: Option<&Path>, key: Option<&Path>, dev_self_sign
         }
         _ => return Err("--https needs --tls-cert and --tls-key (or --watch for a local certificate)".into()),
     };
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::tls::provider();
     // Both files named (FEEDBACK108.md, Q-1675; branch feedback107-109).
     let ck = rustls::sign::CertifiedKey::from_der(chain, private, &provider).map_err(|e| match (cert, key, &e) {
         (Some(c), Some(k), rustls::Error::InconsistentKeys(_)) => format!("--tls-cert {} and --tls-key {} are no pair: the key is not the certificate's", c.display(), k.display()),
@@ -294,14 +294,14 @@ pub fn pem_problem(flag: &str, f: &Path) -> Option<String> {
 /// Builds a `rustls::ServerConfig` for `cert_key` advertising `alpn`, with TLS session
 /// resumption enabled for fast repeat handshakes while keeping TLS 1.2/1.3 safe defaults.
 pub fn server_config_with_alpn(cert_key: &Arc<rustls::sign::CertifiedKey>, alpn: &[&[u8]]) -> Result<Arc<rustls::ServerConfig>, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls::provider();
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS setup failed: {}", e))?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(StaticCert(cert_key.clone())));
     cfg.session_storage = rustls::server::ServerSessionMemoryCache::new(1024);
-    if let Ok(ticketer) = rustls::crypto::ring::Ticketer::new() {
+    if let Ok(ticketer) = rustls::crypto::aws_lc_rs::Ticketer::new() {
         cfg.ticketer = ticketer;
     }
     cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();

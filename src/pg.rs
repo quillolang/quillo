@@ -946,7 +946,7 @@ impl Tls {
     }
 
     fn client_config(&self, mode: SslMode) -> Result<rustls::ClientConfig, String> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::provider();
         let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
@@ -3337,7 +3337,7 @@ mod tests {
         let server = rcgen::CertificateParams::new(vec!["db.example.internal".to_string()]).unwrap().signed_by(&rcgen::KeyPair::generate().unwrap(), &ours).unwrap();
         let der = server.der().clone();
         let check = |tls: &Tls, mode: SslMode, host: &str| {
-            let v = tls.verifier(mode, Arc::new(rustls::crypto::ring::default_provider())).unwrap();
+            let v = tls.verifier(mode, crate::tls::provider()).unwrap();
             v.verify_server_cert(&der, &[], &ServerName::try_from(host.to_string()).unwrap(), &[], UnixTime::now()).is_ok()
         };
         let ok = |root: &str, mode: SslMode, host: &str| check(&Tls { root: Some(dir.join(root).to_str().unwrap().to_string()), ..Tls::default() }, mode, host);

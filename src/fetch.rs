@@ -239,7 +239,7 @@ fn client_tls_alpn(
             }
         }
     }
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls::provider();
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
@@ -574,7 +574,7 @@ fn agent(o: Opts, stream: bool, url: &str) -> Result<ureq::Agent, String> {
     if let Some(a) = agents.get(&key) {
         return Ok(a.clone());
     }
-    let b = ureq::AgentBuilder::new()
+    let b = crate::tls::agent()
         .timeout_connect(Duration::from_secs(10))
         // Each redirect is followed here (see `follow`), its address judged, never by the
         // client: it sent the program's headers to another port, through a proxy it went past
