@@ -4134,6 +4134,10 @@ struct Checker {
     /// address's literal start, whether that is all of it, and what it is (FEEDBACK79.md, Q-1251;
     /// branch feedback72-81).
     page_links: Vec<(Arc<str>, u32, String, LinkEnd, &'static str)>,
+    /// Each form that posts with no `idempotent` attribute to an address written out whole: its
+    /// file and line, and the route that takes it (`dead_links`, for `money_doors_said`;
+    /// FEEDBACK116.md, Q-1851; branch feedback116).
+    keyless_posts: Vec<(Arc<str>, u32, usize)>,
     /// Whether the walk met a call of `random`, `random_int` or `uuid` anywhere: with none, no
     /// component is read for one (FEEDBACK72.md, Q-1015; branch feedback72-81). And the functions
     /// and components whose code makes one, for those that call them.
@@ -4805,6 +4809,7 @@ impl Checker {
             value_comments: Vec::new(),
             css_texts: HashSet::new(),
             page_links: Vec::new(),
+            keyless_posts: Vec::new(),
             draws_seen: false,
             drawers: HashSet::new(),
             text_params: Vec::new(),
@@ -11564,6 +11569,170 @@ impl Checker {
         if self.quiet == 0 {
             self.out.related.extend(related.into_iter().map(|(f, l, rs)| (f.to_string(), l, rs.into_iter().map(|(f, l, s)| (f.to_string(), l, s)).collect())));
         }
+        self.money_doors_said(order, &cx, &mut seen);
+    }
+
+    // ---- a door that takes money and writes it, with no `idempotent`; a form that sends no key
+    // to a route that answers through it (FEEDBACK116.md, Q-1850, Q-1851; branch feedback116) ----
+    //
+    // A form that posts an amount to a route that inserts a payment pays twice when the visitor
+    // clicks twice, or the browser sends the form again after a timeout; so does a `server fn`
+    // that takes money (measured: two posts, 303 and 303, two rows). `idempotent` is the way,
+    // and nothing said where it was missing. A door is a money door by its types, never by its
+    // names: a parameter or a field of its request pattern typed `money` or `dec` (the user's
+    // decision of 2026-12-11: `dec` counts; one that holds none is answered once by `quillo
+    // confirm`), one of its inputs given to a call that makes money of a value (`money.of`,
+    // `money.parse`, `money.from_minor`, `dec(...)`: `MoneyFlow`), in its code or a function it
+    // gives the input to, or a
+    // write to a declared table whose record has such a field. What it writes is what a GET
+    // that writes is said by (`get_facts`). Said after the GET pass, with what that pass read
+    // of each function (`cx`, `seen`).
+
+    /// See above. Each route that is not a GET and each `server fn`, once.
+    #[cold]
+    #[inline(never)]
+    fn money_doors_said(&mut self, order: &[Item], cx: &GetCx, seen: &mut GetSeen) {
+        let keyless = std::mem::take(&mut self.keyless_posts);
+        if self.quiet > 0 {
+            return;
+        }
+        // The builtin, where the program has no function of that name (its own is used everywhere).
+        let builtin = |c: &Checker, n: &str| !c.bodies.contains_key(n) && c.globals.get(n).is_some_and(|g| &*g.file == "<builtin>");
+        let words = MoneyWords { idempotent: builtin(self, "idempotent"), dec: builtin(self, "dec"), money: builtin(self, "money") };
+        // The program's record types, and its tables whose record holds money.
+        let types: HashMap<&str, &TypeDef> = order.iter().filter_map(|it| if let Stmt::Type(t) = &it.stmt { Some((t.name.as_str(), &**t)) } else { None }).collect();
+        let money_tables: HashMap<String, String> = self
+            .tables
+            .iter()
+            .filter_map(|(var, ty)| {
+                let fields = types.get(ty.as_str())?.ty.fields.as_ref()?;
+                let (name, t) = fields.iter().find(|(_, t)| ty_is_money(t, &types, 0))?;
+                Some((var.clone(), format!("whose record `{}` has `{}: {}`", ty, name, t.text())))
+            })
+            .collect();
+        let mut uses: HashMap<String, MoneyUse> = HashMap::new();
+        let mut flow = MoneyFlow { fns: cx.fns, words: &words, made: HashMap::new(), open: Vec::new() };
+        let mut found: Vec<(Arc<str>, u32, String)> = Vec::new();
+        // The routes that answer through `idempotent`, for the forms that post to them.
+        let mut keyed: HashSet<usize> = HashSet::new();
+        for it in order {
+            let (code, params, typed, line, shown, kind): (Vec<&Expr>, Vec<String>, Option<String>, u32, String, DoorKind) = match &it.stmt {
+                Stmt::Route(r) if r.method != crate::ast::GUARD_METHOD && r.method != "GET" => {
+                    let typed = [&r.body_pat, &r.query].into_iter().flatten().chain(r.guards.iter()).find_map(|p| pattern_money(p, &types, 0)).or_else(|| {
+                        r.path.iter().find_map(|s| match s {
+                            Seg::Param(n, Some(t), _) if t == "dec" || t == "money" => Some(format!("its `{}` is `{}`", n, t)),
+                            _ => None,
+                        })
+                    });
+                    (vec![&r.body], Vec::new(), typed, r.line, self.route_said(&it.file, r).1, DoorKind::Route(&**r as *const RouteDef as usize))
+                }
+                Stmt::Fn(d) if d.server && !d.component && !d.test => {
+                    let typed = d.params.iter().find_map(|p| {
+                        let t = p.ty.as_ref()?;
+                        ty_is_money(t, &types, 0).then(|| format!("its parameter `{}` is `{}`", p.name, t.text()))
+                    });
+                    (fn_code(d), d.params.iter().map(|p| p.name.to_string()).collect(), typed, d.line, d.name.clone(), DoorKind::ServerFn)
+                }
+                _ => continue,
+            };
+            // What its own code and each function it reaches say of money and of `idempotent`.
+            // Read from the code alone: what a route surely writes (`get_own`, which reads the
+            // services it calls as programs of their own) is asked only of a door that takes
+            // money, so a program with no such door has no service read for this (tests/
+            // feedback56.rs's q858 counts those reads).
+            let is_fn = |n: &str| cx.fns.contains_key(n);
+            let mut all = money_use(&code, &params, &words, &money_tables, &is_fn, None);
+            let mut todo: Vec<String> = std::mem::take(&mut all.calls);
+            let mut done: HashSet<String> = HashSet::new();
+            while let Some(name) = todo.pop() {
+                if all.idempotent {
+                    break;
+                }
+                let Some(d) = cx.fns.get(name.as_str()) else { continue };
+                if !done.insert(name.clone()) {
+                    continue;
+                }
+                let u = uses.entry(name.clone()).or_insert_with(|| {
+                    let params: Vec<String> = d.params.iter().map(|p| p.name.to_string()).collect();
+                    money_use(&fn_code(d), &params, &words, &money_tables, &is_fn, Some(&name))
+                });
+                todo.extend(u.calls.iter().cloned());
+                all.idempotent |= u.idempotent;
+                all.maker |= u.maker;
+                if all.money.is_none() {
+                    all.money = u.money.clone();
+                }
+            }
+            if all.idempotent {
+                if let DoorKind::Route(r) = kind {
+                    keyed.insert(r);
+                }
+                continue;
+            }
+            // What the request gives it: a route's pattern names, its address's parameters and
+            // the request itself; a `server fn`'s parameters.
+            let mut names: Vec<String> = params.clone();
+            if let Stmt::Route(r) = &it.stmt {
+                for p in [&r.body_pat, &r.query].into_iter().flatten().chain(r.guards.iter()) {
+                    pattern_names(p, &mut names);
+                }
+                names.extend(r.path.iter().filter_map(|s| match s {
+                    Seg::Param(n, _, _) | Seg::Rest(n) => Some(n.clone()),
+                    Seg::Lit(_) => None,
+                }));
+                names.extend(["request".to_string(), "__request".to_string()]);
+            }
+            let inputs: Vec<(String, u64)> = names.iter().enumerate().map(|(i, n)| (n.clone(), 1u64 << i.min(63))).collect();
+            let given = |flow: &mut MoneyFlow| {
+                let (reached, maker) = flow.reach(&code, &inputs, None);
+                let name = &inputs.iter().find(|(_, bit)| reached & bit != 0)?.0;
+                Some(format!("its `{}` reaches {}", name, maker?))
+            };
+            let maker = all.maker;
+            let Some(why) = typed.or_else(|| if maker { given(&mut flow) } else { None }).or(all.money) else { continue };
+            let root = self.get_own(&code, &params, cx);
+            let can_write = !root.writes.is_empty() || root.calls.iter().any(|c| self.reaches(c, cx, seen).0);
+            if !can_write {
+                continue;
+            }
+            let facts = self.get_facts(&root, &it.file, cx, seen, true);
+            let Some(write) = facts.writes.iter().find(|w| !passing_write(&w.what)) else { continue };
+            let msg = match kind {
+                DoorKind::Route(_) => format!(
+                    "`{}` takes money ({}) and writes ({}) with no `idempotent`: a second click, or a form the browser sends again after a timeout, pays twice. Answer through `idempotent(() => {{ ... }})` and give its form the `idempotent` attribute (`<form method=\"post\" idempotent>`); if no money moves here, `quillo confirm` keeps that answer (`not_money`)",
+                    shown, why, write.shown()
+                ),
+                DoorKind::ServerFn => format!(
+                    "`{}` (a `server fn`) takes money ({}) and writes ({}) with no `idempotent`: a call sent twice pays twice. Do its work in `idempotent(() => {{ ... }})`, for which a page's call sends the key itself; if no money moves here, `quillo confirm` keeps that answer (`not_money`)",
+                    shown, why, write.shown()
+                ),
+            };
+            found.push((it.file.clone(), line, msg));
+        }
+        for (file, line, msg) in found {
+            self.security_at(file, line, msg);
+        }
+        // Q-1851: the server half is written, and the form cannot send a key, so `idempotent`
+        // runs its function each time (measured: two posts, two rows).
+        if keyed.is_empty() {
+            return;
+        }
+        let shown: HashMap<usize, String> = order
+            .iter()
+            .filter_map(|it| match &it.stmt {
+                Stmt::Route(r) if keyed.contains(&(&**r as *const RouteDef as usize)) => Some((&**r as *const RouteDef as usize, self.route_said(&it.file, r).1)),
+                _ => None,
+            })
+            .collect();
+        for (file, line, route) in keyless {
+            if let Some(r) = shown.get(&route) {
+                let msg = format!(
+                    "this form posts to `{}`, which answers through `idempotent`, and has no `idempotent` attribute: it sends no key, so the route runs each time the form is sent, a second click too. Write `<form method=\"post\" ... idempotent>`",
+                    r
+                );
+                self.security_at(file, line, msg);
+            }
+        }
     }
 
     /// One function's own code, read once a check (`GetSeen::own`).
@@ -18269,13 +18438,14 @@ impl Checker {
             // A 307 or 308 keeps the method, so any route of the path takes it (found in review).
             let gets = |r: &RouteDef| match what {
                 "redirect-same" => true,
-                "form-post" => r.method == "POST" || r.method == "ANY",
+                "form-post" | "form-post-keyed" => r.method == "POST" || r.method == "ANY",
                 _ => r.method == "GET" || r.method == "ANY",
             };
             let mut other: Option<&RouteDef> = None;
             // A route of the address and method whose query pattern the link's query cannot match,
             // and why (Q-1795).
             let mut refused: Option<(&RouteDef, (String, String))> = None;
+            let mut hit: Option<&RouteDef> = None;
             let taken = tree.find(&pieces, partial.as_deref(), last, &mut scratch, &mut |i| {
                 let r = routes[i];
                 // The tree matched a whole address piece by piece already.
@@ -18288,13 +18458,22 @@ impl Checker {
                             refused = refused.take().or(Some((r, why)));
                             return false;
                         }
-                        None => return true,
+                        None => {
+                            hit = Some(r);
+                            return true;
+                        }
                     }
                 }
                 other = other.or(Some(r));
                 false
             });
             if taken {
+                // A form that sends no key, and the route it posts to: said once the routes that
+                // answer through `idempotent` are known (`money_doors_said`; FEEDBACK116.md,
+                // Q-1851; branch feedback116).
+                if let (true, true, Some(r)) = (what == "form-post", whole, hit) {
+                    self.keyless_posts.push((file, line, r as *const RouteDef as usize));
+                }
                 continue;
             }
             if let Some((r, why)) = refused {
@@ -18313,7 +18492,7 @@ impl Checker {
                 "redirect" => "a redirect is followed with GET",
                 "src" => "the browser asks for a `src` with GET",
                 "form-get" => "this form sends GET",
-                "form-post" => "this form sends POST",
+                "form-post" | "form-post-keyed" => "this form sends POST",
                 _ => "`navigate` asks with GET",
             };
             if let Some(r) = other {
@@ -18398,7 +18577,7 @@ impl Checker {
                 "link" => "this link is a 404",
                 "navigate" => "this `navigate` ends at a 404",
                 "src" => "this `src` is a 404",
-                "form-get" | "form-post" => "this form ends at a 404",
+                "form-get" | "form-post" | "form-post-keyed" => "this form ends at a 404",
                 _ => "this redirect ends at a 404",
             };
             self.diag_at(file, line, Severity::Warning, format!("no route answers `{}`, so {}{}", shown, ends, near));
@@ -18835,9 +19014,13 @@ fn form_method(el: &HtmlEl) -> Option<&'static str> {
     }
     // The form's elements, one level at a time (no recursion to guard).
     let mut todo: Vec<&HtmlEl> = vec![el];
+    // Whether it sends a key: the field the parser puts first for the `idempotent` attribute, or
+    // one the program wrote itself (FEEDBACK116.md, Q-1851; branch feedback116).
+    let mut keyed = false;
     while let Some(e) = todo.pop() {
         for c in &e.children {
             if let HtmlChild::El(c) = c {
+                keyed |= c.attrs.iter().any(|(n, v)| n.eq_ignore_ascii_case("name") && matches!(v, AttrVal::Expr(Expr::Lit(Lit::Str(s))) if &**s == crate::idempotency::FORM_FIELD));
                 if c.attrs.iter().any(|(n, _)| n.eq_ignore_ascii_case("formaction") || n.eq_ignore_ascii_case("formmethod")) {
                     return None;
                 }
@@ -18848,7 +19031,7 @@ fn form_method(el: &HtmlEl) -> Option<&'static str> {
     match el.attrs.iter().find(|(n, _)| n.eq_ignore_ascii_case("method")) {
         None => Some("form-get"),
         Some((_, AttrVal::Expr(Expr::Lit(Lit::Str(m))))) if m.eq_ignore_ascii_case("get") => Some("form-get"),
-        Some((_, AttrVal::Expr(Expr::Lit(Lit::Str(m))))) if m.eq_ignore_ascii_case("post") => Some("form-post"),
+        Some((_, AttrVal::Expr(Expr::Lit(Lit::Str(m))))) if m.eq_ignore_ascii_case("post") => Some(if keyed { "form-post-keyed" } else { "form-post" }),
         _ => None,
     }
 }
@@ -20562,6 +20745,293 @@ fn pattern_takes(p: &Pattern) -> Option<String> {
 }
 
 /// One route's warning: its write(s) and its read of who the visitor is.
+/// Which of `idempotent`, `dec` and the `money` module are Quillo's own in this program, and not
+/// a name of the program's that hides them (`Checker::money_doors_said`).
+struct MoneyWords {
+    idempotent: bool,
+    dec: bool,
+    money: bool,
+}
+
+/// What a function's own code says: the first call that makes or handles money, in words, and
+/// whether it calls `idempotent`.
+#[derive(Default, Clone)]
+struct MoneyUse {
+    money: Option<String>,
+    idempotent: bool,
+    /// The program's functions it names: called, piped to, or given by name.
+    calls: Vec<String>,
+    /// Whether a call that makes money is written in it (`dec(...)`, `money.of`, ...): where
+    /// none is, in the door or what it reaches, what its inputs reach is not read at all.
+    maker: bool,
+}
+
+/// A door `money_doors_said` reads: a route, by where its definition is, or a `server fn`.
+#[derive(Clone, Copy)]
+enum DoorKind {
+    Route(usize),
+    ServerFn,
+}
+
+/// `code` read once for `MoneyUse`: a call of `idempotent`, and a write to a table whose record
+/// holds money (`tables`: the table's variable, and the words for its record). A parameter of
+/// one of those names is the function's own, not Quillo's or the program's. `at` is the
+/// function it is in, for the words (FEEDBACK116.md, Q-1850; branch feedback116).
+fn money_use(code: &[&Expr], params: &[String], words: &MoneyWords, tables: &HashMap<String, String>, is_fn: &dyn Fn(&str) -> bool, at: Option<&str>) -> MoneyUse {
+    let mut u = MoneyUse::default();
+    let own = |n: &str| params.iter().any(|p| p == n);
+    let place = at.map(|f| format!(", in `{}`", f)).unwrap_or_default();
+    for e in code {
+        walk_expr(e, &mut |x| {
+            if let Expr::Ident(n, _) = x {
+                if is_fn(n) && !own(n) && !u.calls.iter().any(|c| c == &**n) {
+                    u.calls.push(n.to_string());
+                }
+            }
+            let Expr::Call(f, _, _) = x else { return };
+            match &**f {
+                Expr::Ident(n, _) if n == "idempotent" && words.idempotent && !own("idempotent") => u.idempotent = true,
+                Expr::Ident(n, _) if n == "dec" && words.dec => u.maker = true,
+                Expr::Field(o, m, _) if words.money && matches!(m.as_str(), "of" | "parse" | "from_minor") && matches!(&**o, Expr::Ident(n, _) if n == "money") => u.maker = true,
+                Expr::Field(o, m, _) if u.money.is_none() && matches!(m.as_str(), "insert" | "update" | "delete") => {
+                    if let Expr::Ident(n, _) = &**o {
+                        if let (false, Some(record)) = (own(n), tables.get(n.as_str())) {
+                            u.money = Some(format!("it writes the table `{}`, {}{}", n, record, place));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    u
+}
+
+/// Which values reach a call that makes money of a value: `dec(x)`, `money.of(x, ...)`,
+/// `money.parse(x)`, `money.from_minor(x, ...)`, called or piped to. A door takes money when
+/// one of its inputs does. Read from the code as written: a name bound from an expression
+/// that names an input carries it (a `let`, an assignment, a loop's and a match arm's names),
+/// and an argument given to one of the program's functions carries it to that function's
+/// parameter. Every call of the module counted 39 doors in `app/`, most of them for a helper
+/// that shows an amount read from the database (`money.format(money.from_minor(cents))`):
+/// what a door is given is what it takes. Each name carries a set of bits, one an input
+/// (FEEDBACK116.md, Q-1850; branch feedback116).
+struct MoneyFlow<'a> {
+    fns: &'a HashMap<String, Arc<FnDef>>,
+    words: &'a MoneyWords,
+    /// Each function read: which of its parameters reach such a call, and the first in words.
+    made: HashMap<String, (u64, Option<String>)>,
+    /// The functions being read: one that calls itself gives nothing new.
+    open: Vec<String>,
+}
+
+impl MoneyFlow<'_> {
+    /// For `code`, whose `inputs` each carry the bits given: the bits that reach such a call,
+    /// and the first call in words (`at`: the function this code is).
+    fn reach(&mut self, code: &[&Expr], inputs: &[(String, u64)], at: Option<&str>) -> (u64, Option<String>) {
+        let mut carried: HashMap<String, u64> = inputs.iter().cloned().collect();
+        // The names whose value an expression's own value is made of (`walk_expr` lends each
+        // expression for the call alone, so what is kept is the names): not what is given to a
+        // module's, a connection's or a service's call (`db.one(sql, id)` is a row, not `id`:
+        // followed through those, every door that looks a row up by an id took money, 36 in
+        // `app/`), nor to one of the program's functions, whose parameters are read where it
+        // is called. A method's own value counts (`amount.trim()`), and a builtin's arguments
+        // (`trim(amount)`).
+        let own_fns = self.fns;
+        let names_in = |e: &Expr| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut given: HashSet<*const Expr> = HashSet::new();
+            walk_expr(e, &mut |x| match x {
+                Expr::Call(f, args, _) if matches!(&**f, Expr::Field(..)) || matches!(&**f, Expr::Ident(n, _) if own_fns.contains_key(n.as_str())) => {
+                    for a in args {
+                        walk_expr(a, &mut |y| {
+                            given.insert(y as *const Expr);
+                        });
+                    }
+                }
+                Expr::Ident(n, _) if !given.contains(&(x as *const Expr)) => out.push(n.to_string()),
+                _ => {}
+            });
+            out
+        };
+        let bits_of = |names: &[String], carried: &HashMap<String, u64>| names.iter().fold(0u64, |m, n| m | carried.get(n.as_str()).copied().unwrap_or(0));
+        // What a call's callee is, when it matters here: a maker, in words, or one of the
+        // program's functions.
+        let (dec, money, fns) = (self.words.dec, self.words.money, self.fns);
+        let callee_of = |f: &Expr| -> Option<(bool, String)> {
+            match f {
+                Expr::Ident(n, _) if n == "dec" && dec => Some((true, "`dec(...)`".to_string())),
+                Expr::Ident(n, _) if fns.contains_key(n.as_str()) => Some((false, n.to_string())),
+                Expr::Field(o, m, _) if money && matches!(m.as_str(), "of" | "parse" | "from_minor") => matches!(&**o, Expr::Ident(n, _) if n == "money").then(|| (true, format!("`money.{}`", m))),
+                _ => None,
+            }
+        };
+        // The names bound, each with the names its expression reads; and the calls that
+        // matter, each with its arguments' names (a piped value first).
+        let mut bound: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+        let mut calls: Vec<(bool, String, Vec<Vec<String>>)> = Vec::new();
+        let mut piped: HashSet<*const Expr> = HashSet::new();
+        for e in code {
+            walk_expr(e, &mut |x| match x {
+                Expr::Block(stmts) => {
+                    for s in stmts {
+                        match s {
+                            Stmt::Let(p, v, _) => {
+                                let mut names = Vec::new();
+                                pattern_names(p, &mut names);
+                                bound.push((names, names_in(v)));
+                            }
+                            Stmt::Assign(n, _, v, _) => bound.push((vec![n.to_string()], names_in(v))),
+                            _ => {}
+                        }
+                    }
+                }
+                Expr::For(p, from, _, _) => {
+                    let mut names = Vec::new();
+                    pattern_names(p, &mut names);
+                    bound.push((names, names_in(from)));
+                }
+                Expr::Match(from, arms, _) => {
+                    let mut names = Vec::new();
+                    arms.iter().for_each(|arm| pattern_names(&arm.pat, &mut names));
+                    if !names.is_empty() {
+                        bound.push((names, names_in(from)));
+                    }
+                }
+                Expr::Pipe(a, f, _) => {
+                    let (g, rest): (&Expr, &[Expr]) = match &**f {
+                        Expr::Call(g, args, _) => {
+                            piped.insert(&**f as *const Expr);
+                            (g, args)
+                        }
+                        other => (other, &[]),
+                    };
+                    if let Some((maker, what)) = callee_of(g) {
+                        calls.push((maker, what, std::iter::once(&**a).chain(rest.iter()).map(&names_in).collect()));
+                    }
+                }
+                Expr::Call(f, args, _) if !piped.contains(&(x as *const Expr)) => {
+                    if let Some((maker, what)) = callee_of(f) {
+                        calls.push((maker, what, args.iter().map(&names_in).collect()));
+                    }
+                }
+                _ => {}
+            });
+        }
+        // A name bound from a name bound from an input: a few rounds reach them all.
+        for _ in 0..4 {
+            let mut more = false;
+            for (names, from) in &bound {
+                let m = bits_of(from, &carried);
+                if m == 0 {
+                    continue;
+                }
+                for n in names {
+                    let had = carried.entry(n.clone()).or_insert(0);
+                    more |= *had | m != *had;
+                    *had |= m;
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        let place = at.map(|f| format!(", in `{}`", f)).unwrap_or_default();
+        let (mut reached, mut first): (u64, Option<String>) = (0, None);
+        for (maker, what, args) in calls {
+            // A name of the function's own hides Quillo's and the program's.
+            if carried.contains_key(if maker { what.trim_matches('`').split(['(', '.']).next().unwrap_or("") } else { what.as_str() }) {
+                continue;
+            }
+            if maker {
+                let m = args.iter().fold(0, |m, a| m | bits_of(a, &carried));
+                if m != 0 {
+                    reached |= m;
+                    first.get_or_insert_with(|| format!("{}{}", what, place));
+                }
+                continue;
+            }
+            // One of the program's functions: what its parameters reach, by the arguments.
+            let (params, there) = self.makes(&what);
+            if params == 0 {
+                continue;
+            }
+            for (i, a) in args.iter().enumerate() {
+                if params & (1 << i.min(63)) != 0 {
+                    let m = bits_of(a, &carried);
+                    if m != 0 {
+                        reached |= m;
+                        if first.is_none() {
+                            first = there.clone();
+                        }
+                    }
+                }
+            }
+        }
+        (reached, first)
+    }
+
+    /// Which of the parameters of the program's function `name` reach such a call (a bit
+    /// each, the 64th for every one after), read once.
+    fn makes(&mut self, name: &str) -> (u64, Option<String>) {
+        if let Some(r) = self.made.get(name) {
+            return r.clone();
+        }
+        let Some(d) = self.fns.get(name).cloned() else { return (0, None) };
+        if self.open.len() >= 8 || self.open.iter().any(|n| n == name) {
+            return (0, None);
+        }
+        self.open.push(name.to_string());
+        let inputs: Vec<(String, u64)> = d.params.iter().enumerate().map(|(i, p)| (p.name.to_string(), 1u64 << i.min(63))).collect();
+        let r = self.reach(&fn_code(&d), &inputs, Some(name));
+        self.open.pop();
+        // What was read inside a function still being read may lack that one's: kept only
+        // when nothing was left out.
+        if self.open.is_empty() {
+            self.made.insert(name.to_string(), r.clone());
+        }
+        r
+    }
+}
+
+/// Whether a type is, or holds, `money` or `dec`: itself, a list's items, a record's fields,
+/// and one of the program's record types by its name, three deep at most.
+fn ty_is_money(t: &Ty, types: &HashMap<&str, &TypeDef>, depth: u32) -> bool {
+    if t.names.iter().any(|n| n == "money" || n == "dec") {
+        return true;
+    }
+    if depth >= 3 {
+        return false;
+    }
+    t.elem.as_deref().is_some_and(|e| ty_is_money(e, types, depth + 1))
+        || t.fields.as_ref().is_some_and(|fs| fs.iter().any(|(_, f)| ty_is_money(f, types, depth + 1)))
+        || t.names.iter().any(|n| types.get(n.as_str()).is_some_and(|d| ty_is_money(&d.ty, types, depth + 1)))
+}
+
+/// The field of a request pattern that is typed `money` or `dec`, in words: `{ form: { amount:
+/// dec } }` gives "its `amount` is `dec`"; one typed by a record of the program's that holds
+/// money counts too.
+fn pattern_money(p: &Pattern, types: &HashMap<&str, &TypeDef>, depth: u32) -> Option<String> {
+    // A pattern nests as deep as the program writes it: the stack is looked at each 8th level.
+    if depth & 7 == 7 {
+        return crate::stack::maybe_grow(256 << 10, 4 << 20, || pattern_money_here(p, types, depth + 1));
+    }
+    pattern_money_here(p, types, depth + 1)
+}
+
+fn pattern_money_here(p: &Pattern, types: &HashMap<&str, &TypeDef>, depth: u32) -> Option<String> {
+    match p {
+        Pattern::Record(fs) => fs.iter().find_map(|f| match &f.pat {
+            Pattern::Type(t) if t == "money" || t == "dec" => Some(format!("its `{}` is `{}`", f.path.last().map_or("", |s| s.as_str()), t)),
+            Pattern::Type(t) if types.get(t.as_str()).is_some_and(|d| ty_is_money(&d.ty, types, 1)) => Some(format!("its `{}` is a `{}`, which holds money", f.path.last().map_or("", |s| s.as_str()), t)),
+            other => pattern_money(other, types, depth),
+        }),
+        Pattern::Alt(ps) => ps.iter().find_map(|q| pattern_money(q, types, depth)),
+        Pattern::As(q, _) => pattern_money(q, types, depth),
+        _ => None,
+    }
+}
+
 fn get_one(route: &(Arc<str>, u32, String, String), writes: &str) -> (Arc<str>, u32, String) {
     let (file, line, shown, read) = route;
     (file.clone(), *line, format!(

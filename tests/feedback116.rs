@@ -332,3 +332,196 @@ fn q1852_quillo_check_secure_fails_where_quillo_check_passes() {
     assert_eq!(code, Some(2), "{}", said);
     assert!(said.contains("--secure"), "{}", said);
 }
+
+// ---- Q-1850: a door that takes money and writes, with no `idempotent` --------------------------
+
+const TABLE: &str = "db.exec(\"create table if not exists payments (id integer primary key, who text, amount text)\")\n";
+
+/// The money-door warnings of `TABLE` and `src`, each with its line.
+fn money_doors(name: &str, src: &str) -> Vec<String> {
+    said(name, &format!("{TABLE}{src}")).into_iter().filter(|m| m.contains("takes money")).collect()
+}
+
+/// The warnings of a form with no key that posts to a route answering through `idempotent`.
+fn keyless_forms(name: &str, src: &str) -> Vec<String> {
+    said(name, &format!("{TABLE}{src}")).into_iter().filter(|m| m.contains("this form posts to")).collect()
+}
+
+const INSERT: &str = "db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(amount))";
+
+#[test]
+fn q1850_a_route_and_a_server_fn_that_take_money_and_write_are_named() {
+    // The report's program: the route by its `dec` field, the server fn by its `money` parameter.
+    let src = format!("route POST /pay {{ form: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    redirect(\"/\")\n}}\nserver fn charge(to: str, price: money) = {{\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(price.amount))\n    \"paid\"\n}}\n");
+    let m = money_doors("report", &src);
+    assert_eq!(m.len(), 2, "{:?}", m);
+    assert!(m[0].starts_with("main.qwe:2: `POST /pay` takes money (its `amount` is `dec`) and writes (") && m[0].contains("with no `idempotent`") && m[0].contains("`quillo confirm` keeps that answer (`not_money`)"), "{}", m[0]);
+    assert!(m[1].starts_with("main.qwe:6: `charge` (a `server fn`) takes money (its parameter `price` is `money`) and writes ("), "{}", m[1]);
+    // It is a security warning: an error under `--secure`, with the same words.
+    let f = found("report-secure", &format!("{TABLE}{src}"), Options { secure: true, ..Options::default() });
+    let f: Vec<_> = f.iter().filter(|x| x.3.contains("takes money")).collect();
+    assert_eq!(f.len(), 2, "{:?}", f);
+    assert!(f.iter().all(|x| x.1 == Severity::Error && x.2 == Concern::Security && x.3.ends_with(SECURE_MARK)), "{:?}", f);
+}
+
+#[test]
+fn q1850_each_way_a_door_is_given_money_is_read() {
+    for (name, door, why) in [
+        // Typed: JSON, the query, an optional field, a `money` field, the address's own.
+        ("json", format!("route POST /pay {{ json: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `dec`"),
+        ("money", format!("route POST /pay {{ form: {{ to: str, amount: money }} }} = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `money`"),
+        ("path", format!("route POST /pay/:to/:amount(dec) = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `dec`"),
+        ("put", format!("route PUT /pay {{ json: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `dec`"),
+        ("delete", format!("route DELETE /pay {{ json: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `dec`"),
+        // A record type that holds money, itself or one type in.
+        ("record", format!("type Pay = {{ to: str, amount: dec }}\nroute POST /pay {{ json: {{ p: Pay }} }} = {{\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", p.to, str(p.amount))\n    \"ok\"\n}}"), "its `p` is a `Pay`, which holds money"),
+        // Text that the door makes money of: called, piped, through a let, through a helper.
+        ("made", "route POST /pay { form: { to: str, amount: str } } = {\n    let d = dec(amount)\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(d))\n    \"ok\"\n}".to_string(), "its `amount` reaches `dec(...)`"),
+        ("piped", "route POST /pay { form: { to: str, amount: str } } = {\n    let d = amount | trim() | dec()\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(d))\n    \"ok\"\n}".to_string(), "its `amount` reaches `dec(...)`"),
+        ("let", "route POST /pay { form: { to: str, amount: str } } = {\n    let a = amount.trim()\n    let d = money.parse(a, \"USD\")\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(d))\n    \"ok\"\n}".to_string(), "its `amount` reaches `money.parse`"),
+        ("helper", "fn cents(t) = money.from_minor(int(t), \"USD\")\nroute POST /pay { form: { to: str, amount: str } } = {\n    let d = cents(amount)\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(d))\n    \"ok\"\n}".to_string(), "its `amount` reaches `money.from_minor`, in `cents`"),
+        ("request", "route POST /pay = {\n    let d = dec(request.form.amount)\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", \"x\", str(d))\n    \"ok\"\n}".to_string(), "its `request` reaches `dec(...)`"),
+        ("server-fn", "server fn charge(to: str, price: str) = {\n    let d = dec(price)\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(d))\n    \"paid\"\n}".to_string(), "its `price` reaches `dec(...)`"),
+    ] {
+        let m = money_doors(&format!("given-{name}"), &door);
+        assert_eq!(m.len(), 1, "{}: {:?}", name, m);
+        assert!(m[0].contains(why), "{}: {}", name, m[0]);
+    }
+}
+
+#[test]
+fn q1850_a_write_in_a_function_the_door_calls_is_the_doors() {
+    let src = "fn keep(to, d) {\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(d))\n}\nfn through(to, d) {\n    keep(to, d)\n}\nroute POST /pay { form: { to: str, amount: dec } } = {\n    through(to, amount)\n    redirect(\"/\")\n}\n";
+    let m = money_doors("far-write", src);
+    assert_eq!(m.len(), 1, "{:?}", m);
+    assert!(m[0].starts_with("main.qwe:8: `POST /pay` takes money"), "{}", m[0]);
+}
+
+#[test]
+fn q1850_a_table_whose_record_holds_money_makes_its_writer_a_money_door() {
+    let src = "type Payment = { id: int, who: str, amount: dec }\ntable payments2: Payment\nroute POST /pay { form: { to: str, n: int } } = {\n    payments2.insert({ who: to, amount: 1.5m })\n    redirect(\"/\")\n}\n";
+    let m = money_doors("table", src);
+    assert_eq!(m.len(), 1, "{:?}", m);
+    assert!(m[0].contains("whose record `Payment` has `amount: dec`"), "{}", m[0]);
+    // A table of no money is not one.
+    let src = "type Note = { id: int, who: str }\ntable notes2: Note\nroute POST /note { form: { to: str } } = {\n    notes2.insert({ who: to })\n    redirect(\"/\")\n}\n";
+    assert_eq!(money_doors("table-plain", src), Vec::<String>::new());
+}
+
+#[test]
+fn q1850_a_door_that_answers_through_idempotent_is_not_named() {
+    for (name, src) in [
+        ("route", format!("route POST /pay {{ form: {{ to: str, amount: dec }} }} = idempotent(() => {{\n    {INSERT}\n    redirect(\"/\")\n}})\n")),
+        ("server-fn", "server fn charge(to: str, price: money) = idempotent(() => {\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(price.amount))\n    \"paid\"\n})\n".to_string()),
+        ("options", format!("route POST /pay {{ form: {{ to: str, amount: dec }} }} = idempotent({{ required: true }}, () => {{\n    {INSERT}\n    redirect(\"/\")\n}})\n")),
+        // In a helper the door calls, one function in or two.
+        ("helper", format!("fn once(to, amount) = idempotent(() => {{\n    {INSERT}\n    redirect(\"/\")\n}})\nfn via(to, amount) = once(to, amount)\nroute POST /pay {{ form: {{ to: str, amount: dec }} }} = via(to, amount)\n")),
+    ] {
+        assert_eq!(money_doors(&format!("keyed-{name}"), &src), Vec::<String>::new(), "{}", name);
+    }
+}
+
+#[test]
+fn q1850_a_door_that_takes_no_money_or_writes_nothing_is_not_named() {
+    for (name, src) in [
+        // No money: text and whole numbers.
+        ("plain", "route POST /note { form: { to: str, n: int } } = {\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(n))\n    redirect(\"/\")\n}\n".to_string()),
+        // Money, and no write.
+        ("no-write", "route POST /quote { form: { amount: dec } } = str(amount * 2)\n".to_string()),
+        ("read", "route POST /find { form: { amount: dec } } = str(db.query(\"select who from payments where amount = ?\", str(amount)))\n".to_string()),
+        // A GET is another warning's (Q-965).
+        ("get", format!("route GET /pay ? {{ to: str, amount: dec }} = {{\n    {INSERT}\n    \"ok\"\n}}\n")),
+        // Money shown from what the database holds, not made of what the request gave: the id
+        // goes to the database, and what comes back is not the visitor's.
+        ("shown", "route POST /mark/:id(int) = {\n    let row = db.one(\"select amount from payments where id = ?\", id)\n    db.exec(\"update payments set who = 'seen' where id = ?\", id)\n    str(money.from_minor(int(row.amount), \"USD\"))\n}\n".to_string()),
+        // Money made of a constant.
+        ("constant", "route POST /fee { form: { to: str } } = {\n    let fee = dec(\"1.50\")\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(fee))\n    \"ok\"\n}\n".to_string()),
+        // A function that is not a door.
+        ("fn", "fn charge(to: str, price: money) {\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(price.amount))\n}\n".to_string()),
+    ] {
+        assert_eq!(money_doors(&format!("quiet-{name}"), &src), Vec::<String>::new(), "{}", name);
+    }
+}
+
+#[test]
+fn q1850_the_programs_own_dec_or_idempotent_is_not_the_builtin() {
+    // Its own `idempotent` keeps no answer: the door is named.
+    let src = format!("fn idempotent(f) = f()\nroute POST /pay {{ form: {{ to: str, amount: dec }} }} = idempotent(() => {{\n    {INSERT}\n    redirect(\"/\")\n}})\n");
+    assert_eq!(money_doors("own-idempotent", &src).len(), 1);
+    // Its own `dec` makes no money: text through it is text.
+    let src = "fn dec(t) = t\nroute POST /pay { form: { to: str, amount: str } } = {\n    let d = dec(amount)\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(d))\n    \"ok\"\n}\n";
+    assert_eq!(money_doors("own-dec", src), Vec::<String>::new());
+}
+
+#[test]
+fn q1850_helpers_that_call_each_other_and_many_inputs_end() {
+    // Two helpers in a ring, neither making money.
+    let src = "fn a(x) = b(x)\nfn b(x) = a(x)\nroute POST /pay { form: { to: str, amount: str } } = {\n    let d = a(amount)\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(d))\n    \"ok\"\n}\n";
+    assert_eq!(money_doors("ring", src), Vec::<String>::new());
+    // More inputs than a mask's bits: the 70th still names the door.
+    let fields: Vec<String> = (0..70).map(|i| format!("f{i}: str")).collect();
+    let src = format!("route POST /pay {{ form: {{ {} }} }} = {{\n    let d = dec(f69)\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", f0, str(d))\n    \"ok\"\n}}\n", fields.join(", "));
+    let m = money_doors("many", &src);
+    assert_eq!(m.len(), 1, "{:?}", m);
+    // A record type that holds itself ends too.
+    let src = "type Node = { next: Node?, n: int }\nroute POST /n { json: { p: Node } } = {\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", \"x\", str(p.n))\n    \"ok\"\n}\n";
+    assert_eq!(money_doors("self-type", src), Vec::<String>::new());
+}
+
+#[test]
+fn q1850_a_pattern_nested_deep_is_read_to_its_end() {
+    // The money field 150 records in: found, without the stack ending (a debug build's too).
+    let mut pat = String::from("{ amount: dec }");
+    for i in 0..150 {
+        pat = format!("{{ n{i}: {pat} }}");
+    }
+    let src = format!("route POST /pay {{ json: {pat} }} = {{\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", \"x\", str(amount))\n    \"ok\"\n}}\n");
+    let m = money_doors("deep-pattern", &src);
+    assert_eq!(m.len(), 1, "{:?}", m);
+    assert!(m[0].contains("its `amount` is `dec`"), "{}", m[0]);
+}
+
+// ---- Q-1851: a form with no key that posts to a route answering through `idempotent` -----------
+
+fn pay_page(form: &str) -> String {
+    format!("route GET / = <html><body>\n    {form}\n        <input name=\"to\"/> <input name=\"amount\"/>\n        <button>Pay</button>\n    </form>\n</body></html>\nroute POST /pay {{ form: {{ to: str, amount: dec }} }} = idempotent(() => {{\n    {INSERT}\n    redirect(\"/\")\n}})\n")
+}
+
+#[test]
+fn q1851_a_form_with_no_key_that_posts_to_an_idempotent_route_is_named() {
+    let m = keyless_forms("keyless", &pay_page("<form method=\"post\" action=\"/pay\">"));
+    assert_eq!(m.len(), 1, "{:?}", m);
+    assert!(m[0].starts_with("main.qwe:3: this form posts to `POST /pay`, which answers through `idempotent`, and has no `idempotent` attribute"), "{}", m[0]);
+    // The method in capitals, and a button's own address.
+    assert_eq!(keyless_forms("keyless-caps", &pay_page("<form method=\"POST\" action=\"/pay\">")).len(), 1);
+    // Under `--secure` it is an error.
+    let f = found("keyless-secure", &format!("{TABLE}{}", pay_page("<form method=\"post\" action=\"/pay\">")), Options { secure: true, ..Options::default() });
+    assert!(f.iter().any(|x| x.3.contains("this form posts to") && x.1 == Severity::Error && x.2 == Concern::Security), "{:?}", f);
+}
+
+#[test]
+fn q1851_a_form_with_the_attribute_or_to_another_route_is_not_named() {
+    for (name, form) in [
+        ("keyed", "<form method=\"post\" action=\"/pay\" idempotent>"),
+        ("keyed-first", "<form idempotent method=\"post\" action=\"/pay\">"),
+        // A GET form goes to no POST route.
+        ("get", "<form action=\"/pay\">"),
+        // Another site's.
+        ("outside", "<form method=\"post\" action=\"https://example.com/pay\">"),
+    ] {
+        assert_eq!(keyless_forms(&format!("form-{name}"), &pay_page(form)), Vec::<String>::new(), "{}", name);
+    }
+    // A keyless form to a route that does not answer through `idempotent` is Q-1850's, said of
+    // the route and not of the form.
+    let src = format!("route GET / = <html><body>\n    <form method=\"post\" action=\"/pay\">\n        <button>Pay</button>\n    </form>\n</body></html>\nroute POST /pay {{ form: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    redirect(\"/\")\n}}\n");
+    assert_eq!(keyless_forms("form-plain-route", &src), Vec::<String>::new());
+    assert_eq!(money_doors("form-plain-route-2", &src).len(), 1);
+}
+
+#[test]
+fn q1851_each_form_is_named_and_one_in_a_component() {
+    let src = format!("component PayForm() {{\n    <form method=\"post\" action=\"/pay\"><button>Pay</button></form>\n}}\nroute GET / = <html><body>\n    <PayForm/>\n    <form method=\"post\" action=\"/pay\"><button>Again</button></form>\n    <form method=\"post\" action=\"/pay\" idempotent><button>Once</button></form>\n</body></html>\nroute POST /pay {{ form: {{ to: str, amount: dec }} }} = idempotent(() => {{\n    {INSERT}\n    redirect(\"/\")\n}})\n");
+    let m = keyless_forms("forms", &src);
+    assert_eq!(m.len(), 2, "{:?}", m);
+    assert!(m.iter().any(|x| x.starts_with("main.qwe:3: ")) && m.iter().any(|x| x.starts_with("main.qwe:7: ")), "{:?}", m);
+}
