@@ -575,6 +575,9 @@ fn request_t() -> T {
         // At the MCP door, `{ client, version }` as the client says it; null on any other
         // request (FEEDBACK56.md, Q-859; branch feedback56).
         (Arc::from("mcp"), T::ANY),
+        // What the TLS handshake settled on, where Quillo ended it: `{ version, group, cipher }`;
+        // null over plain HTTP and behind a proxy (FEEDBACK117.md, Q-1872; branch feedback117).
+        (Arc::from("tls"), T::ANY),
         // What a proxy `--trust-proxy` names says of the visitor, in the headers
         // `--client-cert-header` and `--user-header` name: `{ name, subject, uri }`, and the user;
         // null else (FEEDBACK78.md, A.13 and A.14; branch feedback75).

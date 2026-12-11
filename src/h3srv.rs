@@ -592,6 +592,7 @@ mod imp {
                     conn.close(0x107u32.into(), b"too many connections");
                     return;
                 };
+                crate::metrics::tls_handshake(crate::server::TLS_QUIC);
                 let peer_ip: Arc<str> = Arc::from(conn.remote_address().ip().to_string());
                 let h3_conn = FastH3Conn::new(conn);
                 let mut builder = h3::server::builder();
@@ -728,7 +729,7 @@ mod imp {
                 }
             }
         };
-        let req = crate::httpd::finish_request(method, url, hs, body, &peer_ip, "HTTP/3.0", true);
+        let req = crate::httpd::finish_request(method, url, hs, body, &peer_ip, "HTTP/3.0", Some(crate::server::TLS_QUIC));
         let direct = run_direct(
             &apps,
             start,

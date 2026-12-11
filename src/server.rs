@@ -437,6 +437,59 @@ pub(crate) fn known_scheme(req: &HttpRequest) -> Option<&'static str> {
 /// all the same, as its mark says (FEEDBACK75.md, Q-1064, review; branch feedback75).
 pub(crate) const PROTO_MARK: &str = "x-quillo-proto";
 pub(crate) const SCHEME_MARK: &str = "x-quillo-tls";
+
+/// The scheme mark's value for a connection whose TLS Quillo ended: `https`, then what the
+/// handshake settled on, each a word: the version (`1.3`), the key-exchange group
+/// (`X25519MLKEM768`) and the cipher suite. Made once a connection and kept for the process (a
+/// few dozen at most: versions by groups by suites), so a request copies a text and makes none
+/// (FEEDBACK117.md, Q-1872; branch feedback117).
+pub(crate) fn tls_said(conn: &rustls::CommonState) -> &'static str {
+    let version = match conn.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "1.3",
+        Some(rustls::ProtocolVersion::TLSv1_2) => "1.2",
+        _ => "-",
+    };
+    let group = conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
+    let cipher = conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
+    tls_mark(version, group.as_deref().unwrap_or("-"), cipher.as_deref().unwrap_or("-"))
+}
+
+/// The mark of a request over HTTP/3: QUIC is TLS 1.3, and quinn does not tell the group or
+/// the suite its handshake settled on.
+pub(crate) const TLS_QUIC: &str = "https 1.3 - -";
+
+/// `tls_said` of its three words; `-` where one is not known.
+pub(crate) fn tls_mark(version: &str, group: &str, cipher: &str) -> &'static str {
+    static KEPT: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let text = format!("https {} {} {}", version, group, cipher);
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(k) = kept.iter().find(|k| **k == text) {
+        return k;
+    }
+    // Past what any handshake of this build can settle on, nothing more is kept.
+    if kept.len() >= 256 {
+        return "https";
+    }
+    let k: &'static str = Box::leak(text.into_boxed_str());
+    kept.push(k);
+    k
+}
+
+/// `request.tls` of the scheme mark's value: `{ version, group, cipher }`, a word that is not
+/// known null; None for the bare `https` of a connection another process ended.
+fn tls_of(mark: &str) -> Option<Value> {
+    let mut words = mark.split(' ').skip(1);
+    let version = words.next()?;
+    let word = |w: Option<&str>| match w {
+        Some("-") | None => Value::Nil,
+        Some(w) => Value::str(w),
+    };
+    let mut m = Map::with_capacity(3);
+    m.insert("version".into(), word(Some(version)));
+    m.insert("group".into(), word(words.next()));
+    m.insert("cipher".into(), word(words.next()));
+    Some(Value::map(m))
+}
 pub(crate) const TRAILER_PREFIX: &str = "x-quillo-trailer-";
 
 pub(crate) fn scheme_by_quiet<S: AsRef<str>>(last: impl FnMut(&str) -> Option<S>, peer: &str) -> Option<&'static str> {
@@ -448,7 +501,7 @@ pub(crate) fn scheme_by<S: AsRef<str>>(last: impl FnMut(&str) -> Option<S>, peer
 }
 
 fn scheme_lookup<S: AsRef<str>>(mut last: impl FnMut(&str) -> Option<S>, peer: &str, warn_untrusted: bool) -> Option<&'static str> {
-    if last(SCHEME_MARK).is_some_and(|w| w.as_ref() == "https") {
+    if last(SCHEME_MARK).is_some_and(|w| w.as_ref().starts_with("https")) {
         return Some("https");
     }
     let fcgi = crate::httpd::web_server_scheme();
@@ -766,6 +819,11 @@ pub(crate) fn build_request(req: &HttpRequest, path: &str, query: &Value) -> Map
     if let Some((cert, user)) = proxy_identity(req) {
         m.insert("client_cert".into(), cert);
         m.insert("remote_user".into(), user);
+    }
+    // What the handshake settled on, where Quillo ended the TLS (FEEDBACK117.md, Q-1872; branch
+    // feedback117). The mark is the last header (`finish_request`).
+    if let Some(tls) = req.headers.last().filter(|(k, _)| k == SCHEME_MARK).and_then(|(_, v)| tls_of(v)) {
+        m.insert("tls".into(), tls);
     }
     m
 }

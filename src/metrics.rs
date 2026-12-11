@@ -35,6 +35,22 @@ pub fn start() {
     STARTED.get_or_init(Instant::now);
 }
 
+/// TLS handshakes ended here, by version and key-exchange group: how many visitors still
+/// connect with no post-quantum key exchange, before an operator requires it (FEEDBACK117.md,
+/// Q-1872; branch feedback117).
+const TLS_VERSIONS: [&str; 2] = ["1.3", "1.2"];
+const TLS_GROUPS: [&str; 5] = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1", "unknown"];
+static TLS_HANDSHAKES: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+
+/// A handshake ended with `mark` (`server::tls_said`: `https`, the version, the group, the
+/// suite). QUIC's group is not told, and is counted as `unknown`.
+pub fn tls_handshake(mark: &str) {
+    let mut words = mark.split(' ').skip(1);
+    let Some(v) = words.next().and_then(|v| TLS_VERSIONS.iter().position(|x| *x == v)) else { return };
+    let g = words.next().and_then(|g| TLS_GROUPS.iter().position(|x| *x == g)).unwrap_or(TLS_GROUPS.len() - 1);
+    TLS_HANDSHAKES[v][g].fetch_add(1, Relaxed);
+}
+
 /// What became of prefetches: answered, refused, and used by a click (FEEDBACK22.md, Q-181;
 /// branch feedback22-fixes).
 static PREFETCHES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -134,6 +150,15 @@ pub fn render() -> String {
     s.push_str("# HELP quillo_prefetches_total Pages asked for ahead of a click: answered, refused, and used by a click.\n# TYPE quillo_prefetches_total counter\n");
     for (name, n) in ["answered", "refused", "used"].iter().zip(&PREFETCHES) {
         let _ = writeln!(s, "quillo_prefetches_total{{result=\"{}\"}} {}", name, n.load(Relaxed));
+    }
+    s.push_str("# HELP quillo_tls_handshakes_total TLS handshakes ended here, by version and key-exchange group (HTTP/3's group is not known).\n# TYPE quillo_tls_handshakes_total counter\n");
+    for (v, row) in TLS_VERSIONS.iter().zip(&TLS_HANDSHAKES) {
+        for (g, n) in TLS_GROUPS.iter().zip(row) {
+            // TLS 1.2 has no hybrid group: that line would always be 0.
+            if !(*v == "1.2" && *g == "X25519MLKEM768") {
+                let _ = writeln!(s, "quillo_tls_handshakes_total{{version=\"{}\",group=\"{}\"}} {}", v, g, n.load(Relaxed));
+            }
+        }
     }
     s.push_str("# HELP quillo_live_pages Pages waiting for live data.\n# TYPE quillo_live_pages gauge\n");
     let _ = writeln!(s, "quillo_live_pages {}", LIVE_PAGES.load(Relaxed));

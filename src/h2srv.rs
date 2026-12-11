@@ -682,8 +682,10 @@ pub(crate) fn https_connections(
                                 return;
                             };
                             let is_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                            let mark = crate::server::tls_said(tls_stream.get_ref().1);
+                            crate::metrics::tls_handshake(mark);
                             if is_h2 {
-                                serve_h2_io(tls_stream, apps, turn, peer.ip().to_string(), true).await;
+                                serve_h2_io(tls_stream, apps, turn, peer.ip().to_string(), Some(mark)).await;
                                 drop(held);
                             } else {
                                 let (tokio_tcp, tls_conn) = tls_stream.into_inner();
@@ -885,7 +887,7 @@ pub(crate) fn spawn_plain(stream: std::net::TcpStream, prefix: Vec<u8>, apps: Ar
         let Ok(tcp) = tokio::net::TcpStream::from_std(stream) else { return };
         let _ = tcp.set_nodelay(true);
         let io = PrefixedIo { prefix, pos: 0, inner: tcp };
-        serve_h2_io(io, apps, turn, peer, https).await;
+        serve_h2_io(io, apps, turn, peer, https.then_some("https")).await;
     });
 }
 
@@ -1010,7 +1012,7 @@ pub(crate) fn normalize_h2_h3_request(
     Ok((method, url, hs, has_ce))
 }
 
-async fn serve_h2_io<IO>(io: IO, apps: Arc<Vec<Arc<App>>>, turn: Arc<AtomicUsize>, peer_ip: String, is_tls: bool)
+async fn serve_h2_io<IO>(io: IO, apps: Arc<Vec<Arc<App>>>, turn: Arc<AtomicUsize>, peer_ip: String, tls: Option<&'static str>)
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1064,7 +1066,7 @@ where
         let guard = ActiveStreamGuard(active_streams.clone());
         tokio::spawn(async move {
             let _guard = guard;
-            handle_h2_stream(request, respond, apps, start, peer_ip, is_tls, waiting).await;
+            handle_h2_stream(request, respond, apps, start, peer_ip, tls, waiting).await;
         });
     }
 }
@@ -1113,9 +1115,10 @@ async fn handle_h2_stream(
     apps: Arc<Vec<Arc<App>>>,
     start: usize,
     peer_ip: String,
-    is_tls: bool,
+    tls: Option<&'static str>,
     waiting: Arc<AtomicUsize>,
 ) {
+    let is_tls = tls.is_some();
     let (parts, mut recv_body) = request.into_parts();
     let (method, url, mut hs, has_ce) = match normalize_h2_h3_request(&parts) {
         Ok(v) => v,
@@ -1209,7 +1212,7 @@ async fn handle_h2_stream(
             }
         }
     };
-    let req = crate::httpd::finish_request(method, url, hs, body, &peer_ip, "HTTP/2.0", is_tls);
+    let req = crate::httpd::finish_request(method, url, hs, body, &peer_ip, "HTTP/2.0", tls);
     let direct = run_direct(
         &apps,
         start,

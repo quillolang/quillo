@@ -1000,6 +1000,9 @@ struct Conn {
     chunked: Option<Dechunk>,
     /// Bridged from a TLS listener (`--https`).
     https: bool,
+    /// The scheme mark of its requests: `https` and what its handshake settled on
+    /// (`server::tls_said`); None for plain HTTP.
+    tls_mark: Option<&'static str>,
     /// In-process TLS session when handled directly inside `httpd::Loop` (no Unix socketpair hop).
     tls: Option<tokio_rustls::rustls::ServerConnection>,
     /// Whether the connection's first bytes have been checked for HTTP/2 prior-knowledge preface.
@@ -1911,6 +1914,7 @@ impl Loop {
             full: false,
             chunked: None,
             https,
+            tls_mark: tls.as_ref().map(|t| crate::server::tls_said(t)).or(https.then_some("https")),
             tls,
             h2_checked: https,
             body: BodyHeld::none(),
@@ -2482,7 +2486,7 @@ fn too_slow(c: &Conn, now: Instant) -> bool {
 fn take_requests(c: &mut Conn, max_body: usize, now: Instant) -> Vec<Item> {
     let mut items = Vec::new();
     while !c.input.is_empty() {
-        match take_one_with(&mut c.input, &mut c.chunked, &c.peer, max_body, c.https) {
+        match take_one_with(&mut c.input, &mut c.chunked, &c.peer, max_body, c.tls_mark) {
             Taken::Need { expects_continue, body } => {
                 c.receiving.get_or_insert(now);
                 if body && c.body_of.is_none() {
@@ -2629,11 +2633,11 @@ fn log_refused(line: &str, status: u16, why: &str) {
 /// the input is refused (then it is all dropped).
 #[cfg_attr(not(fuzzing), allow(dead_code))]
 fn take_one(input: &mut Vec<u8>, chunked: &mut Option<Dechunk>, peer: &str, max_body: usize) -> Taken {
-    take_one_with(input, chunked, peer, max_body, false)
+    take_one_with(input, chunked, peer, max_body, None)
 }
 
-fn take_one_with(input: &mut Vec<u8>, chunked: &mut Option<Dechunk>, peer: &str, max_body: usize, https: bool) -> Taken {
-    match parse(input, peer, max_body, chunked, https) {
+fn take_one_with(input: &mut Vec<u8>, chunked: &mut Option<Dechunk>, peer: &str, max_body: usize, tls: Option<&'static str>) -> Taken {
+    match parse(input, peer, max_body, chunked, tls) {
         Parsed::Need { expects_continue, body } => {
             // A chunked body's bytes already decoded are not kept twice,
             // nor read again.
@@ -3572,7 +3576,7 @@ enum Parsed {
 
 /// `chunked_so_far` is what is decoded of a chunked body arriving in `buf`
 /// (made here when it starts).
-fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<Dechunk>, https: bool) -> Parsed {
+fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<Dechunk>, tls: Option<&'static str>) -> Parsed {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut r = httparse::Request::new(&mut headers);
     let head = match r.parse(buf) {
@@ -3727,7 +3731,7 @@ fn parse(buf: &[u8], peer: &str, max_body: usize, chunked_so_far: &mut Option<De
         Err((status, msg)) => return Parsed::Bad(status, msg),
     };
     let proto = if version == 0 { "HTTP/1.0" } else { "HTTP/1.1" };
-    let req = finish_request(method.to_string(), url, hs, body, peer, proto, https);
+    let req = finish_request(method.to_string(), url, hs, body, peer, proto, tls);
     Parsed::Done {
         req,
         len,
@@ -3781,7 +3785,7 @@ pub(crate) fn finish_request(
     body: Vec<u8>,
     peer: &str,
     proto: &'static str,
-    tls: bool,
+    tls: Option<&'static str>,
 ) -> HttpRequest {
     // Whether it came through a proxy `--trust-proxy` names: what such a proxy says of the client
     // (the certificate it checked) is believed then only. A client's own such header is dropped
@@ -3814,8 +3818,10 @@ pub(crate) fn finish_request(
         }
     }
     hs.push((crate::server::PROTO_MARK.into(), proto_out.into()));
-    if tls {
-        hs.push((crate::server::SCHEME_MARK.into(), "https".into()));
+    // Last, where `request.tls` looks for it: `https`, and what the handshake settled on
+    // where it is known (`server::tls_said`).
+    if let Some(mark) = tls {
+        hs.push((crate::server::SCHEME_MARK.into(), mark.into()));
     }
     HttpRequest {
         method,

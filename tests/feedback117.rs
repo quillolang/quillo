@@ -324,3 +324,120 @@ fn q1871_every_agent_of_quillos_own_offers_the_hybrid_first() {
     let e = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build().get(&format!("https://127.0.0.1:{port}/")).call().unwrap_err().to_string();
     assert!(e.contains("HandshakeFailure"), "{}", e);
 }
+
+// ---- Q-1872: what a connection settled on --------------------------------------------------
+
+const TLS_PAGE: &str = "route GET / = if request.tls == null { `none ${request.scheme}` } else { `${request.tls.version} ${request.tls.group ?? \"-\"} ${request.tls.cipher ?? \"-\"} ${request.scheme}` }\n";
+
+fn body(answer: &str) -> &str {
+    answer.rsplit("\r\n\r\n").next().unwrap_or("")
+}
+
+#[test]
+fn q1872_a_request_says_the_version_the_group_and_the_suite_its_connection_settled_on() {
+    let d = folder("request-tls", &[("main.qwe", TLS_PAGE)]);
+    let (_s, port) = https(&d, &["--metrics"]);
+    for (groups, versions, want) in [
+        (&[X25519MLKEM768][..], &[&rustls::version::TLS13][..], "1.3 X25519MLKEM768 TLS13_"),
+        (&[X25519][..], &[&rustls::version::TLS13][..], "1.3 X25519 TLS13_"),
+        (&[SECP256R1][..], &[&rustls::version::TLS13][..], "1.3 secp256r1 TLS13_"),
+        (&[SECP384R1][..], &[&rustls::version::TLS13][..], "1.3 secp384r1 TLS13_"),
+        (&[X25519][..], &[&rustls::version::TLS12][..], "1.2 X25519 TLS_ECDHE_"),
+    ] {
+        let (_, _, answer) = get(port, groups, versions).unwrap();
+        assert!(body(&answer).starts_with(want) && body(&answer).ends_with(" https"), "{}: {}", want, answer);
+    }
+    // Two requests on one connection say the same.
+    let cfg = client_config(provider(&[X25519MLKEM768]), &[&rustls::version::TLS13]);
+    let mut conn = rustls::ClientConnection::new(Arc::new(cfg), "localhost".try_into().unwrap()).unwrap();
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut answer = Vec::new();
+    {
+        let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let _ = tls.read_to_end(&mut answer);
+    }
+    let answer = String::from_utf8_lossy(&answer);
+    assert_eq!(answer.matches("1.3 X25519MLKEM768 TLS13_").count(), 2, "{}", answer);
+    // The count of handshakes, by version and group: five above and this one.
+    let (_, _, metrics) = get_path(port, "/_quillo/metrics");
+    for line in [
+        "quillo_tls_handshakes_total{version=\"1.3\",group=\"X25519MLKEM768\"} 2",
+        "quillo_tls_handshakes_total{version=\"1.3\",group=\"X25519\"} 2",
+        "quillo_tls_handshakes_total{version=\"1.3\",group=\"secp256r1\"} 1",
+        "quillo_tls_handshakes_total{version=\"1.3\",group=\"secp384r1\"} 1",
+        "quillo_tls_handshakes_total{version=\"1.2\",group=\"X25519\"} 1",
+        "quillo_tls_handshakes_total{version=\"1.2\",group=\"secp256r1\"} 0",
+        "quillo_tls_handshakes_total{version=\"1.3\",group=\"unknown\"} 0",
+    ] {
+        assert!(metrics.contains(line), "{}: {}", line, metrics);
+    }
+    assert!(!metrics.contains("version=\"1.2\",group=\"X25519MLKEM768\""), "{}", metrics);
+}
+
+/// `GET path` over TLS 1.3 with X25519: the group, the version, the answer.
+fn get_path(port: u16, path: &str) -> (Option<NamedGroup>, Option<ProtocolVersion>, String) {
+    let cfg = client_config(provider(&[X25519]), &[&rustls::version::TLS13]);
+    let mut conn = rustls::ClientConnection::new(Arc::new(cfg), "localhost".try_into().unwrap()).unwrap();
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut answer = Vec::new();
+    {
+        let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+        tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let _ = tls.read_to_end(&mut answer);
+    }
+    (conn.negotiated_key_exchange_group().map(|g| g.name()), conn.protocol_version(), String::from_utf8_lossy(&answer).to_string())
+}
+
+#[test]
+fn q1872_http2_says_it_too_and_http3_says_the_version_alone() {
+    let d = folder("request-tls-h2-h3", &[("main.qwe", TLS_PAGE)]);
+    let (_s, port) = https(&d, &["--metrics"]);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut cfg = client_config(provider(&[X25519MLKEM768]), &[&rustls::version::TLS13]);
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect("localhost".try_into().unwrap(), tcp).await.unwrap();
+        let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        for _ in 0..2 {
+            let req = http::Request::builder().method("GET").uri("https://localhost/").body(()).unwrap();
+            let (resp, _) = send.send_request(req, true).unwrap();
+            let mut resp = resp.await.unwrap();
+            let mut got = Vec::new();
+            while let Some(chunk) = resp.body_mut().data().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            let got = String::from_utf8_lossy(&got).to_string();
+            assert!(got.starts_with("1.3 X25519MLKEM768 TLS13_") && got.ends_with(" https"), "{}", got);
+        }
+    });
+    // HTTP/3, by Quillo's own client: the version, and no group or suite (quinn tells neither).
+    let call = format!("let r = http.get(\"https://127.0.0.1:{port}/\", {{}}, {{ ca: \"cert.pem\", http: \"3\", public_only: false }})\nprint(`h3: ${{r.body ?? r.error}}`)\n");
+    std::fs::write(d.join("call.qwe"), call).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "call.qwe"]).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(Stdio::null()).output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("h3: 1.3 - - https"), "{}", said);
+    let (_, _, metrics) = get_path(port, "/_quillo/metrics");
+    assert!(metrics.contains("quillo_tls_handshakes_total{version=\"1.3\",group=\"unknown\"} 1"), "{}", metrics);
+    assert!(metrics.contains("quillo_tls_handshakes_total{version=\"1.3\",group=\"X25519MLKEM768\"} 1"), "{}", metrics);
+}
+
+#[test]
+fn q1872_plain_http_has_no_tls_and_a_client_cannot_say_it_has() {
+    let d = folder("request-tls-plain", &[("main.qwe", TLS_PAGE)]);
+    let s = support::serve(&d.join("main.qwe"), &[]);
+    let a = support::send(s.port, "GET", "/", &[], "");
+    assert_eq!((a.status, a.body.as_str()), (200, "none http"));
+    // The mark is Quillo's own: one a client sends is dropped, whatever it says.
+    for forged in ["https 1.3 X25519MLKEM768 TLS13_AES_256_GCM_SHA384", "https", "https 1.3", ""] {
+        let a = support::send(s.port, "GET", "/", &[("x-quillo-tls", forged)], "");
+        assert_eq!((a.status, a.body.as_str()), (200, "none http"), "{}", forged);
+    }
+}
+
