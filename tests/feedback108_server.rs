@@ -43,7 +43,7 @@ impl Dir {
     /// `quillo args` in the folder, under a deadline: (success, stdout, stderr).
     fn quillo(&self, args: &[&str], env: &[(&str, &str)]) -> (bool, String, String) {
         let mut c = Command::new(bin());
-        c.args(args).current_dir(&self.0).envs(env.iter().copied()).env("QUILLO_SECRET", "a test secret of thirty-two bytes or more");
+        c.args(args).current_dir(&self.0).envs(env.iter().copied()).env("QUILLO_SECRET", "a test secret of forty-three characters or more");
         waited(c, &format!("quillo {:?}", args))
     }
 
@@ -61,7 +61,7 @@ impl Dir {
             .args(["run", file, "--port", "0", "--workers", "4"])
             .args(opts)
             .current_dir(&self.0)
-            .env("QUILLO_SECRET", "a test secret of thirty-two bytes or more")
+            .env("QUILLO_SECRET", "a test secret of forty-three characters or more")
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -158,7 +158,7 @@ fn waited(mut cmd: Command, what: &str) -> (bool, String, String) {
 fn starts(d: &Dir, args: &[&str]) -> (bool, String) {
     let log = d.path("start.log");
     let err = std::fs::File::create(&log).unwrap();
-    let mut child = Command::new(bin()).args(args).current_dir(&d.0).env("QUILLO_SECRET", "a test secret of thirty-two bytes or more").stdin(Stdio::null()).stdout(Stdio::null()).stderr(err).spawn().unwrap();
+    let mut child = Command::new(bin()).args(args).current_dir(&d.0).env("QUILLO_SECRET", "a test secret of forty-three characters or more").stdin(Stdio::null()).stdout(Stdio::null()).stderr(err).spawn().unwrap();
     support::stop_with_tests(&child);
     let deadline = Instant::now() + Duration::from_secs(20);
     let running = loop {
@@ -686,14 +686,14 @@ fn q1687_a_short_secret_is_warned_of_and_the_server_starts() {
     let d = Dir::new("q1687", &[("a.qwe", "route GET / = \"x\"\n")]);
     let s = d.serve("a.qwe", &[], &[("QUILLO_SECRET", "x")]);
     let log = s.log();
-    assert!(log.contains("quillo: QUILLO_SECRET is 1 byte; a signing secret should be at least 32 random bytes (`openssl rand -hex 32` makes one)\n"), "{}", log);
-    assert!(!log.contains("is 1 bytes") && !log.contains(": x\n"), "{}", log);
+    assert!(log.contains("quillo: QUILLO_SECRET is 1 character; a signing secret should be at least 32 random bytes, which is 43 characters or more (`openssl rand -hex 32` makes one of 64)\n"), "{}", log);
+    assert!(!log.contains("is 1 characters") && !log.contains(": x\n"), "{}", log);
     drop(s);
-    // 31 bytes is one short; 32 is enough.
-    let s = d.serve("a.qwe", &[], &[("QUILLO_SECRET", &"s".repeat(31))]);
-    assert!(s.log().contains("QUILLO_SECRET is 31 bytes;"), "{}", s.log());
+    // 42 characters is one short; 43 is enough (it was 31 and 32: FEEDBACK117.md, Q-1877).
+    let s = d.serve("a.qwe", &[], &[("QUILLO_SECRET", &"s".repeat(42))]);
+    assert!(s.log().contains("QUILLO_SECRET is 42 characters;"), "{}", s.log());
     drop(s);
-    let s = d.serve("a.qwe", &[], &[("QUILLO_SECRET", &"s".repeat(32))]);
+    let s = d.serve("a.qwe", &[], &[("QUILLO_SECRET", &"s".repeat(43))]);
     assert!(!s.log().contains("QUILLO_SECRET is"), "{}", s.log());
 }
 

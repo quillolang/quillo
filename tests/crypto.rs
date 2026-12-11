@@ -48,19 +48,34 @@ fn passwords_are_salted_and_checked() {
 }
 
 /// Secrets in the environment, as a server starting finds them: signing
-/// secrets shorter than 32 bytes are warned about.
+/// secrets shorter than 43 characters are warned about (32 random bytes in base64url; it was
+/// 32 characters, which 16 random bytes in hex pass: FEEDBACK117.md, Q-1877).
 #[test]
 fn short_secrets_are_warned_about() {
     let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
     assert!(quillo::crypto::secret_problems(env(&[])).is_empty());
     let w = quillo::crypto::secret_problems(env(&[
         ("QUILLO_SECRET", "hunter2"),
-        ("QUILLO_SERVICE_SECRET", "0123456789abcdef0123456789abcde"),
-        // 32: enough.
-        ("LIMER_ADMIN_SECRET", "0123456789abcdef0123456789abcdef"),
+        ("QUILLO_SERVICE_SECRET", "0123456789abcdef0123456789abcdef0123456789"),
+        // 43: enough.
+        ("LIMER_ADMIN_SECRET", "0123456789abcdef0123456789abcdef0123456789a"),
     ]));
     assert_eq!(w.len(), 2, "{:?}", w);
-    assert!(w[0].starts_with("QUILLO_SECRET is 7 bytes") && w[1].starts_with("QUILLO_SERVICE_SECRET is 31 bytes"), "{:?}", w);
+    assert!(w[0].starts_with("QUILLO_SECRET is 7 characters") && w[1].starts_with("QUILLO_SERVICE_SECRET is 42 characters"), "{:?}", w);
+    // Q-1877: 16 random bytes in hex (32 characters, 128 bits) and a UUID (36) are said; 32
+    // random bytes as base64url (43), as base64 (44) and as hex (64) are not.
+    let one = |secret: &str| quillo::crypto::secret_problems(|k: &str| (k == "QUILLO_SECRET").then(|| secret.to_string()));
+    assert_eq!(one("0123456789abcdef0123456789abcdef"), ["QUILLO_SECRET is 32 characters; a signing secret should be at least 32 random bytes, which is 43 characters or more (`openssl rand -hex 32` makes one of 64)"]);
+    assert_eq!(one("123e4567-e89b-12d3-a456-426614174000").len(), 1);
+    assert_eq!(one("x"), ["QUILLO_SECRET is 1 character; a signing secret should be at least 32 random bytes, which is 43 characters or more (`openssl rand -hex 32` makes one of 64)"]);
+    for enough in ["q83vEjRWeJCrze8BI0VniavN7wEjRWeJq83vASNFZ4k", "q83vEjRWeJCrze8BI0VniavN7wEjRWeJq83vASNFZ4k=", &"a1".repeat(32), &"x".repeat(4096)] {
+        assert!(one(enough).is_empty(), "{}", enough.len());
+    }
+    // Characters are counted, not bytes: 22 letters of two bytes each are 22.
+    assert!(one(&"é".repeat(22))[0].starts_with("QUILLO_SECRET is 22 characters"));
+    assert!(one(&"é".repeat(43)).is_empty());
+    // Empty is no secret set, which is another check's to say.
+    assert!(one("").is_empty());
 }
 
 /// `quillo run` says so on stderr, and starts all the same.
@@ -84,6 +99,6 @@ fn quillo_run_checks_its_secrets_first() {
     };
     let (code, out, err) = run(&[("QUILLO_SECRET", "short")]);
     assert_eq!((code, out.trim()), (Some(0), "ran"), "{}", err);
-    assert!(err.contains("QUILLO_SECRET is 5 bytes"), "{}", err);
+    assert!(err.contains("QUILLO_SECRET is 5 characters"), "{}", err);
     let _ = std::fs::remove_dir_all(&d);
 }

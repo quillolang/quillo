@@ -1,7 +1,8 @@
 //! FEEDBACK117.md: the post-quantum key exchange on every TLS door (Q-1870, Q-1871), what a
 //! connection settled on and the options that narrow it (Q-1872), and a release's signed
 //! manifest (Q-1874; the catalog's two signatures, Q-1873, are tested beside `quillo install`
-//! in src/install.rs and src/signed.rs).
+//! in src/install.rs and src/signed.rs), a service's token algorithms (Q-1875), the length of a
+//! signing secret (Q-1877) and a package's hash (Q-1880).
 //!
 //! The peer in each test is rustls itself, held to the key-exchange groups the test names: no
 //! `openssl` of a version that knows ML-KEM is needed, so the tests run the same everywhere.
@@ -1059,4 +1060,195 @@ fn q1874_what_the_signing_tool_writes_is_what_quillo_takes() {
     let r = fresh("r6", &[(&asset, &archive), (&format!("{}.sha256", asset), format!("{}  {}\n", sha256_hex(&archive).to_uppercase(), asset).as_bytes())]);
     let (ok, said) = node(&d, &[tool, &format!("v{}", version), "--dir", &r, "--own-keys"], &keys);
     assert!(ok && said.contains("signed 1 archive of"), "{}", said);
+}
+
+// ---- Q-1875: `algs` in a service's `jwt` rules, and ML-DSA tokens ----------------------------
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// A token of `header` and `claims`, signed by `sign` over its first two parts.
+fn token(header: &str, claims: &str, sign: impl Fn(&[u8]) -> Vec<u8>) -> String {
+    let m = format!("{}.{}", b64url(header.as_bytes()), b64url(claims.as_bytes()));
+    format!("{}.{}", m, b64url(&sign(m.as_bytes())))
+}
+
+#[test]
+fn q1875_a_services_jwt_rules_name_the_algorithms_they_take() {
+    use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING};
+    use quillo::svcauth::{verify_jwt, JwtRules};
+    use ring::signature::KeyPair as _;
+    let rng = ring::rand::SystemRandom::new();
+    let ed = ring::signature::Ed25519KeyPair::from_pkcs8(ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
+    let ec_pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let ec = ring::signature::EcdsaKeyPair::from_pkcs8(&ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref(), &rng).unwrap();
+    let point = ec.public_key().as_ref().to_vec();
+    let ml = |alg| PqdsaKeyPair::generate(alg).unwrap();
+    let (ml44, ml65, ml87) = (ml(&ML_DSA_44_SIGNING), ml(&ML_DSA_65_SIGNING), ml(&ML_DSA_87_SIGNING));
+    let ml_sign = |pair: &PqdsaKeyPair, m: &[u8]| {
+        let mut sig = vec![0u8; 4627];
+        let n = pair.sign(m, &mut sig).unwrap();
+        sig.truncate(n);
+        sig
+    };
+    // One provider's keys: an old EC key beside the new ones, as the finding has it; ML-DSA
+    // keys as RFC 9964 writes them (`AKP`, the algorithm named, the key in `pub`).
+    let keys = serde_json::json!({ "keys": [
+        { "kty": "EC", "crv": "P-256", "kid": "old", "use": "sig", "x": b64url(&point[1..33]), "y": b64url(&point[33..]) },
+        { "kty": "OKP", "crv": "Ed25519", "kid": "new", "use": "sig", "x": b64url(ed.public_key().as_ref()) },
+        { "kty": "AKP", "alg": "ML-DSA-44", "kid": "pq", "use": "sig", "pub": b64url(ml44.public_key().as_ref()) },
+        { "kty": "AKP", "alg": "ML-DSA-65", "kid": "pq", "use": "sig", "pub": b64url(ml65.public_key().as_ref()) },
+        { "kty": "AKP", "alg": "ML-DSA-87", "kid": "pq87", "pub": b64url(ml87.public_key().as_ref()) },
+        { "kty": "AKP", "alg": "ML-DSA-65", "kid": "empty" },
+    ] });
+    let m = mirror(vec![("/jwks".to_string(), keys.to_string().into_bytes())]);
+    let url = format!("http://127.0.0.1:{}/jwks", m.port);
+    let claims = serde_json::json!({ "sub": "reports", "iss": "idp", "aud": "billing", "exp": now_secs() + 120 }).to_string();
+    let t_ed = token(r#"{"alg":"EdDSA","kid":"new"}"#, &claims, |m| ed.sign(m).as_ref().to_vec());
+    let t_ec = token(r#"{"alg":"ES256","kid":"old"}"#, &claims, |m| ec.sign(&rng, m).unwrap().as_ref().to_vec());
+    let t_44 = token(r#"{"alg":"ML-DSA-44","kid":"pq"}"#, &claims, |m| ml_sign(&ml44, m));
+    let t_65 = token(r#"{"alg":"ML-DSA-65","kid":"pq"}"#, &claims, |m| ml_sign(&ml65, m));
+    let t_87 = token(r#"{"alg":"ML-DSA-87"}"#, &claims, |m| ml_sign(&ml87, m));
+    let t_hs = token(r#"{"alg":"HS256"}"#, &claims, |m| quillo::crypto::hmac_sha256(b"the secret", m).to_vec());
+    let rules = |algs: &[&str]| JwtRules { jwks: Some(url.clone()), audience: Some("billing".into()), issuer: Some("idp".into()), secret: Some("the secret".into()), algs: algs.iter().map(|a| a.to_string()).collect() };
+
+    // No list: each algorithm the rules can check is taken, the post-quantum ones too.
+    for t in [&t_ed, &t_ec, &t_44, &t_65, &t_87, &t_hs] {
+        assert_eq!(verify_jwt(t, &rules(&[])).unwrap()["sub"], "reports");
+    }
+    // `algs: ["EdDSA"]`: the old key signs nothing here, nor does the secret.
+    let only = rules(&["EdDSA"]);
+    assert_eq!(verify_jwt(&t_ed, &only).unwrap()["sub"], "reports");
+    assert_eq!(verify_jwt(&t_ec, &only).unwrap_err(), "a token signed with ES256, which is not taken here (EdDSA)");
+    assert_eq!(verify_jwt(&t_hs, &only).unwrap_err(), "a token signed with HS256, which is not taken here (EdDSA)");
+    assert_eq!(verify_jwt(&t_65, &only).unwrap_err(), "a token signed with ML-DSA-65, which is not taken here (EdDSA)");
+    // Two named: those two and no other; one level of ML-DSA is not another.
+    let two = rules(&["ML-DSA-65", "EdDSA"]);
+    assert!(verify_jwt(&t_65, &two).is_ok() && verify_jwt(&t_ed, &two).is_ok());
+    assert_eq!(verify_jwt(&t_44, &two).unwrap_err(), "a token signed with ML-DSA-44, which is not taken here (ML-DSA-65, EdDSA)");
+    assert_eq!(verify_jwt(&t_87, &two).unwrap_err(), "a token signed with ML-DSA-87, which is not taken here (ML-DSA-65, EdDSA)");
+    // A list does not make an unsigned token or an unknown algorithm anything else.
+    let unsigned = token(r#"{"alg":"none"}"#, &claims, |_| Vec::new());
+    assert_eq!(verify_jwt(&unsigned, &only).unwrap_err(), "an unsigned token");
+    assert_eq!(verify_jwt(&token(r#"{"typ":"JWT"}"#, &claims, |_| Vec::new()), &only).unwrap_err(), "an unsigned token");
+    let ps = token(r#"{"alg":"PS256","kid":"new"}"#, &claims, |m| ed.sign(m).as_ref().to_vec());
+    for r in [&only, &rules(&[])] {
+        assert_eq!(verify_jwt(&ps, r).unwrap_err(), "a token signed with PS256, which is not taken (HS256, RS256, ES256, EdDSA, ML-DSA-44, ML-DSA-65, ML-DSA-87)");
+    }
+
+    // ML-DSA tokens that are not good: signed by another level's key under this level's name
+    // (the key for a level is that level's alone), one bit of the claims changed, a signature
+    // cut short, a key that names no `pub`, a `kid` the provider does not have.
+    let all = rules(&[]);
+    let wrong = "the token's signature is wrong";
+    let as_65_by_44 = token(r#"{"alg":"ML-DSA-65","kid":"pq"}"#, &claims, |m| ml_sign(&ml44, m));
+    assert_eq!(verify_jwt(&as_65_by_44, &all).unwrap_err(), wrong);
+    let by_another = token(r#"{"alg":"ML-DSA-65","kid":"pq"}"#, &claims, |m| ml_sign(&ml(&ML_DSA_65_SIGNING), m));
+    assert_eq!(verify_jwt(&by_another, &all).unwrap_err(), wrong);
+    let (head, sig) = t_65.rsplit_once('.').unwrap();
+    let other_claims = serde_json::json!({ "sub": "admin", "iss": "idp", "aud": "billing", "exp": now_secs() + 120 }).to_string();
+    let forged = format!("{}.{}.{}", head.split('.').next().unwrap(), b64url(other_claims.as_bytes()), sig);
+    assert_eq!(verify_jwt(&forged, &all).unwrap_err(), wrong);
+    assert_eq!(verify_jwt(&format!("{}.{}", head, &sig[..sig.len() - 4]), &all).unwrap_err(), wrong);
+    assert_eq!(verify_jwt(&format!("{}.", head), &all).unwrap_err(), wrong);
+    let no_pub = token(r#"{"alg":"ML-DSA-65","kid":"empty"}"#, &claims, |m| ml_sign(&ml65, m));
+    assert_eq!(verify_jwt(&no_pub, &all).unwrap_err(), "the key has no pub");
+    let no_key = token(r#"{"alg":"ML-DSA-87","kid":"pq"}"#, &claims, |m| ml_sign(&ml87, m));
+    assert_eq!(verify_jwt(&no_key, &all).unwrap_err(), "no key `pq` in the identity provider's keys");
+    // An EdDSA token is not checked with an ML-DSA key of its `kid`, nor the other way.
+    let ed_as_pq = token(r#"{"alg":"EdDSA","kid":"pq"}"#, &claims, |m| ed.sign(m).as_ref().to_vec());
+    assert_eq!(verify_jwt(&ed_as_pq, &all).unwrap_err(), "no key `pq` in the identity provider's keys");
+    // The claims are still checked after an ML-DSA signature holds.
+    let late = serde_json::json!({ "sub": "reports", "iss": "idp", "aud": "billing", "exp": now_secs() - 600 }).to_string();
+    assert_eq!(verify_jwt(&token(r#"{"alg":"ML-DSA-65","kid":"pq"}"#, &late, |m| ml_sign(&ml65, m)), &all).unwrap_err(), "the token has expired");
+}
+
+#[test]
+fn q1875_accept_calls_reads_algs_and_says_what_is_wrong_with_it() {
+    let d = folder("jwt-algs", &[]);
+    let list = "(HS256, RS256, ES256, EdDSA, ML-DSA-44, ML-DSA-65, ML-DSA-87)";
+    let not_a_list = format!("`accept_calls`: `jwt`: `algs` is a list of the algorithms taken, like algs: [\"EdDSA\"] {}, not ", list);
+    for (rules, why) in [
+        // Taken.
+        ("jwks: \"https://idp.example/jwks\", algs: [\"EdDSA\"]", String::new()),
+        ("jwks: \"https://idp.example/jwks\", algs: [\"ML-DSA-65\", \"EdDSA\", \"ES256\", \"RS256\", \"ML-DSA-44\", \"ML-DSA-87\"]", String::new()),
+        ("secret: \"s\", algs: [\"HS256\"]", String::new()),
+        ("secret: \"s\", jwks: \"https://idp.example/jwks\", algs: [\"HS256\", \"EdDSA\"]", String::new()),
+        ("secret: \"s\", algs: null", String::new()),
+        ("secret: \"s\"", String::new()),
+        // Not a list of them.
+        ("secret: \"s\", algs: \"HS256\"", not_a_list.clone()),
+        ("secret: \"s\", algs: []", not_a_list.clone()),
+        ("secret: \"s\", algs: [\"hs256\"]", not_a_list.clone()),
+        ("secret: \"s\", algs: [\"HS256\", \"none\"]", not_a_list.clone()),
+        ("secret: \"s\", algs: [\"HS256\", \"\"]", not_a_list.clone()),
+        ("secret: \"s\", algs: [\"PS256\"]", not_a_list.clone()),
+        ("secret: \"s\", algs: [5]", not_a_list.clone()),
+        ("secret: \"s\", algs: true", not_a_list.clone()),
+        ("secret: \"s\", algs: { EdDSA: true }", not_a_list.clone()),
+        // One that nothing in the rules could check.
+        ("secret: \"s\", algs: [\"EdDSA\"]", "`accept_calls`: `jwt`: `algs` names EdDSA, and there is no `jwks` to check it with".to_string()),
+        ("secret: \"s\", algs: [\"HS256\", \"ML-DSA-65\"]", "`algs` names ML-DSA-65, and there is no `jwks` to check it with".to_string()),
+        ("jwks: \"https://idp.example/jwks\", algs: [\"EdDSA\", \"HS256\"]", "`algs` names HS256, and there is no `secret` to check it with".to_string()),
+        // A key the rules do not have still says the list with `algs` in it.
+        ("secret: \"s\", alg: [\"HS256\"]", "`jwt` has no `alg` (issuer, audience, jwks, secret, algs)".to_string()),
+    ] {
+        std::fs::write(d.join("y.qwe"), format!("accept_calls {{ jwt: {{ audience: \"billing\", {} }} }}\nprint(\"loaded\")\n", rules)).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "y.qwe", "--no-check"]).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(Stdio::null()).output().unwrap();
+        let (so, se) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        if why.is_empty() {
+            assert!(so.contains("loaded"), "{}: {}", rules, se);
+        } else {
+            assert!(se.contains(&why) && !so.contains("loaded"), "{}: {}", rules, se);
+        }
+    }
+}
+
+// ---- Q-1877: a signing secret's length -------------------------------------------------------
+
+#[test]
+fn q1877_a_secret_of_16_random_bytes_in_hex_is_said_and_32_bytes_are_not() {
+    let d = folder("secret-length", &[("main.qwe", "print(\"ran\")\n")]);
+    let run = |secret: &str, more: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "main.qwe"]).args(more).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").env_remove("QUILLO_SERVICE_SECRET").env_remove("LIMER_ADMIN_SECRET").env("QUILLO_SECRET", secret).stdin(Stdio::null()).output().unwrap();
+        (o.status.code(), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    // `openssl rand -hex 16`: 32 characters, 128 bits. Said, and the program runs.
+    let (code, out, err) = run("9f86d081884c7d659a2feaa0c55ad015", &[]);
+    assert_eq!((code, out.trim()), (Some(0), "ran"), "{}", err);
+    assert!(err.contains("quillo: QUILLO_SECRET is 32 characters; a signing secret should be at least 32 random bytes, which is 43 characters or more (`openssl rand -hex 32` makes one of 64)"), "{}", err);
+    assert!(!err.contains("9f86d081"), "the secret is not echoed: {}", err);
+    // 42 said, 43 not; `openssl rand -hex 32` and `openssl rand -base64 32` not.
+    assert!(run(&"k".repeat(42), &[]).2.contains("QUILLO_SECRET is 42 characters"));
+    for enough in ["k".repeat(43), "9f86d081884c7d659a2feaa0c55ad015".repeat(2), "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=".to_string()] {
+        let (code, out, err) = run(&enough, &[]);
+        assert_eq!((code, out.trim()), (Some(0), "ran"), "{}", err);
+        assert!(!err.contains("QUILLO_SECRET"), "{}: {}", enough.len(), err);
+    }
+    // Under `--secure` the same secret is a refusal, in the same words.
+    let (code, out, err) = run("9f86d081884c7d659a2feaa0c55ad015", &["--secure"]);
+    assert_eq!(code, Some(2), "{}", err);
+    assert!(!out.contains("ran") && err.contains("refused under --secure: QUILLO_SECRET is 32 characters"), "{}", err);
+    let (code, out, err) = run(&"k".repeat(43), &["--secure"]);
+    assert_eq!((code, out.trim()), (Some(0), "ran"), "{}", err);
+}
+
+// ---- Q-1880: a package is taken only by a hash its vendor's catalog states -------------------
+
+#[test]
+fn q1880_a_package_with_no_hash_in_the_vendors_catalog_is_not_taken() {
+    use quillo::packages::package_sha_problem;
+    let got = sha256_hex(b"the package");
+    // The catalog states it and the download has it: taken, in either case of the digits.
+    assert_eq!(package_sha_problem(&got, &got), None);
+    assert_eq!(package_sha_problem(&got.to_uppercase(), &got), None);
+    // No hash, or what is not one: refused, where it was written and locked before.
+    for none in ["", " ", "sha256", &got[..63], &format!("{}0", got), &format!("{}g", &got[..63]), &format!("sha256:{}", got), "хэш"] {
+        let why = package_sha_problem(none, &got).unwrap();
+        assert!(why.contains("the vendor's catalog states no SHA-256 for it (64 hex digits)") && why.contains("nothing was written"), "{:?}: {}", none, why);
+    }
+    // Another hash: refused, with both said.
+    let other = sha256_hex(b"another package");
+    assert_eq!(package_sha_problem(&other, &got).unwrap(), format!("SHA-256 mismatch (got {}, expected {}); nothing was written", got, other));
 }

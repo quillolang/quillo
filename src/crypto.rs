@@ -114,8 +114,11 @@ pub fn secret_bytes(n: usize) -> Vec<u8> {
     })
 }
 
-/// The shortest signing secret not warned about, in bytes.
-pub const MIN_SECRET: usize = 32;
+/// The shortest signing secret not warned about, in characters: 32 random bytes are 43
+/// characters as base64url and 64 as hex. It was 32, which counted characters and asked for
+/// "32 random bytes": 32 hex characters, 16 bytes, passed with no word (FEEDBACK117.md,
+/// Q-1877; branch feedback117).
+pub const MIN_SECRET: usize = 43;
 
 /// What is wrong with the secrets in the environment (read through `var`),
 /// for a server about to start: a warning for each signing secret shorter
@@ -125,13 +128,15 @@ pub fn secret_problems(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut warnings = Vec::new();
     for name in ["QUILLO_SECRET", "QUILLO_SERVICE_SECRET", "LIMER_ADMIN_SECRET"] {
         if let Some(s) = var(name).filter(|s| !s.is_empty()) {
-            if s.len() < MIN_SECRET {
-                // "1 byte", not "1 bytes" (FEEDBACK108.md, Q-1687; branch feedback107-109).
+            let n = s.chars().count();
+            if n < MIN_SECRET {
+                // "1 character", not "1 characters" (FEEDBACK108.md, Q-1687; branch
+                // feedback107-109); and characters, which is what is counted (Q-1877).
                 warnings.push(format!(
-                    "{} is {} byte{}; a signing secret should be at least {} random bytes (`openssl rand -hex 32` makes one)",
+                    "{} is {} character{}; a signing secret should be at least 32 random bytes, which is {} characters or more (`openssl rand -hex 32` makes one of 64)",
                     name,
-                    s.len(),
-                    if s.len() == 1 { "" } else { "s" },
+                    n,
+                    if n == 1 { "" } else { "s" },
                     MIN_SECRET
                 ));
             }

@@ -592,6 +592,20 @@ pub fn is_valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Why a downloaded package is not taken, by its hash: the vendor's catalog must state a
+/// SHA-256 and the download must have it. An entry with none (or one dropped on the way) was
+/// written and locked under whatever hash the download had, a hash nobody vouched for, as
+/// `unlock_qwep` did before Q-1564 (FEEDBACK117.md, Q-1880; branch feedback117).
+pub fn package_sha_problem(expected: &str, got: &str) -> Option<String> {
+    if !is_valid_sha256(expected) {
+        return Some("the vendor's catalog states no SHA-256 for it (64 hex digits), and a package no one vouches a hash for is not taken; nothing was written".to_string());
+    }
+    if !got.eq_ignore_ascii_case(expected) {
+        return Some(format!("SHA-256 mismatch (got {}, expected {}); nothing was written", got, expected));
+    }
+    None
+}
+
 /// Validates that a `quillo.lock` download URL is HTTPS without credentials and matches the signed
 /// vendor catalog's endpoint, catalog, or registry host (FEEDBACK104, Q-1564).
 pub fn lock_url_matches_vendor(
@@ -1124,8 +1138,8 @@ pub fn add_main(args: &[String]) -> i32 {
         }
     };
     let got_sha = hex_sha256(&bytes);
-    if !sha_expected.is_empty() && !got_sha.eq_ignore_ascii_case(&sha_expected) {
-        eprintln!("quillo add: SHA-256 mismatch for `{}/{}` (got {}, expected {})", o.vendor, product, got_sha, sha_expected);
+    if let Some(why) = package_sha_problem(&sha_expected, &got_sha) {
+        eprintln!("quillo add: `{}/{}`: {}", o.vendor, product, why);
         return 1;
     }
     let out_file = format!("{}.qwep", product);

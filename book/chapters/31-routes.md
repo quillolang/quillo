@@ -790,8 +790,10 @@ fn touch() {
   when the server stops. Under `--watch` the key is kept in `.quillo/.quillo-secret`
   beside the program instead (its owner's alone, and never served), so a restart keeps
   you signed in *(since 0.8.5: a random key there too)*. The server warns when it starts if the secret is shorter than
-  32 bytes, as it does for `QUILLO_SERVICE_SECRET` and `LIMER_ADMIN_SECRET`: a short one
-  can be guessed offline from one signed cookie. The push key of
+  43 characters, as it does for `QUILLO_SERVICE_SECRET` and `LIMER_ADMIN_SECRET`: a short one
+  can be guessed offline from one signed cookie. 43 characters is 32 random bytes written as
+  base64url, what `crypto.token()` makes; `openssl rand -hex 32` makes the same 32 bytes as
+  64 *(since 0.8.30; the limit was 32 characters, which 16 random bytes in hex pass)*. The push key of
   [notifications](#notifications) is derived from it, so changing it ends every device's
   subscription.
 - `set_cookie(name, value, { max_age, path, domain, http_only, secure, same_site })` and
@@ -2775,10 +2777,14 @@ server fn refund(account: int, cents: int) for ["shop"] {
   `accept_calls` takes keys, certificates or tokens: `refund` is for shop``), and
   `_contracts` lists only what has no `for`; a token or a certificate on the same call still
   names it *(since 0.8.7: such a call was the caller it signed as)*. With the shared secret alone, the name the caller signed is taken.
-- `jwt: { issuer, audience, jwks, secret }`: a bearer token, an OAuth 2.0 access token,
+- `jwt: { issuer, audience, jwks, secret, algs }`: a bearer token, an OAuth 2.0 access token,
   checked against the identity provider's keys at `jwks` (a URL, kept for ten minutes,
-  fetched again at most once a minute for a key it does not have: RS256, ES256, EdDSA)
-  or against `secret` (HS256). One fetch at a time, for three seconds at most; one that
+  fetched again at most once a minute for a key it does not have: RS256, ES256, EdDSA,
+  and ML-DSA-44, ML-DSA-65 and ML-DSA-87 *(since 0.8.30)*, the post-quantum signatures of
+  RFC 9964) or against `secret` (HS256). `algs: ["EdDSA"]` *(since 0.8.30)* names the
+  algorithms taken, so a token under an old key type still in the provider's keys is
+  refused (`a token signed with ES256, which is not taken here (EdDSA)`); without it, each
+  that `jwks` or `secret` can check is taken, as before. One fetch at a time, for three seconds at most; one that
   fails is not tried again for a minute, the keys fetched before are used meanwhile, and
   the URL and what went wrong go to the log, while the caller is told only `the identity
   provider's keys could not be fetched` *(since 0.7)*. `audience` is required, so a token meant for another

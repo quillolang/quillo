@@ -520,7 +520,7 @@ fn tokens_are_checked_against_a_jwks() {
         let m = format!("{}.{}", b64(format!(r#"{{"alg":"EdDSA","kid":"{}"}}"#, kid).as_bytes()), b64(claims.as_bytes()));
         format!("{}.{}", m, b64(key.sign(m.as_bytes()).as_ref()))
     };
-    let rules = quillo::svcauth::JwtRules { jwks: Some(format!("http://127.0.0.1:{}/jwks", port)), audience: Some("billing".into()), issuer: Some("idp".into()), secret: None };
+    let rules = quillo::svcauth::JwtRules { jwks: Some(format!("http://127.0.0.1:{}/jwks", port)), audience: Some("billing".into()), issuer: Some("idp".into()), secret: None, algs: vec![] };
     let good = sign("ed-1", &format!(r#"{{"sub":"a","iss":"idp","aud":"billing","exp":{}}}"#, now() + 60));
     assert_eq!(quillo::svcauth::verify_jwt(&good, &rules).unwrap()["sub"], "a");
     assert_eq!(quillo::svcauth::verify_jwt(&good, &rules).unwrap()["sub"], "a");
@@ -578,7 +578,7 @@ fn a_jwks_that_fails_is_fetched_once_a_minute_and_the_old_keys_are_kept() {
         let m = format!("{}.{}", b64(br#"{"alg":"EdDSA","kid":"ed-1"}"#), b64(format!(r#"{{"sub":"a","exp":{}}}"#, now() + 60).as_bytes()));
         format!("{}.{}", m, b64(key.sign(m.as_bytes()).as_ref()))
     };
-    let rules = |url: &str| quillo::svcauth::JwtRules { jwks: Some(url.to_string()), audience: None, issuer: None, secret: None };
+    let rules = |url: &str| quillo::svcauth::JwtRules { jwks: Some(url.to_string()), audience: None, issuer: None, secret: None, algs: vec![] };
 
     // A provider that fails: one fetch for five calls, and no URL in what the caller is told.
     let (url, fetched, _) = idp("500", jwk.clone());
@@ -651,7 +651,7 @@ fn rs256_and_es256_tokens_with_a_wrong_signature_are_refused() {
     n[255] |= 1;
     let rsa_jwk = format!(r#"{{"kty":"RSA","kid":"rsa-1","n":"{}","e":"AQAB"}}"#, b64(&n));
     let (url, _, _) = idp("ok", format!("{},{}", ec_jwk, rsa_jwk));
-    let rules = quillo::svcauth::JwtRules { jwks: Some(url), audience: None, issuer: None, secret: None };
+    let rules = quillo::svcauth::JwtRules { jwks: Some(url), audience: None, issuer: None, secret: None, algs: vec![] };
     let claims = b64(format!(r#"{{"sub":"a","exp":{}}}"#, now() + 60).as_bytes());
     let es = |by: &EcdsaKeyPair| {
         let m = format!("{}.{}", b64(br#"{"alg":"ES256","kid":"ec-1"}"#), claims);

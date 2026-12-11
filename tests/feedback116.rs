@@ -619,7 +619,8 @@ fn q1852_run_fcgi_mcp_and_a_binary_build_stop_on_a_security_warning_under_secure
 
 // ---- Part 2 and Q-1854, slice 5: the starts `--secure` refuses, and what every start says ------
 
-const KEY: &str = "0123456789abcdef0123456789abcdef";
+// 43 characters, the least a signing secret is (FEEDBACK117.md, Q-1877: it was 32 here).
+const KEY: &str = "0123456789abcdef0123456789abcdef0123456789a";
 /// A program that uses sessions and serves nothing: a start that is not refused runs to its end.
 const SESSIONS: &str = "fn who() = session().user\nprint(\"done\")\n";
 
@@ -668,23 +669,25 @@ fn q1854_under_secure_weak_options_are_refused_on_any_listener() {
 }
 
 #[test]
-fn q1854_under_secure_a_short_secret_is_refused_at_31_bytes_and_taken_at_32() {
-    for short in ["x", &KEY[..31]] {
+fn q1854_under_secure_a_short_secret_is_refused_at_42_characters_and_taken_at_43() {
+    // (The limit moved from 32 to 43 with FEEDBACK117.md, Q-1877: 32 hex characters are 16
+    // bytes; `&KEY[..32]` is that secret.)
+    for short in ["x", &KEY[..31], &KEY[..32], &KEY[..42]] {
         let (code, said) = start("short", SESSIONS, false, Some(short), &["--secure"]);
         assert_eq!(code, Some(2), "{}", said);
         assert!(said.contains("quillo: this start is refused under --secure: QUILLO_SECRET is ") && said.contains("at least 32 random bytes") && !said.contains("done"), "{}", said);
     }
-    let (code, said) = start("short-32", SESSIONS, false, Some(KEY), &["--secure"]);
+    let (code, said) = start("short-43", SESSIONS, false, Some(KEY), &["--secure"]);
     assert_eq!(code, Some(0), "{}", said);
     // In the program's `.env`, read before it is judged.
     let d = folder("short-env", &[("main.qwe", SESSIONS.to_string()), (".env", "QUILLO_SECRET=abc\n".to_string())]);
     let (code, said) = start_in(&d, None, &["run", "main.qwe", "--secure"]);
     assert_eq!(code, Some(2), "{}", said);
-    assert!(said.contains("QUILLO_SECRET is 3 bytes"), "{}", said);
+    assert!(said.contains("QUILLO_SECRET is 3 characters"), "{}", said);
     // Without `--secure` it is the warning it was.
     let (code, said) = start("short-plain", SESSIONS, false, Some("x"), &[]);
     assert_eq!(code, Some(0), "{}", said);
-    assert!(said.contains("QUILLO_SECRET is 1 byte;") && said.contains("done"), "{}", said);
+    assert!(said.contains("QUILLO_SECRET is 1 character;") && said.contains("done"), "{}", said);
 }
 
 #[test]

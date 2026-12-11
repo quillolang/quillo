@@ -325,7 +325,15 @@ pub struct JwtRules {
     pub jwks: Option<String>,
     /// HS256's secret, for tokens a program signs itself.
     pub secret: Option<String>,
+    /// The algorithms taken, of `JWT_ALGS`; empty: each that `jwks` or `secret` can check
+    /// (FEEDBACK117.md, Q-1875; branch feedback117).
+    pub algs: Vec<String>,
 }
+
+/// The algorithms a token may be signed with: HS256 against `secret`; the rest against a key
+/// of `jwks`. ML-DSA (FIPS 204, RFC 9964) is the post-quantum one: a quantum computer forges
+/// the other three public-key ones from the key the provider publishes.
+pub const JWT_ALGS: &[&str] = &["HS256", "RS256", "ES256", "EdDSA", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"];
 
 /// `accept_calls { ... }` read; an error says what is wrong.
 pub fn accept_of(v: &Value) -> Result<Accept, String> {
@@ -360,16 +368,37 @@ pub fn accept_of(v: &Value) -> Result<Accept, String> {
     match m.get("jwt") {
         None | Some(Value::Nil) => {}
         Some(Value::Map(j)) => {
-            if let Some(k) = j.keys().find(|k| !["issuer", "audience", "jwks", "secret"].contains(&&***k)) {
-                return Err(format!("`accept_calls`: `jwt` has no `{}` (issuer, audience, jwks, secret)", k));
+            if let Some(k) = j.keys().find(|k| !["issuer", "audience", "jwks", "secret", "algs"].contains(&&***k)) {
+                return Err(format!("`accept_calls`: `jwt` has no `{}` (issuer, audience, jwks, secret, algs)", k));
             }
             let text = |k: &str| match j.get(k) {
                 Some(Value::Str(s) | Value::Css(s)) if !s.is_empty() => Some(s.to_string()),
                 _ => None,
             };
-            let rules = JwtRules { issuer: text("issuer"), audience: text("audience"), jwks: text("jwks"), secret: text("secret") };
+            // `algs: ["EdDSA"]`: the algorithms taken, so an old key type left in the
+            // provider's keys signs nothing here (FEEDBACK117.md, Q-1875; branch feedback117).
+            let algs_said = || format!("`accept_calls`: `jwt`: `algs` is a list of the algorithms taken, like algs: [\"EdDSA\"] ({})", JWT_ALGS.join(", "));
+            let algs = match j.get("algs") {
+                None | Some(Value::Nil) => Vec::new(),
+                Some(Value::List(l)) if !l.is_empty() => {
+                    let mut algs = Vec::with_capacity(l.len());
+                    for a in l.iter() {
+                        match a {
+                            Value::Str(s) if JWT_ALGS.contains(&&**s) => algs.push(s.to_string()),
+                            other => return Err(format!("{}, not {}", algs_said(), crate::interp::short(other))),
+                        }
+                    }
+                    algs
+                }
+                Some(other) => return Err(format!("{}, not {}", algs_said(), crate::interp::short(other))),
+            };
+            let rules = JwtRules { issuer: text("issuer"), audience: text("audience"), jwks: text("jwks"), secret: text("secret"), algs };
             if rules.jwks.is_none() && rules.secret.is_none() {
                 return Err("`accept_calls`: `jwt` needs `jwks` (the identity provider's keys, a URL) or `secret` (HS256)".into());
+            }
+            // An algorithm named that nothing here could check is a rule that takes no token.
+            if let Some(a) = rules.algs.iter().find(|a| if *a == "HS256" { rules.secret.is_none() } else { rules.jwks.is_none() }) {
+                return Err(format!("`accept_calls`: `jwt`: `algs` names {}, and there is no `{}` to check it with", a, if a == "HS256" { "secret" } else { "jwks" }));
             }
             if rules.audience.is_none() {
                 return Err("`accept_calls`: `jwt` needs `audience`: a token for another service must not be taken here".into());
@@ -795,6 +824,11 @@ pub fn verify_jwt(token: &str, rules: &JwtRules) -> Result<serde_json::Value, St
     let sig = b64url_decode(s).ok_or("the token's signature is not base64url")?;
     let signed = format!("{}.{}", h, p);
     let alg = header["alg"].as_str().unwrap_or("");
+    // The rules' list first: an algorithm they do not name is not checked at all
+    // (FEEDBACK117.md, Q-1875; branch feedback117).
+    if !rules.algs.is_empty() && JWT_ALGS.contains(&alg) && !rules.algs.iter().any(|a| a == alg) {
+        return Err(format!("a token signed with {}, which is not taken here ({})", alg, rules.algs.join(", ")));
+    }
     match alg {
         "HS256" => {
             let secret = rules.secret.as_deref().ok_or("an HS256 token, and no secret to check it with")?;
@@ -803,7 +837,7 @@ pub fn verify_jwt(token: &str, rules: &JwtRules) -> Result<serde_json::Value, St
                 return Err("the token's signature is wrong".into());
             }
         }
-        "RS256" | "ES256" | "EdDSA" => {
+        "RS256" | "ES256" | "EdDSA" | "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87" => {
             let url = rules.jwks.as_deref().ok_or_else(|| format!("an {} token, and no jwks to check it with", alg))?;
             let kid = header["kid"].as_str().unwrap_or("");
             let key = jwk(url, kid, alg)?;
@@ -821,9 +855,20 @@ pub fn verify_jwt(token: &str, rules: &JwtRules) -> Result<serde_json::Value, St
                     point.extend(y);
                     ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, point).verify(signed.as_bytes(), &sig).is_ok()
                 }
-                _ => {
+                "EdDSA" => {
                     let x = key["x"].as_str().and_then(b64url_decode).ok_or("the key has no x")?;
                     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, x).verify(signed.as_bytes(), &sig).is_ok()
+                }
+                // ML-DSA as RFC 9964 has it: the key's `pub`, the signature over the same
+                // bytes, no context (FEEDBACK117.md, Q-1875; branch feedback117).
+                _ => {
+                    let public = key["pub"].as_str().and_then(b64url_decode).ok_or("the key has no pub")?;
+                    let scheme = match alg {
+                        "ML-DSA-44" => &aws_lc_rs::signature::ML_DSA_44,
+                        "ML-DSA-65" => &aws_lc_rs::signature::ML_DSA_65,
+                        _ => &aws_lc_rs::signature::ML_DSA_87,
+                    };
+                    aws_lc_rs::signature::UnparsedPublicKey::new(scheme, public).verify(signed.as_bytes(), &sig).is_ok()
                 }
             };
             if !ok {
@@ -831,7 +876,7 @@ pub fn verify_jwt(token: &str, rules: &JwtRules) -> Result<serde_json::Value, St
             }
         }
         "" | "none" => return Err("an unsigned token".into()),
-        other => return Err(format!("a token signed with {}, which is not taken (HS256, RS256, ES256, EdDSA)", other)),
+        other => return Err(format!("a token signed with {}, which is not taken ({})", other, JWT_ALGS.join(", "))),
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
     const LEEWAY: i64 = 60;
@@ -874,9 +919,12 @@ fn jwk(url: &str, kid: &str, alg: &str) -> Result<serde_json::Value, String> {
         let kty = match alg {
             "RS256" => "RSA",
             "ES256" => "EC",
-            _ => "OKP",
+            "EdDSA" => "OKP",
+            _ => "AKP",
         };
-        keys.iter().find(|k| k["kty"] == kty && (kid.is_empty() || k["kid"] == kid) && k["use"].as_str().map_or(true, |u| u == "sig")).cloned()
+        // An `AKP` key (RFC 9964) says which algorithm it is for, and is for no other: an
+        // ML-DSA-44 key is not tried for an ML-DSA-65 token (Q-1875).
+        keys.iter().find(|k| k["kty"] == kty && (kty != "AKP" || k["alg"] == alg) && (kid.is_empty() || k["kid"] == kid) && k["use"].as_str().map_or(true, |u| u == "sig")).cloned()
     };
     let missing = || format!("no key `{}` in the identity provider's keys", kid);
     let cache = jwks_cache();

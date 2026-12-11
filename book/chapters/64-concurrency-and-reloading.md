@@ -783,7 +783,7 @@ The door is named as the warning names it (a `server fn` by its name), and must 
 check finds; later `quillo confirm`s keep the answer.
 
 **The starts that are refused.** On any listener: `--no-check`, `--plain-http`,
-`--allow-path /`, and a `QUILLO_SECRET` shorter than 32 bytes. And where others can reach
+`--allow-path /`, and a `QUILLO_SECRET` shorter than 43 characters (32 random bytes). And where others can reach
 the start (a `--host` beyond loopback, a proxy named by `--trust-proxy`, a Unix socket,
 FastCGI):
 

@@ -231,7 +231,7 @@ fn jwks(keys: serde_json::Value) -> String {
 }
 
 fn rules(url: &str) -> JwtRules {
-    JwtRules { jwks: Some(url.to_string()), audience: Some("billing".into()), issuer: Some("idp".into()), secret: None }
+    JwtRules { jwks: Some(url.to_string()), audience: Some("billing".into()), issuer: Some("idp".into()), secret: None, algs: vec![] }
 }
 
 fn claims(aud: serde_json::Value) -> String {

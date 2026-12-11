@@ -2588,8 +2588,8 @@ fn loopback_host(host: &str) -> bool {
 /// in a program that needs one, is said once: the log was `2 routes listening on
 /// http://0.0.0.0:PORT` and nothing else. Under `--secure` (the option, or a policy's `[run]
 /// secure = true`) such a start is refused, exit 2, naming the option or the variable and who
-/// asked: `--no-check`, `--plain-http`, `--allow-path /`, a `QUILLO_SECRET` shorter than 32
-/// bytes; and, where others can reach it (a host beyond loopback, a proxy trusted, a Unix
+/// asked: `--no-check`, `--plain-http`, `--allow-path /`, a `QUILLO_SECRET` shorter than 43
+/// characters (FEEDBACK117.md, Q-1877: it was 32); and, where others can reach it (a host beyond loopback, a proxy trusted, a Unix
 /// socket, FastCGI), `--watch`, plain HTTP with no `--https` and no `--trust-proxy` (the user's
 /// decision 3 of 2026-12-11: `--trust-proxy` alone is enough, judged here and not on each
 /// request), `--describe` and `--metrics` beyond loopback, no `QUILLO_SECRET` where the program
