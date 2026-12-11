@@ -958,9 +958,10 @@ fn q1874_which_keys_a_release_is_held_to() {
     assert!(built, "{}", said);
     assert!(!m.asked.lock().unwrap().iter().any(|p| p.contains("SHA256SUMS")));
     // A mirror over https with no key named is a copy of Quillo's releases: the manifest is
-    // what is asked for (port 1: refused, and said with why it matters).
+    // what is asked for (port 1: refused; a connection that fails is not called an unsigned
+    // release, which is what a missing file is).
     let (built, said) = cross_build("https", "https://127.0.0.1:1/rel", None);
-    assert!(!built && said.contains("downloading https://127.0.0.1:1/rel/SHA256SUMS") && said.contains("is not signed there"), "{}", said);
+    assert!(!built && said.contains("downloading https://127.0.0.1:1/rel/SHA256SUMS") && !said.contains("is not signed there"), "{}", said);
     // Keys that are not keys, and keys with no mirror: said before anything is fetched.
     let signer = Signer::new();
     for bad in ["abc", &format!("{},", signer.keys(false)), &format!("{},{}", signer.keys(true), "x"), "ключ"] {

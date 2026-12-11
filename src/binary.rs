@@ -1543,7 +1543,11 @@ fn small_download(agent: &ureq::Agent, url: &str, most: u64) -> Result<Vec<u8>, 
 fn signed_archive_sha(agent: &ureq::Agent, base: &str, version: &str, asset: &str, keys: &crate::signed::Keys) -> Result<String, String> {
     let url = format!("{}/{}", base, MANIFEST);
     let shown = shown_url(&url);
-    let unsigned = |e: String| format!("{}; release {} is not signed there, so its runner is not taken (a release is signed after it is built, and a mirror needs {}, {}.sig and {}.mldsa.sig beside the archives)", e, version, MANIFEST, MANIFEST, MANIFEST);
+    // A file that is not there is a release not signed; any other failure is said as it is.
+    let unsigned = |e: String| match e.ends_with(": HTTP 404") {
+        true => format!("{}; release {} is not signed there, so its runner is not taken (a release is signed after it is built, and a mirror needs {}, {}.sig and {}.mldsa.sig beside the archives)", e, version, MANIFEST, MANIFEST, MANIFEST),
+        false => e,
+    };
     let manifest = small_download(agent, &url, 64 << 10).map_err(unsigned)?;
     let first = small_download(agent, &format!("{}.sig", url), 16 << 10).map_err(unsigned)?;
     let second = match keys.mldsa65.is_empty() {

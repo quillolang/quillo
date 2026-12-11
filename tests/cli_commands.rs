@@ -473,7 +473,7 @@ fn a_short_signing_secret_is_warned_of() {
     let dir = folder("secret", &[("app.qwe", PRINTS)]);
     let o = command(&dir, &["run", "app.qwe"]).env("QUILLO_SECRET", "short").stdin(Stdio::null()).output().unwrap();
     assert!(o.status.success());
-    assert!(err(&o).contains("quillo: QUILLO_SECRET is 5 bytes; a signing secret should be at least"), "{}", err(&o));
+    assert!(err(&o).contains("quillo: QUILLO_SECRET is 5 characters; a signing secret should be at least"), "{}", err(&o));
 }
 
 #[test]
