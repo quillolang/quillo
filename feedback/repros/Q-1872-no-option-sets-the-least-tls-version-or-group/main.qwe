@@ -1,0 +1,11 @@
+// Q-1872 No option sets the least TLS version or the key-exchange groups, and nothing tells a program or the log what a connection settled on
+// mode: script
+// script: steps.sh
+// open-when: options of `quillo run` that name a TLS version or group: 0
+// fixed-when: /options of `quillo run` that name a TLS version or group: [1-9]/
+// From FEEDBACK117.md §Q-1872 (found on 0.8.27, 7b229f2).
+//
+// The page prints what a request says of its connection: `protocol` and `scheme`, and no TLS
+// version, cipher or group (`request.tls` is a check error: "`request` has no field `tls`").
+
+route GET / = `protocol ${request.protocol}, scheme ${request.scheme}`

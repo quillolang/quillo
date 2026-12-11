@@ -1,0 +1,9 @@
+// Q-1877 A QUILLO_SECRET of 32 hex characters (128 bits) passes the length check, which counts characters and asks for "32 random bytes"
+// mode: script
+// script: steps.sh
+// fixed-when: QUILLO_SECRET
+// From FEEDBACK117.md §Q-1877 (found on 0.8.27, 7b229f2).
+//
+// Fixed when the start's log names QUILLO_SECRET for a 32-hex-character secret (a warning, or a refusal).
+
+route GET / = "hello"

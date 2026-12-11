@@ -1,0 +1,11 @@
+// Q-1870 No HTTPS door takes a post-quantum key exchange: HTTP/1.1, HTTP/2 and HTTP/3 refuse X25519MLKEM768 and settle on X25519
+// mode: script
+// script: steps.sh
+// open-when: post-quantum only, TCP: refused
+// fixed-when: post-quantum only, TCP: X25519MLKEM768
+// From FEEDBACK117.md §Q-1870 (found on 0.8.27, 7b229f2).
+//
+// Needs an openssl that has ML-KEM (3.5 or newer); with an older one the script says so and
+// the repro reads as changed, not as fixed.
+
+route GET / = "hello"

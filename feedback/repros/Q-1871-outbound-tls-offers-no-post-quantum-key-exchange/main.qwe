@@ -1,0 +1,12 @@
+// Q-1871 Outbound TLS offers no post-quantum key exchange: http.get to a server that takes X25519MLKEM768 alone fails
+// mode: script
+// script: steps.sh
+// open-when: HandshakeFailure
+// fixed-when: post-quantum only server: 200
+// From FEEDBACK117.md §Q-1871 (found on 0.8.27, 7b229f2).
+//
+// Needs an openssl that has ML-KEM (3.5 or newer). The script's last lines are the groups
+// the ClientHello offered, as openssl's trace shows them.
+
+let r = http.get(`https://localhost:${env("PORT")}/`, {}, { ca: "tmp/ca.pem", public_only: false })
+print(`post-quantum only server: ${r.status ?? r.error}`)
