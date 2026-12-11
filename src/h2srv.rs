@@ -294,9 +294,11 @@ pub fn pem_problem(flag: &str, f: &Path) -> Option<String> {
 /// Builds a `rustls::ServerConfig` for `cert_key` advertising `alpn`, with TLS session
 /// resumption enabled for fast repeat handshakes while keeping TLS 1.2/1.3 safe defaults.
 pub fn server_config_with_alpn(cert_key: &Arc<rustls::sign::CertifiedKey>, alpn: &[&[u8]]) -> Result<Arc<rustls::ServerConfig>, String> {
-    let provider = crate::tls::provider();
+    // `--tls-min 1.3`, `--post-quantum require` and `--secure` narrow what a handshake may end
+    // on (FEEDBACK117.md, Q-1872; branch feedback117).
+    let provider = crate::tls::server_provider();
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(crate::tls::server_versions())
         .map_err(|e| format!("TLS setup failed: {}", e))?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(StaticCert(cert_key.clone())));

@@ -2732,6 +2732,24 @@ mod quic {
             .map_err(|e| e.to_string())
     }
 
+    /// WebTransport's TLS as wtransport makes it, with `crate::tls::server_provider()` for its
+    /// key exchange (FEEDBACK117.md, Q-1872; branch feedback117). The identity was read and
+    /// paired by wtransport already, which builds its own configuration on the same footing: a
+    /// failure here stops this listener, and never falls back to the wider key exchange.
+    fn pq_only_tls(id: &Identity) -> rustls::ServerConfig {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let chain: Vec<CertificateDer<'static>> = id.certificate_chain().as_slice().iter().map(|c| CertificateDer::from(c.der().to_vec())).collect();
+        let key = PrivateKeyDer::try_from(id.private_key().secret_der().to_vec()).expect("a key wtransport has read");
+        let mut tls = rustls::ServerConfig::builder_with_provider(crate::tls::server_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("the provider has TLS 1.3")
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .expect("a certificate and a key wtransport has paired");
+        tls.alpn_protocols = vec![wtransport::tls::WEBTRANSPORT_ALPN.to_vec()];
+        tls
+    }
+
     /// The server's QUIC limits: what a session may open and have sent before it is read. With
     /// quinn's own (100 streams each way, 1.25 MB a stream, no limit a connection), one session
     /// had the server hold about 110 MB of what it sent, read or not (measured on 0.8.8: 3 sessions
@@ -2754,6 +2772,17 @@ mod quic {
     }
 
     fn config(addr: SocketAddr, id: Identity) -> ServerConfig {
+        // `--post-quantum require` holds here as at the HTTPS port: the hybrid groups only
+        // (FEEDBACK117.md, Q-1872; branch feedback117). QUIC is TLS 1.3 by itself.
+        if crate::tls::pq_required() {
+            return ServerConfig::builder()
+                .with_bind_address(addr)
+                .with_custom_tls_and_transport(pq_only_tls(&id), transport())
+                .keep_alive_interval(Some(Duration::from_secs(5)))
+                .max_idle_timeout(Some(Duration::from_secs(20)))
+                .map(|b| b.build())
+                .unwrap_or_else(|_| unreachable!());
+        }
         ServerConfig::builder()
             .with_bind_address(addr)
             .with_custom_transport(id, transport())

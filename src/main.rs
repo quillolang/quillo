@@ -197,6 +197,12 @@ options for `run`:
   --http3        also serve HTTP/3 (QUIC) on UDP (--h3-port or --port)
   --h3-port N    the UDP port HTTP/3 listens on (default: the HTTP port)
   --no-http3     serve HTTPS without an HTTP/3 UDP listener
+  --tls-min V    the least TLS version HTTPS takes: 1.2 (the default) or 1.3
+                 (--secure sets 1.3)
+  --post-quantum M
+                 prefer (the default): the hybrid key exchange X25519MLKEM768
+                 where the client offers it; require: no other, a client
+                 without it is refused (and TLS 1.3 at least)
   --tls-cert F, --tls-key F
                  the certificate and key (PEM) WebTransport presents; without
                  them it makes its own, which pages take by its hash
@@ -319,7 +325,7 @@ fn missing_program(args: &[String]) -> Option<&str> {
 /// value, not the program.
 const VALUE_OPTIONS: &[&str] = &[
     "--host", "--port", "--listen", "--socket-mode", "--policy", "--workers", "--register", "--service", "--service-url", "--service-name", "--base",
-    "--max-body", "--max-bodies", "--max-compute", "--max-memory", "--drain", "--max-tool-calls", "--allow-path", "--trust-proxy", "--live-per-client", "--max-connections", "--connections-per-client", "--allowed-hosts", "--instances", "--wt-port", "--h3-port", "--tls-cert", "--tls-key", "--log", "--open", "--env-file",
+    "--max-body", "--max-bodies", "--max-compute", "--max-memory", "--drain", "--max-tool-calls", "--allow-path", "--trust-proxy", "--live-per-client", "--max-connections", "--connections-per-client", "--allowed-hosts", "--instances", "--wt-port", "--h3-port", "--tls-cert", "--tls-key", "--tls-min", "--post-quantum", "--log", "--open", "--env-file",
     "--scale", "--join", "--with", "--allow-join", "--join-as", "--client-cert-header", "--user-header", "--program-root", "--max-js", "-o", "--output", "--data", "--target", "--seed", "--no-seed",
 ];
 
@@ -1745,6 +1751,23 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
                 i += 1;
                 continue;
             }
+            // What an HTTPS handshake may end on (FEEDBACK117.md, Q-1872; branch feedback117).
+            ("--tls-min", Some(v)) => match v.as_str() {
+                "1.3" => quillo::tls::say_min13(),
+                "1.2" => {}
+                _ => {
+                    eprintln!("quillo: --tls-min is 1.2 or 1.3, {}", got_said(v));
+                    return Err(2);
+                }
+            },
+            ("--post-quantum", Some(v)) => match v.as_str() {
+                "require" => quillo::tls::say_pq_required(),
+                "prefer" => {}
+                _ => {
+                    eprintln!("quillo: --post-quantum is prefer or require, {}", got_said(v));
+                    return Err(2);
+                }
+            },
             ("--log", Some(v)) => {
                 let format = match v.as_str() {
                     "text" => quillo::metrics::TEXT,

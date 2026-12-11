@@ -51,6 +51,8 @@
 //! join = false                   # off: no `--join` or `--register`
 //! check = true                   # forced: no `--no-check`
 //! secure = true                  # forced: as `--secure` on every command (FEEDBACK116)
+//! tls_min = "1.3"                # forced: as `--tls-min 1.3` on every start (FEEDBACK117)
+//! post_quantum = "require"       # forced: as `--post-quantum require` (FEEDBACK117)
 //! instances = 2                  # ceilings: the least of the layers' and the option's
 //! max_connections = 200
 //! connections_per_client = 32
@@ -136,6 +138,10 @@ pub struct Run {
     /// `secure = true`: `--secure`, which no later layer and no command line turns off
     /// (FEEDBACK116.md, Q-1852; branch feedback116).
     pub secure: bool,
+    /// `tls_min = "1.3"` and `post_quantum = "require"`: `--tls-min 1.3` and `--post-quantum
+    /// require`, forced as `secure` is (FEEDBACK117.md, Q-1872; branch feedback117).
+    pub tls_min13: bool,
+    pub pq_required: bool,
     /// `instances`, `max_connections`, `connections_per_client`, `live_per_client`, and `drain`
     /// in ms: the least of the layers'.
     pub ceilings: Vec<(&'static str, u64)>,
@@ -518,6 +524,8 @@ fn wrong_kind(name: &str, v: &V) -> String {
         "run.socket_mode" => "octal permissions in quotes such as \"660\", as `--socket-mode` takes".to_string(),
         "run.log" => "\"text\", \"json\" or \"off\", as `--log` takes".to_string(),
         "run.listen" => "\"unix\"".to_string(),
+        "run.tls_min" => "\"1.2\" or \"1.3\", as `--tls-min` takes".to_string(),
+        "run.post_quantum" => "\"prefer\" or \"require\", as `--post-quantum` takes".to_string(),
         "run.base" => "a path in quotes such as \"/shop\", as `--base` takes".to_string(),
         "env.set" => "a table of names and texts: { APP_ENV = \"production\" }".to_string(),
         n if n.starts_with("env.set.") => "a text in quotes".to_string(),
@@ -1002,6 +1010,20 @@ impl Policy {
                         self.took("run.secure", file);
                     }
                 }
+                // Forced the same way: the weaker value ("1.2", "prefer") in a later layer takes
+                // nothing back (FEEDBACK117.md, Q-1872; branch feedback117).
+                ("run", "tls_min", V::Str(v)) if v == "1.2" || v == "1.3" => {
+                    if v == "1.3" && !self.run.tls_min13 {
+                        self.run.tls_min13 = true;
+                        self.took("run.tls_min", file);
+                    }
+                }
+                ("run", "post_quantum", V::Str(v)) if v == "prefer" || v == "require" => {
+                    if v == "require" && !self.run.pq_required {
+                        self.run.pq_required = true;
+                        self.took("run.post_quantum", file);
+                    }
+                }
                 ("run", k @ ("instances" | "max_connections" | "connections_per_client" | "live_per_client"), V::Int(n)) if *n > 0 => {
                     let k: &'static str = ["instances", "max_connections", "connections_per_client", "live_per_client"].into_iter().find(|s| *s == k).unwrap_or("instances");
                     self.ceiling(k, *n as u64, file);
@@ -1082,7 +1104,7 @@ impl Policy {
                 (s, k, _) => {
                     let known = [
                         "plugins.build", "plugins.allow", "plugins.catalog", "packages.paid", "packages.vendors", "effects.allow", "http.private", "http.hosts", "env.names", "env.set", "limits.workers", "limits.max_compute", "limits.max_body", "limits.max_tool_calls", "limits.max_memory",
-                        "run.trust_proxy", "run.with", "run.watch", "run.describe", "run.plain_http", "run.split", "run.join", "run.check", "run.secure", "run.instances", "run.max_connections", "run.connections_per_client", "run.live_per_client",
+                        "run.trust_proxy", "run.with", "run.watch", "run.describe", "run.plain_http", "run.split", "run.join", "run.check", "run.secure", "run.tls_min", "run.post_quantum", "run.instances", "run.max_connections", "run.connections_per_client", "run.live_per_client",
                         "run.drain", "run.socket_mode", "run.listen", "run.base", "run.log", "fs.paths",
                     ];
                     let name = format!("{}.{}", s, k);
@@ -1333,6 +1355,12 @@ impl Policy {
         if self.run.secure {
             out.push("secure".into());
         }
+        if self.run.tls_min13 {
+            out.push("tls_min 1.3".into());
+        }
+        if self.run.pq_required {
+            out.push("post_quantum require".into());
+        }
         for (k, n) in &self.run.ceilings {
             out.push(if *k == "drain" { format!("drain {}ms", n) } else { format!("{} {}", k, n) });
         }
@@ -1433,6 +1461,12 @@ impl Policy {
         }
         if self.run.secure {
             said.push(format!("run.secure = true (--secure){}", from(self.origin_of("run.secure"))));
+        }
+        if self.run.tls_min13 {
+            said.push(format!("run.tls_min = \"1.3\" (--tls-min 1.3){}", from(self.origin_of("run.tls_min"))));
+        }
+        if self.run.pq_required {
+            said.push(format!("run.post_quantum = \"require\" (--post-quantum require){}", from(self.origin_of("run.post_quantum"))));
         }
         for (k, n) in &self.run.ceilings {
             let n = if *k == "drain" { format!("{}ms", n) } else { n.to_string() };

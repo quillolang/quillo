@@ -98,6 +98,8 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--http3` | also listen for HTTP/3 over QUIC on UDP (`--h3-port` or `--port`, with `--tls-cert`/`--tls-key` or `--watch` dev cert) |
 | `--h3-port N` | the UDP port HTTP/3 listens on (default: the HTTP port) |
 | `--no-http3` | with `--https`, disable the HTTP/3 QUIC UDP listener |
+| `--tls-min V` *(since 0.8.30)* | the least TLS version `--https` takes: `1.2` (the default) or `1.3`, which refuses a TLS 1.2 client in the handshake. `--secure` sets `1.3`. HTTP/3 and WebTransport are TLS 1.3 always. In a [policy](#the-policy): `[run] tls_min = "1.3"` |
+| `--post-quantum M` *(since 0.8.30)* | `prefer` (the default): the hybrid key exchange `X25519MLKEM768` with a client that offers it, X25519 or a NIST curve with one that does not. `require`: the hybrid only, on HTTPS, HTTP/3 and WebTransport; a client without it is refused in the handshake, and so is TLS 1.2, which has no such group. Browsers since 2024 have it; older clients, and many scripts and monitoring tools, do not, so read `quillo_tls_handshakes_total` under `--metrics` before requiring it. In a policy: `[run] post_quantum = "require"` |
 | `--tls-cert F`, `--tls-key F` | the certificate and private key (PEM) for `--https`, `--http3`, and WebTransport; the files must exist, go together and be a pair (`--tls-cert b.pem and --tls-key a.key are no pair: the key is not the certificate's`); given twice, the last wins |
 | `--no-wt` | when UDP is blocked between pages and the server: no WebTransport, so pages' channels and streams use a WebSocket at once |
 
@@ -4716,7 +4718,12 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   `method`, `path`, `route_path`, `host`, `protocol` (`"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2.0"` or `"HTTP/3.0"`), `scheme` (`"http"` or `"https"`), `query`, `query_string` (the query as it came), `params`, `headers`,
   `cookies`, `body`, `json`, `form`, `files`, `ip`, `id`, and `client_cert` and `remote_user`
   where `--client-cert-header` or `--user-header` names a header (see [Who a proxy says the
-  visitor is](#who-a-proxy-says-the-visitor-is)) *(since 0.8.9)*. The host is `request.headers.host`; the tenant and the locale
+  visitor is](#who-a-proxy-says-the-visitor-is)) *(since 0.8.9)*. `request.tls` *(since 0.8.30)* is
+  what the connection's handshake settled on, where Quillo itself ends TLS (`--https`):
+  `{ version, group, cipher }`, as `{ version: "1.3", group: "X25519MLKEM768", cipher:
+  "TLS13_AES_256_GCM_SHA384" }`; over HTTP/3 the version alone (`group` and `cipher` are
+  `null`); and `null` over plain HTTP, also behind a proxy that ends TLS, whose handshake
+  Quillo does not see. A group named `X25519MLKEM768` is the post-quantum hybrid. The host is `request.headers.host`; the tenant and the locale
   are `tenant()` and `locale()`. JSON is matched strictly: the string `"7"` is not an
   int. Form fields, headers and cookies are converted like query values. `{ json: User }`
   takes the body as a [record](#records). A pattern on the host is a pattern on the
@@ -11216,6 +11223,7 @@ What it reports:
 | `quillo_requests_total` | requests answered, by status class |
 | `quillo_request_duration_seconds` | a histogram (1 ms, 2.5, 5, 10, 25, 50, 100, 250 ms, 1 s, 5 s) |
 | `quillo_requests_in_progress`, `quillo_connections` | now |
+| `quillo_tls_handshakes_total{version,group}` | TLS handshakes `--https` completed, by version (`1.2`, `1.3`) and key-exchange group (`X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`; HTTP/3's are counted with group `unknown`): how many clients still come without the post-quantum hybrid, or on TLS 1.2, before `--post-quantum require` or `--tls-min 1.3` refuses them *(since 0.8.30)* |
 | `quillo_request_body_bytes` | bytes of request bodies held now, of `--max-bodies` *(since 0.8.26)* |
 | `quillo_prefetches_total{result}` | pages asked for ahead of a click: `answered`, `refused`, `used` |
 | `quillo_later_total{result}` | tries of calls made later: `delivered`, `again`, `failed` (given up on) |
@@ -11318,6 +11326,11 @@ FastCGI):
 | `--describe`, `--metrics` on a `--host` beyond loopback | anyone who reaches the server reads them |
 | no `QUILLO_SECRET`, in a program that uses sessions, `notification` or a `service` | the key is made at start: a restart signs everyone out, and two servers do not share it |
 | no complete `quillo.confirmed` | what the program reaches is not confirmed (`quillo confirm` writes it) |
+
+With `--https`, `--secure` also takes TLS 1.3 only, as `--tls-min 1.3` does: a TLS 1.2
+client is refused in the handshake. It prefers the post-quantum key exchange, which is the
+default, and does not require it: a client without it is still served
+(`--post-quantum require` is its own option).
 
 A start on `127.0.0.1` with no proxy is your own machine: `--watch`, a key made at start
 and no `quillo.confirmed` stay allowed there, so a program held to `--secure` is worked on
@@ -11455,7 +11468,7 @@ set = { APP_ENV = "production" }  # what env("APP_ENV") gives, whatever .env say
 | Kind | Keys | |
 |---|---|---|
 | Off switches, `false` | `with` (`--with`), `watch` (`--watch`, `-w`, `--watch=reload`, `--reload`), `describe` (`--describe`), `plain_http` (`--plain-http`), `split` (`--split`, `--scale`, `--as-service`), `join` (`--join`, `--register`, `--allow-join`, `--join-as`, `--service`) | the option is refused with exit 2, naming the file: `quillo: --watch is turned off by the policy host.toml (run.watch = false)` |
-| Forced values | `check = true`, `secure = true` *(since 0.8.30)*, `log` (`"text"`, `"json"` or `"off"`), `base` (`"/shop"`), `listen = "unix"`, `trust_proxy` (a list of networks) | `secure` is [`--secure`](#held-to-its-security-checks---secure) on every command; `check` refuses `--no-check`, and a start under `--watch` whose check fails stops; `base` refuses `--split`, whose services each take their own; `listen = "unix"` takes only `--listen unix:PATH` or `quillo fcgi`, with WebTransport off; `trust_proxy` is what every layer allows, and `--trust-proxy` may only name networks inside it |
+| Forced values | `check = true`, `secure = true` *(since 0.8.30)*, `tls_min = "1.3"` and `post_quantum = "require"` *(since 0.8.30)*, `log` (`"text"`, `"json"` or `"off"`), `base` (`"/shop"`), `listen = "unix"`, `trust_proxy` (a list of networks) | `secure` is [`--secure`](#held-to-its-security-checks---secure) on every command; `tls_min` and `post_quantum` are `--tls-min 1.3` and `--post-quantum require` on every start, and the weaker value (`"1.2"`, `"prefer"`) in a later layer or on the command line takes nothing back; `check` refuses `--no-check`, and a start under `--watch` whose check fails stops; `base` refuses `--split`, whose services each take their own; `listen = "unix"` takes only `--listen unix:PATH` or `quillo fcgi`, with WebTransport off; `trust_proxy` is what every layer allows, and `--trust-proxy` may only name networks inside it |
 | Ceilings | `instances`, `max_connections`, `connections_per_client`, `live_per_client`, `drain` (`"30s"`), `socket_mode` (`"660"`) | the least of the layers' and the option's holds, as `[limits]`' do; `max_connections` replaces the default the file descriptors give. A connection closed at a policy's connection ceiling names its file in the log: `quillo: a connection is closed as it comes: 500 connections are open, the most the policy /etc/quillo/policy.toml allows (run.max_connections)` |
 
 A plugin pinned by its hash *(since 0.8.11)*: `allow = ["qr@sha256:9f86d0..."]` lets `qr` load

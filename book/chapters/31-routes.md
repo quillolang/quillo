@@ -128,7 +128,12 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   `method`, `path`, `route_path`, `host`, `protocol` (`"HTTP/1.0"`, `"HTTP/1.1"`, `"HTTP/2.0"` or `"HTTP/3.0"`), `scheme` (`"http"` or `"https"`), `query`, `query_string` (the query as it came), `params`, `headers`,
   `cookies`, `body`, `json`, `form`, `files`, `ip`, `id`, and `client_cert` and `remote_user`
   where `--client-cert-header` or `--user-header` names a header (see [Who a proxy says the
-  visitor is](#who-a-proxy-says-the-visitor-is)) *(since 0.8.9)*. The host is `request.headers.host`; the tenant and the locale
+  visitor is](#who-a-proxy-says-the-visitor-is)) *(since 0.8.9)*. `request.tls` *(since 0.8.30)* is
+  what the connection's handshake settled on, where Quillo itself ends TLS (`--https`):
+  `{ version, group, cipher }`, as `{ version: "1.3", group: "X25519MLKEM768", cipher:
+  "TLS13_AES_256_GCM_SHA384" }`; over HTTP/3 the version alone (`group` and `cipher` are
+  `null`); and `null` over plain HTTP, also behind a proxy that ends TLS, whose handshake
+  Quillo does not see. A group named `X25519MLKEM768` is the post-quantum hybrid. The host is `request.headers.host`; the tenant and the locale
   are `tenant()` and `locale()`. JSON is matched strictly: the string `"7"` is not an
   int. Form fields, headers and cookies are converted like query values. `{ json: User }`
   takes the body as a [record](#records). A pattern on the host is a pattern on the

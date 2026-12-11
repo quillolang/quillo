@@ -93,6 +93,8 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--http3` | also listen for HTTP/3 over QUIC on UDP (`--h3-port` or `--port`, with `--tls-cert`/`--tls-key` or `--watch` dev cert) |
 | `--h3-port N` | the UDP port HTTP/3 listens on (default: the HTTP port) |
 | `--no-http3` | with `--https`, disable the HTTP/3 QUIC UDP listener |
+| `--tls-min V` *(since 0.8.30)* | the least TLS version `--https` takes: `1.2` (the default) or `1.3`, which refuses a TLS 1.2 client in the handshake. `--secure` sets `1.3`. HTTP/3 and WebTransport are TLS 1.3 always. In a [policy](#the-policy): `[run] tls_min = "1.3"` |
+| `--post-quantum M` *(since 0.8.30)* | `prefer` (the default): the hybrid key exchange `X25519MLKEM768` with a client that offers it, X25519 or a NIST curve with one that does not. `require`: the hybrid only, on HTTPS, HTTP/3 and WebTransport; a client without it is refused in the handshake, and so is TLS 1.2, which has no such group. Browsers since 2024 have it; older clients, and many scripts and monitoring tools, do not, so read `quillo_tls_handshakes_total` under `--metrics` before requiring it. In a policy: `[run] post_quantum = "require"` |
 | `--tls-cert F`, `--tls-key F` | the certificate and private key (PEM) for `--https`, `--http3`, and WebTransport; the files must exist, go together and be a pair (`--tls-cert b.pem and --tls-key a.key are no pair: the key is not the certificate's`); given twice, the last wins |
 | `--no-wt` | when UDP is blocked between pages and the server: no WebTransport, so pages' channels and streams use a WebSocket at once |
 

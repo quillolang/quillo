@@ -79,9 +79,15 @@ fn client_config(p: Arc<rustls::crypto::CryptoProvider>, versions: &[&'static ru
 
 /// `quillo run --https` of `main.qwe` in `d`, with the certificate in it.
 fn https(d: &Path, more: &[&str]) -> (support::Guard, u16) {
+    started(d, &["--https", "--no-wt"], more)
+}
+
+/// `quillo run` of `main.qwe` in `d` with the certificate in it, `how` and `more`.
+fn started(d: &Path, how: &[&str], more: &[&str]) -> (support::Guard, u16) {
     certificate(d);
     let mut child = Command::new(env!("CARGO_BIN_EXE_quillo"))
-        .args(["run", "--no-wt", "--port", "0", "--https", "--tls-cert", "cert.pem", "--tls-key", "key.pem"])
+        .args(["run", "--port", "0", "--tls-cert", "cert.pem", "--tls-key", "key.pem"])
+        .args(how)
         .args(more)
         .arg("main.qwe")
         .current_dir(d)
@@ -441,3 +447,251 @@ fn q1872_plain_http_has_no_tls_and_a_client_cannot_say_it_has() {
     }
 }
 
+
+// ---- Q-1872, slice 2b: `--tls-min`, `--post-quantum`, their policy keys, and `--secure` ------
+
+const V12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+const V13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+const BOTH: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+/// Whether the handshake ended and the page came: a refusal is an error or no answer.
+fn served(port: u16, groups: &[Kx], versions: &[&'static rustls::SupportedProtocolVersion]) -> Option<(NamedGroup, ProtocolVersion)> {
+    match get(port, groups, versions) {
+        Ok((Some(g), Some(v), answer)) if answer.contains("hello over tls") => Some((g, v)),
+        _ => None,
+    }
+}
+
+#[test]
+fn q1872_tls_min_refuses_tls_12_and_only_that() {
+    let d = folder("tls-min", &[("main.qwe", PAGE)]);
+    // Not given, and given as 1.2: TLS 1.2 is taken, as before.
+    for more in [&[][..], &["--tls-min", "1.2"]] {
+        let (_s, port) = https(&d, more);
+        assert_eq!(served(port, &[X25519], V12), Some((NamedGroup::X25519, ProtocolVersion::TLSv1_2)), "{:?}", more);
+        assert_eq!(served(port, &[X25519MLKEM768], V13), Some((NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3)));
+    }
+    let (_s, port) = https(&d, &["--tls-min", "1.3"]);
+    for groups in [&[X25519][..], &[SECP256R1], &[SECP384R1, X25519]] {
+        assert_eq!(served(port, groups, V12), None, "TLS 1.2 is refused");
+    }
+    // A client that has both is served on 1.3; one with 1.3 and no post-quantum group too:
+    // the least version says nothing of the group.
+    assert_eq!(served(port, &[X25519MLKEM768, X25519], BOTH), Some((NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3)));
+    assert_eq!(served(port, &[X25519], V13), Some((NamedGroup::X25519, ProtocolVersion::TLSv1_3)));
+    assert_eq!(served(port, &[SECP256R1], BOTH), Some((NamedGroup::secp256r1, ProtocolVersion::TLSv1_3)));
+    // And the server is still there after the refusals.
+    assert!(served(port, &[X25519], V13).is_some());
+}
+
+#[test]
+fn q1872_post_quantum_require_refuses_a_client_without_the_hybrid() {
+    let d = folder("pq-require", &[("main.qwe", PAGE)]);
+    // `prefer` is what no option says: a classical client is served.
+    let (_s, port) = https(&d, &["--post-quantum", "prefer"]);
+    assert_eq!(served(port, &[X25519], V13), Some((NamedGroup::X25519, ProtocolVersion::TLSv1_3)));
+    assert_eq!(served(port, &[X25519], V12), Some((NamedGroup::X25519, ProtocolVersion::TLSv1_2)));
+    let (_s, port) = https(&d, &["--post-quantum", "require"]);
+    for groups in [&[X25519][..], &[SECP256R1], &[SECP384R1], &[X25519, SECP256R1, SECP384R1]] {
+        assert_eq!(served(port, groups, V13), None, "a classical group is refused");
+        // TLS 1.2 has no hybrid group: refused whatever it offers.
+        assert_eq!(served(port, groups, V12), None);
+    }
+    assert_eq!(served(port, &[X25519MLKEM768], V13), Some((NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3)));
+    // A client that lists a classical group first and sends its key for that one is asked for
+    // the hybrid's, and gets the hybrid: its order does not decide here.
+    assert_eq!(served(port, &[X25519, X25519MLKEM768], BOTH), Some((NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3)));
+    assert_eq!(served(port, &[SECP256R1, SECP384R1, X25519MLKEM768], V13), Some((NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3)));
+    // Both options at once, and `require` with a least version of 1.2: the same.
+    for more in [&["--post-quantum", "require", "--tls-min", "1.3"][..], &["--tls-min", "1.2", "--post-quantum", "require"]] {
+        let (_s, port) = https(&d, more);
+        assert_eq!(served(port, &[X25519], BOTH), None, "{:?}", more);
+        assert_eq!(served(port, &[X25519], V12), None, "{:?}", more);
+        assert!(served(port, &[X25519MLKEM768], V13).is_some(), "{:?}", more);
+    }
+}
+
+/// A QUIC handshake with `groups` alone and `alpn`, to `port`: whether it connected.
+fn quic_connects(port: u16, groups: &[Kx], alpn: &[u8]) -> bool {
+    let mut cfg = client_config(provider(groups), V13);
+    cfg.alpn_protocols = vec![alpn.to_vec()];
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let quic = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(cfg).unwrap()));
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quic);
+        let ok = matches!(tokio::time::timeout(Duration::from_secs(20), endpoint.connect(format!("127.0.0.1:{port}").parse().unwrap(), "localhost").unwrap()).await, Ok(Ok(_)));
+        endpoint.close(0u32.into(), b"done");
+        ok
+    })
+}
+
+/// WebTransport's listener opens a moment after the HTTP port: a handshake that `groups` should
+/// pass, tried until it does.
+fn listens(port: u16, groups: &[Kx]) -> bool {
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
+        if quic_connects(port, groups, b"h3") {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+fn free_udp_port() -> u16 {
+    loop {
+        let port = support::free_port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+#[test]
+fn q1872_post_quantum_require_holds_on_http2_http3_and_webtransport() {
+    let d = folder("pq-require-quic", &[("main.qwe", "channel.on(\"room\", (m, peer) => { })\nroute GET / = \"hello over tls\"\n")]);
+    let (_s, port) = https(&d, &["--post-quantum", "require"]);
+    // HTTP/2: the same listener, so the same refusal in the handshake.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for (groups, taken) in [(&[X25519][..], false), (&[X25519MLKEM768], true)] {
+        let mut cfg = client_config(provider(groups), V13);
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let ok = rt.block_on(async {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect("localhost".try_into().unwrap(), tcp).await.is_ok()
+        });
+        assert_eq!(ok, taken, "HTTP/2 with {:?}", groups.iter().map(|g| g.name()).collect::<Vec<_>>());
+    }
+    // HTTP/3 on the port's UDP side.
+    assert!(quic_connects(port, &[X25519MLKEM768], b"h3"));
+    assert!(!quic_connects(port, &[X25519], b"h3"), "QUIC with a classical group is refused");
+    assert!(!quic_connects(port, &[SECP256R1, X25519], b"h3"));
+    // WebTransport's own listener (a server without `--https` has one), whose TLS another crate
+    // builds: with the certificate given, and with the one Quillo makes itself.
+    for cert in [true, false] {
+        let wt = free_udp_port();
+        let (_s, port) = started(&d, if cert { &[][..] } else { &["--watch"] }, &["--post-quantum", "require", "--wt-port", &wt.to_string()]);
+        // The listener opens when the first page asks how to connect.
+        assert_eq!(support::send(port, "POST", "/_quillo/wt-ticket", &[], "{}").status, 200);
+        assert!(listens(wt, &[X25519MLKEM768]), "WebTransport with the hybrid connects");
+        assert!(!quic_connects(wt, &[X25519], b"h3"), "WebTransport with a classical group is refused");
+        assert!(quic_connects(wt, &[X25519, X25519MLKEM768], b"h3"));
+    }
+    // Without the option both listeners take the classical client, as before.
+    let wt = free_udp_port();
+    let (_s, port) = started(&d, &[], &["--wt-port", &wt.to_string()]);
+    assert_eq!(support::send(port, "POST", "/_quillo/wt-ticket", &[], "{}").status, 200);
+    assert!(listens(wt, &[X25519]));
+    assert!(quic_connects(wt, &[X25519MLKEM768], b"h3"));
+    let (_s, port) = https(&d, &[]);
+    assert!(quic_connects(port, &[X25519], b"h3"));
+}
+
+#[test]
+fn q1872_secure_requires_tls_13_and_does_not_require_post_quantum() {
+    let d = folder("secure-tls", &[("main.qwe", PAGE)]);
+    let (_s, port) = https(&d, &["--secure"]);
+    assert_eq!(served(port, &[X25519], V12), None, "TLS 1.2 is refused under --secure");
+    assert_eq!(served(port, &[X25519MLKEM768], V12), None);
+    // Preferred, not required: the hybrid where it is offered, a classical group where not.
+    assert_eq!(served(port, &[X25519MLKEM768, X25519], BOTH), Some((NamedGroup::X25519MLKEM768, ProtocolVersion::TLSv1_3)));
+    assert_eq!(served(port, &[X25519], BOTH), Some((NamedGroup::X25519, ProtocolVersion::TLSv1_3)));
+    // `--tls-min 1.2` beside it loosens nothing; `--post-quantum require` beside it adds.
+    let (_s, port) = https(&d, &["--secure", "--tls-min", "1.2"]);
+    assert_eq!(served(port, &[X25519], V12), None);
+    assert!(served(port, &[X25519], V13).is_some());
+    let (_s, port) = https(&d, &["--secure", "--post-quantum", "require"]);
+    assert_eq!(served(port, &[X25519], V13), None);
+    assert!(served(port, &[X25519MLKEM768], V13).is_some());
+}
+
+#[test]
+fn q1872_a_policy_forces_the_least_version_and_the_hybrid() {
+    let d = folder("tls-policy", &[("main.qwe", PAGE), ("quillo.policy", "[run]\ntls_min = \"1.3\"\n")]);
+    // No option, and the weaker option: the policy holds.
+    for more in [&[][..], &["--tls-min", "1.2"]] {
+        let (_s, port) = https(&d, more);
+        assert_eq!(served(port, &[X25519], V12), None, "{:?}", more);
+        assert_eq!(served(port, &[X25519], V13), Some((NamedGroup::X25519, ProtocolVersion::TLSv1_3)), "{:?}", more);
+    }
+    // A later layer that says the weaker value takes nothing back; one that says the stronger adds.
+    std::fs::write(d.join("host.toml"), "[run]\ntls_min = \"1.3\"\npost_quantum = \"require\"\n").unwrap();
+    std::fs::write(d.join("quillo.policy"), "[run]\ntls_min = \"1.2\"\npost_quantum = \"prefer\"\n").unwrap();
+    let (_s, port) = https(&d, &["--policy", "host.toml", "--post-quantum", "prefer"]);
+    assert_eq!(served(port, &[X25519], V12), None);
+    assert_eq!(served(port, &[X25519], V13), None);
+    assert!(served(port, &[X25519MLKEM768], V13).is_some());
+    // The weaker values alone are what no policy says.
+    let (_s, port) = https(&d, &[]);
+    assert!(served(port, &[X25519], V12).is_some());
+    // `post_quantum = "require"` alone refuses TLS 1.2 too.
+    std::fs::write(d.join("quillo.policy"), "[run]\npost_quantum = \"require\"\n").unwrap();
+    let (_s, port) = https(&d, &[]);
+    assert_eq!(served(port, &[X25519], V12), None);
+    assert_eq!(served(port, &[X25519], V13), None);
+    assert!(served(port, &[X25519, X25519MLKEM768], V13).is_some());
+}
+
+/// `quillo <args>` in a folder of `files`, with no host policy read: its status and what it wrote.
+fn cli(name: &str, files: &[(&str, &str)], args: &[&str]) -> (Option<i32>, String) {
+    let d = folder(name, files);
+    let out = Command::new(env!("CARGO_BIN_EXE_quillo")).args(args).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(Stdio::null()).output().unwrap();
+    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+#[test]
+fn q1872_a_value_that_is_neither_is_refused_before_anything_starts() {
+    for (option, wrong, said) in [
+        ("--tls-min", "1.1", "quillo: --tls-min is 1.2 or 1.3, got \"1.1\""),
+        ("--tls-min", "1.4", "quillo: --tls-min is 1.2 or 1.3, got \"1.4\""),
+        ("--tls-min", "", "quillo: --tls-min is 1.2 or 1.3, got \"\""),
+        ("--tls-min", "TLS1.3", "quillo: --tls-min is 1.2 or 1.3, got \"TLS1.3\""),
+        ("--tls-min", "1.3 ", "quillo: --tls-min is 1.2 or 1.3, got \"1.3 \""),
+        ("--tls-min", "１.３", "quillo: --tls-min is 1.2 or 1.3, got \"１.３\""),
+        ("--post-quantum", "yes", "quillo: --post-quantum is prefer or require, got \"yes\""),
+        ("--post-quantum", "Require", "quillo: --post-quantum is prefer or require, got \"Require\""),
+        ("--post-quantum", "", "quillo: --post-quantum is prefer or require, got \"\""),
+        ("--post-quantum", "off", "quillo: --post-quantum is prefer or require, got \"off\""),
+    ] {
+        let (code, out) = cli("bad-value", &[("main.qwe", PAGE)], &["run", option, wrong, "--port", "0", "main.qwe"]);
+        assert_eq!(code, Some(2), "{} {:?}: {}", option, wrong, out);
+        assert_eq!(out.trim_end(), said, "{} {:?}", option, wrong);
+    }
+    // No value at all.
+    for option in ["--tls-min", "--post-quantum"] {
+        let (code, out) = cli("no-value", &[("main.qwe", PAGE)], &["run", "main.qwe", option]);
+        assert_eq!(code, Some(2), "{}", out);
+        assert!(out.contains(&format!("`{}` needs a value", option)), "{}", out);
+    }
+    // The help names both.
+    let (_, help) = cli("help", &[], &["run", "--help"]);
+    assert!(help.contains("--tls-min V") && help.contains("--post-quantum M"), "{}", help);
+}
+
+#[test]
+fn q1872_the_policy_keys_say_what_they_take_and_quillo_policy_shows_them() {
+    for (text, said) in [
+        ("[run]\ntls_min = \"1.1\"\n", "quillo.policy:2: `run.tls_min` is \"1.2\" or \"1.3\", as `--tls-min` takes, not \"1.1\""),
+        ("[run]\ntls_min = true\n", "quillo.policy:2: `run.tls_min` is \"1.2\" or \"1.3\", as `--tls-min` takes, not true"),
+        ("[run]\ntls_min = \"\"\n", "quillo.policy:2: `run.tls_min` is \"1.2\" or \"1.3\", as `--tls-min` takes, not \"\""),
+        ("[run]\npost_quantum = \"always\"\n", "quillo.policy:2: `run.post_quantum` is \"prefer\" or \"require\", as `--post-quantum` takes, not \"always\""),
+        ("[run]\npost_quantum = true\n", "quillo.policy:2: `run.post_quantum` is \"prefer\" or \"require\", as `--post-quantum` takes, not true"),
+        ("[run]\npost_quantum = [\"require\"]\n", "quillo.policy:2: `run.post_quantum` is \"prefer\" or \"require\", as `--post-quantum` takes, not"),
+    ] {
+        let (code, out) = cli("pol-wrong", &[("main.qwe", PAGE), ("quillo.policy", text)], &["check", "main.qwe"]);
+        assert_eq!(code, Some(2), "{}: {}", text, out);
+        assert!(out.contains(said), "{}: {}", text, out);
+    }
+    let (code, out) = cli("pol-said", &[("main.qwe", PAGE), ("quillo.policy", "[run]\ntls_min = \"1.3\"\npost_quantum = \"require\"\n")], &["policy", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", out);
+    assert!(out.contains("  run.tls_min = \"1.3\" (--tls-min 1.3) (quillo.policy)"), "{}", out);
+    assert!(out.contains("  run.post_quantum = \"require\" (--post-quantum require) (quillo.policy)"), "{}", out);
+    // The first layer that said it is named.
+    let (_, out) = cli("pol-said-2", &[("main.qwe", PAGE), ("quillo.policy", "[run]\ntls_min = \"1.3\"\n"), ("host.toml", "[run]\ntls_min = \"1.3\"\n")], &["policy", "--policy", "host.toml", "main.qwe"]);
+    assert!(out.contains("  run.tls_min = \"1.3\" (--tls-min 1.3) (host.toml)"), "{}", out);
+    // The weaker values are what no policy says: not shown.
+    let (code, out) = cli("pol-said-3", &[("main.qwe", PAGE), ("quillo.policy", "[run]\ntls_min = \"1.2\"\npost_quantum = \"prefer\"\ncheck = true\n")], &["policy", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", out);
+    assert!(out.contains("run.check = true") && !out.contains("run.tls_min") && !out.contains("run.post_quantum"), "{}", out);
+}
