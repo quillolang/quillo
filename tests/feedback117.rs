@@ -962,6 +962,17 @@ fn q1874_which_keys_a_release_is_held_to() {
     // release, which is what a missing file is).
     let (built, said) = cross_build("https", "https://127.0.0.1:1/rel", None);
     assert!(!built && said.contains("downloading https://127.0.0.1:1/rel/SHA256SUMS") && !said.contains("is not signed there"), "{}", said);
+    // A `.sha256` there that is no hash is said, as before.
+    let junk = mirror(vec![(format!("/{}", asset), archive.clone()), (format!("/{}.sha256", asset), b"not a hash\n".to_vec())]);
+    let (built, said) = cross_build("local-junk", &format!("http://127.0.0.1:{}", junk.port), None);
+    assert!(!built && said.contains("invalid checksum file at http://127.0.0.1:"), "{}", said);
+    // A manifest past 64 KiB is not one, whoever signed it: not read to its end.
+    let signer = Signer::new();
+    let mut big = format!("# quillo {} release\n{}  {}\n", version, sha256_hex(&archive), asset).into_bytes();
+    big.extend(std::iter::repeat_n(b'\n', 64 << 10));
+    let m2 = mirror(release(&archive, &big, Some(signer.ed_sig(&big)), Some(signer.ml_sig(&big))));
+    let (built, said) = cross_build("big-manifest", &format!("http://127.0.0.1:{}", m2.port), Some(&signer.keys(true)));
+    assert!(!built && said.contains("SHA256SUMS is larger than 65536 bytes"), "{}", said);
     // Keys that are not keys, and keys with no mirror: said before anything is fetched.
     let signer = Signer::new();
     for bad in ["abc", &format!("{},", signer.keys(false)), &format!("{},{}", signer.keys(true), "x"), "ключ"] {

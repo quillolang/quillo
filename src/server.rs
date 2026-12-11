@@ -444,11 +444,8 @@ pub(crate) const SCHEME_MARK: &str = "x-quillo-tls";
 /// few dozen at most: versions by groups by suites), so a request copies a text and makes none
 /// (FEEDBACK117.md, Q-1872; branch feedback117).
 pub(crate) fn tls_said(conn: &rustls::CommonState) -> &'static str {
-    let version = match conn.protocol_version() {
-        Some(rustls::ProtocolVersion::TLSv1_3) => "1.3",
-        Some(rustls::ProtocolVersion::TLSv1_2) => "1.2",
-        _ => "-",
-    };
+    // rustls speaks these two versions and no other.
+    let version = if conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2) { "1.2" } else { "1.3" };
     let group = conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
     let cipher = conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
     tls_mark(version, group.as_deref().unwrap_or("-"), cipher.as_deref().unwrap_or("-"))
@@ -461,8 +458,12 @@ pub(crate) const TLS_QUIC: &str = "https 1.3 - -";
 /// `tls_said` of its three words; `-` where one is not known.
 pub(crate) fn tls_mark(version: &str, group: &str, cipher: &str) -> &'static str {
     static KEPT: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    tls_mark_in(&mut KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner), version, group, cipher)
+}
+
+/// `tls_mark` with the marks kept in `kept`: 256 at most.
+fn tls_mark_in(kept: &mut Vec<&'static str>, version: &str, group: &str, cipher: &str) -> &'static str {
     let text = format!("https {} {} {}", version, group, cipher);
-    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(k) = kept.iter().find(|k| **k == text) {
         return k;
     }
@@ -8675,6 +8676,26 @@ fn island_loader(srcs: &[String], sri: &[Option<String>], scroll: bool, in_place
 
 #[cfg(test)]
 mod tests {
+    // FEEDBACK117 Q-1872 (branch feedback117): a connection's TLS mark is one text kept for the
+    // process, the same one each time, and no more than 256 are ever kept: past that a
+    // connection is `https` and no more, and those kept before still answer.
+    #[test]
+    fn q1872_tls_marks_are_kept_once_and_256_at_most() {
+        let mut kept = Vec::new();
+        let first = super::tls_mark_in(&mut kept, "1.3", "X25519MLKEM768", "TLS13_AES_256_GCM_SHA384");
+        assert_eq!(first, "https 1.3 X25519MLKEM768 TLS13_AES_256_GCM_SHA384");
+        assert!(std::ptr::eq(first, super::tls_mark_in(&mut kept, "1.3", "X25519MLKEM768", "TLS13_AES_256_GCM_SHA384")));
+        assert_eq!(super::tls_mark_in(&mut kept, "1.2", "-", "-"), "https 1.2 - -");
+        for n in 2..256 {
+            assert_eq!(super::tls_mark_in(&mut kept, "1.3", &format!("g{}", n), "c"), format!("https 1.3 g{} c", n));
+        }
+        assert_eq!(kept.len(), 256);
+        assert_eq!(super::tls_mark_in(&mut kept, "1.3", "one-more", "c"), "https");
+        assert_eq!(kept.len(), 256);
+        assert!(std::ptr::eq(first, super::tls_mark_in(&mut kept, "1.3", "X25519MLKEM768", "TLS13_AES_256_GCM_SHA384")));
+        assert!(super::tls_of("https").is_none());
+    }
+
     use super::*;
 
     // The review of slice W1: sets that requests bring, signed or not, are not kept, where 4,096 of
