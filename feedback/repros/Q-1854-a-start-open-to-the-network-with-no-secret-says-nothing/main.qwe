@@ -1,0 +1,14 @@
+// Q-1854 A start that listens on every address, over plain HTTP, with no QUILLO_SECRET, says nothing
+// mode: script
+// script: steps.sh
+// fixed-when: QUILLO_SECRET
+// From FEEDBACK116.md §Q-1854 (found on 0.8.27, 7b229f2).
+//
+// The program signs a visitor in, so its session cookie is signed with a key made at start.
+// Fixed when the start's log names QUILLO_SECRET (a warning, or `--secure`'s refusal).
+
+route POST /sign-in { form: { name: str } } = {
+    set_session({ user: name })
+    redirect("/")
+}
+route GET / = `hello ${session().user ?? "nobody"}`

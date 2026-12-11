@@ -1,0 +1,10 @@
+// Q-1852 No switch makes a security warning fail `quillo check` or stop a start: `--secure` is not an option, and the SQL injection below is a warning with exit 0
+// mode: cli
+// args: check --secure Q-1852-no-switch-makes-a-security-warning-stop-the-program.qwe
+// open-when: unknown option `--secure`
+// fixed-when: /error: .*SQL injection/
+// From FEEDBACK116.md §Q-1852 (found on 0.8.27, 7b229f2).
+
+db.exec("create table if not exists notes (body text)")
+
+route GET /find ? { q: str } = db.query("select body from notes where body like '%" + q + "%'")

@@ -1,0 +1,24 @@
+// Q-1851 A plain form without the `idempotent` attribute posts to a route that answers with `idempotent`: no key is sent, the route runs each time, and quillo check says nothing
+// mode: check
+// fixed-when: /warning: .*form.*idempotent/
+// From FEEDBACK116.md §Q-1851 (found on 0.8.27, 7b229f2).
+//
+// Measured there: the page's form has no `_idempotency_key` field; posted twice, 303 and 303
+// and two rows. With `<form method="post" action="/pay" idempotent>` the second post is the
+// first's answer and there is one row.
+
+db.exec("create table if not exists payments (id integer primary key, who text, amount text)")
+
+route GET / = <html><body>
+    <form method="post" action="/pay">
+        <input name="to" value="bob"/> <input name="amount" value="12.50"/>
+        <button>Pay</button>
+    </form>
+</body></html>
+
+route POST /pay { form: { to: str, amount: dec } } = idempotent(() => {
+    db.exec("insert into payments (who, amount) values (?, ?)", to, str(amount))
+    redirect("/")
+})
+
+route GET /count = str(db.query("select count(*) as n from payments")[0].n)

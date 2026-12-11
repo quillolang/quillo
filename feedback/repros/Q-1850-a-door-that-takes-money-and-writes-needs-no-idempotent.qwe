@@ -1,0 +1,31 @@
+// Q-1850 A form route or a server fn that takes money and writes it runs twice when sent twice, and quillo check says nothing
+// mode: check
+// fixed-when: /warning: .*`POST \/pay`.*idempotent/
+// fixed-when: /warning: .*`charge`.*idempotent/
+// From FEEDBACK116.md §Q-1850 (found on 0.8.27, 7b229f2).
+//
+// Measured there: the form posted twice gives 303 and 303 and two rows in `payments`; the
+// server fn called twice at POST /_quillo/rpc/charge answers {"ok":"paid"} twice, two rows.
+// Fixed when check names each door: the route takes `amount: dec`, the server fn `price: money`,
+// both write, and neither reaches `idempotent`.
+
+db.exec("create table if not exists payments (id integer primary key, who text, amount text)")
+
+route GET / = <html><body>
+    <form method="post" action="/pay">
+        <input name="to" value="bob"/> <input name="amount" value="12.50"/>
+        <button>Pay</button>
+    </form>
+</body></html>
+
+route POST /pay { form: { to: str, amount: dec } } = {
+    db.exec("insert into payments (who, amount) values (?, ?)", to, str(amount))
+    redirect("/")
+}
+
+server fn charge(to: str, price: money) = {
+    db.exec("insert into payments (who, amount) values (?, ?)", to, str(price.amount))
+    "paid"
+}
+
+route GET /count = str(db.query("select count(*) as n from payments")[0].n)

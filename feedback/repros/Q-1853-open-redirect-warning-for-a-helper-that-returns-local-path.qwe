@@ -1,0 +1,16 @@
+// Q-1853 The open-redirect warning is given for a redirect through the program's own helper that returns only `local_path(...)` or written paths
+// mode: check
+// open-when: open redirect
+// fixed-when: ok (3 routes
+// From FEEDBACK116.md §Q-1853 (found on 0.8.27, 7b229f2).
+//
+// Both helpers are from the sample apps (app/bank/lib/auth.qwe, app/shifts/lib/auth.qwe): 16
+// such warnings in 8 of the 13 apps, the only security warnings they have. As errors under
+// `--secure` they would stop 8 correct programs.
+
+fn safe_next(next) -> str = local_path(next) ?? "/"
+fn home_of(role: str) -> str = match role { "manager" => "/manpower", _ => "/me" }
+
+route POST /sign-in { form: { next: str } } = redirect(safe_next(next))
+route POST /home { form: { role: str } } = redirect(home_of(role))
+route GET / = "home"
