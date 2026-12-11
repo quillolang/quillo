@@ -1,0 +1,6 @@
+# aws-lc's random numbers are seeded from the operating system, as ring's are, and not from its
+# CPU-jitter collector too: that collector ran for about 0.1 s (410 million instructions,
+# measured) the first time a process used TLS, which every `quillo run --https` start paid
+# (FEEDBACK117.md, Q-1870; branch feedback117).
+[env]
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
