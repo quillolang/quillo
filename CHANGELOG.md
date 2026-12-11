@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- The guide's Cryptography section names the catalog's five post-quantum plugins (ML-DSA, ML-KEM, SLH-DSA, Hybrid signatures, Post-quantum HPKE), which answer `Q-1878`, and says to start with the hybrid ones (`FEEDBACK120`, `Q-1930`). The Rust chapter says that a plugin running out of memory ends the whole server, as any abort does, and to check a size that comes from the caller (`Q-1933`). No change in Quillo itself.
+
 ## 0.8.30 (2026-12-12)
 
 `--secure`: one switch that holds a program to the security checks Quillo already makes (`FEEDBACK116`, `Q-1850`–`Q-1854`); and the post-quantum audit's answers (`FEEDBACK117`, `Q-1870`–`Q-1880`): every TLS connection prefers the hybrid key exchange `X25519MLKEM768`, the plugin catalog and each release are signed twice (Ed25519 and ML-DSA-65), and the guide says what cryptography each door uses.

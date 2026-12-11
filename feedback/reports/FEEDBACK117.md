@@ -422,6 +422,10 @@ with public keys.
 
 No repro: an absence.
 
+**Answered (2026-12-12):** the set is in the catalog and live: ML-DSA, ML-KEM, SLH-DSA,
+Hybrid signatures and Post-quantum HPKE, each checked against OpenSSL 4.1 or the
+standard's vectors. Its report is [FEEDBACK120](FEEDBACK120.md).
+
 | Impact | |
 |---|---|
 | **Functionality** | No post-quantum signing or public-key encryption is available to a program |

@@ -1,0 +1,11 @@
+//! As many zero bytes as asked for, counted: a size taken from the caller with no limit.
+//! version: 1.0.0
+//! effects: none
+
+/// How many bytes were made.
+pub fn zeros(n: i64) -> Result<i64, String> {
+    let mut bytes = vec![0u8; n.max(0) as usize];
+    // Kept from the optimizer, which would otherwise make nothing and count it.
+    std::hint::black_box(&mut bytes);
+    Ok(bytes.len() as i64)
+}

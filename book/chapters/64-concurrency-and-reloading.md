@@ -846,8 +846,13 @@ What to do meanwhile, in the order it matters:
 - Pin plugins by hash (`quillo.lock`, the policy's `name@sha256:...`), which no signature
   scheme's fate changes.
 - Data that must stay secret for many years and is encrypted to a *public* key in your own
-  program (the catalog's age, HPKE, RSA and Crypto box plugins) is classical today; under a
-  secret key (the Encrypt plugin, AES-256-GCM) it is safe.
+  program with the catalog's age, HPKE, RSA or Crypto box plugins is classical; under a
+  secret key (the Encrypt plugin, AES-256-GCM) it is safe. The catalog has the
+  post-quantum forms as plugins too: Post-quantum HPKE (on X-Wing, which is X25519 with
+  ML-KEM-768), ML-KEM, ML-DSA, SLH-DSA and Hybrid signatures (Ed25519 with ML-DSA-65, both
+  required). Start with the hybrid ones: none of the post-quantum crates under them has
+  had an independent audit yet, and each plugin's page says so (FEEDBACK120.md, Q-1930;
+  branch main).
 
 ## The policy
 

@@ -1,0 +1,19 @@
+// Q-1933 A plugin that asks for more memory than there is ends the whole server: a panic is held to its request, a failed allocation is not
+// mode: script
+// script: steps.sh
+// open-when: memory allocation of 1000000000000000 bytes failed
+// fixed-when: "alive":true
+// From FEEDBACK120.md §Q-1933 (found on 0.8.30, 098900e).
+//
+// big.qwer makes as many zero bytes as it is asked for, as the catalog's hpke plugin 1.0.0
+// did for an export's length (Q-1932). Rust ends the process when an allocation fails
+// (exit 134 on macOS), so the request after it finds no server. A plugin's panic, by
+// contrast, becomes `internal error` for that one request (Q-1931's repro).
+
+use "big.qwer"
+
+route GET /zeros/:n(int) {
+    { bytes: zeros(n)? }
+}
+
+route GET /alive = { alive: true }

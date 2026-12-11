@@ -1,0 +1,18 @@
+//! The smallest call that reaches the panic: an X-Wing sender set up with SHAKE256 and the export-only AEAD.
+//! version: 1.0.0
+//! effects: random
+//!
+//! [dependencies]
+//! hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "chacha"] }
+
+use hpke::aead::ExportOnlyAead;
+use hpke::kdf::KdfShake256;
+use hpke::kem::XWing;
+use hpke::{Kem, OpModeS, Serializable};
+
+/// The length of `enc` for a new export-only context: 1,120 bytes on X-Wing.
+pub fn export_only_setup() -> Result<i64, String> {
+    let (_, public) = XWing::gen_keypair();
+    let (enc, _ctx) = hpke::setup_sender::<ExportOnlyAead, KdfShake256, XWing>(&OpModeS::Base, &public, b"").map_err(|e| e.to_string())?;
+    Ok(enc.to_bytes().len() as i64)
+}

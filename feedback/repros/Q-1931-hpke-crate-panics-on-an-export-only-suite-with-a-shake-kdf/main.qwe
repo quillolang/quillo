@@ -1,0 +1,22 @@
+// Q-1931 The hpke crate (0.15.2) panics when an export-only suite is set up on a SHAKE KDF; Quillo holds the panic to the one request
+// mode: script
+// script: steps.sh
+// open-when: panicked
+// fixed-when: "enc_bytes":1120
+// From FEEDBACK120.md §Q-1931 (found on 0.8.30, 098900e).
+//
+// Not Quillo's bug: the crate's key schedule for one-stage KDFs writes into a buffer of
+// 32 + 12 + 64 bytes, and its export-only AEAD asks for more (src/kdf/one_stage_kdf.rs:143,
+// "range end index 192 out of range for slice of length 108"). The visitor gets
+// `internal error` and the server goes on (`/alive` answers), which is the behaviour this
+// repro also holds Quillo to. The catalog's hpke_pq plugin refuses the pair before the crate.
+// Fixed when a later crate version sets the context up; the pin in pq.qwer must move for that.
+// The first run builds the crate (about 15 s, and needs crates.io).
+
+use "pq.qwer"
+
+route GET /shake {
+    { enc_bytes: export_only_setup()? }
+}
+
+route GET /alive = { alive: true }

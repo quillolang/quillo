@@ -1,0 +1,13 @@
+// Q-1938 `a and b` is told "use `&&`" only at the top of a statement: inside a call, a list, a map, brackets or an `if` it is a message about a bracket
+// mode: check
+// open-when: expected `)` after arguments, found `and`
+// fixed-when: use `&&` instead of `and`
+// From FEEDBACK120.md §Q-1938 (found on 0.8.30, 098900e).
+//
+// `let c = a and b` says: use `&&` instead of `and`. The same words inside a call's
+// arguments do not, and neither do `[a and b]`, `{ k: a and b }`, `(a and b)` and
+// `if a and b { }` (each names the bracket it expected). `or` is the same.
+
+let a = true
+let b = false
+print(a and b)

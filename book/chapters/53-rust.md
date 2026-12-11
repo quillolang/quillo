@@ -202,7 +202,9 @@ How it runs:
   JSON, which suits most calls; a list of millions of numbers takes a while to cross.
 - A panic is a runtime error in the request that called the function (not an error
   value: `??` does not catch it), and the server goes on. `std::process::exit`, an
-  abort, or a stack overflow ends the whole server. Arguments of the wrong type are
+  abort, or a stack overflow ends the whole server. Running out of memory is such an
+  abort: Rust does not unwind when room cannot be had, so check a size that comes from the
+  caller before making room for it (FEEDBACK120.md, Q-1933; branch main). Arguments of the wrong type are
   refused before the function runs. A stop (`SIGTERM`) waits for a request in a call; one
   that [`--drain`](#options-of-quillo-run)'s time cuts off is logged as a stop, `quillo: stopped with GET
   /slow?ms=14000 still running`, not as a bug in Quillo.
