@@ -871,6 +871,13 @@ On the server:
   that, a `429`). `stop` removes only this visitor's own.
   When they cannot be unbound (the database is down), the sign-out fails rather than leave
   them bound.
+- **What a notification should say**: "You have a new message" and a link, not the message
+  or a code. Web Push is defined by the browsers and the push services (RFC 8291 and RFC
+  8292: a key exchange on P-256, AES-128-GCM, a token signed with ES256), and Quillo cannot
+  choose stronger: the push service holds each message, and one that was kept can be read
+  once P-256 is broken, by a quantum computer at the latest. The page the notification
+  opens is fetched over the site's own TLS, so what is secret belongs there
+  (see [Cryptography](#cryptography)).
 - **The key**: the push key (VAPID, P-256) is derived from the session key, `QUILLO_SECRET`,
   so every instance, and every server that shares it, signs alike. Changing `QUILLO_SECRET`
   ends every subscription: push services refuse the old ones, and a page's next `ask` makes
@@ -11346,6 +11353,46 @@ as any other. Without `--secure`, a start beyond loopback over plain HTTP, or wi
 **What it does not do.** It adds no headers (`x-content-type-options`, `x-frame-options`
 and `SameSite=Lax` are sent already; a content security policy is the program's, with
 `site_headers`), no rate limits (the catalog's plugin does that), and it reads no names.
+
+### Cryptography
+
+What Quillo itself uses, door by door, and where each stands against a quantum computer
+*(since 0.8.30; kept in step with each release)*. Two kinds of algorithm are in use
+everywhere today. Secret-key ones and hashes (AES-256, ChaCha20, HMAC-SHA256, SHA-256,
+Argon2id) are weakened by a quantum computer and not broken: with 256-bit keys they hold.
+Classical public-key ones (RSA, the elliptic curves X25519, P-256 and Ed25519) are broken
+by a large one, which does not exist yet. For encryption that matters now, because traffic
+recorded today can be read then; for signatures it matters from the day such a computer
+exists.
+
+| Door | What is used | Against a quantum computer |
+|---|---|---|
+| `--https`: HTTP/1.1, HTTP/2, HTTP/3, WebTransport | TLS 1.3 (and 1.2 unless `--tls-min 1.3` or `--secure`); key exchange `X25519MLKEM768` with a client that offers it, else X25519, P-256 or P-384; AES-256-GCM, AES-128-GCM or ChaCha20-Poly1305; no CBC, no RSA key exchange, no early data | safe against recording with the hybrid key exchange, which browsers since 2024 offer; `request.tls` and `quillo_tls_handshakes_total` show what each connection got, and `--post-quantum require` refuses the rest. The certificate's signature is classical, as every public certificate is today |
+| Outbound: `http.*`, calls between services, push, `quillo install`, `quillo add` | the same TLS as a client, the hybrid offered first | safe against recording where the other side takes the hybrid |
+| PostgreSQL and MySQL/MariaDB on another machine | TLS, checked by default (`verify-full`; TLS required), the hybrid offered first | as the database server allows: one that knows no hybrid group gets a classical one |
+| Session cookies, calls between a system's services, cluster announcements, MCP token digests | HMAC-SHA256 under keys derived from `QUILLO_SECRET` (or `QUILLO_SERVICE_SECRET`), compared in constant time | safe with a secret of 32 random bytes, which is what the start asks for |
+| Passwords: `crypto.hash_password` | Argon2id, salted | safe |
+| `crypto.token()`, ids | 32 bytes from the operating system | safe |
+| A service's tokens: `accept_calls { jwt }` | HS256 against the rules' secret; RS256, ES256, EdDSA, ML-DSA-44/65/87 against the provider's keys; `algs` names which | HS256 and ML-DSA are safe; RS256, ES256 and EdDSA will be forgeable, so name `algs` once your identity provider signs with ML-DSA |
+| The plugin catalog, a release's manifest | SHA-256 of each file, the list signed twice: Ed25519 and ML-DSA-65, both required | safe while either signature scheme holds |
+| Plugin and package pins, `quillo.lock`, `quillo.confirmed` | SHA-256 | safe |
+| Notifications (Web Push) | P-256, AES-128-GCM, ES256, as the standard fixes them | not safe against recording: put nothing secret in a notification |
+
+What to do meanwhile, in the order it matters:
+
+- Run with [`--secure`](#held-to-its-security-checks---secure): TLS 1.3 only, and a
+  `QUILLO_SECRET` of 32 random bytes or a refusal.
+- Behind a proxy, the visitor's TLS is the proxy's: check that it offers `X25519MLKEM768`
+  (`request.tls` is `null` there, because Quillo does not see that handshake).
+- Watch `quillo_tls_handshakes_total` for a while, then set `--post-quantum require` if
+  every client you serve has the hybrid.
+- Send `strict-transport-security` through `site_headers`, so no visit starts over plain
+  HTTP.
+- Pin plugins by hash (`quillo.lock`, the policy's `name@sha256:...`), which no signature
+  scheme's fate changes.
+- Data that must stay secret for many years and is encrypted to a *public* key in your own
+  program (the catalog's age, HPKE, RSA and Crypto box plugins) is classical today; under a
+  secret key (the Encrypt plugin, AES-256-GCM) it is safe.
 
 ### The policy
 

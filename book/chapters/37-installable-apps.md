@@ -467,6 +467,13 @@ On the server:
   that, a `429`). `stop` removes only this visitor's own.
   When they cannot be unbound (the database is down), the sign-out fails rather than leave
   them bound.
+- **What a notification should say**: "You have a new message" and a link, not the message
+  or a code. Web Push is defined by the browsers and the push services (RFC 8291 and RFC
+  8292: a key exchange on P-256, AES-128-GCM, a token signed with ES256), and Quillo cannot
+  choose stronger: the push service holds each message, and one that was kept can be read
+  once P-256 is broken, by a quantum computer at the latest. The page the notification
+  opens is fetched over the site's own TLS, so what is secret belongs there
+  (see [Cryptography](#cryptography)).
 - **The key**: the push key (VAPID, P-256) is derived from the session key, `QUILLO_SECRET`,
   so every instance, and every server that shares it, signs alike. Changing `QUILLO_SECRET`
   ends every subscription: push services refuse the old ones, and a page's next `ask` makes
