@@ -3265,6 +3265,7 @@ name = "quillo"
 version = "0.8.29"
 dependencies = [
  "argon2",
+ "aws-lc-rs",
  "brotli-decompressor",
  "bytes",
  "corosensei",

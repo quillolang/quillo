@@ -5,6 +5,13 @@ name: Release
 # Release, so people can download one instead of building it. The repository
 # itself keeps only the source: target/ stays ignored.
 
+# One step is not here, because its keys are in no repository and no CI: once every archive
+# is uploaded, `node scripts/sign-release.mjs <version> --upload` on the machine that holds
+# the offline keys writes SHA256SUMS and its two signatures (Ed25519 and ML-DSA-65) into the
+# release. `quillo build --binary --target` takes a runner only by that signed manifest
+# (FEEDBACK117.md, Q-1874; branch feedback117). An archive built again later (the manual run
+# below) is a new file: sign again after it.
+
 on:
   push:
     tags: ["v*"]

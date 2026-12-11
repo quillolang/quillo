@@ -38,6 +38,10 @@ const CHILD_ARG: &str = "--quillo-binary-child=";
 const CHILD_TOKEN_FILE: &str = ".quillo-binary-child-";
 pub const RELEASE_URL_ENV: &str = "QUILLO_RELEASE_URL";
 pub const CACHE_ENV: &str = "QUILLO_RUNNER_CACHE";
+/// The keys a mirror's own releases are signed with (FEEDBACK117.md, Q-1874; branch feedback117).
+pub const RELEASE_KEY_ENV: &str = "QUILLO_RELEASE_KEY";
+/// A release's signed manifest: each file's SHA-256, under a first line that names the release.
+const MANIFEST: &str = "SHA256SUMS";
 
 const DEFAULT_RELEASE_BASE: &str = "https://github.com/quillolang/quillo/releases/download";
 const MAGIC: &[u8; 4] = b"QLB1";
@@ -1402,14 +1406,15 @@ fn obtain_runner(target: TargetSpec) -> Result<Vec<u8>, String> {
 
     let version = env!("CARGO_PKG_VERSION");
     let asset = format!("quillo-v{}-{}.{}", version, target.triple, target.archive_ext);
-    let base = match std::env::var(RELEASE_URL_ENV) {
+    let (base, mirror) = match std::env::var(RELEASE_URL_ENV) {
         Ok(u) if !u.trim().is_empty() => {
             let u = u.trim().trim_end_matches('/').to_string();
             check_release_url(&u)?;
-            u
+            (u, true)
         }
-        _ => format!("{}/v{}", DEFAULT_RELEASE_BASE, version),
+        _ => (format!("{}/v{}", DEFAULT_RELEASE_BASE, version), false),
     };
+    let keys = release_keys(&base, mirror)?;
 
     // The cache keeps the archive and the hash it was downloaded against, in a folder of this
     // user's only (0700, checked, not a symlink), each file read without following a symlink and
@@ -1452,15 +1457,19 @@ fn obtain_runner(target: TargetSpec) -> Result<Vec<u8>, String> {
 
     // Said without a user, password or query (Q-1585, review).
     let (sha_shown, archive_shown) = (shown_url(&sha_url), shown_url(&archive_url));
-    let sha_resp = agent.get(&sha_url).call().map_err(|e| download_error(&sha_shown, e))?;
-    let mut sha_text = String::new();
-    sha_resp
-        .into_reader()
-        .take(4096)
-        .read_to_string(&mut sha_text)
-        .map_err(|e| format!("reading {}: {}", sha_shown, e))?;
-    let Some(expected_archive_sha) = parse_sha_text(&sha_text) else {
-        return Err(format!("invalid checksum file at {}", sha_shown));
+    // The hash comes from the release's manifest, signed by Quillo's offline keys, where one
+    // must be (FEEDBACK117.md, Q-1874; branch feedback117). The `.sha256` beside the archive
+    // comes from the same place as the archive: whoever replaces the one replaces the other,
+    // so it is the hash only for a mirror on this machine, as before.
+    let expected_archive_sha = match &keys {
+        Some(keys) => signed_archive_sha(&agent, &base, version, &asset, keys)?,
+        None => {
+            let sha_text = small_download(&agent, &sha_url, 4096)?;
+            let Some(sha) = parse_sha_text(&String::from_utf8_lossy(&sha_text)) else {
+                return Err(format!("invalid checksum file at {}", sha_shown));
+            };
+            sha
+        }
     };
 
     let arch_resp = agent.get(&archive_url).call().map_err(|e| download_error(&archive_shown, e))?;
@@ -1495,6 +1504,57 @@ fn obtain_runner(target: TargetSpec) -> Result<Vec<u8>, String> {
     }
 
     Ok(runner)
+}
+
+/// The keys a release at `base` must be signed with, or None where its `.sha256` is taken as
+/// it comes: a mirror's own keys when `QUILLO_RELEASE_KEY` names them (an Ed25519 key, or that
+/// and an ML-DSA-65 key after a comma, as `quillo install --registry-key` takes); Quillo's
+/// own, both schemes, for GitHub's releases and for a mirror over https, which is a copy of
+/// them; none for a mirror on this machine over plain http, a developer's own builds
+/// (FEEDBACK117.md, Q-1874; branch feedback117).
+fn release_keys(base: &str, mirror: bool) -> Result<Option<crate::signed::Keys>, String> {
+    if let Some(given) = std::env::var(RELEASE_KEY_ENV).ok().filter(|k| !k.trim().is_empty()) {
+        if !mirror {
+            return Err(format!("`{}` names the keys of a mirror: set `{}` to the mirror's address with it", RELEASE_KEY_ENV, RELEASE_URL_ENV));
+        }
+        return crate::signed::Keys::given(&given).map(Some).map_err(|e| format!("`{}`: {}", RELEASE_KEY_ENV, e));
+    }
+    if mirror && base.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("http:")) {
+        return Ok(None);
+    }
+    Ok(Some(crate::signed::Keys::quillos()))
+}
+
+/// One small file of a release, whole: at most `most` bytes.
+fn small_download(agent: &ureq::Agent, url: &str, most: u64) -> Result<Vec<u8>, String> {
+    let shown = shown_url(url);
+    let resp = agent.get(url).call().map_err(|e| download_error(&shown, e))?;
+    let mut bytes = Vec::new();
+    resp.into_reader().take(most + 1).read_to_end(&mut bytes).map_err(|e| format!("reading {}: {}", shown, e))?;
+    if bytes.len() as u64 > most {
+        return Err(format!("{} is larger than {} bytes", shown, most));
+    }
+    Ok(bytes)
+}
+
+/// The SHA-256 of `asset` as the release's manifest has it, once the manifest's signatures
+/// hold: `SHA256SUMS`, with `SHA256SUMS.sig` (Ed25519) and `SHA256SUMS.mldsa.sig`
+/// (ML-DSA-65) beside it. Nothing of the archive is read before they do.
+fn signed_archive_sha(agent: &ureq::Agent, base: &str, version: &str, asset: &str, keys: &crate::signed::Keys) -> Result<String, String> {
+    let url = format!("{}/{}", base, MANIFEST);
+    let shown = shown_url(&url);
+    let unsigned = |e: String| format!("{}; release {} is not signed there, so its runner is not taken (a release is signed after it is built, and a mirror needs {}, {}.sig and {}.mldsa.sig beside the archives)", e, version, MANIFEST, MANIFEST, MANIFEST);
+    let manifest = small_download(agent, &url, 64 << 10).map_err(unsigned)?;
+    let first = small_download(agent, &format!("{}.sig", url), 16 << 10).map_err(unsigned)?;
+    let second = match keys.mldsa65.is_empty() {
+        true => None,
+        false => Some(small_download(agent, &format!("{}.mldsa.sig", url), 16 << 10).map_err(unsigned)?),
+    };
+    if let Err(which) = keys.check(&manifest, Some(&first), second.as_deref()) {
+        let (scheme, ending) = which.said();
+        return Err(format!("{} is not signed with the release's key ({}, {}{}): it was changed after it was signed, or is not Quillo's; the runner was not downloaded", shown, scheme, MANIFEST, ending));
+    }
+    crate::signed::manifest_hash(&manifest, version, asset).map_err(|e| format!("{} {}; the runner was not downloaded", shown, e))
 }
 
 fn runner_from_archive(archive_bytes: &[u8], target: TargetSpec) -> Result<Vec<u8>, String> {

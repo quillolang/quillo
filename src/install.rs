@@ -29,9 +29,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const REGISTRY: &str = "https://quillolang.org";
-/// The public half of the key `REGISTRY`'s catalog is signed with: Ed25519, base64url. Its
-/// signature is `plugins/index.json.sig`, made by the website's `tools/sign-catalog.mjs`.
-const CATALOG_KEY: &str = "gzuIv_3Ps2XytMlCikqoed1Glx270fYjXQEAFB4GcgM";
+// `REGISTRY`'s catalog is signed twice, by the keys in `crate::signed` (Ed25519 and ML-DSA-65),
+// and both must verify: `plugins/index.json.sig` and `plugins/index.json.mldsa.sig`, made by
+// the website's `tools/sign-catalog.mjs` (FEEDBACK117.md, Q-1873; branch feedback117).
 /// No plugin, example or catalog is bigger than this.
 const MAX_DOWNLOAD: u64 = 8 << 20;
 
@@ -46,7 +46,8 @@ options:
   --dir DIR         install into DIR instead of this folder
   --force           replace a file that was changed by hand, or is newer
   --registry URL    another catalog (default $QUILLO_REGISTRY, then https://quillolang.org)
-  --registry-key K  the key that catalog is signed with (Ed25519, base64url; or $QUILLO_REGISTRY_KEY)
+  --registry-key K  the key that catalog is signed with (Ed25519, base64url; or that and an
+                    ML-DSA-65 key after a comma; or $QUILLO_REGISTRY_KEY)
   --unsigned        take that catalog without checking its signature";
 
 #[derive(Debug, Clone)]
@@ -167,19 +168,16 @@ fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The key `registry`'s catalog must be signed with, or None where it is taken as it comes:
-/// the one given (`--registry-key`, `QUILLO_REGISTRY_KEY`); quillolang.org's own for it;
-/// none with `--unsigned`, said, or for a registry on this machine; else it is refused before
-/// anything is fetched.
-fn catalog_key(registry: &str, given: Option<&str>, unsigned: bool) -> Result<Option<Vec<u8>>, String> {
+/// The keys `registry`'s catalog must be signed with, or None where it is taken as it comes:
+/// those given (`--registry-key`, `QUILLO_REGISTRY_KEY`); quillolang.org's own for it, both
+/// schemes; none with `--unsigned`, said, or for a registry on this machine; else it is
+/// refused before anything is fetched.
+fn catalog_key(registry: &str, given: Option<&str>, unsigned: bool) -> Result<Option<crate::signed::Keys>, String> {
     if let Some(k) = given {
-        return match crate::crypto::unb64url(k.trim()) {
-            Some(raw) if raw.len() == 32 => Ok(Some(raw)),
-            _ => Err(format!("`{}` is not a registry key: an Ed25519 public key, 32 bytes in base64url (43 characters)", k)),
-        };
+        return crate::signed::Keys::given(k).map(Some).map_err(|e| format!("--registry-key: {}", e));
     }
     if registry == REGISTRY {
-        return Ok(Some(crate::crypto::unb64url(CATALOG_KEY).expect("CATALOG_KEY is base64url")));
+        return Ok(Some(crate::signed::Keys::quillos()));
     }
     if unsigned {
         eprintln!("quillo install: the catalog at {} is taken unchecked (--unsigned)", registry);
@@ -194,20 +192,20 @@ fn catalog_key(registry: &str, given: Option<&str>, unsigned: bool) -> Result<Op
     ))
 }
 
-/// Whether `sig` (the text of a `.sig`: base64url, a line end allowed) is `key`'s Ed25519
-/// signature of `bytes`.
-fn signed_by(bytes: &[u8], sig: &[u8], key: &[u8]) -> bool {
-    let Some(sig) = std::str::from_utf8(sig).ok().and_then(|t| crate::crypto::unb64url(t.trim())) else { return false };
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key).verify(bytes, &sig).is_ok()
-}
-
-fn catalog(agent: &ureq::Agent, registry: &str, key: Option<&[u8]>) -> Result<Vec<Entry>, String> {
+fn catalog(agent: &ureq::Agent, registry: &str, keys: Option<&crate::signed::Keys>) -> Result<Vec<Entry>, String> {
     let url = format!("{}/plugins/index.json", registry);
     let bytes = download(agent, &url)?;
-    if let Some(key) = key {
+    if let Some(keys) = keys {
         let sig = download(agent, &format!("{}.sig", url)).map_err(|e| format!("{}: the catalog's signature could not be read ({})", url, e))?;
-        if !signed_by(&bytes, &sig, key) {
-            return Err(format!("{}: the catalog is not signed with the registry's key: it was changed after it was signed, or is not the registry's; nothing was installed", url));
+        // The second signature, where the registry has a second key: both must hold
+        // (FEEDBACK117.md, Q-1873; branch feedback117).
+        let second = match keys.mldsa65.is_empty() {
+            true => None,
+            false => Some(download(agent, &format!("{}.mldsa.sig", url)).map_err(|e| format!("{}: the catalog's ML-DSA-65 signature ({}.mldsa.sig) could not be read ({}); nothing was installed", url, url, e))?),
+        };
+        if let Err(which) = keys.check(&bytes, Some(&sig), second.as_deref()) {
+            let (scheme, ending) = which.said();
+            return Err(format!("{}: the catalog is not signed with the registry's key ({}, {}{}): it was changed after it was signed, or is not the registry's; nothing was installed", url, scheme, url, ending));
         }
     }
     let j: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: not a catalog ({})", url, e))?;
@@ -472,7 +470,7 @@ pub fn main(args: &[String]) -> i32 {
         }
     };
     let agent = agent();
-    let all = match catalog(&agent, &registry, key.as_deref()) {
+    let all = match catalog(&agent, &registry, key.as_ref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("quillo install: {}", e);
@@ -739,15 +737,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         // quillolang.org's key is built in; another registry needs a key, or --unsigned.
-        assert_eq!(catalog_key(REGISTRY, None, false).unwrap().map(|k| k.len()), Some(32));
+        // (FEEDBACK117.md, Q-1873: the key is now a set of keys in `crate::signed`, so the same
+        // facts are asked of the set: quillolang.org's has both schemes, a given key is the one
+        // given.)
+        let quillos = catalog_key(REGISTRY, None, false).unwrap().unwrap();
+        assert_eq!((quillos.ed25519[0].len(), quillos.mldsa65[0].len()), (32, 1952));
         assert!(catalog_key("https://mirror.example", None, false).unwrap_err().contains("--registry-key KEY"));
         assert_eq!(catalog_key("https://mirror.example", None, true).unwrap(), None);
-        assert_eq!(catalog_key("https://mirror.example", Some(&key), false).unwrap().map(|k| k.len()), Some(32));
+        assert_eq!(catalog_key("https://mirror.example", Some(&key), false).unwrap().map(|k| (k.ed25519[0].len(), k.mldsa65.len())), Some((32, 0)));
         assert!(catalog_key(REGISTRY, Some("x"), false).is_err());
         // A real signature of quillolang.org's is checked against its key, and nothing else is.
-        let builtin = crate::crypto::unb64url(CATALOG_KEY).unwrap();
-        assert!(!signed_by(&index, &sig, &builtin));
-        assert!(signed_by(&index, &sig, pair.public_key().as_ref()));
+        let sig_raw = crate::signed::sig_bytes(&sig).unwrap();
+        assert!(!crate::signed::ed25519_signed(&index, &sig_raw, &quillos.ed25519[0]));
+        assert!(crate::signed::ed25519_signed(&index, &sig_raw, pair.public_key().as_ref()));
+    }
+
+    // FEEDBACK117 Q-1873 (branch feedback117): a registry with two keys is signed twice, and
+    // both must hold. One good signature with the other missing, junk, made by another key, or
+    // made of another catalog: refused, nothing written. With one key given, one signature is
+    // checked, as before.
+    #[test]
+    fn q1873_a_catalog_with_two_keys_needs_both_signatures() {
+        use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_65_SIGNING};
+        use ring::signature::KeyPair as _;
+        let ed = ring::signature::Ed25519KeyPair::from_pkcs8(ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap().as_ref()).unwrap();
+        let ml = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let ml_sign = |pair: &PqdsaKeyPair, bytes: &[u8]| {
+            let mut sig = vec![0u8; 3309];
+            let n = pair.sign(bytes, &mut sig).unwrap();
+            format!("{}\n", crate::crypto::b64url(&sig[..n])).into_bytes()
+        };
+        let ed_key = crate::crypto::b64url(ed.public_key().as_ref());
+        let both = format!("{},{}", ed_key, crate::crypto::b64url(ml.public_key().as_ref()));
+        let v1 = b"//! Says hi.\n//! version: 1.0.0\n//!\npub fn hi() -> String { \"hi\".into() }\n".to_vec();
+        let index = serde_json::json!({ "format": 1, "plugins": [{ "name": "hi", "title": "Hi", "version": "1.0.0", "summary": "Says hi.",
+            "group": "Text", "sha256": hex_sha256(&v1), "file": "/plugins/files/hi.qwer", "example": "/plugins/files/hi.qwe", "files": [] }] })
+            .to_string()
+            .into_bytes();
+        let ed_sig = format!("{}\n", crate::crypto::b64url(ed.sign(&index).as_ref())).into_bytes();
+        let ml_sig = ml_sign(&ml, &index);
+        let dir = std::env::temp_dir().join(format!("quillo-install-two-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run = |reg: String, sub: &str, key: &str| -> (i32, bool) {
+            let d = dir.join(sub);
+            let a: Vec<String> = vec!["--registry".into(), reg, "--dir".into(), d.display().to_string(), "hi".into(), "--registry-key".into(), key.into()];
+            (main(&a), d.join("hi.qwer").exists())
+        };
+        let serve = |first: Option<Vec<u8>>, second: Option<Vec<u8>>| {
+            let mut files = vec![("/plugins/index.json", index.clone()), ("/plugins/files/hi.qwer", v1.clone())];
+            files.extend(first.map(|s| ("/plugins/index.json.sig", s)));
+            files.extend(second.map(|s| ("/plugins/index.json.mldsa.sig", s)));
+            registry(files)
+        };
+        // Both there and both good: installed. With base64 and its padding too, as openssl writes.
+        assert_eq!(run(serve(Some(ed_sig.clone()), Some(ml_sig.clone())), "good", &both), (0, true));
+        let padded = {
+            let raw = crate::signed::sig_bytes(&ml_sig).unwrap();
+            let url = crate::crypto::b64url(&raw).replace('-', "+").replace('_', "/");
+            let folded: Vec<String> = url.as_bytes().chunks(64).map(|c| String::from_utf8_lossy(c).to_string()).collect();
+            format!("{}{}\n", folded.join("\n"), "=".repeat((4 - url.len() % 4) % 4)).into_bytes()
+        };
+        assert_eq!(run(serve(Some(ed_sig.clone()), Some(padded)), "padded", &both), (0, true));
+        // The second signature missing, empty, junk, cut by a byte, of another key, of another
+        // catalog, or the first one's bytes in its place: refused.
+        let other = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let mut cut = crate::signed::sig_bytes(&ml_sig).unwrap();
+        cut.pop();
+        for (name, second) in [
+            ("none", None),
+            ("empty", Some(Vec::new())),
+            ("junk", Some(b"not a signature!".to_vec())),
+            ("cut", Some(crate::crypto::b64url(&cut).into_bytes())),
+            ("other-key", Some(ml_sign(&other, &index))),
+            ("other-catalog", Some(ml_sign(&ml, b"{\"format\":1,\"plugins\":[]}"))),
+            ("the-first", Some(ed_sig.clone())),
+        ] {
+            assert_eq!(run(serve(Some(ed_sig.clone()), second), name, &both), (1, false), "{}", name);
+        }
+        // The second good and the first not: refused the same.
+        assert_eq!(run(serve(None, Some(ml_sig.clone())), "no-first", &both), (1, false));
+        assert_eq!(run(serve(Some(ml_sig.clone()), Some(ml_sig.clone())), "first-is-second", &both), (1, false));
+        // One key given: the one signature is checked, and a second file is not asked for.
+        assert_eq!(run(serve(Some(ed_sig.clone()), None), "one-key", &ed_key), (0, true));
+        // Keys that are not keys: refused before anything is fetched.
+        for bad in [format!("{},", ed_key), format!("{},abc", ed_key), format!(",{}", ed_key), format!("{},{}", ed_key, ed_key), format!("{},x", both), String::new()] {
+            assert_eq!(run(serve(Some(ed_sig.clone()), Some(ml_sig.clone())), "bad-key", &bad), (1, false), "{}", bad.chars().take(50).collect::<String>());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // FEEDBACK104 Q-1567: catalog sub-URLs must not downgrade an https:// registry to http://.

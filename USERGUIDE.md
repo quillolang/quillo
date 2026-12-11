@@ -174,7 +174,7 @@ Their options, given after the command as `quillo run`'s are:
 | `quillo check --secure` *(since 0.8.30)* | in CI: each warning of a security risk is an error, and the check fails (see [Held to its security checks](#held-to-its-security-checks---secure)); not needed where `quillo.policy` says `secure = true` |
 | `quillo check --policy FILE` *(since 0.7)* | before a deploy to a server with a policy: check the program as it would run under it (see [The policy](#the-policy)) |
 | `quillo test [<path>] [--filter PATTERN]` | discover and run `test fn` tests in the program and its `tests/` folder in fresh sandboxes (in-memory SQLite; no live DB or network; see [Testing](#testing)) |
-| `quillo build --binary`, `-o FILE`, `--target TRIPLE`, `--data DIR`, `--max-js BYTES` *(since 0.8.21)* | prebuild client bundles (`.quillo/client/`) and Rust plugins, or pack a single self-extracting binary; refuse `--binary` client JS over `--max-js` |
+| `quillo build --binary`, `-o FILE`, `--target TRIPLE`, `--data DIR`, `--max-js BYTES` *(since 0.8.21)* | prebuild client bundles (`.quillo/client/`) and Rust plugins, or pack a single self-extracting binary; refuse `--binary` client JS over `--max-js`. `--target` for another platform downloads that platform's Quillo from the release, and takes it only by the release's signed manifest *(since 0.8.30)*: `SHA256SUMS`, signed with Quillo's offline keys by Ed25519 (`SHA256SUMS.sig`) and ML-DSA-65 (`SHA256SUMS.mldsa.sig`), names this release and each archive's SHA-256; both signatures must hold before anything of the archive is read. A mirror (`QUILLO_RELEASE_URL`) over https is held to the same keys, so it serves copies of the release's files with those three beside them; a mirror of your own builds names its own keys in `QUILLO_RELEASE_KEY` (as `--registry-key` takes them; `scripts/sign-release.mjs --own-keys` in Quillo's repository signs a folder and prints the value); a mirror on this machine over plain http with no key named is taken by the `.sha256` beside each archive, as before |
 | `quillo new --minimal`, `--binary` | three files instead of the to-do app; a copy of this `quillo` in the new folder, for a machine that has none |
 | `quillo app --open PATH` | the page the window opens on (`/` by default); `app` takes `run`'s options but `--host`, `--register`, `--service`, `--port` and `--listen`: its window asks the program directly, with no socket (see [Desktop apps](#desktop-apps)); nor `--drain`: it stops with its window. It runs under the whole policy, `--policy` too, as `run` does, and a phone app under its `quillo.policy` *(since 0.8.11: neither read one, and `--policy` was taken and ignored)* |
 | `quillo serve <folder>` | `run`'s options, such as `--port` (see [Static files](#static-files)) |
@@ -12335,11 +12335,15 @@ quillo install --list pdf          # what the catalog has, matching "pdf"
   `QUILLO_REGISTRY` for another), downloads each file, and writes it only when its
   SHA-256 and the `//! version:` line of its header match the catalog's.
 - The catalog is signed, and checked before anything is installed *(since 0.8.26)*:
-  quillolang.org's with the Ed25519 key built into Quillo (`plugins/index.json.sig`
-  beside it), so a catalog changed after it was signed, on the server or on the way, is
-  refused and nothing is written. Another registry needs the key it is signed with,
-  `--registry-key KEY` or `QUILLO_REGISTRY_KEY` (32 bytes in base64url), or `--unsigned`
-  to take it unchecked, which is said; a registry on this machine (`http://127.0.0.1:...`)
+  quillolang.org's with the keys built into Quillo, so a catalog changed after it was
+  signed, on the server or on the way, is refused and nothing is written. It is signed
+  twice *(since 0.8.30)*, and both signatures must hold: Ed25519 (`plugins/index.json.sig`
+  beside it) and ML-DSA-65 (`plugins/index.json.mldsa.sig`), a post-quantum scheme, so the
+  catalog stays the registry's while either one of the two is unbroken. Another registry
+  needs the key it is signed with, `--registry-key KEY` or `QUILLO_REGISTRY_KEY` (an
+  Ed25519 key, 32 bytes in base64url; or that and an ML-DSA-65 key, 1952 bytes in
+  base64url, with a comma between, and then both of its signatures are checked), or
+  `--unsigned` to take it unchecked, which is said; a registry on this machine (`http://127.0.0.1:...`)
   is taken as it is. Each file is
   written to a new temporary file of its own beside it, then renamed into place; a plugin or
   example file that is a symbolic link is neither read nor written *(since 0.8.7: it wrote

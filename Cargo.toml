@@ -42,6 +42,9 @@ url = "2"
 # Checking a service's JWT access tokens: RS256, ES256 and EdDSA (FEEDBACK38.md, Q-460), with
 # the ring rustls already builds.
 ring = "0.17"
+# ML-DSA-65, to check what Quillo's offline keys signed (FEEDBACK117.md, Q-1873, Q-1874; branch
+# feedback117). The crate rustls already builds on (`aws_lc_rs` below): no new code in the build.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 # The VAPID key of `notification.send`, a P-256 key derived from the session key: its public
 # key from the scalar, which ring cannot make; ring signs, agrees and encrypts (FEEDBACK67.md,
 # B.3 and Q-956; branch pwa).

@@ -1,4 +1,7 @@
-//! FEEDBACK117.md: the post-quantum key exchange on every TLS door (Q-1870, Q-1871).
+//! FEEDBACK117.md: the post-quantum key exchange on every TLS door (Q-1870, Q-1871), what a
+//! connection settled on and the options that narrow it (Q-1872), and a release's signed
+//! manifest (Q-1874; the catalog's two signatures, Q-1873, are tested beside `quillo install`
+//! in src/install.rs and src/signed.rs).
 //!
 //! The peer in each test is rustls itself, held to the key-exchange groups the test names: no
 //! `openssl` of a version that knows ML-KEM is needed, so the tests run the same everywhere.
@@ -694,4 +697,366 @@ fn q1872_the_policy_keys_say_what_they_take_and_quillo_policy_shows_them() {
     let (code, out) = cli("pol-said-3", &[("main.qwe", PAGE), ("quillo.policy", "[run]\ntls_min = \"1.2\"\npost_quantum = \"prefer\"\ncheck = true\n")], &["policy", "main.qwe"]);
     assert_eq!(code, Some(0), "{}", out);
     assert!(out.contains("run.check = true") && !out.contains("run.tls_min") && !out.contains("run.post_quantum"), "{}", out);
+}
+
+// ---- Q-1874: a runner is taken by the release's signed manifest ------------------------------
+
+/// A release mirror on this machine: `files` by path, anything else 404, until dropped.
+struct Mirror {
+    port: u16,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn mirror(files: Vec<(String, Vec<u8>)>) -> Mirror {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (stopped, said) = (stop.clone(), asked.clone());
+    std::thread::spawn(move || {
+        while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut buf = [0u8; 2048];
+            let k = s.read(&mut buf).unwrap_or(0);
+            let path = String::from_utf8_lossy(&buf[..k]).split_whitespace().nth(1).unwrap_or("").to_string();
+            said.lock().unwrap().push(path.clone());
+            let (status, body) = match files.iter().find(|(p, _)| *p == path) {
+                Some((_, body)) => ("200 OK", body.clone()),
+                None => ("404 Not Found", Vec::new()),
+            };
+            let _ = s.write_all(format!("HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", status, body.len()).as_bytes());
+            let _ = s.write_all(&body);
+        }
+    });
+    Mirror { port, stop, asked }
+}
+
+/// The other Linux than this machine's, so the build downloads its runner.
+fn cross() -> (&'static str, &'static str, u16) {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        ("linux-arm64", "aarch64-unknown-linux-gnu", 183)
+    } else {
+        ("linux-x86_64", "x86_64-unknown-linux-gnu", 62)
+    }
+}
+
+/// The least file that reads as an ELF executable of `machine`.
+fn elf(machine: u16) -> Vec<u8> {
+    let mut buf = vec![0u8; 4096];
+    buf[0..4].copy_from_slice(b"\x7fELF");
+    (buf[4], buf[5], buf[6]) = (2, 1, 1);
+    buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&machine.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&0x400000u64.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    buf[64..68].copy_from_slice(&1u32.to_le_bytes());
+    buf[68..72].copy_from_slice(&5u32.to_le_bytes());
+    buf[80..88].copy_from_slice(&0x400000u64.to_le_bytes());
+    buf[88..96].copy_from_slice(&0x400000u64.to_le_bytes());
+    buf[96..104].copy_from_slice(&4096u64.to_le_bytes());
+    buf[104..112].copy_from_slice(&4096u64.to_le_bytes());
+    buf[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
+    buf
+}
+
+/// `content` as the file `quillo` in a `.tar.gz`, as a release's archive has it.
+fn tgz(content: &[u8]) -> Vec<u8> {
+    let mut header = [0u8; 512];
+    header[..6].copy_from_slice(b"quillo");
+    header[100..108].copy_from_slice(b"0000755\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    header[124..136].copy_from_slice(format!("{:011o}\0", content.len()).as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let csum: u32 = header.iter().map(|&b| b as u32).sum();
+    header[148..156].copy_from_slice(format!("{:06o}\0 ", csum).as_bytes());
+    let mut tar = header.to_vec();
+    tar.extend_from_slice(content);
+    tar.extend(vec![0u8; (512 - content.len() % 512) % 512 + 1024]);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar).unwrap();
+    gz.finish().unwrap()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    quillo::crypto::b64url(bytes)
+}
+
+/// A signer of the test's own: one key pair of each scheme, as a release has.
+struct Signer {
+    ed: ring::signature::Ed25519KeyPair,
+    ml: aws_lc_rs::signature::PqdsaKeyPair,
+}
+
+impl Signer {
+    fn new() -> Signer {
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        Signer { ed: ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap(), ml: aws_lc_rs::signature::PqdsaKeyPair::generate(&aws_lc_rs::signature::ML_DSA_65_SIGNING).unwrap() }
+    }
+
+    /// Its public keys as `QUILLO_RELEASE_KEY` takes them: both, or the first alone.
+    fn keys(&self, both: bool) -> String {
+        use aws_lc_rs::signature::KeyPair as _;
+        use ring::signature::KeyPair as _;
+        let ed = b64url(self.ed.public_key().as_ref());
+        if both {
+            format!("{},{}", ed, b64url(self.ml.public_key().as_ref()))
+        } else {
+            ed
+        }
+    }
+
+    fn ed_sig(&self, bytes: &[u8]) -> Vec<u8> {
+        format!("{}\n", b64url(self.ed.sign(bytes).as_ref())).into_bytes()
+    }
+
+    fn ml_sig(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut sig = vec![0u8; 3309];
+        let n = self.ml.sign(bytes, &mut sig).unwrap();
+        format!("{}\n", b64url(&sig[..n])).into_bytes()
+    }
+}
+
+/// `quillo build --binary --target <the other Linux>` against the mirror at `url`, with a cache
+/// of its own: whether it built, and what it said.
+fn cross_build(name: &str, url: &str, key: Option<&str>) -> (bool, String) {
+    let d = folder(&format!("release-{}", name), &[("main.qwe", "print(1)\n")]);
+    let cache = support::temp_dir(&format!("feedback117-runners-{}", name));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_quillo"));
+    c.args(["build", "main.qwe", "--binary", "--target", cross().0, "-o", "out"]).env("QUILLO_RUNNER_CACHE", &cache).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").env_remove("QUILLO_RELEASE_KEY").env_remove("QUILLO_RELEASE_URL").stdin(Stdio::null());
+    if !url.is_empty() {
+        c.env("QUILLO_RELEASE_URL", url);
+    }
+    if let Some(key) = key {
+        c.env("QUILLO_RELEASE_KEY", key);
+    }
+    let out = c.output().unwrap();
+    let built = out.status.success() && d.join("out").is_file();
+    let _ = std::fs::remove_dir_all(&cache);
+    (built, format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// A release's files as the mirror serves them: the archive, and the manifest with its two
+/// signatures by `signer` (each as given, or left out).
+fn release(archive: &[u8], manifest: &[u8], first: Option<Vec<u8>>, second: Option<Vec<u8>>) -> Vec<(String, Vec<u8>)> {
+    let asset = format!("quillo-v{}-{}.tar.gz", env!("CARGO_PKG_VERSION"), cross().1);
+    let mut files = vec![(format!("/{}", asset), archive.to_vec()), ("/SHA256SUMS".to_string(), manifest.to_vec())];
+    files.extend(first.map(|s| ("/SHA256SUMS.sig".to_string(), s)));
+    files.extend(second.map(|s| ("/SHA256SUMS.mldsa.sig".to_string(), s)));
+    files
+}
+
+#[test]
+fn q1874_a_runner_is_taken_by_the_manifest_both_keys_signed() {
+    let version = env!("CARGO_PKG_VERSION");
+    let (_, triple, machine) = cross();
+    let asset = format!("quillo-v{}-{}.tar.gz", version, triple);
+    let archive = tgz(&elf(machine));
+    let signer = Signer::new();
+    let both = signer.keys(true);
+    let manifest = format!("# quillo {} release\n{}  some-other-file.zip\n{}  {}\n", version, "0".repeat(64), sha256_hex(&archive), asset).into_bytes();
+    let (ed, ml) = (signer.ed_sig(&manifest), signer.ml_sig(&manifest));
+
+    // Signed by both: built, and the `.sha256` beside the archive is not asked for.
+    let m = mirror(release(&archive, &manifest, Some(ed.clone()), Some(ml.clone())));
+    let (built, said) = cross_build("good", &format!("http://127.0.0.1:{}", m.port), Some(&both));
+    assert!(built, "{}", said);
+    let asked = m.asked.lock().unwrap().clone();
+    assert_eq!(asked, ["/SHA256SUMS", "/SHA256SUMS.sig", "/SHA256SUMS.mldsa.sig", &format!("/{}", asset)], "the manifest and its signatures first, the archive last");
+
+    // One key given: its signature is enough, and the second file is not asked for.
+    let m = mirror(release(&archive, &manifest, Some(ed.clone()), None));
+    let (built, said) = cross_build("one-key", &format!("http://127.0.0.1:{}", m.port), Some(&signer.keys(false)));
+    assert!(built, "{}", said);
+
+    let other = Signer::new();
+    let refused = |name: &str, files: Vec<(String, Vec<u8>)>, why: &str| {
+        let m = mirror(files);
+        let (built, said) = cross_build(name, &format!("http://127.0.0.1:{}", m.port), Some(&both));
+        assert!(!built, "{}: {}", name, said);
+        assert!(said.contains(why), "{}: {}", name, said);
+        // Refused before the archive: nothing of it was downloaded.
+        assert!(!m.asked.lock().unwrap().iter().any(|p| p.ends_with(".tar.gz")), "{}: {:?}", name, m.asked.lock().unwrap());
+    };
+    let not_signed = "is not signed there, so its runner is not taken";
+    // A signature missing: each of the two, and the manifest itself (a `.sha256` beside the
+    // archive, as releases had before, is not a way around it).
+    refused("no-second", release(&archive, &manifest, Some(ed.clone()), None), not_signed);
+    refused("no-first", release(&archive, &manifest, None, Some(ml.clone())), not_signed);
+    let mut old_style = vec![(format!("/{}", asset), archive.clone()), (format!("/{}.sha256", asset), format!("{}  {}\n", sha256_hex(&archive), asset).into_bytes())];
+    refused("no-manifest", old_style.clone(), not_signed);
+    old_style.push(("/SHA256SUMS.sig".into(), ed.clone()));
+    old_style.push(("/SHA256SUMS.mldsa.sig".into(), ml.clone()));
+    refused("signatures-of-nothing", old_style, not_signed);
+    // A signature that does not hold: junk, empty, another signer's, the two swapped.
+    let first_bad = "is not signed with the release's key (Ed25519, SHA256SUMS.sig)";
+    let second_bad = "is not signed with the release's key (ML-DSA-65, SHA256SUMS.mldsa.sig)";
+    refused("junk-second", release(&archive, &manifest, Some(ed.clone()), Some(b"not a signature!".to_vec())), second_bad);
+    refused("empty-second", release(&archive, &manifest, Some(ed.clone()), Some(Vec::new())), second_bad);
+    refused("other-second", release(&archive, &manifest, Some(ed.clone()), Some(other.ml_sig(&manifest))), second_bad);
+    refused("other-first", release(&archive, &manifest, Some(other.ed_sig(&manifest)), Some(ml.clone())), first_bad);
+    refused("swapped", release(&archive, &manifest, Some(ml.clone()), Some(ed.clone())), first_bad);
+    refused("other-both", release(&archive, &manifest, Some(other.ed_sig(&manifest)), Some(other.ml_sig(&manifest))), first_bad);
+    // The manifest changed after it was signed: one hash digit, and a line added.
+    let mut changed = manifest.clone();
+    let at = changed.iter().rposition(|b| *b == b' ').unwrap() - 2;
+    changed[at] = if changed[at] == b'0' { b'1' } else { b'0' };
+    refused("changed", release(&archive, &changed, Some(ed.clone()), Some(ml.clone())), first_bad);
+    let mut longer = manifest.clone();
+    longer.extend_from_slice(format!("{}  {}\n", "1".repeat(64), asset).as_bytes());
+    refused("longer", release(&archive, &longer, Some(ed.clone()), Some(ml.clone())), first_bad);
+    // Signed by the release's own keys, and still not this release's: an older version's
+    // manifest (its runner, with a fault since fixed, under this version's name), and one
+    // that does not name the file.
+    let older = format!("# quillo 0.0.1 release\n{}  {}\n", sha256_hex(&archive), asset).into_bytes();
+    refused("older", release(&archive, &older, Some(signer.ed_sig(&older)), Some(signer.ml_sig(&older))), "is not the manifest of release");
+    let without = format!("# quillo {} release\n{}  quillo-v{}-other.tar.gz\n", version, sha256_hex(&archive), version).into_bytes();
+    refused("unnamed", release(&archive, &without, Some(signer.ed_sig(&without)), Some(signer.ml_sig(&without))), &format!("does not name {}", asset));
+
+    // The manifest holds and the archive is another: refused by its hash, as before.
+    let m = mirror(release(&tgz(&elf(machine + 1)), &manifest, Some(ed.clone()), Some(ml.clone())));
+    let (built, said) = cross_build("other-archive", &format!("http://127.0.0.1:{}", m.port), Some(&both));
+    assert!(!built && said.contains("SHA-256 mismatch"), "{}", said);
+}
+
+#[test]
+fn q1874_which_keys_a_release_is_held_to() {
+    let version = env!("CARGO_PKG_VERSION");
+    let (_, triple, machine) = cross();
+    let asset = format!("quillo-v{}-{}.tar.gz", version, triple);
+    let archive = tgz(&elf(machine));
+    // A mirror on this machine with no key named: the `.sha256` beside the archive, as before.
+    let m = mirror(vec![(format!("/{}", asset), archive.clone()), (format!("/{}.sha256", asset), format!("{}  {}\n", sha256_hex(&archive), asset).into_bytes())]);
+    let (built, said) = cross_build("local", &format!("http://127.0.0.1:{}", m.port), None);
+    assert!(built, "{}", said);
+    assert!(!m.asked.lock().unwrap().iter().any(|p| p.contains("SHA256SUMS")));
+    // A mirror over https with no key named is a copy of Quillo's releases: the manifest is
+    // what is asked for (port 1: refused, and said with why it matters).
+    let (built, said) = cross_build("https", "https://127.0.0.1:1/rel", None);
+    assert!(!built && said.contains("downloading https://127.0.0.1:1/rel/SHA256SUMS") && said.contains("is not signed there"), "{}", said);
+    // Keys that are not keys, and keys with no mirror: said before anything is fetched.
+    let signer = Signer::new();
+    for bad in ["abc", &format!("{},", signer.keys(false)), &format!("{},{}", signer.keys(true), "x"), "ключ"] {
+        let (built, said) = cross_build("bad-key", &format!("http://127.0.0.1:{}", m.port), Some(bad));
+        assert!(!built && said.contains("`QUILLO_RELEASE_KEY`: ") && said.contains("is not a key: an Ed25519 public key"), "{}: {}", bad, said);
+    }
+    let (built, said) = cross_build("key-alone", "", Some(&signer.keys(true)));
+    assert!(!built && said.contains("`QUILLO_RELEASE_KEY` names the keys of a mirror: set `QUILLO_RELEASE_URL`"), "{}", said);
+    // An empty `QUILLO_RELEASE_KEY` is none.
+    let (built, said) = cross_build("empty-key", &format!("http://127.0.0.1:{}", m.port), Some(" "));
+    assert!(built, "{}", said);
+}
+
+// ---- Q-1874: the tool that signs a release ---------------------------------------------------
+
+/// `node <args>` in `dir`: whether it ended well, and what it wrote.
+fn node(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+    let out = Command::new("node").args(args).envs(env.iter().copied()).current_dir(dir).stdin(Stdio::null()).output().expect("node starts");
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+#[test]
+fn q1874_what_the_signing_tool_writes_is_what_quillo_takes() {
+    let d = folder("sign-tool", &[]);
+    // The tool needs a Node that has ML-DSA (24.7 or later), as CI's and a release machine's is.
+    let make_keys = "const c=require('crypto'),fs=require('fs');for(const [k,f] of [['ed25519','ed.pem'],['ml-dsa-65','ml.pem'],['ed25519','ed2.pem']]){fs.writeFileSync(f,c.generateKeyPairSync(k).privateKey.export({type:'pkcs8',format:'pem'}))}";
+    if !node(&d, &["-e", make_keys], &[]).0 {
+        support::require("Node 24.7+ (ML-DSA in node:crypto)");
+        return;
+    }
+    let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/sign-release.mjs");
+    let tool = tool.to_str().unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let (_, triple, machine) = cross();
+    let asset = format!("quillo-v{}-{}.tar.gz", version, triple);
+    let archive = tgz(&elf(machine));
+    let rel = d.join("rel");
+    std::fs::create_dir_all(&rel).unwrap();
+    std::fs::write(rel.join(&asset), &archive).unwrap();
+    std::fs::write(rel.join(format!("quillo-v{}-x86_64-pc-windows-msvc.zip", version)), b"a zip").unwrap();
+    std::fs::write(rel.join("notes.txt"), b"not an archive").unwrap();
+    let keys = [("KEY_ED25519", "ed.pem"), ("KEY_MLDSA65", "ml.pem")];
+
+    // Signed with keys of the test's own, as a mirror's owner does.
+    let (ok, said) = node(&d, &[tool, version, "--dir", "rel", "--own-keys"], &keys);
+    assert!(ok, "{}", said);
+    assert!(said.contains(&format!("signed 2 archives of v{}: SHA256SUMS, SHA256SUMS.sig, SHA256SUMS.mldsa.sig", version)), "{}", said);
+    let key = said.lines().find_map(|l| l.strip_prefix("QUILLO_RELEASE_KEY=")).expect("the keys are printed").to_string();
+    let manifest = std::fs::read_to_string(rel.join("SHA256SUMS")).unwrap();
+    // The release's name first, then each archive by name; what is no archive is left out.
+    let mut lines = [format!("{}  {}", sha256_hex(&archive), asset), format!("{}  quillo-v{}-x86_64-pc-windows-msvc.zip", sha256_hex(b"a zip"), version)];
+    lines.sort_by(|a, b| a[66..].cmp(&b[66..]));
+    assert_eq!(manifest, format!("# quillo {} release\n{}\n{}\n", version, lines[0], lines[1]));
+    // Quillo builds from a mirror that serves exactly those files, held to those keys.
+    let served = |rel: &Path| ["SHA256SUMS", "SHA256SUMS.sig", "SHA256SUMS.mldsa.sig", asset.as_str()].iter().map(|f| (format!("/{}", f), std::fs::read(rel.join(f)).unwrap())).collect::<Vec<_>>();
+    let m = mirror(served(&rel));
+    let (built, out) = cross_build("tool-good", &format!("http://127.0.0.1:{}", m.port), Some(&key));
+    assert!(built, "{}", out);
+    // The same files under another signer's keys: refused.
+    let (ok, said2) = node(&d, &[tool, version, "--dir", "rel", "--own-keys"], &[("KEY_ED25519", "ed2.pem"), ("KEY_MLDSA65", "ml.pem")]);
+    assert!(ok, "{}", said2);
+    let m = mirror(served(&rel));
+    let (built, out) = cross_build("tool-other", &format!("http://127.0.0.1:{}", m.port), Some(&key));
+    assert!(!built && out.contains("is not signed with the release's key (Ed25519, SHA256SUMS.sig)"), "{}", out);
+
+    // What the tool refuses, writing nothing: keys that are not Quillo's without `--own-keys`;
+    // an archive that is not what its `.sha256` says; a folder with no archive; another
+    // version's archives; a key of the wrong kind; no version; `--upload` with `--dir`.
+    let fresh = |name: &str, files: &[(&str, &[u8])]| {
+        let r = d.join(name);
+        std::fs::create_dir_all(&r).unwrap();
+        for (f, bytes) in files {
+            std::fs::write(r.join(f), bytes).unwrap();
+        }
+        name.to_string()
+    };
+    let refused = |args: &[&str], env: &[(&str, &str)], why: &str, dir: &str| {
+        let (ok, said) = node(&d, args, env);
+        assert!(!ok && said.contains(why), "{:?}: {}", args, said);
+        assert!(!d.join(dir).join("SHA256SUMS").exists() && !d.join(dir).join("SHA256SUMS.sig").exists(), "{:?} wrote a manifest", args);
+    };
+    let r = fresh("r1", &[(&asset, &archive)]);
+    refused(&[tool, version, "--dir", &r], &keys, "the Ed25519 key is not one Quillo checks a release with", &r);
+    let r = fresh("r2", &[(&asset, &archive), (&format!("{}.sha256", asset), format!("{}  {}\n", "0".repeat(64), asset).as_bytes())]);
+    refused(&[tool, version, "--dir", &r, "--own-keys"], &keys, "is not what its .sha256 says", &r);
+    let r = fresh("r3", &[("notes.txt", b"x")]);
+    refused(&[tool, version, "--dir", &r, "--own-keys"], &keys, "no archive (.tar.gz, .zip) in", &r);
+    let r = fresh("r4", &[("quillo-v0.0.1-x86_64-unknown-linux-gnu.tar.gz", &archive)]);
+    refused(&[tool, version, "--dir", &r, "--own-keys"], &keys, &format!("is not an archive of v{}", version), &r);
+    let r = fresh("r5", &[(&asset, &archive)]);
+    refused(&[tool, version, "--dir", &r, "--own-keys"], &[("KEY_ED25519", "ml.pem"), ("KEY_MLDSA65", "ml.pem")], "is a ml-dsa-65 key, not ed25519", &r);
+    refused(&[tool, version, "--dir", &r, "--own-keys"], &[("KEY_ED25519", "ed.pem"), ("KEY_MLDSA65", "missing.pem")], "is not a private key this Node reads", &r);
+    refused(&[tool, "--dir", &r, "--own-keys"], &keys, "which release?", &r);
+    refused(&[tool, "latest", "--dir", &r, "--own-keys"], &keys, "which release?", &r);
+    refused(&[tool, version, "--dir", &r, "--upload", "--own-keys"], &keys, "--upload signs what the release has", &r);
+    // A `.sha256` that agrees is taken, with `v` before the version too.
+    let r = fresh("r6", &[(&asset, &archive), (&format!("{}.sha256", asset), format!("{}  {}\n", sha256_hex(&archive).to_uppercase(), asset).as_bytes())]);
+    let (ok, said) = node(&d, &[tool, &format!("v{}", version), "--dir", &r, "--own-keys"], &keys);
+    assert!(ok && said.contains("signed 1 archive of"), "{}", said);
 }
