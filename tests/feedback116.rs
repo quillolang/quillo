@@ -829,3 +829,119 @@ fn q1854_without_secure_an_open_start_says_what_is_weak_once_and_starts() {
     let (_, said) = start("warn-none", "print(\"done\")\n", false, None, &["--host", "0.0.0.0", "--plain-http"]);
     assert_eq!(said, "done\n");
 }
+
+// ---- Part 3, slice 6: under `--secure` a request with no key does not run `idempotent` ---------
+
+const DOORS: &str = "db.exec(\"create table if not exists payments (id integer primary key, who text)\")
+fn keep(to) {
+    db.exec(\"insert into payments (who) values (?)\", to)
+}
+route POST /pay { form: { to: str } } = idempotent(() => {
+    keep(to)
+    \"paid\"
+})
+route POST /free { form: { to: str } } = idempotent({ required: false }, () => {
+    keep(to)
+    \"free\"
+})
+route POST /must { form: { to: str } } = idempotent({ required: true }, () => {
+    keep(to)
+    \"must\"
+})
+server fn charge() = idempotent(() => {
+    keep(\"rpc\")
+    \"charged\"
+})
+route GET /count = str(db.query(\"select count(*) as n from payments\")[0].n)
+";
+
+const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
+
+/// `quillo run main.qwe <opts>` in `d` with a secret long enough for `--secure` (the shared
+/// helper's is 25 bytes, which such a start refuses): the server, stopped when dropped, and
+/// its port.
+fn serve_long(d: &std::path::Path, opts: &[&str]) -> (support::Guard, u16) {
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_quillo"))
+        .args(["run", "main.qwe", "--port", "0", "--workers", "4"])
+        .args(opts)
+        .current_dir(d)
+        .env_remove("QUILLO_POLICY")
+        .env_remove("QUILLO_POLICY_PATH")
+        .env("QUILLO_SECRET", KEY)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    support::stop_with_tests(&child);
+    let mut g = support::Guard::new(child);
+    let port = support::port_in_stderr(&mut g.0, "main.qwe", std::time::Instant::now() + std::time::Duration::from_secs(20));
+    (g, port)
+}
+
+#[test]
+fn part3_under_secure_a_request_with_no_key_is_refused_and_nothing_is_written() {
+    use support::send;
+    let d = folder("part3-secure", &[("main.qwe", DOORS.to_string())]);
+    let (_s, port) = serve_long(&d, &["--secure"]);
+    let count = || send(port, "GET", "/count", &[], "").body;
+    // No key: a 400 that names the header, and no row.
+    for _ in 0..2 {
+        let a = send(port, "POST", "/pay", &[FORM], "to=bob");
+        assert_eq!(a.status, 400, "{}", a.body);
+        assert!(a.body.contains("this request needs an Idempotency-Key header") && a.body.contains("--secure"), "{}", a.body);
+    }
+    assert_eq!(count(), "0");
+    // A server fn called with none, the same.
+    let a = send(port, "POST", "/_quillo/rpc/charge", &[("x-quillo-live", "1"), ("sec-fetch-site", "same-origin"), ("content-type", "application/json")], "[]");
+    assert_eq!(a.status, 400, "{}", a.body);
+    assert_eq!(count(), "0");
+    // With a key, in the header or in the form's field: it runs, once for the key.
+    for _ in 0..2 {
+        let a = send(port, "POST", "/pay", &[FORM, ("idempotency-key", "k-1")], "to=bob");
+        assert_eq!((a.status, a.body.as_str()), (200, "paid"));
+    }
+    assert_eq!(count(), "1");
+    for _ in 0..2 {
+        let a = send(port, "POST", "/pay", &[FORM], "to=ann&_idempotency_key=k-2");
+        assert_eq!((a.status, a.body.as_str()), (200, "paid"));
+    }
+    assert_eq!(count(), "2");
+    let a = send(port, "POST", "/_quillo/rpc/charge", &[("x-quillo-live", "1"), ("sec-fetch-site", "same-origin"), ("content-type", "application/json"), ("idempotency-key", "k-3")], "[]");
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(count(), "3");
+    // A key that is empty is no key the server takes, as before.
+    let a = send(port, "POST", "/pay", &[FORM, ("idempotency-key", "")], "to=bob");
+    assert_eq!(a.status, 400, "{}", a.body);
+    // `{ required: false }`, said by the program: it runs each time, as without `--secure`.
+    for _ in 0..2 {
+        let a = send(port, "POST", "/free", &[FORM], "to=cy");
+        assert_eq!((a.status, a.body.as_str()), (200, "free"));
+    }
+    assert_eq!(count(), "5");
+    // `{ required: true }` keeps its own words.
+    let a = send(port, "POST", "/must", &[FORM], "to=di");
+    assert_eq!(a.status, 400);
+    assert!(a.body.contains("this request needs an Idempotency-Key header") && !a.body.contains("--secure"), "{}", a.body);
+    assert_eq!(count(), "5");
+}
+
+#[test]
+fn part3_without_secure_a_request_with_no_key_runs_as_before_and_a_policy_says_it_too() {
+    use support::send;
+    let d = folder("part3-plain", &[("main.qwe", DOORS.to_string())]);
+    let s = support::serve(&d.join("main.qwe"), &[]);
+    for _ in 0..2 {
+        let a = send(s.port, "POST", "/pay", &[FORM], "to=bob");
+        assert_eq!((a.status, a.body.as_str()), (200, "paid"));
+    }
+    assert_eq!(send(s.port, "GET", "/count", &[], "").body, "2");
+    assert_eq!(send(s.port, "POST", "/must", &[FORM], "to=di").status, 400);
+    drop(s);
+    // By the policy alone.
+    let d = folder("part3-policy", &[("main.qwe", DOORS.to_string()), ("quillo.policy", "[run]\nsecure = true\n".to_string())]);
+    let (_s, port) = serve_long(&d, &[]);
+    let a = send(port, "POST", "/pay", &[FORM], "to=bob");
+    assert_eq!(a.status, 400, "{}", a.body);
+    assert_eq!(send(port, "GET", "/count", &[], "").body, "0");
+}

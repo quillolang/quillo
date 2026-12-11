@@ -114,12 +114,14 @@ struct Options {
     tx: crate::txn::Options,
     keep_ms: i64,
     user: Option<Value>,
-    required: bool,
+    /// `{ required }` as written: none, where the program says neither. Under `--secure` a
+    /// request with no key is then refused too (FEEDBACK116.md, part 3; branch feedback116).
+    required: Option<bool>,
     transaction: bool,
 }
 
 fn options(v: Option<&Value>, line: u32) -> Result<Options, Ctrl> {
-    let mut o = Options { tx: crate::txn::Options::default(), keep_ms: KEEP_S as i64 * 1000, user: None, required: false, transaction: true };
+    let mut o = Options { tx: crate::txn::Options::default(), keep_ms: KEEP_S as i64 * 1000, user: None, required: None, transaction: true };
     let Some(v) = v else { return Ok(o) };
     let Value::Map(m) = v else {
         return fail(line, format!("`idempotent` expects options as a map, got {}", v.type_name()));
@@ -142,7 +144,10 @@ fn options(v: Option<&Value>, line: u32) -> Result<Options, Ctrl> {
     if let Some(u) = o.user.as_ref().filter(|u| !matches!(u, Value::Nil | Value::Str(_) | Value::Css(_) | Value::Int(_))) {
         return fail(line, user_not_a_name(u.type_name()));
     }
-    o.required = matches!(m.get("required"), Some(Value::Bool(true)));
+    o.required = match m.get("required") {
+        Some(Value::Bool(b)) => Some(*b),
+        _ => None,
+    };
     match m.get("transaction") {
         None | Some(Value::Bool(true)) => {}
         Some(Value::Bool(false)) => {
@@ -154,6 +159,13 @@ fn options(v: Option<&Value>, line: u32) -> Result<Options, Ctrl> {
         Some(other) => return fail(line, format!("`idempotent`'s transaction is true or false, got {}", other.repr())),
     }
     Ok(o)
+}
+
+/// A request with no key under `--secure`.
+#[cold]
+#[inline(never)]
+fn secure_refusal() -> R {
+    refuse(400, "this request needs an Idempotency-Key header (a form sends one with the `idempotent` attribute): the server runs with --secure")
 }
 
 /// What `{ user }` being anything but a name is told, here and by `quillo check`.
@@ -217,7 +229,14 @@ fn idempotent(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             by_form = true;
             k
         }
-        (None, None) if opts.required => return refuse(400, "this request needs an Idempotency-Key header"),
+        (None, None) if opts.required == Some(true) => return refuse(400, "this request needs an Idempotency-Key header"),
+        // Under `--secure` (the option, or a policy's `[run] secure = true`) a request with no
+        // key is refused where the program did not say `{ required: false }`: it would run the
+        // work each time it is sent, and a second click or a form sent again would pay twice
+        // (measured: two posts, two rows). Looked at here alone, where a request has no key:
+        // one with a key, and a call outside a request, pay nothing for it (FEEDBACK116.md,
+        // part 3; branch feedback116).
+        (None, None) if opts.required.is_none() && crate::policy::secure() => return secure_refusal(),
         (None, None) => return run_plain(it),
     };
     if key.is_empty() || key.len() > MAX_KEY || !key.bytes().all(|b| (0x21..0x7f).contains(&b)) {
