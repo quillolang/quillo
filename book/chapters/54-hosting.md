@@ -43,6 +43,8 @@ options](#running-quillo) lists every one, `--watch` and `--split` included.
 | `--connections-per-client N` | connections one client (an address, or an IPv6 /64) may hold open (default 512), counted as `--max-connections` counts them; this machine and `--trust-proxy`'s proxies are not held to it *(since 0.7)* |
 | `--base /shop` | when the program is served under a path rather than at the root: its links, redirects, scripts and cookies carry the prefix, and the proxy strips it from requests (Quillo routes the path it is given) |
 | `--https` | serve HTTPS directly (TLS 1.2/1.3, HTTP/2 ALPN, HTTP/1.1, and HTTP/3 over QUIC with `Alt-Svc`) with `--tls-cert cert.pem --tls-key key.pem` (`--http3`, `--h3-port N`, `--no-http3` configure HTTP/3) |
+| `--tls-min 1.3`, `--post-quantum require` *(since 0.8.30)* | with `--https`: refuse TLS 1.2; refuse a client that does not offer the post-quantum key exchange `X25519MLKEM768` (it is preferred without the option) |
+| `--secure` *(since 0.8.30)* | hold the program to Quillo's security checks: each security warning of `quillo check` is an error, a weak start is refused (a short or missing `QUILLO_SECRET`, plain HTTP that others can reach, among others), and a request that reaches `idempotent` with no key is answered 400; `--https` takes TLS 1.3 only. `[run] secure = true` in `quillo.policy` says the same, and `quillo new` writes it |
 | `--http3` | also serve HTTP/3 over QUIC on UDP (same port as `--port`, or `--h3-port N`) alongside TLS |
 | `--h3-port N` | bind HTTP/3 QUIC to a separate UDP port (useful when WebTransport uses `--port` / `--wt-port`) |
 | `--no-http3` | with `--https`, disable the HTTP/3 QUIC UDP listener |
@@ -265,6 +267,22 @@ site_headers("/embed", { "x-frame-options": null })
   WebSocket, which works through the proxy; `quillo run main.qwe --no-wt` turns
   WebTransport off.
 
+## Post-quantum *(since 0.8.30)*
+
+Traffic recorded today can be read once a large quantum computer exists, if its key
+exchange was a classical one. Where Quillo ends TLS (`--https`: HTTP/1.1, HTTP/2, HTTP/3
+and WebTransport), it prefers the hybrid key exchange `X25519MLKEM768`, which current
+browsers offer, and takes a classical one from a client that does not. `request.tls`
+says what a connection got (`{ version, group, cipher }`), the metric
+`quillo_tls_handshakes_total` counts them, and `--post-quantum require` refuses the rest
+once that count says nobody is left out. Outbound connections (`http.get`, calls between
+services, PostgreSQL and MySQL over TLS) offer the hybrid first too.
+
+Behind a proxy, the visitor's handshake is the proxy's: check there that it offers
+`X25519MLKEM768`; `request.tls` is `null`, because Quillo does not see it.
+[Cryptography](#cryptography) in the guide lists every door, what it uses and
+where it stands.
+
 ## Keeping it running
 
 With systemd, `/etc/systemd/system/app.service`:
@@ -454,7 +472,7 @@ writes them to a folder that is uploaded as it is.
 
 - **Excludes secrets & uploads:** `.env`, `.env.*`, and any directory a route marks `writes` are never packed; pass runtime secrets via environment variables or `.env` beside the binary's data directory.
 - **Unpacks read-only and preserves `data/`:** on startup it unpacks under `<exe>.data/` (or `--data DIR`, refusing `/tmp`, symlinks, wrong owner UID, or group/world-writable modes; directory mode `0700` guarded by `flock`), checks and restores tampered code files, keeps `writes` directories empty (`0700`), and copies files in `data/` only if missing so databases and uploads survive binary upgrades.
-- **Cross-target packaging:** `--target TRIPLE` (such as `x86_64-unknown-linux-gnu`) fetches and `.sha256`-verifies the matching release runner once into `~/.cache/quillo/runners/` and packs `.quillo/native/<target>/` libraries if `.qwer` plugins are used.
+- **Cross-target packaging:** `--target TRIPLE` (such as `x86_64-unknown-linux-gnu`) fetches the matching release runner once into `~/.cache/quillo/runners/`, and takes it only by the release's signed list *(since 0.8.30)*: `SHA256SUMS` with its Ed25519 and ML-DSA-65 signatures, both of which must hold (see [Installing](#download)). An https mirror (`QUILLO_RELEASE_URL`) serves those three files beside the archives; a mirror of your own builds names its own keys in `QUILLO_RELEASE_KEY`. `.quillo/native/<target>/` libraries are packed if `.qwer` plugins are used.
 - **What it leaves out, and says so** *(since 0.8.24)*: what the program writes
   (`data/` and `writes` folders) is packed only as a starting copy you name with `--seed
   PATH`; a local database the program opens stops the build until `--seed` or
@@ -476,7 +494,11 @@ writes them to a folder that is uploaded as it is.
 
 - `quillo` built for the server's system; `.qwer` files built with `quillo build`, and
   `.quillo/plugins.lock` deployed with them (and `--no-build`)
-- `QUILLO_SECRET` set, the same on every server
+- `QUILLO_SECRET` set, the same on every server: 32 random bytes, which is 43 characters
+  or more (`openssl rand -hex 32`); a shorter one is warned of at start *(since 0.8.30)*
+- `--secure`, or `[run] secure = true` in `quillo.policy` *(since 0.8.30)*: the start is
+  refused where it would only have warned (see
+  [Held to its security checks](#held-to-its-security-checks---secure))
 - `db.open(...) | unwrap`, and SQLite's folder on a disk that lasts, with backups
 - HTTPS from a proxy, which passes WebSockets, the `Host` header and `X-Forwarded-Proto`,
   named with `--trust-proxy`

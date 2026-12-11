@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.8.30 (2026-12-12)
 
-`--secure`: one switch that holds a program to the security checks Quillo already makes (`FEEDBACK116`, `Q-1850`–`Q-1854`).
+`--secure`: one switch that holds a program to the security checks Quillo already makes (`FEEDBACK116`, `Q-1850`–`Q-1854`); and the post-quantum audit's answers (`FEEDBACK117`, `Q-1870`–`Q-1880`): every TLS connection prefers the hybrid key exchange `X25519MLKEM768`, the plugin catalog and each release are signed twice (Ed25519 and ML-DSA-65), and the guide says what cryptography each door uses.
+
+### Upgrading
+
+- A signing secret (`QUILLO_SECRET`, `QUILLO_SERVICE_SECRET`, `LIMER_ADMIN_SECRET`) of 32 to 42 characters is now warned of at start; the limit was 32 characters and is 43, which is 32 random bytes (`Q-1877`). The program runs as before. `openssl rand -hex 32` makes a new one; changing `QUILLO_SECRET` signs every visitor out. Under the new `--secure` such a secret is refused.
+- `quillo build --binary --target` takes another platform's runner only by the release's signed manifest (`Q-1874`). Nothing to do when it downloads from the release. An https mirror (`QUILLO_RELEASE_URL`) of Quillo's releases needs `SHA256SUMS`, `SHA256SUMS.sig` and `SHA256SUMS.mldsa.sig` beside the archives; an https mirror of your own builds signs its own manifest and names its keys in `QUILLO_RELEASE_KEY`.
+- `quillo install` needs the catalog's two signatures (`Q-1873`). Nothing to do with quillolang.org's catalog. A catalog of your own with one key in `--registry-key` or `QUILLO_REGISTRY_KEY` is read as before.
+- `quillo add` refuses a package whose entry in the vendor's catalog states no SHA-256 (`Q-1880`): the vendor adds it.
+- Nothing more is refused on `--https` by default: TLS 1.2 and the classical key exchanges are still taken unless `--tls-min 1.3`, `--post-quantum require` or `--secure` says otherwise.
 
 ### Added
 

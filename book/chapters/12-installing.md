@@ -26,16 +26,38 @@ started from one, it took 0.7 s longer each time on a company laptop. `quillo` s
 about 10 ms on Windows itself; on a managed machine, security software that looks at each
 program as it starts can add a second or more, which your IT can lift for its folder.
 
-Unpack it and put `quillo` on your `PATH`. The Linux builds of 0.8.29 are linked against
+Unpack it and put `quillo` on your `PATH`. The Linux builds of 0.8.30 are linked against
 glibc 2.17, and start on CentOS 7, CloudLinux 7 and 8, AlmaLinux 8 and anything newer (see
 [Shared hosting](#shared-hosting)); 0.6.0's needed glibc 2.35 or later. They are built without `quillo app`
 (desktop windows): build from source with `--features app` for that. Beside each
 archive is a `.sha256` that checks the download:
 
 ```sh
-shasum -a 256 -c quillo-v0.8.29-aarch64-apple-darwin.tar.gz.sha256   # macOS
-sha256sum -c quillo-v0.8.29-x86_64-unknown-linux-gnu.tar.gz.sha256    # Linux
+shasum -a 256 -c quillo-v0.8.30-aarch64-apple-darwin.tar.gz.sha256   # macOS
+sha256sum -c quillo-v0.8.30-x86_64-unknown-linux-gnu.tar.gz.sha256    # Linux
 ```
+
+That says the download is whole. Who made it is said by the release's signed list
+*(since 0.8.30)*: `SHA256SUMS` names the release and each archive's SHA-256, and is signed
+twice with keys kept off every server, by Ed25519 (`SHA256SUMS.sig`) and by ML-DSA-65
+(`SHA256SUMS.mldsa.sig`), a signature a quantum computer does not forge. The public
+keys are in Quillo's source (`src/keys/`) and here:
+[quillo-ed25519.pem](/keys/quillo-ed25519.pem), [quillo-mldsa65.pem](/keys/quillo-mldsa65.pem).
+To check by hand, with the three files beside the archive (OpenSSL 3.5 or later for
+ML-DSA):
+
+```sh
+base64 -d < SHA256SUMS.sig > ed.bin
+base64 -d < SHA256SUMS.mldsa.sig > ml.bin
+openssl pkeyutl -verify -pubin -inkey quillo-ed25519.pem -rawin -in SHA256SUMS -sigfile ed.bin
+openssl pkeyutl -verify -pubin -inkey quillo-mldsa65.pem -rawin -in SHA256SUMS -sigfile ml.bin
+grep aarch64-apple-darwin SHA256SUMS | shasum -a 256 -c     # sha256sum -c on Linux
+```
+
+Each `openssl` line answers `Signature Verified Successfully`, and the last one `OK`.
+`quillo build --binary --target` makes the same check itself before it takes another
+platform's Quillo, and `quillo install` checks the plugin catalog against the same two
+keys.
 
 The rest of this chapter is for building it yourself.
 
@@ -44,7 +66,7 @@ The rest of this chapter is for building it yourself.
 | | Needed for | How to get it |
 |---|---|---|
 | **Rust 1.94 or later** | building Quillo | [rustup.rs](https://rustup.rs), then `rustup update stable` to stay current |
-| **A C compiler** | building: a few dependencies compile C (the bundled SQLite, `ring`, mimalloc) | macOS: Xcode's command line tools. Linux: gcc or clang. Windows: Visual Studio's C++ build tools |
+| **A C compiler** | building: a few dependencies compile C (the bundled SQLite, `aws-lc`, `ring`, mimalloc) | macOS: Xcode's command line tools. Linux: gcc or clang. Windows: Visual Studio's C++ build tools |
 | **git** | getting the source | [git-scm.com](https://git-scm.com), or your package manager |
 | **About 1 GB of disk** | Cargo's compiled dependencies, kept in `target/` to make the next build fast. Quillo itself is a binary of 20 to 25 MB; the tests take about 6 GB more | `target/` can be deleted once `quillo` is installed |
 
@@ -154,7 +176,7 @@ them is installed by hand, and none needs a library from the system:
 |---|---|
 | HTTP and waiting | `mio`, `httparse`, `h2`, `tokio`, `ureq` (HTTP/1.1 & HTTP/2 server/client) |
 | Databases | `rusqlite` with SQLite built in, `tokio-postgres` and `postgres`, `mysql_async` |
-| TLS | `rustls`, `tokio-rustls`, `rcgen`, and `webpki-roots`: no OpenSSL |
+| TLS | `rustls` on `aws-lc-rs` (which brings the post-quantum key exchange and ML-DSA *(since 0.8.30)*), `tokio-rustls`, `rcgen`, and `webpki-roots`: no OpenSSL |
 | Compiled numbers | `cranelift-*`, the code generator for [compiled numbers](#compiled-numbers) |
 | Real time | `wtransport`, `quinn`, `h3`, `h3-quinn` for WebTransport and HTTP/3 (QUIC) |
 | The rest | `image`, `pulldown-cmark` (Markdown), `argon2` and `sha2` (passwords, hashes), `serde_json`, `flate2`, `libmimalloc-sys` (the allocator) |
