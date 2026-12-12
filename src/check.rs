@@ -4123,6 +4123,10 @@ struct Checker {
     failed_imports: HashSet<(PathBuf, String)>,
     /// The files that take a file whole that could not be read (FEEDBACK55.md, Q-819).
     failed_whole: HashSet<PathBuf>,
+    /// A file and the file its failed `use` meant (the one beside it, or the one of a close
+    /// name): names from there are not said to be untaken (FEEDBACK122.md, Q-1972; branch
+    /// feedback122).
+    failed_from: HashSet<(PathBuf, PathBuf)>,
     /// Top-level functions and `let` lambdas, by name (Q-514).
     bodies: HashMap<String, Arc<FnDef>, BuildPtr>,
     /// The route's path parameters with no type, while its body is checked (Q-513).
@@ -4833,6 +4837,7 @@ impl Checker {
             bodies: HashMap::default(),
             failed_imports: HashSet::new(),
             failed_whole: HashSet::new(),
+            failed_from: HashSet::new(),
             confined: false,
             root: PathBuf::new(),
             uses: 0,
@@ -5267,6 +5272,7 @@ impl Checker {
                         continue;
                     }
                 }
+                let written = path;
                 let path = &crate::modules::resolve_use(base, Path::new(&*file), path, options.implied);
                 let Some(full) = self.file_at(base, path, &file, *line, true) else { continue };
                 let key = full.canonicalize().unwrap_or_else(|_| full.clone());
@@ -5431,7 +5437,7 @@ impl Checker {
                                 }
                             }
                         }
-                        Err(e) => self.missing_file(&file, *line, path, &full, names.as_deref(), e, base, options.implied),
+                        Err(e) => self.missing_file(&file, *line, path, &full, names.as_deref(), e, base, options.implied, written),
                     }
                     continue;
                 }
@@ -5467,7 +5473,7 @@ impl Checker {
                             self.diag_at(fname, e.line, Severity::Error, e.msg)
                         }
                     },
-                    Err(e) => self.missing_file(&file, *line, path, &full, names.as_deref(), e, base, options.implied),
+                    Err(e) => self.missing_file(&file, *line, path, &full, names.as_deref(), e, base, options.implied, written),
                 }
                 continue;
             }
@@ -5572,8 +5578,15 @@ impl Checker {
         }
     }
 
-    fn missing_file(&mut self, file: &Arc<str>, line: u32, path: &str, full: &Path, names: Option<&[(String, String)]>, e: std::io::Error, base: &Path, implied: bool) {
+    fn missing_file(&mut self, file: &Arc<str>, line: u32, path: &str, full: &Path, names: Option<&[(String, String)]>, e: std::io::Error, base: &Path, implied: bool, written: &str) {
         let k = self.key_of(file);
+        // The file beside this one that the path would have found with `./`: its names are not
+        // each said again as "comes from ui/page.qwe, which this file does not take", 25 lines
+        // after the one that says what to write (FEEDBACK122.md, Q-1972; branch feedback122).
+        let beside = crate::modules::beside(base, Path::new(&**file), written, implied);
+        if let Some((there, _)) = &beside {
+            self.failed_from.insert((k.clone(), crate::modules::key(&base.join(there))));
+        }
         match names {
             Some(list) => {
                 for (_, alias) in list {
@@ -5581,7 +5594,7 @@ impl Checker {
                 }
             }
             None => {
-                self.failed_whole.insert(k);
+                self.failed_whole.insert(k.clone());
             }
         }
         let want = full.file_name().map_or(String::new(), |f| f.to_string_lossy().to_string());
@@ -5604,13 +5617,17 @@ impl Checker {
         // (`untaken_at_load`), is there: no other is meant (FEEDBACK83.md, Q-1300, found by the
         // coverage tests of 0038a97; branch feedback82-85).
         let past = past_program_budget(&e);
-        let hint = near.filter(|_| !past).map_or(String::new(), |n| format!(" (did you mean {}?)", Path::new(shown).with_file_name(n).display()));
+        // The file that was meant, by its name: its names are not said again either (Q-1972).
+        if let (Some(n), false) = (&near, past) {
+            self.failed_from.insert((k.clone(), crate::modules::key(&full.with_file_name(n))));
+        }
+        let hint = near.filter(|_| !past && beside.is_none()).map_or(String::new(), |n| format!(" (did you mean {}?)", Path::new(shown).with_file_name(n).display()));
         // What is there instead, and the folder paths count from, as `run` says it (FEEDBACK108.md,
         // Q-1619; branch feedback107-109). The folder only for `quillo check` in a terminal
         // (`modules::FOLDER_SHOWN`), never where a check is confined or a run's message may reach
         // a page.
         let folder = (!self.confined && crate::modules::FOLDER_SHOWN.load(std::sync::atomic::Ordering::Relaxed)).then(|| base.canonicalize().unwrap_or_else(|_| base.to_path_buf()));
-        let said = if past { format!("cannot read {}: {}", shown, e) } else { crate::modules::unread_use(base, path, implied, &e, folder.as_deref(), names) };
+        let said = if past { format!("cannot read {}: {}", shown, e) } else { crate::modules::unread_use(base, path, implied, &e, folder.as_deref(), names, (written, Path::new(&**file))) };
         let hint = if said.contains(" is a folder: ") { String::new() } else { hint };
         let message = format!("{}{}", said, hint);
         if past {
@@ -7446,6 +7463,10 @@ impl Checker {
             return;
         }
         let (file, from) = (self.key_of(&self.file.clone()), self.key_of(&v.file));
+        // Said at the `use` that did not find it (FEEDBACK122.md, Q-1972; branch feedback122).
+        if !self.failed_from.is_empty() && self.failed_from.contains(&(file.clone(), from.clone())) {
+            return;
+        }
         if let Some(choices) = self.links.choices(&file, name) {
             let shown: Vec<String> = choices.iter().map(|f| self.links.written(f)).collect();
             self.error(format!("`{}` comes from {}: take the one you mean: import {} use {}", name, shown.join(" and "), shown[0], name));
@@ -8268,7 +8289,17 @@ impl Checker {
         }
         let k = self.key_of(&self.file.clone());
         // A file taken whole that is not there may have had any name (Q-819).
-        self.failed_whole.contains(&k) || self.failed_imports.contains(&(k, name.to_string()))
+        if self.failed_whole.contains(&k) || self.failed_imports.contains(&(k.clone(), name.to_string())) {
+            return true;
+        }
+        // A path with no extension that found no file is taken as a plugin's, whose names are
+        // each file's own under the name: `import page use helper` that found no `page` said
+        // "unknown name `helper`" after its own line, where `import page.qwe use helper` did
+        // not (FEEDBACK122.md, Q-1972, found by its tests; branch feedback122).
+        match crate::privacy::private_name(name) {
+            Some(plain) => self.failed_imports.contains(&(k, plain.to_string())),
+            None => false,
+        }
     }
 
     /// `a` where the program has `а`, a Cyrillic letter: the same to the eye, another name

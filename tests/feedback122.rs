@@ -185,3 +185,200 @@ fn the_programs_own_3xx_with_no_location_is_an_error_that_says_why() {
     assert_eq!(text(&ask(&p, "GET", "/s/300", &[])), "internal error\n");
     p.stop();
 }
+
+/// Q-1972: a `use` that does not find its file says where the path was counted from, and names
+/// the file beside the one that wrote it with the `./` form that finds it; the names of that
+/// file are not each said again as untaken (src/modules.rs unread_use and beside, src/check.rs
+/// missing_file and taken).
+mod q1972 {
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str, files: &[(&str, &str)]) -> Dir {
+            let root = std::env::temp_dir().join(format!("quillo-feedback122-{}-{}", name, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let d = Dir(root.canonicalize().unwrap());
+            for (f, text) in files {
+                d.write(f, text);
+            }
+            d
+        }
+
+        fn write(&self, file: &str, text: &str) {
+            let at = self.0.join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, text).unwrap();
+        }
+
+        /// `quillo <args>` in the folder, under a deadline: (success, stdout + stderr).
+        fn quillo(&self, args: &[&str]) -> (bool, String) {
+            let bin = std::env::var_os("QUILLO_TEST_BIN").map(PathBuf::from).unwrap_or_else(|| env!("CARGO_BIN_EXE_quillo").into());
+            let child = Command::new(bin).args(args).current_dir(&self.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let id = child.id();
+            std::thread::spawn(move || {
+                if rx.recv_timeout(std::time::Duration::from_secs(120)).is_err() {
+                    let _ = Command::new("kill").args(["-9", &id.to_string()]).status();
+                }
+            });
+            let out = child.wait_with_output().unwrap();
+            let _ = tx.send(());
+            (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        }
+
+        fn check(&self) -> String {
+            self.quillo(&["check", "main.qwe"]).1
+        }
+
+        fn folder(&self) -> String {
+            self.0.display().to_string()
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const PAGE: &str = "fn helper() -> str {\n    return \"hi\"\n}\nfn other() -> str {\n    return \"o\"\n}\n";
+    const FMT: &str = "fn fmt() -> str {\n    return \"f\"\n}\n";
+    /// The main file takes `ui/page.qwe` itself, as the ledger's did, so its names are the
+    /// program's, and `ui/home.qwe` used them without taking the file.
+    const MAIN: &str = "use \"ui/page.qwe\"\nuse \"ui/home.qwe\"\nuse \"lib/fmt.qwe\"\nprint(from_ui() + helper() + fmt())\n";
+
+    fn home(first: &str, body: &str) -> String {
+        format!("{}\nfn from_ui() -> str {{\n    return {}\n}}\n", first, body)
+    }
+
+    fn program(name: &str, first: &str, body: &str) -> Dir {
+        Dir::new(name, &[("main.qwe", MAIN), ("ui/page.qwe", PAGE), ("lib/fmt.qwe", FMT), ("ui/home.qwe", &home(first, body))])
+    }
+
+    /// The report's case, in each way a file is taken: one error that says what to write, and
+    /// no line for each name of the file beside it.
+    #[test]
+    fn a_file_beside_the_one_that_writes_the_use_is_named_with_the_form_that_finds_it() {
+        for (i, (first, none, write)) in [
+            ("use \"page.qwe\"", "there is no file page.qwe", "use \"./page.qwe\""),
+            ("use page.qwe", "there is no file page.qwe", "use \"./page.qwe\""),
+            ("use page", "there is no file page.qwe, page.qwer or page.rs", "use ./page"),
+            ("import page.qwe use helper", "there is no file page.qwe", "import ./page.qwe use helper"),
+            ("import page.qwe use helper, other as o", "there is no file page.qwe", "import ./page.qwe use helper, other as o"),
+            ("import page use helper", "there is no file page.qwe, page.qwer or page.rs", "import ./page use helper"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let d = program(&format!("beside-{}", i), first, "helper() + other()");
+            let out = d.check();
+            let want = format!("./ui/home.qwe:1: error: {} in the program's folder ({}); ui/page.qwe is beside this file: write `{}`\nquillo: 1 error\n", none, d.folder(), write);
+            assert_eq!(out, want, "{}", first);
+            // A start says the same, with no path of the machine's.
+            let (ok, out) = d.quillo(&["run", "--no-check", "main.qwe"]);
+            assert!(!ok, "{}", first);
+            assert!(out.contains(&format!("{} in the program's folder; ui/page.qwe is beside this file: write `{}`", none, write)), "{}: {}", first, out);
+            assert!(!out.contains(&d.folder()), "{}: {}", first, out);
+        }
+        // As the message says to write it, each form checks clean and runs.
+        for (i, first) in ["use \"./page.qwe\"", "use ./page", "import ./page.qwe use helper, other as o", "import ./page use helper"].iter().enumerate() {
+            let body = if first.contains(" as o") { "helper() + o()" } else { "helper()" };
+            let d = program(&format!("told-{}", i), first, body);
+            let (ok, out) = d.quillo(&["check", "main.qwe"]);
+            assert!(ok && out.starts_with("main.qwe: ok"), "{}: {}", first, out);
+            let (ok, out) = d.quillo(&["run", "main.qwe"]);
+            assert!(ok && out.ends_with("hif\n"), "{}: {}", first, out);
+        }
+    }
+
+    /// Deeper folders, a path with a folder in it, and names beyond ASCII.
+    #[test]
+    fn the_file_beside_is_named_from_the_programs_folder_at_any_depth() {
+        let d = Dir::new(
+            "deep",
+            &[
+                ("main.qwe", "use \"ui/forms/a.qwe\"\nuse \"ui/caf\u{e9}/a.qwe\"\nprint(a() + c())\n"),
+                ("ui/forms/a.qwe", "use \"parts/b.qwe\"\nfn a() -> str {\n    return \"a\"\n}\n"),
+                ("ui/forms/parts/b.qwe", "fn b() -> str {\n    return \"b\"\n}\n"),
+                ("ui/caf\u{e9}/a.qwe", "use \"na\u{ef}ve.qwe\"\nfn c() -> str {\n    return \"c\"\n}\n"),
+                ("ui/caf\u{e9}/na\u{ef}ve.qwe", "fn n() -> str {\n    return \"n\"\n}\n"),
+            ],
+        );
+        let out = d.check();
+        let f = d.folder();
+        assert!(out.contains(&format!("./ui/forms/a.qwe:1: error: there is no file parts/b.qwe in the program's folder ({}); ui/forms/parts/b.qwe is beside this file: write `use \"./parts/b.qwe\"`\n", f)), "{}", out);
+        assert!(out.contains(&format!("./ui/caf\u{e9}/a.qwe:1: error: there is no file na\u{ef}ve.qwe in the program's folder ({}); ui/caf\u{e9}/na\u{ef}ve.qwe is beside this file: write `use \"./na\u{ef}ve.qwe\"`\n", f)), "{}", out);
+        assert!(out.ends_with("quillo: 2 errors\n"), "{}", out);
+    }
+
+    /// A path written `./` or `../` was counted from the file's folder, and is told so.
+    #[test]
+    fn a_path_from_the_file_is_told_it_was_counted_from_the_files_folder() {
+        for (i, (first, said)) in [
+            ("use \"./nope.qwe\"", "there is no file ui/nope.qwe (`./nope.qwe` is counted from this file's folder"),
+            ("use \"../nope.qwe\"", "there is no file nope.qwe (`../nope.qwe` is counted from this file's folder"),
+            ("use ./nope", "there is no file ui/nope.qwe, ui/nope.qwer or ui/nope.rs (`./nope` is counted from this file's folder"),
+            ("import ./sub/nope.qwe use helper", "there is no file ui/sub/nope.qwe (`./sub/nope.qwe` is counted from this file's folder"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let d = program(&format!("from-file-{}", i), first, "\"x\"");
+            let out = d.check();
+            assert_eq!(out, format!("./ui/home.qwe:1: error: {}; the program's folder is {})\nquillo: 1 error\n", said, d.folder()), "{}", first);
+            assert!(!out.contains("paths count from the program's folder"), "{}", out);
+            let (ok, out) = d.quillo(&["run", "--no-check", "main.qwe"]);
+            assert!(!ok && out.contains(&format!("{})", said)) && !out.contains(&d.folder()), "{}: {}", first, out);
+        }
+    }
+
+    /// What has no file beside it is told as before, in the main file and in a folder; a folder
+    /// of the name beside the file is no file.
+    #[test]
+    fn a_path_with_nothing_beside_it_is_told_as_before() {
+        let d = program("nothing", "use \"gone.qwe\"", "\"x\"");
+        assert_eq!(d.check(), format!("./ui/home.qwe:1: error: there is no file gone.qwe (paths count from the program's folder, {})\nquillo: 1 error\n", d.folder()));
+        std::fs::create_dir_all(d.0.join("ui/gone.qwe")).unwrap();
+        assert_eq!(d.check(), format!("./ui/home.qwe:1: error: there is no file gone.qwe (paths count from the program's folder, {})\nquillo: 1 error\n", d.folder()));
+        // The main file's own miss: beside it is the program's folder.
+        let d = Dir::new("main-miss", &[("main.qwe", "use \"page.qwe\"\nprint(1)\n"), ("ui/page.qwe", PAGE)]);
+        assert_eq!(d.check(), format!("main.qwe:1: error: there is no file page.qwe (paths count from the program's folder, {})\nquillo: 1 error\n", d.folder()));
+        let d = Dir::new("main-implied", &[("main.qwe", "use page\nprint(1)\n"), ("ui/page.qwe", PAGE)]);
+        assert_eq!(d.check(), "main.qwe:1: error: there is no file page.qwe, page.qwer or page.rs\nquillo: 1 error\n");
+        // An import with no extension that finds no file says so once, as one with `.qwe` does:
+        // it went on to "unknown name `helper`". A name nothing defines is still said.
+        for first in ["import nope use helper", "import nope.qwe use helper"] {
+            let d = program("import-miss", first, "helper()");
+            let out = d.check();
+            assert!(out.contains("./ui/home.qwe:1: error: there is no file nope.qwe") && out.ends_with("quillo: 1 error\n"), "{}: {}", first, out);
+            assert!(!out.contains("unknown name"), "{}: {}", first, out);
+            let d = program("import-miss-other", first, "helper() + nowhere()");
+            let out = d.check();
+            assert!(out.contains("./ui/home.qwe:3: error: unknown name `nowhere`") && !out.contains("unknown name `helper`"), "{}: {}", first, out);
+        }
+    }
+
+    /// The names of the file the `use` meant are not said again; a name of any other file this
+    /// one does not take still is, and so are that file's names once the `use` is gone.
+    #[test]
+    fn only_the_names_of_the_file_that_was_meant_are_left_unsaid() {
+        let d = program("others", "use \"page.qwe\"", "helper() + other() + fmt()");
+        let out = d.check();
+        assert_eq!(out.matches("which this file does not take").count(), 1, "{}", out);
+        assert!(out.contains("`fmt` comes from lib/fmt.qwe, which this file does not take"), "{}", out);
+        assert!(out.contains("ui/page.qwe is beside this file"), "{}", out);
+        // A close name, written from the file: the one meant is named, and its names are left.
+        let d = program("close", "use \"./pge.qwe\"", "helper() + other()");
+        let out = d.check();
+        assert!(out.contains("there is no file ui/pge.qwe (`./pge.qwe` is counted from this file's folder") && out.contains("(did you mean ui/page.qwe?)"), "{}", out);
+        assert!(!out.contains("which this file does not take") && out.ends_with("quillo: 1 error\n"), "{}", out);
+        // No `use` at all: each name is said, as it was.
+        let d = program("none", "// nothing taken", "helper() + other()");
+        let out = d.check();
+        assert_eq!(out.matches("comes from ui/page.qwe, which this file does not take").count(), 2, "{}", out);
+    }
+}

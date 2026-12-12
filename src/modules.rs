@@ -174,7 +174,15 @@ pub static FOLDER_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// extension left out could be, and the folder paths count from where `folder` is given), or the
 /// system's word (FEEDBACK108.md, Q-1619; branch feedback107-109).
 /// `names`: what an `import` takes, which the form it is told keeps (found in review).
-pub fn unread_use(base: &Path, path: &str, implied: bool, e: &std::io::Error, folder: Option<&Path>, names: Option<&[(String, String)]>) -> String {
+/// `at`: the path as it was written and the file that writes it. A path with no `./` that is
+/// not in the program's folder but is beside that file is told so, with the `./` form that
+/// finds it; one written `./` or `../` is told that it was counted from the file's folder, not
+/// "from the program's folder", which is not how it was counted (FEEDBACK122.md, Q-1972;
+/// branch feedback122).
+pub fn unread_use(base: &Path, path: &str, implied: bool, e: &std::io::Error, folder: Option<&Path>, names: Option<&[(String, String)]>, at: (&str, &Path)) -> String {
+    let (written, from) = at;
+    // As it was written: the parser gave a path without an extension `.qwe`.
+    let written = if implied { unextended(written) } else { written };
     let shown = path.trim_start_matches("./");
     let stem = [".qwer", ".qwep", ".qwe", ".rs"].iter().find(|x| crate::native::ends_with_any_case(shown, x)).map_or(shown, |x| &shown[..shown.len() - x.len()]);
     let dir = if base.join(shown).is_dir() { Some(shown) } else if implied && !stem.is_empty() && base.join(stem).is_dir() { Some(stem) } else { None };
@@ -197,13 +205,63 @@ pub fn unread_use(base: &Path, path: &str, implied: bool, e: &std::io::Error, fo
     if e.kind() != std::io::ErrorKind::NotFound {
         return format!("cannot read {}: {}", shown, e);
     }
+    let none = if implied { format!("there is no file {0}.qwe, {0}.qwer or {0}.rs", stem) } else { format!("there is no file {}", shown) };
+    if written.starts_with("./") || written.starts_with("../") {
+        return match folder {
+            Some(f) => format!("{} (`{}` is counted from this file's folder; the program's folder is {})", none, written, f.display()),
+            None => format!("{} (`{}` is counted from this file's folder)", none, written),
+        };
+    }
+    if let Some((there, form)) = beside(base, from, written, implied) {
+        let write = match names {
+            Some(list) => {
+                let taken: Vec<String> = list.iter().map(|(n, a)| if n == a { n.clone() } else { format!("{} as {}", n, a) }).collect();
+                format!("import {} use {}", form, taken.join(", "))
+            }
+            None if implied => format!("use {}", form),
+            None => format!("use \"{}\"", form),
+        };
+        return match folder {
+            Some(f) => format!("{} in the program's folder ({}); {} is beside this file: write `{}`", none, f.display(), there, write),
+            None => format!("{} in the program's folder; {} is beside this file: write `{}`", none, there, write),
+        };
+    }
     if implied {
-        return format!("there is no file {0}.qwe, {0}.qwer or {0}.rs", stem);
+        return none;
     }
     match folder {
-        Some(f) => format!("there is no file {} (paths count from the program's folder, {})", shown, f.display()),
-        None => format!("there is no file {} (paths count from the program's folder)", shown),
+        Some(f) => format!("{} (paths count from the program's folder, {})", none, f.display()),
+        None => format!("{} (paths count from the program's folder)", none),
     }
+}
+
+/// A path without the extension of a program's file, a plugin's or a package's, if it has one.
+fn unextended(path: &str) -> &str {
+    [".qwer", ".qwep", ".qwe", ".rs"].iter().find(|x| crate::native::ends_with_any_case(path, x)).map_or(path, |x| &path[..path.len() - x.len()])
+}
+
+/// The file a `use` path with no `./` names when it is counted from the folder of the file
+/// that writes it, `from`, where that is not the program's folder and the file is there: as the
+/// program's folder counts it (`ui/page.qwe`), and the path that finds it (`./page.qwe`, or
+/// `./page` for one written without its extension). None for a path written `./` or `../`, an
+/// absolute one, and a file in the program's own folder (FEEDBACK122.md, Q-1972; branch
+/// feedback122).
+pub fn beside(base: &Path, from: &Path, written: &str, implied: bool) -> Option<(String, String)> {
+    if written.is_empty() || written.starts_with("./") || written.starts_with("../") || Path::new(written).is_absolute() {
+        return None;
+    }
+    let dir = from.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+    if same(dir, base) {
+        return None;
+    }
+    let written = if implied { unextended(written) } else { written };
+    let form = format!("./{}", written);
+    // Each file a path without its extension could be, in the order `use` looks for them.
+    let could: Vec<String> = if implied { [".qwe", ".qwer", ".rs"].iter().map(|e| format!("{}{}", written, e)).collect() } else { vec![written.to_string()] };
+    let found = could.iter().find(|c| dir.join(c).is_file())?;
+    let (_, there) = from_program(base, from, &format!("./{}", found));
+    Some((there, form))
 }
 
 /// What a `use` is told when its path, written without an extension, is more than one file.

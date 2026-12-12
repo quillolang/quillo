@@ -5474,6 +5474,7 @@ impl Interp {
                 return fail(*line, crate::modules::two_files(&could));
             }
         }
+        let written = path;
         let path = &crate::modules::resolve_use(&src_dir, &from, path, options.implied);
         let full = src_dir.join(path);
         // A file not there, of any kind, as `check` says it (FEEDBACK108.md, Q-1619; branch
@@ -5484,7 +5485,7 @@ impl Interp {
             if crate::packages::is_qwep(path) {
                 return fail(*line, crate::packages::qwep_missing(&src_dir, path));
             }
-            return fail(*line, crate::modules::unread_use(&src_dir, path, options.implied, &e, None, names.as_deref()));
+            return fail(*line, crate::modules::unread_use(&src_dir, path, options.implied, &e, None, names.as_deref(), (written, &from)));
         }
         let key = full.canonicalize().unwrap_or_else(|_| full.clone());
         self.note_link(&full);
@@ -5520,7 +5521,7 @@ impl Interp {
         }
         // Said as `check` says it, with the path as written from the program's folder
         // (FEEDBACK108.md, Q-1619; branch feedback107-109).
-        let src = crate::error::read_source(&full).map_err(|e| QuilloError::new(crate::modules::unread_use(&src_dir, path, options.implied, &e, None, names.as_deref()), *line))?;
+        let src = crate::error::read_source(&full).map_err(|e| QuilloError::new(crate::modules::unread_use(&src_dir, path, options.implied, &e, None, names.as_deref(), (written, &from)), *line))?;
         let fname = full.display().to_string();
         let abs = source_path(&full);
         self.uses_atomic |= src.contains(".atomic");
