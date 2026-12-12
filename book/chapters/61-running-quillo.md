@@ -269,7 +269,13 @@ HTTP server: nothing listens, and nothing else on the machine can reach it. The 
 asks for its pages through a scheme of its own, `quillo://app/` (`https://quillo.localhost/`
 on Windows), and the program answers each request as a server would, so routes,
 sessions, `server fn`s, uploads and live data work as in a browser (Phone apps, below,
-says what differs). The origin is the same at every launch, so what a page keeps in
+says what differs). One answer differs in every app, this window and a phone's alike: the
+program never answers `304`. A file or a route's own `etag` that the web view already holds
+is sent whole, as nothing is on a network for a `304` to save and an Android app cannot be
+handed one (it stopped on the second page that linked a stylesheet); `If-None-Match` and
+`If-Modified-Since` do not reach the program there. A route's own `3xx` with no `Location`
+(`respond(304, "")`) is answered as a `500`, its reason in the log and, under `--watch`, on
+the page (FEEDBACK122.md, Q-1970). The origin is the same at every launch, so what a page keeps in
 `localStorage` and IndexedDB is there at the next one. The web view
 keeps no cookies for the scheme, so the program's are kept for it in
 `.quillo/app-cookies.json` beside the program, and its session key in

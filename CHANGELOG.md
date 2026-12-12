@@ -10,8 +10,14 @@
 
 - An official build asks for two more signatures before it reads the vendor catalog of paid packages (`Q-1950`): `/vendors/index.json.sig` and `/vendors/index.json.mldsa.sig`. Nothing to do with quillolang.org, which serves them. A mirror named in `QUILLO_REGISTRY` or `--registry` must serve the two files beside the catalog, unchanged. A catalog kept in `.quillo/` by an earlier Quillo is fetched again once.
 
+### Changed
+
+- `quillo check` warns on `??` after an element: `<AccountPage id={id}/> ?? reply 404 "no such account"` never runs its right side, as an element is a value whatever its view gives, and the page was an empty 200. Check before the element. Nothing changes at run time (`FEEDBACK122`, `Q-1971`).
+- A `use` or `import` that finds no file says how its path was counted. A path with no `./` whose file is beside the one that writes it is told what to write: ``there is no file page.qwe in the program's folder; ui/page.qwe is beside this file: write `use "./page.qwe"` ``; one written `./` or `../` is told it was counted from the file's folder. The names of the file that was meant are not each said again as "comes from ui/page.qwe, which this file does not take", and an `import page use helper` that finds no file no longer goes on to "unknown name `helper`" (`FEEDBACK122`, `Q-1972`).
+
 ### Fixed
 
+- An Android app stopped on the second page that linked a static file: the web view asked whether its copy was current, the program answered `304`, and an Android app cannot hand its web view a 3xx. A program inside an app (a phone's, and `quillo app`) never answers `304` now: a file, a route's own `etag` and the runtime are sent whole, and `If-None-Match` and `If-Modified-Since` do not reach the program there. A route's own 3xx with no `Location` is answered as a `500`, its reason in the log and, under `--watch`, on the page. A server answers `304` as before. Phone apps need building again to take it; nothing in the Kotlin or Swift shells changed (`FEEDBACK122`, `Q-1970`).
 - A server started with a port asked for (`--port 8080`) on `127.0.0.1` takes connections on `[::1]` from the moment it says it is listening: `[::1]` was bound a moment after that line, and a connection made on reading it was refused (`FEEDBACK112`, `Q-1771`). `--port 0` already did.
 - The vendor catalog of paid packages (`/vendors/index.json`) needs Quillo's two signatures over its bytes, Ed25519 and ML-DSA-65, by the keys that sign the plugin catalog and the releases, before the vault reads it; both are kept beside the cached copy and asked of it again. It rested on one Ed25519 signature inside the file, and a forged catalog names where license keys are sent and which vendors are revoked (`FEEDBACK121`, `Q-1950`).
 

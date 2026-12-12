@@ -258,7 +258,7 @@ The statuses the server answers by itself:
 | Status | When |
 |---|---|
 | 204 | `OPTIONS` on a path no `OPTIONS` route takes, and `OPTIONS *`, with `Allow` |
-| 304 | a file's, or a route's own `etag`, that the browser already holds |
+| 304 | a file's, or a route's own `etag`, that the browser already holds; never in a desktop or phone app, which is sent it whole |
 | 400 | a malformed request line, header or chunked body; a body that is not the gzip it says; a route matched the path and method but no pattern; a `server fn` call whose body is not a JSON array; a WebSocket handshake that is not a `GET` with `Upgrade` and `Connection` |
 | 403 | a cross-site form post, `server fn` call or live connection; a phone app built the old way, on 127.0.0.1, whose launch token is missing |
 | 404 | no route; an unknown `/_quillo/` path; a `file()` path refused |

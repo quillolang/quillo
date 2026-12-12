@@ -274,7 +274,13 @@ HTTP server: nothing listens, and nothing else on the machine can reach it. The 
 asks for its pages through a scheme of its own, `quillo://app/` (`https://quillo.localhost/`
 on Windows), and the program answers each request as a server would, so routes,
 sessions, `server fn`s, uploads and live data work as in a browser (Phone apps, below,
-says what differs). The origin is the same at every launch, so what a page keeps in
+says what differs). One answer differs in every app, this window and a phone's alike: the
+program never answers `304`. A file or a route's own `etag` that the web view already holds
+is sent whole, as nothing is on a network for a `304` to save and an Android app cannot be
+handed one (it stopped on the second page that linked a stylesheet); `If-None-Match` and
+`If-Modified-Since` do not reach the program there. A route's own `3xx` with no `Location`
+(`respond(304, "")`) is answered as a `500`, its reason in the log and, under `--watch`, on
+the page (FEEDBACK122.md, Q-1970). The origin is the same at every launch, so what a page keeps in
 `localStorage` and IndexedDB is there at the next one. The web view
 keeps no cookies for the scheme, so the program's are kept for it in
 `.quillo/app-cookies.json` beside the program, and its session key in
@@ -1387,7 +1393,10 @@ could not be worked out: `1m / 0m ?? 0m`, `date.of(y, m, d) ?? today`,
 `re.test(s, typed) ?? false`, `v.foo ?? "none"` for a `v` that is text, `xs[i] ?? 0` for
 an `i` that is not an int, in the browser as on the server. Without `??`, such a stop ends the request with a 500, so
 a total that overflows cannot go on as a value and reach the database unseen; with it,
-you have said what to do. `is_err(r)` asks whether a value failed and `error(r)` (or
+you have said what to do. An element is never null, whatever its view gives, so
+`<AccountPage id={id}/> ?? reply 404 "no such account"` never runs its right side and
+`quillo check` warns of it: check before the element, `let a = find(id) ?? reply 404 "no
+such account"` (FEEDBACK122.md, Q-1971). `is_err(r)` asks whether a value failed and `error(r)` (or
 `r.error`, `r.message`) what it says, and on any other value that is null. Field access
 on null gives null (so there is no need for `?.`):
 
@@ -4855,7 +4864,7 @@ The statuses the server answers by itself:
 | Status | When |
 |---|---|
 | 204 | `OPTIONS` on a path no `OPTIONS` route takes, and `OPTIONS *`, with `Allow` |
-| 304 | a file's, or a route's own `etag`, that the browser already holds |
+| 304 | a file's, or a route's own `etag`, that the browser already holds; never in a desktop or phone app, which is sent it whole |
 | 400 | a malformed request line, header or chunked body; a body that is not the gzip it says; a route matched the path and method but no pattern; a `server fn` call whose body is not a JSON array; a WebSocket handshake that is not a `GET` with `Upgrade` and `Connection` |
 | 403 | a cross-site form post, `server fn` call or live connection; a phone app built the old way, on 127.0.0.1, whose launch token is missing |
 | 404 | no route; an unknown `/_quillo/` path; a `file()` path refused |
@@ -8448,7 +8457,11 @@ turns it around. A later release removes it.
   (`ui/slug.qwe` writes `import ./theme.qwe use cls`) and be checked alone, `quillo check
   ui/slug.qwe`. A path outside the folder works (`use "../shared/auth.qwe"` in the main
   file); there are no globs, and a `.qwer` file is `use`d the same way (see
-  [Rust](#rust)) (FEEDBACK25.md, Q-325).
+  [Rust](#rust)) (FEEDBACK25.md, Q-325). A `use` that finds no file says how its path
+  was counted, and where the file is beside the one that writes it, what to write: ``there
+  is no file page.qwe in the program's folder; ui/page.qwe is beside this file: write
+  `use "./page.qwe"` ``; the names of that file are not then each said to be untaken
+  (FEEDBACK122.md, Q-1972).
 - A path may be written without quotes: `use lib/auth.qwe`, `use ../shared/auth.qwe`,
   and `use lib\auth.qwe`, its backslash read as `/`. Without an extension it is the
   `.qwe`, `.qwer` or `.rs` file there (`use lib/auth`), and an error when two are

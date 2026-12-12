@@ -631,7 +631,11 @@ turns it around. A later release removes it.
   (`ui/slug.qwe` writes `import ./theme.qwe use cls`) and be checked alone, `quillo check
   ui/slug.qwe`. A path outside the folder works (`use "../shared/auth.qwe"` in the main
   file); there are no globs, and a `.qwer` file is `use`d the same way (see
-  [Rust](#rust)) (FEEDBACK25.md, Q-325).
+  [Rust](#rust)) (FEEDBACK25.md, Q-325). A `use` that finds no file says how its path
+  was counted, and where the file is beside the one that writes it, what to write: ``there
+  is no file page.qwe in the program's folder; ui/page.qwe is beside this file: write
+  `use "./page.qwe"` ``; the names of that file are not then each said to be untaken
+  (FEEDBACK122.md, Q-1972).
 - A path may be written without quotes: `use lib/auth.qwe`, `use ../shared/auth.qwe`,
   and `use lib\auth.qwe`, its backslash read as `/`. Without an extension it is the
   `.qwe`, `.qwer` or `.rs` file there (`use lib/auth`), and an error when two are
