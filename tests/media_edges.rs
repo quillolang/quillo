@@ -479,20 +479,35 @@ fn rtp_on_its_ports_makes_frames_with_their_figures() {
     UdpSocket::bind(("127.0.0.1", audio)).unwrap();
 }
 
+/// Frames 20 ms apart until a rate is shown, not for 1.2 s by the test's clock: a rate is the
+/// count from one frame to the first frame a second or more later, and on a busy runner the 49
+/// frames that fitted in 1.2 s ended before that one came, so `fps: 0` was right and the test
+/// failed (found by CI on 8e58034; branch feedback121). Before a second has gone by, no rate.
 #[test]
 fn a_rate_is_shown_while_frames_come() {
     let name = "rates";
     let start = Instant::now();
     let mut n = 0;
-    while start.elapsed() < Duration::from_millis(1200) {
+    let s = loop {
         media::from_page(&media::key(name, None), wire(name, media::AUDIO, true, &[0; 100]));
         n += 1;
+        let s = figures(name);
+        let shown = !s.split("audio: ").nth(1).unwrap().contains("fps: 0");
+        if n == 1 {
+            assert!(!shown, "a rate after one frame: {}", s);
+        }
+        if shown {
+            break s;
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "no rate after {} frames: {}", n, s);
         std::thread::sleep(Duration::from_millis(20));
-    }
-    let s = figures(name);
+    };
+    assert!(start.elapsed() >= Duration::from_secs(1), "a rate after {:?}: {}", start.elapsed(), s);
     assert!(s.contains(&format!("frames: {}", n)), "{}", s);
     let audio = s.split("audio: ").nth(1).unwrap();
-    assert!(!audio.contains("fps: 0"), "{}", s);
     assert!(!audio.contains("kbps: 0"), "{}", s);
+    // No more frames a second than came in all.
+    let fps: u64 = audio.split("fps: ").nth(1).unwrap().split(',').next().unwrap().trim().parse().unwrap();
+    assert!(fps >= 1 && fps <= n, "{} frames a second of {}: {}", fps, n, s);
     assert_eq!(ev(&format!("media.close({:?})", name)), "true");
 }
