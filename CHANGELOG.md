@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.9.0 (2026-12-13)
+
+Phone and desktop apps that no longer stop on a `304` (`FEEDBACK122`, `Q-1970`), two clearer answers from `quillo check` (`Q-1971`, `Q-1972`), a second, post-quantum signature on the vendor catalog of paid packages (`FEEDBACK121`, `Q-1950`), and `[::1]` bound with the port (`FEEDBACK112`, `Q-1771`).
+
 ### Documentation
 
 - The guide's Cryptography section names the catalog's five post-quantum plugins (ML-DSA, ML-KEM, SLH-DSA, Hybrid signatures, Post-quantum HPKE), which answer `Q-1878`, and says to start with the hybrid ones (`FEEDBACK120`, `Q-1930`). The Rust chapter says that a plugin running out of memory ends the whole server, as any abort does, and to check a size that comes from the caller (`Q-1933`). No change in Quillo itself.

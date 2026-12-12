@@ -467,7 +467,7 @@ a total that overflows cannot go on as a value and reach the database unseen; wi
 you have said what to do. An element is never null, whatever its view gives, so
 `<AccountPage id={id}/> ?? reply 404 "no such account"` never runs its right side and
 `quillo check` warns of it: check before the element, `let a = find(id) ?? reply 404 "no
-such account"` (FEEDBACK122.md, Q-1971). `is_err(r)` asks whether a value failed and `error(r)` (or
+such account"` *(since 0.9.0)* (FEEDBACK122.md, Q-1971). `is_err(r)` asks whether a value failed and `error(r)` (or
 `r.error`, `r.message`) what it says, and on any other value that is null. Field access
 on null gives null (so there is no need for `?.`):
 

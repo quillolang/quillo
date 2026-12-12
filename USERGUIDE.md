@@ -19,7 +19,7 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.8.30, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+This guide is for Quillo 0.9.0, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
 Features marked *(since 0.8.23)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
@@ -280,7 +280,7 @@ is sent whole, as nothing is on a network for a `304` to save and an Android app
 handed one (it stopped on the second page that linked a stylesheet); `If-None-Match` and
 `If-Modified-Since` do not reach the program there. A route's own `3xx` with no `Location`
 (`respond(304, "")`) is answered as a `500`, its reason in the log and, under `--watch`, on
-the page (FEEDBACK122.md, Q-1970). The origin is the same at every launch, so what a page keeps in
+the page *(since 0.9.0)* (FEEDBACK122.md, Q-1970). The origin is the same at every launch, so what a page keeps in
 `localStorage` and IndexedDB is there at the next one. The web view
 keeps no cookies for the scheme, so the program's are kept for it in
 `.quillo/app-cookies.json` beside the program, and its session key in
@@ -1396,7 +1396,7 @@ a total that overflows cannot go on as a value and reach the database unseen; wi
 you have said what to do. An element is never null, whatever its view gives, so
 `<AccountPage id={id}/> ?? reply 404 "no such account"` never runs its right side and
 `quillo check` warns of it: check before the element, `let a = find(id) ?? reply 404 "no
-such account"` (FEEDBACK122.md, Q-1971). `is_err(r)` asks whether a value failed and `error(r)` (or
+such account"` *(since 0.9.0)* (FEEDBACK122.md, Q-1971). `is_err(r)` asks whether a value failed and `error(r)` (or
 `r.error`, `r.message`) what it says, and on any other value that is null. Field access
 on null gives null (so there is no need for `?.`):
 
@@ -8461,7 +8461,7 @@ turns it around. A later release removes it.
   was counted, and where the file is beside the one that writes it, what to write: ``there
   is no file page.qwe in the program's folder; ui/page.qwe is beside this file: write
   `use "./page.qwe"` ``; the names of that file are not then each said to be untaken
-  (FEEDBACK122.md, Q-1972).
+  *(since 0.9.0)* (FEEDBACK122.md, Q-1972).
 - A path may be written without quotes: `use lib/auth.qwe`, `use ../shared/auth.qwe`,
   and `use lib\auth.qwe`, its backslash read as `/`. Without an extension it is the
   `.qwe`, `.qwer` or `.rs` file there (`use lib/auth`), and an error when two are

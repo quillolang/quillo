@@ -635,7 +635,7 @@ turns it around. A later release removes it.
   was counted, and where the file is beside the one that writes it, what to write: ``there
   is no file page.qwe in the program's folder; ui/page.qwe is beside this file: write
   `use "./page.qwe"` ``; the names of that file are not then each said to be untaken
-  (FEEDBACK122.md, Q-1972).
+  *(since 0.9.0)* (FEEDBACK122.md, Q-1972).
 - A path may be written without quotes: `use lib/auth.qwe`, `use ../shared/auth.qwe`,
   and `use lib\auth.qwe`, its backslash read as `/`. Without an extension it is the
   `.qwe`, `.qwer` or `.rs` file there (`use lib/auth`), and an error when two are
