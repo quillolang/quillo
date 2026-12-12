@@ -6,9 +6,14 @@
 
 - The guide's Cryptography section names the catalog's five post-quantum plugins (ML-DSA, ML-KEM, SLH-DSA, Hybrid signatures, Post-quantum HPKE), which answer `Q-1878`, and says to start with the hybrid ones (`FEEDBACK120`, `Q-1930`). The Rust chapter says that a plugin running out of memory ends the whole server, as any abort does, and to check a size that comes from the caller (`Q-1933`). No change in Quillo itself.
 
+### Upgrading
+
+- An official build asks for two more signatures before it reads the vendor catalog of paid packages (`Q-1950`): `/vendors/index.json.sig` and `/vendors/index.json.mldsa.sig`. Nothing to do with quillolang.org, which serves them. A mirror named in `QUILLO_REGISTRY` or `--registry` must serve the two files beside the catalog, unchanged. A catalog kept in `.quillo/` by an earlier Quillo is fetched again once.
+
 ### Fixed
 
 - A server started with a port asked for (`--port 8080`) on `127.0.0.1` takes connections on `[::1]` from the moment it says it is listening: `[::1]` was bound a moment after that line, and a connection made on reading it was refused (`FEEDBACK112`, `Q-1771`). `--port 0` already did.
+- The vendor catalog of paid packages (`/vendors/index.json`) needs Quillo's two signatures over its bytes, Ed25519 and ML-DSA-65, by the keys that sign the plugin catalog and the releases, before the vault reads it; both are kept beside the cached copy and asked of it again. It rested on one Ed25519 signature inside the file, and a forged catalog names where license keys are sent and which vendors are revoked (`FEEDBACK121`, `Q-1950`).
 
 ## 0.8.30 (2026-12-12)
 

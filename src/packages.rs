@@ -328,6 +328,11 @@ fn catalog_cache_path(dir: &Path) -> PathBuf {
     dir.join(".quillo").join("vendors-index.json")
 }
 
+/// A signature of the cached vendor catalog, beside it: `ending` is `.sig` or `.mldsa.sig`.
+fn catalog_sig_path(dir: &Path, ending: &str) -> PathBuf {
+    dir.join(".quillo").join(format!("vendors-index.json{}", ending))
+}
+
 fn http_agent() -> ureq::Agent {
     crate::tls::agent()
         .timeout_connect(Duration::from_secs(10))
@@ -443,30 +448,65 @@ fn key_for(vendor: &str, product: &str) -> String {
     format!("{}/{}", vendor, product)
 }
 
+/// The vendor catalog, fetched or (where the fetch fails and `force_fetch` is not asked) as it
+/// was last kept.
+///
+/// It needs Quillo's two signatures over its bytes, as the plugin catalog and the releases do
+/// (`crate::signed`): `/vendors/index.json.sig` is Ed25519's, `/vendors/index.json.mldsa.sig`
+/// is ML-DSA-65's, and both must hold before the vault is asked. The vault's own check is one
+/// Ed25519 signature inside the file, which a quantum computer would forge from the key in
+/// every binary; a forged catalog names where license keys are sent and which vendors are
+/// revoked (FEEDBACK121.md, Q-1950; branch feedback121). The two signatures are kept beside
+/// the cached catalog and asked of it again when it is read.
 fn fetch_or_cached_catalog(dir: &Path, registry: &str, force_fetch: bool) -> Result<String, String> {
+    catalog_with(dir, registry, force_fetch, &crate::signed::Keys::quillos(), &vault_takes)
+}
+
+/// The vault's own check of a vendor catalog.
+fn vault_takes(text: &str) -> Result<(), String> {
+    quillo_vault::verify_catalog(text).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// `fetch_or_cached_catalog`, by `keys` and with `vault` as the vault's check.
+fn catalog_with(dir: &Path, registry: &str, force_fetch: bool, keys: &crate::signed::Keys, vault: &dyn Fn(&str) -> Result<(), String>) -> Result<String, String> {
     let cache = catalog_cache_path(dir);
     let url = format!("{}/vendors/index.json", registry);
     let agent = http_agent();
-    match http_get(&agent, &url) {
-        Ok(bytes) => {
+    let fetched = http_get(&agent, &url).and_then(|bytes| {
+        let ed = http_get(&agent, &format!("{}.sig", url)).map_err(|e| format!("{}: the vendor catalog's signature could not be read ({})", url, e))?;
+        let ml = http_get(&agent, &format!("{}.mldsa.sig", url)).map_err(|e| format!("{}: the vendor catalog's ML-DSA-65 signature could not be read ({})", url, e))?;
+        Ok((bytes, ed, ml))
+    });
+    match fetched {
+        Ok((bytes, ed, ml)) => {
+            if let Err(which) = keys.check(&bytes, Some(&ed), Some(&ml)) {
+                let (scheme, ending) = which.said();
+                return Err(format!("{}: the vendor catalog is not signed with Quillo's key ({}, {}{}): it was changed after it was signed, or is not Quillo's", url, scheme, url, ending));
+            }
             let text = String::from_utf8(bytes).map_err(|_| format!("{}: invalid UTF-8", url))?;
-            quillo_vault::verify_catalog(&text).map_err(|e| e.to_string())?;
+            vault(&text)?;
             let _ = write_atomic(&cache, text.as_bytes());
+            let _ = write_atomic(&catalog_sig_path(dir, ".sig"), &ed);
+            let _ = write_atomic(&catalog_sig_path(dir, ".mldsa.sig"), &ml);
             Ok(text)
         }
-        Err(fetch_err) => {
-            if !force_fetch {
-                if let Ok(bytes) = crate::error::read_file(&cache) {
-                    if let Ok(text) = String::from_utf8(bytes) {
-                        if quillo_vault::verify_catalog(&text).is_ok() {
-                            return Ok(text);
-                        }
-                    }
-                }
-            }
-            Err(fetch_err)
-        }
+        Err(fetch_err) => match force_fetch {
+            true => Err(fetch_err),
+            false => cached_catalog(dir, keys, vault).ok_or(fetch_err),
+        },
     }
+}
+
+/// The cached vendor catalog, where it still carries both signatures and the vault takes it.
+/// One kept by a Quillo before the two signatures has none beside it, and is not taken.
+fn cached_catalog(dir: &Path, keys: &crate::signed::Keys, vault: &dyn Fn(&str) -> Result<(), String>) -> Option<String> {
+    let bytes = crate::error::read_file(&catalog_cache_path(dir)).ok()?;
+    let ed = crate::error::read_file(&catalog_sig_path(dir, ".sig")).ok()?;
+    let ml = crate::error::read_file(&catalog_sig_path(dir, ".mldsa.sig")).ok()?;
+    keys.check(&bytes, Some(&ed), Some(&ml)).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    vault(&text).ok()?;
+    Some(text)
 }
 
 fn spawn_refresh_thread() {
@@ -501,9 +541,11 @@ fn refresh_active_leases() {
         // Check vendor catalog revocation and renew lease ahead of expiry.
         let cat_json = match fetch_or_cached_catalog(&pkg.program_dir, &pkg.registry, true) {
             Ok(c) => c,
-            Err(_) => match std::fs::read_to_string(catalog_cache_path(&pkg.program_dir)) {
-                Ok(c) => c,
-                Err(_) => continue,
+            // The kept one only with its two signatures (FEEDBACK121.md, Q-1950; branch
+            // feedback121).
+            Err(_) => match cached_catalog(&pkg.program_dir, &crate::signed::Keys::quillos(), &vault_takes) {
+                Some(c) => c,
+                None => continue,
             },
         };
         let Ok(catalog) = quillo_vault::verify_catalog(&cat_json) else {
@@ -1432,4 +1474,178 @@ pub fn pack_main(args: &[String]) -> i32 {
 #[allow(dead_code)]
 fn _default_grace() -> u64 {
     DEFAULT_GRACE_SECS
+}
+
+#[cfg(test)]
+mod feedback121_tests {
+    // FEEDBACK121.md, Q-1950 (branch feedback121): the vendor catalog needs Quillo's two
+    // signatures over its bytes before the vault is asked, fetched or kept.
+    use super::*;
+    use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_65_SIGNING};
+    use ring::signature::KeyPair as _;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    /// A registry on a port of its own, `files` by path; anything else is a 404.
+    fn registry(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, body) = files.iter().find(|(p, _)| *p == path).map(|(_, b)| ("200 OK", b.clone())).unwrap_or(("404 Not Found", b"no".to_vec()));
+                let _ = write!(s, "HTTP/1.1 {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", status, body.len());
+                let _ = s.write_all(&body);
+            }
+        });
+        format!("http://{}", addr)
+    }
+
+    /// A registry nothing listens at: a port bound and let go.
+    fn gone() -> String {
+        format!("http://{}", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap())
+    }
+
+    struct Signer {
+        ed: ring::signature::Ed25519KeyPair,
+        ml: PqdsaKeyPair,
+    }
+
+    impl Signer {
+        fn new() -> Signer {
+            let ed = ring::signature::Ed25519KeyPair::from_pkcs8(ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap().as_ref()).unwrap();
+            Signer { ed, ml: PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap() }
+        }
+        fn keys(&self) -> crate::signed::Keys {
+            crate::signed::Keys { ed25519: vec![self.ed.public_key().as_ref().to_vec()], mldsa65: vec![self.ml.public_key().as_ref().to_vec()] }
+        }
+        fn ed_sig(&self, bytes: &[u8]) -> Vec<u8> {
+            format!("{}\n", crate::crypto::b64url(self.ed.sign(bytes).as_ref())).into_bytes()
+        }
+        fn ml_sig(&self, bytes: &[u8]) -> Vec<u8> {
+            let mut sig = vec![0u8; 3309];
+            let n = self.ml.sign(bytes, &mut sig).unwrap();
+            format!("{}\n", crate::crypto::b64url(&sig[..n])).into_bytes()
+        }
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("quillo-feedback121-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    const CATALOG: &[u8] = br#"{"format":1,"issued":1796000000,"vendors":[],"signature":"x"}"#;
+
+    fn serve(catalog: &[u8], ed: Option<Vec<u8>>, ml: Option<Vec<u8>>) -> String {
+        let mut files = vec![("/vendors/index.json", catalog.to_vec())];
+        files.extend(ed.map(|s| ("/vendors/index.json.sig", s)));
+        files.extend(ml.map(|s| ("/vendors/index.json.mldsa.sig", s)));
+        registry(files)
+    }
+
+    fn kept(dir: &Path) -> (bool, bool, bool) {
+        (catalog_cache_path(dir).exists(), catalog_sig_path(dir, ".sig").exists(), catalog_sig_path(dir, ".mldsa.sig").exists())
+    }
+
+    #[test]
+    fn a_vendor_catalog_with_both_signatures_is_taken_and_kept_with_them() {
+        let signer = Signer::new();
+        let keys = signer.keys();
+        let yes = |_: &str| -> Result<(), String> { Ok(()) };
+        let dir = folder("good");
+        let reg = serve(CATALOG, Some(signer.ed_sig(CATALOG)), Some(signer.ml_sig(CATALOG)));
+        assert_eq!(catalog_with(&dir, &reg, true, &keys, &yes).unwrap().as_bytes(), CATALOG);
+        assert_eq!(kept(&dir), (true, true, true));
+        assert_eq!(catalog_sig_path(&dir, ".mldsa.sig"), dir.join(".quillo").join("vendors-index.json.mldsa.sig"));
+        // The registry not reached: the kept one, with its signatures; not when a fetch is asked for.
+        assert_eq!(catalog_with(&dir, &gone(), false, &keys, &yes).unwrap().as_bytes(), CATALOG);
+        assert!(catalog_with(&dir, &gone(), true, &keys, &yes).is_err());
+        // Kept, and then the vault refuses it (a vendor catalog of another root): not taken.
+        let no = |_: &str| -> Result<(), String> { Err("the vault says no".into()) };
+        assert!(catalog_with(&dir, &gone(), false, &keys, &no).is_err());
+        assert_eq!(cached_catalog(&dir, &keys, &no), None);
+        // Other keys than it was signed with: the kept one is not theirs.
+        assert_eq!(cached_catalog(&dir, &Signer::new().keys(), &yes), None);
+        // The kept catalog changed by one byte, or one signature gone: not taken.
+        let cache = catalog_cache_path(&dir);
+        let mut changed = CATALOG.to_vec();
+        changed[10] ^= 1;
+        std::fs::write(&cache, &changed).unwrap();
+        assert_eq!(cached_catalog(&dir, &keys, &yes), None);
+        std::fs::write(&cache, CATALOG).unwrap();
+        assert_eq!(cached_catalog(&dir, &keys, &yes).as_deref().map(str::as_bytes), Some(CATALOG));
+        for ending in [".sig", ".mldsa.sig"] {
+            let at = catalog_sig_path(&dir, ending);
+            let was = std::fs::read(&at).unwrap();
+            std::fs::remove_file(&at).unwrap();
+            assert_eq!(cached_catalog(&dir, &keys, &yes), None, "{}", ending);
+            std::fs::write(&at, was).unwrap();
+        }
+        std::fs::remove_file(&cache).unwrap();
+        assert_eq!(cached_catalog(&dir, &keys, &yes), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_vendor_catalog_missing_a_signature_or_changed_is_refused_and_not_kept() {
+        let signer = Signer::new();
+        let keys = signer.keys();
+        let yes = |_: &str| -> Result<(), String> { Ok(()) };
+        let (ed, ml) = (signer.ed_sig(CATALOG), signer.ml_sig(CATALOG));
+        let other = Signer::new();
+        let try_it = |name: &str, reg: String| -> String {
+            let dir = folder(name);
+            let said = catalog_with(&dir, &reg, false, &keys, &yes).unwrap_err();
+            assert_eq!(kept(&dir), (false, false, false), "{}", name);
+            let _ = std::fs::remove_dir_all(&dir);
+            said
+        };
+        // One signature not there: said as the one it is.
+        assert!(try_it("no-ed", serve(CATALOG, None, Some(ml.clone()))).contains("signature could not be read"));
+        assert!(try_it("no-ml", serve(CATALOG, Some(ed.clone()), None)).contains("ML-DSA-65 signature could not be read"));
+        assert!(try_it("none", serve(CATALOG, None, None)).contains("could not be read"));
+        // Signed by another key, one scheme at a time; a signature that is not one; one of another catalog.
+        assert!(try_it("other-ed", serve(CATALOG, Some(other.ed_sig(CATALOG)), Some(ml.clone()))).contains("(Ed25519, "));
+        assert!(try_it("other-ml", serve(CATALOG, Some(ed.clone()), Some(other.ml_sig(CATALOG)))).contains("(ML-DSA-65, "));
+        assert!(try_it("junk-ml", serve(CATALOG, Some(ed.clone()), Some(b"not a signature!".to_vec()))).contains(".mldsa.sig"));
+        assert!(try_it("empty-ed", serve(CATALOG, Some(Vec::new()), Some(ml.clone()))).contains("(Ed25519, "));
+        assert!(try_it("of-another", serve(CATALOG, Some(ed.clone()), Some(signer.ml_sig(b"another catalog")))).contains("(ML-DSA-65, "));
+        // Changed by one byte after it was signed.
+        let mut changed = CATALOG.to_vec();
+        changed[10] ^= 1;
+        assert!(try_it("changed", serve(&changed, Some(ed.clone()), Some(ml.clone()))).contains("changed after it was signed"));
+        // Signed twice and not text; signed twice and the vault refuses it; no catalog at all.
+        let raw = [0xff, 0xfe, 0x00];
+        assert!(try_it("not-text", serve(&raw, Some(signer.ed_sig(&raw)), Some(signer.ml_sig(&raw)))).contains("invalid UTF-8"));
+        let dir = folder("vault-no");
+        let no = |_: &str| -> Result<(), String> { Err("the vault says no".into()) };
+        assert_eq!(catalog_with(&dir, &serve(CATALOG, Some(ed.clone()), Some(ml.clone())), false, &keys, &no).unwrap_err(), "the vault says no");
+        assert_eq!(kept(&dir), (false, false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(try_it("nothing", registry(Vec::new())).contains("answered 404"));
+        // An empty catalog, signed: taken as the bytes it is.
+        let dir = folder("empty");
+        assert_eq!(catalog_with(&dir, &serve(b"", Some(signer.ed_sig(b"")), Some(signer.ml_sig(b""))), false, &keys, &yes).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Quillo's own keys are the ones asked: a catalog signed by any other pair is refused
+    // before the vault sees it, and a public build's vault takes none.
+    #[test]
+    fn quillos_keys_are_the_ones_a_vendor_catalog_is_checked_by() {
+        let signer = Signer::new();
+        let dir = folder("quillos");
+        let said = fetch_or_cached_catalog(&dir, &serve(CATALOG, Some(signer.ed_sig(CATALOG)), Some(signer.ml_sig(CATALOG))), false).unwrap_err();
+        assert!(said.contains("not signed with Quillo's key (Ed25519, "), "{}", said);
+        assert_eq!(kept(&dir), (false, false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+        if !quillo_vault::is_official() {
+            assert!(vault_takes(std::str::from_utf8(CATALOG).unwrap()).is_err());
+        }
+    }
 }

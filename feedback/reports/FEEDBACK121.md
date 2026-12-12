@@ -17,11 +17,13 @@ checks the server's name; its certificates' keys are written with mode 0600. Qui
 outbound TLS, which carries a lease from the vendor, has offered the hybrid key exchange
 since 0.8.30 (FEEDBACK117, Q-1871).
 
-**State (2026-12-12):** report only. Nothing was changed in `quillo-vault`, in Limer, on
-the VPS or in Quillo's source. The live vendor catalog
+**State (2026-12-12):** the three questions were answered by the user the same day ("proceed
+with your recommendations") and their three items are done: Q-1950's two signatures (branch
+`feedback121`, the site's files live), Q-1960's OpenSSL under Limer (live), Q-1962's HSTS
+(live). The other findings are open. At the time of the audit nothing had been changed in
+`quillo-vault`, in Limer, on the VPS or in Quillo's source. The live vendor catalog
 (`https://quillolang.org/vendors/index.json`) lists no vendor today, so every vault finding
-is before the first paid package, not a live exposure. Three questions are open for the
-user: under Q-1950, Q-1960 and Q-1962.
+is before the first paid package, not a live exposure.
 
 Gate: `main` (`3e1d1a6`) is pushed and CI on it is green. It is two commits ahead of the
 0.8.30 release (FEEDBACK120's report; FEEDBACK112's Q-1771 start-up fix); the user said to
@@ -93,7 +95,21 @@ same key as the plugin catalog's was not compared.
 
 **Question 1:** should the vendor catalog be signed by the same two offline keys as the
 plugin catalog and the releases (the user's decision 2 of 2026-12-11, extended), or keep a
-key of its own?
+key of its own? **Decided 2026-12-12: the same two.**
+
+**Fixed (branch `feedback121`):** `src/packages.rs` fetches `/vendors/index.json.sig` and
+`/vendors/index.json.mldsa.sig` with the catalog and checks both with `crate::signed`'s
+built-in keys before the vault is asked; the two are kept beside the cached catalog and
+asked of it again when it is read, so a catalog kept by an earlier Quillo is fetched once
+more. On the site: `tools/sign-vendors.mjs` signs the file as it is, two routes serve the
+signatures, live since 2026-12-12 (release `20261212-050000`). Tests in
+`packages::feedback121_tests` with keys made in the test: both good; each one missing,
+by another key, junk, empty, or of another catalog; a byte changed; not text; the vault
+refusing; an empty catalog; the kept copy with a signature gone or a byte changed. Not
+done: the vault's own signature inside the file is still Ed25519 alone, and a vendor's
+lease is still signed once; both need the private crate. The lines in
+`refresh_active_leases` run only in an official build with a package loaded, which no
+test here has.
 
 ### Q-1951: the catalog's `issued` is never read, so an older signed catalog is taken (MEDIUM)
 
@@ -353,7 +369,16 @@ updates no longer come from Ubuntu. The other way is to wait for an OS release w
 OpenSSL is 3.5 or newer; which Ubuntu release that is was not checked.
 
 **Question 2:** build Limer against its own newer OpenSSL now, or wait for an OS upgrade
-of the VPS? Limer also fronts RC Tuners there.
+of the VPS? Limer also fronts RC Tuners there. **Decided 2026-12-12: now.**
+
+**Done on the VPS (2026-12-12):** OpenSSL 3.5.10 (the release's SHA-256 checked), static,
+in `/usr/local/openssl-3.5.10`; the live Limer commit `8854694` built against it in
+`/usr/local/src/limer-8854694-ossl35` (unit 1991, integration 98, features 266, security
+101, accesslog 32, admin 27 pass; reload 21 of 21 twice and 20 of 21 once, the check that
+also fails on the live build there, 2 runs of 2); switched with `limer upgrade`, the
+master kept. Measured after: quillolang.org and rctuners.com settle on `X25519MLKEM768`
+when it is offered and on X25519 when it is not; every site answers. Rollback:
+`/usr/local/bin/limer.8854694`. Limer's OpenSSL updates are now ours to follow.
 
 ### Q-1961: Limer has no setting for the least TLS version, the groups or the ciphers (LOW)
 
@@ -399,7 +424,12 @@ than `max-age`. One line in a production file that also serves RC Tuners, so it 
 user's word.
 
 **Question 3:** may I add the HSTS line for quillolang.org to the live Limerfile (one
-year, no subdomains), validate and reload?
+year, no subdomains), validate and reload? **Decided 2026-12-12: yes.**
+
+**Done on the VPS (2026-12-12):** `header Strict-Transport-Security "max-age=31536000"`
+in the `quillolang.org` block, validated and reloaded; the answer carries it, and RC
+Tuners' sites answer as before. The file before it is
+`/etc/limer/Limerfile.bak-20261212-hsts`.
 
 ### Q-1963: Limer's ACME account key is created before its mode is set (LOW)
 
@@ -420,7 +450,7 @@ the code.
 **Recommendation:** create it with `open(..., 0600)` as the other keys are. No trade-off
 found.
 
-## Three decisions
+## Three decisions (all decided 2026-12-12 as recommended)
 
 1. **Q-1950:** the vendor catalog under the same two offline keys as the plugin catalog
    and the releases, or a key of its own? Recommended: the same two.
