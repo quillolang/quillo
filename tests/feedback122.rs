@@ -194,10 +194,10 @@ mod q1972 {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
-    struct Dir(PathBuf);
+    pub(super) struct Dir(pub(super) PathBuf);
 
     impl Dir {
-        fn new(name: &str, files: &[(&str, &str)]) -> Dir {
+        pub(super) fn new(name: &str, files: &[(&str, &str)]) -> Dir {
             let root = std::env::temp_dir().join(format!("quillo-feedback122-{}-{}", name, std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).unwrap();
@@ -208,14 +208,14 @@ mod q1972 {
             d
         }
 
-        fn write(&self, file: &str, text: &str) {
+        pub(super) fn write(&self, file: &str, text: &str) {
             let at = self.0.join(file);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::fs::write(at, text).unwrap();
         }
 
         /// `quillo <args>` in the folder, under a deadline: (success, stdout + stderr).
-        fn quillo(&self, args: &[&str]) -> (bool, String) {
+        pub(super) fn quillo(&self, args: &[&str]) -> (bool, String) {
             let bin = std::env::var_os("QUILLO_TEST_BIN").map(PathBuf::from).unwrap_or_else(|| env!("CARGO_BIN_EXE_quillo").into());
             let child = Command::new(bin).args(args).current_dir(&self.0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -380,5 +380,61 @@ mod q1972 {
         let d = program("none", "// nothing taken", "helper() + other()");
         let out = d.check();
         assert_eq!(out.matches("comes from ui/page.qwe, which this file does not take").count(), 2, "{}", out);
+    }
+}
+
+/// Q-1971: `quillo check` warns on `??` after an element, which never runs; nothing changes at
+/// run time (the user's decision of 2026-12-13) (src/check.rs, `Expr::Coalesce`).
+mod q1971 {
+    use super::q1972::Dir;
+
+    const WARNING: &str = "never runs, whatever its view gives: check before the element, or have the view's caller decide";
+
+    fn check(name: &str, src: &str) -> (bool, String) {
+        Dir::new(name, &[("main.qwe", src)]).quillo(&["check", "main.qwe"])
+    }
+
+    /// The report's route: one warning at its line, naming the element, and the check passes.
+    #[test]
+    fn a_fallback_after_an_element_is_warned_of() {
+        let src = "type Account = { id: int, name: str }\nfn find_account(id: int) -> Account? {\n    return id == 1 ? { id: 1, name: \"Checking\" } : null\n}\n\nview AccountPage(id: int) {\n    let a = find_account(id) ?? return null\n    return <h1>{a.name}</h1>\n}\n\nroute GET /a/:id(int) = <AccountPage id={id}/> ?? reply 404 \"no such account\"\n";
+        let (ok, out) = check("report", src);
+        assert!(ok, "{}", out);
+        assert_eq!(out.matches("warning:").count(), 1, "{}", out);
+        assert!(out.contains(&format!("main.qwe:11: warning: an element is never null, so the `??` after `<AccountPage>` {}\n", WARNING)), "{}", out);
+    }
+
+    /// Wherever it is written: a plain tag, in a function, in a component, over several lines
+    /// (said at the element's first line), with text beyond ASCII, and once for a chain.
+    #[test]
+    fn it_is_said_once_wherever_the_element_is() {
+        for (name, src, line, tag, count) in [
+            ("plain", "fn f() {\n    let x = <p>hi</p> ?? \"none\"\n    return x\n}\nprint(f())\n", 2, "p", 1),
+            ("lines", "fn f() {\n    return <section>\n        <p>caf\u{e9} \u{2615}</p>\n    </section> ?? \"none\"\n}\nprint(f())\n", 2, "section", 1),
+            ("chain", "fn f() {\n    return <p>a</p> ?? <p>b</p> ?? \"none\"\n}\nprint(f())\n", 2, "p", 1),
+            ("component", "component Card(n: int) {\n    return <div>{<b>{n}</b> ?? \"none\"}</div>\n}\nroute GET / = <Card n={1}/>\n", 2, "b", 1),
+            ("two", "fn f() {\n    let a = <i>a</i> ?? \"x\"\n    let b = <u>b</u> ?? \"y\"\n    return [a, b]\n}\nprint(f())\n", 3, "u", 2),
+        ] {
+            let (ok, out) = check(name, src);
+            assert!(ok, "{}: {}", name, out);
+            assert_eq!(out.matches(WARNING).count(), count, "{}: {}", name, out);
+            assert!(out.contains(&format!("main.qwe:{}: warning: an element is never null, so the `??` after `<{}>` {}", line, tag, WARNING)), "{}: {}", name, out);
+        }
+    }
+
+    /// What may be null on the left is not warned of: a call that gives an element or null, a
+    /// choice between an element and null, a name; nor an element on the right.
+    #[test]
+    fn a_fallback_after_what_may_be_null_is_not_warned_of() {
+        for (name, src) in [
+            ("call", "fn page(id: int) {\n    return id == 1 ? <h1>one</h1> : null\n}\nroute GET /a/:id(int) = page(id) ?? reply 404 \"no such account\"\n"),
+            ("choice", "fn f(on: bool) {\n    return (on ? <p>a</p> : null) ?? <p>b</p>\n}\nprint(f(true))\n"),
+            ("name", "fn f(on: bool) {\n    let x = on ? <p>a</p> : null\n    return x ?? \"none\"\n}\nprint(f(true))\n"),
+            ("right", "fn f(x: str?) {\n    return x ?? <p>none</p>\n}\nprint(f(null))\n"),
+            ("text", "fn f(x: str?) {\n    return <p>{x ?? \"none\"}</p>\n}\nprint(f(null))\n"),
+        ] {
+            let (ok, out) = check(name, src);
+            assert!(ok && !out.contains("never null") && !out.contains("warning"), "{}: {}", name, out);
+        }
     }
 }

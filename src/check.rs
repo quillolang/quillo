@@ -12725,6 +12725,18 @@ impl Checker {
                 }
             }
             Expr::Coalesce(a, b) => {
+                // `<AccountPage id={id}/> ?? reply 404 "no such account"`: an element is a value
+                // whatever its view gives, so the right side never ran, and a view that gave
+                // `null` answered 200 with an empty page (FEEDBACK122.md, Q-1971; branch
+                // feedback122). Said only; nothing changes at run time (the user's decision).
+                if let Expr::Html(el, _) = &**a {
+                    let at = std::mem::replace(&mut self.line, el.line);
+                    self.warn(format!(
+                        "an element is never null, so the `??` after `<{}>` never runs, whatever its view gives: check before the element, or have the view's caller decide",
+                        el.tag
+                    ));
+                    self.line = at;
+                }
                 self.fallback_left += 1;
                 let x = self.expr(a);
                 self.fallback_left -= 1;
