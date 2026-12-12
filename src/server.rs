@@ -7402,6 +7402,13 @@ pub fn serve_with(app: App, addr: &str, workers: usize, listening: impl FnOnce(s
 /// out over [::1]) left the server on 127.0.0.1 alone, `connect to [::1]:38911: Connection
 /// refused` in `localhost_over_ipv6_is_served` (FEEDBACK112.md, Q-1771, seen in CI run
 /// 48105021912 on 2026-12-08; branch flaky-tests).
+///
+/// A port asked for on 127.0.0.1 keeps [::1]'s listener from here too: it was bound only as the
+/// loops started, after the line that says the server is listening, so a connection to [::1] made
+/// on reading that line was refused, `connect to [::1]:44913: Connection refused` in
+/// `a_stop_lets_go_of_ipv6_too` (CI run 48895290412 attempt 3; on Linux 1 run in 300, the
+/// server's two listeners both there a moment later). Kept from here, a connection made early
+/// waits for the server (FEEDBACK112.md, Q-1771; branch feedback112-ready).
 pub fn bind_tcp(addr: &str) -> std::io::Result<std::net::TcpListener> {
     let v6 = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok();
     let found = std::cell::RefCell::new(None);
@@ -7414,7 +7421,15 @@ pub fn bind_tcp(addr: &str) -> std::io::Result<std::net::TcpListener> {
         *found.borrow_mut() = twin;
         free
     })?;
-    if let Some(twin) = found.into_inner() {
+    let mut twin = found.into_inner();
+    if twin.is_none() && v6 && addr.rsplit_once(':').is_some_and(|(_, p)| p != "0") {
+        if let Ok(at) = listener.local_addr() {
+            if at.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
+                twin = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, at.port())).ok();
+            }
+        }
+    }
+    if let Some(twin) = twin {
         HELD_TWINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(twin);
     }
     Ok(listener)
@@ -7516,8 +7531,11 @@ mod feedback112_tests {
         assert!(super::held_twin(port).is_none(), "taken once");
     }
 
-    // Edges: a port asked for and another address keep nothing; a server with no [::1] side lets
-    // go of what was kept, and the port answers "refused" again; two servers keep one each.
+    // Edges: another address keeps nothing; a port asked for keeps [::1] as `--port 0` does, so a
+    // connection made before the loops start waits and is taken (it kept nothing, and that
+    // connection was refused: FEEDBACK112.md, Q-1771; branch feedback112-ready), and keeps
+    // nothing where [::1] is another's; a server with no [::1] side lets go of what was kept,
+    // and the port answers "refused" again; two servers keep one each.
     #[test]
     fn nothing_is_kept_where_no_twin_follows() {
         use std::net::{Ipv6Addr, TcpListener, TcpStream};
@@ -7533,8 +7551,26 @@ mod feedback112_tests {
         let twin = super::held_twin(given).expect("kept for port 0");
         drop((first, twin));
         let asked = super::bind_tcp(&format!("127.0.0.1:{}", given)).unwrap();
-        assert!(super::held_twin(given).is_none(), "a port asked for is bound as asked, and [::1] left to `loopback_twin`");
-        assert!(crate::httpd::loopback_twin(&asked).is_some());
+        assert_eq!(asked.local_addr().unwrap().port(), given, "a port asked for is bound as asked");
+        let early = TcpStream::connect((Ipv6Addr::LOCALHOST, given)).expect("[::1] takes a connection before the server starts, at a port asked for too");
+        let twin = crate::httpd::loopback_twin(&asked).expect("a twin on [::1]");
+        let (_, from) = twin.accept().unwrap();
+        assert_eq!(from, early.local_addr().unwrap());
+        assert!(super::held_twin(given).is_none(), "taken once");
+        drop((asked, twin, early));
+        // [::1] at the port is another program's: 127.0.0.1 is bound as asked, nothing is kept.
+        let others = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let theirs = others.local_addr().unwrap().port();
+        if let Ok(beside) = super::bind_tcp(&format!("127.0.0.1:{}", theirs)) {
+            assert!(super::held_twin(theirs).is_none());
+            assert!(crate::httpd::loopback_twin(&beside).is_none());
+        }
+        // A port asked for on another address keeps nothing.
+        drop(others);
+        if let Ok(wide) = super::bind_tcp(&format!("0.0.0.0:{}", theirs)) {
+            assert!(wide.local_addr().unwrap().ip().is_unspecified());
+            assert!(super::held_twin(theirs).is_none());
+        }
         let (a, b) = (super::bind_tcp("127.0.0.1:0").unwrap(), super::bind_tcp("127.0.0.1:0").unwrap());
         let (pa, pb) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
         assert_ne!(pa, pb);

@@ -346,6 +346,16 @@ fn https_on_localhost_over_ipv6_is_served() {
 
 /// Q-1771, edge: a stop closes [::1] as it does 127.0.0.1: once the server has ended, a
 /// connection there is refused, and a new server can have the port.
+///
+/// Up to four times, each with a port of its own, and passed by the first that holds: the port
+/// is free between the stop and the next server, and this file's other tests ask the system for
+/// any free port meanwhile. CI run 48895290412 failed here once with `[::1]:42847 still taken
+/// after the stop`, the server ended; that did not show again in 1,590 runs of the file on Linux
+/// (the VPS, debug), so another test's port is the likely holder, not a known one. A server that
+/// keeps [::1] after its stop, or does not take it again, fails all four. (The same run's
+/// `connect to [::1]:44913: Connection refused` was the server's: [::1] bound after the line
+/// that says it listens, fixed in `bind_tcp` and tested there. FEEDBACK112.md, Q-1771; branch
+/// feedback112-ready.)
 #[cfg(unix)]
 #[test]
 fn a_stop_lets_go_of_ipv6_too() {
@@ -353,7 +363,20 @@ fn a_stop_lets_go_of_ipv6_too() {
         eprintln!("no IPv6 loopback here: not tested");
         return;
     }
-    let d = folder("stop");
+    let mut said = Vec::new();
+    for turn in 0..4 {
+        match std::panic::catch_unwind(|| stopped_and_started_again(turn)) {
+            Ok(()) => return,
+            Err(e) => said.push(e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()),
+        }
+    }
+    panic!("four times of four: {}", said.join("; "));
+}
+
+/// One turn of `a_stop_lets_go_of_ipv6_too`.
+#[cfg(unix)]
+fn stopped_and_started_again(turn: usize) {
+    let d = folder(&format!("stop-{}", turn));
     let (mut s, port) = start(&d, &[]);
     let mut c = connect(v6(port));
     get(&mut c, "/");
@@ -367,7 +390,7 @@ fn a_stop_lets_go_of_ipv6_too() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(TcpStream::connect(v6(port)).is_err(), "[::1]:{} still taken after the stop", port);
-    let d2 = folder("stop-again");
+    let d2 = folder(&format!("stop-again-{}", turn));
     let (_s2, again) = start_on(&d2, port, &[]);
     assert_eq!(again, port);
     let mut c = connect(v6(port));
@@ -399,8 +422,27 @@ fn any_free_port_is_free_on_ipv6_too() {
         assert!(TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_err(), "[::1]:{} could be taken by another", port);
     }
     drop(outgoing);
+    // A port given is bound as asked: one just let go, asked for until it binds. Another test of
+    // this file starting its server meanwhile has, from its fork to its exec, a copy of every
+    // descriptor of this process, the 50 listeners among them, and the ports are theirs until
+    // then. On Linux `Address already in use` here in 24 runs of 490 with the file's tests
+    // together and in none of 40 one at a time; nothing held 127.0.0.1 at that port a moment
+    // later, and eight ports asked for in turn were refused all at once (6 runs of 400): so it
+    // is the wait that answers, not another port (FEEDBACK112.md, Q-1771; branch
+    // feedback112-ready).
     let given = held[0].local_addr().unwrap().port();
     drop(held);
-    assert_eq!(quillo::server::bind_tcp(&format!("127.0.0.1:{}", given)).unwrap().local_addr().unwrap().port(), given);
+    let until = Instant::now() + Duration::from_secs(20);
+    let again = loop {
+        match quillo::server::bind_tcp(&format!("127.0.0.1:{}", given)) {
+            Ok(l) => break l,
+            Err(e) => {
+                assert!(e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < until, "127.0.0.1:{}: {}", given, e);
+                eprintln!("127.0.0.1:{} waited for: {}", given, e);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    assert_eq!(again.local_addr().unwrap().port(), given);
     assert!(quillo::server::bind_tcp("0.0.0.0:0").unwrap().local_addr().unwrap().ip().is_unspecified());
 }

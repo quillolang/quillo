@@ -46,6 +46,17 @@ mio, under the server, watches a Windows socket again only once a read on it ret
 
 **Fixed:** a server on 127.0.0.1 takes [::1] at the same port too, over HTTP (`httpd::loopback_twin`, `twin_connections`) and HTTPS (`server::https_listener_with_self`), as the WebTransport listener already did. Its connections go to the same loops, held to the same limits; a stop closes it with the rest. A proxy that `--trust-proxy 127.0.0.1` names is trusted over [::1] too (`httpd::trusted`; found in review: nginx, given `localhost`, tries both addresses, and half its visitors would have been taken for [::1], their `X-Forwarded-For` unread); a named [::1] is still itself, and no other address moves. With `--port 0` on 127.0.0.1 the port taken is one [::1] has room at too (`server::bind_tcp`; found by CI on Linux, where the system's choice was held over [::1] by an outgoing connection to `localhost`, and the server was on 127.0.0.1 alone). On any other `--host` nothing is added; where [::1] at that port is another program's, or there is no IPv6, the server serves on 127.0.0.1 alone, as before.
 
+**Found later (2026-12-12, branch `feedback112-ready`):** with a port asked for (`--port 8080`), [::1] was bound only as the loops started, after the line that says the server is listening, so a connection to [::1] made on reading that line was refused; `--port 0` had kept [::1] from the moment the port was chosen. Seen in CI (run 48895290412, `a_stop_lets_go_of_ipv6_too`: `connect to [::1]:44913: Connection refused`) and once in 300 runs of `tests/feedback112.rs` on Linux, where both of the server's listeners were there a moment later. **Fixed:** `server::bind_tcp` keeps [::1]'s listener for a port asked for on 127.0.0.1 too, so a connection made early waits for the server.
+
+| | |
+|---|---|
+| Functionality | A script that connects to `localhost` on the "listening" line could be refused on [::1] for a moment after start |
+| User | Clients that try both addresses (curl, browsers) went on to 127.0.0.1; one that tries [::1] alone failed |
+| Requests | The first connections after a start, with a port asked for |
+| Security | No change |
+
+Two races of the tests themselves were found in the same runs and fixed in `tests/feedback112.rs`: a port let go is still held for a moment by another test's starting server (its copy of this process's descriptors, from fork to exec), and a port between a stop and the next start can be given to another test.
+
 ## Tests
 
 `tests/feedback112.rs`, self-contained so that it runs on Windows (`ci.yml`'s `doctor-windows`):
