@@ -1465,7 +1465,10 @@ fn a_quillo_is_judged_by_its_name_and_where_it_resolves_however_much_is_in_one()
 /// end. 20,000 writes, the longest compared with the longest where `.quillo` is empty, on the same
 /// machine: a fixed bound failed on CI's Linux runner in debug, whose writes are slow enough on
 /// their own (found by CI on 18de67d) (src/builtins.rs own_target, FEEDBACK85.md Q-1340, found by
-/// the review of 9da2632; branch feedback82-85)
+/// the review of 9da2632; branch feedback82-85). A ratio alone, three runs each way, the least
+/// of the full ones against the least of the empty ones: `empty * 5 + 100` ms was missed once by
+/// one write that the runner held up for 375 ms (19 ms empty), where the guard's read came back
+/// in every run (found by CI on 29276bf; branch feedback121)
 #[cfg(unix)]
 #[test]
 fn a_write_does_not_wait_on_what_a_quillo_holds() {
@@ -1483,12 +1486,16 @@ fn a_write_does_not_wait_on_what_a_quillo_holds() {
         assert_eq!(code, Some(0), "{}", out);
         out.trim().parse().unwrap()
     };
-    let empty = worst();
+    let thrice = || -> [u64; 3] { [worst(), worst(), worst()] };
+    let empty = thrice();
     for i in 0..100_000 {
         std::fs::write(app.join(format!(".quillo/sites/s{}.json", i)), "{}").unwrap();
     }
-    let full = worst();
-    assert!(full <= empty * 5 + 100, "the longest write {} ms with a full .quillo, {} ms with an empty one", full, empty);
+    let full = thrice();
+    // The least of each: a held-up write is in one run, the guard's read was in all. A clock of
+    // whole milliseconds, so an empty run's longest write counts as two at least.
+    let (least, base) = (*full.iter().min().unwrap(), (*empty.iter().min().unwrap()).max(2));
+    assert!(least <= base * 10, "the longest write {:?} ms with a full .quillo, {:?} ms with an empty one", full, empty);
 }
 
 /// A `.quillo` that is a link to what is not there yet (`qstore`, `../data/qstore`) leads there

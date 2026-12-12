@@ -1575,29 +1575,44 @@ fn let_go_of_many() {
     #[test]
     fn a_seconds_look_stays_short_and_frees_lambdas_beside_lists_over_the_next_ones() {
         // 20,000 lambdas each kept beside a list or a record of their scope's, held, then let go
-        // (S2d, review of S2c 3): each `look_again` (an event loop's second) takes well under a
-        // millisecond, the rest left for the next, and they free them all.
+        // (S2d, review of S2c 3): each `look_again` (an event loop's second) lets go of a part
+        // only, the rest left for the next, and they free them all. By shares, not by a clock:
+        // "under 5 ms" was missed by 0.19 ms on a busy runner (found by CI on 8bd53a6; branch
+        // feedback121). No look lets go of more than an eighth of them, and the longest look is
+        // under a quarter of all the looks' time, in one of three rounds at least, so that a
+        // machine pausing the test does not count.
         let mut it = app(FORMS);
         let rows = rows(1);
-        let mut held = Vec::new();
-        for i in 0..20_000 {
-            let f = if i % 2 == 0 { "mk_list" } else { "mk_record" };
-            held.push(call_named(&mut it, f, vec![Value::List(rows.clone())]).unwrap());
+        let mut shares = Vec::new();
+        for _ in 0..3 {
+            let mut held = Vec::new();
+            for i in 0..20_000 {
+                let f = if i % 2 == 0 { "mk_list" } else { "mk_record" };
+                held.push(call_named(&mut it, f, vec![Value::List(rows.clone())]).unwrap());
+            }
+            assert_eq!(call(&mut it, &held[0], vec![Value::Int(1)]).unwrap().repr(), "102");
+            assert_eq!(call(&mut it, &held[1], vec![Value::Int(1)]).unwrap().repr(), "2");
+            drop(held);
+            let all = Arc::strong_count(&rows) - 1;
+            assert!(all >= 20_000, "{} holds", all);
+            let (mut worst, mut total) = (Duration::ZERO, Duration::ZERO);
+            let mut ticks = 0;
+            while Arc::strong_count(&rows) > 1 && ticks < 2_000 {
+                let before = Arc::strong_count(&rows);
+                let t = Instant::now();
+                quillo::value::look_again();
+                let took = t.elapsed();
+                worst = worst.max(took);
+                total += took;
+                ticks += 1;
+                let freed = before - Arc::strong_count(&rows);
+                assert!(freed * 8 <= all, "Q-941: one look let go of {} of {}", freed, all);
+            }
+            assert_eq!(Arc::strong_count(&rows) - 1, 0, "Q-941: {} ticks left holds", ticks);
+            assert!(ticks >= 8, "{} looks took them all", ticks);
+            shares.push((worst, total));
         }
-        assert_eq!(call(&mut it, &held[0], vec![Value::Int(1)]).unwrap().repr(), "102");
-        assert_eq!(call(&mut it, &held[1], vec![Value::Int(1)]).unwrap().repr(), "2");
-        drop(held);
-        let mut worst = Duration::ZERO;
-        let mut ticks = 0;
-        while Arc::strong_count(&rows) > 1 && ticks < 2_000 {
-            let t = Instant::now();
-            quillo::value::look_again();
-            worst = worst.max(t.elapsed());
-            ticks += 1;
-        }
-        assert_eq!(Arc::strong_count(&rows) - 1, 0, "Q-941: {} ticks left holds", ticks);
-        assert!(ticks > 1, "one look took them all");
-        assert!(worst < Duration::from_millis(5), "Q-941: a second's look took {:?}", worst);
+        assert!(shares.iter().any(|(worst, total)| *worst * 4 <= *total), "Q-941: the longest look and all of them, each round: {:?}", shares);
     }
 
     #[test]
