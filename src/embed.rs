@@ -144,6 +144,13 @@ impl Program {
     /// One request: its answer comes on `reply`, on one of the program's threads.
     pub fn request(&self, req: HttpRequest, reply: Box<dyn Reply>) {
         let mut req = req;
+        // Asked for whole, whatever copy the page holds: a web view revalidates a file (`files`
+        // answers with an ETag and `no-cache`) with `If-None-Match`, the program answered 304,
+        // and an answer an Android app hands its web view cannot be a 3xx, so the app stopped on
+        // the second page linking a stylesheet. Nothing is on a network here for a 304 to save,
+        // so no shell is given one (FEEDBACK122.md, Q-1970; branch feedback122).
+        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("if-none-match") && !k.eq_ignore_ascii_case("if-modified-since"));
+        let reply: Box<dyn Reply> = Box::new(Carried { to: reply, refused: false, asked: format!("{} {}", req.method, req.url.split('?').next().unwrap_or("/")) });
         // A form's answer, kept for the page to show (see `post`).
         if let Some(id) = req.url.strip_prefix("/_quillo/posted/") {
             let kept = self.inner.posted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
@@ -560,6 +567,47 @@ fn relay(mut from: Pipe, reply: &mut dyn Reply, inner: &Inner, asked: &str) {
         }
     }
     reply.end();
+}
+
+/// A reply that is given no 3xx without a `Location`: the program's own `respond(304, ...)` or
+/// `respond(300, ...)` is nothing a web view can be handed (Android's refuses any 3xx, and one
+/// with a `Location` is followed by the shell's page), so it is answered as an error, the reason
+/// said in the log and, in development, on the page (FEEDBACK122.md, Q-1970; branch feedback122).
+struct Carried {
+    to: Box<dyn Reply>,
+    /// The error went in the answer's place: nothing more of the answer is taken.
+    refused: bool,
+    /// The request's method and path, for the log.
+    asked: String,
+}
+
+impl Reply for Carried {
+    fn head(&mut self, status: u16, headers: &[(String, String)]) {
+        let moves = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("location") && !v.trim().is_empty());
+        if !(300..400).contains(&status) || moves {
+            self.to.head(status, headers);
+            return;
+        }
+        self.refused = true;
+        let why = format!("{} answered {} with no Location, which an app's page cannot be given: answer whole, or redirect with a Location", self.asked, status);
+        eprintln!("quillo: {}", why);
+        let shown = if crate::server::SHOW_ERRORS.load(SeqCst) { format!("{}\n", why) } else { "internal error\n".to_string() };
+        let resp = crate::server::plain_response(500, &shown);
+        self.to.head(resp.status, &resp.headers);
+        self.to.body(&resp.body);
+        // Ended here: an answer read from a socket stops at the first part not taken.
+        self.to.end();
+    }
+
+    fn body(&mut self, part: &[u8]) -> bool {
+        !self.refused && self.to.body(part)
+    }
+
+    fn end(&mut self) {
+        if !self.refused {
+            self.to.end();
+        }
+    }
 }
 
 /// A whole answer, for `request_whole` and jobs.
