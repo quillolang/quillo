@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.9.0-informational.svg" alt="Version 0.9.0">
+  <img src="https://img.shields.io/badge/version-0.9.1-informational.svg" alt="Version 0.9.1">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -209,7 +209,10 @@ day 0.8.30 was measured the machine was not idle, and every runtime, the older Q
 included, read about a fifth under its figure above. 0.9.0 changes nothing on a server's
 request path: its fixes are where a port is bound, in `quillo check`, and in the request of
 a program inside an app, which took 6.4 µs before and after (20,000 requests in process,
-old and new builds in turn).
+old and new builds in turn). 0.9.1 changes nothing on a server's request path either: its
+changes are in the browser's runtime (`ask` and `notify`) and in the development script.
+The whole browser runtime is 0.9% larger (359,261 B minified from 356,035; 117,949 B from
+116,780 gzipped).
 
 Waiting (on a database, another server, `sleep`) never blocks other requests, and code
 is written as if it simply waited.
@@ -331,23 +334,24 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.21% of lines** run under the tests (131,692 lines, 6,312 not run), **94.46% of
-regions** (313,357, 17,352 not run).
-**Browser runtime (`src/client/runtime.js`): 99.68% of lines** (8,050 lines, 26 not run).
-Both were measured together on 2026-12-12 on 0.9.0's code (8179144) on macOS, from 6,305
-tests with Chrome, PostgreSQL and MariaDB included; one failed under the run's load (a
-call given up for the stack left, in the JIT's tests) and passed run alone. Rust is 0.04
-points over 0.8.30's 95.17%, and under the 97.90% floor
-below, as 0.8.23 to 0.8.30 already were: the files with the most lines not run are
-`src/packages.rs` (676), `src/binary.rs` (506), `src/h2srv.rs` (419), `src/check.rs` (376),
-`src/h3srv.rs` (327) and `src/udp.rs` (286). Of the 293 Rust lines changed since 0.8.30
-(FEEDBACK112's, FEEDBACK121's and FEEDBACK122's), seven read as not run: the vendor
-catalog's cached copy asked for its two signatures in the five-minute refresh of a paid
-package's lease (three lines of `src/packages.rs`, which run only in an official build
-with a paid package loaded; the same check is tested where the catalog is fetched), and
-four closing braces of branches that are never the other way (`[::1]` kept for a port on
-an address that is always 127.0.0.1 there, and three in tests). runtime.js is unchanged
-since 0.8.28; 26 of its lines were not run, as in 0.8.30's run. The Rust figures are the Lines and Regions columns of `cargo llvm-cov`'s total. A line counts as
+**Rust: 95.19% of lines** run under the tests (131,692 lines, 6,335 not run), **94.45% of
+regions** (313,357, 17,386 not run).
+**Browser runtime (`src/client/runtime.js`): 99.68% of lines** (8,116 lines, 26 not run).
+Both were measured together on 2026-12-13 on 0.9.1's code (c58d317) on macOS, from 6,330
+tests with Chrome, PostgreSQL and MariaDB included; six failed under the run's load (four
+timed checks of `quillo check` and two memory-limit tests of a streamed answer) and
+passed run alone. Rust is 0.02 points under 0.9.0's 95.21% with no Rust line of its own
+changed: 0.9.1's one Rust edit is the text of the development script, a constant, and the
+same 131,692 lines are counted. The 23 more lines read as not run are spread over fifteen
+files that 0.9.1 did not touch (`src/check.rs` 7, `src/value.rs` 5, `src/client.rs` and
+`src/interp.rs` 4 each); six tests failed under this run's load where one did under
+0.9.0's. It is under the 97.90%
+floor below, as 0.8.23 to 0.9.0 already were: the files with the most lines not run are
+`src/packages.rs` (676), `src/binary.rs` (506), `src/h2srv.rs` (419), `src/check.rs` (383),
+`src/h3srv.rs` (327) and `src/udp.rs` (287). In runtime.js, each of the 134 lines 0.9.1
+added or changed (FEEDBACK118's `ask` and `notify`) ran, 83 of them being lines the count
+holds; the 26 lines not run are the same 26, in the same sixteen functions, as in 0.9.0's
+run. The Rust figures are the Lines and Regions columns of `cargo llvm-cov`'s total. A line counts as
 run when any part of it ran, so `let x = f()?;` is run though `f` never failed; regions
 count each part, which is why they are lower (FEEDBACK49.md). The runtime's is V8's own
 coverage from headless Chrome and every Node a test starts, mapped back to runtime.js's

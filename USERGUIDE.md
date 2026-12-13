@@ -19,7 +19,7 @@ cargo build --release
 cargo test
 ```
 
-This guide is for Quillo 0.9.0, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
+This guide is for Quillo 0.9.1, and [CHANGELOG.md](CHANGELOG.md) says what it changed.
 Features marked *(since 0.8.23)* are built and not released yet: they come in the next
 release, and its "Unreleased" part of the changelog lists them. Features marked *(since 0.7)* came in 0.7.0. On an older release, read that release's guide:
 https://github.com/quillolang/quillo/blob/v0.7.0/USERGUIDE.md or
@@ -2603,7 +2603,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   (see [Layers](#layers)): the question is a modal `<dialog>` and the notes are a
   popover, so no `z-index` of the page's covers them, and they work from inside a modal of
   the page's own, where the notes are put so that they can be clicked. A `<div>` at a
-  `z-index` was under both, and its OK took no click (FEEDBACK118.md, Q-1890 to Q-1892).
+  `z-index` was under both, and its OK took no click *(since 0.9.1)* (FEEDBACK118.md, Q-1890 to Q-1892).
   What the page gives no CSS gets a plain look: the question in a box at the centre of a
   dim, the notes in the corner the host's place names. Quillo's own rules for them weigh
   nothing (they are inside `:where()`), so any rule of the page's wins, with no
@@ -2798,7 +2798,7 @@ What is drawn over the rest of the page (a menu, a tip, a picker, a modal, a not
 in the browser's *top layer*. An element there is above every `z-index`, wherever it is
 written in the markup, and the one opened last is on top. Nothing is moved and no number
 is chosen: Quillo keeps no z-index counter and no scale of its own, because the browser
-already orders these (FEEDBACK118.md, Q-1896). Two things put an element there:
+already orders these *(since 0.9.1)* (FEEDBACK118.md, Q-1896). Two things put an element there:
 
 - **`popover`**, for menus, tips and pickers. A button opens and closes it with
   `popovertarget`, with no handler. It stays open while the component's state changes,
@@ -4681,7 +4681,7 @@ as can be *(since 0.8.5: every save reloaded every page, and the server's data s
   read only when the server's input is a terminal, and the start line says so.
 - A save that does not load is said over the page, which keeps showing the version before it.
   The box is in the browser's top layer, so a modal `<dialog>` the page has open does not
-  cover it (FEEDBACK118.md, Q-1894).
+  cover it *(since 0.9.1)* (FEEDBACK118.md, Q-1894).
 
 `--watch=reload` (or `<html data-reload>` on a page) reloads at every save, keeping nothing.
 `--reload`, for production, carries nothing either.

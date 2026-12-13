@@ -608,7 +608,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   (see [Layers](#layers)): the question is a modal `<dialog>` and the notes are a
   popover, so no `z-index` of the page's covers them, and they work from inside a modal of
   the page's own, where the notes are put so that they can be clicked. A `<div>` at a
-  `z-index` was under both, and its OK took no click (FEEDBACK118.md, Q-1890 to Q-1892).
+  `z-index` was under both, and its OK took no click *(since 0.9.1)* (FEEDBACK118.md, Q-1890 to Q-1892).
   What the page gives no CSS gets a plain look: the question in a box at the centre of a
   dim, the notes in the corner the host's place names. Quillo's own rules for them weigh
   nothing (they are inside `:where()`), so any rule of the page's wins, with no
@@ -803,7 +803,7 @@ What is drawn over the rest of the page (a menu, a tip, a picker, a modal, a not
 in the browser's *top layer*. An element there is above every `z-index`, wherever it is
 written in the markup, and the one opened last is on top. Nothing is moved and no number
 is chosen: Quillo keeps no z-index counter and no scale of its own, because the browser
-already orders these (FEEDBACK118.md, Q-1896). Two things put an element there:
+already orders these *(since 0.9.1)* (FEEDBACK118.md, Q-1896). Two things put an element there:
 
 - **`popover`**, for menus, tips and pickers. A button opens and closes it with
   `popovertarget`, with no handler. It stays open while the component's state changes,

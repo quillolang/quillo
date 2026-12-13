@@ -371,7 +371,7 @@ as can be *(since 0.8.5: every save reloaded every page, and the server's data s
   read only when the server's input is a terminal, and the start line says so.
 - A save that does not load is said over the page, which keeps showing the version before it.
   The box is in the browser's top layer, so a modal `<dialog>` the page has open does not
-  cover it (FEEDBACK118.md, Q-1894).
+  cover it *(since 0.9.1)* (FEEDBACK118.md, Q-1894).
 
 `--watch=reload` (or `<html data-reload>` on a page) reloads at every save, keeping nothing.
 `--reload`, for production, carries nothing either.

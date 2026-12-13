@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.9.1 (2026-12-13)
+
+`ask` and `notify` in the browser's top layer (`FEEDBACK118`, `Q-1890` to `Q-1892`): a question is above every `z-index` and above the page's open modals, and takes a click there; a plain look for a page that styled neither (`Q-1893`); under `--watch`, the error box above an open modal and a save that keeps an open popover (`Q-1894`, `Q-1895`); and a Layers section in the guide (`Q-1896`).
+
 ### Upgrading
 
 - `ask`'s backdrop is now a `<dialog class="q-backdrop">` and the notes' list a popover (`Q-1890` to `Q-1892`). The class names are the same and a page's rules for them apply as before, so most pages change nothing. Three things to look at: a rule or a test that selects `div.q-backdrop` or reads `role` on `.q-dialog` (the role and the `aria-` names are on the `<dialog>` now); a page that places the notes by laying out the host (`.q-notices { position: fixed; ... }`) and gives `.q-toasts` no side of its own keeps the list in the host's flow, exactly as before, and so still under an open modal (give `.q-toasts` a `top`, `right`, `bottom` or `left` to have it in the top layer); and a rule that selects by the host's id (`#q-notices .q-toasts`), which does not reach notes shown inside a modal of the page's (select by class: `.q-notices .q-toasts`). The empty list is no longer left in the page between notes.
