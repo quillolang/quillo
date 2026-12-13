@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.2 (2026-12-14)
+
 The system's own hold on a start, `--sandbox` (`FEEDBACK119`, `Q-1911`): on Linux the kernel holds the whole process, native plugins too, to the policy and `quillo.confirmed`. A JIT that says when the system refuses it (`Q-1912`), a plugin's effects line held under `--secure` (`Q-1914`), and a reading that names the crates it does not read (`Q-1910`).
 
 ### Upgrading
