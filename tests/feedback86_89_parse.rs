@@ -263,7 +263,6 @@ fn a_brace_wanted_where_the_value_ended_is_said_of_its_brace_with_no_fix() {
         ("<button onclick={() => n > 0 && print(n) title=\"x\">Go</button>", "onclick", 21, "`title`", true),
         ("<p hidden={n > 0 data-x=\"1\">shown</p>", "hidden", 15, "`data`", true),
         ("<p hidden={n > 0 disabled>shown</p>", "hidden", 15, "`disabled`", true),
-        ("<p hidden={n > 0 and n > 1>shown</p>", "hidden", 15, "`and`", true),
         ("<input hidden={n > 0 value=\"x\"/>", "hidden", 19, "`value`", true),
         // The tag's `>` where the `}` was wanted, `.class` shorthand before it, and a `>=`.
         ("<p hidden={n > 0>shown</p>", "hidden", 15, "`>`", false),
@@ -277,6 +276,13 @@ fn a_brace_wanted_where_the_value_ended_is_said_of_its_brace_with_no_fix() {
         said(&src, &wanted(3, name, col, found), note);
         no_fix(&src);
     }
+    // `and` where the `}` was wanted was a row of the table above, said as a word found there
+    // is. FEEDBACK120.md, Q-1938 (branch feedback120) reports exactly that message, about a
+    // bracket where `and` is written, as the defect: the word's own hint is said first, with no
+    // note of a newer Quillo, as at the end of a statement.
+    let src = like("<p hidden={n > 0 and n > 1>shown</p>");
+    says(&src, "3 use `&&` instead of `and`");
+    no_fix(&src);
     let card = |v: &str| format!("component Card(icon) {{\n    <p>{{icon}}</p>\n}}\nroute GET / = <Card icon={{{}\n", v);
     for (v, found) in [("<b>hi</b> title=\"x\">t</Card>", "`title`"), ("<img src=\"x\"> body</Card>", "`body`"), ("<Card icon={1}>x</Card> y}>t</Card>", "`y`")] {
         said(&card(v), &wanted(4, "icon", 26, found), true);

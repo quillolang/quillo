@@ -217,6 +217,21 @@ place of what it expected, give `old_syntax_hint`'s text as the error. Trade-off
 call sites in the parser's error path and a test for each; nothing on the path of a
 correct program. Not built here: this report changes no Rust.
 
+**Fixed (branch `feedback120`):** the hint is given by the expression itself, in the one
+look it already takes at what follows it for a `?`, so it holds wherever an expression is
+written and not at five call sites: a call's arguments, a list, a map, brackets, an index, a
+lambda, markup (a child and an attribute's value), and the condition of an `if`, an
+`else if`, a `while`, a `for` or a match arm's guard. Three more places found while
+testing it say the same: a line that begins with the word (`unexpected keyword`), the word
+as a map's entry on a line of its own (the next word was "found" where a `,` was wanted),
+and a branch of `c ? a and b : 2` (`?` needs a `:`). Between a pattern's alternatives,
+`1 or 2 =>` is told `|`, which is the pattern's word. `not` and `then` already said theirs
+everywhere. Measured, old against new binary built the same way, the least of ten runs in
+turn: `quillo check` of 170,782 lines 6,621.7 M instructions before and 6,610.9 M after;
+of a 35-line program 54.45 M and 54.40 M. Tests: `tests/feedback120.rs`. One existing test
+row changed: `tests/feedback86_89_parse.rs` held `<p hidden={n > 0 and n > 1>` to the
+message about the `}`, which is this issue; it is now held to the hint.
+
 ### Q-1934. The RustCrypto crates read a private key only in the seed-only form, and OpenSSL writes the seed with the expanded key by default
 
 | Kind | Detected by | Attempts |

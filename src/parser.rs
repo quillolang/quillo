@@ -4157,19 +4157,35 @@ impl Parser {
 
     fn parse_ternary(&mut self) -> PResult<Expr> {
         let cond = self.parse_coalesce()?;
-        // `cond ? a : b`
-        if self.at(&Tok::Question)? {
-            self.next()?;
-            let a = self.parse_expr()?;
-            // `x ? 1` alone (FEEDBACK45.md, Q-520).
-            if !self.at(&Tok::Colon)? {
-                return self.err_at("`?` needs `:` and a value for when it does not hold: `x ? 1 : 0`, or `x && 1`");
-            }
-            self.expect(&Tok::Colon, "`:` in `cond ? a : b`")?;
-            let b = self.parse_expr()?;
-            return Ok(Expr::If(Box::new(cond), Box::new(a), Some(Box::new(b))));
+        // What follows the expression, looked at once: a `?`, or `and` or `or`, or its end.
+        //
+        // `a and b`, `a or b`: the word left after a whole expression gets its hint wherever the
+        // expression is. Only the end of a statement gave it, so inside a call's arguments, a
+        // list, a map, brackets, an index, and the condition of an `if`, a `while` or a match
+        // arm the message was about the bracket or the `{` that was expected. The two words are
+        // reserved and no syntax takes them, so this is never the reading of a correct program
+        // (FEEDBACK120.md, Q-1938; branch feedback120).
+        let hint = match &self.peek_ref()?.tok {
+            Tok::Question => None,
+            Tok::Ident(k) => match and_or_hint(k) {
+                Some(h) => Some(h),
+                None => return Ok(cond),
+            },
+            _ => return Ok(cond),
+        };
+        if let Some(h) = hint {
+            return self.err_at(h);
         }
-        Ok(cond)
+        // `cond ? a : b`
+        self.next()?;
+        let a = self.parse_expr()?;
+        // `x ? 1` alone (FEEDBACK45.md, Q-520).
+        if !self.at(&Tok::Colon)? {
+            return self.err_at("`?` needs `:` and a value for when it does not hold: `x ? 1 : 0`, or `x && 1`");
+        }
+        self.expect(&Tok::Colon, "`:` in `cond ? a : b`")?;
+        let b = self.parse_expr()?;
+        Ok(Expr::If(Box::new(cond), Box::new(a), Some(Box::new(b))))
     }
 
     fn parse_coalesce(&mut self) -> PResult<Expr> {
@@ -4360,6 +4376,10 @@ impl Parser {
         let ok = match ok {
             // Too deep either way.
             Err(e) if e.msg.starts_with(TOO_DEEP) => return Err(e),
+            // `c ? a and b : 2`: wrong in either reading, and the word's hint says why; taken
+            // as no ternary, it was told that `?` needs a `:` (FEEDBACK120.md, Q-1938; branch
+            // feedback120).
+            Err(e) if e.msg == USE_AND_AND || e.msg == USE_OR_OR => return Err(e),
             r => r.unwrap_or(false),
         };
         self.ternaries.insert(at, ok);
@@ -4548,6 +4568,11 @@ impl Parser {
                 "null" => Ok(Expr::Lit(Lit::Nil)),
                 "nil" => Err(QuilloError::new("use `null` instead of `nil`", line)),
                 "not" => Err(QuilloError::new("use `!x` instead of `not x`", line)),
+                // A line that begins with the word, as one that begins with `&&` goes on from
+                // the line before it: said `unexpected keyword` (FEEDBACK120.md, Q-1938; branch
+                // feedback120).
+                "and" => Err(QuilloError::new(USE_AND_AND, line)),
+                "or" => Err(QuilloError::new(USE_OR_OR, line)),
                 "if" => self.parse_if(),
                 "match" => self.parse_match(line),
                 "for" => self.parse_for(line),
@@ -4734,6 +4759,13 @@ impl Parser {
                 let v = self.parse_expr()?;
                 entries.push((key, v));
             } else if shorthand_ok {
+                // `j: a` and, on the next line, `and b`: in a map a line ends an entry, so the
+                // word read as an entry of its own, a key that takes the variable of its name,
+                // and the error was about what came after it. No variable has that name
+                // (FEEDBACK120.md, Q-1938; branch feedback120).
+                if let Some(h) = and_or_hint(&key) {
+                    return Err(QuilloError::new(h, t.line));
+                }
                 entries.push((key.clone(), Expr::Ident(key.into(), t.line)));
             } else {
                 return Err(QuilloError::new(format!("expected `:` after map key \"{}\"", key), t.line));
@@ -4848,6 +4880,9 @@ impl Parser {
             match self.peek()? {
                 Tok::Colon | Tok::Arrow => return self.err_at("a `match` arm is a pattern, `=>` and its value: `1 => \"one\"`"),
                 Tok::Ident(w) if w == "where" || w == "when" => return self.err_at("a guard is written with `if`: `n if n > 0 => ...`"),
+                // `1 or 2 =>`: the pattern's own word for it is `|`, where an expression's is
+                // `||` (FEEDBACK120.md, Q-1938; branch feedback120).
+                Tok::Ident(w) if w == "or" => return self.err_at("a pattern's alternatives are joined by `|`: `1 | 2 => ...`"),
                 _ => {}
             }
             if let (Pattern::Bind(w), Tok::Int(_) | Tok::Str(_) | Tok::Ident(_)) = (&pat, self.peek()?.clone()) {
@@ -6470,13 +6505,25 @@ fn word_habit(w: &str) -> Option<&'static str> {
     })
 }
 
+/// What `a and b` and `a or b` are told, wherever they are written (FEEDBACK120.md, Q-1938;
+/// branch feedback120).
+const USE_AND_AND: &str = "use `&&` instead of `and`";
+const USE_OR_OR: &str = "use `||` instead of `or`";
+
+/// The hint for `and` or `or` written where `&&` or `||` goes, and nothing for another word.
+fn and_or_hint(w: &str) -> Option<&'static str> {
+    match w {
+        "and" => Some(USE_AND_AND),
+        "or" => Some(USE_OR_OR),
+        _ => None,
+    }
+}
+
 fn old_syntax_hint(t: &Tok) -> Option<&'static str> {
     match t {
         Tok::Ident(k) => match k.as_str() {
-            "and" => Some("use `&&` instead of `and`"),
-            "or" => Some("use `||` instead of `or`"),
             "then" => Some("`if c then a else b` is now written `c ? a : b`"),
-            _ => None,
+            w => and_or_hint(w),
         },
         _ => None,
     }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `a and b` and `a or b` are told ``use `&&` instead of `and` `` (`||` for `or`) wherever they are written, not only at the end of a statement: inside a call's arguments, a list, a map, brackets, an index, a lambda and markup, and in the condition of an `if`, a `while`, a `for` or a `match` arm, the message named the bracket or the `{` that was expected; a line that begins with the word said `unexpected keyword`; and in a branch of `c ? a : b` it said that `?` needs a `:`. Between a pattern's alternatives, `1 or 2 =>` is told that they are joined by `|`. The words are still words in text, in names that hold them (`order`, `android`) and as a map's keys (`FEEDBACK120`, `Q-1938`).
+
 ## 0.9.2 (2026-12-14)
 
 The system's own hold on a start, `--sandbox` (`FEEDBACK119`, `Q-1911`): on Linux the kernel holds the whole process, native plugins too, to the policy and `quillo.confirmed`. A JIT that says when the system refuses it (`Q-1912`), a plugin's effects line held under `--secure` (`Q-1914`), and a reading that names the crates it does not read (`Q-1910`).
