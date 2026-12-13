@@ -269,12 +269,19 @@ fn q1911_a_port_the_system_gives_is_bound_before_the_hold_and_served() {
             assert_eq!(bound, Some(port.to_string().as_str()), "{}", line);
         }
     }
-    // An address that is not this machine's (TEST-NET-3): said as a listen that fails is, before
-    // anything is held or started.
-    let (code, said) = quillo(&d, &["run", "main.qwe", "--sandbox", "--port", "0", "--host", "203.0.113.7"]);
+    // A port another program has (this test, for as long as it holds the listener): said as a
+    // listen that fails is, and the start ends with 1, whether a kernel holds it by then (a port
+    // that is named is in the rules, and bound after them) or nothing does. Not an address that
+    // is not this machine's, which this test asked for first: a Linux with
+    // `net.ipv4.ip_nonlocal_bind = 1` (a load balancer's machine) binds it and serves, so the
+    // test never ended there (FEEDBACK119.md, Q-1911; branch main).
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let (code, said) = quillo(&d, &["run", "main.qwe", "--sandbox", "--port", &port]);
     assert_eq!(code, Some(1), "{}", said);
-    assert!(said.contains("quillo: cannot listen on 203.0.113.7:0: 203.0.113.7 is not an address of this machine"), "{}", said);
-    assert!(!said.contains("quillo: sandbox: Landlock"), "{}", said);
+    assert!(said.contains(&format!("quillo: cannot listen on 127.0.0.1:{}: another program has that port", port)), "{}", said);
+    assert!(!said.contains("--sandbox holds this start"), "a port that is taken is not the sandbox's refusal: {}", said);
+    drop(taken);
 }
 
 /// The sandbox asked for by the host's layer, on a system with no Landlock: said as the
