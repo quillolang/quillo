@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+The system's own hold on a start, `--sandbox` (`FEEDBACK119`, `Q-1911`): on Linux the kernel holds the whole process, native plugins too, to the policy and `quillo.confirmed`. A JIT that says when the system refuses it (`Q-1912`), a plugin's effects line held under `--secure` (`Q-1914`), and a reading that names the crates it does not read (`Q-1910`).
+
+### Upgrading
+
+- Nothing changes for a start without `--sandbox` and without `--secure`.
+- Under `--secure` (`Q-1914`), a Rust file whose text does what its `//! effects:` line leaves out is now an error where the policy allows that effect to nothing, and the start stops. Before, it was a warning under every option. `quillo check --secure` shows it; the fix is to write the effect on the file's line (which the policy then refuses by name) or to take the call out. All 637 plugins of the catalog read clean.
+- `quillo confirm --effects` and `--list` have one more kind of line, `not read`, for a crate the reading has no entry for (`Q-1910`). A script that reads their output line by line meets it.
+- `/_quillo/metrics` has two more gauges, `quillo_sandbox_held` and `quillo_sandbox_landlock_abi` (both 0 without `--sandbox`).
+
+### Added
+
+- `quillo run main.qwe --sandbox`, and `[run] sandbox = true` or `"strict"` in `quillo.policy` (`FEEDBACK119`, `Q-1911`). On Linux the kernel holds every thread of the process, from before the program and its plugins are loaded: the files read and written (Landlock, Linux 5.13), the TCP ports listened on and connected to (Landlock 4, Linux 6.7), no signal and no abstract socket to a process outside (Landlock 6, Linux 6.12), no program started unless the policy allows `run`, and 35 system calls an escape makes answered `EPERM` (seccomp). The rules come from the policy's effects, the options and `quillo.confirmed`, which must be complete: without it the start is refused and names `quillo confirm`. A plugin that says `effects: none` and reads `/etc/passwd`, starts a shell or opens a port is refused each by the kernel, while the program's routes answer as before. The start says what holds in one line; on an older kernel it says what does not and goes on, and `sandbox = "strict"` stops there. `quillo policy` says what this system would hold, and `--metrics` has `quillo_sandbox_held` and `quillo_sandbox_landlock_abi`. Refused under it, each with a line: a Rust file not built yet (`quillo build` first), `--with`, `--split`, `--scale`, `--as-service`, `--join`, `--register`. `quillo fcgi` is held too; `quillo mcp`, `quillo migrate draft` and `quillo app` say they are not. macOS and Windows hold nothing and say so. Not held in this version: addresses (ports only), UDP, named Unix sockets, and an `http.*` call to a port other than 80 and 443 unless the policy allows `net`. One new dependency, on Linux only: the Landlock project's own `landlock` crate.
+
+### Changed
+
+- Under `--secure`, a Rust file whose text does what its `//! effects:` line leaves out is an error where the policy does not allow that effect, at `quillo check --secure` and at the start (`FEEDBACK119`, `Q-1914`; see Upgrading).
+- `quillo confirm --effects` and `--list` name each crate of a Rust file that the reading has no entry for: ``not read      the crate fs-err: what it does is not read (on Linux, --sandbox holds the whole process to the policy)`` (`FEEDBACK119`, `Q-1910`). Before, such a crate was passed over without a word, and a plugin that read files through it read as `effects: none`.
+
+### Fixed
+
+- Where the system refuses memory that is written and then run (systemd's `MemoryDenyWriteExecute=yes`, SELinux's `deny_execmem`), the JIT turns itself off for the process at the first refusal and says so once (`FEEDBACK119`, `Q-1912`). Before, each function was tried again on each worker thread, each call still looked for its code first (9 to 16% slower than `QUILLO_JIT=0`), and the log said nothing of a program 100 times slower at compute than on its developer's machine.
+
+### Documentation
+
+- The hosting guide's systemd unit is a hardened one, each group of lines explained, with the note on `MemoryDenyWriteExecute` (`FEEDBACK119`, `Q-1913`).
+
 ## 0.9.1 (2026-12-13)
 
 `ask` and `notify` in the browser's top layer (`FEEDBACK118`, `Q-1890` to `Q-1892`): a question is above every `z-index` and above the page's open modals, and takes a click there; a plain look for a page that styled neither (`Q-1893`); under `--watch`, the error box above an open modal and a save that keeps an open popover (`Q-1894`, `Q-1895`); and a Layers section in the guide (`Q-1896`).

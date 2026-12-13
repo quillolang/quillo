@@ -44,6 +44,7 @@ options](#running-quillo) lists every one, `--watch` and `--split` included.
 | `--base /shop` | when the program is served under a path rather than at the root: its links, redirects, scripts and cookies carry the prefix, and the proxy strips it from requests (Quillo routes the path it is given) |
 | `--https` | serve HTTPS directly (TLS 1.2/1.3, HTTP/2 ALPN, HTTP/1.1, and HTTP/3 over QUIC with `Alt-Svc`) with `--tls-cert cert.pem --tls-key key.pem` (`--http3`, `--h3-port N`, `--no-http3` configure HTTP/3) |
 | `--tls-min 1.3`, `--post-quantum require` *(since 0.8.30)* | with `--https`: refuse TLS 1.2; refuse a client that does not offer the post-quantum key exchange `X25519MLKEM768` (it is preferred without the option) |
+| `--sandbox` *(since 0.9.2)* | on Linux: the kernel holds the whole process, Rust plugins too, to the files, TCP ports and programs the policy and `quillo.confirmed` name (see [Held by the system](#held-by-the-system---sandbox)) |
 | `--secure` *(since 0.8.30)* | hold the program to Quillo's security checks: each security warning of `quillo check` is an error, a weak start is refused (a short or missing `QUILLO_SECRET`, plain HTTP that others can reach, among others), and a request that reaches `idempotent` with no key is answered 400; `--https` takes TLS 1.3 only. `[run] secure = true` in `quillo.policy` says the same, and `quillo new` writes it |
 | `--http3` | also serve HTTP/3 over QUIC on UDP (same port as `--port`, or `--h3-port N`) alongside TLS |
 | `--h3-port N` | bind HTTP/3 QUIC to a separate UDP port (useful when WebTransport uses `--port` / `--wt-port`) |
@@ -300,6 +301,33 @@ EnvironmentFile=/etc/quillo/app.env
 Restart=on-failure
 TimeoutStopSec=75
 
+# What it may touch: the system read-only, two folders written, a /tmp of its own.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/app/data /srv/app/.quillo
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# Nothing of the kernel's: its settings, modules, log, clock, control groups.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# No privilege to use or to gain.
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+# The networks it speaks on, and the system calls a server makes.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @module @raw-io @reboot @swap @obsolete @keyring io_uring_setup io_uring_enter io_uring_register
+SystemCallErrorNumber=EPERM
+
 [Install]
 WantedBy=multi-user.target
 ```
@@ -307,6 +335,34 @@ WantedBy=multi-user.target
 `/etc/quillo/app.env` holds the environment (`QUILLO_SECRET=...`), readable by root only
 (`chmod 600`). Then `systemctl enable --now app` starts it now and at every boot, and
 `journalctl -u app -f` follows its log.
+
+The lines after `TimeoutStopSec` are systemd's own sandbox *(in this guide since 0.9.2)*:
+set up before Quillo starts, at no cost to a request, and each can be left out. A Quillo
+server runs under all of them (measured on systemd 257, with a SQLite database, files and
+compiled functions): `systemd-analyze security app` gives the unit 9.2 (UNSAFE) without
+them and 1.5 (OK) with them. What to adjust:
+
+- `ReadWritePaths=` names the folders the program writes: the one its database is in
+  (`data/`) and `.quillo/`. A program that writes elsewhere (uploads, a log of its own)
+  needs that folder here too. The rest of the disk is read-only to it, and `/home` and
+  `/root` are not there at all.
+- `CapabilityBoundingSet=` is empty, so the process cannot listen below port 1024: it
+  listens on 8080 behind the proxy, as above.
+- `SystemCallFilter=` allows what services use and takes away the calls an escape makes
+  (mounting, tracing another process, loading a module, `io_uring`), answered `EPERM`.
+
+What these lines do not hold: a Rust plugin may still start a program from `/usr/bin`
+(read-only is still runnable) and connect to any machine. That is what
+[`--sandbox`](#held-by-the-system---sandbox) is for *(since 0.9.2)*: add it to
+`ExecStart`, and the kernel holds the process to the files, ports and programs the policy
+and `quillo.confirmed` name. It works inside this unit (measured), and the two add up.
+
+One more line many hardening guides ask for is `MemoryDenyWriteExecute=yes`. It refuses
+memory that is written and then run, which is what the JIT makes. Under it Quillo turns
+the JIT off at the first refusal and says so once in the log *(since 0.9.2)*; pages, the
+database and text are as fast as before, and numeric functions and loops run in the
+interpreter (a recursive `fib` about 60 times slower). Add it where the program computes
+little, with `Environment=QUILLO_JIT=0` beside it, which says the same from the start.
 
 On `SIGTERM` (what `systemctl stop` and `docker stop` send), Quillo stops taking
 connections, answers every request in progress however long it takes, so a transaction
@@ -499,6 +555,10 @@ writes them to a folder that is uploaded as it is.
 - `--secure`, or `[run] secure = true` in `quillo.policy` *(since 0.8.30)*: the start is
   refused where it would only have warned (see
   [Held to its security checks](#held-to-its-security-checks---secure))
+- on Linux, where the program takes Rust plugins: `--sandbox`, with a `quillo.policy` that
+  lists the effects it uses and a complete `quillo.confirmed` *(since 0.9.2)* (see
+  [Held by the system](#held-by-the-system---sandbox)); and the hardened unit
+  under [Keeping it running](#keeping-it-running)
 - `db.open(...) | unwrap`, and SQLite's folder on a disk that lasts, with backups
 - HTTPS from a proxy, which passes WebSockets, the `Host` header and `X-Forwarded-Proto`,
   named with `--trust-proxy`

@@ -21,6 +21,8 @@ src/script.rs      run_script: code a program's users write, sandboxed
 src/native.rs      Rust in a program: .qwer files read, built, loaded and called;
                    .quillo/plugins.lock and --no-build
 src/policy.rs      the policy: what whoever runs Quillo lets a program do
+src/sandbox.rs     --sandbox: the kernel's hold on a start (Landlock, seccomp), from the
+                   policy and quillo.confirmed
 src/confirm.rs     quillo confirm and quillo.confirmed: what a program's files reach, and
                    the run held to it
 

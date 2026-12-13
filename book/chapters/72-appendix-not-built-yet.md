@@ -16,8 +16,9 @@
 - `quillo confirm`'s report-only page policy turned into one that blocks, and `--watch`
   reading `quillo.confirmed` again when it changes
 - `quillo repl` under a policy
-- `quillo run --sandbox` (seccomp and Landlock on Linux), and plugins built to
-  WebAssembly and run sandboxed
+- under `--sandbox`: UDP and named Unix sockets held by port and by path (Landlock 9 and
+  10), `--split` and its services, a port for an `http.*` call other than 80 and 443, the
+  same hold on macOS; and plugins built to WebAssembly and run sandboxed
 - a policy's `private = false` for `db.connect` and UDP (it covers `http.*` only)
 - Passenger (cPanel's Application Manager) starting a Quillo program
 - phone apps in the stores: uploads to the App Store and Google Play, HarmonyOS NEXT,

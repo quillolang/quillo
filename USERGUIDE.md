@@ -59,6 +59,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--no-build` *(since 0.7)* | on a server with no Rust, or one that must never run cargo: load only libraries `quillo build` made, as `.quillo/plugins.lock` names them (see [Rust](#rust)) |
 | `--no-check` | when the program is known to check (a deploy that ran `quillo check` already) and starting must be quick: skip the static checks |
 | `--secure` *(since 0.8.30)* | in production, and in CI: each warning of a security risk stops the start as an error, a weak start is refused, and a request with no key does not run `idempotent`; the same as `[run] secure = true` in `quillo.policy` (see [Held to its security checks](#held-to-its-security-checks---secure)); `fcgi`, `mcp` and `build --binary` take it too |
+| `--sandbox` *(since 0.9.2)* | on Linux, where the program takes Rust files or plugins you did not write: the kernel holds the whole process, their machine code too, to the policy and `quillo.confirmed`: the files read and written, the TCP ports, the programs run; the same as `[run] sandbox = true` in `quillo.policy` (see [Held by the system](#held-by-the-system---sandbox)) |
 | `--max-body N` | when visitors send larger files or bodies than 10MB: the largest request body to accept, a size such as `50MB` (`KB`, `MB` and `GB`, in any case, are 1024-based) or bytes; default 10MB; a larger body gets 413 (see [Uploads](#uploads)) |
 | `--max-compute 2s` *(since 0.7)* | when a request that computes for long must not hold up the others: end one that computes this long without letting go, as a 500 (see [Concurrency](#concurrency-and-reloading)) |
 | `--max-memory 512MB` *(since 0.8.7)* | end a request that would make one value (a text, a list, a map, a body or file read, a fetched answer) bigger than this, as a 500; sizes as `--max-body`, at least `64KB`; unset, nothing is checked (see [Concurrency](#concurrency-and-reloading)) |
@@ -11358,6 +11359,13 @@ source. A warning can be skipped. `--secure` makes them a gate, in three parts:
 | The start | `quillo run`, `quillo fcgi`, `quillo mcp --serve` | a start that is weak is refused, exit 2, naming the option or the variable (below) |
 | Each request | a request that reaches [`idempotent`](#idempotent-requests) with no key | answered 400, and nothing runs, where the program did not say `{ required: false }` |
 
+One of those errors is a Rust file's *(since 0.9.2)*: a file whose text does what its
+`//! effects:` line leaves out (it calls `std::process::Command` and says `effects: none`)
+is an error where the policy allows that effect to nothing, and the start stops, naming
+the file, the call and its line. Without `--secure` it is the warning it was. The reading
+is of the file's text: what a crate does unseen is held by
+[`--sandbox`](#held-by-the-system---sandbox), not by this.
+
 It is said in one of two places, with the same meaning:
 
 ```
@@ -11448,6 +11456,108 @@ as any other. Without `--secure`, a start beyond loopback over plain HTTP, or wi
 **What it does not do.** It adds no headers (`x-content-type-options`, `x-frame-options`
 and `SameSite=Lax` are sent already; a content security policy is the program's, with
 `site_headers`), no rate limits (the catalog's plugin does that), and it reads no names.
+
+### Held by the system: `--sandbox`
+
+The policy, `quillo.confirmed` and `with` are held by Quillo, inside its builtins. A
+[Rust file](#rust) is machine code in the same process: one whose line says `effects: none`
+and that reads a file through a crate, starts a shell or opens a socket is held by none of
+them. `--sandbox` *(since 0.9.2, on Linux)* asks the kernel to hold the whole process, that
+code included, to what the start was confirmed for:
+
+```sh
+quillo confirm main.qwe          # once, and after each change to what the program reaches
+quillo build main.qwe            # once, and after each change to a Rust file
+quillo run main.qwe --sandbox
+```
+
+```
+quillo: sandbox: Landlock 8 (files: 31 rules; TCP: bind 8080, connect 53, 80, 443, 8080), seccomp (37 calls refused, no program run), no new privileges
+```
+
+| Held | To what | By |
+|---|---|---|
+| Files read | the program's folder; each path a `files` entry of `quillo.confirmed` names; the system's libraries and time zones; where the start may reach another machine, the resolver's files and the system's certificates; `--tls-cert` and `--tls-key`; a database URL's `sslrootcert`, `sslcert`, `sslkey`, `ssl_ca` | Landlock (Linux 5.13) |
+| Files written | `.quillo/`; the folder of each `writes` entry (a SQLite file's journal is made beside it); the `--allow-path` folders; the folder of `QUILLO_DB` and `QUILLO_SYSTEM_DB` when they are files; the folder of a `--listen unix:` socket; a temporary folder of the start's own (`TMPDIR` is set to it) | Landlock |
+| The TCP port listened on | `--port` (with `--port 0`, the one the system gave) | Landlock 4 (Linux 6.7) |
+| TCP ports connected to | 80 and 443 where the policy allows `http`; the port of a server's URL in `QUILLO_DB` or `QUILLO_SYSTEM_DB` where it allows `db`; 53 with either, for a name's lookup; its own port, for its jobs and ticks; any port where the policy allows `net` | Landlock 4 |
+| Programs started | none, unless the policy allows `run`: then the system's (`/bin`, `/usr/bin` and the like), each under the same rules | seccomp (`execve` is refused), Landlock |
+| Signals and abstract Unix sockets | none to a process outside | Landlock 6 (Linux 6.12) |
+| The calls an escape makes | 35 system calls no Quillo program makes (`ptrace`, `mount`, `bpf`, `io_uring_setup`, `unshare`, `setns`, `open_by_handle_at`, ...) are answered `EPERM`; a new namespace by `clone` too | seccomp |
+
+The rules follow the policy's effects. With no `[effects] allow` in any layer every effect
+is allowed, `run` and `net` among them, so programs are started and any port is connected
+to: the start says so, and the hold is then the files' alone. Give the program a
+`quillo.policy` that lists what it uses (`allow = ["db", "fs", "time", "http"]`).
+
+Every thread is held, from before the program is loaded and any plugin with it. A plugin
+that reads `/etc/passwd` gets `Permission denied`, one that starts `/bin/sh` gets
+`Operation not permitted`, one that connects to another port gets `Permission denied`,
+while the program's own routes, its database and its compiled functions answer as before.
+Where a builtin meets such a refusal, the log says whose it is: `permission denied
+(--sandbox holds this start to the policy and quillo.confirmed: ...)`. A visitor sees
+`internal error`, as for any builtin's error.
+
+**What it asks for.** Each is refused at the start, exit 2, with a line that says why:
+
+| Start | Why |
+|---|---|
+| no complete `quillo.confirmed` | the rules are worked out from its lists: `quillo confirm` writes it |
+| a Rust file that is not built | nothing is built at such a start (cargo, and each crate's build script, would run before the hold): `quillo build main.qwe` first |
+| `--with` | what it starts would be held by nothing: start it beside Quillo, as a unit of its own |
+| `--split`, `--scale`, `--as-service`, `--join`, `--register` | services on ports of their own, and other servers' ports, cannot be named before the program runs (not in this version) |
+
+`quillo fcgi` is held as `quillo run` is. `quillo mcp`, `quillo migrate draft` and `quillo
+app` are not, in this version: under a policy's `sandbox = true` they say so and go on.
+
+**On an older kernel**, each part is used where it is there, the start says what is not,
+and goes on:
+
+```
+quillo: sandbox: Landlock 3 (files: 31 rules), seccomp (37 calls refused, no program run), no new privileges
+quillo: sandbox: not held here: TCP ports (Landlock 4, Linux 6.7); signals and abstract sockets kept inside (Landlock 6, Linux 6.12)
+```
+
+| Kernel | Landlock | Held |
+|---|---|---|
+| before 5.13 (AlmaLinux and CloudLinux 8), `landlock` not in the kernel's `lsm=`, or the Landlock calls refused by a container's or a unit's own filter | none | seccomp and no new privileges only |
+| 5.13 to 6.6 (Ubuntu 22.04) | 1 to 3 | and files |
+| 6.7 to 6.11 (Ubuntu 24.04) | 4, 5 | and the TCP ports |
+| 6.12 and later (Debian 13) | 6 and up | and signals and abstract sockets: all of it |
+
+A policy that says `sandbox = "strict"` does not start where something is not held (exit
+2). macOS and Windows hold nothing: `--sandbox` says so and goes on there, and `"strict"`
+stops, so the same command can be tried on a developer's machine. `quillo policy` says
+what this system would hold (`the sandbox on this system: Landlock 8, seccomp, no new
+privileges`), and with `--metrics`, `quillo_sandbox_held` is 0 (not at all), 1 (in part)
+or 2 (all that was asked), beside `quillo_sandbox_landlock_abi`.
+
+**What it does not hold**, and stays Quillo's or yours:
+
+- Addresses. The kernel's rules are by port: `[http] hosts` and `[http] private` are held
+  by the builtins as before, and a plugin may connect to any machine on a port that is
+  open. An `http.*` call to another port than 80 and 443 (`http://api:9200/`) is refused
+  unless the policy allows `net`, which opens every port. So is a database server whose
+  address is written in the program (`db.open("postgres://db/app")`): name it in
+  `QUILLO_DB`, whose port the rules read.
+- UDP and named Unix sockets (the kernel holds them from Landlock 9 and 10, which this
+  version does not use yet): a plugin may send UDP, and connect to a socket file the
+  process's user may open.
+- `.quillo/`, and a folder that holds a database, are written whole. Keep the database
+  in a folder of its own (`data/app.db`): beside `main.qwe`, the program's own folder is
+  writable, and the start says so.
+- What was not there at the start. A rule is for the file or folder that is there when
+  the program starts: a confirmed path made later is not reached (the start names each),
+  and a folder put in place of a confirmed one (a log folder rotated by renaming it) is
+  not written until a restart.
+- A change while it runs. The kernel's rules are put once and can only be narrowed: a
+  path or a host added to `quillo.confirmed`, or to the policy, under `--watch` or
+  `--reload` is reached after a restart.
+- `env()`, a database's rows, CPU and memory (`--max-compute`, `--max-memory`, and the
+  system's own limits).
+
+The JIT works under it: memory that is written and then run is not refused (see
+[Compiled numbers](#compiled-numbers) for a host that refuses it).
 
 ### Cryptography
 
@@ -11621,7 +11731,7 @@ set = { APP_ENV = "production" }  # what env("APP_ENV") gives, whatever .env say
 | Kind | Keys | |
 |---|---|---|
 | Off switches, `false` | `with` (`--with`), `watch` (`--watch`, `-w`, `--watch=reload`, `--reload`), `describe` (`--describe`), `plain_http` (`--plain-http`), `split` (`--split`, `--scale`, `--as-service`), `join` (`--join`, `--register`, `--allow-join`, `--join-as`, `--service`) | the option is refused with exit 2, naming the file: `quillo: --watch is turned off by the policy host.toml (run.watch = false)` |
-| Forced values | `check = true`, `secure = true` *(since 0.8.30)*, `tls_min = "1.3"` and `post_quantum = "require"` *(since 0.8.30)*, `log` (`"text"`, `"json"` or `"off"`), `base` (`"/shop"`), `listen = "unix"`, `trust_proxy` (a list of networks) | `secure` is [`--secure`](#held-to-its-security-checks---secure) on every command; `tls_min` and `post_quantum` are `--tls-min 1.3` and `--post-quantum require` on every start, and the weaker value (`"1.2"`, `"prefer"`) in a later layer or on the command line takes nothing back; `check` refuses `--no-check`, and a start under `--watch` whose check fails stops; `base` refuses `--split`, whose services each take their own; `listen = "unix"` takes only `--listen unix:PATH` or `quillo fcgi`, with WebTransport off; `trust_proxy` is what every layer allows, and `--trust-proxy` may only name networks inside it |
+| Forced values | `check = true`, `secure = true` *(since 0.8.30)*, `sandbox = true` or `"strict"` *(since 0.9.2)*, `tls_min = "1.3"` and `post_quantum = "require"` *(since 0.8.30)*, `log` (`"text"`, `"json"` or `"off"`), `base` (`"/shop"`), `listen = "unix"`, `trust_proxy` (a list of networks) | `secure` is [`--secure`](#held-to-its-security-checks---secure) on every command; `tls_min` and `post_quantum` are `--tls-min 1.3` and `--post-quantum require` on every start, and the weaker value (`"1.2"`, `"prefer"`) in a later layer or on the command line takes nothing back; `check` refuses `--no-check`, and a start under `--watch` whose check fails stops; `base` refuses `--split`, whose services each take their own; `listen = "unix"` takes only `--listen unix:PATH` or `quillo fcgi`, with WebTransport off; `trust_proxy` is what every layer allows, and `--trust-proxy` may only name networks inside it |
 | Ceilings | `instances`, `max_connections`, `connections_per_client`, `live_per_client`, `drain` (`"30s"`), `socket_mode` (`"660"`) | the least of the layers' and the option's holds, as `[limits]`' do; `max_connections` replaces the default the file descriptors give. A connection closed at a policy's connection ceiling names its file in the log: `quillo: a connection is closed as it comes: 500 connections are open, the most the policy /etc/quillo/policy.toml allows (run.max_connections)` |
 
 A plugin pinned by its hash *(since 0.8.11)*: `allow = ["qr@sha256:9f86d0..."]` lets `qr` load
@@ -11884,7 +11994,12 @@ Asking, and who answers:
   from its argument, a foreign block (`extern "C" { ... }`, written out or by a macro), a
   crate that reaches the system or loads or runs code itself (`libc`, `nix`, `rustix`,
   `libloading`, `memmap2`, `region`, `duct`, `mlua`, `pyo3`, `jni`, `core-foundation`,
-  `objc2`, any `-sys` crate and the like), `asm!`, a `use` nested more than 64 deep. A file that builds another into it is refused under a `quillo.confirmed`, by
+  `objc2`, any `-sys` crate and the like), `asm!`, a `use` nested more than 64 deep. A
+  crate the reading has no entry for is named, not judged *(since 0.9.2)*: ``not read      the
+  crate fs-err: what it does is not read (on Linux, --sandbox holds the whole process to the
+  policy)``, in `--effects` and in `--list`. A plugin that says `effects: none` and reads
+  a file through such a crate is not caught by the reading of its text; under
+  [`--sandbox`](#held-by-the-system---sandbox) the kernel refuses the read. A file that builds another into it is refused under a `quillo.confirmed`, by
   `quillo confirm`, `check`, `build`, the start and a reload, since the other file is outside
   its SHA-256; without one, it is a warning. That is `include!`, `include_str!` or
   `include_bytes!` however it is written or named, assembly (`asm!`, `global_asm!`,
@@ -12225,6 +12340,13 @@ loop, on doubles).
 - Not with a fuel limit (scripts given a budget of steps), and not in builds without
   the `jit` feature (`cargo build --no-default-features --features mysql`).
   `QUILLO_JIT=0` runs everything in the interpreter, to compare the two.
+- Not where the system refuses memory that is written and then run: systemd's
+  `MemoryDenyWriteExecute=yes`, SELinux's `deny_execmem`. At the first refusal the JIT
+  turns itself off for the process and the log says so once *(since 0.9.2)*: ``quillo: the
+  system refuses executable memory (MemoryDenyWriteExecute, SELinux execmem): the JIT is
+  off, and compute runs in the interpreter. QUILLO_JIT=0 says so at the start.`` Compute
+  is then as fast as with `QUILLO_JIT=0`; before, it was 9 to 16% slower than that, with
+  nothing in the log.
 
 A loop goes to machine code by itself, wherever it is: in a function that does other
 things too, or at a script's top. Its first 256 rounds run in the interpreter; a loop that
@@ -12720,7 +12842,7 @@ does not do it today; the way around it follows.
 | limit what a program may do from outside it? | Yes, with a policy: plugins, effects, hosts, variables, limits, and *(since 0.8.11)* how `quillo run` may be started, `--allow-path`'s folders and values `env()` gives. See [The policy](#the-policy) |
 | know what a component or plugin from elsewhere reaches before it runs? | Yes *(since 0.8.11)*: `quillo confirm` lists each file's hosts, paths, scripts and Rust files, and the program is held to what was confirmed. See [What a program reaches](#what-a-program-reaches) |
 | run ffmpeg or another program? | Through the catalog's `cli_run` plugin, its arguments as a list, never a shell; held by the `run` effect *(since 0.8.11)*. See [Standard library](#standard-library) |
-| sandbox a program with the system's help (seccomp, Landlock)? | Not yet: a policy holds Quillo code, not a plugin's Rust |
+| sandbox a program with the system's help (seccomp, Landlock)? | Yes, on Linux *(since 0.9.2)*: `--sandbox` has the kernel hold the whole process, a plugin's Rust too, to the policy and `quillo.confirmed`. See [Held by the system](#held-by-the-system---sandbox) |
 
 ## Not built yet
 
@@ -12740,8 +12862,9 @@ does not do it today; the way around it follows.
 - `quillo confirm`'s report-only page policy turned into one that blocks, and `--watch`
   reading `quillo.confirmed` again when it changes
 - `quillo repl` under a policy
-- `quillo run --sandbox` (seccomp and Landlock on Linux), and plugins built to
-  WebAssembly and run sandboxed
+- under `--sandbox`: UDP and named Unix sockets held by port and by path (Landlock 9 and
+  10), `--split` and its services, a port for an `http.*` call other than 80 and 443, the
+  same hold on macOS; and plugins built to WebAssembly and run sandboxed
 - a policy's `private = false` for `db.connect` and UDP (it covers `http.*` only)
 - Passenger (cPanel's Application Manager) starting a Quillo program
 - phone apps in the stores: uploads to the App Store and Google Play, HarmonyOS NEXT,
@@ -12779,6 +12902,8 @@ src/script.rs      run_script: code a program's users write, sandboxed
 src/native.rs      Rust in a program: .qwer files read, built, loaded and called;
                    .quillo/plugins.lock and --no-build
 src/policy.rs      the policy: what whoever runs Quillo lets a program do
+src/sandbox.rs     --sandbox: the kernel's hold on a start (Landlock, seccomp), from the
+                   policy and quillo.confirmed
 src/confirm.rs     quillo confirm and quillo.confirmed: what a program's files reach, and
                    the run held to it
 

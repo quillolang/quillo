@@ -125,4 +125,4 @@ does not do it today; the way around it follows.
 | limit what a program may do from outside it? | Yes, with a policy: plugins, effects, hosts, variables, limits, and *(since 0.8.11)* how `quillo run` may be started, `--allow-path`'s folders and values `env()` gives. See [The policy](#the-policy) |
 | know what a component or plugin from elsewhere reaches before it runs? | Yes *(since 0.8.11)*: `quillo confirm` lists each file's hosts, paths, scripts and Rust files, and the program is held to what was confirmed. See [What a program reaches](#what-a-program-reaches) |
 | run ffmpeg or another program? | Through the catalog's `cli_run` plugin, its arguments as a list, never a shell; held by the `run` effect *(since 0.8.11)*. See [Standard library](#standard-library) |
-| sandbox a program with the system's help (seccomp, Landlock)? | Not yet: a policy holds Quillo code, not a plugin's Rust |
+| sandbox a program with the system's help (seccomp, Landlock)? | Yes, on Linux *(since 0.9.2)*: `--sandbox` has the kernel hold the whole process, a plugin's Rust too, to the policy and `quillo.confirmed`. See [Held by the system](#held-by-the-system---sandbox) |

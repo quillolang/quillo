@@ -30,6 +30,13 @@ loop, on doubles).
 - Not with a fuel limit (scripts given a budget of steps), and not in builds without
   the `jit` feature (`cargo build --no-default-features --features mysql`).
   `QUILLO_JIT=0` runs everything in the interpreter, to compare the two.
+- Not where the system refuses memory that is written and then run: systemd's
+  `MemoryDenyWriteExecute=yes`, SELinux's `deny_execmem`. At the first refusal the JIT
+  turns itself off for the process and the log says so once *(since 0.9.2)*: ``quillo: the
+  system refuses executable memory (MemoryDenyWriteExecute, SELinux execmem): the JIT is
+  off, and compute runs in the interpreter. QUILLO_JIT=0 says so at the start.`` Compute
+  is then as fast as with `QUILLO_JIT=0`; before, it was 9 to 16% slower than that, with
+  nothing in the log.
 
 A loop goes to machine code by itself, wherever it is: in a function that does other
 things too, or at a script's top. Its first 256 rounds run in the interpreter; a loop that
