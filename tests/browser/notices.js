@@ -6,8 +6,9 @@
     for (let i = 0; i < 200 && !(window[Symbol.for("quillo")] || {}).booted; i++) await tick(30);
     $("#del").click();
     await tick(100);
-    const d = $(".q-dialog");
-    out.dialog = d && d.getAttribute("role");
+    // The question is a modal <dialog>, and the role is its own (FEEDBACK118.md, Q-1891; branch feedback118).
+    const d = $("dialog.q-backdrop");
+    out.dialog = d && d.matches(":modal") && d.getAttribute("role");
     out.title = $(".q-dialog .q-title").textContent;
     out.focus = document.activeElement.className;
     out.waits = $("#n").textContent;
@@ -22,7 +23,9 @@
     $("#del").focus();
     $("#del").click();
     await tick(100);
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    // Escape reaches a modal <dialog> as the browser's `cancel` (a real key is pressed in
+    // tests/feedback118.rs; a script's keydown causes none).
+    $("dialog.q-backdrop").dispatchEvent(new Event("cancel", { cancelable: true }));
     await tick(250);
     out.escaped = $("#n").textContent;
     out.focusBack = document.activeElement.id;

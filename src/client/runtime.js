@@ -2497,6 +2497,10 @@ B.markdown = meta(async (s, o) => {
 // for an answer, and a note that goes by itself. They are markup with q-
 // classes in a host on the page (#q-notices), laid out and styled by the
 // page's CSS: <body data-notices="..."> adds its classes to the host.
+// The question is in the browser's top layer, a modal <dialog>: above every z-index of the
+// page's and above its open modals, where a <div> was under both and its OK took no click; the
+// browser keeps the focus in it and the rest of the page out of reach
+// (FEEDBACK118.md, Q-1890, Q-1891, Q-1893; branch feedback118).
 function noticeHost() {
   let h = docDo("getElementById", "q-notices");
   if (!h) {
@@ -2512,6 +2516,37 @@ function noticeEl(tag, cls, text) {
   if (cls) e.className = cls;
   if (text != null) e.textContent = text;
   return e;
+}
+// Quillo's own rules for its notices. The browser's dialog and popover boxes are undone, so that
+// the page's rules for `.q-backdrop` and `.q-toasts` lay them out as they did a <div>. What the
+// page left alone gets a plain look, `q-plain`: the question in a box at the centre of a dim,
+// the notes in a corner (the host's place, `toasts-bottom-left`, says which). Each rule is
+// inside `:where()`, which weighs nothing: any rule of the page's wins, with no `!important`.
+// A constructed sheet, which a policy that refuses inline styles lets through (measured in
+// Chrome under `default-src 'self'`); a browser with none (Safari before 16.4) gets a <style>
+// (FEEDBACK118.md, Q-1892, Q-1893; branch feedback118).
+const NOTICE_CSS = ":where(dialog.q-backdrop){position:fixed;inset:0;width:auto;height:auto;max-width:none;max-height:none;margin:0;padding:0;border:0;color:inherit;background:rgb(0 0 0/.45)}" +
+  ":where(dialog.q-backdrop[open]){display:grid;place-items:center}" +
+  ":where(.q-dialog.q-plain){max-width:30em;margin:1em;padding:1em 1.25em;border-radius:.5em;color:CanvasText;background:Canvas}" +
+  ":where(.q-toasts){inset:auto;width:auto;height:auto;margin:0;padding:0;border:0;overflow:visible;color:inherit;background:none}" +
+  ":where(.q-toasts.q-plain){top:1em;right:1em;display:grid;gap:.5em;max-width:calc(100% - 2em)}" +
+  ":where(.q-notices[class*=toasts-bottom-] .q-toasts.q-plain){top:auto;bottom:1em}" +
+  ":where(.q-notices[class*=toasts-top-left] .q-toasts.q-plain,.q-notices[class*=toasts-bottom-left] .q-toasts.q-plain){right:auto;left:1em}" +
+  ":where(.q-notices[class*=toasts-top-center] .q-toasts.q-plain,.q-notices[class*=toasts-bottom-center] .q-toasts.q-plain){right:auto;left:50%;translate:-50%}" +
+  ":where(.q-toast.q-plain){display:flex;gap:.75em;padding:.5em .75em;border-radius:.5em;color:CanvasText;background:Canvas;box-shadow:0 1px 6px rgb(0 0 0/.35)}";
+// What the page gave no colour and no background of its own.
+const noticePlain = (el) => { const s = getComputedStyle(el); return s.backgroundColor === "rgba(0, 0, 0, 0)" && s.color === getComputedStyle(el.parentNode).color; };
+let noticeSheet = false;
+function noticeCss() {
+  if (noticeSheet) return;
+  noticeSheet = true;
+  try {
+    const s = new CSSStyleSheet();
+    s.replaceSync(NOTICE_CSS);
+    docSet("adoptedStyleSheets", [...docGet("adoptedStyleSheets"), s]);
+  } catch (_) {
+    docGet("head").appendChild(noticeEl("style", "", NOTICE_CSS));
+  }
 }
 // `ask`'s own buttons in the page's language: the program's `quillo.ok` and `quillo.cancel`
 // when it translates them, else these (FEEDBACK30.md, Q-377; branch feedback27-35-fixes).
@@ -2533,13 +2568,14 @@ const askWords = () => {
 B.ask = meta((message, options) => Probe !== null ? probeStop() : new Promise((resolve) => {
   const o = options == null ? {} : M(options, "ask", 2);
   const host = noticeHost(), before = docGet("activeElement");
-  const back = noticeEl("div", "q-backdrop");
+  noticeCss();
+  const back = noticeEl("dialog", "q-backdrop");
   const box = noticeEl("div", "q-dialog" + (o.tone ? " q-" + display(o.tone) : ""));
-  box.setAttribute("role", "alertdialog");
-  box.setAttribute("aria-modal", "true");
+  // The <dialog> is what a screen reader meets, so the role and the names are its own.
+  back.setAttribute("role", "alertdialog");
   const id = "q-" + Math.random().toString(36).slice(2);
-  if (o.title != null) { const h = noticeEl("h2", "q-title", display(o.title)); h.id = id + "-t"; box.appendChild(h); box.setAttribute("aria-labelledby", h.id); }
-  const p = noticeEl("p", "q-message", display(message)); p.id = id + "-m"; box.appendChild(p); box.setAttribute("aria-describedby", p.id);
+  if (o.title != null) { const h = noticeEl("h2", "q-title", display(o.title)); h.id = id + "-t"; box.appendChild(h); back.setAttribute("aria-labelledby", h.id); }
+  const p = noticeEl("p", "q-message", display(message)); p.id = id + "-m"; box.appendChild(p); back.setAttribute("aria-describedby", p.id);
   const row = noticeEl("div", "q-actions");
   const words = askWords();
   const no = noticeEl("button", "q-cancel", o.cancel != null ? display(o.cancel) : words[1]);
@@ -2549,41 +2585,111 @@ B.ask = meta((message, options) => Probe !== null ? probeStop() : new Promise((r
   box.appendChild(row);
   back.appendChild(box);
   host.appendChild(back);
+  back.showModal();
+  if (noticePlain(box)) box.classList.add("q-plain");
   requestAnimationFrame(() => back.classList.add("q-open"));
+  let waits = true;
   const done = (answer) => {
-    docOff("keydown", keys, true);
+    if (!waits) return;
+    waits = false;
+    // Closed at once, so that the page is in reach again as the handler goes on; the page's own
+    // rules may show it for its way out (`q-open` gone) until it is taken away.
+    back.close();
     back.classList.remove("q-open");
     setTimeout(() => back.remove(), 160);
     if (before && before.focus) before.focus();
     resolve(answer);
   };
-  const keys = (e) => {
-    if (e.key === "Escape") { e.preventDefault(); done(false); }
-    else if (e.key === "Tab") { e.preventDefault(); (docGet("activeElement") === yes ? no : yes).focus(); }
-  };
-  docOn("keydown", keys, true);
+  // Escape is the browser's `cancel`; a dialog the page's own script closed says no too, so
+  // the handler does not wait for an answer nobody can give.
+  back.addEventListener("cancel", (e) => { e.preventDefault(); done(false); });
+  back.addEventListener("close", () => done(false));
   yes.onclick = () => done(true);
   no.onclick = () => done(false);
   back.onclick = (e) => { if (e.target === back) done(false); };
   // A dangerous question starts on "Cancel".
   (o.tone === "danger" ? no : yes).focus();
 }), "ask", ["message", "options"]);
+// The notes' list is a popover, so it is in the top layer too, above every z-index. A popover
+// outside an open modal is drawn but takes no click, so while a modal is open the list is
+// inside it: in `ask`'s own, or in the page's (the UI kit's Modal, Sheet, Lightbox) within a
+// holder that has the host's classes, for the page's rules by place
+// (`.q-notices.toasts-top-left .q-toasts`), and no box of its own. While a note is shown the
+// page is watched, and the list follows: into a modal that opens, out of one that closes or
+// is taken away, which would take the notes with it. With no note there is nothing to watch.
+// One kind of page keeps the list as it was, a <div> in the host's flow: a page that placed
+// the host (`.q-notices { position: fixed }`) and gave the list no side of its own, since in
+// the top layer the list would leave the host and land in the window's corner
+// (FEEDBACK118.md, Q-1892; branch feedback118).
+let toasts = null, toastsWatch = null, toastsFlow = false;
+// A holder the list has left goes: it was there for the list alone.
+const leaveHolder = (from) => { if (from && from.id !== "q-notices" && from.classList.contains("q-notices")) from.remove(); };
+function placeToasts() {
+  const host = noticeHost(), a = docGet("activeElement"), all = docDo("querySelectorAll", "dialog:modal");
+  // The modal the person is in (the one on top holds the focus), else the last in the page.
+  const top = (a && a.closest("dialog:modal")) || all[all.length - 1];
+  let home = host;
+  if (top && host.contains(top)) home = top;
+  else if (top) {
+    home = top.querySelector(":scope > .q-notices");
+    if (!home) { home = noticeEl("div", host.className); home.style.display = "contents"; top.appendChild(home); }
+  }
+  const from = toasts.parentNode;
+  if (from !== home) {
+    home.appendChild(toasts);
+    leaveHolder(from);
+  }
+  // A browser with no popovers (Safari before 17) shows the list as the <div> it is.
+  if (toasts.showPopover && !toasts.matches(":popover-open")) toasts.showPopover();
+}
 B.notify = meta((message, options) => {
   if (Probe !== null) return null;
   const o = options == null ? {} : M(options, "notify", 2);
-  const host = noticeHost();
-  let list = host.querySelector(".q-toasts");
-  if (!list) { list = noticeEl("div", "q-toasts"); list.setAttribute("role", "status"); list.setAttribute("aria-live", "polite"); host.appendChild(list); }
+  noticeCss();
+  if (!toasts) {
+    toasts = noticeEl("div", "q-toasts");
+    toasts.setAttribute("role", "status");
+    toasts.setAttribute("aria-live", "polite");
+    toastsWatch = new MutationObserver(placeToasts);
+  }
   const t = noticeEl("div", "q-toast" + (o.tone ? " q-" + display(o.tone) : ""));
   if (o.title != null) t.appendChild(noticeEl("b", "q-title", display(o.title)));
   t.appendChild(noticeEl("span", "q-message", display(message)));
   const x = noticeEl("button", "q-close", "×");
   x.type = "button";
   x.setAttribute("aria-label", "Close");
-  const close = () => { t.classList.remove("q-open"); setTimeout(() => t.remove(), 160); };
+  const close = () => {
+    t.classList.remove("q-open");
+    setTimeout(() => {
+      t.remove();
+      // The last note gone: the list leaves the page, and nothing is watched.
+      if (!toasts.firstChild) { toastsWatch.disconnect(); const from = toasts.parentNode; toasts.remove(); leaveHolder(from); }
+    }, 160);
+  };
   x.onclick = close;
   t.appendChild(x);
-  list.appendChild(t);
+  if (!toasts.firstChild) {
+    // The first note: what the page made of the list, read in the host. A side reads as it
+    // was written (`auto`) while the list has no box, not as the pixels it came to.
+    const host = noticeHost();
+    host.appendChild(toasts);
+    toasts.classList.remove("q-plain");
+    toasts.removeAttribute("popover");
+    toasts.style.display = "none";
+    const s = getComputedStyle(toasts);
+    const sides = s.top !== "auto" || s.right !== "auto" || s.bottom !== "auto" || s.left !== "auto";
+    toasts.style.display = "";
+    toastsFlow = !sides && /fixed|absolute|sticky/.test(getComputedStyle(host).position);
+    // A list placed nowhere, in a host left in the page's flow, goes to Quillo's corner.
+    if (!sides && !toastsFlow) toasts.classList.add("q-plain");
+    if (!toastsFlow) {
+      toasts.setAttribute("popover", "manual");
+      toastsWatch.observe(docGet("documentElement"), { childList: true, subtree: true, attributes: true, attributeFilter: ["open"] });
+    }
+  }
+  toasts.appendChild(t);
+  if (!toastsFlow) placeToasts();
+  if (noticePlain(t)) t.classList.add("q-plain");
   requestAnimationFrame(() => t.classList.add("q-open"));
   setTimeout(close, (o.seconds != null ? +o.seconds : 4) * 1000);
   return null;

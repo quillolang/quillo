@@ -45,20 +45,20 @@
     out.zeroError = window.__quilloErrors.slice(before);
     out.zeroLeft = text("#range-out");
 
-    // Tab in the dialog goes between its two buttons, and nowhere else.
+    // The dialog is a modal <dialog>: the focus goes between its two buttons, and nowhere else
+    // (FEEDBACK118.md, Q-1891; branch feedback118: the browser keeps it there, where Quillo's own
+    // keydown handler did; real Tab keys are pressed in tests/feedback118.rs).
     $("#ask").click();
     await until(() => $(".q-dialog"));
     await tick(50);
     const focus = () => document.activeElement && document.activeElement.className;
-    const tab = (shift) => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: !!shift, bubbles: true, cancelable: true }));
     out.tabs = [focus()];
-    tab();
+    $(".q-dialog .q-cancel").focus();
     out.tabs.push(focus());
-    tab(true);
+    $(".q-dialog .q-ok").focus();
     out.tabs.push(focus());
-    // Focus somewhere else on the page: Tab brings it back to the dialog.
+    // Focus somewhere else on the page: it is out of reach, and the focus stays in the dialog.
     $("#ask").focus();
-    tab();
     out.tabs.push(focus());
     $(".q-dialog .q-cancel").focus();
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));

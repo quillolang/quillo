@@ -109,8 +109,8 @@ fn run_page(chrome: &Path, app: &str, path: &str, script: &str, args: &[&str]) -
 /// a field neither the event nor the element has); HTML made by raw() or
 /// markdown() goes as a request's body as text/html unless the call names a
 /// type; `range` with a step counts up, down, and not at all, and a step of 0
-/// is an error; Tab in the dialog goes between its buttons and brings focus
-/// back from the page; a list beside other elements in its parent is emptied
+/// is an error; the focus in the dialog goes between its buttons and the page
+/// cannot take it; a list beside other elements in its parent is emptied
 /// and filled again, all its keys new, and moved without moveBefore with the
 /// same elements; an idempotent call without crypto.randomUUID gets a key of
 /// 32 hex digits, one for two clicks and another for the next payment.
