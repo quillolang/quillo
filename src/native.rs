@@ -1645,16 +1645,9 @@ fn no_build() -> bool {
 }
 
 /// Who turned building off, for a refusal's words: under `--sandbox` nothing is built at a start
-/// (src/main.rs, `sandbox_asked`), with no `--no-build` given (FEEDBACK119.md, Q-1911; branch
-/// feedback119).
-fn off_by() -> &'static str {
-    if crate::policy::sandbox() != 0 {
-        "--sandbox"
-    } else {
-        "--no-build"
-    }
-}
-
+/// (src/main.rs, `sandbox_asked`), with no `--no-build` given. Such a start has a complete
+/// quillo.confirmed, so each of its plugins is one confirmed by its SHA-256 or pinned by the
+/// policy: the two refusals that say this (FEEDBACK119.md, Q-1911; branch feedback119).
 fn off_how() -> &'static str {
     if crate::policy::sandbox() != 0 {
         "--sandbox builds nothing at a start: `quillo build` does, before it"
@@ -1971,9 +1964,9 @@ fn build_with(qwer: &Path, here: bool) -> Result<(PathBuf, Parsed), String> {
         // A library of the same content, from a Quillo whose glue was another: said, as a deploy
         // after an upgrade meets it (FEEDBACK55.md, Q-809 and Q-812; branch feedback55).
         if first_glue_lib(qwer, &src).is_file() {
-            return Err(format!("{} was built by an older Quillo, whose libraries this one cannot load, and {} says not to build it here: run `quillo build` once where Rust is, and bring .quillo along", qwer.display(), off_by()));
+            return Err(format!("{} was built by an older Quillo, whose libraries this one cannot load, and --no-build says not to build it here: run `quillo build` once where Rust is, and bring .quillo along", qwer.display()));
         }
-        return Err(format!("{} is not built, and {} says not to build it here: build it with `quillo build` and bring .quillo along", qwer.display(), off_by()));
+        return Err(format!("{} is not built, and --no-build says not to build it here: build it with `quillo build` and bring .quillo along", qwer.display()));
     }
     build_now(qwer, &abs, &parsed, &lib)?;
     Ok((lib, parsed))

@@ -907,8 +907,9 @@ or 2 (all that was asked), beside `quillo_sandbox_landlock_abi`.
   writable, and the start says so.
 - What was not there at the start. A rule is for the file or folder that is there when
   the program starts: a confirmed path made later is not reached (the start names each),
-  and a folder put in place of a confirmed one (a log folder rotated by renaming it) is
-  not written until a restart.
+  unless a folder above it is under a rule: a file read in the program's own folder, a
+  file written in a folder that is written. A folder put in place of a confirmed one (a
+  log folder rotated by renaming it) is not written until a restart.
 - A change while it runs. The kernel's rules are put once and can only be narrowed: a
   path or a host added to `quillo.confirmed`, or to the policy, under `--watch` or
   `--reload` is reached after a restart.

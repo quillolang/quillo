@@ -5122,6 +5122,42 @@ fn effects_command(files: &[String]) -> i32 {
 mod tests {
     use super::*;
 
+    /// What the system's own hold is told of the confirmed paths (FEEDBACK119.md, Q-1911; branch
+    /// feedback119).
+    #[test]
+    fn the_reach_of_the_confirmed_paths() {
+        let base = std::env::temp_dir().join(format!("quillo-confirm-reach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("data")).unwrap();
+        std::fs::create_dir_all(base.join("uploads")).unwrap();
+        std::fs::write(base.join("notes.txt"), "x").unwrap();
+        let base = base.canonicalize().unwrap();
+        let items = |names: &[&str]| names.iter().map(|n| (n.to_string(), vec![1])).collect::<Items>();
+        let main = Block { files: items(&["notes.txt", "uploads/", "data/{tenant}/in.csv", "ünï/later.txt"]), writes: items(&["uploads/", "data/{tenant}.db", "{tenant}.log", "out.txt"]), ..Default::default() };
+        // A second file of the program confirmed for some of the same: each path once.
+        let kit = Block { files: items(&["notes.txt", "uploads/"]), writes: items(&["out.txt"]), ..Default::default() };
+        let r = reach_of(&[main.clone(), kit], &base);
+        // A folder as confirmed; a tenant's path is the folder its names are made in; a path not
+        // there yet is where it will be; a name in unicode is kept.
+        assert_eq!(r.read, vec![(base.join("data"), true), (base.join("notes.txt"), false), (base.join("uploads"), true), (base.join("ünï").join("later.txt"), false)]);
+        // `{tenant}.log` is made in the program's own folder.
+        assert_eq!(r.write, vec![(base.join("data"), true), (base.join("out.txt"), false), (base.join("uploads"), true), (base.clone(), true)]);
+        assert!(r.unreal.is_empty(), "{:?}", r.unreal);
+        // A link to nothing leads nowhere the kernel can be told of: named, once, as confirmed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("nothing-there"), base.join("link")).unwrap();
+            let linked = Block { files: items(&["link", "link/x.txt"]), writes: items(&["link"]), ..Default::default() };
+            let r = reach_of(&[linked.clone(), linked], &base);
+            assert!(r.read.is_empty() && r.write.is_empty(), "{:?}", r);
+            assert_eq!(r.unreal, vec!["link".to_string(), "link/x.txt".to_string()]);
+        }
+        // Nothing confirmed, no file: nothing.
+        assert_eq!(reach_of(&[], &base), Reach::default());
+        assert_eq!(reach_of(&[Block::default()], &base), Reach::default());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn hosts_written_out() {
         assert_eq!(host_of("https://API.example.com/x", true).as_deref(), Some("api.example.com"));

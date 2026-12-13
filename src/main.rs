@@ -2822,8 +2822,12 @@ fn sandbox_hold(path: &Path, port: Option<u16>, listen: Option<&Path>) -> Result
     if held.any() {
         eprintln!("quillo: {}", held.line(&rules));
     }
-    for note in &rules.notes {
-        eprintln!("quillo: sandbox: {}", note);
+    // What the rules on files leave to say, where the kernel holds files: elsewhere nothing is
+    // refused, so nothing of it is true.
+    if held.abi >= 1 {
+        for note in &rules.notes {
+            eprintln!("quillo: sandbox: {}", note);
+        }
     }
     // No layer says which effects are allowed, so all are: said, as the hold is then the files'
     // alone for a plugin that starts a program or opens a port.

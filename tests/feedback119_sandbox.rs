@@ -217,6 +217,90 @@ fn q1911_a_command_it_does_not_hold_says_so_and_strict_does_not_start_it() {
 }
 
 #[test]
+fn q1911_migrate_draft_says_it_is_not_held_and_strict_does_not_start_it() {
+    let d = folder("migrate", HELLO, Some(SANDBOX));
+    confirm(&d);
+    // No table is declared: the program is started, and nothing is drafted for it (which ends
+    // `migrate draft` with 1, sandbox or none).
+    const NOTHING: &str = "quillo: nothing is drafted for main.qwe: it declares no table";
+    let (code, said) = quillo(&d, &["migrate", "draft", "main.qwe"]);
+    assert_eq!(code, Some(1), "{}", said);
+    assert_eq!(not_held(&said), Some("`quillo migrate` (it holds `quillo run` and `quillo fcgi` in this version)"), "{}", said);
+    assert!(said.starts_with("hello\n") && said.contains(NOTHING), "{}", said);
+    // Strict: not started, so the program's top level did not run.
+    std::fs::write(d.join("quillo.policy"), STRICT).unwrap();
+    let (code, said) = quillo(&d, &["migrate", "draft", "main.qwe"]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("asks for the sandbox, which holds `quillo run` and `quillo fcgi`, not `quillo migrate`, in this version: so it does not start"), "{}", said);
+    assert!(!said.contains("hello"), "{}", said);
+    // No policy asks: nothing is said of it.
+    std::fs::remove_file(d.join("quillo.policy")).unwrap();
+    let (code, said) = quillo(&d, &["migrate", "draft", "main.qwe"]);
+    assert_eq!(code, Some(1), "{}", said);
+    assert!(said.starts_with("hello\n") && said.contains(NOTHING), "{}", said);
+    assert!(!said.contains("quillo: sandbox"), "{}", said);
+}
+
+/// A server started with `--sandbox` on a port the system gives: the port is bound before the
+/// hold (the kernel's rules name it), and it is the one served, by one instance and by several
+/// (each binds it again). On every system: where there is no kernel to hold it, the start goes
+/// on the same way.
+#[test]
+fn q1911_a_port_the_system_gives_is_bound_before_the_hold_and_served() {
+    let d = folder("port0", "route GET / = \"hello\"\n", None);
+    confirm(&d);
+    for (name, more) in [("one", &[][..]), ("instances", &["--instances", "2"][..]), ("workers", &["--workers", "1"][..])] {
+        let log = d.join(format!("log-{}", name));
+        let mut args = vec!["run", "main.qwe", "--sandbox", "--port", "0"];
+        args.extend(more);
+        let mut c = quillo_command(&d, &args);
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(std::fs::File::create(&log).unwrap());
+        let mut g = support::Guard::new(c.spawn().unwrap());
+        let port = support::port_in_log(&mut g.0, &log, Duration::from_secs(60));
+        assert_ne!(port, 0, "{}", name);
+        for _ in 0..4 {
+            assert_eq!(support::send(port, "GET", "/", &[], "").body, "hello", "{}", name);
+        }
+        let said = std::fs::read_to_string(&log).unwrap();
+        // What holds, or what does not, is said once; a kernel that holds TCP names the port given.
+        assert!(said.contains("quillo: sandbox: "), "{}", said);
+        if let Some(line) = said.lines().find(|l| l.starts_with("quillo: sandbox: Landlock") && l.contains("TCP: bind ")) {
+            let bound = line.split("TCP: bind ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next());
+            assert_eq!(bound, Some(port.to_string().as_str()), "{}", line);
+        }
+    }
+    // An address that is not this machine's (TEST-NET-3): said as a listen that fails is, before
+    // anything is held or started.
+    let (code, said) = quillo(&d, &["run", "main.qwe", "--sandbox", "--port", "0", "--host", "203.0.113.7"]);
+    assert_eq!(code, Some(1), "{}", said);
+    assert!(said.contains("quillo: cannot listen on 203.0.113.7:0: 203.0.113.7 is not an address of this machine"), "{}", said);
+    assert!(!said.contains("quillo: sandbox: Landlock"), "{}", said);
+}
+
+/// The sandbox asked for by the host's layer, on a system with no Landlock: said as the
+/// program's own layer's is, and "strict" there names the host's file.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn q1911_a_hosts_layer_that_asks_for_it_is_answered_the_same_where_nothing_holds() {
+    let d = folder("host-elsewhere", HELLO, None);
+    confirm(&d);
+    let host = support::temp_dir("f119-sandbox-hosts-file").join("policy.toml");
+    std::fs::write(&host, "[run]\nsandbox = true\n").unwrap();
+    // The word of a test on the kernel changes nothing here, taken or not.
+    for word in ["", "8", "0"] {
+        let (code, said) = quillo_with(&d, &["run", "main.qwe"], &[("QUILLO_POLICY_PATH", host.to_str().unwrap()), ("QUILLO_SANDBOX_ABI_FOR_TESTS", word)]);
+        assert_eq!(code, Some(0), "{:?}: {}", word, said);
+        assert_eq!(not_held(&said), Some("files and TCP ports (this system has no Landlock: Linux only); the system calls an escape makes (seccomp); no new privileges"), "{:?}: {}", word, said);
+        assert!(said.starts_with("hello\n"), "{:?}: {}", word, said);
+    }
+    std::fs::write(&host, STRICT).unwrap();
+    let (code, said) = quillo_with(&d, &["run", "main.qwe"], &[("QUILLO_POLICY_PATH", host.to_str().unwrap())]);
+    assert_eq!(code, Some(2), "{}", said);
+    assert!(said.contains("policy.toml (run.sandbox = \"strict\") asks for all of it: so it does not start"), "{}", said);
+    assert!(!said.contains("hello"), "{}", said);
+}
+
+#[test]
 fn q1911_the_help_and_the_policy_listing_name_it() {
     let d = folder("help", HELLO, Some(STRICT));
     let (code, said) = quillo(&d, &["run", "--help"]);
@@ -606,6 +690,180 @@ route GET /plugin/connect = connect_any(request.query.a)
         let held = start("host", &[], &[("QUILLO_POLICY_PATH", host.to_str().unwrap()), ("QUILLO_SANDBOX_ABI_FOR_TESTS", "0")]);
         assert!(held.line().starts_with(&format!("quillo: sandbox: Landlock {} (files: ", abi.min(8))), "{}", held.said());
         assert_eq!(held.get("/plugin/read?p=/etc/passwd"), "refused: Permission denied (os error 13)");
+    }
+
+    /// Has `c` start under a seccomp filter of the test's own that answers `errno` to the system
+    /// call `nr` (with `arg0`: only where its first argument is that), as a container's profile
+    /// or a unit's `SystemCallFilter=` may.
+    fn answering(c: &mut Command, nr: libc::c_long, arg0: Option<u32>, errno: i32) {
+        use std::os::unix::process::CommandExt;
+        const LOAD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+        const EQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+        const RET: u16 = 0x06; // BPF_RET | BPF_K
+        const ALLOW: u32 = 0x7fff_0000;
+        let refuse = 0x0005_0000 | errno as u32;
+        let ins = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
+        // seccomp_data: the call's number at 0, its first argument at 16.
+        let program = match arg0 {
+            Some(first) => vec![ins(LOAD, 0, 0, 0), ins(EQ, 0, 3, nr as u32), ins(LOAD, 0, 0, 16), ins(EQ, 0, 1, first), ins(RET, 0, 0, refuse), ins(RET, 0, 0, ALLOW)],
+            None => vec![ins(LOAD, 0, 0, 0), ins(EQ, 0, 1, nr as u32), ins(RET, 0, 0, refuse), ins(RET, 0, 0, ALLOW)],
+        };
+        // SAFETY: between fork and exec only `prctl` is called, on memory made before the fork.
+        unsafe {
+            c.pre_exec(move || {
+                let prog = libc::sock_fprog { len: program.len() as u16, filter: program.as_ptr() as *mut libc::sock_filter };
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog as *const libc::sock_fprog) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// A start that must end by itself: how it ended, and its log. One that goes on is stopped
+    /// here, and fails the test.
+    fn ended(mut c: Command, log: &Path) -> (Option<i32>, String) {
+        let mut child = c.spawn().unwrap();
+        support::stop_with_tests(&child);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return (status.code(), std::fs::read_to_string(log).unwrap());
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the start went on: {}", std::fs::read_to_string(log).unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A started server under such a filter.
+    fn start_answering(name: &str, args: &[&str], nr: libc::c_long, arg0: Option<u32>, errno: i32) -> Started {
+        let (mut c, log) = command(name, args, &[]);
+        answering(&mut c, nr, arg0, errno);
+        let mut g = support::Guard::new(c.spawn().unwrap());
+        let port = support::port_in_log(&mut g.0, &log, Duration::from_secs(60));
+        Started { g, port, log }
+    }
+
+    /// The hold itself refused by the system, at each of its steps: the start says which, and
+    /// stops, with nothing served half held.
+    #[test]
+    fn q1911_where_the_system_refuses_the_hold_itself_it_does_not_start() {
+        let plain = app().plain.to_str().unwrap();
+        let mut cases = vec![
+            ("nnp", libc::SYS_prctl, Some(libc::PR_SET_NO_NEW_PRIVS as u32), "quillo: sandbox: no new privileges could not be set (Operation not permitted (os error 1)): so it does not start"),
+            ("filter", libc::SYS_prctl, Some(libc::PR_SET_SECCOMP as u32), "quillo: sandbox: the seccomp filter was not taken (Operation not permitted (os error 1)): so it does not start"),
+        ];
+        // Landlock's own last step, where the kernel has Landlock.
+        if kernel_abi().is_some() {
+            cases.push(("rules", libc::SYS_landlock_restrict_self, None, "quillo: sandbox: Landlock: the rules were not put in force ("));
+        }
+        for (name, nr, arg0, says) in cases {
+            let (mut c, log) = command(&format!("refused-{}", name), &["--sandbox", "--policy", plain], &[]);
+            answering(&mut c, nr, arg0, libc::EPERM);
+            let (code, said) = ended(c, &log);
+            assert_eq!(code, Some(1), "{}: {}", name, said);
+            assert!(said.contains(says) && said.contains("so it does not start"), "{}: {}", name, said);
+            // No line says what holds, and no port was listened on.
+            assert!(!said.contains("quillo: sandbox: Landlock ") && !said.contains("quillo: sandbox: seccomp") && support::port_said_in(&log).is_none(), "{}: {}", name, said);
+        }
+    }
+
+    /// The Landlock calls refused to the process, or a kernel that has none or has it turned
+    /// off: the start says which, goes on held by seccomp alone, and "strict" does not start.
+    #[test]
+    fn q1911_a_process_with_no_landlock_is_told_why_and_strict_does_not_start() {
+        let a = app();
+        let cases = [
+            ("refused", libc::EPERM, "the Landlock calls are refused to this process: a seccomp filter of its container's or its unit's (systemd: `SystemCallFilter=@sandbox` allows them)"),
+            ("off", libc::EOPNOTSUPP, "Landlock is in this kernel and not turned on: `landlock` is not in its `lsm=`"),
+            ("none", libc::ENOSYS, "this kernel has no Landlock: Linux 5.13 has"),
+        ];
+        for (name, errno, why) in cases {
+            let held = start_answering(&format!("no-landlock-{}", name), &["--sandbox", "--policy", a.plain.to_str().unwrap()], libc::SYS_landlock_create_ruleset, None, errno);
+            let said = held.said();
+            assert_eq!(held.line(), "quillo: sandbox: seccomp (37 calls refused, no program run), no new privileges", "{}: {}", name, said);
+            assert_eq!(not_held(&said), Some(format!("files and TCP ports ({})", why).as_str()), "{}: {}", name, said);
+            // Files are not held; the shell still is, by seccomp.
+            assert!(held.get("/plugin/read?p=/etc/passwd").starts_with("read "), "{}", name);
+            assert_eq!(held.get("/plugin/run?c=echo%20shell"), "refused: Operation not permitted (os error 1)", "{}", name);
+            drop(held);
+            let (mut c, log) = command(&format!("no-landlock-strict-{}", name), &["--policy", a.strict.to_str().unwrap()], &[]);
+            answering(&mut c, libc::SYS_landlock_create_ruleset, None, errno);
+            let (code, said) = ended(c, &log);
+            assert_eq!(code, Some(2), "{}: {}", name, said);
+            assert_eq!(not_held(&said), Some(format!("files and TCP ports ({})", why).as_str()), "{}: {}", name, said);
+            assert!(said.contains("(run.sandbox = \"strict\") asks for all of it: so it does not start"), "{}: {}", name, said);
+        }
+    }
+
+    /// Where the system gives no memfd a library can be mapped from (`vm.memfd_noexec`), a held
+    /// plugin's private copy is a file in the start's own temporary folder, the only one the
+    /// rules let it write: it loads, and is held as any.
+    #[test]
+    fn q1911_with_no_memfd_a_held_plugin_loads_from_the_starts_own_temporary_folder() {
+        if kernel_abi().is_none() {
+            return;
+        }
+        let plain = app().plain.to_str().unwrap();
+        let maps = |s: &Started| std::fs::read_to_string(format!("/proc/{}/maps", s.g.0.id())).unwrap();
+        // As a start has it: the library is mapped from a memfd.
+        let usual = start("memfd", &["--sandbox", "--policy", plain], &[]);
+        assert_eq!(usual.get("/plugin/read?p=/etc/passwd"), "refused: Permission denied (os error 13)");
+        assert!(maps(&usual).contains("memfd:quillo-"), "{}", maps(&usual));
+        drop(usual);
+        let held = start_answering("no-memfd", &["--sandbox", "--policy", plain], libc::SYS_memfd_create, None, libc::EACCES);
+        assert_eq!(held.get("/"), "hello", "{}", held.said());
+        assert_eq!(held.get("/plugin/read?p=/etc/passwd"), "refused: Permission denied (os error 13)", "{}", held.said());
+        assert_eq!(held.get("/plugin/run?c=echo%20shell"), "refused: Operation not permitted (os error 1)");
+        let mapped = maps(&held);
+        assert!(!mapped.contains("memfd:quillo-") && mapped.contains("/quillo-sbx-"), "{}", mapped);
+    }
+
+    /// No temporary folder to make the start's own in: said, and not started.
+    #[test]
+    fn q1911_without_a_temporary_folder_of_its_own_it_does_not_start() {
+        let nowhere = support::temp_dir("f119-sandbox-notemp").join("nowhere");
+        let (c, log) = command("no-temp", &["--sandbox", "--policy", app().plain.to_str().unwrap()], &[("TMPDIR", nowhere.to_str().unwrap())]);
+        let (code, said) = ended(c, &log);
+        assert_eq!(code, Some(1), "{}", said);
+        assert!(said.contains(&format!("quillo: sandbox: cannot use the temporary folder {}: ", nowhere.display())) && said.contains(": so it does not start"), "{}", said);
+        assert!(!nowhere.exists(), "the folder was made");
+    }
+
+    /// A confirmed path that is not there at the start: the start names the one no rule reaches,
+    /// and not the one a rule does (a file read in the program's own folder).
+    #[test]
+    fn q1911_the_start_names_what_is_not_there_and_no_rule_reaches() {
+        if kernel_abi().is_none() {
+            return;
+        }
+        let d = folder("later", "route GET / = \"hello\"\nroute GET /in = read_file(\"later.txt\") ?? \"no file\"\nroute writes GET /made = write_file(\"made/log.txt\", \"a line\")\n", Some("[effects]\nallow = [\"fs\"]\n"));
+        let d = d.canonicalize().unwrap();
+        confirm(&d);
+        let log = d.join("log");
+        let mut c = quillo_command(&d, &["run", "main.qwe", "--sandbox", "--port", "0"]);
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(std::fs::File::create(&log).unwrap());
+        let mut g = support::Guard::new(c.spawn().unwrap());
+        let port = support::port_in_log(&mut g.0, &log, Duration::from_secs(60));
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(said.contains(&format!("quillo: sandbox: not there at the start, so not reached later: {}\n", d.join("made/log.txt").display())), "{}", said);
+        assert!(!said.contains("later.txt"), "{}", said);
+        // A policy names the effects: the note for a start with none is not said.
+        assert!(!said.contains("no policy says which effects are allowed"), "{}", said);
+        assert_eq!(support::send(port, "GET", "/in", &[], "").body, "no file");
+        // Made now: the file in the program's folder is read, the folder is not written.
+        std::fs::write(d.join("later.txt"), "now here").unwrap();
+        std::fs::create_dir(d.join("made")).unwrap();
+        assert_eq!(support::send(port, "GET", "/in", &[], "").body, "now here");
+        let made = support::send(port, "GET", "/made", &[], "");
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(made.status, 500, "{}", said);
+        assert!(!d.join("made/log.txt").exists());
+        assert!(said.contains("permission denied (--sandbox holds this start to the policy and quillo.confirmed"), "{}", said);
     }
 
     #[test]

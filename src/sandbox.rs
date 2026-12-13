@@ -204,7 +204,9 @@ pub fn rules(s: &Start) -> Rules {
     for c in s.cache.iter().filter(|c| there(c)) {
         push(&mut r.read, real(c));
     }
-    let mut absent: Vec<String> = s.reach.unreal.clone();
+    // What is not there at the start, to read and to write: said at the end, unless a rule for a
+    // folder above it reaches it once it is made.
+    let (mut absent_read, mut absent_write): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
     let mut writable_program = false;
     let mut writes: Vec<PathBuf> = Vec::new();
     for (p, folder) in &s.reach.write {
@@ -212,7 +214,7 @@ pub fn rules(s: &Start) -> Rules {
         // and where a file not there yet is made.
         match if *folder { Some(p.as_path()) } else { p.parent() } {
             Some(f) if there(f) => push(&mut writes, real(f)),
-            _ => absent.push(p.display().to_string()),
+            _ => push(&mut absent_write, p.clone()),
         }
     }
     for folder in &s.allow_paths {
@@ -225,7 +227,7 @@ pub fn rules(s: &Start) -> Rules {
             if there(&folder) {
                 push(&mut writes, real(&folder));
             } else {
-                absent.push(folder.display().to_string());
+                push(&mut absent_write, folder);
             }
         }
     }
@@ -243,7 +245,7 @@ pub fn rules(s: &Start) -> Rules {
         if there(p) {
             push(&mut r.read, real(p));
         } else {
-            absent.push(p.display().to_string());
+            push(&mut absent_read, p.clone());
         }
     }
     for f in s.tls.iter().cloned().chain(s.dbs.iter().flat_map(|d| db_files(d))) {
@@ -304,6 +306,13 @@ pub fn rules(s: &Start) -> Rules {
     if writable_program {
         r.notes.push("the program's own folder is written to (a database, a socket or a confirmed path is in it), so what runs can change the program's files: keep what is written in a folder of its own (data/)".to_string());
     }
+    // A path under a folder the rules name is reached when it is made: a file read in the
+    // program's own folder, one written in a folder that is written. The rest is said. (A rule to
+    // write is one to read too.)
+    let under = |p: &Path, rules: &[PathBuf]| rules.iter().any(|f| p.starts_with(f));
+    let mut absent: Vec<String> = s.reach.unreal.clone();
+    absent.extend(absent_write.iter().filter(|p| !under(p, &r.write)).map(|p| p.display().to_string()));
+    absent.extend(absent_read.iter().filter(|p| !under(p, &r.read) && !under(p, &r.write)).map(|p| p.display().to_string()));
     absent.sort();
     absent.dedup();
     if !absent.is_empty() {
@@ -491,12 +500,22 @@ fn private_temp_in(base: &Path, pid: u32) -> Result<PathBuf, String> {
     }
     let dir = base.join(format!("{}{}-{}", NAME, pid, crate::service::new_id(12)));
     std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("cannot make the start's temporary folder {}: {}", dir.display(), e))?;
-    let m = std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+    alone_or_removed(&dir, me)?;
+    Ok(dir)
+}
+
+/// The folder just made is a folder, no link, user `me`'s, that no one else may enter: one that
+/// is not (a folder above it whose rules give its group a way in) is removed, and said.
+#[cfg(unix)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn alone_or_removed(dir: &Path, me: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
     if !m.file_type().is_dir() || m.uid() != me || m.mode() & 0o077 != 0 {
-        let _ = std::fs::remove_dir(&dir);
+        let _ = std::fs::remove_dir(dir);
         return Err(format!("the start's temporary folder {} is not this user's alone", dir.display()));
     }
-    Ok(dir)
+    Ok(())
 }
 
 // ---- the main thread ---------------------------------------------------------------------------
@@ -866,8 +885,14 @@ mod linux {
             }
         }
         let status = made.restrict_self().map_err(|e| err("the rules were not put in force", &e))?;
-        if status.ruleset != RulesetStatus::FullyEnforced {
-            return Err(format!("Landlock: the rules are not all in force at ABI {} ({:?})", abi, status.ruleset));
+        all_in_force(status.ruleset, abi)
+    }
+
+    /// The kernel's own word on the rules it took: anything less than all of them, at an ABI it
+    /// said it has, is no hold to go on with.
+    pub fn all_in_force(took: RulesetStatus, abi: i32) -> Result<(), String> {
+        if took != RulesetStatus::FullyEnforced {
+            return Err(format!("Landlock: the rules are not all in force at ABI {} ({:?})", abi, took));
         }
         Ok(())
     }
@@ -928,6 +953,9 @@ mod tests {
         assert_eq!(db_of("file:/var/lib/app/app.db?mode=ro", dir), Db::File(PathBuf::from("/var/lib/app")));
         assert_eq!(db_of(":memory:", dir), Db::Memory);
         assert_eq!(db_of("  ", dir), Db::Memory);
+        // A file with no folder to name: the root itself, a name under no folder.
+        assert_eq!(db_of("/", dir), Db::Other);
+        assert_eq!(db_of("app.db", Path::new("")), Db::Other);
     }
 
     #[test]
@@ -939,7 +967,10 @@ mod tests {
         std::fs::write(d.join("notes.txt"), "x").unwrap();
         let mut s = start(&d, &["db", "fs"]);
         s.reach.write = vec![(d.join("data/app.db"), false), (d.join("uploads"), true)];
-        s.reach.read = vec![(d.join("notes.txt"), false), (d.join("gone.txt"), false)];
+        // Not there: a file in the program's folder, one in a folder that is written, and one
+        // under no rule.
+        let outside = d.parent().unwrap().join(format!("quillo-sandbox-{}-nowhere", std::process::id())).join("x.txt");
+        s.reach.read = vec![(d.join("notes.txt"), false), (d.join("gone.txt"), false), (d.join("uploads/later.png"), false), (outside.clone(), false)];
         s.reach.unreal = vec!["link/".to_string()];
         s.port = Some(8080);
         let r = rules(&s);
@@ -952,8 +983,12 @@ mod tests {
         // (its jobs and ticks), and no resolver.
         assert_eq!(r.connect, Some(vec![8080]));
         assert!(!r.read.iter().any(|p| p.starts_with("/etc/ssl") || p.starts_with("/etc/resolv.conf")));
-        // What is not there is said, once, in order.
-        assert_eq!(r.notes, vec![format!("not there at the start, so not reached later: {}, link/", d.join("gone.txt").display())]);
+        // What is not there and under no rule is said, once, in order: `gone.txt` is read in the
+        // program's folder when it is made, `uploads/later.png` in a folder that is written.
+        assert_eq!(r.notes, vec![format!("not there at the start, so not reached later: {}, link/", outside.display())]);
+        // The same path asked for twice, to read and to write: once.
+        s.reach.write.push((outside.clone(), false));
+        assert_eq!(rules(&s).notes, vec![format!("not there at the start, so not reached later: {}, link/", outside.display())]);
     }
 
     #[test]
@@ -1082,6 +1117,104 @@ mod tests {
         assert!(e.starts_with("cannot make the start's temporary folder "), "{}", e);
         // No held start has made one in this process.
         assert!(super::temp().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_not_this_users_alone_is_removed_and_said() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let base = temp("alone");
+        let me = std::fs::symlink_metadata(&base).unwrap().uid();
+        let make = |name: &str, mode: u32| {
+            let d = base.join(name);
+            std::fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+            // Set outright: the mode a folder is made with is less what the process masks.
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
+            d
+        };
+        // This user's, entered by no one else: kept.
+        let own = make("own", 0o700);
+        assert_eq!(alone_or_removed(&own, me), Ok(()));
+        assert!(own.is_dir());
+        // The limit and one past it: a group that may only look it up, others that may.
+        for (name, mode) in [("group", 0o710), ("others", 0o701), ("all", 0o777)] {
+            let d = make(name, mode);
+            assert_eq!(alone_or_removed(&d, me), Err(format!("the start's temporary folder {} is not this user's alone", d.display())), "{:o}", mode);
+            assert!(!d.exists(), "{} is still there", name);
+        }
+        // Another user's.
+        let d = make("theirs", 0o700);
+        assert!(alone_or_removed(&d, me.wrapping_add(1)).is_err());
+        assert!(!d.exists());
+        // A file, or a link, where the folder should be: said, and what is there is no folder to remove.
+        let file = base.join("file");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(alone_or_removed(&file, me).is_err());
+        assert!(file.exists());
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        assert!(alone_or_removed(&link, me).is_err());
+        assert!(own.is_dir());
+        // Nothing there.
+        assert!(alone_or_removed(&base.join("nowhere"), me).is_err());
+    }
+
+    #[test]
+    fn a_path_to_write_whose_folder_is_not_there_is_said() {
+        let d = temp("absent-write");
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        let mut s = start(&d, &["fs"]);
+        // A file in a folder that is there (its folder is the rule), one in a folder that is not,
+        // a folder that is not.
+        s.reach.write = vec![(d.join("out/a.txt"), false), (d.join("gone/b.txt"), false), (d.join("later"), true)];
+        let r = rules(&s);
+        assert!(r.write.contains(&d.join("out")), "{:?}", r.write);
+        assert!(!r.write.iter().any(|p| p.starts_with(d.join("gone")) || p.starts_with(d.join("later"))), "{:?}", r.write);
+        assert!(!d.join("gone").exists() && !d.join("later").exists());
+        assert_eq!(r.notes, vec![format!("not there at the start, so not reached later: {}, {}", d.join("gone/b.txt").display(), d.join("later").display())]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rules_the_kernel_took_in_part_are_no_hold() {
+        use landlock::RulesetStatus;
+        assert_eq!(linux::all_in_force(RulesetStatus::FullyEnforced, 8), Ok(()));
+        assert_eq!(linux::all_in_force(RulesetStatus::PartiallyEnforced, 6), Err("Landlock: the rules are not all in force at ABI 6 (PartiallyEnforced)".to_string()));
+        assert_eq!(linux::all_in_force(RulesetStatus::NotEnforced, 1), Err("Landlock: the rules are not all in force at ABI 1 (NotEnforced)".to_string()));
+    }
+
+    /// A process with threads the hold did not start is not held: said, and nothing is put in
+    /// force (this test's process goes on unheld, as its other tests need it).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_with_other_threads_is_not_held() {
+        let (stop, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Arc::new(std::sync::Mutex::new(wait));
+        // Three more than this one and the one that runs the tests: past the two the hold allows,
+        // whether or not another test has a main thread waiting.
+        let others: Vec<_> = (0..3)
+            .map(|_| {
+                let wait = wait.clone();
+                std::thread::spawn(move || {
+                    let _ = wait.lock().unwrap().recv();
+                })
+            })
+            .collect();
+        // What the kernel says of this process's hold, before and after.
+        let status = || std::fs::read_to_string("/proc/self/status").unwrap().lines().filter(|l| l.starts_with("NoNewPrivs:") || l.starts_with("Seccomp")).collect::<Vec<_>>().join("; ");
+        let before = status();
+        assert!(before.contains("NoNewPrivs:"), "{}", before);
+        let e = hold(&Rules::default()).unwrap_err();
+        assert!(e.ends_with(" threads run already, and the rules hold only those started after them"), "{}", e);
+        assert!(e.split(' ').next().unwrap().parse::<usize>().unwrap() >= 4, "{}", e);
+        assert_eq!((abi_in_force(), held_in_force()), (0, 0));
+        // Nothing was put on this process.
+        assert_eq!(status(), before);
+        drop(stop);
+        for t in others {
+            t.join().unwrap();
+        }
     }
 
     #[test]
