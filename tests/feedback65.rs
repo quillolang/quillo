@@ -223,7 +223,17 @@ impl Conn {
     /// Waits until the server closes the connection, sending nothing: how long that took.
     fn closed_after(&mut self) -> Duration {
         let t = Instant::now();
-        let more = self.more();
+        // A read a signal interrupted is no byte from the server (`more` says true for it, with
+        // nothing read, so that a read loop reads again): read again here too. One call took
+        // that for the server's own bytes and failed with `the server sent ""` (CI run
+        // 49169298191 on main 298471a; FEEDBACK65.md, Q-942's test; branch feedback119-ports).
+        let more = loop {
+            let before = self.buf.len();
+            let more = self.more();
+            if !more || self.buf.len() > before {
+                break more;
+            }
+        };
         assert!(!more, "the server sent {:?}", String::from_utf8_lossy(&self.buf));
         t.elapsed()
     }
