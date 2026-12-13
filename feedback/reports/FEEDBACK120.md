@@ -370,14 +370,17 @@ the draft and mark it experimental?
 - **A plugin's `HashMap` comes back with its keys sorted**, not in the order written
   (`{ both, ed25519, mldsa }`). The tries are written to that order. `serde_json` with
   `preserve_order` keeps the order, as `hpke_pq` does.
-- **Not tested:** Windows builds of the five plugins (pure Rust, so expected to build),
-  side channels, and the FIPS 204/205 known-answer files (the cross-checks with OpenSSL
-  stand in for them). **Linux, tested 2026-12-14 (branch `feedback120`):** on aarch64
-  (Debian trixie in a container, Rust 1.100, a build of 0.9.2) `ml_dsa`, `ml_kem`,
+- **Not tested:** side channels, and the FIPS 204/205 known-answer files (the cross-checks
+  with OpenSSL stand in for them). **Linux, tested 2026-12-14 (branch `feedback120`):** on
+  aarch64 (Debian trixie in a container, Rust 1.100, a build of 0.9.2) `ml_dsa`, `ml_kem`,
   `slh_dsa`, `hybrid_sign`, `hpke_pq` and `hpke` 1.0.1 build and every request of their
-  examples in `plugins/test.mjs` passes, 6 of 6, as on macOS arm64. Windows is left: the
-  test machine here has no Rust, and the website's repository has no CI to build a plugin
-  on another system.
+  examples in `plugins/test.mjs` passes, 6 of 6, as on macOS arm64. **Windows, tested
+  2026-12-14 (the user's decision of that day: a CI workflow in the website's
+  repository):** `.github/workflows/plugins.yml` there builds each plugin a push changes
+  and runs its example on Linux, macOS and Windows with the released Quillo, whose
+  manifest's two signatures and archive's hash it checks first (`tools/ci-plugins.mjs`).
+  Its run 49174065157 (website 8de6801, Quillo 0.9.2): the same six pass, 6 of 6, on
+  Windows x64, Linux x64 and macOS arm64.
 - **The fixtures hold private keys.** They are throwaway keys made by OpenSSL for the
   tests and say so in their `about` line. The offline signing keys were used only by
   `tools/sign-catalog.mjs`, on the real catalog.
