@@ -983,7 +983,7 @@ route GET /plugin/connect = connect_any(request.query.a)
 
     /// A server on this machine that answers each request with `reached`, until the tests end:
     /// its port.
-    fn answering() -> u16 {
+    fn reached_server() -> u16 {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -1002,14 +1002,14 @@ route GET /plugin/connect = connect_any(request.query.a)
     struct Bare {
         dir: PathBuf,
         record: PathBuf,
-        /// The port its `/call` reaches, where `answering` answers.
+        /// The port its `/call` reaches, where `reached_server` answers.
         reached: u16,
     }
 
     fn bare(name: &str, effects: &str) -> Bare {
         let dir = support::temp_dir(&format!("f119-sandbox-bare-{}", name)).canonicalize().unwrap();
         let record = support::temp_dir(&format!("f119-sandbox-bare-record-{}", name)).canonicalize().unwrap();
-        let reached = answering();
+        let reached = reached_server();
         let program = format!(
             "use \"leak.qwer\"\n\nroute GET / = \"hello\"\nroute GET /call = http.get(\"http://127.0.0.1:{}/x\", {{}}, {{ public_only: false }}).body ?? \"no answer\"\nroute GET /plugin/read = read_any(request.query.p)\nroute GET /plugin/run = run_any(request.query.c)\nroute GET /plugin/connect = connect_any(request.query.a)\n",
             reached
