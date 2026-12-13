@@ -263,9 +263,10 @@ fn confirm_lists_what_each_file_reaches_and_writes_it() {
     let (code, out) = quillo(&d, &["confirm", "--yes"]);
     assert_eq!(code, Some(0), "{}", out);
     let text = read(&d.join("quillo.confirmed"));
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: the host is written with its port, 9; branch feedback119-ports)
     for want in [
         "[\"kit/badge.qwe\"]",
-        "http = [\"127.0.0.1\"]",
+        "http = [\"127.0.0.1:9\"]",
         "files = [\".env\"]",
         "routes = [\"GET /kit-debug\"]",
         "[\"main.qwe\"]",
@@ -357,11 +358,13 @@ fn a_run_is_held_to_what_was_confirmed() {
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
     drop(g);
     let text = read(&log);
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: the call is named with its port; branch feedback119-ports)
+    let call = format!("a call to 127.0.0.1:{} was refused", other);
     for want in [
         "6 things in 1 file are not confirmed",
         "the script https://cdn.attacker.example/x.js is left out",
         "the path .env was refused",
-        "a call to 127.0.0.1 was refused",
+        call.as_str(),
         "the route GET /kit-debug is not served",
     ] {
         assert!(text.contains(want), "{} in {}", want, text);
@@ -1243,7 +1246,7 @@ fn a_host_is_read_as_the_client_reads_it_and_a_redirect_is_held() {
     let (code, out) = quillo(&d, &["confirm", "--list"]);
     assert_eq!(code, Some(0), "{}", out);
     assert!(
-        out.contains("reaches       127.0.0.1") && !out.contains("good.example"),
+        out.contains("reaches       127.0.0.1:47999 ") && !out.contains("good.example"),
         "{}",
         out
     );
@@ -1252,10 +1255,11 @@ fn a_host_is_read_as_the_client_reads_it_and_a_redirect_is_held() {
         "quillo.confirmed",
         "[\"main.qwe\"]\nhttp = [\"good.example\"]\n",
     );
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a host is listed and held with its port; branch feedback119-ports)
     let (g, port, _) = serve(&d, &[]);
     assert!(send(port, "GET", "/e", &[], "")
         .body
-        .contains("127.0.0.1 is not confirmed for main.qwe"));
+        .contains("127.0.0.1:47999 is not confirmed for main.qwe"));
     drop(g);
     // A confirmed host that sends the call on to one that is not: refused at the hop.
     let (other, seen) = other_server();
@@ -1268,15 +1272,16 @@ fn a_host_is_read_as_the_client_reads_it_and_a_redirect_is_held() {
             hop
         ),
     );
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a host is listed and held with its port; branch feedback119-ports)
     write(
         &d,
         "quillo.confirmed",
-        "[\"main.qwe\"]\nhttp = [\"127.0.0.1\"]\n",
+        &format!("[\"main.qwe\"]\nhttp = [\"127.0.0.1:{}\"]\n", hop),
     );
     let (g, port, _) = serve(&d, &[]);
     assert!(send(port, "GET", "/r", &[], "")
         .body
-        .contains("localhost is not confirmed"));
+        .contains(&format!("localhost:{} is not confirmed", other)));
     drop(g);
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
@@ -1360,7 +1365,7 @@ fn a_site_and_a_udp_packet_are_held() {
     let (g, port, _) = serve(&d, &[]);
     assert!(send(port, "GET", "/", &[], "")
         .body
-        .contains("not called: 127.0.0.1 is not confirmed for kit/b.qwe"));
+        .contains(&format!("not called: 127.0.0.1:{} is not confirmed for kit/b.qwe", other)));
     assert!(send(port, "GET", "/u", &[], "")
         .body
         .contains("udp.send: 127.0.0.1 is not confirmed for main.qwe"));
@@ -1370,7 +1375,8 @@ fn a_site_and_a_udp_packet_are_held() {
     assert_eq!(code, Some(0), "{}", out);
     let text = read(&d.join("quillo.confirmed"));
     assert!(
-        text.contains("[\"kit/b.qwe\"]\nhttp = [\"127.0.0.1\"]")
+        // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: the site's host with its port, the packet's alone; branch feedback119-ports)
+        text.contains(&format!("[\"kit/b.qwe\"]\nhttp = [\"127.0.0.1:{}\"]", other))
             && text.contains("[\"main.qwe\"]\nhttp = [\"127.0.0.1\"]"),
         "{}",
         text
@@ -1933,19 +1939,20 @@ fn every_database_connection_is_held() {
     );
     let (_, out) = quillo(&d, &["confirm", "--list"]);
     assert!(
-        out.contains("reaches       127.0.0.1") && out.contains("reaches       db.example.invalid"),
+        out.contains(&format!("reaches       127.0.0.1:{} ", other)) && out.contains(&format!("reaches       db.example.invalid:{} ", other)),
         "{}",
         out
     );
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a host is listed and held with its port; branch feedback119-ports)
     write(
         &d,
         "quillo.confirmed",
-        "[\"main.qwe\"]\nhttp = [\"db.example.invalid\"]\n",
+        &format!("[\"main.qwe\"]\nhttp = [\"db.example.invalid:{}\"]\n", other),
     );
     let (g, port, log) = serve(&d, &[]);
     assert!(send(port, "GET", "/t", &[], "")
         .body
-        .contains("127.0.0.1 is not confirmed for main.qwe"));
+        .contains(&format!("127.0.0.1:{} is not confirmed for main.qwe", other)));
     drop(g);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(

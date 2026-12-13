@@ -44,11 +44,17 @@ pub fn is_url(s: &str) -> bool {
 /// string `opts_of` makes) (FEEDBACK83.md, Q-1300, found in review 3; branch feedback82-85). A
 /// Unix socket is no host, and said.
 pub fn hosts(url: &str) -> Result<Vec<String>, String> {
+    Ok(addrs(url)?.into_iter().map(|(h, _)| h).collect())
+}
+
+/// `hosts`, with the port the driver connects to: the one written, or 3306 (FEEDBACK119.md,
+/// Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+pub fn addrs(url: &str) -> Result<Vec<(String, u16)>, String> {
     let opts = opts_of(url)?;
     if let Some(s) = opts.socket() {
         return Err(format!("a database reached through the socket {} is not held to confirmed hosts; give its host", s));
     }
-    Ok(vec![opts.ip_or_hostname().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()])
+    Ok(vec![(opts.ip_or_hostname().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase(), opts.tcp_port())])
 }
 
 fn opts_of(url: &str) -> Result<Opts, String> {

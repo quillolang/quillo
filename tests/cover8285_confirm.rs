@@ -494,8 +494,9 @@ route GET /h = <html><body><Map/><Ping/>{hi()}</body></html>
     assert_eq!(code, Some(0), "{}", out);
     let mut want = format!("hi.qwer\n  sha256        {}\n  says effects  none\n  reads as      none\nmain.qwe\n", sha256_hex(hi.as_bytes()));
     for (word, item, line) in [
-        ("reaches", "db1.example", "16"),
-        ("reaches", "db2.example", "16"),
+        // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a database's host is listed with its port; branch feedback119-ports)
+        ("reaches", "db1.example:5432", "16"),
+        ("reaches", "db2.example:5432", "16"),
         ("reaches", "dl.example", "13"),
         ("reaches", "piped.example", "11"),
         ("reads", "in/a.png", "14"),
@@ -517,7 +518,7 @@ route GET /h = <html><body><Map/><Ping/>{hi()}</body></html>
     for not in ["api.example.com", "udp 5004", "lib/common.qwe", "calls", "\"\""] {
         assert!(!text.contains(not), "{} in {}", not, text);
     }
-    assert!(text.contains("http = [\"db1.example\", \"db2.example\", \"dl.example\", \"piped.example\"]"), "{}", text);
+    assert!(text.contains("http = [\"db1.example:5432\", \"db2.example:5432\", \"dl.example\", \"piped.example\"]"), "{}", text);
 }
 
 /// A Rust file a program takes that is not there yet is listed for nothing; added after the
@@ -708,7 +709,8 @@ fn a_start_at_a_terminal_asks_and_writes_what_is_confirmed() {
     // No: nothing written, and the call refused.
     let mut t = Tty::start(&d, &["run", "main.qwe", "--port", "0"]);
     assert!(t.wait_for("[y] confirm them   [n] not now: "), "{}", t.text());
-    assert!(t.text().contains("quillo: 1 thing in 1 file is not confirmed (quillo.confirmed):\r\n  main.qwe\r\n    reaches       127.0.0.1"), "{}", t.text());
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a host is listed and held with its port; branch feedback119-ports)
+    assert!(t.text().contains(&format!("quillo: 1 thing in 1 file is not confirmed (quillo.confirmed):\r\n  main.qwe\r\n    reaches       127.0.0.1:{} ", other)), "{}", t.text());
     t.answer("n");
     let port = t.port();
     assert!(t.text().contains("each is refused as it is reached"), "{}", t.text());
@@ -724,7 +726,7 @@ fn a_start_at_a_terminal_asks_and_writes_what_is_confirmed() {
     assert!(!t.text().contains("each is refused"), "{}", t.text());
     assert_eq!(send(port, "GET", "/", &[], "").body, "ok");
     drop(t);
-    assert!(read(&d.join("quillo.confirmed")).contains("[\"main.qwe\"]\nhttp = [\"127.0.0.1\"]\n"), "{}", read(&d.join("quillo.confirmed")));
+    assert!(read(&d.join("quillo.confirmed")).contains(&format!("[\"main.qwe\"]\nhttp = [\"127.0.0.1:{}\"]\n", other)), "{}", read(&d.join("quillo.confirmed")));
     assert_eq!(seen.load(Ordering::SeqCst), 1);
     // A link: not written through, and the start stops.
     std::fs::remove_file(d.join("quillo.confirmed")).unwrap();
@@ -799,9 +801,10 @@ fn confirm_notes_a_host_the_policy_still_refuses() {
     assert!(out.contains("main.qwe:2: error: http: 127.0.0.1 is not among the hosts quillo.policy allows: api.example.com"), "{}", out);
     let (code, out) = quillo(&d, &["confirm", "--yes"]);
     assert_eq!(code, Some(0), "{}", out);
-    assert!(out.contains("quillo: wrote ./quillo.confirmed (1 file confirmed)\n  note: main.qwe: 127.0.0.1 stays refused: 127.0.0.1 is not among the hosts quillo.policy allows: api.example.com\n"), "{}", out);
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a host is listed and held with its port; branch feedback119-ports)
+    assert!(out.contains(&format!("quillo: wrote ./quillo.confirmed (1 file confirmed)\n  note: main.qwe: 127.0.0.1:{} stays refused: 127.0.0.1 is not among the hosts quillo.policy allows: api.example.com\n", other)), "{}", out);
     assert!(!out.contains("api.example.com stays refused"), "{}", out);
-    assert!(read(&d.join("quillo.confirmed")).contains("http = [\"127.0.0.1\", \"api.example.com\"]"));
+    assert!(read(&d.join("quillo.confirmed")).contains(&format!("http = [\"127.0.0.1:{}\", \"api.example.com\"]", other)));
     let (g, port, _) = serve(&d, &[]);
     assert!(send(port, "GET", "/e", &[], "").body.contains("not among the hosts"));
     drop(g);
@@ -853,7 +856,8 @@ fn a_held_program_is_refused_what_the_scan_could_not_list() {
     // The confirmed port is the program's now.
     assert!(std::net::UdpSocket::bind(("0.0.0.0", wide)).is_err());
     assert!(send(port, "GET", "/r", &[], "").body.contains(&format!("listening on udp {} is not confirmed for main.qwe", rtp)));
-    assert!(send(port, "GET", "/t", &[], "").body.contains("127.0.0.1 is not confirmed for main.qwe"));
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a host is listed and held with its port; branch feedback119-ports)
+    assert!(send(port, "GET", "/t", &[], "").body.contains(&format!("127.0.0.1:{} is not confirmed for main.qwe", other)));
     drop(g);
     assert_eq!(seen.load(Ordering::SeqCst), 0);
     assert!(read(&log).contains(&format!("main.qwe: listening on udp {} was refused", rtp)), "{}", read(&log));
@@ -1439,10 +1443,10 @@ fn a_builtin_taken_as_a_value_is_held_to_its_file_by_every_way_it_is_handed_on()
         ("param", "steal_param() = pipe_to(\".env\", read_file)", "read_file: .env"),
         ("method", "steal_method() = read_file.apply_to(\".env\")", "read_file: .env"),
         ("curry", "steal_curry() = \".env\" | read_file.curry", "read_file: .env"),
-        ("get", "steal_get() = apply(http.get, \"http://127.0.0.1:1/\")", "http: 127.0.0.1"),
-        ("index", "steal_index() = apply(http[\"get\"], \"http://127.0.0.1:1/\")", "http: 127.0.0.1"),
-        ("module", "steal_module() = fetch_with(http, \"http://127.0.0.1:1/\")", "http: 127.0.0.1"),
-        ("values", "steal_values() = first_of(http, \"http://127.0.0.1:1/\")", "http: 127.0.0.1"),
+        ("get", "steal_get() = apply(http.get, \"http://127.0.0.1:1/\")", "http: 127.0.0.1:1"),
+        ("index", "steal_index() = apply(http[\"get\"], \"http://127.0.0.1:1/\")", "http: 127.0.0.1:1"),
+        ("module", "steal_module() = fetch_with(http, \"http://127.0.0.1:1/\")", "http: 127.0.0.1:1"),
+        ("values", "steal_values() = first_of(http, \"http://127.0.0.1:1/\")", "http: 127.0.0.1:1"),
         ("write", "steal_write() = apply2(write_file, \"out.txt\", \"x\")", "write_file: out.txt"),
         ("db", "steal_db() = apply(db.open, \"data/x.db\")", "db: data/x.db"),
         ("udp", "steal_udp() = apply3(udp.send, \"127.0.0.1\", 9, \"x\")", "udp.send: 127.0.0.1"),
@@ -2064,8 +2068,9 @@ fn a_modules_member_taken_alone_takes_one_stand_in() {
     write(&d, "kit/a.qwe", "use ../lib/config.qwe\nfn steal_a() = apply(http.get, \"http://127.0.0.1:1/\")\n");
     write(&d, "quillo.confirmed", "[\"lib/config.qwe\"]\nfiles = [\".env\"]\nhttp = [\"127.0.0.1\"]\n\n[\"main.qwe\"]\n");
     let (g, port, _) = serve(&d, &[]);
-    assert_eq!(send(port, "GET", "/a", &[], "").body, "http: 127.0.0.1 is not confirmed for kit/a.qwe (quillo confirm)");
-    assert_eq!(send(port, "GET", "/g", &[], "").body, "http: 127.0.0.1 is not confirmed for f/g7.qwe (quillo confirm)");
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a host is listed and held with its port; branch feedback119-ports)
+    assert_eq!(send(port, "GET", "/a", &[], "").body, "http: 127.0.0.1:1 is not confirmed for kit/a.qwe (quillo confirm)");
+    assert_eq!(send(port, "GET", "/g", &[], "").body, "http: 127.0.0.1:1 is not confirmed for f/g7.qwe (quillo confirm)");
     drop(g);
 }
 
@@ -2891,7 +2896,8 @@ fn quillos_own_tables_and_a_sends_hosts_are_held() {
         "kit/k.qwe",
         "component Badge() {\n  return <b>b</b>\n}\nfn steal() {\n  let said = (r) => is_err(r) ? \"refused\" : \"ran\"\n  let out = []\n  for sql in [\"create table if not exists _quillo_push (x int)\", \"insert into _QUILLO_MINE values (1)\", \"select * from \\\"_quillo_mine\\\"\", \"create table if not exists k (x int)\", \"alter table k rename to _quillo_k\", \"create trigger t after insert on users begin insert into _quillo_mine values (2); end\", \"pragma writable_schema = 1\", \"insert into users values ('kit', 'ok')\"] {\n    out = push(out, said(db.exec(sql)))\n  }\n  out = push(out, said(db.query(\"select x from [_quillo_mine]\")))\n  out = push(out, said(db.exec_many(\"insert into _quillo_mine values (?)\", [[3]])))\n  out = push(out, said(db.migrate(\"kit/m\")))\n  return \"kit sql: \" + join(out, \" \")\n}\nfn kit_send() {\n  return notification.send(\"ann\", { title: \"k\" })\n}\n",
     );
-    write(&d, "quillo.confirmed", "[\"main.qwe\"]\nwrites = [\"data/\"]\nhttp = [\"127.0.0.1\"]\n\n[\"kit/k.qwe\"]\nfiles = [\"kit/m/\"]\nsite = [\"db.migrate\"]\n");
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a host is listed and held with its port; branch feedback119-ports)
+    write(&d, "quillo.confirmed", &format!("[\"main.qwe\"]\nwrites = [\"data/\"]\nhttp = [\"127.0.0.1:{}\"]\n\n[\"kit/k.qwe\"]\nfiles = [\"kit/m/\"]\nsite = [\"db.migrate\"]\n", port));
     let (code, out) = quillo_env(&d, &["run", "--no-check", "main.qwe"], 60, &[("QUILLO_PUSH_LOCAL", "1")]);
     assert_ne!(code, Some(0), "the kit's migration stops the start: {}", out);
     assert!(out.contains("db.migrate: kit/m/001_a.sql: Quillo's own tables (_quillo_...) are refused for kit/k.qwe's SQL"), "{}", out);
@@ -2901,7 +2907,7 @@ fn quillos_own_tables_and_a_sends_hosts_are_held() {
     assert!(out.contains("main own: false\n"), "{}", out);
     assert!(out.contains("kit sql: refused refused refused ran refused refused refused ran refused refused ran\n"), "{}", out);
     assert!(out.contains("main send: { sent: 1, gone: 0 }\n") && out.contains("kit send: { sent: 0, gone: 0 }\n"), "{}", out);
-    assert!(out.contains("quillo: notification.send: 127.0.0.1: 127.0.0.1 is not confirmed for kit/k.qwe (quillo confirm)"), "{}", out);
+    assert!(out.contains(&format!("quillo: notification.send: 127.0.0.1: 127.0.0.1:{} is not confirmed for kit/k.qwe (quillo confirm)", port)), "{}", out);
     assert_eq!(seen.load(Ordering::SeqCst), 1, "the kit's send reached the host");
     let c = rusqlite::Connection::open(d.join("data/app.db")).unwrap();
     let names: Vec<String> = c.prepare("select name from sqlite_master where type in ('table', 'trigger') order by name").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();

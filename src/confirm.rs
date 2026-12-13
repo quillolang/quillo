@@ -912,7 +912,7 @@ fn read_call(name: &str, args: &[&Expr], line: u32, b: &mut Block) {
     match name {
         "http.get" | "http.post" | "http.put" | "http.patch" | "http.delete" | "http.stream" | "http.request" => {
             let at = if name == "http.request" { 1 } else { 0 };
-            if let Some(h) = args.get(at).and_then(|e| host_written(e)) {
+            if let Some(h) = args.get(at).and_then(|e| reach_written(e)) {
                 add(&mut b.http, h, line);
             }
             // `save:`, a file written (FEEDBACK85.md, Q-1342).
@@ -926,7 +926,7 @@ fn read_call(name: &str, args: &[&Expr], line: u32, b: &mut Block) {
         }
         // `site shop = "https://..."` (`__site`), and a UDP packet's host.
         "__site" => {
-            if let Some(h) = args.get(1).and_then(|e| host_written(e)) {
+            if let Some(h) = args.get(1).and_then(|e| reach_written(e)) {
                 add(&mut b.http, h, line);
             }
         }
@@ -948,7 +948,7 @@ fn read_call(name: &str, args: &[&Expr], line: u32, b: &mut Block) {
         "db.open" | "db.connect" | "db.system" => {
             match args.first() {
                 Some(e) if written_start(e).is_some_and(|(s, _)| crate::db::server_hosts(&s).is_some() || s.contains("://")) => {
-                    if let Some(Ok(hosts)) = written_start(e).filter(|(_, whole)| *whole).map(|(s, _)| db_hosts(&s)) {
+                    if let Some(Ok(hosts)) = written_start(e).filter(|(_, whole)| *whole).map(|(s, _)| db_reached(&s)) {
                         for h in hosts {
                             add(&mut b.http, h, line);
                         }
@@ -960,7 +960,7 @@ fn read_call(name: &str, args: &[&Expr], line: u32, b: &mut Block) {
             if let Some(Expr::Map(fields)) = args.get(1) {
                 if let Some((_, Expr::List(urls))) = fields.iter().find(|(k, _)| k == "replicas") {
                     for u in urls {
-                        if let Some(Ok(hosts)) = written_start(u).filter(|(_, whole)| *whole).map(|(s, _)| db_hosts(&s)) {
+                        if let Some(Ok(hosts)) = written_start(u).filter(|(_, whole)| *whole).map(|(s, _)| db_reached(&s)) {
                             for h in hosts {
                                 add(&mut b.http, h, line);
                             }
@@ -1038,13 +1038,6 @@ fn written_start(e: &Expr) -> Option<(String, bool)> {
     }
 }
 
-/// The host of the address `e` writes, where its host is written out: `"https://api.x.com/" +
-/// id` has one, `"https://" + host` none.
-pub fn host_written(e: &Expr) -> Option<String> {
-    let (s, whole) = written_start(e)?;
-    host_of(&s, whole)
-}
-
 /// `url` as the HTTP client reads it, an `http(s)://` address (or `//host`, as a page reads it);
 /// `whole`: all of it is written, else only where its host ends within it. Read by the `url` crate,
 /// as the call reads it: `http://127.0.0.1:9\\@good.example/` goes to 127.0.0.1, where reading it
@@ -1074,6 +1067,94 @@ pub fn host_of(url: &str, whole: bool) -> Option<String> {
     let u = url_of(url, whole)?;
     let host = u.host_str()?.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
     (!host.is_empty()).then_some(host)
+}
+
+/// A host with a TCP port, as an item of `quillo.confirmed` names it: `db:5432`, an IPv6 address
+/// in its brackets (`[::1]:5432`). A host alone is the web's ports, 80 of `http://` and 443 of
+/// `https://`; every other TCP port is written, a database's own too: the system's hold knows
+/// ports and no hosts, and the items are what it is told of (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+pub fn with_port(host: &str, port: u16) -> String {
+    // Written out by hand, with no formatter: `http_ok` makes one for each held call to a port
+    // of its own, and the formatter's cost was measured there.
+    let mut s = String::with_capacity(host.len() + 8);
+    if host.contains(':') {
+        s.push('[');
+        s.push_str(host);
+        s.push(']');
+    } else {
+        s.push_str(host);
+    }
+    s.push(':');
+    let mut digits = [0u8; 5];
+    let (mut at, mut n) = (digits.len(), port);
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for d in &digits[at..] {
+        s.push(*d as char);
+    }
+    s
+}
+
+/// The TCP port an item names, if it names one (`with_port`): `db:5432` and `[::1]:5432` do;
+/// `api.example.com`, `::1` (an IPv6 address alone) and `*` do not. A port is its digits, from 1
+/// to 65535, with no sign and no zero before them.
+pub fn item_port(item: &str) -> Option<u16> {
+    let tail = item_parts(item).1?;
+    if tail.is_empty() || tail.starts_with('0') || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    tail.parse::<u16>().ok()
+}
+
+/// An item's host, and what is written after it as its port: `[::1]:5432` is `::1` and `5432`,
+/// `db:5432` is `db` and `5432`, and an IPv6 address alone (`::1`) is all host.
+fn item_parts(item: &str) -> (&str, Option<&str>) {
+    if let Some((host, port)) = item.strip_prefix('[').and_then(|rest| rest.split_once("]:")) {
+        return (host, Some(port));
+    }
+    match item.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => (host, Some(port)),
+        _ => (item, None),
+    }
+}
+
+/// An item's host alone, as a policy's `[http] hosts` names hosts: the policy holds a host on
+/// whatever port.
+pub fn item_host(item: &str) -> &str {
+    item_parts(item).0
+}
+
+/// What a call to `url` reaches, as an item names it (see `url_of`): its host (`host_of`), with
+/// its port where that is not its scheme's own (`with_port`). `http://h:8080/` is `h:8080`,
+/// `https://h:443/` and `https://h/` are `h`, `http://h:443/` is `h:443` (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+pub fn reached(url: &str, whole: bool) -> Option<String> {
+    let u = url_of(url, whole)?;
+    let host = u.host_str()?.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    Some(match u.port() {
+        // Written once, then put in lower case where it is: one text made, as `host_of` makes one.
+        Some(p) => {
+            let mut item = with_port(host, p);
+            item.make_ascii_lowercase();
+            item
+        }
+        None => host.to_ascii_lowercase(),
+    })
+}
+
+/// `reached` of the address `e` writes, where its host and port are written out: `"http://h:8080/"
+/// + id` has them, `"http://h:" + port` does not.
+fn reach_written(e: &Expr) -> Option<String> {
+    let (s, whole) = written_start(e)?;
+    reached(&s, whole)
 }
 
 /// The host of `url` with its port where one is written: what a page's policy names
@@ -3795,6 +3876,26 @@ struct Hold {
     /// Each confirmed path where it really is, by the folder it was read from (`real_item`).
     reals: RwLock<HashMap<(PathBuf, String), Option<PathBuf>>>,
     page_policy: Option<String>,
+    /// The effects the program's Rust files say they have (`said_effects`), together.
+    rust_said: Effects,
+}
+
+/// The effects a Rust file's `effects:` line says: none for `none`, every one for a file with no
+/// line (as the listing says of it).
+fn said_effects(b: &Block) -> Effects {
+    match b.effects.as_deref() {
+        None => crate::ast::ALL_EFFECTS,
+        Some(said) => said.split(',').fold(0, |m, e| m | effect_bit(e.trim())),
+    }
+}
+
+/// The effects the Rust files of the held program say they have, together; None where nothing
+/// holds the run. Where no policy names effects, `--sandbox` lets a program be started and any
+/// port be connected to only where one of them says `run` or `net`: no builtin starts a program
+/// or dials a port of its own choosing, so a file that says neither and does either is stopped
+/// by the system (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+pub fn rust_said() -> Option<Effects> {
+    HOLD.get().map(|h| h.rust_said)
 }
 
 static HOLD: OnceLock<Hold> = OnceLock::new();
@@ -3855,8 +3956,9 @@ fn hold(dir: &Path, main: &Path, conf: &Confirmed, found: &Scan) {
     // takes left behind (found in review 2).
     let current: Confirmed = conf.iter().filter(|(f, _)| found.files.contains_key(*f)).map(|(f, b)| (f.clone(), b.clone())).collect();
     let page_policy = Some(page_policy_of(&current));
+    let rust_said = found.files.values().filter(|b| b.rust).fold(0, |m, b| m | said_effects(b));
     let main = rel_name(&dir, main);
-    let _ = HOLD.set(Hold { dir: dir.canonicalize().unwrap_or(dir), main, routes_held, named, blocks, by_name, unread, seen: RwLock::new(HashMap::new()), said: Mutex::new(HashSet::new()), integrity, refused_tools, known_tools, reals: RwLock::new(HashMap::new()), page_policy });
+    let _ = HOLD.set(Hold { dir: dir.canonicalize().unwrap_or(dir), main, routes_held, named, blocks, by_name, unread, seen: RwLock::new(HashMap::new()), said: Mutex::new(HashSet::new()), integrity, refused_tools, known_tools, reals: RwLock::new(HashMap::new()), page_policy, rust_said });
 }
 
 /// The `content-security-policy-report-only` of a held program's pages: what its files' scripts,
@@ -3975,7 +4077,9 @@ impl Hold {
 pub fn http_ok(id: u32, url: &str) -> Result<(), String> {
     let Some(h) = HOLD.get().filter(|_| id > 0) else { return Ok(()) };
     let i = id - 1;
-    let host = host_of(url, true).unwrap_or_default();
+    // With its port, where that is not the scheme's own: a host confirmed alone is confirmed for
+    // the web's ports (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+    let host = reached(url, true).unwrap_or_default();
     if h.blocks[i as usize].http.keys().any(|c| host_matches(c, &host)) {
         return Ok(());
     }
@@ -3989,12 +4093,13 @@ pub fn http_ok(id: u32, url: &str) -> Result<(), String> {
 /// feedback82-85).
 pub fn host_ok(cur_file: Option<&str>, host: &str) -> Result<(), String> {
     let Some(h) = HOLD.get() else { return Ok(()) };
-    host_in(h, h.id(cur_file), host)
+    host_in(h, h.id(cur_file), &host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase())
 }
 
+/// `host`: an item as the scan writes it, a host in lower case, with its port for a database
+/// (`with_port`).
 fn host_in(h: &Hold, i: u32, host: &str) -> Result<(), String> {
-    let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    if h.blocks[i as usize].http.keys().any(|c| host_matches(c, &host)) {
+    if h.blocks[i as usize].http.keys().any(|c| host_matches(c, host)) {
         return Ok(());
     }
     let file = if i == 0 { "this file".to_string() } else { h.name_of(i).to_string() };
@@ -4009,6 +4114,14 @@ pub fn db_hosts(url: &str) -> Result<Vec<String>, String> {
     crate::db::server_hosts(url).unwrap_or_else(|| Err(format!("{} is no server's address", url)))
 }
 
+/// `db_hosts`, each as an item names it: with the port its driver connects to, written or not
+/// (`db.example:5432`, `db.example:3306`), as a database's port is none of the web's
+/// (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+pub fn db_reached(url: &str) -> Result<Vec<String>, String> {
+    let addrs = crate::db::server_addrs(url).unwrap_or_else(|| Err(format!("{} is no server's address", url)))?;
+    Ok(addrs.iter().map(|(h, p)| with_port(h, *p)).collect())
+}
+
 /// Why a database may not be opened at `target` by the code held as `id` (`held_id`), if it may
 /// not: each host its driver would connect to, or the file it writes, as that code's file was
 /// confirmed. Asked where each connection is made, a tenant's and a replica's too, with the file
@@ -4016,9 +4129,9 @@ pub fn db_hosts(url: &str) -> Result<Vec<String>, String> {
 pub fn db_ok(id: u32, base: &Path, target: &str) -> Result<(), String> {
     let Some(h) = HOLD.get().filter(|_| id > 0) else { return Ok(()) };
     let i = id - 1;
-    if let Some(hosts) = crate::db::server_hosts(target) {
-        for host in hosts? {
-            host_in(h, i, &host)?;
+    if let Some(addrs) = crate::db::server_addrs(target) {
+        for (host, port) in addrs? {
+            host_in(h, i, &with_port(&host, port))?;
         }
         return Ok(());
     }
@@ -4154,6 +4267,9 @@ pub struct Reach {
     pub write: Vec<(PathBuf, bool)>,
     /// The confirmed paths that lead nowhere the kernel can be told of (a link to nothing).
     pub unreal: Vec<String>,
+    /// The TCP ports the confirmed hosts are reached on, beside the web's (`item_port`), in
+    /// order: a database's, an API's own (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+    pub ports: Vec<u16>,
 }
 
 /// `Reach` of the run's hold, its paths taken from the program's folder; None where nothing
@@ -4165,6 +4281,7 @@ pub fn reach() -> Option<Reach> {
 fn reach_of(blocks: &[Block], base: &Path) -> Reach {
     let mut out = Reach::default();
     for b in blocks {
+        out.ports.extend(b.http.keys().filter_map(|c| item_port(c)));
         for (items, write) in [(&b.files, false), (&b.writes, true)] {
             for c in items.keys() {
                 // A tenant's path: the folder its first name with `{tenant}` in it is made in.
@@ -4182,6 +4299,8 @@ fn reach_of(blocks: &[Block], base: &Path) -> Reach {
             }
         }
     }
+    out.ports.sort_unstable();
+    out.ports.dedup();
     out
 }
 
@@ -4467,10 +4586,15 @@ pub fn plugin_ok(qwer: &Path) -> Result<(), String> {
 
 /// Whether `pattern` (a confirmed host, `*.example.com` for its subdomains) covers `host`.
 fn host_matches(pattern: &str, host: &str) -> bool {
-    let (pattern, host) = (pattern.to_ascii_lowercase(), host.to_ascii_lowercase());
+    // Letters compared whatever their case, in place: a copy of each in lower case, for each
+    // item of each held call, was three allocations that this takes away (measured with the
+    // ports of FEEDBACK119.md, Q-1911; branch feedback119-ports).
     match pattern.strip_prefix("*.") {
-        Some(d) => host.ends_with(&format!(".{}", d)),
-        None => pattern == "*" || pattern == host,
+        Some(d) => {
+            let (h, d) = (host.as_bytes(), d.as_bytes());
+            h.len() > d.len() && h[h.len() - d.len() - 1] == b'.' && h[h.len() - d.len()..].eq_ignore_ascii_case(d)
+        }
+        None => pattern == "*" || pattern.eq_ignore_ascii_case(host),
     }
 }
 
@@ -4835,7 +4959,7 @@ pub fn for_check(main: &Path, parsed: &HashMap<PathBuf, std::sync::Arc<Vec<Stmt>
         }
         // A written address the policy refuses (FEEDBACK83.md, Q-1302; branch feedback82-85).
         for (host, lines) in &b.http {
-            if let Some(why) = p.refuses_host(host) {
+            if let Some(why) = p.refuses_host(item_host(host)) {
                 for l in lines {
                     out.push(Diagnostic { kind: crate::check::Concern::Plain, file: shown(file), line: *l, severity: Severity::Error, message: format!("http: {}", why) });
                 }
@@ -5038,7 +5162,7 @@ pub fn main(args: &[String]) -> i32 {
     let p = crate::policy::get();
     for (file, b) in next.iter().filter(|(f, _)| take.contains(*f)) {
         for host in b.http.keys() {
-            if let Some(why) = p.refuses_host(host) {
+            if let Some(why) = p.refuses_host(item_host(host)) {
                 println!("  note: {}: {} stays refused: {}", escaped(file), escaped(host), why);
             }
         }
@@ -5156,6 +5280,111 @@ mod tests {
         assert_eq!(reach_of(&[], &base), Reach::default());
         assert_eq!(reach_of(&[Block::default()], &base), Reach::default());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports.)
+    #[test]
+    fn the_reach_names_each_confirmed_port_once_and_in_order() {
+        let base = std::env::temp_dir();
+        let items = |names: &[&str]| names.iter().map(|n| (n.to_string(), vec![1])).collect::<Items>();
+        // A host alone, a pattern, an address alone and what is no port name none.
+        let main = Block { http: items(&["db.example:5432", "api.example:8443", "plain.example", "*", "*.example", "*.d.example:9000", "[::1]:9200", "::1", "fe80::1:7000", "h:0", "h:080", "h:65536", "h:", "h:+7", "h:7x", "ünï.example:7"]), ..Default::default() };
+        let kit = Block { http: items(&["other.example:5432", "x:1", "x:65535"]), ..Default::default() };
+        assert_eq!(reach_of(&[main.clone(), kit], &base).ports, vec![1, 7, 5432, 8443, 9000, 9200, 65535]);
+        assert_eq!(reach_of(&[main], &base).ports, vec![7, 5432, 8443, 9000, 9200]);
+        // Only what is reached: a path, a script or a call of the page with a colon and digits is none.
+        let other = Block { files: items(&["data:5432"]), scripts: items(&["https://cdn.example:8443/a.js"]), calls: items(&["api.example:8443"]), ..Default::default() };
+        assert!(reach_of(&[other], &base).ports.is_empty());
+    }
+
+    /// (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports.)
+    #[test]
+    fn a_host_is_written_with_its_port_and_a_pattern_covers_it_whatever_the_case() {
+        for (host, port, item) in [("db", 5432, "db:5432"), ("h", 0, "h:0"), ("h", 9, "h:9"), ("h", 10, "h:10"), ("h", 65535, "h:65535"), ("::1", 443, "[::1]:443"), ("ünï.example", 7, "ünï.example:7"), ("", 1, ":1")] {
+            assert_eq!(with_port(host, port), item);
+            assert_eq!(with_port(host, port), if host.contains(':') { format!("[{}]:{}", host, port) } else { format!("{}:{}", host, port) });
+        }
+        // The same, a subdomain, `*`; never the domain itself, another one that ends the same, or less.
+        for (pattern, host, covers) in [
+            ("api.example.com", "api.example.com", true),
+            ("API.Example.com", "api.example.COM", true),
+            ("api.example.com", "api.example.co", false),
+            ("api.example.com", "xapi.example.com", false),
+            ("*", "anything.example:8443", true),
+            ("*", "", true),
+            ("*.example.com", "a.example.com", true),
+            ("*.Example.com", "A.B.EXAMPLE.COM", true),
+            ("*.example.com", "example.com", false),
+            ("*.example.com", "notexample.com", false),
+            ("*.example.com", ".example.com", true),
+            ("*.example.com", "com", false),
+            ("*.example.com", "", false),
+            ("*.", "a.", true),
+            ("*.", "a", false),
+            ("*.", "", false),
+            // A port is part of what is covered: one alone does not cover another, a pattern with one covers its own.
+            ("*.example.com", "a.example.com:8443", false),
+            ("*.example.com:8443", "a.example.com:8443", true),
+            ("*.example.com:8443", "a.example.com", false),
+            ("*.example.com:8443", "a.example.com:443", false),
+            ("h:8443", "h", false),
+            ("h", "h:8443", false),
+            ("[::1]:9200", "[::1]:9200", true),
+            ("::1", "[::1]:9200", false),
+            // Letters outside ASCII are compared as written; a letter whose last byte is not the dot's is no dot.
+            ("*.ünï.example", "a.ünï.example", true),
+            ("*.ünï.example", "a.ÜNÏ.example", false),
+            ("*.x", "\u{12e}x", false),
+        ] {
+            assert_eq!(host_matches(pattern, host), covers, "{} over {}", pattern, host);
+        }
+    }
+
+    /// (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports.)
+    #[test]
+    fn what_a_call_reaches_is_its_host_and_a_port_that_is_not_its_schemes() {
+        for (url, item) in [
+            ("https://api.example.com/v1", Some("api.example.com")),
+            ("https://API.Example.com:443/v1", Some("api.example.com")),
+            ("http://api.example.com:80", Some("api.example.com")),
+            ("http://api.example.com:443/", Some("api.example.com:443")),
+            ("https://api.example.com:80/", Some("api.example.com:80")),
+            ("HTTPS://API.EXAMPLE.COM:8443/x?y#z", Some("api.example.com:8443")),
+            ("http://api.example.com.:8080/", Some("api.example.com:8080")),
+            ("http://u:p@h:1/", Some("h:1")),
+            ("http://h:65535/", Some("h:65535")),
+            ("http://[::1]/", Some("::1")),
+            ("http://[::1]:9200/", Some("[::1]:9200")),
+            ("http://[FE80::1]:9200/", Some("[fe80::1]:9200")),
+            ("//cdn.example.com:8443/a.js", Some("cdn.example.com:8443")),
+            // No host is left, no port is one, no address of the web's: nothing is reached.
+            ("http://./x", None),
+            ("http://h:65536/", None),
+            ("http://h:x/", None),
+            ("ftp://h:21/", None),
+            ("h:8443", None),
+            ("", None),
+        ] {
+            assert_eq!(reached(url, true).as_deref(), item, "{}", url);
+        }
+        // Where only its start is written, the host and port must be written out to their end.
+        assert_eq!(reached("http://h:8080/items/", false).as_deref(), Some("h:8080"));
+        assert_eq!(reached("http://h:80", false), None);
+    }
+
+    /// (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports.)
+    #[test]
+    fn what_a_rust_files_line_says() {
+        let said = |line: Option<&str>| said_effects(&Block { rust: true, effects: line.map(str::to_string), ..Default::default() });
+        // No line: it may do anything, as the listing says of it.
+        assert_eq!(said(None), crate::ast::ALL_EFFECTS);
+        assert_eq!(said(Some("none")), 0);
+        assert_eq!(said(Some("")), 0);
+        assert_eq!(said(Some("run")), effect_bit("run"));
+        assert_eq!(said(Some("http, env, net")), effect_bit("http") | effect_bit("env") | effect_bit("net"));
+        assert_eq!(said(Some(&crate::ast::effect_names(crate::ast::ALL_EFFECTS).join(", "))), crate::ast::ALL_EFFECTS);
+        // A word that is no effect is none.
+        assert_eq!(said(Some("RUN, shell, run net")), 0);
     }
 
     #[test]

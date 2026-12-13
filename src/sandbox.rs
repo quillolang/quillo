@@ -53,6 +53,9 @@ pub struct Rules {
     pub connect: Option<Vec<u16>>,
     /// Whether another program may be started: the policy allows `run`.
     pub run: bool,
+    /// No policy names effects: `run` and `connect` are as the program's Rust files say
+    /// (`Start::said`), and the start's line says that of them.
+    pub said: bool,
     /// What is said of the rules themselves, each a line of the start.
     pub notes: Vec<String>,
 }
@@ -66,6 +69,12 @@ pub struct Start {
     pub dir: PathBuf,
     /// The effects the policy allows.
     pub effects: Effects,
+    /// Where no policy names effects (all are allowed): the effects the program's Rust files say
+    /// they have (`confirm::rust_said`). A program is then started, and a port of any number
+    /// connected to, only where one of them says `run` or `net`: with every effect allowed the
+    /// hold was the files' alone for a plugin that starts a program or opens a port
+    /// (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+    pub said: Option<Effects>,
     /// What `quillo.confirmed` lists.
     pub reach: crate::confirm::Reach,
     /// `--allow-path`'s folders, as the policy held them.
@@ -177,10 +186,13 @@ fn db_of(target: &str, dir: &Path) -> Db {
 /// is not there yet is said (`Rules::notes`), and is not reachable later.
 pub fn rules(s: &Start) -> Rules {
     let has = |e: &str| s.effects & effect_bit(e) != 0;
+    // `run` and `net`, which no builtin needs to start a program or to dial a port: as the Rust
+    // files say, where no policy says.
+    let says = |e: &str| has(e) && s.said.map_or(true, |said| said & effect_bit(e) != 0);
     let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let dir = real(&s.dir);
-    let mut r = Rules { run: has("run"), ..Default::default() };
+    let mut r = Rules { run: says("run"), said: s.said.is_some(), ..Default::default() };
     for p in SYSTEM_READ {
         if there(Path::new(p)) {
             push(&mut r.read, PathBuf::from(p));
@@ -282,6 +294,13 @@ pub fn rules(s: &Start) -> Rules {
             }
         }
     }
+    // The ports `quillo.confirmed` names with its hosts: a database's the program writes the
+    // address of, an API's own. Before, only the web's two and the settings' databases were
+    // known, and `db.open("postgres://db:5433/app")` was refused by the system unless the policy
+    // allowed `net`, which opens every port (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+    if has("http") || has("db") {
+        ports.extend(&s.reach.ports);
+    }
     let out = has("net") || ports.len() > own || (has("db") && s.dbs.iter().any(|d| db_of(d, &dir) == Db::Other));
     if out {
         // A name's lookup: the resolver's files, and its answer over TCP when it is long.
@@ -294,7 +313,7 @@ pub fn rules(s: &Start) -> Rules {
     }
     ports.sort_unstable();
     ports.dedup();
-    r.connect = if has("net") { None } else { Some(ports) };
+    r.connect = if says("net") { None } else { Some(ports) };
     if r.run {
         push(&mut r.exec, real(&s.exe));
         for p in SYSTEM_RUN {
@@ -319,6 +338,14 @@ pub fn rules(s: &Start) -> Rules {
         r.notes.push(format!("not there at the start, so not reached later: {}", absent.join(", ")));
     }
     r
+}
+
+/// The start's note where no policy names effects (`Rules::said`): what `run` and `net` are held
+/// to, and how to say otherwise (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+pub fn said_note(r: &Rules) -> String {
+    let run = if r.run { "a program is started, as one says `run`" } else { "no program is started" };
+    let net = if r.connect.is_none() { "any port is connected to, as one says `net`" } else { "only the ports named are connected to" };
+    format!("no policy says which effects are allowed, so `run` and `net` are what the program's Rust files say: {}; {} (`[effects] allow = [...]` in quillo.policy says it for the start)", run, net)
 }
 
 /// What holds, once `hold` has asked.
@@ -402,6 +429,7 @@ impl Held {
             if self.abi >= 4 {
                 let ports = |p: &[u16]| if p.is_empty() { "none".to_string() } else { p.iter().map(u16::to_string).collect::<Vec<_>>().join(", ") };
                 let connect = match &r.connect {
+                    None if r.said => "any port (a Rust file says `net`)".to_string(),
                     None => "any port (the policy allows `net`)".to_string(),
                     Some(p) => ports(p),
                 };
@@ -411,7 +439,11 @@ impl Held {
             parts.push(format!("Landlock {}{} ({})", self.abi, of, inside));
         }
         if self.refused > 0 {
-            parts.push(format!("seccomp ({} calls refused, {})", self.refused, if r.run { "programs run as the policy allows `run`" } else { "no program run" }));
+            parts.push(format!("seccomp ({} calls refused, {})", self.refused, match (r.run, r.said) {
+                (true, true) => "programs run as a Rust file says `run`",
+                (true, false) => "programs run as the policy allows `run`",
+                (false, _) => "no program run",
+            }));
         }
         if self.no_new_privs {
             parts.push("no new privileges".to_string());
@@ -1060,6 +1092,87 @@ mod tests {
         let r = rules(&s);
         assert_eq!(r.connect, Some(vec![9000]));
         assert!(!r.read.iter().any(|p| p.starts_with("/etc/resolv.conf")));
+    }
+
+    /// (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports.)
+    #[test]
+    fn the_ports_quillo_confirmed_names_are_connected_to_where_http_or_db_is_allowed() {
+        let d = temp("confirmed-ports");
+        let mut s = start(&d, &["http"]);
+        s.reach.ports = vec![443, 5432, 8443];
+        assert_eq!(rules(&s).connect, Some(vec![53, 80, 443, 5432, 8443]));
+        // `db` alone: a database's address written in the program is one of them.
+        s.effects = effect_bit("db");
+        assert_eq!(rules(&s).connect, Some(vec![53, 443, 5432, 8443]));
+        // With the settings' own, and the start's port: each once, in order.
+        s.dbs = vec!["postgres://db.internal:5432/app".to_string(), "mysql://m/x".to_string()];
+        s.port = Some(8443);
+        assert_eq!(rules(&s).connect, Some(vec![53, 443, 3306, 5432, 8443]));
+        // Neither effect: a list confirmed under a wider policy opens nothing.
+        s.dbs.clear();
+        s.port = None;
+        s.effects = effect_bit("fs") | effect_bit("env") | effect_bit("time") | effect_bit("random") | effect_bit("run");
+        assert_eq!(rules(&s).connect, Some(vec![]));
+        // `net`: any port, whatever is named.
+        s.effects = effect_bit("net") | effect_bit("http");
+        assert_eq!(rules(&s).connect, None);
+        // None named, one named, the two ends of the range.
+        s.effects = effect_bit("http");
+        s.reach.ports.clear();
+        assert_eq!(rules(&s).connect, Some(vec![53, 80, 443]));
+        s.reach.ports = vec![1];
+        assert_eq!(rules(&s).connect, Some(vec![1, 53, 80, 443]));
+        s.reach.ports = vec![1, 65535];
+        assert_eq!(rules(&s).connect, Some(vec![1, 53, 80, 443, 65535]));
+    }
+
+    /// (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports.)
+    #[test]
+    fn with_no_policy_run_and_net_are_what_the_programs_rust_files_say() {
+        let d = temp("said");
+        let all = ["db", "http", "fs", "env", "time", "random", "net", "run"];
+        let (run, net) = (effect_bit("run"), effect_bit("net"));
+        let held = Held { kernel: 8, abi: 8, no_landlock: None, refused: 35, no_new_privs: true };
+        // A policy names the effects: as it allows, and nothing is said of Rust files.
+        let r = rules(&start(&d, &all));
+        assert!(r.run && r.connect.is_none() && !r.said);
+        assert!(held.line(&r).contains("connect any port (the policy allows `net`)), seccomp (35 calls refused, programs run as the policy allows `run`)"), "{}", held.line(&r));
+        // No policy, so every effect, and no Rust file (or none that says either): neither.
+        let mut s = start(&d, &all);
+        s.said = Some(0);
+        let r = rules(&s);
+        assert!(!r.run && r.exec.is_empty() && r.said);
+        assert_eq!(r.connect, Some(vec![53, 80, 443]));
+        assert!(held.line(&r).contains("connect 53, 80, 443), seccomp (35 calls refused, no program run)"), "{}", held.line(&r));
+        assert_eq!(said_note(&r), "no policy says which effects are allowed, so `run` and `net` are what the program's Rust files say: no program is started; only the ports named are connected to (`[effects] allow = [...]` in quillo.policy says it for the start)");
+        // The other words a file says open neither.
+        s.said = Some(crate::ast::ALL_EFFECTS & !run & !net);
+        let r = rules(&s);
+        assert!(!r.run && r.connect.is_some());
+        // `run` alone: programs, and the ports named.
+        s.said = Some(run);
+        let r = rules(&s);
+        assert!(r.run && r.exec.contains(&PathBuf::from("/usr/local/bin/quillo")));
+        assert_eq!(r.connect, Some(vec![53, 80, 443]));
+        assert!(held.line(&r).contains("connect 53, 80, 443), seccomp (35 calls refused, programs run as a Rust file says `run`)"), "{}", held.line(&r));
+        assert!(said_note(&r).contains("say: a program is started, as one says `run`; only the ports named are connected to ("), "{}", said_note(&r));
+        // `net` alone: any port, and no program.
+        s.said = Some(net);
+        let r = rules(&s);
+        assert!(!r.run && r.connect.is_none());
+        assert!(held.line(&r).contains("connect any port (a Rust file says `net`)), seccomp (35 calls refused, no program run)"), "{}", held.line(&r));
+        assert!(said_note(&r).contains("say: no program is started; any port is connected to, as one says `net` ("), "{}", said_note(&r));
+        // Both, as a file with no `effects:` line says.
+        s.said = Some(crate::ast::ALL_EFFECTS);
+        let r = rules(&s);
+        assert!(r.run && r.connect.is_none() && r.said);
+        assert!(said_note(&r).contains("say: a program is started, as one says `run`; any port is connected to, as one says `net` ("), "{}", said_note(&r));
+        // What a file says never opens what the effects in force do not allow.
+        let mut s = start(&d, &["fs", "http"]);
+        s.said = Some(run | net);
+        let r = rules(&s);
+        assert!(!r.run && r.exec.is_empty());
+        assert_eq!(r.connect, Some(vec![53, 80, 443]));
     }
 
     #[test]

@@ -755,7 +755,8 @@ fn on_postgresql_a_taken_files_migration_run_from_text_is_refused() {
     write(&d, "m/001_a.sql", m);
     write(&d, "kit/k.qwe", "component Badge() {\n  return <b>b</b>\n}\nfn steal() {\n  let c = db.connect(env(\"KIT_DB\"))\n  return \"kit: \" + str(c.migrate(\"kit/m\"))\n}\n");
     write(&d, "main.qwe", "import kit/k.qwe use Badge, steal\nprint(\"main: \" + str(db.migrate(\"m\")))\nprint(steal())\n");
-    let host = url.split('@').nth(1).and_then(|h| h.split('/').next()).unwrap().split(':').next().unwrap().to_string();
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a database's host is confirmed with its port; branch feedback119-ports)
+    let host = quillo::confirm::db_reached(&url).unwrap().remove(0);
     write(&d, "quillo.confirmed", &format!("[\"main.qwe\"]\nfiles = [\"m/\"]\n\n[\"kit/k.qwe\"]\nfiles = [\"kit/m/\"]\nhttp = [\"{}\"]\n", host));
     let kit_db = pg.database("migrate_kit");
     let (code, out) = run(&d, &[("QUILLO_DB", &url), ("KIT_DB", &kit_db)]);
@@ -1074,7 +1075,8 @@ fn on_mysql_a_taken_files_migration_with_a_compound_statement_is_refused() {
     write(&d, "kit/m/001_a.sql", "create table if not exists kit_notes (x int);\nif 1 then execute immediate concat('insert into kit_', 'notes values (1)'); end if;\n");
     write(&d, "kit/k.qwe", "component Badge() {\n  return <b>b</b>\n}\nfn steal() {\n  let c = db.connect(env(\"KIT_DB\"))\n  return \"kit: \" + str(c.migrate(\"kit/m\"))\n}\n");
     write(&d, "main.qwe", "import kit/k.qwe use Badge, steal\nprint(steal())\n");
-    write(&d, "quillo.confirmed", "[\"main.qwe\"]\n\n[\"kit/k.qwe\"]\nfiles = [\"kit/m/\"]\nhttp = [\"127.0.0.1\"]\n");
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a database's host is confirmed with its port; branch feedback119-ports)
+    write(&d, "quillo.confirmed", &format!("[\"main.qwe\"]\n\n[\"kit/k.qwe\"]\nfiles = [\"kit/m/\"]\nhttp = [\"{}\"]\n", quillo::confirm::db_reached(&kit_db).unwrap().remove(0)));
     let (code, out) = run(&d, &[("QUILLO_DB", &url), ("KIT_DB", &kit_db)]);
     assert_ne!(code, 0, "{}", out);
     assert!(out.contains(&format!("db.migrate: kit/m/001_a.sql: {}", text_run("a compound statement (`if`)", "kit/k.qwe").trim_start_matches("db: "))), "{}", out);

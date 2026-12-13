@@ -2793,6 +2793,9 @@ fn sandbox_hold(path: &Path, port: Option<u16>, listen: Option<&Path>) -> Result
         exe: std::env::current_exe().unwrap_or_default(),
         dir: quillo::confirm::dir_of(path),
         effects: quillo::policy::get().effects,
+        // No layer says which effects are allowed, so all are: `run` and `net` are then what the
+        // program's Rust files say they have (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+        said: if quillo::policy::get().effects_from.is_none() { Some(quillo::confirm::rust_said().unwrap_or(0)) } else { None },
         reach: quillo::confirm::reach().unwrap_or_default(),
         allow_paths: quillo::builtins::allowed_paths(),
         port,
@@ -2829,10 +2832,9 @@ fn sandbox_hold(path: &Path, port: Option<u16>, listen: Option<&Path>) -> Result
             eprintln!("quillo: sandbox: {}", note);
         }
     }
-    // No layer says which effects are allowed, so all are: said, as the hold is then the files'
-    // alone for a plugin that starts a program or opens a port.
-    if held.any() && quillo::policy::get().effects_from.is_none() {
-        eprintln!("quillo: sandbox: no policy says which effects are allowed, so `run` and `net` are: programs are started and any port is connected to; `[effects] allow = [...]` in quillo.policy holds the start to less");
+    // No layer says which effects are allowed: said, with what `run` and `net` then are.
+    if held.any() && rules.said {
+        eprintln!("quillo: sandbox: {}", quillo::sandbox::said_note(&rules));
     }
     let not = held.not_held();
     if !not.is_empty() {

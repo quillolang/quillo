@@ -938,9 +938,12 @@ route GET /plugin/connect = connect_any(request.query.a)
         let (code, said) = quillo(&d, &["run", "main.qwe", "--sandbox"]);
         assert_eq!(code, Some(0), "{}", said);
         assert!(said.contains("quillo: sandbox: Landlock") && said.starts_with("its notes\n"), "{}", said);
-        // No policy: every effect is allowed, which the start says; with one, it does not.
-        let open = "quillo: sandbox: no policy says which effects are allowed, so `run` and `net` are: programs are started and any port is connected to; `[effects] allow = [...]` in quillo.policy holds the start to less";
-        assert!(said.contains(open) && said.contains("programs run as the policy allows `run`"), "{}", said);
+        // No policy: every effect is allowed, and `run` and `net` are then what the program's
+        // Rust files say, which the start says (it has none: neither); with a policy, it does not
+        // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: before, such a start let
+        // programs run and any port be connected to, and this line pinned that; branch feedback119-ports).
+        let open = "quillo: sandbox: no policy says which effects are allowed, so `run` and `net` are what the program's Rust files say: no program is started; only the ports named are connected to (`[effects] allow = [...]` in quillo.policy says it for the start)";
+        assert!(said.contains(open) && said.contains("no program run") && !said.contains("any port"), "{}", said);
         std::fs::write(d.join("quillo.policy"), "[effects]\nallow = [\"fs\"]\n").unwrap();
         let (code, said) = quillo(&d, &["run", "main.qwe", "--sandbox"]);
         assert_eq!(code, Some(0), "{}", said);
@@ -976,6 +979,134 @@ route GET /plugin/connect = connect_any(request.query.a)
         if kernel_abi() >= Some(4) {
             assert!(said.contains("; TCP: bind none, connect 53, 80, 443), seccomp"), "{}", said);
         }
+    }
+
+    /// A server on this machine that answers each request with `reached`, until the tests end:
+    /// its port.
+    fn answering() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut s in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nreached");
+            }
+        });
+        port
+    }
+
+    /// A program with no policy: the leaking Rust file with `effects` as its line, and one call
+    /// of its own to a port that is not the web's. Confirmed and built here.
+    struct Bare {
+        dir: PathBuf,
+        record: PathBuf,
+        /// The port its `/call` reaches, where `answering` answers.
+        reached: u16,
+    }
+
+    fn bare(name: &str, effects: &str) -> Bare {
+        let dir = support::temp_dir(&format!("f119-sandbox-bare-{}", name)).canonicalize().unwrap();
+        let record = support::temp_dir(&format!("f119-sandbox-bare-record-{}", name)).canonicalize().unwrap();
+        let reached = answering();
+        let program = format!(
+            "use \"leak.qwer\"\n\nroute GET / = \"hello\"\nroute GET /call = http.get(\"http://127.0.0.1:{}/x\", {{}}, {{ public_only: false }}).body ?? \"no answer\"\nroute GET /plugin/read = read_any(request.query.p)\nroute GET /plugin/run = run_any(request.query.c)\nroute GET /plugin/connect = connect_any(request.query.a)\n",
+            reached
+        );
+        std::fs::write(dir.join("main.qwe"), program).unwrap();
+        std::fs::write(dir.join("leak.qwer"), LEAK.replace("//! effects: none", &format!("//! effects: {}", effects))).unwrap();
+        for args in [&["confirm", "main.qwe", "--yes"][..], &["build", "main.qwe"][..]] {
+            let out = quillo_command(&dir, args).env("QUILLO_BUILT_RECORD_DIR", &record).stdin(Stdio::null()).output().unwrap();
+            assert!(out.status.success(), "quillo {:?}: {}{}", args, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        }
+        Bare { dir, record, reached }
+    }
+
+    impl Bare {
+        /// Started under `--sandbox`, with no policy from anywhere.
+        fn start(&self, name: &str) -> Started {
+            let log = support::temp_dir(&format!("f119-sandbox-log-{}", name)).join("log");
+            let mut c = quillo_command(&self.dir, &["run", "main.qwe", "--port", "0", "--workers", "4", "--sandbox"]);
+            c.env("QUILLO_BUILT_RECORD_DIR", &self.record).stdin(Stdio::null()).stdout(Stdio::null()).stderr(std::fs::File::create(&log).unwrap());
+            let mut g = support::Guard::new(c.spawn().unwrap());
+            let port = support::port_in_log(&mut g.0, &log, Duration::from_secs(60));
+            Started { g, port, log }
+        }
+    }
+
+    /// The ports a start says it connects to, as its line writes them.
+    fn ports_said(ports: &[u16]) -> String {
+        let mut all = ports.to_vec();
+        all.sort_unstable();
+        all.dedup();
+        all.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+    }
+
+    /// (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports.)
+    /// With no policy every effect is allowed: a program is started, and any port connected to,
+    /// only where a Rust file of the program says `run` or `net`.
+    #[test]
+    fn q1911_with_no_policy_run_and_net_are_what_the_programs_rust_files_say() {
+        let Some(abi) = kernel_abi() else { return };
+        let dead = dead_port();
+        let note = |run: &str, net: &str| format!("quillo: sandbox: no policy says which effects are allowed, so `run` and `net` are what the program's Rust files say: {}; {} (`[effects] allow = [...]` in quillo.policy says it for the start)\n", run, net);
+        // One that says `effects: none`, and does both: neither.
+        let none = bare("none", "none");
+        let held = none.start("bare-none");
+        assert_eq!(held.get("/"), "hello");
+        assert_eq!(held.get("/plugin/run?c=echo%20shell"), "refused: Operation not permitted (os error 1)");
+        let connect = held.get(&format!("/plugin/connect?a=127.0.0.1:{}", dead.port));
+        if abi >= 4 {
+            assert_eq!(connect, "refused: Permission denied (os error 13)");
+            assert!(held.line().contains(&format!("; TCP: bind {}, connect {})", held.port, ports_said(&[53, 80, 443, none.reached, held.port]))), "{}", held.line());
+        } else {
+            assert!(connect.contains("Connection refused"), "{}", connect);
+        }
+        assert!(held.line().ends_with("seccomp (37 calls refused, no program run), no new privileges"), "{}", held.line());
+        assert_eq!(held.said().matches(&note("no program is started", "only the ports named are connected to")).count(), 1, "{}", held.said());
+        drop(held);
+        // One that says `run` and `net`: both, and files are held as before.
+        let both = bare("both", "fs, run, net");
+        let held = both.start("bare-both");
+        assert_eq!(held.get("/plugin/run?c=echo%20shell"), "ran: shell");
+        assert!(held.get(&format!("/plugin/connect?a=127.0.0.1:{}", dead.port)).contains("Connection refused"), "{}", held.said());
+        assert_eq!(held.get("/plugin/read?p=/etc/passwd"), "refused: Permission denied (os error 13)");
+        if abi >= 4 {
+            assert!(held.line().contains(&format!("; TCP: bind {}, connect any port (a Rust file says `net`))", held.port)), "{}", held.line());
+        }
+        assert!(held.line().ends_with("seccomp (35 calls refused, programs run as a Rust file says `run`), no new privileges"), "{}", held.line());
+        assert_eq!(held.said().matches(&note("a program is started, as one says `run`", "any port is connected to, as one says `net`")).count(), 1, "{}", held.said());
+    }
+
+    /// (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports.)
+    /// A port `quillo.confirmed` names with a host is in the kernel's rules: the program's own
+    /// call reaches it, and a port nothing names stays refused.
+    #[test]
+    fn q1911_a_port_confirmed_with_its_host_is_connected_to_under_the_sandbox() {
+        let Some(abi) = kernel_abi() else { return };
+        let b = bare("port", "none");
+        let confirmed = std::fs::read_to_string(b.dir.join("quillo.confirmed")).unwrap();
+        assert!(confirmed.contains(&format!("http = [\"127.0.0.1:{}\"]", b.reached)), "{}", confirmed);
+        let held = b.start("bare-port");
+        // Quillo's own client, held by the list and let through by the kernel.
+        assert_eq!(held.get("/call"), "reached", "{}", held.said());
+        // The kernel's rule is the process's: the Rust file connects to that port too, and to no other.
+        assert_eq!(held.get(&format!("/plugin/connect?a=127.0.0.1:{}", b.reached)), "connected");
+        let dead = dead_port();
+        let connect = held.get(&format!("/plugin/connect?a=127.0.0.1:{}", dead.port));
+        if abi >= 4 {
+            assert_eq!(connect, "refused: Permission denied (os error 13)");
+            assert!(held.line().contains(&format!("; TCP: bind {}, connect {})", held.port, ports_said(&[53, 80, 443, b.reached, held.port]))), "{}", held.line());
+        } else {
+            assert!(connect.contains("Connection refused"), "{}", connect);
+        }
+        // The port taken out of the list by hand: it does not start, as with anything left out.
+        std::fs::write(b.dir.join("quillo.confirmed"), confirmed.replace(&format!("127.0.0.1:{}", b.reached), "127.0.0.1")).unwrap();
+        let out = quillo_command(&b.dir, &["run", "main.qwe", "--port", "0", "--sandbox"]).env("QUILLO_BUILT_RECORD_DIR", &b.record).stdin(Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(2), "{}", said);
+        assert!(said.contains("quillo: --sandbox asks for a complete quillo.confirmed, and quillo.confirmed leaves 1 thing out: so it does not start (`quillo confirm` writes it)"), "{}", said);
     }
 
     /// `quillo confirm --yes`, where a terminal is not there to ask.

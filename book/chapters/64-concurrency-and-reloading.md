@@ -839,15 +839,25 @@ quillo: sandbox: Landlock 8 (files: 31 rules; TCP: bind 8080, connect 53, 80, 44
 | Files read | the program's folder; each path a `files` entry of `quillo.confirmed` names; the system's libraries and time zones; where the start may reach another machine, the resolver's files and the system's certificates; `--tls-cert` and `--tls-key`; a database URL's `sslrootcert`, `sslcert`, `sslkey`, `ssl_ca` | Landlock (Linux 5.13) |
 | Files written | `.quillo/`; the folder of each `writes` entry (a SQLite file's journal is made beside it); the `--allow-path` folders; the folder of `QUILLO_DB` and `QUILLO_SYSTEM_DB` when they are files; the folder of a `--listen unix:` socket; a temporary folder of the start's own (`TMPDIR` is set to it) | Landlock |
 | The TCP port listened on | `--port` (with `--port 0`, the one the system gave) | Landlock 4 (Linux 6.7) |
-| TCP ports connected to | 80 and 443 where the policy allows `http`; the port of a server's URL in `QUILLO_DB` or `QUILLO_SYSTEM_DB` where it allows `db`; 53 with either, for a name's lookup; its own port, for its jobs and ticks; any port where the policy allows `net` | Landlock 4 |
+| TCP ports connected to | 80 and 443 where the policy allows `http`; the port of a server's URL in `QUILLO_DB` or `QUILLO_SYSTEM_DB` where it allows `db`; with either, each port `quillo.confirmed` names with a host (`db.example:5432`, `api.example:8443`) *(since 0.9.3)*, and 53 for a name's lookup; its own port, for its jobs and ticks; any port where the policy allows `net` | Landlock 4 |
 | Programs started | none, unless the policy allows `run`: then the system's (`/bin`, `/usr/bin` and the like), each under the same rules | seccomp (`execve` is refused), Landlock |
 | Signals and abstract Unix sockets | none to a process outside | Landlock 6 (Linux 6.12) |
 | The calls an escape makes | 35 system calls no Quillo program makes (`ptrace`, `mount`, `bpf`, `io_uring_setup`, `unshare`, `setns`, `open_by_handle_at`, ...) are answered `EPERM`; a new namespace by `clone` too | seccomp |
 
 The rules follow the policy's effects. With no `[effects] allow` in any layer every effect
-is allowed, `run` and `net` among them, so programs are started and any port is connected
-to: the start says so, and the hold is then the files' alone. Give the program a
-`quillo.policy` that lists what it uses (`allow = ["db", "fs", "time", "http"]`).
+is allowed, and `run` and `net` are then what the program's Rust files say *(since 0.9.3)*:
+no builtin starts a program or connects to a port of its own choosing, so no program is
+started and only the ports above are connected to, unless a Rust file's `//! effects:`
+line says `run` or `net` (a file with no such line says every effect). The start says
+which it is:
+
+```
+quillo: sandbox: no policy says which effects are allowed, so `run` and `net` are what the program's Rust files say: no program is started; only the ports named are connected to (`[effects] allow = [...]` in quillo.policy says it for the start)
+```
+
+A `quillo.policy` that lists what the program uses (`allow = ["db", "fs", "time",
+"http"]`) says it for the start, whatever a plugin's line says. Before 0.9.3 a start with
+no policy started programs and connected to any port, and the hold was the files' alone.
 
 Every thread is held, from before the program is loaded and any plugin with it. A plugin
 that reads `/etc/passwd` gets `Permission denied`, one that starts `/bin/sh` gets
@@ -895,10 +905,15 @@ or 2 (all that was asked), beside `quillo_sandbox_landlock_abi`.
 
 - Addresses. The kernel's rules are by port: `[http] hosts` and `[http] private` are held
   by the builtins as before, and a plugin may connect to any machine on a port that is
-  open. An `http.*` call to another port than 80 and 443 (`http://api:9200/`) is refused
-  unless the policy allows `net`, which opens every port. So is a database server whose
-  address is written in the program (`db.open("postgres://db/app")`): name it in
-  `QUILLO_DB`, whose port the rules read.
+  open. An `http.*` call to another port than 80 and 443 (`http://api:9200/`), and a
+  database server whose address is written in the program
+  (`db.open("postgres://db/app")`), are reached on the port `quillo.confirmed` lists with
+  the host (`api:9200`, `db:5432`) *(since 0.9.3; before, both were refused unless the
+  policy allowed `net`)*. A port the program works out (`"http://api:" + port`) is no item
+  of the list, and `*`, written by hand for every host, names no port: both are refused on
+  a port no item names, unless the policy allows `net`, which opens every port. The rule
+  is the process's: a port one file was confirmed for is open to the others, Rust files
+  too, and `quillo.confirmed` still holds each file's own calls to its own list.
 - UDP and named Unix sockets (the kernel holds them from Landlock 9 and 10, which this
   version does not use yet): a plugin may send UDP, and connect to a socket file the
   process's user may open.
@@ -1202,7 +1217,7 @@ Each file has a block, named by its path from the main file's folder, and these 
 
 | Key | What the file reaches |
 |---|---|
-| `http` | the hosts its `http.*` and `site` calls, its UDP sends, its databases (as their drivers read the address) and its `notification.send` pushes reach (for a file that calls it, `quillo confirm` lists the browsers' push hosts: `fcm.googleapis.com`, `updates.push.services.mozilla.com`, `web.push.apple.com`, `*.notify.windows.com`); `*.stripe.com`, written by hand, covers the subdomains, and `quillo confirm` keeps it |
+| `http` | the hosts its `http.*` and `site` calls, its UDP sends, its databases (as their drivers read the address) and its `notification.send` pushes reach (for a file that calls it, `quillo confirm` lists the browsers' push hosts: `fcm.googleapis.com`, `updates.push.services.mozilla.com`, `web.push.apple.com`, `*.notify.windows.com`); `*.stripe.com`, written by hand, covers the subdomains, and `quillo confirm` keeps it. A host alone is confirmed for the web's ports, 80 of `http://` and 443 of `https://`; every other TCP port is written with its host *(since 0.9.3)*: `api.example.com:8443`, `[::1]:9200`, and a database's own, written in its address or not (`db.example:5432`, `db.example:3306`) |
 | `files` | the paths its file builtins read (`read_file`, `file`, `files`, `image.info`, and the folders of `db.migrate` and `translations`); a folder ends with `/` and covers what is in it |
 | `writes` | the paths it writes or deletes (`write_file`, `delete_file`, `save_upload`, `image.convert`'s, an `http.*` call's `save:`, a SQLite database's file and the files its SQL attaches); a path confirmed in `files` only is read, never written, and one under `writes` is read too, with no `files` entry; a tenant's database is listed as written, `data/{tenant}.db`, and covers each tenant's file (`data/acme.db`), never one that is a link from the tenant's name on |
 | `listens` | the UDP ports it listens on at an address others reach (`udp 514`); this machine's own loopback needs none |
@@ -1222,7 +1237,11 @@ build`, and a `--split` service, by its app's `quillo.confirmed`):
   `data/media/../x.db`, with `data/media` a link to `shared/media`, is `shared/x.db`, not
   `data/x.db`. A `..` after a name that is not there is refused, and so is a link that leads
   nowhere; `quillo confirm` lists a path as it is written, `..` and all. Each redirect of a
-  call is judged too.
+  call is judged too. A call to a port its host was not confirmed for is refused the same
+  way *(since 0.9.3)*: `main.qwe: a call to api.example.com:8443 was refused`. A
+  `quillo.confirmed` written by an earlier version lists a database's host, and a host
+  called on a port of its own, without the port: `quillo check` names each (`reaches
+  db.example:5432: not confirmed for this file`), and one `quillo confirm` writes them.
 - A builtin handed on as a value (`map(paths, read_file)`, `let get = http.get`, a module
   passed whole) is held to the file that names it, wherever it is called: a helper in
   another file neither lends it its own list nor takes it away.

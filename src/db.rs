@@ -97,6 +97,21 @@ pub fn server_hosts(target: &str) -> Option<Result<Vec<String>, String>> {
     None
 }
 
+/// `server_hosts`, each host with the TCP port its driver connects to (FEEDBACK119.md, Q-1911,
+/// the user's decision of 2026-12-14; branch feedback119-ports).
+pub fn server_addrs(target: &str) -> Option<Result<Vec<(String, u16)>, String>> {
+    if pg::is_url(target) {
+        return Some(pg::addrs(target));
+    }
+    if is_mysql_url(target) {
+        #[cfg(feature = "mysql")]
+        return Some(crate::my::addrs(target));
+        #[cfg(not(feature = "mysql"))]
+        return Some(Err("this Quillo was built without MySQL".into()));
+    }
+    None
+}
+
 /// Whether the program's database is MySQL (or will be, once opened):
 /// `sql_name` quotes names as it reads them.
 pub(crate) fn program_db_is_mysql(it: &Interp) -> bool {

@@ -36,19 +36,28 @@ pub fn is_url(s: &str) -> bool {
 /// the user being all before the first `@` (FEEDBACK83.md, Q-1300, found in review 3; branch
 /// feedback82-85). A Unix socket is no host, and said.
 pub fn hosts(url: &str) -> Result<Vec<String>, String> {
+    Ok(addrs(url)?.into_iter().map(|(h, _)| h).collect())
+}
+
+/// `hosts`, each with the port the driver connects to: the one written for it, the only one
+/// written, or 5432 (as `connect_failed` says them). A `hostaddr` takes the port of the host in
+/// its place (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14; branch feedback119-ports).
+pub fn addrs(url: &str) -> Result<Vec<(String, u16)>, String> {
     let Options { url, .. } = take_options(url)?;
     let config: tokio_postgres::Config = url.parse().map_err(|e| url_refused(&url, e))?;
+    let ports = config.get_ports();
+    let port = |i: usize| ports.get(i).or(ports.first()).copied().unwrap_or(5432);
     let mut out = Vec::new();
-    for h in config.get_hosts() {
+    for (i, h) in config.get_hosts().iter().enumerate() {
         match h {
-            tokio_postgres::config::Host::Tcp(name) => out.push(name.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase()),
+            tokio_postgres::config::Host::Tcp(name) => out.push((name.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase(), port(i))),
             #[cfg(unix)]
             tokio_postgres::config::Host::Unix(p) => return Err(format!("a database reached through the socket {} is not held to confirmed hosts; give its host", p.display())),
         }
     }
-    out.extend(config.get_hostaddrs().iter().map(|ip| ip.to_string()));
+    out.extend(config.get_hostaddrs().iter().enumerate().map(|(i, ip)| (ip.to_string(), port(i))));
     if out.is_empty() {
-        out.push("localhost".into());
+        out.push(("localhost".into(), port(0)));
     }
     Ok(out)
 }

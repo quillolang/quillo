@@ -522,7 +522,8 @@ fn a_held_save_or_conversion_writes_only_where_confirmed() {
             "let other = join([\"other\", \"b.bin\"], \"/\")\nlet out = join([\"other\", \"out.png\"], \"/\")\nprint(http.get(\"{u}/ok\", {{}}, {{ save: \"data/a.bin\", public_only: false }}).bytes)\nprint(http.get(\"{u}/ok\", {{}}, {{ save: other, public_only: false }}))\nprint(image.convert(\"data/in.png\", out))\nprint(image.convert(json.parse(\"5\"), \"data/out.png\"))\n"
         ),
     );
-    d.write("quillo.confirmed", "[\"main.qwe\"]\nhttp = [\"127.0.0.1\"]\nfiles = [\"data/\"]\nwrites = [\"data/\"]\n");
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a host is confirmed with its port; branch feedback119-ports)
+    d.write("quillo.confirmed", &format!("[\"main.qwe\"]\nhttp = [\"{}\"]\nfiles = [\"data/\"]\nwrites = [\"data/\"]\n", u.trim_start_matches("http://")));
     checked(d.path(), "main.qwe");
     let (code, out) = quillo(d.path(), &["run", "main.qwe"]);
     assert_eq!(code, Some(1), "{}", out);
@@ -553,11 +554,12 @@ fn a_database_with_no_host_is_held_as_localhost() {
     d.write("quillo.confirmed", "[\"db.qwe\"]\nhttp = [\"db.example.invalid\"]\n");
     let (code, out) = quillo(d.path(), &["check", "db.qwe"]);
     assert_eq!(code, Some(1), "{}", out);
-    assert!(out.contains("db.qwe:1: error: reaches localhost: not confirmed for this file"), "{}", out);
+    // (FEEDBACK119.md, Q-1911, the user's decision of 2026-12-14: a database's host is listed and held with its port; branch feedback119-ports)
+    assert!(out.contains("db.qwe:1: error: reaches localhost:5432: not confirmed for this file"), "{}", out);
     let (code, out) = quillo(d.path(), &["run", "db.qwe"]);
     assert_eq!(code, Some(0), "{}", out);
-    assert!(out.contains("quillo: db.qwe: localhost was refused: it is not confirmed for this file") && out.contains("err(\"db: localhost is not confirmed for db.qwe (quillo confirm)\")"), "{}", out);
-    d.write("quillo.confirmed", "[\"db.qwe\"]\nhttp = [\"localhost\"]\n");
+    assert!(out.contains("quillo: db.qwe: localhost:5432 was refused: it is not confirmed for this file") && out.contains("err(\"db: localhost:5432 is not confirmed for db.qwe (quillo confirm)\")"), "{}", out);
+    d.write("quillo.confirmed", "[\"db.qwe\"]\nhttp = [\"localhost:5432\"]\n");
     checked(d.path(), "db.qwe");
     let (code, out) = quillo(d.path(), &["run", "db.qwe"]);
     assert_eq!(code, Some(0), "{}", out);
