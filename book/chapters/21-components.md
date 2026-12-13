@@ -604,7 +604,15 @@ route GET / = <html><body><Counter start={5}/></body></html>
   in a host the page lays out (`<body data-notices="dialog-center toasts-top-right">`)
   and styles: keyboard, focus and screen readers are taken care of (Escape, the
   backdrop and Cancel answer `false`; `tone: "danger"` starts on Cancel; a note goes
-  after 4 seconds unless `seconds` says otherwise). On the server both are an error:
+  after 4 seconds unless `seconds` says otherwise). Both are in the browser's top layer
+  (see [Layers](#layers)): the question is a modal `<dialog>` and the notes are a
+  popover, so no `z-index` of the page's covers them, and they work from inside a modal of
+  the page's own, where the notes are put so that they can be clicked. A `<div>` at a
+  `z-index` was under both, and its OK took no click (FEEDBACK118.md, Q-1890 to Q-1892).
+  What the page gives no CSS gets a plain look: the question in a box at the centre of a
+  dim, the notes in the corner the host's place names. Quillo's own rules for them weigh
+  nothing (they are inside `:where()`), so any rule of the page's wins, with no
+  `!important`. On the server both are an error:
   they speak to someone in the browser, on a page that is open. `quillo check` refuses them
   where the code surely runs on the server (a route, a `server fn`, a tick, a job, the top
   level, a page state's initializer), and says what reaches someone who is not on the page:
@@ -633,10 +641,10 @@ route GET / = <html><body><Counter start={5}/></body></html>
 
   | Set by | Classes and attributes |
   |---|---|
-  | `ask` | `q-notices` (the host), `q-backdrop`, `q-dialog`, `q-title`, `q-message`, `q-actions`, `q-cancel`, `q-ok`; `q-open` while shown |
-  | `notify` | `q-notices`, `q-toasts`, `q-toast`, `q-title`, `q-message`, `q-close`; `q-open` while shown |
+  | `ask` | `q-notices` (the host), `q-backdrop` (the `<dialog>`, which covers the window), `q-dialog` (the box), `q-title`, `q-message`, `q-actions`, `q-cancel`, `q-ok`; `q-open` while shown; `q-plain` on a box the page gave no colour and no background |
+  | `notify` | `q-notices`, `q-toasts` (the list, a popover), `q-toast`, `q-title`, `q-message`, `q-close`; `q-open` while shown; `q-plain` on a list the page placed nowhere, and on a note the page gave no colour and no background |
   | `ask`, `notify` with `tone` | `q-` and the tone, on the dialog or toast: `q-danger`, `q-success` |
-  | the host's places | the page's `data-notices` on `<body>`, else `dialog-center toasts-top-right`, as classes of `q-notices` (any `dialog-...` and `toasts-...`) |
+  | the host's places | the page's `data-notices` on `<body>`, else `dialog-center toasts-top-right`, as classes of `q-notices` (any `dialog-...` and `toasts-...`). While a modal `<dialog>` of the page's is open, the notes are inside it, in a `q-notices` with the same classes, so a rule by place (`.q-notices.toasts-bottom-left .q-toasts`) holds there too; a rule by the host's id (`#q-notices`) does not. A page that places the host itself (`.q-notices { position: fixed; ... }`) and gives `.q-toasts` no side of its own keeps the list in the host's flow, as a `<div>`: it is then under an open modal, as before; give `.q-toasts` a side (`top`, `right`, `bottom` or `left`) to have it in the top layer |
   | `highlight(code, lang)` | `hl-k` keywords, `hl-s` strings, `hl-c` comments, `hl-n` numbers and constants, `hl-f` functions called, `hl-t` types and tags, `hl-a` attributes, properties and keys |
   | `<quillo-media>` | `data-state`: `connecting`, `waiting`, `playing`, `ended`, `unsupported`; one that sends: `starting`, `sending`, `refused`, `ended`, `unsupported` |
   | a component's `style` | `data-q-<id>` on the elements it writes |
@@ -750,7 +758,9 @@ component Dashboard() {
   parameter it declares (`<Button id="x">` is an error unless `Button` has `id`).
 - A component may show itself (a tree of comments), as long as it stops somewhere.
 - There are no portals and no refs: `onmount={(el) => { box = el }}` with `state box =
-  null` keeps an element, and `js("document.body.appendChild", el)` moves one.
+  null` keeps an element. What must be drawn over the rest of the page (a menu, a tip, a
+  modal) is not moved to the end of `<body>`: it goes in the browser's top layer, from
+  where it is written (see [Layers](#layers)).
 - What reads a prop follows it, as what reads state does: a place in the markup that
   shows it (`{label}`, `class={...}`), a `let` (`let doubled = count * 2`), a statement
   (`if active { every(1000, tick) }` starts and stops with it), `live(load, id)` (loads
@@ -786,6 +796,76 @@ component Dashboard() {
   data wherever it is. `quillo check` does not see a prop or state that is not: the page
   fails as it renders (`prop header of <D> is html, which cannot be sent to the
   browser`). `children` placed from the server travels as its HTML.
+
+## Layers
+
+What is drawn over the rest of the page (a menu, a tip, a picker, a modal, a note) belongs
+in the browser's *top layer*. An element there is above every `z-index`, wherever it is
+written in the markup, and the one opened last is on top. Nothing is moved and no number
+is chosen: Quillo keeps no z-index counter and no scale of its own, because the browser
+already orders these (FEEDBACK118.md, Q-1896). Two things put an element there:
+
+- **`popover`**, for menus, tips and pickers. A button opens and closes it with
+  `popovertarget`, with no handler. It stays open while the component's state changes,
+  and closes on Escape or a click outside (`popover="manual"` stays until the page
+  closes it).
+
+  ```quillo
+  component Menu() {
+      state picked = "none"
+      <nav>
+          <button popovertarget="menu">Menu</button>
+          <div id="menu" popover>
+              <button onclick={() => { picked = "Rename" }}>Rename</button>
+              <button onclick={() => { picked = "Delete" }}>Delete</button>
+          </div>
+          <p>{picked}</p>
+      </nav>
+  }
+  ```
+- **A modal `<dialog>`**, for what must be answered before going on. `showModal()` opens
+  it, and the browser then keeps the focus inside, closes it on Escape, and puts the rest
+  of the page out of reach of the mouse, the keyboard and screen readers. `<dialog
+  open={x}>` opens a dialog that is *not* modal: it stays in the page's flow, under any
+  `z-index` above it.
+
+  ```quillo
+  component Edit() {
+      state name = "Ana"
+      state editing = false
+      <section>
+          <button onclick={() => { editing = true }}>Edit {name}</button>
+          {editing && <dialog @mount={(el) => { el.showModal() }} onclose={() => { editing = false }}>
+              <input bind:value={name}/>
+              <form method="dialog"><button>Done</button></form>
+          </dialog>}
+      </section>
+  }
+  ```
+
+  The dialog is made when `editing` turns true and opened as it is mounted; Done (a
+  `<form method="dialog">`) and Escape close it, and `onclose` takes it away.
+
+Newer attributes do more with no handler, in the browsers that have them: `<button
+commandfor="edit" command="show-modal">` opens a `<dialog id="edit">` (Chrome 135,
+Firefox 144, Safari 26.2), `closedby="any"` closes it on a click outside (Chrome 134,
+Firefox 141, not Safari yet), and anchor positioning places a popover by its button
+(`anchor-name` on the button; `position-anchor` and `position-area` on the popover:
+Chrome 125, Safari 26, Firefox 147). `quillo check` takes them all. `showModal()` in
+`@mount` works in every browser Quillo serves.
+
+`z-index` is for what stays in the page's flow: a sticky header, an action bar, the
+arrows of a carousel. It orders elements only inside one stacking context, which any
+positioned element with a `z-index` starts. So a menu at `z-index: 9999` inside a header at
+`z-index: 10` is under a toolbar at `z-index: 20` that comes after the header, and no
+bigger number gets it out. A `popover` does.
+
+Quillo's own overlays are in the top layer too. [`ask` and
+`notify`](#components) are above any `z-index` and any open modal: a question asked from
+inside a modal stacks over it, and notes shown while a modal is open are put inside it
+*(they were plain `<div>`s under both)*. Under [`--watch`](#what-a-save-keeps), the box
+that says a save did not load is shown over an open modal as well, and a save keeps an
+open popover open.
 
 ## Styling a component
 

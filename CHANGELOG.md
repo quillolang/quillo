@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Upgrading
+
+- `ask`'s backdrop is now a `<dialog class="q-backdrop">` and the notes' list a popover (`Q-1890` to `Q-1892`). The class names are the same and a page's rules for them apply as before, so most pages change nothing. Three things to look at: a rule or a test that selects `div.q-backdrop` or reads `role` on `.q-dialog` (the role and the `aria-` names are on the `<dialog>` now); a page that places the notes by laying out the host (`.q-notices { position: fixed; ... }`) and gives `.q-toasts` no side of its own keeps the list in the host's flow, exactly as before, and so still under an open modal (give `.q-toasts` a `top`, `right`, `bottom` or `left` to have it in the top layer); and a rule that selects by the host's id (`#q-notices .q-toasts`), which does not reach notes shown inside a modal of the page's (select by class: `.q-notices .q-toasts`). The empty list is no longer left in the page between notes.
+
+### Changed
+
+- `ask` and `notify` are in the browser's top layer (`FEEDBACK118`, `Q-1890` to `Q-1892`). The question is a modal `<dialog>`: it is above every `z-index` of the page's and above the page's own open modals (the UI kit's Modal, Sheet and Lightbox), where it was under both and its OK took no click, so that only Escape answered, always with no. The browser keeps the focus in it, which replaces Quillo's own Tab and Escape handling; a question closed any other way says no. The notes are a popover; while a modal is open they are inside it (a popover outside a modal is drawn but takes no click), in a holder with the host's classes, and they follow as a modal opens, closes or is taken out of the page, so the note of a Save that closes its dialog stays. A page is watched for that only while a note is shown. A browser with no popovers (Safari before 17) shows the notes as it did.
+- A page with no CSS for `ask` and `notify` gets a plain look (`Q-1893`): the question in a box at the centre of a dim, the notes in the corner the host's place names (`toasts-bottom-left`; top right by default). Before, the question was put at the end of the page, the page scrolled there, and what was behind stayed clickable; four of the apps in `app/` shipped that way. Quillo's rules are inside `:where()`, which weighs nothing, so any rule of the page's wins with no `!important`; the plain look is given only to what the page left alone (`q-plain`). The rules are a constructed stylesheet, which a `content-security-policy` that refuses inline styles lets through.
+
+### Fixed
+
+- Under `--watch`, the box that says a save did not load was behind a modal `<dialog>` the page had open, and its × took no click: no `z-index` is above the top layer. The box is a popover now, inside the open modal when there is one (`Q-1894`).
+- Under `--watch`, a save that is swapped into the page closed an open popover (a menu, a tip). It stays open, as an open `<details>` and `<dialog>` do (`Q-1895`).
+
+### Documentation
+
+- The guide has a Layers section (`Q-1896`): `popover` for menus and tips, a modal `<dialog>` for what must be answered, anchor positioning to place them, and `z-index` only for what stays in the page's flow, with the stacking-context trap explained. The advice to move an element to the end of `<body>` with `js("document.body.appendChild", el)` is gone. Quillo adds no z-index counter and no scale of its own.
+
 ## 0.9.0 (2026-12-13)
 
 Phone and desktop apps that no longer stop on a `304` (`FEEDBACK122`, `Q-1970`), two clearer answers from `quillo check` (`Q-1971`, `Q-1972`), a second, post-quantum signature on the vendor catalog of paid packages (`FEEDBACK121`, `Q-1950`), and `[::1]` bound with the port (`FEEDBACK112`, `Q-1771`).

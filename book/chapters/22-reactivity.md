@@ -350,8 +350,8 @@ as can be *(since 0.8.5: every save reloaded every page, and the server's data s
   (`<Row/><Row/>` with a third added before them shifts them, as when a page is taken up). What
   its elements held that no state does is put back where the same kind of element is in the same
   place: the focus and its selection, the scroll of a box and of the page, what was typed in a
-  field nothing follows, a box ticked, an open `<details>` or `<dialog>`, an `<audio>` or
-  `<video>`'s time *(since 0.8.6: they went with the swap)*. Its effects, `@mount` and timers run
+  field nothing follows, a box ticked, an open `<details>` or `<dialog>`, an open popover,
+  an `<audio>` or `<video>`'s time *(since 0.8.6: they went with the swap)*. Its effects, `@mount` and timers run
   again, as its code is new.
 - **The page's own HTML changed**, outside its components (a heading, a class, the title, a
   node added at the end of an element): the page takes the new HTML in place, its components as
@@ -370,6 +370,8 @@ as can be *(since 0.8.5: every save reloaded every page, and the server's data s
   runs *(since 0.8.6)*: the program loads again with nothing carried (`; its data started again (r)`). That is
   read only when the server's input is a terminal, and the start line says so.
 - A save that does not load is said over the page, which keeps showing the version before it.
+  The box is in the browser's top layer, so a modal `<dialog>` the page has open does not
+  cover it (FEEDBACK118.md, Q-1894).
 
 `--watch=reload` (or `<html data-reload>` on a page) reloads at every save, keeping nothing.
 `--reload`, for production, carries nothing either.
