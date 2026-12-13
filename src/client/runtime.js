@@ -2617,7 +2617,7 @@ B.ask = meta((message, options) => Probe !== null ? probeStop() : new Promise((r
 // (`.q-notices.toasts-top-left .q-toasts`), and no box of its own. While a note is shown the
 // page is watched, and the list follows: into a modal that opens, out of one that closes or
 // is taken away, which would take the notes with it. With no note there is nothing to watch.
-// One kind of page keeps the list as it was, a <div> in the host's flow: a page that placed
+// One kind of page keeps the list as it was, a <div> in the host's flow: a page that fixed
 // the host (`.q-notices { position: fixed }`) and gave the list no side of its own, since in
 // the top layer the list would leave the host and land in the window's corner
 // (FEEDBACK118.md, Q-1892; branch feedback118).
@@ -2680,7 +2680,7 @@ B.notify = meta((message, options) => {
     const sides = s.top !== "auto" || s.right !== "auto" || s.bottom !== "auto" || s.left !== "auto";
     toasts.style.display = "";
     toastsFlow = !sides && /fixed|absolute|sticky/.test(getComputedStyle(host).position);
-    // A list placed nowhere, in a host left in the page's flow, goes to Quillo's corner.
+    // A list with no side of its own, in a host left in the page's flow, goes to Quillo's corner.
     if (!sides && !toastsFlow) toasts.classList.add("q-plain");
     if (!toastsFlow) {
       toasts.setAttribute("popover", "manual");
