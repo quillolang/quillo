@@ -588,7 +588,7 @@ pub fn reach() -> String {
     assert_eq!(code, Some(0), "{}", out);
     assert_eq!(
         out,
-        format!("reach.qwer\n  sha256        {}\n  says effects  none\n  reads as      http, fs, env\n  written       /etc/hosts, api.example.com\n  env           API_KEY\n  crates        serde 1, ureq 2\n  note: says {}\n", hash, note)
+        format!("reach.qwer\n  sha256        {}\n  says effects  none\n  reads as      http, fs, env\n  written       /etc/hosts, api.example.com\n  env           API_KEY\n  crates        serde 1, ureq 2\n  not read      the crate serde: what it does is not read (on Linux, --sandbox holds the whole process to the policy)\n  note: says {}\n", hash, note)
     );
     let (code, out) = quillo(&d, &["confirm", "--effects", "reach.qwer"]);
     assert_eq!(code, Some(1), "{}", out);

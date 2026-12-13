@@ -133,6 +133,17 @@ pub struct Block {
     /// the line of its `import`. The import is the grant (the user's decision of 2026-11-24), and
     /// said where the program's reach is said. Found only.
     pub grants: Vec<(u32, String)>,
+    /// A Rust file: the effects its text shows and its `//! effects:` line leaves out, which the
+    /// note "says ..., and calls ..." is about. Under `--secure`, where the policy allows one of
+    /// them to nothing, the note is an error and the program does not start (`secure_rust`;
+    /// FEEDBACK119.md, Q-1914; branch feedback119). Found only.
+    pub unsaid: crate::ast::Effects,
+    /// A Rust file: the crates it takes that the reading has no entry for (`RUST_CRATES`,
+    /// `RUST_SYSTEM_CRATES`, `RUST_CRATE_USES`), by their package names. What such a crate does
+    /// is not read: `fs-err`'s `read_to_string` under `effects: none` is said of by nothing.
+    /// `quillo confirm` names them where the file's line or the policy leaves effects out
+    /// (`unread_said`; FEEDBACK119.md, Q-1910; branch feedback119). Found only.
+    pub unread: Vec<String>,
     /// A Rust file that builds another file into it, at its line, and how (`builds_in`). Found
     /// only.
     pub compiles: Option<(u32, String)>,
@@ -2722,6 +2733,7 @@ fn scan_rust(bytes: &[u8]) -> Block {
     let code = spelled;
     // The line of each dependency, by the name it is taken under (`native::parse` builds with these).
     let dep_lines: Vec<(String, u32)> = crate::native::header_lines(&src, true).into_iter().filter_map(|(n, rest)| rest.split_once('=').map(|(k, _)| (k.trim().to_string(), n as u32 + 1))).collect();
+    let mut unread: Vec<String> = Vec::new();
     for c in b.crates.keys() {
         let taken = c.split(' ').next().unwrap_or("");
         let package = parsed.deps.lines().filter_map(|l| l.split_once('=')).find(|(n, _)| n.trim() == taken).map(|(n, spec)| crate_of(n.trim(), spec));
@@ -2737,7 +2749,13 @@ fn scan_rust(bytes: &[u8]) -> Block {
         // dlopened another file, whose constructor ran (FEEDBACK83.md, Q-1305, found by the review
         // of 0a3aeb9; branch feedback82-85).
         let norm = name.to_ascii_lowercase().replace('-', "_");
-        if RUST_SYSTEM_CRATES.contains(&norm.as_str()) || norm.ends_with("_sys") {
+        let system = RUST_SYSTEM_CRATES.contains(&norm.as_str()) || norm.ends_with("_sys");
+        // A crate the reading has no entry for: named, never read (FEEDBACK119.md, Q-1910;
+        // branch feedback119).
+        if !system && !RUST_CRATES.iter().any(|(k, _)| *k == name) && !RUST_CRATE_USES.iter().any(|(k, _, _)| *k == name) && !unread.iter().any(|u| u == name) {
+            unread.push(name.to_string());
+        }
+        if system {
             let line = dep_lines.iter().find(|(k, _)| k == taken).map_or(0, |(_, l)| *l);
             for e in effect_names(every_rust_effect()) {
                 mask |= effect_bit(e);
@@ -2763,9 +2781,11 @@ fn scan_rust(bytes: &[u8]) -> Block {
         }
     }
     b.found_effects = mask;
+    b.unread = unread;
     // Its line leaves out what it plainly calls (FEEDBACK83.md, Q-1305; branch feedback82-85).
     if let Some(said) = parsed.effects {
         let left: Vec<&(&str, String, u32)> = calls.iter().filter(|(e, _, _)| said & effect_bit(e) == 0).collect();
+        b.unsaid = left.iter().fold(0, |m, (e, _, _)| m | effect_bit(e));
         if let Some(first) = left.iter().find(|c| c.2 > 0).or(left.first()) {
             let mut shown: Vec<String> = left.iter().map(|(_, c, l)| if *l > 0 { format!("{} (line {})", c, l) } else { c.clone() }).collect();
             // Once each: what cannot be followed is each effect's (`rust_read`).
@@ -2777,6 +2797,20 @@ fn scan_rust(bytes: &[u8]) -> Block {
     // Another file built into it, which neither the reading nor its SHA-256 sees (`builds_in`).
     b.compiles = builds_in_toks(&src, &toks, false);
     b
+}
+
+/// What `quillo confirm` says of the crates a Rust file takes that the reading has no entry for
+/// (`Block::unread`), where it matters: the file's line says `effects: none`, or the policy in
+/// force leaves an effect out. Elsewhere a line per pure crate (`slug`, `deunicode`) would be
+/// noise. The reading cannot be completed, as any crate can call `std::fs` inside; what holds
+/// such a crate is the kernel, under `--sandbox` (FEEDBACK119.md, Q-1910; branch feedback119).
+fn unread_said(b: &Block) -> Option<String> {
+    let narrowed = b.effects.as_deref() == Some("none") || crate::policy::get().effects != crate::ast::ALL_EFFECTS;
+    if !b.rust || b.unread.is_empty() || !narrowed {
+        return None;
+    }
+    let (the, they) = if b.unread.len() == 1 { ("the crate", "it does") } else { ("the crates", "they do") };
+    Some(format!("{} {}: what {} is not read (on Linux, --sandbox holds the whole process to the policy)", the, b.unread.join(", "), they))
 }
 
 /// What is said of a Rust file that builds another file into it where nothing holds the run:
@@ -3665,6 +3699,9 @@ pub fn listing(scan: &Scan, missing: &[Missing]) -> String {
             for (_, n) in &b.notes {
                 s.push_str(&format!("    {:<13} {}\n", "but", escaped(n.trim_start_matches("says "))));
             }
+            if let Some(u) = unread_said(b) {
+                s.push_str(&format!("    {:<13} {}\n", "not read", escaped(&u)));
+            }
         }
     }
     s
@@ -4477,6 +4514,41 @@ fn provider_line(layer: &Path, what: &str) -> (bool, String) {
     (stop, format!("the policy {} asks for a complete {}, and {}: {} (`quillo confirm` writes it)", layer.display(), FILE, what, then))
 }
 
+/// Under `--secure`: the effects a Rust file's text shows, its `//! effects:` line leaves out and
+/// the policy in force allows to nothing, by name; none where there is no such effect, or the
+/// process is not held to `--secure`. The reading's clearest find: a file that says it does
+/// nothing, whose text starts programs, under a policy that forbids starting programs. Without
+/// `--secure` it is the warning it was, and so it is where the policy allows the effect: the
+/// line is then wrong, and nothing the policy refuses is done (FEEDBACK119.md, Q-1914, the
+/// user's decision 4 of 2026-12-13; branch feedback119).
+fn secure_rust(b: &Block) -> Option<Vec<&'static str>> {
+    if !b.rust || b.unsaid == 0 || !crate::policy::secure() {
+        return None;
+    }
+    let refused = b.unsaid & !crate::policy::get().effects;
+    (refused != 0).then(|| effect_names(refused))
+}
+
+/// Stops a start under `--secure` at such a file (`secure_rust`): `quillo run` reads no reach
+/// where nothing holds the program, so the check's error would not be met there.
+fn secure_rust_stop(found: &Scan) -> Result<(), i32> {
+    // Each such file, as the check has them, and the effects of them all, once each.
+    let mut refused: crate::ast::Effects = 0;
+    for (file, b) in &found.files {
+        let Some(names) = secure_rust(b) else { continue };
+        refused |= names.iter().fold(0, |m, e| m | effect_bit(e));
+        for (_, n) in &b.notes {
+            eprintln!("quillo: {} {}{}", escaped(file), escaped(n), crate::check::SECURE_MARK);
+        }
+    }
+    if refused == 0 {
+        return Ok(());
+    }
+    let names = effect_names(refused).iter().map(|e| format!("`{}`", e)).collect::<Vec<_>>().join(", ");
+    eprintln!("quillo: {} does not allow {}, and {} holds a Rust file to what its line says: so it does not start (a line that says what the file does is refused by name)", crate::policy::get().effects_source(), names, crate::policy::secure_from());
+    Err(1)
+}
+
 // ---- a start -----------------------------------------------------------------------------------
 
 /// Before a program starts: reads its `quillo.confirmed` and holds the run to it, saying once what
@@ -4510,7 +4582,13 @@ pub fn at_start_in(main: &Path, dir: &Path, ask: bool) -> Result<(), i32> {
                 return Err(2);
             }
         }
-        return secure_stop(&format!("{} has none", dir.join(FILE).display()));
+        secure_stop(&format!("{} has none", dir.join(FILE).display()))?;
+        // Nothing holds the program, so nothing was read: under `--secure` its Rust files are,
+        // for what their lines leave out (FEEDBACK119.md, Q-1914; branch feedback119).
+        if crate::policy::secure() {
+            secure_rust_stop(&scan_from(main, &dir, &HashMap::new(), false))?;
+        }
+        return Ok(());
     };
     // A link is read and trusted as the file is, and said once, with where it leads: what holds
     // the program is then a file elsewhere, which a provider may want to know (FEEDBACK83.md,
@@ -4561,6 +4639,9 @@ pub fn at_start_in(main: &Path, dir: &Path, ask: bool) -> Result<(), i32> {
         eprintln!("quillo: {}", why);
         return Err(1);
     }
+    // Nor, under `--secure`, one whose text shows an effect its line leaves out and the policy
+    // does not allow (FEEDBACK119.md, Q-1914; branch feedback119).
+    secure_rust_stop(&found)?;
     hold(&dir, main, &conf, &found);
     Ok(())
 }
@@ -4685,6 +4766,14 @@ pub fn for_check(main: &Path, parsed: &HashMap<PathBuf, std::sync::Arc<Vec<Stmt>
             // The program's texts `escaped`, as the listing has them (FEEDBACK83.md, Q-1300 D.2,
             // found by the coverage tests; branch feedback82-85).
             let message = if b.rust { format!("{} {}", escaped(file), escaped(note)) } else { escaped(note).into_owned() };
+            // Under `--secure`, a Rust file whose text shows an effect its line leaves out and
+            // the policy allows to nothing: an error, its words the warning's with the mark
+            // after them, as each warning of a security risk is (FEEDBACK119.md, Q-1914, the
+            // user's decision 4 of 2026-12-13; branch feedback119).
+            if secure_rust(b).is_some() {
+                out.push(Diagnostic { kind: crate::check::Concern::Security, file: shown(file), line: *line, severity: Severity::Error, message: format!("{}{}", message, crate::check::SECURE_MARK) });
+                continue;
+            }
             out.push(Diagnostic { kind: crate::check::Concern::Plain, file: shown(file), line: *line, severity: Severity::Warning, message });
         }
         // A written address the policy refuses (FEEDBACK83.md, Q-1302; branch feedback82-85).
@@ -4924,6 +5013,9 @@ fn whole_listing(found: &Scan) -> String {
                     s.push_str(&format!("  {:<13} {}\n", k, escaped(&b.items(k).keys().cloned().collect::<Vec<_>>().join(", "))));
                 }
             }
+            if let Some(u) = unread_said(b) {
+                s.push_str(&format!("  {:<13} {}\n", "not read", escaped(&u)));
+            }
         }
         for (k, word) in KINDS {
             for (item, lines) in b.items(k) {
@@ -5089,6 +5181,34 @@ mod tests {
         assert_eq!(reads_with("lettre = \"0.11\"", "fn a() { Message::builder(); }"), vec!["time", "random", "net"]);
         assert_eq!(reads_with("lettre = \"0.11\"", "fn a() {}"), vec!["net"]);
         assert_eq!(reads_with("cuid2 = \"0.1\"", "fn a() {}"), vec!["time", "random"]);
+    }
+
+    /// What a Rust file's text shows and its line leaves out, and the crates it takes that the
+    /// reading has no entry for (FEEDBACK119.md, Q-1914, Q-1910; branch feedback119).
+    #[test]
+    fn rust_read_says_what_the_line_leaves_out_and_what_is_not_read() {
+        let file = |effects: &str, deps: &str, code: &str| scan_rust(format!("//! version: 1.0.0\n//! effects: {}\n//! [dependencies]\n{}{}\n", effects, deps, code).as_bytes());
+        let run = "pub fn a() { let _ = std::process::Command::new(\"ls\").output(); }";
+        let both = "pub fn a() { let _ = std::fs::read(\"/x\"); let _ = std::process::Command::new(\"ls\").output(); }";
+        // Left out: each effect the text shows and the line does not name; none where it names all.
+        assert_eq!(effect_names(file("none", "", run).unsaid), vec!["run"]);
+        assert_eq!(effect_names(file("none", "", both).unsaid), vec!["fs", "run"]);
+        assert_eq!(effect_names(file("fs", "", both).unsaid), vec!["run"]);
+        assert_eq!(file("fs, run", "", both).unsaid, 0);
+        assert_eq!(file("none", "", "pub fn a() {}").unsaid, 0);
+        // A crate known to do it unseen is left out as a call is.
+        assert_eq!(effect_names(file("none", "//! ureq = \"2\"\n", "pub fn a() {}").unsaid), vec!["http"]);
+        // Not read: a crate with no entry, by its package's name, once; not a known crate, not
+        // one whose uses are read, not a system crate (which has its own note).
+        assert_eq!(file("none", "//! fs-err = \"2\"\n//! ureq = \"2\"\n//! uuid = \"1\"\n//! libz-sys = \"1\"\n", "pub fn a() {}").unread, vec!["fs-err"]);
+        assert_eq!(file("none", "//! f = { package = \"fs-err\", version = \"2\" }\n//! slug = \"0.1\"\n", "pub fn a() {}").unread, vec!["fs-err", "slug"]);
+        assert!(file("none", "", run).unread.is_empty());
+        // Said where it matters: the line says `none` (no policy narrows in a unit test).
+        assert_eq!(unread_said(&file("none", "//! fs-err = \"2\"\n", "pub fn a() {}")).unwrap(), "the crate fs-err: what it does is not read (on Linux, --sandbox holds the whole process to the policy)");
+        assert!(unread_said(&file("fs", "//! fs-err = \"2\"\n", "pub fn a() {}")).is_none());
+        assert!(unread_said(&file("none", "", run)).is_none());
+        // Not held without `--secure`, whatever is left out.
+        assert!(secure_rust(&file("none", "", run)).is_none());
     }
 
     #[test]

@@ -586,7 +586,13 @@ fn real_main(args: Vec<String>) -> i32 {
                 // Each warning of a security risk is an error (FEEDBACK116.md, Q-1852; branch
                 // feedback116).
                 let secure = flags.iter().any(|a| a == "--secure");
-                check(f, quillo::check::Options { strict_null, css: true, secure, ..quillo::check::Options::plain() })
+                // Said to the process as `run --secure` says it, for what the check reads
+                // outside the program's own text: a Rust file's reach (FEEDBACK119.md, Q-1914;
+                // branch feedback119).
+                if secure {
+                    quillo::policy::say_secure();
+                }
+                check(f,quillo::check::Options { strict_null, css: true, secure, ..quillo::check::Options::plain() })
             })
         }
         // The program's API as OpenAPI, from its source (FEEDBACK10.md, Q-077;
