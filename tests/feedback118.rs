@@ -1,5 +1,7 @@
 //! FEEDBACK118.md: `ask` and `notify` in the browser's top layer (Q-1890 to Q-1893), so that no
 //! `z-index` of the page's and no open modal covers them.
+//! Under `--watch`, the same for the box that says a save did not load (Q-1894), and a save
+//! that keeps an open popover open (Q-1895).
 //!
 //! Each case runs in headless Chrome with real clicks and keys, sent by tests/browser/run.js as
 //! DevTools commands (`data-cdp`): a click made by script reaches a button that is covered or out
@@ -893,5 +895,183 @@ mod notes {
             return;
         };
         assert_eq!(r, serde_json::json!({ "home": "q-notices", "text": "Note 1", "has": false, "gone": true, "errors": [] }));
+    }
+}
+
+mod watch {
+    use super::*;
+
+    /// Routes a page under `--watch` tells the test with: the page fetches `/ready` when it is
+    /// set, and the test then saves the edit.
+    const READY: &str = "let ready = false\nroute GET /ready {\n    ready = true\n    \"ok\"\n}\nroute GET /was-ready = ready\n";
+
+    /// `src` served with `--watch` and `body` run at `/`; once the page has fetched `/ready`,
+    /// `edited` is saved over the program. What the page gave back. None without Chrome.
+    fn in_watch(name: &str, src: &str, edited: &str, body: &str) -> Option<serde_json::Value> {
+        let app = App::new(name, &format!("{}{}", READY, src));
+        checked(&app.0);
+        let Some(chrome) = support::chrome() else {
+            eprintln!("skipping: needs Chrome and Node 22 or later");
+            return None;
+        };
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let mut _server = support::Guard::new(
+            Command::new(quillo())
+                .arg("run")
+                .arg(app.0.join("main.qwe"))
+                .args(["--port", "0", "--watch"])
+                .current_dir(&app.0)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let port = support::port_in_stderr(&mut _server.0, name, Instant::now() + Duration::from_secs(20));
+        std::fs::write(app.0.join("t.js"), script(body)).unwrap();
+        let run = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/browser/run.js");
+        let (profile, t) = (app.0.join("profile"), app.0.join("t.js"));
+        let page = std::thread::spawn(move || {
+            Command::new("node")
+                .env("QUILLO_PAGE_FOCUS", "1")
+                .env("QUILLO_PAGE_CDP", "1")
+                .arg(&run)
+                .arg(&chrome)
+                .arg(format!("http://127.0.0.1:{}/", port))
+                .arg(profile)
+                .arg("60000")
+                .arg(t)
+                .output()
+                .expect("node")
+        });
+        let end = Instant::now() + Duration::from_secs(40);
+        while support::send(port, "GET", "/was-ready", &[], "").body != "true" {
+            assert!(Instant::now() < end && !page.is_finished(), "the page did not say it was ready");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::fs::write(app.0.join("main.qwe"), format!("{}{}", READY, edited)).unwrap();
+        let out = page.join().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Some(serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{}: {}", e, String::from_utf8_lossy(&out.stdout))))
+    }
+
+    /// A page with a dialog: open as a modal from the start at `<App now={true}/>`.
+    const PAGE: &str = r#"component App(now: bool) {
+    state n = 0
+    <main>
+        <dialog id="m" style="width: 80vw; height: 80vh" @mount={(el) => { if now { el.showModal() } }}>
+            <button id="b" onclick={() => { n += 1 }}>{n}</button>
+        </dialog>
+        <p id="v">one</p>
+    </main>
+}
+"#;
+
+    /// What the tests read of the box that says a save did not load: its × is on top when the
+    /// point at its centre is the box (the × is in the box's shadow tree).
+    const BOX: &str = r##"const box = await wait(() => $("quillo-error"), 30000);
+  await tick(200);
+  const x = box.shadowRoot.querySelector("button");
+  const xOnTop = () => { const [px, py] = mid(x); return document.elementFromPoint(px, py) === box; };"##;
+
+    // Q-1894: the box was behind a modal the page had open, and its × took no click.
+    #[test]
+    fn a_save_that_does_not_load_is_said_over_an_open_modal() {
+        let src = format!("{}route GET / = <html><body><App now={{true}}/></body></html>\n", PAGE);
+        let Some(r) = in_watch(
+            "over",
+            &src,
+            &src.replace("{n}</button>", "{nope}</button>"),
+            &r##"window.__kept = 1;
+  await fetch("/ready");
+  @BOX@
+  const out = { inModal: $("#m").contains(box), open: box.matches(":popover-open"), xOnTop: xOnTop(), says: box.shadowRoot.querySelector("pre").textContent.includes("nope") };
+  await press(x);
+  out.closed = await wait(() => !$("quillo-error"));
+  out.modalStays = $("#m").matches(":modal");
+  out.kept = window.__kept === 1;
+  return out;"##
+                .replace("@BOX@", BOX),
+        ) else {
+            return;
+        };
+        let want = serde_json::json!({ "inModal": true, "open": true, "xOnTop": true, "says": true, "closed": true, "modalStays": true, "kept": true, "errors": [] });
+        assert_eq!(r, want);
+    }
+
+    /// With no modal the box is the page's own, over any `z-index`; it goes into a modal that
+    /// opens while it stands, and comes back out when that closes.
+    #[test]
+    fn the_box_follows_a_modal_that_opens_and_closes() {
+        let src = format!(
+            "{}route GET / = <html><body><div style=\"position: fixed; inset: 0; z-index: 2147483647; background: #eef\"></div><App now={{false}}/></body></html>\n",
+            PAGE
+        );
+        let Some(r) = in_watch(
+            "follows",
+            &src,
+            &src.replace("{n}</button>", "{nope}</button>"),
+            &r##"await fetch("/ready");
+  @BOX@
+  const out = { home: box.parentNode.localName, open: box.matches(":popover-open"), xOnTop: xOnTop() };
+  $("#m").showModal();
+  out.wentIn = await wait(() => $("#m").contains(box) && box.matches(":popover-open"));
+  await tick(150);
+  out.xInModal = xOnTop();
+  $("#m").close();
+  out.cameOut = await wait(() => box.parentNode === document.documentElement && box.matches(":popover-open"));
+  await tick(150);
+  out.xAfter = xOnTop();
+  // A modal taken out of the page while the box is in it: the box is not lost with it.
+  $("#m").showModal();
+  out.inAgain = await wait(() => $("#m").contains(box) && box.matches(":popover-open"));
+  $("#m").remove();
+  out.survived = await wait(() => box.parentNode === document.documentElement && box.matches(":popover-open"));
+  await tick(150);
+  out.xAtLast = xOnTop();
+  await press(x);
+  out.closed = await wait(() => !$("quillo-error"));
+  return out;"##
+                .replace("@BOX@", BOX),
+        ) else {
+            return;
+        };
+        let want = serde_json::json!({ "home": "html", "open": true, "xOnTop": true, "wentIn": true, "xInModal": true, "cameOut": true, "xAfter": true, "inAgain": true, "survived": true, "xAtLast": true, "closed": true,
+            "errors": [] });
+        assert_eq!(r, want);
+    }
+
+    // Q-1895: a save swapped into the page closed an open popover.
+    #[test]
+    fn a_save_keeps_an_open_popover_open_and_a_closed_one_closed() {
+        let src = r#"component Menu() {
+    state n = 0
+    <nav>
+        <button popovertarget="p">Menu</button>
+        <div id="p" popover="manual"><button id="b" onclick={() => { n += 1 }}>{n}</button></div>
+        <div id="q" popover>never opened</div>
+        <p id="v">one</p>
+    </nav>
+}
+route GET / = <html><body><Menu/></body></html>
+"#;
+        let Some(r) = in_watch(
+            "popover",
+            src,
+            &src.replace(">one</p>", ">two</p>"),
+            r##"window.__kept = 1;
+  $("#p").showPopover();
+  $("#b").click();
+  await tick(60);
+  await fetch("/ready");
+  const out = { swapped: await wait(() => text("#v") === "two", 30000) };
+  await tick(150);
+  Object.assign(out, { open: $("#p").matches(":popover-open"), other: $("#q").matches(":popover-open"), state: text("#b"), kept: window.__kept === 1, onTop: onTop($("#b")) });
+  return out;"##,
+        ) else {
+            return;
+        };
+        let want = serde_json::json!({ "swapped": true, "open": true, "other": false, "state": "1", "kept": true, "onTop": true, "errors": [] });
+        assert_eq!(r, want);
     }
 }

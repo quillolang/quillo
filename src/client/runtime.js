@@ -11457,14 +11457,14 @@ async function hotSwap(urls) {
 // made again in a swap, put back after, each by its place in the island (the index at each level)
 // where that place still holds the same kind of element, and given up quietly where it does not.
 // The focus and its selection; each scrolled element's offset, and the window's; a field the
-// person changed that the new code does not set otherwise; an open <details> or <dialog>; a
-// <video> or <audio>'s time and whether it played.
+// person changed that the new code does not set otherwise; an open <details>, <dialog> or
+// popover; a <video> or <audio>'s time and whether it played.
 const pathIn = (root, n) => { const p = []; for (; n && n !== root && n.parentElement; n = n.parentElement) p.unshift([...n.parentElement.children].indexOf(n)); return n === root ? p : null; };
 const atPathIn = (root, p) => { let n = root; for (const i of p) n = n && n.children[i]; return n || null; };
 const kindOf = (n) => n.tagName + ":" + (n.type || "");
 function takeDom(el) {
   const at = (n) => { const p = pathIn(el, n); return p && { p, k: kindOf(n) }; };
-  const took = { win: [scrollX, scrollY], scroll: [], fields: [], open: [], media: [], focus: null };
+  const took = { win: [scrollX, scrollY], scroll: [], fields: [], open: [], pop: [], media: [], focus: null };
   const a = docGet("activeElement");
   if (a && el.contains(a) && a !== el) took.focus = Object.assign(at(a) || {}, { s: typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd, a.selectionDirection] : null });
   for (const n of el.querySelectorAll("*")) {
@@ -11473,6 +11473,10 @@ function takeDom(el) {
       took.fields.push(Object.assign(at(n), { v: n.type === "checkbox" || n.type === "radio" ? n.checked : n.value }));
     }
     if ((n.localName === "details" || n.localName === "dialog") && n.open) took.open.push(Object.assign(at(n), { modal: n.localName === "dialog" && n.matches(":modal") }));
+    // An open popover (a menu, a tip), which a save closed (FEEDBACK118.md, Q-1895; branch
+    // feedback118). `popover` is null where the element is none, and not there at all in a
+    // browser with no popovers, which would not read the selector.
+    if (n.popover && n.matches(":popover-open")) took.pop.push(at(n));
     if ((n.localName === "video" || n.localName === "audio") && n.currentTime) took.media.push(Object.assign(at(n), { t: n.currentTime, playing: !n.paused }));
   }
   return took;
@@ -11490,6 +11494,10 @@ function putDom(el, took) {
     const n = find(x);
     if (!n || n.open) continue;
     try { if (x.modal) n.showModal(); else n.open = true; } catch (_) {}
+  }
+  for (const x of took.pop) {
+    const n = find(x);
+    if (n) try { n.showPopover(); } catch (_) {}
   }
   for (const x of took.media) {
     const n = find(x);

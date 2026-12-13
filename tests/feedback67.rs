@@ -1091,6 +1091,9 @@ async function run({ pages, fetched, server, hot, controller = true }) {
       document: { documentElement: { hasAttribute: () => false, appendChild() {} }, createElement: () => ({ attachShadow: () => ({ set innerHTML(_) {}, querySelector: () => ({}) }), shadowRoot: { querySelector: () => ({}) }, remove() {} }), querySelector: () => null, querySelectorAll: () => [], dispatchEvent: (e) => events.push(JSON.parse(e.detail)) },
       CustomEvent: class { constructor(n, o) { this.detail = o.detail; } },
       Event: class {}, setTimeout: () => {}, Symbol, JSON, Object, URL, Promise, Date, String,
+      // The box that says a save did not load watches the page for modals (FEEDBACK118.md,
+      // Q-1894; branch feedback118): one more name of the browser's in this made-up window.
+      MutationObserver: class { observe() {} disconnect() {} },
       WebSocket: class { constructor() { pending.push(() => { this.onopen && this.onopen(); this.onmessage && this.onmessage({ data: String(server) }); }); } },
       fetch: async () => ({ ok: true, headers: { get: () => null }, text: async () => `<script>/*quillo-dev*/(()=>{let v='${fetched}',h='abc'` }),
     };
