@@ -522,9 +522,70 @@ impl Arg for Value {
 
 /// Whether machine code is made at all: `QUILLO_JIT=0` runs everything in the
 /// interpreter, to tell the two apart (FEEDBACK29.md; branch feedback29-fixes).
+///
+/// One byte, read by one load: not yet read, on, or off. Off too, for good, once the system has
+/// refused executable memory (`refused`), so that a loop and a batch of `map` go on in the
+/// interpreter as a call does (FEEDBACK119.md, Q-1912; branch feedback119).
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("QUILLO_JIT").map_or(true, |v| v != "0"))
+    match ON.load(Relaxed) {
+        JIT_ON => true,
+        JIT_OFF => false,
+        _ => read_enabled(),
+    }
+}
+
+static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const JIT_ON: u8 = 1;
+const JIT_OFF: u8 = 2;
+
+/// `QUILLO_JIT`, read once. A refusal that came first stays (`refused`).
+#[cold]
+#[inline(never)]
+fn read_enabled() -> bool {
+    let on = std::env::var("QUILLO_JIT").map_or(true, |v| v != "0");
+    let _ = ON.compare_exchange(0, if on { JIT_ON } else { JIT_OFF }, Relaxed, Relaxed);
+    ON.load(Relaxed) == JIT_ON
+}
+
+/// The system would not make the memory of new machine code executable: systemd's
+/// `MemoryDenyWriteExecute=yes`, SELinux's `deny_execmem`, PaX, a seccomp filter. No code can be
+/// made in this process then, so machine code is off for all of it, as `QUILLO_JIT=0` turns it
+/// off, and that is said once. Before, the failed compile was kept per function, per argument
+/// types and per thread, never as `NEVER`: each call looked for its code first, 9 to 16% over
+/// `QUILLO_JIT=0` for `fib(27)`, each worker thread tried each function again, and the log said
+/// nothing of a program 100 times slower than on its developer's machine (FEEDBACK119.md,
+/// Q-1912; branch feedback119). Code made before the refusal, if any, is not run again either:
+/// a refusal that comes later, or lifts, is not a case worth more.
+#[cold]
+#[inline(never)]
+pub(crate) fn refused() {
+    // OFF first, for a call's one load of `FLOORS`; then for `enabled`'s readers.
+    FLOORS.fetch_or(OFF, Relaxed);
+    ON.store(JIT_OFF, Relaxed);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("quillo: the system refuses executable memory (MemoryDenyWriteExecute, SELinux execmem): the JIT is off, and compute runs in the interpreter. QUILLO_JIT=0 says so at the start."));
+}
+
+thread_local! {
+    /// For tests (`refuse_memory_for_tests`).
+    static REFUSE_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For tests: this thread's compiles from now on end as they do where the system refuses
+/// executable memory, which no test can ask of macOS or Windows. Read once a compile, where the
+/// memory is asked for, never by a call (FEEDBACK119.md, Q-1912; branch feedback119).
+pub fn refuse_memory_for_tests(refuse: bool) {
+    REFUSE_MEMORY.set(refuse);
+}
+
+/// Makes the code defined in `module` executable; false where the system refuses that, with
+/// machine code then off for the process (`refused`).
+pub(crate) fn finalize(module: &mut JITModule) -> bool {
+    if REFUSE_MEMORY.get() || module.finalize_definitions().is_err() {
+        refused();
+        return false;
+    }
+    true
 }
 
 /// Whether `def` is one machine code is never made for (`NEVER`), as most functions are: asked
@@ -1431,7 +1492,9 @@ fn compile(jit: &mut Jit, c: &Closure, sig: &[T]) -> Option<Compiled> {
     }
     jit.module.define_function(entry_id, &mut ctx).ok()?;
     jit.module.clear_context(&mut ctx);
-    jit.module.finalize_definitions().ok()?;
+    if !finalize(&mut jit.module) {
+        return None;
+    }
     for (def, args) in order {
         let key = (Arc::as_ptr(&def) as usize, args);
         jit.keep.push(def);

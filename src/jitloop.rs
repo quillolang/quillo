@@ -1222,7 +1222,11 @@ fn compile(node: &Expr, shape: &Shape, kinds: &[Kind], iter_item: Option<T>) -> 
         }
         module.define_function(id, &mut ctx).ok()?;
         module.clear_context(&mut ctx);
-        module.finalize_definitions().ok()?;
+        // Refused by the system: machine code is off for the process from here, and the next
+        // loop does not come this far (FEEDBACK119.md, Q-1912; branch feedback119).
+        if !crate::jit::finalize(module) {
+            return None;
+        }
         let code = module.get_finalized_function(id);
         // SAFETY: the function was made with exactly this signature.
         Some(Code { entry: unsafe { std::mem::transmute::<*const u8, Entry>(code) }, _lits: lits, counted })
