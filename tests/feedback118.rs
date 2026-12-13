@@ -56,8 +56,10 @@ fn checked(dir: &Path) {
 /// `$` (the first element a selector finds), `tick`, `wait(f)` (what f() gives once it holds,
 /// false after 5 s), `onTop(el)` (the point at its centre is the element or inside it),
 /// `press(el or [x, y])` (a real click), `key(name, shift)` (a real key), `shown(el)` (its
-/// computed style) and `text(sel)`. What it returns is the result, with the errors the runtime
-/// reported.
+/// computed style), `text(sel)`, and `vw()` and `vh()`: the page's room inside its scrollbars,
+/// which is where a fixed box is laid out. `innerWidth` counts a scrollbar that takes room (15 px
+/// on Linux and Windows, none on a Mac), so a long page's boxes were measured 15 px off there.
+/// What it returns is the result, with the errors the runtime reported.
 fn script(body: &str) -> String {
     format!(
         r#"(async () => {{
@@ -66,6 +68,7 @@ fn script(body: &str) -> String {
   const $ = (s) => document.querySelector(s);
   const text = (s) => $(s) && $(s).textContent;
   const shown = (e) => getComputedStyle(e);
+  const vw = () => document.documentElement.clientWidth, vh = () => document.documentElement.clientHeight;
   const wait = async (f, ms = 5000) => {{ const end = Date.now() + ms; while (Date.now() < end) {{ try {{ const v = f(); if (v) return v; }} catch (_) {{}} await tick(20); }} return false; }};
   const cdp = async (cmds) => {{ document.body.setAttribute("data-cdp", JSON.stringify(cmds)); while (document.body.hasAttribute("data-cdp")) await tick(10); }};
   const mid = (e) => {{ const r = e.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }};
@@ -197,8 +200,8 @@ mod q1890 {
             &js(r##"$("#go").click();
   @OPEN@
   const b = d.getBoundingClientRect(), x = $(".q-dialog").getBoundingClientRect(), s = shown(d);
-  return { covers: [b.left, b.top, b.width, b.height].join() === [0, 0, innerWidth, innerHeight].join(), dim: s.backgroundColor, display: s.display,
-    centred: Math.abs(x.left + x.width / 2 - innerWidth / 2) < 1 && Math.abs(x.top + x.height / 2 - innerHeight / 2) < 1,
+  return { covers: [b.left, b.top, b.width, b.height].join() === [0, 0, vw(), vh()].join(), dim: s.backgroundColor, display: s.display,
+    centred: Math.abs(x.left + x.width / 2 - vw() / 2) < 1 && Math.abs(x.top + x.height / 2 - vh() / 2) < 1,
     boxBack: shown($(".q-dialog")).backgroundColor, plain: $(".q-dialog").classList.contains("q-plain"), border: s.borderTopWidth, pad: s.paddingTop };"##),
         ) else {
             return;
@@ -316,7 +319,7 @@ mod q1893 {
   @OPEN@
   const x = $(".q-dialog").getBoundingClientRect(), s = shown(d), b = shown($(".q-dialog"));
   const out = { scrolled: Math.round(scrollY), covered: document.elementFromPoint(5, 5) === d, display: s.display, dim: s.backgroundColor,
-    centred: Math.abs(x.left + x.width / 2 - innerWidth / 2) < 1 && Math.abs(x.top + x.height / 2 - innerHeight / 2) < 1,
+    centred: Math.abs(x.left + x.width / 2 - vw() / 2) < 1 && Math.abs(x.top + x.height / 2 - vh() / 2) < 1,
     plain: $(".q-dialog").classList.contains("q-plain"), read: b.backgroundColor !== "rgba(0, 0, 0, 0)" && b.backgroundColor !== b.color,
     sheets: document.adoptedStyleSheets.length, styles: document.querySelectorAll("style").length };
   // The page behind is out of reach: a click on its button does not ask a second time.
@@ -352,7 +355,7 @@ mod q1893 {
   @OPEN@
   const s = shown(d), b = d.getBoundingClientRect(), x = $(".q-dialog").getBoundingClientRect();
   return { display: s.display, pad: Math.abs(parseFloat(s.paddingTop) - innerHeight * 0.1) < 0.5 || s.paddingTop, dim: s.backgroundColor, border: s.borderTopWidth,
-    covers: [b.left, b.top, b.width, b.height].join() === [0, 0, innerWidth, innerHeight].join(), top: Math.round(x.top) === Math.round(innerHeight * 0.1) + 3,
+    covers: [b.left, b.top, b.width, b.height].join() === [0, 0, vw(), vh()].join(), top: Math.round(x.top) === Math.round(innerHeight * 0.1) + 3,
     plain: $(".q-dialog").classList.contains("q-plain"), boxPad: shown($(".q-dialog")).paddingTop, boxBack: shown($(".q-dialog")).backgroundColor, okOnTop: onTop($(".q-ok")) };"##),
         ) else {
             return;
@@ -579,7 +582,7 @@ mod q1892 {
   await tick(120);
   const l = $(".q-toasts"), b = l.getBoundingClientRect();
   const out = { closeOnTop: onTop($(".q-close")), inModal: $("#m").contains(l), holder: l.parentNode.className, holderBox: shown(l.parentNode).display,
-    open: l.matches(":popover-open"), corner: [Math.round(innerWidth - b.right), Math.round(innerHeight - b.bottom)], plain: l.classList.contains("q-plain"),
+    open: l.matches(":popover-open"), corner: [Math.round(vw() - b.right), Math.round(vh() - b.bottom)], plain: l.classList.contains("q-plain"),
     box: [shown(l).borderTopWidth, shown(l).paddingTop, shown(l).backgroundColor].join(" "), text: text(".q-toast .q-message") };
   await press($(".q-close"));
   out.gone = await wait(() => !$(".q-toast"));
@@ -679,7 +682,7 @@ mod q1892 {
   await wait(() => $(".q-toast"));
   await tick(120);
   const b = $(".q-toasts").getBoundingClientRect(), s = shown($(".q-toasts"));
-  return { inModal: $("#m").contains($(".q-toasts")), rect: [b.left, Math.round(innerHeight - b.bottom), b.width].join(), pad: s.paddingTop, display: s.display,
+  return { inModal: $("#m").contains($(".q-toasts")), rect: [b.left, Math.round(vh() - b.bottom), b.width].join(), pad: s.paddingTop, display: s.display,
     closeOnTop: onTop($(".q-close")), plain: $(".q-toasts").classList.contains("q-plain") || $(".q-toast").classList.contains("q-plain") };"##,
         ) else {
             return;
@@ -718,7 +721,7 @@ mod notes {
             r##"$("#note").click();
   await wait(() => $(".q-toast"));
   await tick(120);
-  const out = { closeOnTop: onTop($(".q-close")), covered: document.elementFromPoint(innerWidth - 200, 200) === $("#cover"), title: text(".q-toast .q-title"),
+  const out = { closeOnTop: onTop($(".q-close")), covered: document.elementFromPoint(vw() - 200, 200) === $("#cover"), title: text(".q-toast .q-title"),
     bold: !!$(".q-toast b b"), tone: $(".q-toast").className.split(" ").slice(0, 2).join(" "), home: $(".q-toasts").parentNode.id };
   await press($(".q-close"));
   out.gone = await wait(() => !$(".q-toast"));
@@ -778,8 +781,8 @@ mod notes {
   await tick(120);
   const l = $(".q-toasts"), b = l.getBoundingClientRect(), t = shown($(".q-toast"));
   const out = { plain: [l.classList.contains("q-plain"), $(".q-toast").classList.contains("q-plain")].join(), scrolled: Math.round(scrollY),
-    sides: [Math.round(b.top), Math.round(innerWidth - b.right), Math.round(innerHeight - b.bottom), Math.round(b.left)],
-    centred: Math.abs(b.left + b.width / 2 - innerWidth / 2) < 1, read: t.backgroundColor !== "rgba(0, 0, 0, 0)" && t.backgroundColor !== t.color, closeOnTop: onTop($(".q-close")) };
+    sides: [Math.round(b.top), Math.round(vw() - b.right), Math.round(vh() - b.bottom), Math.round(b.left)],
+    centred: Math.abs(b.left + b.width / 2 - vw() / 2) < 1, read: t.backgroundColor !== "rgba(0, 0, 0, 0)" && t.backgroundColor !== t.color, closeOnTop: onTop($(".q-close")) };
   await press($(".q-close"));
   out.gone = await wait(() => !$(".q-toast"));
   return out;"##,
@@ -800,6 +803,36 @@ mod notes {
         assert_eq!((side(&r[1], 2), side(&r[1], 3)), (16, 16), "bottom left: {}", r[1]);
         assert_eq!((side(&r[2], 2), r[2]["centred"].as_bool()), (16, Some(true)), "bottom centre: {}", r[2]);
         assert_eq!((side(&r[3], 0), side(&r[3], 3)), (16, 16), "top left: {}", r[3]);
+    }
+
+    /// A scrollbar that takes room (Linux and Windows; here the page's own 15 px one, so that a
+    /// Mac measures it too): the question covers the page's room beside it and is centred in
+    /// that room, and the notes keep their 1em from the room's edge, not from the window's.
+    #[test]
+    fn a_scrollbar_that_takes_room_is_outside_the_question_and_the_notes() {
+        let Some(r) = in_page(
+            "bar",
+            &later_page("::-webkit-scrollbar { width: 15px; background: silver }", ""),
+            &js(r##"const out = { bar: innerWidth - vw() };
+  $("#note").click();
+  await wait(() => $(".q-toast"));
+  await tick(120);
+  const l = $(".q-toasts").getBoundingClientRect();
+  Object.assign(out, { note: [Math.round(l.top), Math.round(vw() - l.right)], closeOnTop: onTop($(".q-close")) });
+  $("#ask").click();
+  @OPEN@
+  const b = d.getBoundingClientRect(), x = $(".q-dialog").getBoundingClientRect();
+  Object.assign(out, { covers: [b.left, b.top, b.width, b.height].join() === [0, 0, vw(), vh()].join(), scrolled: Math.round(scrollY),
+    centred: Math.abs(x.left + x.width / 2 - vw() / 2) < 1 && Math.abs(x.top + x.height / 2 - vh() / 2) < 1, okOnTop: onTop($(".q-ok")) });
+  await press($(".q-ok"));
+  out.answered = await wait(() => text("#n") === "11" && "11");
+  return out;"##),
+        ) else {
+            return;
+        };
+        let want = serde_json::json!({ "bar": 15, "note": [16, 16], "closeOnTop": true, "covers": true, "scrolled": 0, "centred": true, "okOnTop": true, "answered": "11",
+            "errors": [] });
+        assert_eq!(r, want);
     }
 
     /// A page that placed the notes its own way keeps it: by a side of the list, which is then
