@@ -109,6 +109,11 @@ libsui = "0.16"
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.21", optional = true }
 
+# `--sandbox`: the kernel's hold on a start, Landlock's rules through the project's own crate
+# (src/sandbox.rs; FEEDBACK119.md, Q-1911; branch feedback119). Linux only.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+
 [lints.rust]
 # `cfg(fuzzing)`: hooks for the fuzz targets (fuzz/), which cargo-fuzz sets. `cfg(coverage)`:
 # cargo llvm-cov's, under which a test may fail an install's write (src/install.rs).

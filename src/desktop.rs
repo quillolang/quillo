@@ -76,7 +76,7 @@ fn window(file: &str, flags: &[String]) -> i32 {
     if let Err(code) = crate::with_policy(Path::new(file), &o.policies, true) {
         return code;
     }
-    if let Err(code) = crate::policy_in_force(&mut o, flags) {
+    if let Err(code) = crate::sandbox_not_here("quillo app").and_then(|()| crate::policy_in_force(&mut o, flags)) {
         return code;
     }
     if let Err(code) = crate::before_the_program(file, &o) {

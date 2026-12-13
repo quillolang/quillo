@@ -152,6 +152,11 @@ options for `run`:
   --secure       hold the program to its security checks: each warning of a
                  security risk stops the start, as an error (also `[run]
                  secure = true` in quillo.policy; `fcgi`, `mcp`, `build` too)
+  --sandbox      on Linux, have the kernel hold the whole process, native
+                 plugins too, to the policy and quillo.confirmed: the files
+                 read and written, the TCP ports, the programs run (Landlock
+                 and seccomp; also `[run] sandbox = true` in quillo.policy,
+                 or \"strict\" to stop where the kernel cannot hold it all)
   --split        run each `service` the program declares as a process of
                  its own, on a port of its own (one process: the default)
   --service-url NAME=URL
@@ -273,8 +278,23 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("app") {
         std::process::exit(app(&args));
     }
+    // Under `--sandbox` the program's thread asks this one to take the kernel's rules before it
+    // takes them itself: a thread held by nothing would be the way out for whatever makes it run
+    // a signal's handler. So this thread waits for that, and for nothing else, until the
+    // program's thread ends, however it ends (FEEDBACK119.md, Q-1911; branch feedback119).
+    struct Ended;
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            quillo::sandbox::main_done();
+        }
+    }
+    let jobs = quillo::sandbox::main_waits();
     // Run on a thread with a roomy stack (see WORKER_STACK).
-    let child = match std::thread::Builder::new().stack_size(quillo::server::WORKER_STACK).spawn(move || real_main(args)) {
+    let started = std::thread::Builder::new().stack_size(quillo::server::WORKER_STACK).spawn(move || {
+        let _ended = Ended;
+        real_main(args)
+    });
+    let child = match started {
         Ok(child) => child,
         // Said, rather than a panic: an account at its process limit, which counts every thread
         // of its processes, cannot start one more (found by CI, where the account had more than
@@ -284,6 +304,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    for job in jobs {
+        job();
+    }
     // A panic is a way out too: what runs beside the program stops with it (FEEDBACK31.md,
     // Q-382; branch feedback27-35-fixes).
     let code = child.join().unwrap_or(1);
@@ -332,7 +355,7 @@ const VALUE_OPTIONS: &[&str] = &[
 /// Options of `run`, `app` and `check` that take no value.
 const FLAG_OPTIONS: &[&str] = &[
     "--watch", "--watch=reload", "--reload", "--no-check", "--split", "--as-service", "--no-wt", "--no-prefetch", "--no-view-cache",
-    "--no-jobs", "--plain-http", "--https", "--http3", "--no-http3", "--metrics", "--query-stats", "--strict-null", "--describe", "--no-join", "--checked", "--no-build", "--client-cert-subject", "--binary", "--secure",
+    "--no-jobs", "--plain-http", "--https", "--http3", "--no-http3", "--metrics", "--query-stats", "--strict-null", "--describe", "--no-join", "--checked", "--no-build", "--client-cert-subject", "--binary", "--secure", "--sandbox",
 ];
 
 /// What an unknown option was probably meant to be: the nearest known one
@@ -1108,7 +1131,7 @@ fn migrate_command(args: &[String]) -> i32 {
         if let Err(code) = with_policy(Path::new(file), &o.policies, true) {
             return code;
         }
-        if let Err(code) = policy_run(&mut o, flags) {
+        if let Err(code) = sandbox_not_here("quillo migrate").and_then(|()| policy_run(&mut o, flags)) {
             return code;
         }
         quillo::policy::get().hold_limits();
@@ -1211,6 +1234,11 @@ fn policy_command(args: &[String]) -> i32 {
         Ok(p) => {
             println!("the policy for {}", main.display());
             println!("{}", p.report());
+            // What `--sandbox` would hold here, where a layer asks for it (FEEDBACK119.md, Q-1911;
+            // branch feedback119).
+            if p.run.sandbox != 0 {
+                println!("{}", quillo::sandbox::here().says());
+            }
             0
         }
         Err(e) => {
@@ -1281,6 +1309,9 @@ fn mcp(file: &str, flags: &[String]) -> i32 {
         Err(code) => return code,
     };
     if let Err(code) = with_policy(Path::new(file), &o.policies, true) {
+        return code;
+    }
+    if let Err(code) = sandbox_not_here("quillo mcp") {
         return code;
     }
     // Its `--allow-path` held to `[fs] paths`, and `[env] set` (FEEDBACK82.md, Q-1280; branch
@@ -1601,6 +1632,12 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             // (FEEDBACK116.md, Q-1852; branch feedback116).
             ("--secure", _) => {
                 quillo::policy::say_secure();
+                i += 1;
+                continue;
+            }
+            // The system's own hold on the start (FEEDBACK119.md, Q-1911; branch feedback119).
+            ("--sandbox", _) => {
+                quillo::policy::say_sandbox();
                 i += 1;
                 continue;
             }
@@ -2698,6 +2735,125 @@ fn secure_start(file: &str, o: &RunOptions, flags: &[String], listens: bool, env
     Ok(())
 }
 
+/// What `--sandbox` rules out in this version, each said before anything is started: what would
+/// run beside the program held by nothing, and what the kernel cannot be told of before the
+/// program runs. And what it asks for: no build at the start (cargo, and each crate's build
+/// script, would run before the hold, and nothing is run after it), and a complete
+/// `quillo.confirmed`, which the rules are worked out from (FEEDBACK119.md, Q-1911, the user's
+/// decision 2 of 2026-12-13; branch feedback119).
+fn sandbox_asked(o: &RunOptions) -> Result<(), i32> {
+    let refuse = |option: &str, why: &str| -> Result<(), i32> {
+        eprintln!("quillo: {} refuses {}: {}", quillo::policy::sandbox_from(), option, why);
+        Err(2)
+    };
+    if !o.with.is_empty() {
+        return refuse("--with", "what it starts would be held by nothing; start it beside quillo, as a unit of its own");
+    }
+    if o.split || !o.scale.is_empty() {
+        return refuse("--split", "each service is a process on a port of its own, which the rules cannot name before it starts; run the program as one process (not in this version)");
+    }
+    if o.as_service || o.join.is_some() {
+        return refuse("--as-service", "a service started apart is not held in this version; run the program as one process");
+    }
+    if o.register.is_some() {
+        return refuse("--register", "the ports of the other servers are not known at the start (not in this version)");
+    }
+    quillo::native::NO_BUILD.store(true, std::sync::atomic::Ordering::Relaxed);
+    quillo::confirm::sandbox_asks();
+    Ok(())
+}
+
+/// Has the system hold the process to what this start may reach, and says what holds
+/// (src/sandbox.rs). `port`: the TCP port listened on; `listen`: the Unix socket. Where the
+/// kernel cannot hold it all, that is said and the start goes on, unless the policy says
+/// `sandbox = "strict"` (FEEDBACK119.md, Q-1911, the user's decision 3 of 2026-12-13; branch
+/// feedback119).
+fn sandbox_hold(path: &Path, port: Option<u16>, listen: Option<&Path>) -> Result<(), i32> {
+    let strict = quillo::policy::sandbox() == quillo::policy::SANDBOX_STRICT;
+    // Asked by a layer that is not the program's own: a test's word on the kernel is not taken.
+    let p = quillo::policy::get();
+    if p.origin_of("run.sandbox").is_some_and(|from| p.files.iter().zip(p.kinds.iter()).any(|(f, k)| *f == from && k.is_providers())) {
+        quillo::sandbox::asked_by_host();
+    }
+    let stop = |not: &[String]| -> Result<(), i32> {
+        eprintln!("quillo: sandbox: not held here: {}", not.join("; "));
+        if strict {
+            eprintln!("quillo: {} asks for all of it: so it does not start", quillo::policy::sandbox_from());
+            return Err(2);
+        }
+        Ok(())
+    };
+    // Before anything is put in force: a strict start that cannot be held is not half held.
+    let here = quillo::sandbox::here().not_held();
+    if strict && !here.is_empty() {
+        return stop(&here);
+    }
+    #[allow(unused_mut)]
+    let mut start = quillo::sandbox::Start {
+        exe: std::env::current_exe().unwrap_or_default(),
+        dir: quillo::confirm::dir_of(path),
+        effects: quillo::policy::get().effects,
+        reach: quillo::confirm::reach().unwrap_or_default(),
+        allow_paths: quillo::builtins::allowed_paths(),
+        port,
+        socket: listen.map(Path::to_path_buf),
+        tls: [quillo::wt::TLS_CERT.get(), quillo::wt::TLS_KEY.get()].into_iter().flatten().cloned().collect(),
+        dbs: ["QUILLO_DB", "QUILLO_SYSTEM_DB"].iter().filter_map(|k| std::env::var(k).ok()).collect(),
+        cache: quillo::sandbox::cache_dirs(),
+        temp: None,
+        ports: Vec::new(),
+    };
+    #[cfg(target_os = "linux")]
+    match quillo::sandbox::private_temp() {
+        Ok(t) => start.temp = Some(t),
+        Err(e) => {
+            eprintln!("quillo: sandbox: {}: so it does not start", e);
+            return Err(1);
+        }
+    }
+    let rules = quillo::sandbox::rules(&start);
+    let held = match quillo::sandbox::hold(&rules) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("quillo: sandbox: {}: so it does not start", e);
+            return Err(1);
+        }
+    };
+    if held.any() {
+        eprintln!("quillo: {}", held.line(&rules));
+    }
+    for note in &rules.notes {
+        eprintln!("quillo: sandbox: {}", note);
+    }
+    // No layer says which effects are allowed, so all are: said, as the hold is then the files'
+    // alone for a plugin that starts a program or opens a port.
+    if held.any() && quillo::policy::get().effects_from.is_none() {
+        eprintln!("quillo: sandbox: no policy says which effects are allowed, so `run` and `net` are: programs are started and any port is connected to; `[effects] allow = [...]` in quillo.policy holds the start to less");
+    }
+    let not = held.not_held();
+    if !not.is_empty() {
+        stop(&not)?;
+    }
+    Ok(())
+}
+
+/// A command the sandbox does not hold in this version (`quillo mcp`, `quillo migrate draft`),
+/// where the policy asks for it: said, and under `sandbox = "strict"` not started (FEEDBACK119.md,
+/// Q-1911; branch feedback119).
+fn sandbox_not_here(command: &str) -> Result<(), i32> {
+    match quillo::policy::sandbox() {
+        0 => Ok(()),
+        quillo::policy::SANDBOX_STRICT => {
+            eprintln!("quillo: {} asks for the sandbox, which holds `quillo run` and `quillo fcgi`, not `{}`, in this version: so it does not start", quillo::policy::sandbox_from(), command);
+            Err(2)
+        }
+        _ => {
+            eprintln!("quillo: sandbox: not held here: `{}` (it holds `quillo run` and `quillo fcgi` in this version)", command);
+            Ok(())
+        }
+    }
+}
+
 /// Signing secrets too short to be safe are warned about.
 fn warn_of_secrets() {
     for w in quillo::crypto::secret_problems(|k| std::env::var(k).ok()) {
@@ -2918,18 +3074,32 @@ fn run(file: &str, flags: &[String]) -> i32 {
 }
 
 fn run_program(file: &str, flags: &[String]) -> i32 {
+    // Before the program's `.env` is read (src/sandbox.rs).
+    quillo::sandbox::read_test_abi();
     let mut o = match run_options(flags) {
         Ok(o) => o,
         Err(code) => return code,
     };
-    install_stop();
     stop_with_app();
     // What whoever runs it allows (FEEDBACK41.md, Q-478; branch feedback40-43).
     if let Err(code) = with_policy(Path::new(file), &o.policies, true) {
         return code;
     }
+    // A stop is waited for on a thread of its own. Under `--sandbox` (the option, or the policy
+    // just read) that thread is started once the process is held (`sandbox_hold`), as every
+    // thread must be: so the wait starts here, after the policy, where it started before it
+    // (FEEDBACK119.md, Q-1911; branch feedback119).
+    let sandbox = quillo::policy::sandbox() != 0;
+    if !sandbox {
+        install_stop();
+    }
     if let Err(code) = policy_in_force(&mut o, flags) {
         return code;
+    }
+    if sandbox {
+        if let Err(code) = sandbox_asked(&o) {
+            return code;
+        }
     }
     if let Err(code) = secure_start(file, &o, flags, true, false).and_then(|()| before_the_program(file, &o)).and_then(|()| secure_start(file, &o, flags, true, true)) {
         return code;
@@ -3010,8 +3180,33 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
         eprintln!("quillo: --scale goes with --split: quillo run app.qwe --split --scale risk=3");
         return 2;
     }
-    // Each service its own process: started first, told where the others are.
     let mut bound = None;
+    // Held by the system from here, before the program is loaded and any plugin with it
+    // (FEEDBACK119.md, Q-1911; branch feedback119). `--port 0`: bound first, as the rules name
+    // the port the system gave; kept for the listen, but where each instance or FastCGI binds
+    // its own.
+    let mut port = port;
+    if sandbox {
+        let tcp = listen.is_none() && !(fcgi && o.port.is_none());
+        if tcp && port.parse::<u16>() == Ok(0) {
+            let listener = match quillo::server::bind_tcp(&format!("{}:{}", host, port)) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("quillo: {}", quillo::server::listen_failed(&format!("{}:{}", host, port), &e));
+                    return 1;
+                }
+            };
+            port = listener.local_addr().map_or_else(|_| port.clone(), |a| a.port().to_string());
+            if o.instances <= 1 && !fcgi {
+                bound = Some(listener);
+            }
+        }
+        if let Err(code) = sandbox_hold(path, if tcp { port.parse().ok() } else { None }, listen.as_deref()) {
+            return code;
+        }
+        install_stop();
+    }
+    // Each service its own process: started first, told where the others are.
     let _split = if o.split {
         if o.instances > 1 || o.register.is_some() {
             eprintln!("quillo: --split does not go with --instances or --register");

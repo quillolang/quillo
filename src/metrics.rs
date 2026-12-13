@@ -195,6 +195,13 @@ pub fn render() -> String {
     let _ = writeln!(s, "quillo_channel_dropped_total {}", crate::wt::DROPPED.load(Relaxed));
     s.push_str("# HELP quillo_bundles Pages' bundles kept in memory, one per set of components.\n# TYPE quillo_bundles gauge\n");
     let _ = writeln!(s, "quillo_bundles {}", BUNDLES.load(Relaxed));
+    // What the system holds the process to under `--sandbox`: a start that goes on where the
+    // kernel cannot hold it all says so in its log, once, and here for as long as it runs
+    // (FEEDBACK119.md, Q-1911, the user's decision 3 of 2026-12-13; branch feedback119).
+    s.push_str("# HELP quillo_sandbox_held How the system holds the process under --sandbox: 0 not at all, 1 in part, 2 in all that was asked.\n# TYPE quillo_sandbox_held gauge\n");
+    let _ = writeln!(s, "quillo_sandbox_held {}", crate::sandbox::held_in_force());
+    s.push_str("# HELP quillo_sandbox_landlock_abi The Landlock ABI the process is held at (0: none).\n# TYPE quillo_sandbox_landlock_abi gauge\n");
+    let _ = writeln!(s, "quillo_sandbox_landlock_abi {}", crate::sandbox::abi_in_force());
     s.push_str("# HELP quillo_uptime_seconds Seconds since the server started.\n# TYPE quillo_uptime_seconds gauge\n");
     let _ = writeln!(s, "quillo_uptime_seconds {:.0}", STARTED.get().map_or(0.0, |t| t.elapsed().as_secs_f64()));
     s

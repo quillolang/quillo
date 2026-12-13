@@ -287,7 +287,9 @@ pub(crate) fn io_words(e: &std::io::Error) -> String {
     use std::io::ErrorKind as K;
     match e.kind() {
         K::NotFound => "no such file".into(),
-        K::PermissionDenied => "permission denied".into(),
+        // Under `--sandbox` the system's refusal may be the sandbox's, and says so (FEEDBACK119.md,
+        // Q-1911; branch feedback119).
+        K::PermissionDenied => format!("permission denied{}", crate::sandbox::refusal(e)),
         K::IsADirectory => "it is a folder, not a file".into(),
         K::NotADirectory => "a part of the path is a file, not a folder".into(),
         K::StorageFull => "the disk is full".into(),
@@ -4040,7 +4042,7 @@ pub fn allow_real_path(real: std::path::PathBuf) {
 
 /// The folders `--allow-path` named, for what must stay out of the program's reach (FEEDBACK82.md,
 /// Q-1285; branch feedback82-85).
-pub(crate) fn allowed_paths() -> Vec<std::path::PathBuf> {
+pub fn allowed_paths() -> Vec<std::path::PathBuf> {
     ALLOWED_PATHS.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 

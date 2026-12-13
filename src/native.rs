@@ -1644,6 +1644,25 @@ fn no_build() -> bool {
     NO_BUILD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Who turned building off, for a refusal's words: under `--sandbox` nothing is built at a start
+/// (src/main.rs, `sandbox_asked`), with no `--no-build` given (FEEDBACK119.md, Q-1911; branch
+/// feedback119).
+fn off_by() -> &'static str {
+    if crate::policy::sandbox() != 0 {
+        "--sandbox"
+    } else {
+        "--no-build"
+    }
+}
+
+fn off_how() -> &'static str {
+    if crate::policy::sandbox() != 0 {
+        "--sandbox builds nothing at a start: `quillo build` does, before it"
+    } else {
+        "build = false or --no-build"
+    }
+}
+
 // `quillo build`: a library in a folder with no lock is built again, so that the lock it writes
 // names what was built, not what was found there.
 thread_local! {
@@ -1952,9 +1971,9 @@ fn build_with(qwer: &Path, here: bool) -> Result<(PathBuf, Parsed), String> {
         // A library of the same content, from a Quillo whose glue was another: said, as a deploy
         // after an upgrade meets it (FEEDBACK55.md, Q-809 and Q-812; branch feedback55).
         if first_glue_lib(qwer, &src).is_file() {
-            return Err(format!("{} was built by an older Quillo, whose libraries this one cannot load, and --no-build says not to build it here: run `quillo build` once where Rust is, and bring .quillo along", qwer.display()));
+            return Err(format!("{} was built by an older Quillo, whose libraries this one cannot load, and {} says not to build it here: run `quillo build` once where Rust is, and bring .quillo along", qwer.display(), off_by()));
         }
-        return Err(format!("{} is not built, and --no-build says not to build it here: build it with `quillo build` and bring .quillo along", qwer.display()));
+        return Err(format!("{} is not built, and {} says not to build it here: build it with `quillo build` and bring .quillo along", qwer.display(), off_by()));
     }
     build_now(qwer, &abs, &parsed, &lib)?;
     Ok((lib, parsed))
@@ -2149,6 +2168,11 @@ fn private_dir() -> Result<PathBuf, String> {
 
 /// The temporary folder of whoever starts Quillo, resolved: `/tmp` where `.env` set `TMPDIR`.
 fn temp_base() -> Result<PathBuf, String> {
+    // A start the system holds has a temporary folder of its own, the only one it may write: made
+    // before the program's `.env` could name another (FEEDBACK119.md, Q-1911; branch feedback119).
+    if let Some(own) = crate::sandbox::temp() {
+        return Ok(own.to_path_buf());
+    }
     let from_file = ["TMPDIR", "TMP", "TEMP"].iter().any(|k| crate::dotenv::set_by_file(k));
     #[cfg(unix)]
     let base = if from_file { PathBuf::from("/tmp") } else { std::env::temp_dir() };
@@ -2526,8 +2550,9 @@ fn build_private(qwer: &Path) -> Result<(PathBuf, Parsed), String> {
     }
     if no_build() {
         return Err(format!(
-            "the policy holds {} to its source's SHA-256, so only a library built here from that source may load, and building is off (build = false or --no-build); a pin by the library's own SHA-256 (as .quillo/plugins.lock has it) lets the one in .quillo/native load",
-            qwer.display()
+            "the policy holds {} to its source's SHA-256, so only a library built here from that source may load, and building is off ({}); a pin by the library's own SHA-256 (as .quillo/plugins.lock has it) lets the one in .quillo/native load",
+            qwer.display(),
+            off_how()
         ));
     }
     let _one = BUILDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3793,8 +3818,9 @@ fn build_confirmed(qwer: &Path, program: &Path) -> Result<(PathBuf, Parsed), Str
     }
     if no_build() {
         return Err(format!(
-            "{} is confirmed by its SHA-256, so only a library this machine built from it loads, and building is off (build = false or --no-build): {}; start it once where building is on, or have the policy pin its library by its own SHA-256",
+            "{} is confirmed by its SHA-256, so only a library this machine built from it loads, and building is off ({}): {}; start it once where building is on, or have the policy pin its library by its own SHA-256",
             qwer.display(),
+            off_how(),
             if lib.is_file() { "the one in .quillo/native was not built here" } else { "none is built" }
         ));
     }

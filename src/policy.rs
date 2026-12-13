@@ -51,6 +51,8 @@
 //! join = false                   # off: no `--join` or `--register`
 //! check = true                   # forced: no `--no-check`
 //! secure = true                  # forced: as `--secure` on every command (FEEDBACK116)
+//! sandbox = true                 # forced: as `--sandbox` on every start; "strict": no start
+//!                                # where the kernel cannot hold it all (FEEDBACK119)
 //! tls_min = "1.3"                # forced: as `--tls-min 1.3` on every start (FEEDBACK117)
 //! post_quantum = "require"       # forced: as `--post-quantum require` (FEEDBACK117)
 //! instances = 2                  # ceilings: the least of the layers' and the option's
@@ -138,6 +140,11 @@ pub struct Run {
     /// `secure = true`: `--secure`, which no later layer and no command line turns off
     /// (FEEDBACK116.md, Q-1852; branch feedback116).
     pub secure: bool,
+    /// `sandbox = true` or `"strict"`: `--sandbox` on every start (`SANDBOX_ON`), and with
+    /// `"strict"` no start where the kernel cannot hold every rule (`SANDBOX_STRICT`). Forced as
+    /// `secure` is: a later layer only makes it stricter (FEEDBACK119.md, Q-1911, the user's
+    /// decisions 1 and 3 of 2026-12-13; branch feedback119).
+    pub sandbox: u8,
     /// `tls_min = "1.3"` and `post_quantum = "require"`: `--tls-min 1.3` and `--post-quantum
     /// require`, forced as `secure` is (FEEDBACK117.md, Q-1872; branch feedback117).
     pub tls_min13: bool,
@@ -254,6 +261,34 @@ static SECURE_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// `--secure` was given: for this process, as `[run] secure = true` is for every start.
 pub fn say_secure() {
     SECURE_SAID.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `--sandbox` on the command line (FEEDBACK119.md, Q-1911; branch feedback119).
+static SANDBOX_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--sandbox` was given: for this start, as `[run] sandbox = true` is for every start.
+pub fn say_sandbox() {
+    SANDBOX_SAID.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `Run::sandbox`: on, and on with no start where the kernel cannot hold every rule.
+pub const SANDBOX_ON: u8 = 1;
+pub const SANDBOX_STRICT: u8 = 2;
+
+/// Whether this start is to be held by the system's own sandbox, and how: 0 for not at all,
+/// `SANDBOX_ON` by the option or a layer's `[run] sandbox = true`, `SANDBOX_STRICT` by a layer's
+/// `sandbox = "strict"`.
+pub fn sandbox() -> u8 {
+    get().run.sandbox.max(SANDBOX_SAID.load(std::sync::atomic::Ordering::Relaxed) as u8)
+}
+
+/// Who asked for it, for a refusal's words: the policy's file, or the option.
+pub fn sandbox_from() -> String {
+    match get().origin_of("run.sandbox") {
+        Some(f) if get().run.sandbox == SANDBOX_STRICT => format!("the policy {} (run.sandbox = \"strict\")", f.display()),
+        Some(f) if get().run.sandbox == SANDBOX_ON => format!("the policy {} (run.sandbox = true)", f.display()),
+        _ => "--sandbox".to_string(),
+    }
 }
 
 /// Whether this process is held to `--secure`: by its command line, or by a layer of the policy
@@ -514,6 +549,7 @@ enum V {
 fn wrong_kind(name: &str, v: &V) -> String {
     let takes = match name {
         "require_path" | "plugins.build" | "http.private" | "packages.paid" | "run.with" | "run.watch" | "run.describe" | "run.plain_http" | "run.split" | "run.join" | "run.check" | "run.secure" => "true or false".to_string(),
+        "run.sandbox" => "true, false or \"strict\"".to_string(),
         "plugins.catalog" => "true, false, or the path of a catalog's index in quotes".to_string(),
         "limits.workers" | "run.instances" | "run.max_connections" | "run.connections_per_client" | "run.live_per_client" | "limits.max_tool_calls" => {
             let flag = name.split('.').nth(1).unwrap_or(name).replace('_', "-");
@@ -1010,6 +1046,20 @@ impl Policy {
                         self.took("run.secure", file);
                     }
                 }
+                // Forced, and only made stricter: `false`, or `true` after `"strict"`, in a later
+                // layer takes nothing back (FEEDBACK119.md, Q-1911; branch feedback119).
+                ("run", "sandbox", V::Bool(b)) => {
+                    if *b && self.run.sandbox < SANDBOX_ON {
+                        self.run.sandbox = SANDBOX_ON;
+                        self.took("run.sandbox", file);
+                    }
+                }
+                ("run", "sandbox", V::Str(v)) if v == "strict" => {
+                    if self.run.sandbox < SANDBOX_STRICT {
+                        self.run.sandbox = SANDBOX_STRICT;
+                        self.took("run.sandbox", file);
+                    }
+                }
                 // Forced the same way: the weaker value ("1.2", "prefer") in a later layer takes
                 // nothing back (FEEDBACK117.md, Q-1872; branch feedback117).
                 ("run", "tls_min", V::Str(v)) if v == "1.2" || v == "1.3" => {
@@ -1104,7 +1154,7 @@ impl Policy {
                 (s, k, _) => {
                     let known = [
                         "plugins.build", "plugins.allow", "plugins.catalog", "packages.paid", "packages.vendors", "effects.allow", "http.private", "http.hosts", "env.names", "env.set", "limits.workers", "limits.max_compute", "limits.max_body", "limits.max_tool_calls", "limits.max_memory",
-                        "run.trust_proxy", "run.with", "run.watch", "run.describe", "run.plain_http", "run.split", "run.join", "run.check", "run.secure", "run.tls_min", "run.post_quantum", "run.instances", "run.max_connections", "run.connections_per_client", "run.live_per_client",
+                        "run.trust_proxy", "run.with", "run.watch", "run.describe", "run.plain_http", "run.split", "run.join", "run.check", "run.secure", "run.sandbox", "run.tls_min", "run.post_quantum", "run.instances", "run.max_connections", "run.connections_per_client", "run.live_per_client",
                         "run.drain", "run.socket_mode", "run.listen", "run.base", "run.log", "fs.paths",
                     ];
                     let name = format!("{}.{}", s, k);
@@ -1355,6 +1405,9 @@ impl Policy {
         if self.run.secure {
             out.push("secure".into());
         }
+        if self.run.sandbox != 0 {
+            out.push(if self.run.sandbox == SANDBOX_STRICT { "sandbox strict" } else { "sandbox" }.into());
+        }
         if self.run.tls_min13 {
             out.push("tls_min 1.3".into());
         }
@@ -1461,6 +1514,10 @@ impl Policy {
         }
         if self.run.secure {
             said.push(format!("run.secure = true (--secure){}", from(self.origin_of("run.secure"))));
+        }
+        if self.run.sandbox != 0 {
+            let value = if self.run.sandbox == SANDBOX_STRICT { "\"strict\"" } else { "true" };
+            said.push(format!("run.sandbox = {} (--sandbox){}", value, from(self.origin_of("run.sandbox"))));
         }
         if self.run.tls_min13 {
             said.push(format!("run.tls_min = \"1.3\" (--tls-min 1.3){}", from(self.origin_of("run.tls_min"))));

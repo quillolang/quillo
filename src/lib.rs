@@ -104,6 +104,7 @@ pub mod querystats;
 pub mod re;
 pub mod ready;
 pub mod record;
+pub mod sandbox;
 pub mod script;
 pub mod server;
 pub mod service;

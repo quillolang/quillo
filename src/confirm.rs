@@ -4141,6 +4141,50 @@ pub fn path_ok(cur_file: Option<&str>, base: &Path, p: &str, write: bool) -> Res
     path_in(h, h.id(cur_file), cur_file, base, p, write)
 }
 
+/// What the files of the held program were confirmed for, all at once, for the system's own
+/// hold of the start (src/sandbox.rs): the kernel's rules are for the whole process, not a file
+/// at a time as the hold's are (FEEDBACK119.md, Q-1911; branch feedback119). The hosts are not
+/// here: they are confirmed by name, with no port, and a port is all the kernel is told.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Reach {
+    /// The paths read and the paths written, each where it really is (`real_under`), and whether
+    /// it is a folder: as confirmed (`uploads/`), or the folder a tenant's names are made in
+    /// (`data/{tenant}.db` is `data/`).
+    pub read: Vec<(PathBuf, bool)>,
+    pub write: Vec<(PathBuf, bool)>,
+    /// The confirmed paths that lead nowhere the kernel can be told of (a link to nothing).
+    pub unreal: Vec<String>,
+}
+
+/// `Reach` of the run's hold, its paths taken from the program's folder; None where nothing
+/// holds the run.
+pub fn reach() -> Option<Reach> {
+    HOLD.get().map(|h| reach_of(&h.blocks, &h.dir))
+}
+
+fn reach_of(blocks: &[Block], base: &Path) -> Reach {
+    let mut out = Reach::default();
+    for b in blocks {
+        for (items, write) in [(&b.files, false), (&b.writes, true)] {
+            for c in items.keys() {
+                // A tenant's path: the folder its first name with `{tenant}` in it is made in.
+                let (path, folder) = match c.find("{tenant}") {
+                    Some(at) => (c[..at].rfind('/').map_or("", |cut| &c[..=cut]), true),
+                    None => (c.as_str(), c.ends_with('/')),
+                };
+                let list = if write { &mut out.write } else { &mut out.read };
+                match real_under(base, if path.is_empty() { "." } else { path }) {
+                    Some(real) if !list.iter().any(|(p, _)| *p == real) => list.push((real, folder)),
+                    Some(_) => {}
+                    None if !out.unreal.contains(c) => out.unreal.push(c.clone()),
+                    None => {}
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A confirmed path where it really is, worked out once for each folder it is read from: a
 /// request held to it asks the system only for its own path (found measuring review 2).
 fn real_item(h: &Hold, base: &Path, c: &str) -> Option<PathBuf> {
@@ -4497,13 +4541,26 @@ pub fn secure_asks() {
     SECURE_ASKS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A start under `--sandbox` asks for one as well, whoever can reach it: the kernel's rules are
+/// worked out from its lists, and a list with a gap would be a rule with one (FEEDBACK119.md,
+/// Q-1911, the user's decision 2 of 2026-12-13; branch feedback119).
+static SANDBOX_ASKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn sandbox_asks() {
+    SANDBOX_ASKS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Stops such a start: `what` is missing.
 #[cold]
 fn secure_stop(what: &str) -> Result<(), i32> {
-    if !SECURE_ASKS.load(std::sync::atomic::Ordering::Relaxed) {
+    let by = if SECURE_ASKS.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::policy::secure_from()
+    } else if SANDBOX_ASKS.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::policy::sandbox_from()
+    } else {
         return Ok(());
-    }
-    eprintln!("quillo: {} asks for a complete {}, and {}: so it does not start (`quillo confirm` writes it)", crate::policy::secure_from(), FILE, what);
+    };
+    eprintln!("quillo: {} asks for a complete {}, and {}: so it does not start (`quillo confirm` writes it)", by, FILE, what);
     Err(2)
 }
 
