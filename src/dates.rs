@@ -350,14 +350,33 @@ fn valid_zone(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     Ok(Value::Bool(matches!(args.first(), Some(Value::Str(_) | Value::Css(_))) && zone(&args, 0, "date.valid_zone", line).is_ok()))
 }
 
+/// `date.valid(s, "time")`: a time of day as `<input type="time">` sends it and `date.at` takes
+/// it, which stops the request on any other: a posted `25:99` had no check of its own, and the
+/// program built a date-time around it to ask (FEEDBACK126.md, Q-2050; branch feedback123-130).
+/// With no kind a time is still no date: `date.valid("09:30")` is false, as it was.
 fn valid(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let (date, stamp) = match args.get(1) {
         None | Some(Value::Nil) => (true, true),
         Some(Value::Str(k) | Value::Css(k)) if &**k == "date" => (true, false),
         Some(Value::Str(k) | Value::Css(k)) if &**k == "date-time" => (false, true),
-        Some(other) => return fail(line, format!("`date.valid` takes \"date\" or \"date-time\" as argument 2, got {}", got(Some(other)))),
+        // Asked after the two kinds there were, whose way through here is as it was: the
+        // kinds in one tuple cost 15 instructions a call, measured.
+        Some(Value::Str(k) | Value::Css(k)) if &**k == "time" => return Ok(Value::Bool(matches!(args.first(), Some(Value::Str(s) | Value::Css(s)) if time_of_day(s).is_some()))),
+        Some(other) => return fail(line, format!("`date.valid` takes \"date\", \"date-time\" or \"time\" as argument 2, got {}", got(Some(other)))),
     };
     Ok(Value::Bool(matches!(args.first(), Some(Value::Str(s) | Value::Css(s)) if (date && parse_date(s).is_some()) || (stamp && parse_stamp(s).is_some()))))
+}
+
+/// The seconds into its day of a time written `HH:MM` or `HH:MM:SS`, as `date.at` reads its
+/// second argument. Inlined, so `date.at` is the code it was (measured).
+#[inline(always)]
+fn time_of_day(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    match b.len() {
+        5 => hms(&[b, b":00"].concat()),
+        8 => hms(b),
+        _ => None,
+    }
 }
 
 fn of(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
@@ -675,13 +694,7 @@ fn at(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let sec = match given(&args, 1) {
         None => 0,
         Some(Value::Str(s) | Value::Css(s)) => {
-            let b = s.as_bytes();
-            let t = match b.len() {
-                5 => hms(&[b, b":00"].concat()),
-                8 => hms(b),
-                _ => None,
-            };
-            match t {
+            match time_of_day(s) {
                 Some(t) => t,
                 None => return fail(line, format!("`{}` expects a time (HH:MM or HH:MM:SS) as argument 2, got {}", f, got(args.get(1)))),
             }

@@ -1,0 +1,16 @@
+// Q-2050 A time from `<input type="time">` has no check: `date.at` stops the request on a bad one
+// mode: run
+// open-when: `date.valid` takes "date" or "date-time"
+// fixed-when: checked: false, so `date.at` is not reached
+// From FEEDBACK126.md (found on 0.9.1, 1110d0c): mobile/examples/ahead's settings form sends
+// remind_time from <input type="time">. The guide's table says to read that with `date.at`, but
+// "25:99" (any client can send it) stops the request with a 500: `date.at` gives no error value,
+// `date.valid` took "date" or "date-time" only, and `date.parse("09:30", "HH:mm")` says "not a
+// date". The app checked the time inside a date-time instead: date.valid(`2026-01-01T${t}:00Z`, "date-time").
+// Fixed as the report suggests, by a check of its own, `date.valid(t, "time")`; `date.at` still
+// stops on a bad time (branch feedback123-130).
+
+let t = "25:99"
+let ok = date.valid(t, "time")
+print(`checked: ${ok}${if ok { "" } else { ", so `date.at` is not reached" }}`)
+print(`a good one: ${date.valid("09:30", "time")} ${date.at("2026-01-01", "09:30", "UTC")}`)

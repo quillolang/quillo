@@ -5897,7 +5897,9 @@ B.date = {
   valid_zone: (z) => { z = un(z); if (typeof z !== "string") return false; try { dtZone(z, "date.valid_zone", 1); return true; } catch (e) { return false; } },
   valid: (s, kind) => {
     s = un(s); kind = un(kind);
-    if (!isNil(kind) && kind !== "date" && kind !== "date-time") fail(`\`date.valid\` takes "date" or "date-time" as argument 2, got ${dtGot(kind)}`);
+    if (!isNil(kind) && kind !== "date" && kind !== "date-time" && kind !== "time") fail(`\`date.valid\` takes "date", "date-time" or "time" as argument 2, got ${dtGot(kind)}`);
+    // A time of day as `date.at` takes it (FEEDBACK126.md, Q-2050; branch feedback123-130).
+    if (kind === "time") return typeof s === "string" && (s.length === 5 ? dtHms(s + ":00") : s.length === 8 ? dtHms(s) : null) !== null;
     return (kind !== "date-time" && dtDate(s) !== null) || (kind !== "date" && dtStamp(s) !== null);
   },
   of: (y, m, d) => {

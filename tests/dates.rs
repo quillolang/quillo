@@ -111,7 +111,10 @@ fn valid_can_ask_for_one_kind() {
     assert_eq!(ev(&format!("[date.valid({d}, \"date\"), date.valid({t}, \"date\")]")), "[true, false]");
     assert_eq!(ev(&format!("[date.valid({d}, \"date-time\"), date.valid({t}, \"date-time\")]")), "[false, true]");
     assert_eq!(ev(&format!("[date.valid({d}, null), date.valid({t}, null)]")), "[true, true]");
-    fails(&format!("date.valid({d}, \"time\")"), "`date.valid` takes \"date\" or \"date-time\" as argument 2, got \"time\"");
+    // "time" was the kind that is none here until it became one (FEEDBACK126.md, Q-2050; branch
+    // feedback123-130): a kind that is still none is refused, and a date is no time.
+    fails(&format!("date.valid({d}, \"week\")"), "`date.valid` takes \"date\", \"date-time\" or \"time\" as argument 2, got \"week\"");
+    assert_eq!(ev(&format!("[date.valid({d}, \"time\"), date.valid({t}, \"time\")]")), "[false, false]");
     fails(&format!("date.valid({d}, 3)"), "as argument 2, got int");
 }
 

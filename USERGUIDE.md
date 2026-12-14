@@ -8983,7 +8983,9 @@ date.parse("27/10/2026", "DD/MM/YYYY")                     // "2026-10-27", or a
   `date.valid(s, "date")` only a date and `date.valid(s, "date-time")` only a date-time:
   check text from a page with the first before the functions below, which take only
   dates and fail on a date-time with a runtime error, not an error value; or give the
-  field or parameter the type `date`, see [Records](#records)),
+  field or parameter the type `date`, see [Records](#records); `date.valid(s, "time")`
+  *(since 0.9.4)* is true of a time of day as `date.at` takes it, `14:30` or `14:30:05`:
+  check a form's time with it first, as `date.at` stops the request on `25:99`),
   `date.parts(d)` (`{ year, month, day, weekday }`, weekday 1 for Monday to 7 for Sunday;
   a date-time adds `hour minute second offset`), `date.weekday(d)`, `date.is_leap_year(year
   or d)`, `date.days_in_month(d)` or `(year, month)`.
@@ -9059,7 +9061,7 @@ What a form's date and time inputs send, and what reads it:
 | Input | Sends | Read it with |
 |---|---|---|
 | `<input type="date">` | `2026-10-27` | as it is: it is a date |
-| `<input type="time">` | `14:30` | `date.at(day, v, zone)`'s second argument |
+| `<input type="time">` | `14:30` | `date.at(day, v, zone)`'s second argument, after `date.valid(v, "time")`: a post made by hand can send any text |
 | `<input type="datetime-local">` | `2026-10-27T14:30` | `date.at(v, zone)` |
 | `<input type="month">` | `2026-10` | no `date` function reads it: split it, `date.of(y, m, 1)` |
 | `<input type="week">` | `2026-W44` | no `date` function reads it |

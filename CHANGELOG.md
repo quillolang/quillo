@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `date.valid(s, "time")`: whether text is a time of day as `date.at` takes it, `HH:MM` or `HH:MM:SS` (`FEEDBACK126`, `Q-2050`). A form's `<input type="time">` sends `14:30`, and the guide says to give it to `date.at`, which stops the request on anything else: a post made by hand with `25:99` answered 500, and no function checked a time (`date.valid("09:30")` is false, as a time is no date, and `date.valid(t, "time")` was refused). The same on the server and in the browser. `date.valid(s)` with no kind is unchanged.
+
 ### Fixed
 
 - A private key or an env file that other users of the machine can read is said at the start, and refused under `--secure` (`FEEDBACK125`, `Q-2035`). With `--tls-key` and the env file both of mode 644 the start's log was its one usual line, under `--secure` too, so any other account on the machine (another site's process, a service that was broken into) read the TLS key or `QUILLO_SECRET`. A start now names the file, its mode and the command that ends it: ``quillo: --tls-key key.pem: other users of this machine can read it (mode 644); `chmod 600 key.pem` keeps it to its owner``. The key is said at every start; the env file (`.env`, `--env-file`) where others can reach the server (a `--host` beyond loopback, `--trust-proxy`, a Unix socket, FastCGI), as an editor makes a `.env` of mode 644 on a developer's machine. Under `--secure`, where others can reach the server, such a start is refused (exit 2) before anything runs. A database's client key (`sslkey` of PostgreSQL, `ssl_key` of MySQL and MariaDB) is said once for each file, and under `--secure` the `db.open` is refused. The rule is PostgreSQL's for a key file: no access for the group or others, and a file of root's may be read by its group (mode 640). **Upgrading under `--secure`:** a server behind a proxy whose `.env` or TLS key is of mode 644 no longer starts until `chmod 600`; a container that mounts secrets for all to read sets the mode in the mount. Unix only.

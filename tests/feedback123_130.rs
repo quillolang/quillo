@@ -600,3 +600,32 @@ mod q2035_secret_files_others_can_read {
         assert!(quillo::tls::db_key_private("sslkey", &odd.display().to_string()).is_ok());
     }
 }
+
+// ---- FEEDBACK126, Q-2050: a form's time has a check ---------------------------------------------
+// (Both sides, the server's and the browser's, are compared in tests/runtime_cover_values.rs.)
+
+#[test]
+fn q2050_a_posted_time_is_checked_before_date_at() {
+    let ev = |src: &str| quillo::eval_str(src).map(|v| v.repr()).map_err(|e| e.to_string());
+    // The report's case: a hand-made post of `25:99` stopped the request in `date.at`; the
+    // check says false, and the program answers the form.
+    assert_eq!(ev(r#"date.valid("25:99", "time")"#).unwrap(), "false");
+    assert_eq!(ev(r#"if date.valid("25:99", "time") { date.at("2026-01-01", "25:99", "UTC") } else { "refused" }"#).unwrap(), "\"refused\"");
+    assert_eq!(ev(r#"if date.valid("14:30", "time") { date.at("2026-01-01", "14:30", "UTC") } else { "refused" }"#).unwrap(), "\"2026-01-01T14:30:00Z\"");
+    // Every minute of a day and every second of an hour is a time; the first past each is not.
+    let two = |n: u32| format!("{:02}", n);
+    for h in 0..24 {
+        for m in 0..60 {
+            assert_eq!(ev(&format!("date.valid(\"{}:{}\", \"time\")", two(h), two(m))).unwrap(), "true", "{}:{}", h, m);
+        }
+    }
+    for sec in 0..60 {
+        assert_eq!(ev(&format!("date.valid(\"12:00:{}\", \"time\")", two(sec))).unwrap(), "true", "{}", sec);
+    }
+    assert_eq!(ev(r#"[date.valid("24:00", "time"), date.valid("12:60", "time"), date.valid("12:00:60", "time"), date.valid("-1:00", "time")]"#).unwrap(), "[false, false, false, false]");
+    // Hostile text: long, with a NUL, bytes that split a character at the place a `:` is read.
+    assert_eq!(ev(r#"[date.valid(repeat("9", 100000), "time"), date.valid("12:3\u{0}", "time"), date.valid("\u{e9}\u{e9}:", "time"), date.valid("1\u{1f511}", "time"), date.valid("12:30:\u{e9}", "time")]"#).unwrap(), "[false, false, false, false, false]");
+    // With no kind a time is no date, as before.
+    assert_eq!(ev(r#"[date.valid("09:30"), date.valid("09:30:00")]"#).unwrap(), "[false, false]");
+    assert!(ev(r#"date.valid("09:30", "hour")"#).unwrap_err().contains("`date.valid` takes \"date\", \"date-time\" or \"time\" as argument 2, got \"hour\""));
+}

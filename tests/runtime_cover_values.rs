@@ -489,7 +489,20 @@ fn the_calendar_functions_agree_with_the_server() {
         r#"[date.valid("2026-10-27"), date.valid("2026-10-27", "date-time"), date.valid("2026-10-27T00:00:00Z", "date"), date.valid("2026-10-27T00:00:00Z", "date-time"), date.valid(5), date.valid_zone("UTC"), date.valid_zone("Mars/Base"), date.valid_zone(5)]"#,
         "[true, false, false, true, false, true, false, false]",
     );
-    same_error(r#"date.valid("x", "time")"#, "`date.valid` takes \"date\" or \"date-time\" as argument 2, got \"time\"");
+    // "time" was the kind that is none here until it became one (FEEDBACK126.md, Q-2050; branch
+    // feedback123-130).
+    same_error(r#"date.valid("x", "week")"#, "`date.valid` takes \"date\", \"date-time\" or \"time\" as argument 2, got \"week\"");
+    // A time of day, as `date.at` takes it, the same on both sides: both forms, the limits and
+    // one past each, the wrong lengths, what is no text, text that is not ASCII.
+    same_is(
+        "",
+        r#"["09:30", "00:00", "23:59", "23:59:59", "00:00:00", "24:00", "23:60", "23:59:60", "9:30", "09:3", "09:30:", "09:30:0", "0930", "09-30", "09:30:00Z", "", " 9:30", "ab:cd", "09:3\u{e9}", "\u{ff11}\u{ff12}:30", "2026-10-27", "2026-10-27T09:30:00Z"] | map((t) => date.valid(t, "time"))"#,
+        "[true, true, true, true, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]",
+    );
+    same_is("", r#"[date.valid(930, "time"), date.valid(null, "time"), date.valid(["09:30"], "time"), date.valid("09:30"), date.valid("09:30", null), date.valid("09:30", "date"), date.valid("09:30", "date-time")]"#, "[false, false, false, false, false, false, false]");
+    // What it says true of, `date.at` takes; what it says false of stops `date.at`.
+    same_is("", r#"["09:30", "23:59:59"] | map((t) => date.valid(t, "time") && date.at("2026-01-01", t, "UTC") != null)"#, "[true, true]");
+    same_error(r#"date.at("2026-01-01", "25:99", "UTC")"#, "`date.at` expects a time (HH:MM or HH:MM:SS) as argument 2, got \"25:99\"");
 }
 
 #[test]
