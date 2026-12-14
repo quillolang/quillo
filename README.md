@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.9.2-informational.svg" alt="Version 0.9.2">
+  <img src="https://img.shields.io/badge/version-0.9.3-informational.svg" alt="Version 0.9.3">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -221,7 +221,14 @@ against 33.7, a file read 40.9 against 40.1, an SQLite insert 273.5 against 275.
 computation (`fib(22)`) 131.6 against 130.5. And where the system refuses executable
 memory (`MemoryDenyWriteExecute=yes`), a computation now costs what `QUILLO_JIT=0` costs,
 and the log says so once: `fib(32)` in 1.35 s, against 1.38 s with the JIT off and 23 ms
-with it.
+with it. 0.9.3 changes nothing on a server's request path either. In process, old and new
+builds in turn, the least of ten runs: a text request is 7,140 instructions against 7,240,
+JSON 10,389 against 10,339, the Fortunes page 49,094 against 49,042, a computation 281,015
+against 281,254, all inside the 150 that a build's layout moves. The check of a call a
+held program makes out (`http.*` under a `quillo.confirmed`) keeps the port now and costs
+less than before: 5,529 instructions against 7,401 for a host on the web's port, 5,925
+against 10,876 for one on a port of its own (200,000 calls in process, the least of four
+rounds).
 
 Waiting (on a database, another server, `sleep`) never blocks other requests, and code
 is written as if it simply waited.
@@ -343,23 +350,22 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.22% of lines** run under the tests (132,757 lines, 6,342 not run), **94.49% of
-regions** (315,928, 17,413 not run).
+**Rust: 95.23% of lines** run under the tests (133,034 lines, 6,350 not run), **94.49% of
+regions** (316,563, 17,456 not run).
 **Browser runtime (`src/client/runtime.js`): 99.68% of lines** (8,116 lines, 26 not run).
-Both were measured together on 2026-12-13 (UTC) on 0.9.2's code (b1f1e5b) on macOS, from 6,381
-tests with Chrome, PostgreSQL and MariaDB included; eight failed under the run's load (five
-timed checks of `quillo check`, a job's step cut short, a service's call made later, and a
-server out of descriptors) and passed run alone. Rust is 0.03 points over 0.9.1's 95.19%:
-1,065 more lines are counted, 720 of them FEEDBACK119's `src/sandbox.rs` (15 not run on
-macOS), and seven more read as not run. It is under the 97.90%
-floor below, as 0.8.23 to 0.9.1 already were: the files with the most lines not run are
-`src/packages.rs` (676), `src/binary.rs` (506), `src/h2srv.rs` (419), `src/check.rs` (381),
-`src/h3srv.rs` (327) and `src/udp.rs` (287). Each Rust line 0.9.2 added or changed (1,135
-counted) ran in a test: on macOS, or, for what only a Linux kernel reaches (the hold of
-`--sandbox`), in a second measured run on Linux (aarch64, kernel 7.0, FEEDBACK119's test
-files). Four read as not run and are not code left unrun: two arms of the unit tests' own
-reader of a filter, which a well-formed filter never takes, and two lines that macOS
-counts and Linux does not, whose bodies ran on Linux. runtime.js is unchanged since
+Both were measured together on 2026-12-14 on 0.9.3's code (40cab23) on macOS, from 6,405
+tests with Chrome, PostgreSQL and MariaDB included; eight failed under the run's load (six
+timed checks of `quillo check`, one of the SQL reader, and a batch of UDP packets) and
+passed run alone. Rust is 0.01 points over 0.9.2's 95.22%: 277 more lines are counted, 164
+of them in `src/confirm.rs` and 78 in `src/sandbox.rs` (FEEDBACK119's ports and its start
+with no policy), and eight more read as not run. It is under the 97.90%
+floor below, as 0.8.23 to 0.9.2 already were: the files with the most lines not run are
+`src/packages.rs` (676), `src/binary.rs` (506), `src/h2srv.rs` (419), `src/check.rs` (379),
+`src/h3srv.rs` (327) and `src/udp.rs` (287). Each Rust line 0.9.3 added or changed (308
+counted) ran in a test, but two: the line that prints a held start's note where no policy
+names effects, which runs only where a kernel holds the start (CI's Linux tests read its
+text), and a line of the parser that 0.9.3 only moved, an arm no test reached before
+either (its message is given earlier, at the statement). runtime.js is unchanged since
 0.9.1, and the 26 lines not run are the same 26. The Rust figures are the Lines and Regions columns of `cargo llvm-cov`'s total. A line counts as
 run when any part of it ran, so `let x = f()?;` is run though `f` never failed; regions
 count each part, which is why they are lower (FEEDBACK49.md). The runtime's is V8's own

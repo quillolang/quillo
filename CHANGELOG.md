@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.9.3 (2026-12-14)
+
+`quillo.confirmed` keeps each host's port, and `--sandbox` with no policy starts no program and opens no port of its own choosing (`FEEDBACK119`, `Q-1911`, the two questions 0.9.2 left open). **Upgrading:** a `quillo.confirmed` written by 0.9.2 or before needs one `quillo confirm` where the program names a database server's address or calls a host on a port that is not its scheme's.
+
 ### Changed
 
 - `quillo.confirmed` keeps each host's port (`FEEDBACK119`, `Q-1911`, decided 2026-12-14). A host alone in a file's `http` list is confirmed for the web's ports, 80 of `http://` and 443 of `https://`; every other TCP port is written with its host: `api.example.com:8443` for `http.get("http://api.example.com:8443/x")`, `[::1]:9200` for an IPv6 address, and a database's own port, written in its address or not (`db.example:5432` for `db.open("postgres://db.example/app")`, `db.example:3306` for MySQL and MariaDB, each host of an address with several). A call or a database connection to a port its host was not confirmed for is refused as one to another host is (`main.qwe: a call to api.example.com:8443 was refused: it is not confirmed for this file`). Under `--sandbox` those ports are in the kernel's rules where the policy allows `http` or `db`: before, a database whose address is written in the program, and an API on a port of its own, were refused by the system unless the policy allowed `net`, which opens every port. A UDP send and a push are listed by host as before. **A `quillo.confirmed` written before this version needs one `quillo confirm`** where the program names a database server's address or calls a host on a port that is not its scheme's: `quillo check` names each (`reaches db.example:5432: not confirmed for this file`) and a start says how many; until then those calls are refused, and a start that asks for a complete file (`--sandbox`, a host's policy) does not start.
