@@ -303,3 +303,93 @@ fn q2010_lambdas_inside_lambdas_are_read_at_any_depth() {
         clean(&format!("fn deep(x{}) {{\n    return {}\n}}\nroute GET / = `${{deep(1)}}`", depth, body));
     }
 }
+
+// ---- FEEDBACK125, Q-2031: `--register` and limer's admin secret --------------------------------
+// (The key exchange of the call itself is tested with the other agents', in tests/feedback117.rs.)
+
+/// `quillo run main.qwe --register <to>` with `$PORT` no number: what is said before anything
+/// is started or called, and the exit code.
+fn register_said(test: &str, to: &str) -> (Option<i32>, String) {
+    let d = temp_dir(&format!("f123-130-q2031-{}", test));
+    std::fs::write(d.join("main.qwe"), "route GET / = \"hi\"\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo"))
+        .args(["run", "main.qwe", "--register", to])
+        .current_dir(&d)
+        .env_remove("QUILLO_POLICY")
+        .env_remove("QUILLO_POLICY_PATH")
+        .env("PORT", "eighty")
+        .env("LIMER_ADMIN_SECRET", "a limer secret for this test, long enough")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+const IN_THE_CLEAR: &str = "sends limer's admin secret over plain HTTP to another machine";
+
+#[test]
+fn q2031_register_over_plain_http_to_another_machine_is_said_at_the_start() {
+    for to in ["http://192.0.2.1:2019", "http://lb:2019", "HTTP://LB.example:2019/", "http://[2001:db8::1]:2019", "http://0.0.0.0:2019", "http://localhost.example:2019", "http://b\u{fc}cher.example:2019"] {
+        let (code, said) = register_said("said", to);
+        assert_eq!(said.matches(IN_THE_CLEAR).count(), 1, "{}: {}", to, said);
+        assert!(said.contains("register at an https:// address, or keep that network to these servers alone"), "{}: {}", to, said);
+        // Said, not refused: the start goes on to what it did before.
+        assert!(said.contains("--register needs a numeric --port") && code == Some(2), "{}: {:?} {}", to, code, said);
+    }
+    // The address is shown as given, without a password in it.
+    let (_, said) = register_said("said", "http://admin:hunter2@10.0.0.1:2019");
+    assert!(said.contains(&format!("quillo: --register http://10.0.0.1:2019 {}", IN_THE_CLEAR)), "{}", said);
+    assert!(!said.contains("hunter2"), "{}", said);
+}
+
+#[test]
+fn q2031_register_on_this_machine_or_over_https_says_nothing_more() {
+    // This machine by each of its names, any loopback address, https anywhere; and what is no
+    // address at all, which the call itself speaks of.
+    for to in ["http://127.0.0.1:2019", "http://localhost:2019", "http://LOCALHOST", "http://[::1]:2019", "http://127.8.9.1:1", "https://10.0.0.1:2019", "https://lb.example", "lb:2019", "not an address", ""] {
+        let (code, said) = register_said("quiet", to);
+        assert!(!said.contains(IN_THE_CLEAR) && !said.contains("plain HTTP"), "{:?}: {}", to, said);
+        assert!(said.contains("--register needs a numeric --port") && code == Some(2), "{:?}: {:?} {}", to, code, said);
+    }
+}
+
+/// Each `.rs` file under `dir`, with its text.
+fn rust_files(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+    for e in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        if e.is_dir() {
+            rust_files(&e, out);
+        } else if e.extension().is_some_and(|x| x == "rs") {
+            let text = std::fs::read_to_string(&e).unwrap();
+            out.push((e, text));
+        }
+    }
+}
+
+#[test]
+fn q2031_no_call_out_goes_around_quillos_own_agent() {
+    // `ureq::post(...)` and its like build ureq's own agent, on ring, with no post-quantum key
+    // exchange: `--register` did. Every call is built on `tls::agent()`, and only src/tls.rs
+    // makes an `AgentBuilder`.
+    const AROUND: &[&str] = &["ureq::get(", "ureq::post(", "ureq::put(", "ureq::delete(", "ureq::head(", "ureq::patch(", "ureq::request(", "ureq::request_url(", "ureq::agent(", "ureq::builder(", "AgentBuilder::new(", "Agent::new("];
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    assert!(files.len() > 50 && files.iter().any(|(f, _)| f.ends_with("cluster.rs")), "{} files read", files.len());
+    let mut found = Vec::new();
+    for (file, text) in &files {
+        if file == &src.join("tls.rs") {
+            continue;
+        }
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            // A name brought in by `use ureq::{...}` would hide the call: not written so.
+            if AROUND.iter().any(|a| code.contains(a)) || (code.trim_start().starts_with("use ureq::") && ["get", "post", "agent", "request", "AgentBuilder"].iter().any(|n| code.contains(n))) {
+                found.push(format!("{}:{}: {}", file.strip_prefix(&src).unwrap().display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert_eq!(found, Vec::<String>::new(), "a call out that does not use `crate::tls::agent()`");
+    // The one place that makes a builder gives it Quillo's configuration.
+    let tls = std::fs::read_to_string(src.join("tls.rs")).unwrap();
+    assert!(tls.contains("ureq::AgentBuilder::new().tls_config(client())"), "src/tls.rs");
+}

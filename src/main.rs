@@ -2626,6 +2626,13 @@ fn loopback_host(host: &str) -> bool {
     h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Whether what is sent to `url` crosses a network unencrypted: plain `http://` to a host that
+/// is not this machine (FEEDBACK125.md, Q-2031; branch feedback123-130). An address that does
+/// not parse is not judged here: the call to it says what is wrong with it.
+fn in_the_clear_beyond(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| u.scheme() == "http" && u.host_str().is_some_and(|h| !loopback_host(h)))
+}
+
 /// A start that is open and weak (FEEDBACK116.md, part 2 and Q-1854; branch feedback116). In
 /// every mode, one that listens beyond this machine over plain HTTP, or with no `QUILLO_SECRET`
 /// in a program that needs one, is said once: the log was `2 routes listening on
@@ -3181,6 +3188,16 @@ fn run_program(file: &str, flags: &[String]) -> i32 {
     if o.register.is_some() && limer_secret.is_none() {
         eprintln!("quillo: --register needs limer's admin secret in $LIMER_ADMIN_SECRET (and limer configured with it)");
         return 2;
+    }
+    // The secret goes with every heartbeat: over plain HTTP to another machine, in the clear.
+    // Said at the start, which went on without a word; not refused, as limer's admin address
+    // is plain HTTP on a network of its own in the guide's own setup (FEEDBACK125.md, Q-2031;
+    // branch feedback123-130).
+    if let Some(to) = o.register.as_deref().filter(|to| in_the_clear_beyond(to)) {
+        eprintln!(
+            "quillo: --register {} sends limer's admin secret over plain HTTP to another machine, every few seconds: anyone on the network between reads it, and with it puts a server of their own in the pool; register at an https:// address, or keep that network to these servers alone",
+            quillo::fetch::url_shown(to)
+        );
     }
     if !o.scale.is_empty() && !o.split {
         eprintln!("quillo: --scale goes with --split: quillo run app.qwe --split --scale risk=3");

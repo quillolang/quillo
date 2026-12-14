@@ -63,7 +63,13 @@ impl Membership {
 
     fn post(&self, path_and_query: &str, body: Option<&str>) -> Result<(), String> {
         let to = format!("{}{}", self.admin.trim_end_matches('/'), path_and_query);
-        let rq = ureq::post(&to)
+        // Quillo's own agent, as every other call out has: `ureq::post` builds one of ureq's
+        // own, on ring, which offers no post-quantum key exchange, and this is the call that
+        // carries limer's admin secret, with every heartbeat (FEEDBACK125.md, Q-2031; branch
+        // feedback123-130). One a call, as `ureq::post` made one a call.
+        let rq = crate::tls::agent()
+            .build()
+            .post(&to)
             .timeout(Duration::from_secs(5))
             .set("authorization", &format!("Bearer {}", self.secret));
         let r = match body {

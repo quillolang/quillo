@@ -1,0 +1,10 @@
+// Q-2031 `--register` sends limer's admin secret over a TLS link that offers no post-quantum key exchange, and over plain http to any machine
+// mode: script
+// script: steps.sh
+// open-when: groups --register offered: ecdh_x25519
+// fixed-when: /groups --register offered: .*X25519MLKEM768/
+// From FEEDBACK125.md §Q-2031 (found on 0.9.0, f0a37a4).
+//
+// Needs an openssl with ML-KEM (3.5 or newer), for its trace to name the hybrid group.
+
+route GET / = "hello"

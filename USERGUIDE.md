@@ -3703,6 +3703,14 @@ quillo run shop.qwe --port 8081 --register http://10.0.0.1:2019   # on each serv
   signed so, more than a minute old, or seen before is refused. A server takes
   only the topics it already knows (changed there, or shown on its pages), at most
   256 a message.
+- The secret is sent to limer with each registration, every few seconds. To an
+  `https://` address the call offers the post-quantum hybrid key exchange
+  (`X25519MLKEM768`) first, as every other call of Quillo's does *(since 0.9.4: this one
+  call offered the classical groups alone, FEEDBACK125.md, Q-2031)*. To a plain `http://`
+  address on another machine it crosses the network in the clear, and the start says so
+  once (`--register http://10.0.0.1:2019 sends limer's admin secret over plain HTTP to
+  another machine ...`): keep that network to these servers alone, or register at an
+  `https://` address. `http://127.0.0.1`, `localhost` and `[::1]` say nothing.
 - What is shared is the database: tables (`db:` topics) and `publish` topics
   are announced. Data kept in variables belongs to each server and is not. Nor are
   channels and media streams: a broadcast reaches the pages on this server, and a

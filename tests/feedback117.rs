@@ -335,6 +335,49 @@ fn q1871_every_agent_of_quillos_own_offers_the_hybrid_first() {
     assert!(e.contains("HandshakeFailure"), "{}", e);
 }
 
+/// `--register`'s call to limer, the one agent Q-1871 missed: it was `ureq::post`, ureq's own
+/// agent on ring, and it carries limer's admin secret with every heartbeat (FEEDBACK125.md,
+/// Q-2031; branch feedback123-130). Against a server that takes the hybrid alone the key
+/// exchange is now made, and the call stops at the certificate, which no public root signed.
+#[test]
+fn q2031_registering_with_limer_offers_the_hybrid() {
+    use std::io::BufRead;
+    static HYBRID: [Kx; 1] = [X25519MLKEM768];
+    static CLASSICAL: [Kx; 3] = [X25519, SECP256R1, SECP384R1];
+    // With a server that knows no post-quantum group the call goes as far, as before.
+    for (name, groups) in [("hybrid", &HYBRID[..]), ("classical", &CLASSICAL[..])] {
+        let d = folder(&format!("register-{name}"), &[("main.qwe", "route GET / = \"hi\"\n")]);
+        certificate(&d);
+        let (limer, _seen) = peer(&d, groups);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_quillo"))
+            .args(["run", "main.qwe", "--port", &support::free_port().to_string(), "--register", &format!("https://127.0.0.1:{limer}")])
+            .current_dir(&d)
+            .env_remove("QUILLO_POLICY")
+            .env_remove("QUILLO_POLICY_PATH")
+            .env("LIMER_ADMIN_SECRET", "a limer secret for this test, long enough")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start quillo");
+        let err = child.stderr.take().unwrap();
+        let _guard = support::Guard::new(child);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
+                if line.contains("register") {
+                    let _ = tx.send(line);
+                    return;
+                }
+            }
+        });
+        let said = rx.recv_timeout(Duration::from_secs(30)).expect("a line about registering");
+        assert!(said.contains(&format!("cannot register with limer at https://127.0.0.1:{limer}: ")), "{}: {}", name, said);
+        assert!(said.contains("certificate"), "{}: {}", name, said);
+        assert!(!said.to_lowercase().contains("handshake"), "{}: {}", name, said);
+    }
+}
+
 // ---- Q-1872: what a connection settled on --------------------------------------------------
 
 const TLS_PAGE: &str = "route GET / = if request.tls == null { `none ${request.scheme}` } else { `${request.tls.version} ${request.tls.group ?? \"-\"} ${request.tls.cipher ?? \"-\"} ${request.scheme}` }\n";
