@@ -21,9 +21,20 @@
   - **`quillo fix main.qwe` rewrites them**, in every file the program reads, those of the programs it mounts and calls as services too, and says each: `main.qwe:3: id:int (was :id(int))`. A route's line inside a text or a comment is left as it is, as are a file's byte-order mark and line ends. Where the program has another error, the paths are written all the same, and the error says so.
   - **What other frameworks write says what to write here**: `/users/{id}` and `{id:int}`, `/users/:id(\d+)`, `/users/:id:int`, `/users/<int:id>`, `/users/[id]` and `/files/[...rest]`, and a type's name from another language (`id:integer` says `id:int`).
   - **A route is named by its path as written** wherever Quillo names one: `quillo check`'s messages, the log, the debugger's frames, and a taken file's `routes` in `quillo.confirmed`. A `quillo.confirmed` written before is read as it is, `"GET /export/:id(int)"` as `GET /export/id:int`, so its routes stay served with no new `quillo confirm`; the next `quillo confirm` writes them the new way.
+  - **A piece read as a name is told what it is**: `route GET /users/id = id` says ``unknown name `id`: the path's piece `id` is text; a parameter is written `id:int` or `id:str` ``.
   - Matching is as it was: the same pieces, read the same way at a request. OpenAPI (`quillo docs`) writes `/users/{id}` as before.
 
 ### Added
+
+- `quillo check` says where text is compared with a number (`FEEDBACK127`, `Q-2071`). `"5" == 5` is false in Quillo, as it should be, and nothing said so where the checker knew both types: `id == 5` on a path's text parameter, `contains([1, 2, 3], id)` and `match id { 1 => ... }` were false or null for every request, with `ok` from the check. Each is a warning now, which says how to have a number:
+
+  ```
+  main.qwe:1: warning: this `==` compares text with a number, so it is never true: `id` is text from the path, write `id:int` in the path to have a number, or compare it with a text
+  main.qwe:2: warning: `contains` looks for text in a list of numbers, so it is never there: `s` is text, make a number of it first (`int(s)`)
+  main.qwe:3: warning: this arm never matches: the value is text, and the arm's is a number: `s` is text, make a number of it first (`int(s)`), or write the arm's values as texts
+  ```
+
+  `!=` says "always true", `index_of` "gives null every time", and a number looked for among texts or given text arms is said the other way round. Only where both types are known: a value that may be text or a number, a list of both, an untyped parameter, and two sides that may both be null say nothing. In 1,324 programs (the site's, the 637 plugins' examples, the starter's and this repository's) the warning fires nowhere.
 
 - `date.valid(s, "time")`: whether text is a time of day as `date.at` takes it, `HH:MM` or `HH:MM:SS` (`FEEDBACK126`, `Q-2050`). A form's `<input type="time">` sends `14:30`, and the guide says to give it to `date.at`, which stops the request on anything else: a post made by hand with `25:99` answered 500, and no function checked a time (`date.valid("09:30")` is false, as a time is no date, and `date.valid(t, "time")` was refused). The same on the server and in the browser. `date.valid(s)` with no kind is unchanged.
 

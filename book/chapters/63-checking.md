@@ -49,7 +49,13 @@ line above)*.
 
 Its warnings: an unused variable (name it `_x` to keep it); a function named like a
 builtin, or a variable named like a module; a line starting `-x` that does nothing;
-`||`, `&&`, `!`, `if` or `? :` on a value known to be a string or a number; SQL put
+`||`, `&&`, `!`, `if` or `? :` on a value known to be a string or a number; text compared with a number
+by `==` or `!=`, looked for with `contains` or `index_of` in a list of numbers, or given a
+`match` arm of numbers, which is never equal *(since 0.9.4, FEEDBACK127: nothing was said,
+so `id == 5` on a path's `id:str` was false for every request; the warning says how to have a
+number, `` `id` is text from the path, write `id:int` in the path to have a number ``, or
+`int(s)` for another text; a value that may be either, or null on both sides, is not
+warned)*; SQL put
 together from values, and an `http.*` host from a value (see [Standard
 library](#standard-library)); a `/` result given to an `int` parameter; a helper with no
 `with` that may use an effect its `with` caller lacks; `http.*` or `net` inside a

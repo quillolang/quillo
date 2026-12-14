@@ -1,0 +1,11 @@
+// Q-2071 `==` between a `str` and an `int` is always false, and `quillo check` says nothing (`>` is an error)
+// mode: check
+// open-when: /ok \(0 routes, 3 functions, 0 components\)\n/
+// fixed-when: /(warning|error): .*(str|text).*(int|number)/
+// From FEEDBACK127.md §Q-2071 (found on 0.9.1, 1110d0c). The fix built (branch feedback123-130)
+// warns on each of the three, so the last line goes on with ", 3 warnings": open is the line
+// that ends at the `)`.
+
+fn is_five(s: str) -> bool = s == 5
+fn listed(s: str) -> bool = contains([1, 2, 3], s)
+fn named(s: str) -> str = match s { 1 => "one", _ => "other" }

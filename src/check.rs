@@ -496,6 +496,42 @@ fn elem_id(e: T) -> u32 {
     })
 }
 
+/// Text, or text that may be null, and nothing else.
+fn is_text(t: T) -> bool {
+    t.bits & STR != 0 && t.bits & !(STR | NIL) == 0
+}
+
+/// A number (an int, a float, a decimal), or one that may be null, and nothing else.
+fn is_number(t: T) -> bool {
+    t.bits & (NUM | DEC) != 0 && t.bits & !(NUM | DEC | NIL) == 0
+}
+
+/// An arm whose every value is a number where the `match` is given text (true, and the
+/// numbers' type), or text where it is given a number (false): it never matches
+/// (FEEDBACK127.md, Q-2071; branch feedback123-130).
+fn text_meets_number(p: &Pattern, given: T) -> Option<(bool, u16)> {
+    // Most values are neither, or may be null: nothing more is read of the arm then.
+    let text = is_text(given);
+    if given.bits & NIL != 0 || !(text || is_number(given)) {
+        return None;
+    }
+    let of = |p: &Pattern| match p {
+        Pattern::Lit(Lit::Int(_)) => INT,
+        Pattern::Lit(Lit::Float(_)) => FLOAT,
+        Pattern::Lit(Lit::Dec(_)) => DEC,
+        Pattern::Lit(Lit::Str(_)) => STR,
+        _ => 0,
+    };
+    let values = match p {
+        Pattern::Alt(ps) => &ps[..],
+        one => std::slice::from_ref(one),
+    };
+    let first = of(values.first()?);
+    // Every value of the arm is the other kind: a number for text, text for a number.
+    let other = |k: u16| k != 0 && (k == STR) != text;
+    values.iter().all(|v| other(of(v))).then_some((text, first))
+}
+
 fn elem_of(id: u32) -> T {
     if id == 0 {
         return T::ANY;
@@ -4129,8 +4165,12 @@ struct Checker {
     failed_from: HashSet<(PathBuf, PathBuf)>,
     /// Top-level functions and `let` lambdas, by name (Q-514).
     bodies: HashMap<String, Arc<FnDef>, BuildPtr>,
-    /// The route's path parameters with no type, while its body is checked (Q-513).
+    /// The route's path parameters that are text (`id:str`), while its body is checked (Q-513).
     text_params: Vec<String>,
+    /// The pieces of the route's path that are text and could be a name (`id` of `/users/id`),
+    /// while the route is checked: a body that reads one meant a parameter (FEEDBACK127.md,
+    /// Q-2073; branch feedback123-130).
+    path_texts: Vec<String>,
     /// How many scopes deep the route's own is, so a local of the same name is not taken
     /// for its parameter (found in review).
     text_params_depth: usize,
@@ -4836,6 +4876,7 @@ impl Checker {
             draws_seen: false,
             drawers: HashSet::new(),
             text_params: Vec::new(),
+            path_texts: Vec::new(),
             text_params_depth: 0,
             path_params: Vec::new(),
             bodies: HashMap::default(),
@@ -8268,7 +8309,10 @@ impl Checker {
                             let set = self.set_fields.iter().find(|(n, _)| n == name).map(|(_, at)| {
                                 format!(": the route's pattern checks `{}` against the values written there, which binds no name. Give the set a name (`type Choice = \"a\" | \"b\"`) and write `{}: Choice` there to have `{}`, or read `request.{}`", at, name, name, at)
                             });
-                            let hint = if let Some(set) = set { set } else if !removed.is_empty() { removed } else { self.lookalike(name).unwrap_or_else(|| self.suggest(name)) };
+                            // `route GET /users/id = id`: a piece with no type is text, and binds
+                            // no name (FEEDBACK127.md, Q-2073; branch feedback123-130).
+                            let piece = self.path_texts.iter().any(|p| p == name).then(|| format!(": the path's piece `{0}` is text; a parameter is written `{0}:int` or `{0}:str`", name));
+                            let hint = if let Some(piece) = piece { piece } else if let Some(set) = set { set } else if !removed.is_empty() { removed } else { self.lookalike(name).unwrap_or_else(|| self.suggest(name)) };
                             let msg = format!("unknown name `{}`{}", name, hint);
                             if self.fns.is_empty() || self.quiet > 0 {
                                 self.error(msg);
@@ -10147,6 +10191,14 @@ impl Checker {
             page_names: Vec::new(),
             def: None,
         });
+        self.path_texts = r
+            .path
+            .iter()
+            .filter_map(|seg| match seg {
+                Seg::Lit(l) if l.chars().all(|c| c.is_alphanumeric() || c == '_') && !l.starts_with(|c: char| c.is_ascii_digit()) => Some(l.clone()),
+                _ => None,
+            })
+            .collect();
         self.push();
         self.define("request", request_t(), None, Kind::Bound);
         // What a group's middleware is given (FEEDBACK47.md, Q-535; branch feedback40-43).
@@ -10220,6 +10272,7 @@ impl Checker {
             self.function_answered(r, &path, &what);
         }
         self.text_params.clear();
+        self.path_texts.clear();
         self.path_params.clear();
         self.pop();
         self.fns.pop();
@@ -13120,6 +13173,11 @@ impl Checker {
                     self.pattern_types(&arm.pat);
                     if self.literal_mismatch(&arm.pat, subj) {
                         self.warn("this arm never matches: the value it is given is another");
+                    } else if let Some(why) = text_meets_number(&arm.pat, st) {
+                        // `match id { 1 => ... }` with `id` text (FEEDBACK127.md, Q-2071; branch
+                        // feedback123-130).
+                        let how = if why.0 { format!("{}, or write the arm's values as texts", self.as_a_number(subj, T::of(why.1))) } else { "write the number's text in the arm, or make a text of the value first (`str(...)`)".to_string() };
+                        self.warn(format!("this arm never matches: the value is {}, and the arm's is {}: {}", if why.0 { "text" } else { "a number" }, if why.0 { "a number" } else { "text" }, how));
                     }
                     self.push();
                     // `match ok { true => ... }`: the subject's test holds in the arm, as in an `if`
@@ -15846,6 +15904,19 @@ impl Checker {
                     }
                 }
             }
+            // `s == 5` with `s` text: never true, with nothing said, where `s > 5` is an error
+            // (FEEDBACK127.md, Q-2071; branch feedback123-130). Not where both may be null:
+            // null is null.
+            if (x.bits | y.bits) & STR != 0 && x.bits & y.bits & NIL == 0 {
+                let sym = if matches!(op, BinOp::Eq) { ("==", "never") } else { ("!=", "always") };
+                for (text, t, other) in [(a, x, y), (b, y, x)] {
+                    if is_text(t) && is_number(other) {
+                        let how = self.as_a_number(text, other);
+                        self.warn(format!("this `{}` compares text with a number, so it is {} true: {}, or compare it with a text", sym.0, sym.1, how));
+                        return;
+                    }
+                }
+            }
         }
         if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) && !self.text_params.is_empty() {
             for (p, other) in [(a, y), (b, x)] {
@@ -15857,6 +15928,42 @@ impl Checker {
                     }
                 }
             }
+        }
+    }
+
+    /// What to write where the text `text` meets a number of type `number`: for a route's
+    /// `str` parameter, its type in the path; for anything else, the text made a number
+    /// (FEEDBACK127.md, Q-2071; branch feedback123-130).
+    fn as_a_number(&self, text: &Expr, number: T) -> String {
+        let to = match number.bits & (NUM | DEC) {
+            INT => "int",
+            DEC => "dec",
+            _ => "float",
+        };
+        if let Expr::Ident(n, _) = text {
+            let the_routes = self.scopes.iter().rposition(|s| s.contains_key(&**n)).map_or(false, |i| i + 1 == self.text_params_depth);
+            if the_routes && self.text_params.iter().any(|t| t == &**n) {
+                return format!("`{n}` is text from the path, write `{n}:{to}` in the path to have a number");
+            }
+        }
+        match expr_shown(text).filter(|_| !matches!(text, Expr::Lit(_))) {
+            Some(shown) => format!("`{shown}` is text, make a number of it first (`{to}({shown})`)"),
+            None => format!("make a number of the text first (`{to}(...)`)"),
+        }
+    }
+
+    /// `contains([1, 2, 3], s)` and `index_of([1, 2, 3], s)` with `s` text, or a number looked
+    /// for among texts: never there (FEEDBACK127.md, Q-2071; branch feedback123-130).
+    fn text_among_numbers(&mut self, name: &str, args: &[T], arg_exprs: &[Expr]) {
+        let (Some(item), Some(x)) = (args.first().and_then(|l| l.items()), args.get(1)) else { return };
+        // A piped value is an argument without an expression of its own.
+        let looked_for = (arg_exprs.len() + 1).checked_sub(args.len()).and_then(|i| arg_exprs.get(i));
+        let gives = if name == "contains" { "so it is never there" } else { "so it gives null every time" };
+        if is_text(*x) && is_number(item) && x.bits & NIL == 0 {
+            let how = looked_for.map_or_else(|| "make a number of the text first".to_string(), |e| self.as_a_number(e, item));
+            self.warn(format!("`{}` looks for text in a list of numbers, {}: {}", name, gives, how));
+        } else if is_number(*x) && is_text(item) && x.bits & NIL == 0 {
+            self.warn(format!("`{}` looks for a number in a list of texts, {}: look for its text (`str(...)`), or make the list one of numbers", name, gives));
         }
     }
 
@@ -17774,6 +17881,9 @@ impl Checker {
             return args.first().map_or(T::ANY, |a| a.without(ERR));
         }
         if sig.builtin {
+            if matches!(&*sig.name, "contains" | "index_of") {
+                self.text_among_numbers(&sig.name, &args, arg_exprs);
+            }
             if let Some(t) = self.builtin_ret(&sig.name, &args, arg_exprs) {
                 return t;
             }

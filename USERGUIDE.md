@@ -4769,7 +4769,9 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   rewrite; `quillo fix` rewrites a program's paths, `:id(int)` as `id:int`, `:id` as
   `id:str` and `*rest` as `rest:path`, in every file of it, and leaves texts and comments
   alone)*. Every parameter has a type, so a piece with no `:` is text: `/users/id` takes
-  the address `/users/id` and nothing else. `id:int` only matches what parses as an int (also
+  the address `/users/id` and nothing else. A route that then reads the piece as a name is told
+  what it is: ``unknown name `id`: the path's piece `id` is text; a parameter is written
+  `id:int` or `id:str` ``. `id:int` only matches what parses as an int (also
   `float`, `dec`, `num`, `str`, and `date`: `/day/d:date` takes `2026-11-20`, not
   `2026-02-30`); `str` takes any piece, as text. A parameter takes its type written one way *(since 0.7)*: an `int`
   is an optional `-` and digits with no leading `0` (`05`, `+5` and ` 5` are not one, so a
@@ -10410,7 +10412,13 @@ line above)*.
 
 Its warnings: an unused variable (name it `_x` to keep it); a function named like a
 builtin, or a variable named like a module; a line starting `-x` that does nothing;
-`||`, `&&`, `!`, `if` or `? :` on a value known to be a string or a number; SQL put
+`||`, `&&`, `!`, `if` or `? :` on a value known to be a string or a number; text compared with a number
+by `==` or `!=`, looked for with `contains` or `index_of` in a list of numbers, or given a
+`match` arm of numbers, which is never equal *(since 0.9.4, FEEDBACK127: nothing was said,
+so `id == 5` on a path's `id:str` was false for every request; the warning says how to have a
+number, `` `id` is text from the path, write `id:int` in the path to have a number ``, or
+`int(s)` for another text; a value that may be either, or null on both sides, is not
+warned)*; SQL put
 together from values, and an `http.*` host from a value (see [Standard
 library](#standard-library)); a `/` result given to an `int` parameter; a helper with no
 `with` that may use an effect its `with` caller lacks; `http.*` or `net` inside a

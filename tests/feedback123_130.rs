@@ -970,3 +970,95 @@ fn q2073_a_confirmed_file_written_before_names_the_same_routes() {
     assert_eq!(support::send(s.port, "GET", "/other/5", &[], "").status, 404);
     assert_eq!(support::send(s.port, "GET", "/", &[], "").body, "h");
 }
+
+// ---- FEEDBACK127, Q-2071: text compared with a number ----------------------------------------
+
+#[test]
+fn q2071_text_compared_with_a_number_by_equals_is_said() {
+    const TEXT: &str = ", or compare it with a text";
+    // The report's first case, each side, each number, and `!=`.
+    says("fn f(s: str) -> bool = s == 5", &[&format!("1 warning: this `==` compares text with a number, so it is never true: `s` is text, make a number of it first (`int(s)`){}", TEXT)]);
+    says("fn f(s: str) -> bool = 5.5 != s", &[&format!("1 warning: this `!=` compares text with a number, so it is always true: `s` is text, make a number of it first (`float(s)`){}", TEXT)]);
+    says("fn f(s: str) -> bool = s == 1.50m", &[&format!("1 warning: this `==` compares text with a number, so it is never true: `s` is text, make a number of it first (`dec(s)`){}", TEXT)]);
+    says("fn f(s: str, n: num) -> bool = n == s", &[&format!("1 warning: this `==` compares text with a number, so it is never true: `s` is text, make a number of it first (`float(s)`){}", TEXT)]);
+    // A text written out, a field, and one side that may be null.
+    says("fn f() -> bool = \"5\" == 5", &[&format!("1 warning: this `==` compares text with a number, so it is never true: make a number of the text first (`int(...)`){}", TEXT)]);
+    says("fn f(m: { age: str }) -> bool = m.age == 18", &[&format!("1 warning: this `==` compares text with a number, so it is never true: `m.age` is text, make a number of it first (`int(m.age)`){}", TEXT)]);
+    says("fn f(s: str?, n: int) -> bool = s == n", &[&format!("1 warning: this `==` compares text with a number, so it is never true: `s` is text, make a number of it first (`int(s)`){}", TEXT)]);
+    // A route's `str` parameter is told its type; a query's field, and a local of the
+    // parameter's name, as any other text.
+    says("route GET /a/id:str = id == 1 ? \"one\" : \"not one\"", &["1 warning: this `==` compares text with a number, so it is never true: `id` is text from the path, write `id:int` in the path to have a number, or compare it with a text"]);
+    says("route GET /a/@id:str = id != 1.5 ? \"one\" : \"not one\"", &["1 warning: this `!=` compares text with a number, so it is always true: `id` is text from the path, write `id:float` in the path to have a number, or compare it with a text"]);
+    says("route GET /q ? { page: str } = page == 2", &[&format!("1 warning: this `==` compares text with a number, so it is never true: `page` is text, make a number of it first (`int(page)`){}", TEXT)]);
+    says("route GET /a/id:str {\n    let n = len(id)\n    for id in [\"a\"] {\n        print(id == n)\n    }\n    return \"x\"\n}", &[&format!("4 warning: this `==` compares text with a number, so it is never true: `id` is text, make a number of it first (`int(id)`){}", TEXT)]);
+    // What can be true says nothing: the same kinds, a value not known, both sides maybe null,
+    // a typed parameter.
+    clean("fn f(s: str, n: int, a) -> bool = s == \"5\" && n == 5 && a == 5 && s == a && n == 5.0 && n != 2.5m");
+    clean("fn f(s: str?, n: int?) -> bool = s == n || s != n");
+    clean("fn f(a, b) -> bool = a == b");
+    clean("route GET /j/id:int = id == 1 ? \"one\" : \"not one\"");
+    clean("route GET /j/id:str {\n    let f = (id) => id == 1\n    return f(2) ? \"a\" : \"b\"\n}");
+}
+
+#[test]
+fn q2071_text_looked_for_among_numbers_is_said() {
+    says("fn f(s: str) -> bool = contains([1, 2, 3], s)", &["1 warning: `contains` looks for text in a list of numbers, so it is never there: `s` is text, make a number of it first (`int(s)`)"]);
+    says("fn f(s: str) -> bool = [1.5, 2.5] | contains(s)", &["1 warning: `contains` looks for text in a list of numbers, so it is never there: `s` is text, make a number of it first (`float(s)`)"]);
+    says("fn f(s: str) = index_of([1, 2], s)", &["1 warning: `index_of` looks for text in a list of numbers, so it gives null every time: `s` is text, make a number of it first (`int(s)`)"]);
+    says("fn f(n: int) = index_of([\"a\", \"b\"], n)", &["1 warning: `index_of` looks for a number in a list of texts, so it gives null every time: look for its text (`str(...)`), or make the list one of numbers"]);
+    says("fn f(n: dec) -> bool = contains([\"a\"], n)", &["1 warning: `contains` looks for a number in a list of texts, so it is never there: look for its text (`str(...)`), or make the list one of numbers"]);
+    says("route GET /h/id:str = contains([1, 2, 3], id) ? \"in\" : \"out\"", &["1 warning: `contains` looks for text in a list of numbers, so it is never there: `id` is text from the path, write `id:int` in the path to have a number"]);
+    says("fn f(xs: list<int>, s: str) -> bool = xs | contains(s)", &["1 warning: `contains` looks for text in a list of numbers, so it is never there: `s` is text, make a number of it first (`int(s)`)"]);
+    // A list of both, an empty one, a list not known, a text searched, what may be null, and
+    // the right kinds.
+    clean("fn f(s: str) -> bool = contains([1, \"a\"], s)");
+    clean("fn f(s: str) -> bool = contains([], s)");
+    clean("fn f(xs, s: str) -> bool = contains(xs, s)");
+    clean("fn f(s: str) -> bool = contains(\"abc\", s)");
+    clean("fn f(s: str?) -> bool = contains([1, 2], s)");
+    clean("fn f(s: str, n: int) -> bool = contains([\"a\"], s) && contains([1], n) && index_of([1.5], n) != null");
+}
+
+#[test]
+fn q2071_an_arm_of_numbers_given_text_is_said() {
+    const ARMS: &str = ", or write the arm's values as texts";
+    says("fn f(s: str) -> str = match s { 1 => \"one\", _ => \"other\" }", &[&format!("1 warning: this arm never matches: the value is text, and the arm's is a number: `s` is text, make a number of it first (`int(s)`){}", ARMS)]);
+    says("fn f(s: str) -> str = match s {\n    1 | 2 => \"low\",\n    2.5 if s != \"\" => \"half\",\n    \"x\" => \"x\",\n    _ => \"other\"\n}", &[
+        &format!("2 warning: this arm never matches: the value is text, and the arm's is a number: `s` is text, make a number of it first (`int(s)`){}", ARMS),
+        &format!("3 warning: this arm never matches: the value is text, and the arm's is a number: `s` is text, make a number of it first (`float(s)`){}", ARMS),
+    ]);
+    says("route GET /i/id:str = match id { 1 => \"one\", _ => \"other\" }", &["1 warning: this arm never matches: the value is text, and the arm's is a number: `id` is text from the path, write `id:int` in the path to have a number, or write the arm's values as texts"]);
+    says("fn f(n: int) -> str = match n { \"a\" | \"b\" => \"t\", 1 => \"n\", _ => \"o\" }", &["1 warning: this arm never matches: the value is a number, and the arm's is text: write the number's text in the arm, or make a text of the value first (`str(...)`)"]);
+    // An arm of both, a value that may be null or is not known, and the right kinds.
+    clean("fn f(s: str) -> str = match s { 1 | \"a\" => \"x\", _ => \"o\" }");
+    clean("fn f(s: str?) -> str = match s { 1 => \"x\", _ => \"o\" }");
+    clean("fn f(a) -> str = match a { 1 => \"x\", \"a\" => \"y\", _ => \"o\" }");
+    clean("fn f(s: str, n: float) -> str = match s { \"1\" => match n { 1 => \"x\", 2.5 => \"y\", _ => \"z\" }, _ => \"o\" }");
+    // Two values written out that differ are said as they were.
+    says("fn f() -> str = match \"1\" { 1 => \"x\", _ => \"o\" }", &["1 warning: this arm never matches: the value it is given is another"]);
+}
+
+/// What the warnings say is what a run does: each form they name is never equal.
+#[test]
+fn q2071_what_is_warned_is_never_equal_at_a_run() {
+    let lib = "fn eq(s: str) -> bool = s == 5\nfn ne(s: str) -> bool = s != 5\nfn eqd(s: str) -> bool = s == 1.5m\nfn among(s: str) -> bool = contains([1, 5], s)\nfn at(s: str) = index_of([1, 5], s)\nfn at_text(n: int) = index_of([\"1\", \"5\"], n)\nfn arm(s: str) -> str = match s { 5 => \"number\", \"5\" => \"text\", _ => \"other\" }\nfn arm_n(n: int) -> str = match n { \"5\" => \"text\", 5 => \"number\", _ => \"other\" }\nfn arm_d(s: str) -> str = match s { 1.5m => \"number\", _ => \"other\" }\n";
+    let tests = "import \"../main.qwe\" use eq, ne, eqd, among, at, at_text, arm, arm_n, arm_d\ntest fn all() {\n    assert_eq(eq(\"5\"), false)\n    assert_eq(ne(\"5\"), true)\n    assert_eq(eqd(\"1.5\"), false)\n    assert_eq(among(\"5\"), false)\n    assert_eq(at(\"5\"), null)\n    assert_eq(at_text(5), null)\n    assert_eq(arm(\"5\"), \"text\")\n    assert_eq(arm_n(5), \"number\")\n    assert_eq(arm_d(\"1.5\"), \"other\")\n}\n";
+    let said = tests_said("q2071-run", &[("main.qwe", lib), ("tests/a.qwe", tests)]);
+    assert!(said.contains("ok   tests/a.qwe :: all") && said.contains("1 passed; 0 failed"), "{}", said);
+    // And each of the nine is warned, the decimal arm with its own type.
+    assert_eq!(said.matches("warning: ").count(), 9, "{}", said);
+    assert!(said.contains("main.qwe:9: warning: this arm never matches: the value is text, and the arm's is a number: `s` is text, make a number of it first (`dec(s)`), or write the arm's values as texts"), "{}", said);
+}
+
+#[test]
+fn q2073_a_piece_of_the_path_read_as_a_name_is_told_it_is_text() {
+    says("route GET /users/id = id", &["1 unknown name `id`: the path's piece `id` is text; a parameter is written `id:int` or `id:str`"]);
+    says("routes /t/team {\n    route GET /x = team\n}", &["2 unknown name `team`: the path's piece `team` is text; a parameter is written `team:int` or `team:str`"]);
+    says("route GET /gr\u{f6}\u{df}e/n:int = gr\u{f6}\u{df}e", &["1 unknown name `gr\u{f6}\u{df}e`: the path's piece `gr\u{f6}\u{df}e` is text; a parameter is written `gr\u{f6}\u{df}e:int` or `gr\u{f6}\u{df}e:str`"]);
+    // Another name, a piece that is no name, and the same name outside the route, are as before.
+    let said = diags("route GET /users/id = idx\nroute GET /v1.2/x = v1\nroute GET /k/id = 1\nfn after() = id");
+    assert_eq!(said.len(), 3, "{:?}", said);
+    assert!(said.iter().all(|d| d.contains("unknown name") && !d.contains("the path's piece")), "{:?}", said);
+    // A parameter of that name is one: nothing to say.
+    clean("route GET /users/id:int = id");
+}

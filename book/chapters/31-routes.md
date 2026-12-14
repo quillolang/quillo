@@ -66,7 +66,9 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   rewrite; `quillo fix` rewrites a program's paths, `:id(int)` as `id:int`, `:id` as
   `id:str` and `*rest` as `rest:path`, in every file of it, and leaves texts and comments
   alone)*. Every parameter has a type, so a piece with no `:` is text: `/users/id` takes
-  the address `/users/id` and nothing else. `id:int` only matches what parses as an int (also
+  the address `/users/id` and nothing else. A route that then reads the piece as a name is told
+  what it is: ``unknown name `id`: the path's piece `id` is text; a parameter is written
+  `id:int` or `id:str` ``. `id:int` only matches what parses as an int (also
   `float`, `dec`, `num`, `str`, and `date`: `/day/d:date` takes `2026-11-20`, not
   `2026-02-30`); `str` takes any piece, as text. A parameter takes its type written one way *(since 0.7)*: an `int`
   is an optional `-` and digits with no leading `0` (`05`, `+5` and ` 5` are not one, so a
