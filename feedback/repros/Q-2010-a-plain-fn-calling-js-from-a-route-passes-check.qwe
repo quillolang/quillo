@@ -1,0 +1,13 @@
+// Q-2010 A plain fn that calls `js(...)`, called from a route, passes `quillo check`, and every request answers 500
+// mode: check
+// open-when: ok (1 route, 1 function
+// fixed-when: calls the browser's JavaScript
+// From FEEDBACK124.md (found on 0.9.0, f0a37a4). `quillo run` answers GET / with 500 and logs
+// "`js` calls the browser's JavaScript, and a route runs on the server ... in lang, called at
+// :6"; `quillo check` says ok, because it does not follow a plain fn to where it is called.
+
+fn lang() {
+    return js(navigator.language)
+}
+
+route GET / = `lang: ${lang()}`

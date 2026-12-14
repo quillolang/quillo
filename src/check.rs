@@ -4410,6 +4410,9 @@ struct Checker {
     ret_cache: HashMap<usize, T>,
     in_progress: HashSet<usize>,
     effect_cache: HashMap<usize, Effects>,
+    /// Whether each plain function reaches `js(...)` as it runs, and how (`reaches_js`), once
+    /// asked (FEEDBACK124.md, Q-2010; branch feedback123-130).
+    js_reach: HashMap<usize, Option<JsStep>>,
     /// Whether a call of the program's function can change anything, by its definition
     /// (`changes_anything`; FEEDBACK64.md, Q-931; branch feedback64).
     changes_cache: HashMap<usize, Result<bool, usize>>,
@@ -4774,6 +4777,7 @@ impl Checker {
             ret_cache: HashMap::new(),
             in_progress: HashSet::new(),
             effect_cache: HashMap::new(),
+            js_reach: HashMap::new(),
             changes_cache: HashMap::new(),
             changes_depth: 0,
             changes_low: usize::MAX,
@@ -11020,6 +11024,81 @@ impl Checker {
         }
         self.ret_cache.insert(key, t);
         t
+    }
+
+    /// Whether the plain function `d` calls `js(...)` or `js_new(...)` as it runs, itself or
+    /// through other plain functions, and the shortest way there: `quillo check` reads a plain
+    /// fn's own `js` as fine (it may run in the browser), so a route that calls one said nothing
+    /// and failed on every request (FEEDBACK124.md, Q-2010; branch feedback123-130). Breadth
+    /// first and not recursive: a chain of functions as long as a program has costs no stack, and
+    /// each function is read once (what reaches nothing is remembered for all it went through;
+    /// what reaches one, as its next step, so a long way is not copied for each function on it).
+    fn reaches_js(&mut self, d: &Arc<FnDef>, name: &str) -> Option<JsWay> {
+        let root = def_key(d);
+        if !self.js_reach.contains_key(&root) {
+            let file = self.globals.get(name).map_or_else(|| self.file.clone(), |g| g.file.clone());
+            // Each function met, with the one it was met in and the file it is written in.
+            let mut order: Vec<(Arc<FnDef>, usize, Arc<str>)> = vec![(d.clone(), 0, file)];
+            let mut seen: HashSet<usize> = HashSet::from([root]);
+            // The function a step to `js` is known from, and that step.
+            let mut found: Option<(usize, JsStep)> = None;
+            let mut i = 0;
+            'all: while i < order.len() {
+                let f = order[i].0.clone();
+                for (n, line) in calls_now(&f) {
+                    let Some((sig, home)) = self.globals.get(n.as_str()).and_then(|g| Some((g.sig.clone()?, g.file.clone()))) else { continue };
+                    if sig.builtin {
+                        if let Some(js) = ["js", "js_new"].into_iter().find(|j| *j == n) {
+                            found = Some((i, JsStep::Here(js, line, order[i].2.clone())));
+                            break 'all;
+                        }
+                        continue;
+                    }
+                    let Some(inner) = sig.def.as_ref().filter(|_| !sig.server && !sig.component) else { continue };
+                    let key = def_key(inner);
+                    match self.js_reach.get(&key) {
+                        Some(None) => {}
+                        Some(Some(_)) => {
+                            found = Some((i, JsStep::Through(inner.clone())));
+                            break 'all;
+                        }
+                        None => {
+                            if seen.insert(key) {
+                                order.push((inner.clone(), i, home));
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            match found {
+                // Nothing from `d` reaches one, so nothing it went through does either.
+                None => order.iter().for_each(|(f, ..)| {
+                    self.js_reach.insert(def_key(f), None);
+                }),
+                // Each function on the way back to `d` steps to the one it was met from.
+                Some((mut at, step)) => {
+                    self.js_reach.insert(def_key(&order[at].0), Some(step));
+                    while at != 0 {
+                        let inner = order[at].0.clone();
+                        at = order[at].1;
+                        self.js_reach.insert(def_key(&order[at].0), Some(JsStep::Through(inner)));
+                    }
+                }
+            }
+        }
+        // The way, step by step, to where the `js` is written.
+        let mut through = Vec::new();
+        let mut f = d.clone();
+        loop {
+            match self.js_reach.get(&def_key(&f))?.as_ref()? {
+                JsStep::Here(js, line, file) => return Some(JsWay { through, js, file: file.clone(), line: *line }),
+                JsStep::Through(inner) => {
+                    through.push(inner.name.clone());
+                    f = inner.clone();
+                }
+            }
+        }
     }
 
     /// Effects a top-level function may use, declared or worked out from
@@ -17645,6 +17724,21 @@ impl Checker {
                 self.error(crate::builtins::js_on_the_server(&sig.name, place));
             }
         }
+        // A plain `fn` that reaches `js(...)`, called where the code surely runs on the server:
+        // `quillo check` said ok, as a plain fn may run on either side and is read where it is
+        // written, and every request then failed with the error above. Said at the call, with the
+        // way to the `js` (FEEDBACK124.md, Q-2010; branch feedback123-130).
+        if !sig.builtin && !sig.server && !sig.component {
+            if let (Some(place), Some(d)) = (self.on_the_server(), &sig.def) {
+                if let Some(way) = self.reaches_js(d, name) {
+                    let place = match place {
+                        "at the top level" => "the top level",
+                        p => p.strip_prefix("in ").unwrap_or(p),
+                    };
+                    self.error(js_through(&sig.name, &way, place));
+                }
+            }
+        }
         if sig.builtin && sig.name == "live" {
             if let Some(Err(e)) = arg_exprs.first().filter(|o| matches!(o, Expr::Map(_))).map(crate::builtins::live_every) {
                 self.error(e);
@@ -22162,6 +22256,122 @@ fn selects_every_column(sql: &str) -> bool {
     })
 }
 
+/// A plain function's next step to a `js(...)`: the call itself, by its builtin (`js` or
+/// `js_new`), line and file, or the plain function it calls that goes on (FEEDBACK124.md, Q-2010;
+/// branch feedback123-130).
+enum JsStep {
+    Here(&'static str, u32, Arc<str>),
+    Through(Arc<FnDef>),
+}
+
+/// How a plain function reaches `js(...)`: the functions after it on the way, the builtin, and
+/// the file and line it is called at.
+struct JsWay {
+    through: Vec<String>,
+    js: &'static str,
+    file: Arc<str>,
+    line: u32,
+}
+
+/// What `quillo check` says of a plain function that reaches `js(...)`, called where the code
+/// runs on the server: `place` as `js_on_the_server` takes it. A way through more than four
+/// functions names its first two and its last.
+fn js_through(f: &str, way: &JsWay, place: &str) -> String {
+    let named = |ns: &[String]| ns.iter().map(|n| format!("`{}`", n)).collect::<Vec<_>>().join(", ");
+    let through = match way.through.as_slice() {
+        [] => String::new(),
+        [one] => format!(" through `{}`", one),
+        [a, b, rest @ .., last] if rest.len() >= 2 => format!(" through `{}`, `{}`, {} more and `{}`", a, b, rest.len(), last),
+        [first @ .., last] => format!(" through {} and `{}`", named(first), last),
+    };
+    format!(
+        "`{}` calls the browser's JavaScript{} (`{}` at {}:{}), and {} runs on the server: call it in a component's event handler or @mount",
+        f, through, way.js, crate::error::shown_path(&way.file), way.line, place
+    )
+}
+
+/// The functions `d`'s body calls by name as it runs, each with the call's line, in the order
+/// written: `f(x)` and `x | f`, where `f` is not a name the body binds. Not what runs later or
+/// may run in the browser, which `quillo check` does not hold to the server either: an element's
+/// handler, what a view or component tag is given, the callbacks of `every`, `listen`,
+/// `run_after`, `receive` and `channel.open`. And not a lambda the body only keeps or returns
+/// (`return () => js("alert", 1)`): it runs where it is called. A lambda a call is given
+/// (`map(xs, (x) => ...)`) runs as the call does. A call written as a method (`x.f()`) is not
+/// read here, where nothing says whether `f` is the program's function or the value's own: a
+/// miss, never a false error (FEEDBACK124.md, Q-2010; branch feedback123-130).
+fn calls_now(d: &FnDef) -> Vec<(String, u32)> {
+    let mut now = CallsNow::default();
+    let mut bound = crate::client::Bound::of(d.params.iter().map(|p| p.name.to_string()));
+    calls_now_in(&d.body, &mut bound, &mut now, 0);
+    now.out
+}
+
+/// What `calls_now` holds as it reads a body, in the one walk: three cost 0.15% of checking the
+/// website, measured.
+#[derive(Default)]
+struct CallsNow {
+    /// What markup holds for the browser: every expression under such an attribute.
+    apart: HashSet<*const Expr, BuildPtr>,
+    /// The lambdas given to a call that runs them as it runs.
+    given: HashSet<*const Expr, BuildPtr>,
+    out: Vec<(String, u32)>,
+}
+
+/// `calls_now`'s walk of one body: `e`, and the lambdas in it that run as it does. An expression
+/// is met before what is in it, so a call names its lambdas, and markup its attributes, before
+/// the walk is in them.
+fn calls_now_in(e: &Expr, bound: &mut crate::client::Bound, now: &mut CallsNow, depth: u32) {
+    use crate::client::Met;
+    crate::client::each_free(e, false, bound, &mut |m, b| {
+        let Met::Expr(x) = m else { return };
+        if now.apart.contains(&(x as *const Expr)) {
+            return;
+        }
+        match x {
+            Expr::Call(c, args, line) => {
+                if let Expr::Ident(n, _) = &**c {
+                    if !b.has(n.as_str()) {
+                        now.out.push((n.to_string(), *line));
+                    }
+                }
+                if !lambdas_run_later(c) {
+                    args.iter().filter(|a| matches!(a, Expr::Lambda(_))).for_each(|a| {
+                        now.given.insert(a as *const Expr);
+                    });
+                }
+            }
+            Expr::Pipe(_, c, line) => {
+                if let Expr::Ident(n, _) = &**c {
+                    if !b.has(n.as_str()) {
+                        now.out.push((n.to_string(), *line));
+                    }
+                }
+            }
+            Expr::Html(el, _) => walk_html_els(el, &mut |h| {
+                let view = !h.tag.starts_with(|c: char| c.is_ascii_lowercase());
+                for (name, v) in &h.attrs {
+                    if let AttrVal::Expr(e) | AttrVal::Spread(e) = v {
+                        if view || name.starts_with('@') || name.starts_with("on") {
+                            walk_expr(e, &mut |inner| {
+                                now.apart.insert(inner as *const Expr);
+                            });
+                        }
+                    }
+                }
+            }),
+            Expr::Lambda(l) if now.given.contains(&(x as *const Expr)) => {
+                let mut inner = b.and(l.params.iter().map(|p| p.name.to_string()));
+                if depth % 8 == 7 {
+                    crate::stack::maybe_grow(256 << 10, 4 << 20, || calls_now_in(&l.body, &mut inner, now, depth + 1));
+                } else {
+                    calls_now_in(&l.body, &mut inner, now, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
 /// Names called in a body (not inside nested function definitions'
 /// declarations, but including lambdas, which usually run during the call).
 fn called_names(e: &Expr, out: &mut Vec<String>) {
@@ -22619,12 +22829,7 @@ fn runs_later(e: &Expr) -> HashSet<*const Expr, BuildPtr> {
 pub(crate) fn each_later(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     walk_expr(e, &mut |x| match x {
         Expr::Call(c, args, _) => {
-            let later = match &**c {
-                Expr::Ident(n, _) => ["every", "listen", "run_after", "receive"].contains(&n.as_str()),
-                Expr::Field(o, n, _) => n == "open" && matches!(&**o, Expr::Ident(c, _) if c == "channel"),
-                _ => false,
-            };
-            if later {
+            if lambdas_run_later(c) {
                 args.iter().filter(|a| matches!(a, Expr::Lambda(_))).for_each(&mut *f);
             }
         }
@@ -22644,6 +22849,16 @@ pub(crate) fn each_later(e: &Expr, f: &mut dyn FnMut(&Expr)) {
         }),
         _ => {}
     });
+}
+
+/// Whether a call of `c` keeps the lambdas it is given to run later (`each_later`): `every`,
+/// `listen`, `run_after`, `receive` and `channel.open`.
+fn lambdas_run_later(c: &Expr) -> bool {
+    match c {
+        Expr::Ident(n, _) => ["every", "listen", "run_after", "receive"].contains(&n.as_str()),
+        Expr::Field(o, n, _) => n == "open" && matches!(&**o, Expr::Ident(c, _) if c == "channel"),
+        _ => false,
+    }
 }
 
 fn walk_html_els(el: &HtmlEl, f: &mut dyn FnMut(&HtmlEl)) {

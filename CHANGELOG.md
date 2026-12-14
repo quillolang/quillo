@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `quillo check` refuses a call, on the server, of a plain `fn` that reaches `js(...)` or `js_new(...)` (`FEEDBACK124`, `Q-2010`). A plain function may run on either side, so its own `js` is fine where it is written, and nothing looked again at the place it is called from: `fn lang() { return js(navigator.language) }` called in a route passed the check, and every request to the route was a 500. The call is now an error where the code surely runs on the server (a route, a `server fn`, a tick, a job, the top level, a page state's initializer), and it names the way and the place of the `js`: `` `lang` calls the browser's JavaScript through `where` (`js` at main.qwe:2), and a route runs on the server: call it in a component's event handler or @mount ``. Followed through other plain functions, in other files too, and through a lambda a call is given (`map(xs, (x) => ...)`); not through what a function leaves for the browser or for later (an element's handler, what a view or component tag is given, a lambda it only keeps or returns, the callbacks of `every`, `listen`, `run_after`, `receive` and `channel.open`). **A program with such a call passed `quillo check` before and does not now**: the call failed each time it ran.
+
 ## 0.9.3 (2026-12-14)
 
 `quillo.confirmed` keeps each host's port, and `--sandbox` with no policy starts no program and opens no port of its own choosing (`FEEDBACK119`, `Q-1911`, the two questions 0.9.2 left open). **Upgrading:** a `quillo.confirmed` written by 0.9.2 or before needs one `quillo confirm` where the program names a database server's address or calls a host on a port that is not its scheme's.

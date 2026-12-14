@@ -386,7 +386,13 @@ fn q1267_each_end_is_read_in_its_own_scope() {
     // The block's own `let`s and the loop's own name, not the outer ones of the same names.
     says(
         "let row = [1, 2]\nfn f(xs: list, c: bool, rows: list) {\n    if c { let xs = js(\"document.body\"); xs.remove() }\n    if c { let ys = [1]; ys.push(2) }\n    for row in rows { row.remove() }\n    xs\n}\nprint(f([], true, []))\nprint(row)\n",
-        &["4 warning: `push` gives a new value and changes nothing, and it is dropped here: write `ys = ys | push(...)`"],
+        // The program calls `f`, with its `js`, at the top level, where it fails as it runs:
+        // `quillo check` now says so at the call (FEEDBACK124.md, Q-2010; branch feedback123-130).
+        // The warnings this test is about are as they were.
+        &[
+            "4 warning: `push` gives a new value and changes nothing, and it is dropped here: write `ys = ys | push(...)`",
+            "8 `f` calls the browser's JavaScript (`js` at t.qwe:3), and the top level runs on the server: call it in a component's event handler or @mount",
+        ],
     );
 }
 

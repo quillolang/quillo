@@ -3168,7 +3168,13 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
 - Outside a component (the top level, a route, a `server fn`, a job), `js(...)` and
   `js_new(...)` are an error, in `quillo check` and as the program runs: they call the
   browser, and that code runs on the server, where they gave null without a word
-  *(since 0.8.24)*.
+  *(since 0.8.24)*. A plain `fn` that calls one is fine where it is written, as it may
+  run in the browser; `quillo check` refuses the call of it where the code surely runs on
+  the server, and names the way to the `js`, through other plain functions too:
+  `` `lang` calls the browser's JavaScript through `where` (`js` at main.qwe:2), and a route runs on the server ``
+  *(since 0.9.4: the check said ok, and every request to the route was a 500)*. What the
+  function leaves for the browser is not counted: an element's handler, what it gives a
+  component, a lambda it only returns.
 - `js_has("navigator.vibrate")` *(since 0.7)* says whether the page has a feature without calling it,
   as `js(...)` would; `false` on the server (Q-341). A field's `selectionStart` counts
   UTF-16 units, as JavaScript does, and `slice`, `len` and `s[i]` count characters:
