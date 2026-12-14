@@ -9,8 +9,11 @@
 // 32 + 12 + 64 bytes, and its export-only AEAD asks for more (src/kdf/one_stage_kdf.rs:143,
 // "range end index 192 out of range for slice of length 108"). The visitor gets
 // `internal error` and the server goes on (`/alive` answers), which is the behaviour this
-// repro also holds Quillo to. The catalog's hpke_pq plugin refuses the pair before the crate.
-// Fixed when a later crate version sets the context up; the pin in pq.qwer must move for that.
+// repro also holds Quillo to. The catalog's hpke_pq plugin refused the pair before the crate
+// up to 1.0.0.
+// Fixed in the crate's 0.15.3, which sets the context up: the pin in pq.qwer moved from
+// `=0.15.2` to `=0.15.3` on 2026-12-14 and this answers `"enc_bytes":1120` (put `=0.15.2`
+// back to see the panic). hpke_pq 1.0.1 is on 0.15.3 and takes the pair.
 // The first run builds the crate (about 15 s, and needs crates.io).
 
 use "pq.qwer"

@@ -3,7 +3,7 @@
 //! effects: random
 //!
 //! [dependencies]
-//! hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "chacha"] }
+//! hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "getrandom", "x25519", "mlkem", "chacha"] }
 
 use hpke::aead::ExportOnlyAead;
 use hpke::kdf::KdfShake256;

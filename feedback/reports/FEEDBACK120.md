@@ -146,6 +146,17 @@ the project's name is public.
 **Question 1:** may I open that issue on the crate's repository, from the quillolang
 account?
 
+**Outcome (2026-12-14):** no issue was needed. The crate's 0.15.3 sets the context up for
+this pair. Measured on Quillo 0.9.2 with the repro's pin moved to `=0.15.3`: `GET /shake`
+answers `{"enc_bytes":1120}` with 200, twice, and `/alive` answers. `hpke_pq` 1.0.1 in the
+catalog is on `=0.15.3` and has no guard for the pair: its `/many` derives the same 48
+bytes on both sides for `xwing-shake128-export`, `mlkem768-shake256-export`,
+`mlkem1024p384-turboshake128-export` and the suite written by its numbers (KEM 25722, KDF
+19, AEAD 65535), another secret for another context, none for another key; sealing on such
+a suite is still refused ("an export-only suite seals nothing: use hpkepq_export"). The
+draft's 8 setups, 80 ciphertexts and 40 exports still pass. The repro's pin is `=0.15.3`
+now, so it reads fixed.
+
 ### Q-1933. A plugin that asks for more memory than there is ends the whole server, and the guide says "an abort" without saying this is one
 
 | Kind | Detected by | Attempts |
