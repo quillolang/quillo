@@ -393,3 +393,210 @@ fn q2031_no_call_out_goes_around_quillos_own_agent() {
     let tls = std::fs::read_to_string(src.join("tls.rs")).unwrap();
     assert!(tls.contains("ureq::AgentBuilder::new().tls_config(client())"), "src/tls.rs");
 }
+
+// ---- FEEDBACK125, Q-2035: a key or an env file that other users of the machine can read --------
+
+#[cfg(unix)]
+mod q2035_secret_files_others_can_read {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const WORDS: &str = "other users of this machine can read it";
+
+    /// A folder with a script, a certificate and its key (`c.pem`, `k.pem`), the key of `mode`.
+    fn folder(name: &str, key_mode: u32) -> PathBuf {
+        let d = temp_dir(&format!("f123-130-q2035-{}", name)).canonicalize().unwrap();
+        std::fs::write(d.join("main.qwe"), "print(\"ran\")\n").unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(d.join("c.pem"), cert.cert.pem()).unwrap();
+        std::fs::write(d.join("k.pem"), cert.signing_key.serialize_pem()).unwrap();
+        chmod(&d.join("k.pem"), key_mode);
+        d
+    }
+
+    fn chmod(p: &Path, mode: u32) {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// `quillo run main.qwe` with `args` in `d`: the exit code, what it printed, what it said.
+    fn run(d: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo"))
+            .arg("run")
+            .arg("main.qwe")
+            .args(args)
+            .current_dir(d)
+            .env_remove("QUILLO_POLICY")
+            .env_remove("QUILLO_POLICY_PATH")
+            .env_remove("QUILLO_SECRET")
+            .env_remove("PORT")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    const TLS: [&str; 4] = ["--tls-cert", "c.pem", "--tls-key", "k.pem"];
+
+    /// Whether the tests' own files are root's: root's file may be read by its group.
+    fn as_root(d: &Path) -> bool {
+        std::fs::metadata(d).unwrap().uid() == 0
+    }
+
+    #[test]
+    fn a_tls_key_others_can_read_is_said_at_every_start() {
+        // The report's case, 644: said, with the mode and the command that ends it, and the
+        // program still runs.
+        let d = folder("key-644", 0o644);
+        let (code, out, err) = run(&d, &TLS);
+        assert_eq!((code, out.as_str()), (Some(0), "ran\n"), "{}", err);
+        assert!(err.contains(&format!("quillo: --tls-key k.pem: {} (mode 644); `chmod 600 k.pem` keeps it to its owner (refused under --secure)\n", WORDS)), "{}", err);
+        assert_eq!(err.matches(WORDS).count(), 1, "{}", err);
+        // Each bit beyond the owner's, alone: the group's or the others', read, write or run.
+        for mode in [0o640u32, 0o604, 0o620, 0o602, 0o610, 0o601, 0o660, 0o666, 0o444, 0o440, 0o404, 0o777] {
+            if as_root(&d) && mode & 0o037 == 0 {
+                continue;
+            }
+            chmod(&d.join("k.pem"), mode);
+            let (_, out, err) = run(&d, &TLS);
+            assert!(err.contains(&format!("(mode {:03o}); `chmod 600 k.pem`", mode)) && out == "ran\n", "{:o}: {}", mode, err);
+        }
+        // The owner's alone, whatever the owner may do with it: nothing.
+        for mode in [0o600u32, 0o400, 0o700, 0o500] {
+            chmod(&d.join("k.pem"), mode);
+            let (code, out, err) = run(&d, &TLS);
+            assert!(!err.contains(WORDS) && out == "ran\n" && code == Some(0), "{:o}: {}", mode, err);
+        }
+    }
+
+    #[test]
+    fn the_file_a_link_names_is_the_one_judged() {
+        let d = folder("key-link", 0o644);
+        std::os::unix::fs::symlink(d.join("k.pem"), d.join("link.pem")).unwrap();
+        let args = ["--tls-cert", "c.pem", "--tls-key", "link.pem"];
+        let (_, _, err) = run(&d, &args);
+        assert!(err.contains(&format!("quillo: --tls-key link.pem: {} (mode 644); `chmod 600 link.pem`", WORDS)), "{}", err);
+        chmod(&d.join("k.pem"), 0o600);
+        let (_, out, err) = run(&d, &args);
+        assert!(!err.contains(WORDS) && out == "ran\n", "{}", err);
+    }
+
+    #[test]
+    fn an_env_file_others_can_read_is_said_where_others_reach_the_server() {
+        let d = folder("env", 0o600);
+        std::fs::write(d.join(".env"), "A=1\n").unwrap();
+        chmod(&d.join(".env"), 0o644);
+        // A developer's own machine (loopback, no proxy): the mode an editor gives says nothing.
+        let (code, out, err) = run(&d, &[]);
+        assert!(!err.contains(WORDS) && out == "ran\n" && code == Some(0), "{}", err);
+        // Behind a proxy, or listening beyond this machine: said once, by its name.
+        for reach in [&["--trust-proxy", "127.0.0.1"][..], &["--host", "0.0.0.0", "--plain-http"]] {
+            let (code, out, err) = run(&d, reach);
+            assert!(err.contains(&format!("quillo: .env: {} (mode 644); `chmod 600 .env` keeps it to its owner (refused under --secure)\n", WORDS)), "{:?}: {}", reach, err);
+            assert_eq!((err.matches(WORDS).count(), code, out.as_str()), (1, Some(0), "ran\n"), "{:?}: {}", reach, err);
+        }
+        // One given by `--env-file` is named as given; one that is the owner's alone says nothing.
+        std::fs::write(d.join("settings"), "A=1\n").unwrap();
+        chmod(&d.join("settings"), 0o640);
+        chmod(&d.join(".env"), 0o600);
+        let (_, _, err) = run(&d, &["--trust-proxy", "127.0.0.1", "--env-file", "settings"]);
+        if !as_root(&d) {
+            assert!(err.contains(&format!("quillo: --env-file settings: {} (mode 640); `chmod 600 settings`", WORDS)), "{}", err);
+        }
+        chmod(&d.join("settings"), 0o600);
+        let (_, out, err) = run(&d, &["--trust-proxy", "127.0.0.1", "--env-file", "settings"]);
+        assert!(!err.contains(WORDS) && out == "ran\n", "{}", err);
+        let (_, out, err) = run(&d, &["--trust-proxy", "127.0.0.1"]);
+        assert!(!err.contains(WORDS) && out == "ran\n", "{}", err);
+        // No env file at all: nothing.
+        std::fs::remove_file(d.join(".env")).unwrap();
+        let (_, out, err) = run(&d, &["--trust-proxy", "127.0.0.1"]);
+        assert!(!err.contains(WORDS) && out == "ran\n", "{}", err);
+    }
+
+    #[test]
+    fn secure_refuses_both_where_others_reach_the_server() {
+        let d = folder("secure", 0o644);
+        let reach = ["--secure", "--trust-proxy", "127.0.0.1"];
+        let with_tls: Vec<&str> = reach.iter().chain(&TLS).copied().collect();
+        // The key: refused before anything runs.
+        let (code, out, err) = run(&d, &with_tls);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{}", err);
+        assert!(err.contains(&format!("quillo: --tls-key k.pem is refused under --secure: {} (mode 644); `chmod 600 k.pem` keeps it to its owner\n", WORDS)), "{}", err);
+        // The env file, the key now the owner's alone.
+        chmod(&d.join("k.pem"), 0o600);
+        std::fs::write(d.join(".env"), "A=1\n").unwrap();
+        chmod(&d.join(".env"), 0o644);
+        let (code, out, err) = run(&d, &with_tls);
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{}", err);
+        assert!(err.contains(&format!("quillo: .env is refused under --secure: {} (mode 644); `chmod 600 .env` keeps it to its owner\n", WORDS)), "{}", err);
+        // Both the owner's alone: no word of them, and the start goes on to what `--secure`
+        // asks next of a server others reach (its quillo.confirmed).
+        chmod(&d.join(".env"), 0o600);
+        let (_, _, err) = run(&d, &with_tls);
+        assert!(!err.contains(WORDS) && err.contains("--secure asks for a complete quillo.confirmed"), "{}", err);
+        // On the developer's own machine `--secure` says the key and leaves the env file, as it
+        // leaves `--watch` there.
+        chmod(&d.join("k.pem"), 0o644);
+        chmod(&d.join(".env"), 0o644);
+        let (code, out, err) = run(&d, &["--secure", "--tls-cert", "c.pem", "--tls-key", "k.pem"]);
+        assert_eq!((code, out.as_str()), (Some(0), "ran\n"), "{}", err);
+        assert!(err.contains(&format!("quillo: --tls-key k.pem: {} (mode 644); `chmod 600 k.pem` keeps it to its owner\n", WORDS)), "{}", err);
+        assert_eq!(err.matches(WORDS).count(), 1, "{}", err);
+        // Said by a policy: the refusal names the file that says it.
+        std::fs::write(d.join("p.toml"), "[run]\nsecure = true\n").unwrap();
+        let (code, _, err) = run(&d, &["--policy", "p.toml", "--trust-proxy", "127.0.0.1", "--tls-cert", "c.pem", "--tls-key", "k.pem"]);
+        assert!(code == Some(2) && err.contains("quillo: --tls-key k.pem is refused under the policy ") && err.contains("(run.secure = true): other users of this machine can read it (mode 644)"), "{}", err);
+    }
+
+    #[test]
+    fn a_databases_client_key_is_said_once_and_refused_under_secure() {
+        let d = folder("db", 0o644);
+        let (c, k) = (d.join("c.pem").display().to_string(), d.join("k.pem").display().to_string());
+        // No server is at the address: the key is read before the call is made, and each open
+        // then fails by its own words.
+        for (option, url) in [
+            ("sslkey", format!("postgres://u@127.0.0.1:1/x?sslmode=require&sslcert={c}&sslkey={k}")),
+            ("ssl_key", format!("mysql://u@127.0.0.1:1/x?require_ssl=true&ssl_cert={c}&ssl_key={k}")),
+        ] {
+            chmod(&d.join("k.pem"), 0o644);
+            std::fs::write(d.join("main.qwe"), format!("print(db.open(\"{url}\"))\nprint(db.open(\"{url}\"))\n")).unwrap();
+            let said = format!("{option} {k}: {WORDS} (mode 644); `chmod 600 {k}` keeps it to its owner (refused under --secure)");
+            let (_, out, err) = run(&d, &[]);
+            assert_eq!(err.matches(&format!("quillo: {said}\n")).count(), 1, "{}: {}", option, err);
+            assert_eq!(out.matches("connection refused").count(), 2, "{}: {}", option, out);
+            // Under `--secure` each open is refused with the same words, and no call is made.
+            let (_, out, err) = run(&d, &["--secure"]);
+            assert_eq!(out.matches(&format!("err(\"db: {said}\")")).count(), 2, "{}: {} {}", option, out, err);
+            assert!(!out.contains("connection refused") && !err.contains(WORDS), "{}: {} {}", option, out, err);
+            // The owner's alone: no word of it, with `--secure` or without.
+            chmod(&d.join("k.pem"), 0o600);
+            for args in [&[][..], &["--secure"]] {
+                let (_, out, err) = run(&d, args);
+                assert!(!out.contains(WORDS) && !err.contains(WORDS) && out.matches("connection refused").count() == 2, "{}: {} {}", option, out, err);
+            }
+        }
+    }
+
+    #[test]
+    fn roots_file_may_be_read_by_its_group_and_a_missing_file_is_not_judged() {
+        // A file of root's that everyone reads (the system's own): judged by root's rule, and
+        // open to others.
+        let hosts = Path::new("/etc/hosts");
+        let m = std::fs::metadata(hosts).unwrap();
+        if m.uid() == 0 && m.mode() & 0o004 != 0 {
+            assert_eq!(quillo::tls::read_by_others(hosts), Some(m.mode() & 0o777));
+        }
+        assert_eq!(quillo::tls::read_by_others(Path::new("/no/such/key.pem")), None);
+        // The words name the file as it was given, a name that is not ASCII too.
+        let d = folder("words", 0o600);
+        let odd = d.join("schl\u{fc}ssel \u{1f511}.pem");
+        std::fs::write(&odd, "x").unwrap();
+        chmod(&odd, 0o604);
+        assert_eq!(quillo::tls::read_by_others(&odd), Some(0o604));
+        assert_eq!(quillo::tls::read_by_others_words(&odd, 0o604), format!("{} (mode 604); `chmod 600 {}` keeps it to its owner", WORDS, odd.display()));
+        assert!(quillo::tls::db_key_private("sslkey", &odd.display().to_string()).is_ok());
+        chmod(&odd, 0o600);
+        assert_eq!(quillo::tls::read_by_others(&odd), None);
+        assert!(quillo::tls::db_key_private("sslkey", &odd.display().to_string()).is_ok());
+    }
+}

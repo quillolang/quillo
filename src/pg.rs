@@ -968,6 +968,7 @@ impl Tls {
                 let chain = CertificateDer::pem_file_iter(cert)
                     .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
                     .map_err(|e| format!("sslcert {}: {}", cert, e))?;
+                crate::tls::db_key_private("sslkey", key)?;
                 let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("sslkey {}: {}", key, e))?;
                 builder.with_client_auth_cert(chain, key).map_err(|e| format!("sslcert and sslkey: {}", e))
             }

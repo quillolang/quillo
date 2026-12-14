@@ -1725,7 +1725,9 @@ PostgreSQL reads the options libpq does:
 - `sslrootcert=/path/ca.pem`: the CAs to trust, in PEM, instead of the public ones.
   `sslrootcert=system` trusts the operating system's CAs (with `verify-full` only).
 - `sslcert=/path/client.crt` and `sslkey=/path/client.key`: a certificate and its key
-  (PEM), for a server that asks for one (`hostssl ... cert` in `pg_hba.conf`).
+  (PEM), for a server that asks for one (`hostssl ... cert` in `pg_hba.conf`). A key
+  that other users of the machine can read is said once (`chmod 600` it), and refused
+  under `--secure` *(since 0.9.4)*; `ssl_key` of MySQL and MariaDB too.
 - `require` keeps the connection from being read, but not someone in the middle from
   posing as the server, who then has the queries and the data. Use it only where the
   network is yours; `verify-ca` with the CA's certificate costs no more. `prefer` is

@@ -801,6 +801,7 @@ FastCGI):
 | `--describe`, `--metrics` on a `--host` beyond loopback | anyone who reaches the server reads them |
 | no `QUILLO_SECRET`, in a program that uses sessions, `notification` or a `service` | the key is made at start: a restart signs everyone out, and two servers do not share it |
 | no complete `quillo.confirmed` | what the program reaches is not confirmed (`quillo confirm` writes it) |
+| a `--tls-key` or an env file (`.env`, `--env-file`) that other users of the machine can read *(since 0.9.4)* | another account on the machine reads the TLS key or the signing secret: `chmod 600` it (root's file may be read by its group, mode 640) |
 
 With `--https`, `--secure` also takes TLS 1.3 only, as `--tls-min 1.3` does: a TLS 1.2
 client is refused in the handshake. It prefers the post-quantum key exchange, which is the
@@ -811,6 +812,18 @@ A start on `127.0.0.1` with no proxy is your own machine: `--watch`, a key made 
 and no `quillo.confirmed` stay allowed there, so a program held to `--secure` is worked on
 as any other. Without `--secure`, a start beyond loopback over plain HTTP, or with no
 `QUILLO_SECRET` in a program that needs one, says so once and starts.
+
+A private key or an env file that other users of the machine can read *(since 0.9.4;
+FEEDBACK125.md, Q-2035: such a start said nothing)* is said by its name and mode, with the
+command that ends it: ``--tls-key key.pem: other users of this machine can read it (mode
+644); `chmod 600 key.pem` keeps it to its owner``. The key is said at every start, on your
+own machine too; the env file where others can reach the start, as an editor makes a `.env`
+of mode 644. The rule is PostgreSQL's for a key: no access for the group or for others, and
+a file of root's may be read by its group (mode 640, as Debian keeps keys for `ssl-cert`).
+A container that mounts its secrets for everyone to read (mode 444) sets the mode in the
+mount (`defaultMode: 0400` in Kubernetes). A database's client key (`sslkey`, `ssl_key`) is
+held the same way: said once, and under `--secure` the `db.open` is refused, on any
+listener. Not on Windows, which has no such modes.
 
 **What it does not do.** It adds no headers (`x-content-type-options`, `x-frame-options`
 and `SameSite=Lax` are sent already; a content security policy is the program's, with

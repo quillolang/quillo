@@ -1,0 +1,8 @@
+// Q-2035 A `--tls-key` and a `.env` that every user of the machine can read start without a word, under `--secure` too
+// mode: script
+// script: steps.sh
+// open-when: lines of the start that name the files' permissions: 0
+// fixed-when: /lines of the start that name the files' permissions: [1-9]/
+// From FEEDBACK125.md §Q-2035 (found on 0.9.0, f0a37a4).
+
+route GET / = "hello"

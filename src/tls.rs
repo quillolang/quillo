@@ -44,6 +44,52 @@ pub fn agent() -> ureq::AgentBuilder {
     ureq::AgentBuilder::new().tls_config(client())
 }
 
+/// The mode of the file at `p` where users of this machine other than its owner can read it,
+/// for a file that holds a secret (a private key, the env file): a start with one of mode 644
+/// said nothing (FEEDBACK125.md, Q-2035; branch feedback123-130). PostgreSQL's rule for a key
+/// file: no access for the group or for others; root's may be read by its group (0640, as
+/// Debian keeps keys: `root:ssl-cert`). The file a link names is the one judged, as it is the
+/// one read. `None` where it cannot be asked: no such file, or a system with no such modes.
+pub fn read_by_others(p: &std::path::Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(p).ok()?;
+        let mode = m.mode() & 0o777;
+        let beyond = if m.uid() == 0 { 0o037 } else { 0o077 };
+        (mode & beyond != 0).then_some(mode)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        None
+    }
+}
+
+/// What is said of a secret file others can read (`read_by_others`), after its name.
+pub fn read_by_others_words(p: &std::path::Path, mode: u32) -> String {
+    format!("other users of this machine can read it (mode {:03o}); `chmod 600 {}` keeps it to its owner", mode, p.display())
+}
+
+/// A database's client key (`sslkey`, `ssl_key`) that others can read: said once for each file,
+/// and refused under `--secure`, as libpq refuses one always (FEEDBACK125.md, Q-2035; branch
+/// feedback123-130).
+pub fn db_key_private(option: &str, path: &str) -> Result<(), String> {
+    let p = std::path::Path::new(path);
+    let Some(mode) = read_by_others(p) else { return Ok(()) };
+    let words = read_by_others_words(p, mode);
+    if crate::policy::secure() {
+        return Err(format!("{} {}: {} (refused under {})", option, path, words, crate::policy::secure_from()));
+    }
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|s| s == path) {
+        said.push(path.to_string());
+        eprintln!("quillo: {} {}: {} (refused under --secure)", option, path, words);
+    }
+    Ok(())
+}
+
 /// `--tls-min 1.3` and `--post-quantum require` on the command line (FEEDBACK117.md, Q-1872;
 /// branch feedback117).
 static MIN13_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

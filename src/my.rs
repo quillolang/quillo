@@ -121,7 +121,10 @@ fn opts_of(url: &str) -> Result<Opts, String> {
     }
     let identity = match (cert, key) {
         (None, None) => None,
-        (Some(c), Some(k)) => Some(mysql_async::ClientIdentity::new(c.into(), k.into())),
+        (Some(c), Some(k)) => {
+            crate::tls::db_key_private("ssl_key", &k.to_string_lossy())?;
+            Some(mysql_async::ClientIdentity::new(c.into(), k.into()))
+        }
         _ => return Err("ssl_cert and ssl_key go together: a certificate, and its key".into()),
     };
     // The driver asks rustls for the process's provider: named here, before it does

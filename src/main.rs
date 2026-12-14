@@ -2681,9 +2681,24 @@ fn secure_start(file: &str, o: &RunOptions, flags: &[String], listens: bool, env
         why
     };
     let needs = if env_read && no_secret && (beyond || (secure && open)) { needs() } else { None };
+    // The two files of secrets an operator gives, where other users of the machine can read
+    // them: the TLS key (said at every start; a key is no file to leave open) and the env file
+    // (where others reach the server: a `.env` of mode 644 on a developer's own machine is
+    // what an editor makes). Refused under `--secure` where others reach the server
+    // (FEEDBACK125.md, Q-2035; branch feedback123-130).
+    let loose = |what: &str, p: &Path| quillo::tls::read_by_others(p).map(|mode| (format!("{} {}", what, p.display()).trim_start().to_string(), quillo::tls::read_by_others_words(p, mode)));
+    let loose_key = quillo::wt::TLS_KEY.get().and_then(|k| loose("--tls-key", k));
+    let loose_env = match &o.env_file {
+        Some(f) => loose("--env-file", Path::new(f)),
+        None => loose("", &Path::new(file).parent().unwrap_or(Path::new(".")).join(".env")),
+    }
+    .filter(|_| open);
     if !secure {
         if !env_read {
             return Ok(());
+        }
+        for (what, why) in loose_key.iter().chain(&loose_env) {
+            eprintln!("quillo: {}: {} (refused under --secure)", what, why);
         }
         if plain && given(flags, &["--plain-http"]).is_none() {
             eprintln!("quillo: --host {} serves plain HTTP beyond this machine: anyone on the network reads what is sent, a session's cookie too; give --https, or --trust-proxy with the address of the proxy that ends TLS (refused under --secure)", host);
@@ -2710,6 +2725,14 @@ fn secure_start(file: &str, o: &RunOptions, flags: &[String], listens: bool, env
             return refuse("--allow-path /", "every file of the machine would be the program's; name the folders it reads");
         }
         i += if VALUE_OPTIONS.contains(&flags[i].as_str()) { 2 } else { 1 };
+    }
+    if !env_read {
+        for (what, why) in loose_key.iter().chain(&loose_env) {
+            if open {
+                return refuse(what, why);
+            }
+            eprintln!("quillo: {}: {}", what, why);
+        }
     }
     // Once the program's `.env` is read: its secret.
     if env_read {

@@ -760,6 +760,10 @@ fn q1854_under_secure_a_start_others_reach_needs_a_secret_where_the_program_uses
     assert!(said.contains("a start with no QUILLO_SECRET is refused"), "{}", said);
     // The same program with the secret in its `.env` starts.
     std::fs::write(d.join(".env"), format!("QUILLO_SECRET={KEY}\n")).unwrap();
+    // Its owner's alone: under `--secure` an env file other users can read is refused where
+    // others reach the server (FEEDBACK125.md, Q-2035; branch feedback123-130).
+    #[cfg(unix)]
+    std::fs::set_permissions(d.join(".env"), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let (code, said) = start_in(&d, None, &["run", "main.qwe", "--secure", "--trust-proxy", "127.0.0.1"]);
     assert_eq!(code, Some(0), "{}", said);
     // A program that signs nothing needs none.

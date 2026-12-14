@@ -396,6 +396,11 @@ fn pem_pair(d: &Dir) {
     let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap().self_signed(&key).unwrap();
     std::fs::write(d.path("c1.pem"), cert.pem()).unwrap();
     std::fs::write(d.path("k1.pem"), key.serialize_pem()).unwrap();
+    // The key is its owner's alone, as a key is kept: one other users can read is said at
+    // each start (FEEDBACK125.md, Q-2035; branch feedback123-130), and these tests are of
+    // what is said of the pair.
+    #[cfg(unix)]
+    std::fs::set_permissions(d.path("k1.pem"), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let pem = cert.pem();
     std::fs::write(d.path("trunc.pem"), &pem[..pem.len() / 2]).unwrap();
 }

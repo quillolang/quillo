@@ -101,7 +101,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--no-http3` | with `--https`, disable the HTTP/3 QUIC UDP listener |
 | `--tls-min V` *(since 0.8.30)* | the least TLS version `--https` takes: `1.2` (the default) or `1.3`, which refuses a TLS 1.2 client in the handshake. `--secure` sets `1.3`. HTTP/3 and WebTransport are TLS 1.3 always. In a [policy](#the-policy): `[run] tls_min = "1.3"` |
 | `--post-quantum M` *(since 0.8.30)* | `prefer` (the default): the hybrid key exchange `X25519MLKEM768` with a client that offers it, X25519 or a NIST curve with one that does not. `require`: the hybrid only, on HTTPS, HTTP/3 and WebTransport; a client without it is refused in the handshake, and so is TLS 1.2, which has no such group. Browsers since 2024 have it; older clients, and many scripts and monitoring tools, do not, so read `quillo_tls_handshakes_total` under `--metrics` before requiring it. In a policy: `[run] post_quantum = "require"` |
-| `--tls-cert F`, `--tls-key F` | the certificate and private key (PEM) for `--https`, `--http3`, and WebTransport; the files must exist, go together and be a pair (`--tls-cert b.pem and --tls-key a.key are no pair: the key is not the certificate's`); given twice, the last wins |
+| `--tls-cert F`, `--tls-key F` | the certificate and private key (PEM) for `--https`, `--http3`, and WebTransport; the files must exist, go together and be a pair (`--tls-cert b.pem and --tls-key a.key are no pair: the key is not the certificate's`); given twice, the last wins; a key that other users of the machine can read is said at the start *(since 0.9.4)*, and refused under [`--secure`](#held-to-its-security-checks---secure) where others reach the server |
 | `--no-wt` | when UDP is blocked between pages and the server: no WebTransport, so pages' channels and streams use a WebSocket at once |
 
 ### Other commands
@@ -9648,7 +9648,9 @@ PostgreSQL reads the options libpq does:
 - `sslrootcert=/path/ca.pem`: the CAs to trust, in PEM, instead of the public ones.
   `sslrootcert=system` trusts the operating system's CAs (with `verify-full` only).
 - `sslcert=/path/client.crt` and `sslkey=/path/client.key`: a certificate and its key
-  (PEM), for a server that asks for one (`hostssl ... cert` in `pg_hba.conf`).
+  (PEM), for a server that asks for one (`hostssl ... cert` in `pg_hba.conf`). A key
+  that other users of the machine can read is said once (`chmod 600` it), and refused
+  under `--secure` *(since 0.9.4)*; `ssl_key` of MySQL and MariaDB too.
 - `require` keeps the connection from being read, but not someone in the middle from
   posing as the server, who then has the queries and the data. Use it only where the
   network is yours; `verify-ca` with the CA's certificate costs no more. `prefer` is
@@ -11456,6 +11458,7 @@ FastCGI):
 | `--describe`, `--metrics` on a `--host` beyond loopback | anyone who reaches the server reads them |
 | no `QUILLO_SECRET`, in a program that uses sessions, `notification` or a `service` | the key is made at start: a restart signs everyone out, and two servers do not share it |
 | no complete `quillo.confirmed` | what the program reaches is not confirmed (`quillo confirm` writes it) |
+| a `--tls-key` or an env file (`.env`, `--env-file`) that other users of the machine can read *(since 0.9.4)* | another account on the machine reads the TLS key or the signing secret: `chmod 600` it (root's file may be read by its group, mode 640) |
 
 With `--https`, `--secure` also takes TLS 1.3 only, as `--tls-min 1.3` does: a TLS 1.2
 client is refused in the handshake. It prefers the post-quantum key exchange, which is the
@@ -11466,6 +11469,18 @@ A start on `127.0.0.1` with no proxy is your own machine: `--watch`, a key made 
 and no `quillo.confirmed` stay allowed there, so a program held to `--secure` is worked on
 as any other. Without `--secure`, a start beyond loopback over plain HTTP, or with no
 `QUILLO_SECRET` in a program that needs one, says so once and starts.
+
+A private key or an env file that other users of the machine can read *(since 0.9.4;
+FEEDBACK125.md, Q-2035: such a start said nothing)* is said by its name and mode, with the
+command that ends it: ``--tls-key key.pem: other users of this machine can read it (mode
+644); `chmod 600 key.pem` keeps it to its owner``. The key is said at every start, on your
+own machine too; the env file where others can reach the start, as an editor makes a `.env`
+of mode 644. The rule is PostgreSQL's for a key: no access for the group or for others, and
+a file of root's may be read by its group (mode 640, as Debian keeps keys for `ssl-cert`).
+A container that mounts its secrets for everyone to read (mode 444) sets the mode in the
+mount (`defaultMode: 0400` in Kubernetes). A database's client key (`sslkey`, `ssl_key`) is
+held the same way: said once, and under `--secure` the `db.open` is refused, on any
+listener. Not on Windows, which has no such modes.
 
 **What it does not do.** It adds no headers (`x-content-type-options`, `x-frame-options`
 and `SameSite=Lax` are sent already; a content security policy is the program's, with

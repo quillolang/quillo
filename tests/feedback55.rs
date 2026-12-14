@@ -8215,6 +8215,14 @@ fn misspelt_commands_are_told_every_command_and_help_names_env_file() {
 #[test]
 fn tls_cert_given_twice_takes_the_last_and_checks_it() {
     let d = files_dir("tls-twice", &[("main.qwe", b"print(\"ran\")\n"), ("cert.pem", b"cert"), ("key.pem", b"key")]);
+    // The keys are their owner's alone, as keys are kept: one other users can read is said at
+    // each start (FEEDBACK125.md, Q-2035; branch feedback123-130), and this test is of what is
+    // said of the options.
+    let own_alone = |_k: &Path| {
+        #[cfg(unix)]
+        std::fs::set_permissions(_k, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    };
+    own_alone(&d.join("key.pem"));
     let (code, _, err) = quillo_in(&d, &["run", "main.qwe", "--tls-cert", "cert.pem", "--tls-cert", "missing.pem", "--tls-key", "key.pem"], b"");
     assert_eq!((code, err.as_str()), (Some(2), "quillo: --tls-cert missing.pem: there is no such file\n"));
     assert_eq!(quillo_in(&d, &["run", "main.qwe", "--tls-cert", "missing.pem", "--tls-cert", "cert.pem", "--tls-key", "key.pem"], b""), (Some(0), "ran\n".into(), String::new()));
@@ -8227,6 +8235,7 @@ fn tls_cert_given_twice_takes_the_last_and_checks_it() {
         let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap().self_signed(&key).unwrap();
         std::fs::write(d.join(format!("{}.pem", n)), cert.pem()).unwrap();
         std::fs::write(d.join(format!("{}.key", n)), key.serialize_pem()).unwrap();
+        own_alone(&d.join(format!("{}.key", n)));
     }
     let (code, _, err) = quillo_in(&d, &["run", "main.qwe", "--tls-cert", "a.pem", "--tls-key", "a.key", "--tls-cert", "b.pem"], b"");
     assert_eq!((code, err.as_str()), (Some(2), "quillo: --tls-cert b.pem and --tls-key a.key are no pair: the key is not the certificate's\n"));
