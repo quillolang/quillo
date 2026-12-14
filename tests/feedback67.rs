@@ -722,7 +722,7 @@ const HEAD_PAGE: &str = "route GET / = <html><head><title>Shop</title></head><bo
 // B.1: a route of the program's own at /manifest.webmanifest wins: Quillo answers nothing there and
 // adds no tags (its Apple icon still answered); one at /apple-touch-icon.png: that one is the
 // program's, and the page gets no Apple link. A route that takes any path (review: the guide's last
-// `route ANY /rest:path` for a 404 page, `files("public", path)`, `/:page`) is tried first: a real
+// `route ANY /rest:path` for a 404 page, `files("public", path)`, `/page:str`) is tried first: a real
 // answer of its wins (a 2xx that is not HTML, a real public/manifest.webmanifest included, or a
 // 3xx), and anything else is Quillo's; its pages get the tags. One whose type the path does not fit (`id:int`) does not take
 // it. A guarded group at / keeps its pages, and the app's two still answer: a browser asks for them
@@ -2277,7 +2277,7 @@ fn b2_the_tag_is_parsed_and_checked() {
 // `routes`, and the path after it is still a path (its `/*` no comment); a name `offline` is none.
 #[test]
 fn b2_the_highlighter_knows_the_tag() {
-    let v = quillo::eval_str("highlight(\"route offline GET /docs/rest:path = 1\\nroutes offline /api {\\n}\\nlet offline = f(offline)\\nroute GET /x = offline\", \"quillo\")").unwrap();
+    let v = quillo::eval_str("highlight(\"route offline GET /docs/*rest = 1\\nroutes offline /api {\\n}\\nlet offline = f(offline)\\nroute GET /x = offline\", \"quillo\")").unwrap();
     assert_eq!(
         v.display(),
         "<span class=\"hl-k\">route</span> <span class=\"hl-k\">offline</span> <span class=\"hl-t\">GET</span> /docs/*rest = <span class=\"hl-n\">1</span>\n<span class=\"hl-k\">routes</span> <span class=\"hl-k\">offline</span> /api {\n}\n<span class=\"hl-k\">let</span> offline = <span class=\"hl-f\">f</span>(offline)\n<span class=\"hl-k\">route</span> <span class=\"hl-t\">GET</span> /x = offline"
