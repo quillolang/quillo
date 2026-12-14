@@ -1,0 +1,11 @@
+// quillo test .
+fn rule_from(f: map) -> map ! str {
+    if f.freq != "month" {
+        return err("Choose how often it comes")
+    }
+    return f
+}
+test fn refuses_a_bad_rule() {
+    let r = rule_from({ freq: "hourly" })?
+    assert_eq(r.freq, "hourly")
+}

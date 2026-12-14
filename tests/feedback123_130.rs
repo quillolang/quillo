@@ -629,3 +629,74 @@ fn q2050_a_posted_time_is_checked_before_date_at() {
     assert_eq!(ev(r#"[date.valid("09:30"), date.valid("09:30:00")]"#).unwrap(), "[false, false]");
     assert!(ev(r#"date.valid("09:30", "hour")"#).unwrap_err().contains("`date.valid` takes \"date\", \"date-time\" or \"time\" as argument 2, got \"hour\""));
 }
+
+// ---- FEEDBACK126, Q-2051: a test ended by `?` names its own line --------------------------------
+
+/// `quillo test .` in a folder of `files`: what it printed.
+fn tests_said(name: &str, files: &[(&str, &str)]) -> String {
+    let app = App::new(name, files);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(["test", "."]).current_dir(&app.0).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(std::process::Stdio::null()).output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+const Q2051_LIB: &str = "fn rule_from(f: map) -> map ! str {\n    if f.freq != \"month\" {\n        return err(\"Choose how often it comes: gr\u{f6}\u{df}e\")\n    }\n    return f\n}\n\nfn through(f: map) -> map ! str {\n    let r = rule_from(f)?\n    return r\n}\n";
+const Q2051_MADE: &str = "made at lib.qwe:3: Choose how often it comes: gr\u{f6}\u{df}e";
+
+/// The lines under `FAIL tests/a.qwe :: <test>` in `said`.
+fn failure_of<'a>(said: &'a str, test: &str) -> &'a str {
+    let head = format!("FAIL tests/a.qwe :: {}\n", test);
+    let rest = said.split(&head).nth(1).unwrap_or_else(|| panic!("no failure of {} in:\n{}", test, said));
+    rest.split("\n").next().unwrap().trim()
+}
+
+#[test]
+fn q2051_a_test_ended_by_its_own_question_mark_names_that_line_first() {
+    // The report's program: the line named was the library's `err(...)`, which every test of
+    // the function shares.
+    let said = tests_said(
+        "q2051-report",
+        &[
+            ("main.qwe", "route GET / = \"x\"\n"),
+            ("tests/a.qwe", "fn rule_from(f: map) -> map ! str {\n    if f.freq != \"month\" {\n        return err(\"Choose how often it comes\")\n    }\n    return f\n}\ntest fn refuses_a_bad_rule() {\n    let r = rule_from({ freq: \"hourly\" })?\n    assert_eq(r.freq, \"hourly\")\n}\n"),
+        ],
+    );
+    assert_eq!(failure_of(&said, "refuses_a_bad_rule"), "tests/a.qwe:8: `rule_from(...)` gave an error, made at tests/a.qwe:3: Choose how often it comes", "{}", said);
+    assert!(said.contains("test result: FAILED. 0 passed; 1 failed"), "{}", said);
+    let tests = "import ../lib.qwe use rule_from, through\n\n\
+        test fn second_of_three() {\n    let a = rule_from({ freq: \"month\" })?\n    let b = rule_from({ freq: \"hourly\" })?\n    let c = rule_from({ freq: \"month\" })?\n    assert_eq(a.freq + b.freq + c.freq, \"x\")\n}\n\n\
+        test fn through_a_helper() {\n    let r = through({ freq: \"x\" })?\n    assert_eq(r.freq, \"x\")\n}\n\n\
+        test fn in_a_block() {\n    for f in [\"month\", \"day\"] {\n        if f != \"\" {\n            let r = rule_from({ freq: f })?\n            assert_eq(r.freq, \"month\")\n        }\n    }\n}\n\n\
+        test fn a_name() {\n    let r = rule_from({ freq: \"x\" })\n    let v = r?\n    assert_eq(v, 1)\n}\n\n\
+        test fn a_pipe() {\n    let v = ({ freq: \"x\" } | rule_from)?\n    assert_eq(v, 1)\n}\n\n\
+        test fn passes() {\n    let r = rule_from({ freq: \"month\" })?\n    assert_eq(r.freq, \"month\")\n}\n";
+    let said = tests_said("q2051-own", &[("main.qwe", "import lib.qwe use rule_from, through\n\nroute GET / = \"x\"\n"), ("lib.qwe", Q2051_LIB), ("tests/a.qwe", tests)]);
+    // Which of three it was; through a helper's own `?` (the test's line, not the helper's);
+    // inside a loop and an `if`; a name that holds the error; a pipe.
+    assert_eq!(failure_of(&said, "second_of_three"), format!("tests/a.qwe:5: `rule_from(...)` gave an error, {}", Q2051_MADE), "{}", said);
+    assert_eq!(failure_of(&said, "through_a_helper"), format!("tests/a.qwe:11: `through(...)` gave an error, {}", Q2051_MADE), "{}", said);
+    assert_eq!(failure_of(&said, "in_a_block"), format!("tests/a.qwe:18: `rule_from(...)` gave an error, {}", Q2051_MADE), "{}", said);
+    assert_eq!(failure_of(&said, "a_name"), format!("tests/a.qwe:26: `r` gave an error, {}", Q2051_MADE), "{}", said);
+    assert_eq!(failure_of(&said, "a_pipe"), format!("tests/a.qwe:31: `| rule_from` gave an error, {}", Q2051_MADE), "{}", said);
+    assert!(said.contains("ok   tests/a.qwe :: passes\n") && said.contains("test result: FAILED. 1 passed; 5 failed"), "{}", said);
+}
+
+#[test]
+fn q2051_what_no_question_mark_of_the_test_ended_is_said_as_before() {
+    let tests = "import ../lib.qwe use rule_from, through\n\n\
+        test fn returned_not_tried() {\n    let ok = through({ freq: \"month\" })?\n    assert_eq(ok.freq, \"month\")\n    return through({ freq: \"x\" })\n}\n\n\
+        test fn in_a_lambda() {\n    let rs = map([1], (x) => rule_from({ freq: \"x\" }))\n    let more = map([1], (x) => through({ freq: \"x\" }))\n    assert_eq(len(more), 1)\n    return rs[0]\n}\n\n\
+        test fn made_here() {\n    let v = err(\"made in the test\")?\n    assert_eq(v, 1)\n}\n\n\
+        test fn a_builtin() {\n    let d = date.parse(\"nope\")?\n    assert_eq(d, 1)\n}\n\n\
+        test fn an_assert() {\n    let r = rule_from({ freq: \"month\" })?\n    assert_eq(r.freq, \"year\")\n}\n";
+    let said = tests_said("q2051-before", &[("main.qwe", "import lib.qwe use rule_from, through\n\nroute GET / = \"x\"\n"), ("lib.qwe", Q2051_LIB), ("tests/a.qwe", tests)]);
+    // An error the test returns, after a helper's `?` gave up inside the call: the helper's
+    // `?` is not the test's, so no line of the test is claimed.
+    assert_eq!(failure_of(&said, "returned_not_tried"), "lib.qwe:3: Choose how often it comes: gr\u{f6}\u{df}e", "{}", said);
+    assert_eq!(failure_of(&said, "in_a_lambda"), "lib.qwe:3: Choose how often it comes: gr\u{f6}\u{df}e", "{}", said);
+    // Made on the line of the `?` itself, by the program or by a builtin: one place, said once.
+    assert_eq!(failure_of(&said, "made_here"), "tests/a.qwe:17: made in the test", "{}", said);
+    assert_eq!(failure_of(&said, "a_builtin"), "tests/a.qwe:22: not a date or a date-time: \"nope\"", "{}", said);
+    // A failed assert after a `?` that passed names the assert.
+    assert!(failure_of(&said, "an_assert").starts_with("tests/a.qwe:28: "), "{}", said);
+    assert!(!said.contains("gave an error"), "{}", said);
+}

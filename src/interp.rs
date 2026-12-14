@@ -191,6 +191,61 @@ fn place_before(at: Place, text: &str) -> String {
     }
 }
 
+thread_local! {
+    /// In a test, the last `?` that gave up: its expression's address and its line (0, 0 for
+    /// none), for `run_test_case`. Written in tests only, and kept out of `Interp`, whose
+    /// layout every request reads (FEEDBACK126.md, Q-2051; branch feedback123-130).
+    static TEST_TRY: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Notes the `?` after `x` as the last that gave up (`TEST_TRY`). Apart and cold: `eval` has a
+/// test of `in_test` and a call here on the way out with an error, and nothing else.
+#[cold]
+#[inline(never)]
+fn note_test_try(x: &Expr) {
+    TEST_TRY.with(|t| t.set((x as *const Expr as usize, crate::debug::expr_line(x))));
+}
+
+/// The `?` of `test`'s own body that `tried` names (the last `?` that gave up as the test ran,
+/// by its expression's address and line): where it is, and what it follows, for the failure's
+/// message. None when that `?` is another function's, or a lambda's in the test (it ended the
+/// lambda, not the test), or its line is not known (FEEDBACK126.md, Q-2051; branch
+/// feedback123-130).
+fn test_own_try(test: &FnDef, tried: (usize, u32)) -> Option<(crate::value::Place, String)> {
+    let (at, line) = tried;
+    if at == 0 || line == 0 {
+        return None;
+    }
+    let mut what = None;
+    let mut bound = crate::client::Bound::of(std::iter::empty::<String>());
+    crate::client::each_free(&test.body, false, &mut bound, &mut |m, _| {
+        let crate::client::Met::Expr(Expr::Try(x)) = m else { return };
+        if &**x as *const Expr as usize == at {
+            what = Some(match &**x {
+                Expr::Call(c, ..) => match &**c {
+                    Expr::Ident(n, _) => format!("`{}(...)`", n),
+                    Expr::Field(o, f, _) => match &**o {
+                        Expr::Ident(m, _) => format!("`{}.{}(...)`", m, f),
+                        _ => format!("`.{}(...)`", f),
+                    },
+                    _ => "the call before `?`".to_string(),
+                },
+                Expr::Pipe(_, c, _) => match &**c {
+                    Expr::Ident(n, _) => format!("`| {}`", n),
+                    Expr::Call(f, ..) => match &**f {
+                        Expr::Ident(n, _) => format!("`| {}(...)`", n),
+                        _ => "the pipe before `?`".to_string(),
+                    },
+                    _ => "the pipe before `?`".to_string(),
+                },
+                Expr::Ident(n, _) => format!("`{}`", n),
+                _ => "the value before `?`".to_string(),
+            });
+        }
+    });
+    what.map(|w| (crate::value::Place::new(test.file.as_ref(), line), w))
+}
+
 impl Interp {
     /// A request's page states, each from its initializer, in order (one may read another): a
     /// request to Quillo's own addresses (a `server fn`'s call, live data) is for no page and has
@@ -4023,7 +4078,9 @@ impl Interp {
         let outer_in_test = self.in_test;
         self.catching_drops += 1;
         self.in_test = true;
+        TEST_TRY.with(|t| t.set((0, 0)));
         let res = self.call(&Value::Func(c.clone()), Vec::new(), c.def.line);
+        let tried = TEST_TRY.with(|t| t.replace((0, 0)));
         self.in_test = outer_in_test;
         self.catching_drops = outer_catching;
         let dropped = std::mem::replace(&mut self.dropped, outer_dropped);
@@ -4034,7 +4091,18 @@ impl Interp {
         match res {
             Ok(Value::Err(e, _, at)) | Err(Ctrl::Return(Value::Err(e, _, at))) => {
                 let text = crate::value::told(|| e.display());
-                Err(at.before(&text))
+                // Ended by a `?` of the test's own: its line first, then where the error was
+                // made, which every test of that function shares. The message named that
+                // place alone, and the test by its name only (FEEDBACK126.md, Q-2051; branch
+                // feedback123-130).
+                let own = test_own_try(&c.def, tried).filter(|(here, _)| *here != at);
+                Err(match own {
+                    Some((here, what)) => match at.to_string().as_str() {
+                        "" => here.before(&format!("{} gave an error: {}", what, text)),
+                        made => here.before(&format!("{} gave an error, made at {}: {}", what, made, text)),
+                    },
+                    None => at.before(&text),
+                })
             }
             Ok(_) | Err(Ctrl::Return(_)) => Ok(()),
             Err(Ctrl::Error(e)) => Err(format!("{:#}", e)),
@@ -5822,6 +5890,11 @@ impl Interp {
             Expr::Try(x) => {
                 let v = self.eval(x, env)?;
                 if let Value::Err(..) = v {
+                    // In a test, which `?` gave up last: a test it ends names its own line
+                    // (`run_test_case`; FEEDBACK126.md, Q-2051; branch feedback123-130).
+                    if self.in_test {
+                        note_test_try(x);
+                    }
                     Err(Ctrl::Return(v))
                 } else {
                     Ok(v)

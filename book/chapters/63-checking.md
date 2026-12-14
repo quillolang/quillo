@@ -289,6 +289,10 @@ discovered `test fn` in its own fresh sandbox:
   disabled in test mode.
 - Assertions (`assert`, `assert_eq`, `assert_ne`) return a marked error value on failure rather
   than an exception, so any `test fn` that produces, returns, or drops an error fails cleanly.
+- A failure names its line. A test that a `?` of its own ended names that `?` first, then
+  where the error was made: ``tests/a.qwe:9: `rule_from(...)` gave an error, made at
+  lib.qwe:4: Choose how often it comes`` *(since 0.9.4: the library's line alone was named,
+  which every test of that function shares)*.
 - `test fn` declarations take no arguments, cannot be called directly from non-test code, and are
   excluded from `quillo run`, `quillo serve`, `quillo build`, client bundles, and MCP doors.
 - A test reads the program's own files, but writes none (`write_file` and the other writers)

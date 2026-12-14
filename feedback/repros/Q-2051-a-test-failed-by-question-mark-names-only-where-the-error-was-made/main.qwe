@@ -1,0 +1,8 @@
+// Q-2051 A test failed by `?` names where the error was made, not the test's own line
+// mode: cli
+// args: test .
+// open-when: /FAIL tests\/a\.qwe :: refuses_a_bad_rule\s+\S*tests\/a\.qwe:4: Choose how often/
+// fixed-when: /tests\/a\.qwe:9/
+// From FEEDBACK126.md (found on 0.9.1, 1110d0c): in mobile/examples/ahead's tests, `let r = rule_from(...)?`
+// fails the test with the error's message and the line of the `err(...)` in the library, which
+// many tests share; the test's own line (the `?`) is not in the output.
