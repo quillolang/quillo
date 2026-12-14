@@ -1228,3 +1228,384 @@ mod q2092_a_pipe_into_a_number {
         same(&format!("{}\nfn inc(x) = x + 1", F), "let m = { f: inc }\n    return [f(1, inc), f([3, 1, 2], len), 5 | m.f, 7 / 2 | floor, f(7, str), [2, 1] | sort() | first]", "[2, 3, 6, 3, \"7\", 1]");
     }
 }
+
+// ---- FEEDBACK130, Q-2130: a socket systemd hands over is the listener ---------------------------
+
+#[cfg(unix)]
+mod q2130_a_socket_handed_over {
+    use super::support::{self, free_port, send, send_raw};
+    use std::io::{Read, Write};
+    use std::net::{Ipv6Addr, TcpListener, TcpStream};
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const PROGRAM: &str = "route GET / = \"served\"\n";
+
+    /// A program's folder and where its start writes what it says.
+    struct Site(PathBuf);
+
+    impl Site {
+        fn new(name: &str) -> Site {
+            let d = support::temp_dir(&format!("f123-130-q2130-{}", name));
+            std::fs::write(d.join("main.qwe"), PROGRAM).unwrap();
+            Site(d)
+        }
+
+        fn said(&self) -> String {
+            std::fs::read_to_string(self.0.join("said.log")).unwrap_or_default()
+        }
+
+        /// `quillo run main.qwe` with `args`, started as systemd starts a service that has a
+        /// socket unit: `fds` are its descriptors 3, 4, ... (None: that number is not open),
+        /// `LISTEN_FDS` is `count` and `LISTEN_PID` is `pid`, or the process's own. `sh` gives
+        /// the variable its own number and becomes quillo with `exec`, as systemd's child does.
+        fn start(&self, fds: &[Option<RawFd>], count: &str, pid: Option<&str>, args: &[&str]) -> Child {
+            self.start_as("run", Stdio::null(), fds, count, pid, args)
+        }
+
+        /// `start`, for the command `cmd` (`run`, `fcgi`) with `stdin` as its descriptor 0.
+        fn start_as(&self, cmd: &str, stdin: Stdio, fds: &[Option<RawFd>], count: &str, pid: Option<&str>, args: &[&str]) -> Child {
+            let log = std::fs::OpenOptions::new().create(true).append(true).open(self.0.join("said.log")).unwrap();
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(format!("LISTEN_FDS={} LISTEN_PID={} exec \"$0\" \"$@\"", count, pid.unwrap_or("$$")));
+            c.arg(env!("CARGO_BIN_EXE_quillo")).args([cmd, "main.qwe"]).args(args);
+            c.current_dir(&self.0).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").env_remove("PORT");
+            c.stdin(stdin).stdout(Stdio::null()).stderr(log);
+            let fds: Vec<Option<RawFd>> = fds.to_vec();
+            // SAFETY: between fork and exec only `fcntl`, `dup2` and `close` run, each
+            // async-signal-safe. A copy above 200 first: a descriptor of the tests' own may be
+            // 3 or 4 already.
+            unsafe {
+                c.pre_exec(move || {
+                    let high: Vec<Option<RawFd>> = fds.iter().map(|f| f.map(|f| libc::fcntl(f, libc::F_DUPFD, 200))).collect();
+                    for (i, f) in high.iter().enumerate() {
+                        match f {
+                            Some(f) => {
+                                libc::dup2(*f, 3 + i as i32);
+                                libc::close(*f);
+                            }
+                            None => {
+                                libc::close(3 + i as i32);
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            let child = c.spawn().unwrap();
+            support::stop_with_tests(&child);
+            child
+        }
+
+        /// A start that is refused: its exit code and what it said.
+        fn refused(&self, fds: &[Option<RawFd>], count: &str, pid: Option<&str>, args: &[&str]) -> (Option<i32>, String) {
+            self.refused_as("run", Stdio::null(), fds, count, pid, args)
+        }
+
+        fn refused_as(&self, cmd: &str, stdin: Stdio, fds: &[Option<RawFd>], count: &str, pid: Option<&str>, args: &[&str]) -> (Option<i32>, String) {
+            let mut child = self.start_as(cmd, stdin, fds, count, pid, args);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("the start was not refused: {}", self.said());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (child.wait().unwrap().code(), self.said())
+        }
+    }
+
+    /// A stop as systemd makes one, waited for.
+    fn stopped(mut child: Child) {
+        // SAFETY: a signal to a process this test started and has not waited for.
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the server did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    struct Running(Option<Child>);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    /// The socket a socket unit holds: bound and listening before the service starts.
+    fn held(addr: &str) -> (TcpListener, u16) {
+        let l = TcpListener::bind(addr).unwrap();
+        let port = l.local_addr().unwrap().port();
+        (l, port)
+    }
+
+    /// `GET /` at [::1], read to its end.
+    fn get6(port: u16) -> String {
+        let mut s = TcpStream::connect((Ipv6Addr::LOCALHOST, port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    /// A TCP socket bound to a free port of 127.0.0.1 and not listening: its descriptor.
+    fn socket2_bound() -> RawFd {
+        // SAFETY: plain socket calls on a descriptor made here; `addr` is a valid sockaddr_in
+        // for the length given.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0);
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            assert_eq!(libc::bind(fd, (&addr as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t), 0);
+            fd
+        }
+    }
+
+    fn v6() -> bool {
+        let there = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok();
+        if !there {
+            eprintln!("this machine has no [::1]: the test's IPv6 half is not run");
+        }
+        there
+    }
+
+    #[test]
+    fn the_socket_handed_over_is_the_listener() {
+        let site = Site::new("served");
+        let (sock, port) = held("127.0.0.1:0");
+        let run = Running(Some(site.start(&[Some(sock.as_raw_fd())], "1", None, &["--port", &port.to_string()])));
+        // Asked at once: the connection waits in the socket's queue for the start.
+        let a = send(port, "GET", "/", &[], "");
+        assert_eq!((a.status, a.body.as_str()), (200, "served"));
+        assert!(site.said().contains(&format!("quillo: listening on the socket systemd handed over, 127.0.0.1:{}\n", port)), "{}", site.said());
+        // [::1] at the port is Quillo's own, as with a port it bound itself.
+        if v6() {
+            assert!(get6(port).ends_with("served"), "[::1]");
+        }
+        drop(run);
+    }
+
+    #[test]
+    fn a_connection_made_between_a_stop_and_the_next_start_is_answered() {
+        let site = Site::new("restart");
+        let (sock, port) = held("127.0.0.1:0");
+        let args = ["--port".to_string(), port.to_string()];
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let first = site.start(&[Some(sock.as_raw_fd())], "1", None, &args);
+        assert_eq!(send(port, "GET", "/", &[], "").body, "served");
+        stopped(first);
+        // Nothing runs now. Without the socket held this connection is refused; with it, it is
+        // made, and waits.
+        let mut waiting = TcpStream::connect(("127.0.0.1", port)).expect("the held socket takes the connection while nothing runs");
+        waiting.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        waiting.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut second = Running(Some(site.start(&[Some(sock.as_raw_fd())], "1", None, &args)));
+        let mut answer = String::new();
+        waiting.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200") && answer.ends_with("served"), "{}", answer);
+        // And a stop lets go of this process's hold alone: the socket still takes connections.
+        stopped(second.0.take().unwrap());
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok(), "the socket is systemd's after a stop");
+    }
+
+    #[test]
+    fn ipv6s_socket_is_taken_beside_ipv4s_in_either_order() {
+        if !v6() {
+            return;
+        }
+        for v6_first in [false, true] {
+            let site = Site::new(if v6_first { "twin-first" } else { "twin" });
+            let (four, port) = held("127.0.0.1:0");
+            let Ok(six) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)) else {
+                eprintln!("[::1]:{} is taken: this turn is not run", port);
+                continue;
+            };
+            let fds = if v6_first { [Some(six.as_raw_fd()), Some(four.as_raw_fd())] } else { [Some(four.as_raw_fd()), Some(six.as_raw_fd())] };
+            let run = Running(Some(site.start(&fds, "2", None, &["--port", &port.to_string()])));
+            assert!(get6(port).ends_with("served"), "[::1]");
+            assert_eq!(send(port, "GET", "/", &[], "").body, "served");
+            assert!(site.said().contains(&format!("quillo: listening on the socket systemd handed over, 127.0.0.1:{} (and [::1]:{})\n", port, port)), "{}", site.said());
+            drop(run);
+        }
+    }
+
+    #[test]
+    fn every_instance_and_a_host_by_name_take_it() {
+        let site = Site::new("instances");
+        let (sock, port) = held("127.0.0.1:0");
+        let run = Running(Some(site.start(&[Some(sock.as_raw_fd())], "1", None, &["--port", &port.to_string(), "--instances", "2", "--host", "localhost"])));
+        for _ in 0..6 {
+            assert_eq!(send(port, "GET", "/", &[], "").body, "served");
+        }
+        // Said once, however many listeners the start makes of it.
+        assert_eq!(site.said().matches("the socket systemd handed over").count(), 1, "{}", site.said());
+        drop(run);
+    }
+
+    #[test]
+    fn a_socket_that_is_not_the_starts_address_refuses_the_start() {
+        let unit = |addr: &str| format!("give its address with --host and --port, or write `ListenStream={}` in the socket unit", addr);
+        // Another port.
+        let site = Site::new("port");
+        let (sock, port) = held("127.0.0.1:0");
+        let other = free_port();
+        let (code, said) = site.refused(&[Some(sock.as_raw_fd())], "1", None, &["--port", &other.to_string()]);
+        assert_eq!(code, Some(1), "{}", said);
+        assert_eq!(said, format!("quillo: systemd hands over the socket 127.0.0.1:{}, and this start listens on 127.0.0.1:{}: {}\n", port, other, unit(&format!("127.0.0.1:{}", other))));
+        // The port left to the system.
+        let site = Site::new("port-0");
+        let (code, said) = site.refused(&[Some(sock.as_raw_fd())], "1", None, &["--port", "0"]);
+        assert_eq!((code, said.as_str()), (Some(1), format!("quillo: systemd hands over the socket 127.0.0.1:{}, and this start listens on 127.0.0.1:0: {}\n", port, unit("127.0.0.1:0")).as_str()));
+        // Every interface, under a start for this machine alone: not served as if it were
+        // loopback.
+        let site = Site::new("host");
+        let (wide, wide_port) = held("0.0.0.0:0");
+        let (code, said) = site.refused(&[Some(wide.as_raw_fd())], "1", None, &["--port", &wide_port.to_string()]);
+        assert_eq!((code, said.as_str()), (Some(1), format!("quillo: systemd hands over the socket 0.0.0.0:{p}, and this start listens on 127.0.0.1:{p}: {}\n", unit(&format!("127.0.0.1:{}", wide_port)), p = wide_port).as_str()));
+        assert_eq!(send_raw(wide_port, "GET", "/", &[], "").status, 0, "nothing answers at it");
+        // And the other way round: loopback's socket under `--host 0.0.0.0`.
+        let site = Site::new("host-wide");
+        let (code, said) = site.refused(&[Some(sock.as_raw_fd())], "1", None, &["--port", &port.to_string(), "--host", "0.0.0.0", "--plain-http"]);
+        assert_eq!(code, Some(1), "{}", said);
+        assert!(said.ends_with(&format!("quillo: systemd hands over the socket 127.0.0.1:{p}, and this start listens on 0.0.0.0:{p}: {}\n", unit(&format!("0.0.0.0:{}", port)), p = port)), "{}", said);
+        // One more socket than the address has.
+        let site = Site::new("extra");
+        let (more, more_port) = held("127.0.0.1:0");
+        let (code, said) = site.refused(&[Some(sock.as_raw_fd()), Some(more.as_raw_fd())], "2", None, &["--port", &port.to_string()]);
+        assert_eq!((code, said.as_str()), (Some(1), format!("quillo: systemd hands over the socket 127.0.0.1:{} too, and this start listens on 127.0.0.1:{} (and on [::1] at its port, beside 127.0.0.1): take it out of the socket unit\n", more_port, port).as_str()));
+        // Three.
+        let site = Site::new("three");
+        let (code, said) = site.refused(&[Some(sock.as_raw_fd()), Some(more.as_raw_fd()), Some(wide.as_raw_fd())], "3", None, &["--port", &port.to_string()]);
+        assert_eq!((code, said.as_str()), (Some(1), "quillo: systemd hands over 3 sockets, and a start listens on one address (and on [::1] at its port, beside 127.0.0.1): leave one `ListenStream=` in the socket unit\n"));
+        // A host that is no address is said as it is without a socket.
+        let site = Site::new("no-host");
+        let (code, said) = site.refused(&[Some(sock.as_raw_fd())], "1", None, &["--port", &port.to_string(), "--host", "999.1.1.1"]);
+        assert_eq!(code, Some(1), "{}", said);
+        assert!(said.contains("quillo: --host 999.1.1.1 is not an address or a host name this machine knows\n"), "{}", said);
+    }
+
+    #[test]
+    fn what_is_no_listening_tcp_socket_refuses_the_start() {
+        const UNIT: &str = ": a socket unit with `ListenStream=HOST:PORT` and `Accept=no` hands over a TCP socket that listens\n";
+        let port = free_port().to_string();
+        let args = ["--port", port.as_str()];
+        let case = |name: &str, fds: &[Option<RawFd>], count: &str, what: &str| {
+            let site = Site::new(name);
+            let (code, said) = site.refused(fds, count, None, &args);
+            assert_eq!((code, said.as_str()), (Some(1), format!("quillo: systemd hands over descriptor {}{}", what, UNIT).as_str()), "{}", name);
+        };
+        // A number that is no open descriptor; the second of two.
+        case("closed", &[None], "1", "3, which is not open");
+        let (sock, _) = held("127.0.0.1:0");
+        case("second-closed", &[Some(sock.as_raw_fd()), None], "2", "4, which is not open");
+        // A file, a datagram socket, a Unix socket that listens.
+        let file = std::fs::File::open("/dev/null").unwrap();
+        case("file", &[Some(file.as_raw_fd())], "1", "3, which is not a TCP socket");
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        case("udp", &[Some(udp.as_raw_fd())], "1", "3, which is not a TCP socket");
+        let d = support::temp_dir("f123-130-q2130-unix");
+        let unix = std::os::unix::net::UnixListener::bind(d.join("s")).unwrap();
+        case("unix", &[Some(unix.as_raw_fd())], "1", "3, which is not a TCP socket");
+        // A connection, as `Accept=yes` hands one over for each visitor.
+        let stream = TcpStream::connect(sock.local_addr().unwrap()).unwrap();
+        case("connection", &[Some(stream.as_raw_fd())], "1", "3, which is a socket that does not listen (`Accept=yes` hands over each connection)");
+        // Bound and never listened on: Linux says so; macOS cannot be asked, and there the
+        // socket is taken for one that listens (its address is the start's, so the start goes
+        // on and is stopped here).
+        if cfg!(target_os = "linux") {
+            let bound = socket2_bound();
+            case("bound", &[Some(bound)], "1", "3, which is a socket that does not listen (`Accept=yes` hands over each connection)");
+            // SAFETY: closes the descriptor `socket2_bound` made, which nothing else holds.
+            unsafe { libc::close(bound) };
+        }
+    }
+
+    #[test]
+    fn what_is_handed_to_another_process_is_not_taken() {
+        // `LISTEN_PID` names another process, or the variables say nothing usable: the start
+        // binds its own port, which the socket held here has.
+        let (sock, port) = held("127.0.0.1:0");
+        let args = ["--port".to_string(), port.to_string()];
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let taken = format!("quillo: cannot listen on 127.0.0.1:{}: another program has that port: give another with --port, or --port 0 for any free one\n", port);
+        for (name, count, pid) in [("pid-1", "1", Some("1")), ("pid-text", "1", Some("mine")), ("pid-empty", "1", Some("")), ("count-0", "0", None), ("count-text", "one", None), ("count-minus", "-1", None), ("count-empty", "", None), ("count-past-u32", "4294967296", None)] {
+            let site = Site::new(name);
+            let (code, said) = site.refused(&[Some(sock.as_raw_fd())], count, pid, &args);
+            assert_eq!((code, said.as_str()), (Some(1), taken.as_str()), "{}", name);
+        }
+        // And with nothing handed over a start is as it was: its own port, no word of systemd.
+        let site = Site::new("plain");
+        let free = free_port();
+        let run = Running(Some(site.start(&[], "0", None, &["--port", &free.to_string()])));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while send_raw(free, "GET", "/", &[], "").status != 200 {
+            assert!(Instant::now() < deadline, "{}", site.said());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!site.said().contains("systemd"), "{}", site.said());
+        drop(run);
+    }
+
+    #[test]
+    fn a_start_that_listens_elsewhere_refuses_the_socket() {
+        const LEAVE: &str = ": start it with --host and --port, or without the socket unit\n";
+        let (sock, port) = held("127.0.0.1:0");
+        let fds = [Some(sock.as_raw_fd())];
+        // A Unix socket, for HTTP and for FastCGI.
+        let site = Site::new("unix-http");
+        let (code, said) = site.refused(&fds, "1", None, &["--listen", "unix:s.sock", "--trust-proxy", "127.0.0.1"]);
+        assert_eq!((code, said.as_str()), (Some(1), format!("quillo: systemd hands over the socket 127.0.0.1:{}, and this start listens on the Unix socket s.sock{}", port, LEAVE).as_str()));
+        let site = Site::new("unix-fcgi");
+        let (code, said) = site.refused_as("fcgi", Stdio::null(), &fds, "1", None, &["--listen", "unix:s.sock", "--trust-proxy", "127.0.0.1"]);
+        assert_eq!((code, said.as_str()), (Some(1), format!("quillo: systemd hands over the socket 127.0.0.1:{}, and this start listens on a Unix socket{}", port, LEAVE).as_str()));
+        // FastCGI's own way: the process manager's socket as descriptor 0.
+        let site = Site::new("fd0-fcgi");
+        let zero = std::os::unix::net::UnixListener::bind(site.0.join("z.sock")).unwrap();
+        let (code, said) = site.refused_as("fcgi", Stdio::from(std::os::fd::OwnedFd::from(zero)), &fds, "1", None, &[]);
+        assert_eq!((code, said.as_str()), (Some(1), format!("quillo: systemd hands over the socket 127.0.0.1:{}, and this start listens on descriptor 0, as FastCGI's process manager gives it{}", port, LEAVE).as_str()));
+        // What is wrong with what was handed over is said there too.
+        let site = Site::new("unix-wrong");
+        let (code, said) = site.refused(&[None], "1", None, &["--listen", "unix:s.sock", "--trust-proxy", "127.0.0.1"]);
+        assert_eq!(code, Some(1), "{}", said);
+        assert!(said.starts_with("quillo: systemd hands over descriptor 3, which is not open: "), "{}", said);
+    }
+
+    #[test]
+    fn fastcgi_over_tcp_takes_the_socket_and_no_second_one() {
+        let site = Site::new("fcgi-tcp");
+        let (sock, port) = held("127.0.0.1:0");
+        let mut run = Running(Some(site.start_as("fcgi", Stdio::null(), &[Some(sock.as_raw_fd())], "1", None, &["--port", &port.to_string()])));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !site.said().contains("FastCGI at") {
+            assert!(Instant::now() < deadline && run.0.as_mut().unwrap().try_wait().unwrap().is_none(), "{}", site.said());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(site.said().contains(&format!("quillo: listening on the socket systemd handed over, 127.0.0.1:{}\n", port)), "{}", site.said());
+        drop(run);
+        // [::1]'s beside it: FastCGI has no such side, and nothing would answer there.
+        if !v6() {
+            return;
+        }
+        let Ok(six) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)) else {
+            eprintln!("[::1]:{} is taken: the second socket's turn is not run", port);
+            return;
+        };
+        let site = Site::new("fcgi-tcp-twin");
+        let (code, said) = site.refused_as("fcgi", Stdio::null(), &[Some(sock.as_raw_fd()), Some(six.as_raw_fd())], "2", None, &["--port", &port.to_string()]);
+        assert_eq!(code, Some(1), "{}", said);
+        assert!(said.ends_with(&format!("quillo: systemd hands over the socket [::1]:{} too, and FastCGI listens on one address: take it out of the socket unit\n", port)), "{}", said);
+    }
+}

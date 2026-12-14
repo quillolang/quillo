@@ -7416,6 +7416,20 @@ pub fn serve_with(app: App, addr: &str, workers: usize, listening: impl FnOnce(s
 /// server's two listeners both there a moment later). Kept from here, a connection made early
 /// waits for the server (FEEDBACK112.md, Q-1771; branch feedback112-ready).
 pub fn bind_tcp(addr: &str) -> std::io::Result<std::net::TcpListener> {
+    // A socket systemd holds for this address is the listener (FEEDBACK130.md, Q-2130; branch
+    // feedback123-130).
+    #[cfg(unix)]
+    if let Some(handed) = handed_for(addr) {
+        let (listener, twin) = handed?;
+        let at = listener.local_addr()?;
+        // [::1]'s was not handed over with 127.0.0.1's: bound here, as for a port of Quillo's own.
+        let twin = twin.or_else(|| (at.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).then(|| std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, at.port())).ok()).flatten());
+        let mut held = HELD_TWINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let (Some(twin), false) = (twin, held.iter().any(|l| l.local_addr().is_ok_and(|a| a.port() == at.port()))) {
+            held.push(twin);
+        }
+        return Ok(listener);
+    }
     let v6 = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok();
     let found = std::cell::RefCell::new(None);
     let listener = bind_free_on_both(addr, |port| {
@@ -7439,6 +7453,172 @@ pub fn bind_tcp(addr: &str) -> std::io::Result<std::net::TcpListener> {
         HELD_TWINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(twin);
     }
     Ok(listener)
+}
+
+// ---- A socket handed over by systemd (FEEDBACK130.md, Q-2130; branch feedback123-130) --------
+//
+// Between a stop and the next start nothing listened, so a proxy in front answered 503 for the
+// length of the start (2.9 s for quillolang.org's program, 8.7 s with four instances). A socket
+// unit beside the service's (`ListenStream=127.0.0.1:4300`) holds the port across the restart:
+// systemd passes it as descriptor 3 (`LISTEN_PID`, `LISTEN_FDS`), connections made meanwhile
+// wait in its queue, and the new start answers them. `httpd::stop` already closes only this
+// process's hold on its listener.
+//
+// Held to what the start asks for: the socket's address is `--host` and `--port`'s, or the
+// start is refused. A socket unit on every interface under a program started for 127.0.0.1
+// would otherwise be open where each check of the start (`secure_start`) read loopback.
+
+/// What systemd handed this process: its listening TCP sockets, or what is wrong with what it
+/// handed. None: nothing was handed over.
+#[cfg(unix)]
+static HANDED: Mutex<Option<Result<Vec<std::net::TcpListener>, String>>> = Mutex::new(None);
+
+/// Whether the socket taken has been said at this start.
+#[cfg(unix)]
+static HANDED_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a start that cannot use the socket handed over says, in full (`listen_failed`).
+#[derive(Debug)]
+struct HandedOver(String);
+
+impl std::fmt::Display for HandedOver {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HandedOver {}
+
+/// How many descriptors, from 3, the environment says are handed to the process `me`:
+/// `LISTEN_FDS`, where `LISTEN_PID` names this process. A child that inherited the two variables
+/// is another process, and takes nothing.
+fn handed_count(pid: Option<&str>, fds: Option<&str>, me: u32) -> Option<u32> {
+    if pid?.trim().parse::<u32>().ok()? != me {
+        return None;
+    }
+    fds?.trim().parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+/// Reads what systemd handed over, once, as the process starts: before anything else is opened,
+/// so that descriptor 3 is systemd's and no file of Quillo's own. Each socket is kept from the
+/// programs this one starts (close-on-exec).
+#[cfg(unix)]
+pub fn note_handed_over() {
+    let Some(count) = handed_count(std::env::var("LISTEN_PID").ok().as_deref(), std::env::var("LISTEN_FDS").ok().as_deref(), std::process::id()) else { return };
+    let handed = if count > 2 {
+        Err(format!("systemd hands over {} sockets, and a start listens on one address (and on [::1] at its port, beside 127.0.0.1): leave one `ListenStream=` in the socket unit", count))
+    } else {
+        (3..3 + count as i32).map(handed_listener).collect()
+    };
+    *HANDED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handed);
+}
+
+#[cfg(not(unix))]
+pub fn note_handed_over() {}
+
+/// Descriptor `fd` as the listening TCP socket it is, or what it is in its place.
+#[cfg(unix)]
+fn handed_listener(fd: i32) -> Result<std::net::TcpListener, String> {
+    use std::os::fd::FromRawFd;
+    let not = |what: &str| format!("systemd hands over descriptor {}, which is {}: a socket unit with `ListenStream=HOST:PORT` and `Accept=no` hands over a TCP socket that listens", fd, what);
+    let option = |name: libc::c_int| -> Option<libc::c_int> {
+        let mut v: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `v` and `len` are live for the call, which writes at most `len` bytes of an int.
+        (unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, name, (&mut v as *mut libc::c_int).cast(), &mut len) } == 0).then_some(v)
+    };
+    // SAFETY: reads the descriptor's flags; a number that is no open descriptor gives -1.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(not("not open"));
+    }
+    if option(libc::SO_TYPE) != Some(libc::SOCK_STREAM) {
+        return Err(not("not a TCP socket"));
+    }
+    // A connection has a peer. Linux also says whether a socket listens; macOS does not
+    // (`SO_ACCEPTCONN` is not read there), and a socket bound and never listened on is found
+    // out at its first `accept`.
+    // SAFETY: zeroed bytes are a valid `sockaddr_storage`, live with `len` for the call, which
+    // writes at most `len` bytes.
+    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let connected = unsafe { libc::getpeername(fd, (&mut peer as *mut libc::sockaddr_storage).cast(), &mut len) } == 0;
+    if connected || option(libc::SO_ACCEPTCONN) == Some(0) {
+        return Err(not("a socket that does not listen (`Accept=yes` hands over each connection)"));
+    }
+    // SAFETY: sets close-on-exec on an open descriptor.
+    unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    // SAFETY: an open stream socket that systemd made for this process and nothing here holds:
+    // read as the process starts (`note_handed_over`), it is owned from here on.
+    let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    // A Unix socket is a stream that listens too, and has no address of this kind.
+    if listener.local_addr().is_err() {
+        return Err(not("not a TCP socket"));
+    }
+    // As one bound here: systemd's `NonBlocking=` is not this server's to follow.
+    listener.set_nonblocking(false).map_err(|e| not(&format!("not usable ({})", crate::builtins::io_words(&e))))?;
+    Ok(listener)
+}
+
+/// The listener for `addr` of those handed over, and [::1]'s at its port where it was handed
+/// over beside 127.0.0.1's; None where nothing was handed over. Each is one more hold on
+/// systemd's socket, so a second listener at the address (`--port 0` binds early) is given too.
+/// What was handed over and is not `addr`'s refuses the start: nothing would answer at it.
+#[cfg(unix)]
+fn handed_for(addr: &str) -> Option<std::io::Result<(std::net::TcpListener, Option<std::net::TcpListener>)>> {
+    use std::net::ToSocketAddrs;
+    let held = HANDED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let refused = |said: String| std::io::Error::other(HandedOver(said));
+    let listeners = match held.as_ref()? {
+        Ok(l) => l,
+        Err(said) => return Some(Err(refused(said.clone()))),
+    };
+    let asked: Vec<std::net::SocketAddr> = match addr.to_socket_addrs() {
+        Ok(a) => a.collect(),
+        // `--host` is no address: said as it is with no socket handed over.
+        Err(e) => return Some(Err(e)),
+    };
+    let at = |l: &std::net::TcpListener| l.local_addr().ok();
+    let shown = |l: &std::net::TcpListener| at(l).map_or_else(|| "a socket".to_string(), |a| a.to_string());
+    let Some(main) = asked.iter().find_map(|a| listeners.iter().position(|l| at(l) == Some(*a))) else {
+        let theirs = listeners.iter().map(shown).collect::<Vec<_>>().join(" and ");
+        return Some(Err(refused(format!("systemd hands over the socket {}, and this start listens on {}: give its address with --host and --port, or write `ListenStream={}` in the socket unit", theirs, addr, addr))));
+    };
+    let here = at(&listeners[main])?;
+    let twin_at = (here.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)).then(|| std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, here.port())));
+    let twin = listeners.iter().position(|l| twin_at.is_some() && at(l) == twin_at);
+    if let Some(other) = (0..listeners.len()).find(|i| *i != main && Some(*i) != twin) {
+        return Some(Err(refused(format!("systemd hands over the socket {} too, and this start listens on {} (and on [::1] at its port, beside 127.0.0.1): take it out of the socket unit", shown(&listeners[other]), here))));
+    }
+    if !HANDED_SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        eprintln!("quillo: listening on the socket systemd handed over, {}{}", here, twin.map_or_else(String::new, |t| format!(" (and {})", shown(&listeners[t]))));
+    }
+    Some(listeners[main].try_clone().and_then(|l| Ok((l, twin.map(|t| listeners[t].try_clone()).transpose()?))))
+}
+
+/// A start that listens on no TCP address of its own choosing (`elsewhere`: a Unix socket,
+/// FastCGI's descriptor 0), or on one alone (FastCGI over TCP, which has no [::1] side), has
+/// no use for a socket handed over, or for the second of two: refused, as nothing would answer
+/// at it.
+#[cfg(unix)]
+fn handed_over_fits(elsewhere: Option<&str>) -> Result<(), String> {
+    let held = HANDED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let listeners = match held.as_ref() {
+        None => return Ok(()),
+        Some(Err(said)) => return Err(said.clone()),
+        Some(Ok(l)) => l,
+    };
+    let shown = |l: &std::net::TcpListener| l.local_addr().map_or_else(|_| "a socket".to_string(), |a| a.to_string());
+    match (elsewhere, listeners.iter().find(|l| l.local_addr().is_ok_and(|a| a.is_ipv6()))) {
+        (Some(place), _) => Err(format!("systemd hands over the socket {}, and this start listens on {}: start it with --host and --port, or without the socket unit", listeners.iter().map(shown).collect::<Vec<_>>().join(" and "), place)),
+        (None, Some(six)) if listeners.len() > 1 => Err(format!("systemd hands over the socket {} too, and FastCGI listens on one address: take it out of the socket unit", shown(six))),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn handed_over_fits(_: Option<&str>) -> Result<(), String> {
+    Ok(())
 }
 
 /// [::1]'s listeners at the ports `bind_tcp` chose, each until `held_twin` takes it. One that is
@@ -7513,6 +7693,22 @@ mod feedback112_tests {
 
     // FEEDBACK112.md, Q-1771 (branch flaky-tests): the [::1] listener at the port `--port 0`
     // chose is kept from that moment, so nothing else can take the port before the server does.
+    /// FEEDBACK130.md, Q-2130 (branch feedback123-130): what the environment says is handed over.
+    #[test]
+    fn the_sockets_handed_over_are_counted_for_this_process_alone() {
+        use super::handed_count as n;
+        assert_eq!(n(Some("12"), Some("1"), 12), Some(1));
+        assert_eq!(n(Some(" 12\n"), Some(" 2 "), 12), Some(2));
+        assert_eq!(n(Some("4294967295"), Some("4294967295"), u32::MAX), Some(u32::MAX));
+        // Another process's, as a child that inherited the variables reads them.
+        assert_eq!(n(Some("12"), Some("1"), 13), None);
+        assert_eq!(n(Some("1"), Some("1"), 12), None);
+        // Nothing, or nothing usable.
+        for (pid, fds) in [(None, Some("1")), (Some("12"), None), (None, None), (Some(""), Some("1")), (Some("12"), Some("")), (Some("12"), Some("0")), (Some("12"), Some("-1")), (Some("12"), Some("one")), (Some("12"), Some("4294967296")), (Some("-12"), Some("1")), (Some("12.0"), Some("1")), (Some("\u{661}\u{662}"), Some("1"))] {
+            assert_eq!(n(pid, fds, 12), None, "{:?} {:?}", pid, fds);
+        }
+    }
+
     #[test]
     fn the_port_chosen_keeps_its_ipv6_side_until_the_server_takes_it() {
         use std::net::{Ipv6Addr, TcpListener, TcpStream};
@@ -7595,6 +7791,10 @@ mod feedback112_tests {
 #[cold]
 pub fn listen_failed(addr: &str, e: &std::io::Error) -> String {
     use std::io::ErrorKind as K;
+    // A socket systemd handed over that this start cannot use says what to change, in full.
+    if let Some(handed) = e.get_ref().and_then(|inner| inner.downcast_ref::<HandedOver>()) {
+        return handed.0.clone();
+    }
     let (host, port) = match addr.rsplit_once(':') {
         Some((h, p)) => (h.trim_start_matches('[').trim_end_matches(']'), p.parse::<u16>().ok()),
         None => (addr, None),
@@ -7658,6 +7858,7 @@ fn serve_listener(
 #[cfg(unix)]
 pub fn serve_unix(app: App, path: &Path, mode: u32, workers: usize) -> Result<(), String> {
     take_descriptors();
+    handed_over_fits(Some(&format!("the Unix socket {}", path.display())))?;
     let listener = unix_listener(path, mode)?;
     let mine = file_id(path);
     crate::jobs::listening_at(path);
@@ -7809,6 +8010,13 @@ pub fn fcgi_unix(path: &Path, mode: u32) -> Result<crate::fcgi::Source, String> 
 #[cfg(unix)]
 pub fn serve_fcgi(app: App, source: crate::fcgi::Source, made: Option<&Path>, workers: usize) -> Result<(), String> {
     take_descriptors();
+    // A socket systemd handed over is FastCGI's where `--port` took it, and no other's
+    // (FEEDBACK130.md, Q-2130; branch feedback123-130).
+    handed_over_fits(match &source {
+        crate::fcgi::Source::Tcp(_) => None,
+        #[cfg(unix)]
+        crate::fcgi::Source::Unix(_) => Some(if made.is_some() { "a Unix socket" } else { "descriptor 0, as FastCGI's process manager gives it" }),
+    })?;
     // FastCGI over TCP has no [::1] side: what `bind_tcp` kept there for `--port 0` would take
     // connections and answer none (FEEDBACK112.md, Q-1771; branch flaky-tests).
     let_go_twins();

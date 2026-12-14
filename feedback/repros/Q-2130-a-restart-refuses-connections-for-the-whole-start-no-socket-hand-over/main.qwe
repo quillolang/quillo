@@ -1,0 +1,8 @@
+// Q-2130 Quillo cannot take a listening socket handed over by systemd (LISTEN_FDS, descriptor 3): it binds its own port as it starts, so between a stop and the next start (2.9 s for quillolang.org's program, 8.7 s with --instances 4) every connection is refused, and a proxy in front answers 503. Expected: a socket handed over is served, so connections wait in its queue during a restart instead of failing
+// mode: script
+// script: steps.sh
+// open-when: held socket: not taken
+// fixed-when: held socket: served
+// From FEEDBACK130.md §Q-2130 (found on 0.9.3, 6bf0e95). A scratch build that took descriptor 3 (9 lines in bind_tcp) gave 0 errors through Limer across a restart; requests waited the start out.
+
+route GET / = "served"

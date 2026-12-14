@@ -213,6 +213,43 @@ pool with [`--register`](#options-of-quillo-run) (see [Several servers](#several
 goes into a pipe that has closed (a `tee` or a log shipper that ended): Quillo's own
 messages are then dropped, and never keep it from stopping.
 
+**A restart that refuses no connection** *(since 0.9.4, FEEDBACK130)*. Between a stop and the
+next start nothing listens on the port, so a proxy in front answers 503 for as long as the
+program takes to start. Under systemd a socket unit beside the service's holds the port
+across the restart: connections made meanwhile wait in the socket's queue, and the new start
+answers them (FEEDBACK130's measurement behind limer with its defaults: 176 answers of 503
+and 502 for one restart without it, none with it, the slowest request as long as the start). `/etc/systemd/system/app.socket`:
+
+```
+[Socket]
+ListenStream=127.0.0.1:8080
+ListenStream=[::1]:8080
+
+[Install]
+WantedBy=sockets.target
+```
+
+with `Requires=app.socket` and `After=app.socket` in the service's `[Unit]`, and the same
+address in its `ExecStart` (`quillo run main.qwe --port 8080`). `systemctl enable --now
+app.socket`, then `systemctl restart app.service` as before. Quillo takes the socket systemd
+hands it (`LISTEN_PID`, `LISTEN_FDS`, descriptors from 3) as its listener, for each instance
+of `--instances`, over HTTPS and for `quillo fcgi --port` too, and says so at the start:
+`quillo: listening on the socket systemd handed over, 127.0.0.1:8080 (and [::1]:8080)`.
+[::1]'s line is for a proxy that tries both; without it Quillo binds [::1] itself, as it does
+with a port of its own, and that side is refused while the program restarts. A stop lets go
+of Quillo's hold alone.
+
+The socket's address is the start's, or the start is refused, so a socket unit cannot open
+what the start's options do not say: ``systemd hands over the socket 0.0.0.0:8080, and this
+start listens on 127.0.0.1:8080: give its address with --host and --port, or write
+`ListenStream=127.0.0.1:8080` in the socket unit``. One address (with [::1] beside
+127.0.0.1) is taken; a second socket, a Unix socket, a connection (`Accept=yes`), or a start
+that listens on a Unix socket (`--listen`) is refused the same way, naming what to change.
+Without a socket unit nothing changes. The requests of a restart are slow in place of
+failed: give the proxy's timeout more than the start takes. Linux, and anything that starts
+programs as systemd does; macOS's launchd hands sockets over in another way, which Quillo
+does not read.
+
 `GET /_quillo/health` answers `200` (`ok`) while the server is ready for requests, and
 `503` (`unavailable`) while its program failed to load, or, asked on a connection open
 before a stop, while it is stopping (a new connection is refused then): give it to a load

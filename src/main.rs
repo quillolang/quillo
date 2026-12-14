@@ -243,6 +243,9 @@ same process; it then stops as `run` does, stdin closing as SIGTERM.";
 static ALLOC: quillo::alloc::Mi = quillo::alloc::Mi;
 
 fn main() {
+    // Before anything is opened: descriptor 3 is systemd's socket, if it handed one over
+    // (FEEDBACK130.md, Q-2130; branch feedback123-130).
+    quillo::server::note_handed_over();
     let mut args: Vec<String> = std::env::args().collect();
     match quillo::binary::maybe_run_embedded(&mut args) {
         Ok(Some(code)) => std::process::exit(code),
