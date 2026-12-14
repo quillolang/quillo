@@ -1,0 +1,19 @@
+// mode: browser
+// page: /
+// probe: return document.querySelector("canvas").dataset.both || "none"
+// open-when: cannot call int
+// fixed-when: bit.or
+//
+// FEEDBACK128.md, Q-2092. `a | b` is Quillo's pipe. When `quillo check` knows b is an int
+// it says so and offers `bit.or(a, b)`. When a and b are fields of a page object (WebGL's
+// gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT, as JavaScript writes it) the check cannot
+// know, and the browser says only "cannot call int 150: it is not a function", with no
+// word of the pipe or of bit.or. Here a canvas's width and height stand for them.
+
+component Both() {
+    <canvas onmount={(el) => {
+        el.dataset.both = str(el.width | el.height)
+    }}></canvas>
+}
+
+route GET / = <html><body><Both/></body></html>

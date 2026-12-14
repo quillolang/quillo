@@ -1,0 +1,21 @@
+// mode: check
+// open-when: is not a standard browser global
+// fixed-when: ok (
+//
+// FEEDBACK128.md, Q-2090. `quillo check` warns that Float32Array, Uint32Array, Uint16Array,
+// Uint8ClampedArray and the other typed arrays "are not a standard browser global", and
+// suggests Float64Array or Int32Array. All are standard; WebGL needs Float32Array for its
+// vertices and Uint16Array/Uint32Array for its indices. The program runs; the warning is
+// wrong, and a game's `quillo check` is never clean.
+
+component Mesh() {
+    <canvas onmount={(el) => {
+        let verts = js_new("Float32Array", [0.0, 1.0, 2.0])
+        let tris = js_new("Uint32Array", [0, 1, 2])
+        let small = js_new("Uint16Array", [0, 1, 2])
+        let pixels = js_new("Uint8ClampedArray", 4)
+        el.dataset.sizes = `${verts.length} ${tris.length} ${small.length} ${pixels.length}`
+    }}></canvas>
+}
+
+route GET / = <html><body><Mesh/></body></html>

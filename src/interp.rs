@@ -3648,6 +3648,31 @@ fn not_callable(callee: Option<&Expr>, v: &Value) -> String {
     }
 }
 
+/// `a | b` where `b` is a number or a boolean: what `|` does, and the bits and the or other
+/// languages mean by it, as `quillo check` says where it knows the types. A page object's field
+/// or an untyped value has none there, and the run said only "cannot call int 256"
+/// (FEEDBACK128.md, Q-2092; branch feedback123-130).
+#[cold]
+#[inline(never)]
+fn piped_into_no_function(v: &Value, rhs: &Expr, f: &Value) -> String {
+    if !matches!(f, Value::Int(_) | Value::Float(_) | Value::Dec(_) | Value::Bool(_)) {
+        return not_callable(None, f);
+    }
+    let written = match rhs {
+        Expr::Ident(..) | Expr::Field(..) => Some(crate::ast::written(rhs)).filter(|w| w.chars().count() <= 40),
+        _ => None,
+    };
+    let tail = match (v, f) {
+        (Value::Int(_), Value::Int(_)) => ": for bits, `bit.or(a, b)`; for or, `||`",
+        (Value::Bool(_), Value::Bool(_)) => ": for or, `||`",
+        _ => "",
+    };
+    match written {
+        Some(w) => format!("`|` passes a value into a function, `x | f`, and `{}` is {} {}{}", w, f.type_name(), short(f), tail),
+        None => format!("`|` passes a value into a function, `x | f`, and what it is passed into is {} {}{}", f.type_name(), short(f), tail),
+    }
+}
+
 /// A `match` that no arm takes: its value, and the way to take the rest (FEEDBACK108.md, Q-1643;
 /// branch feedback107-109).
 #[cold]
@@ -6084,7 +6109,7 @@ impl Interp {
                 self.exact_div = pending;
                 self.piped_site(rhs);
                 self.exec_discard = discard && matches!(f, Value::Builtin(&("db.exec", _)));
-                let r = self.call(&f, vec![v], line);
+                let r = self.call_or(&f, vec![v], line, |f, piped| piped_into_no_function(&piped[0], rhs, f));
                 self.exec_discard = false;
                 if db_on.is_some() {
                     self.db_on = None;
@@ -6097,7 +6122,7 @@ impl Interp {
                 self.exact_div = pending;
                 self.piped_site(rhs);
                 self.exec_discard = discard && matches!(f, Value::Builtin(&("db.exec", _)));
-                let r = self.call(&f, vec![v], line);
+                let r = self.call_or(&f, vec![v], line, |f, piped| piped_into_no_function(&piped[0], rhs, f));
                 self.exec_discard = false;
                 r
             }
@@ -8031,6 +8056,16 @@ impl Interp {
     }
 
     pub fn call(&mut self, f: &Value, args: Vec<Value>, line: u32) -> Result<Value, Ctrl> {
+        self.call_or(f, args, line, |other, _| not_callable(None, other))
+    }
+
+    /// `call`, with what to say of a value that is no function, given it and the arguments: a
+    /// pipe says what `|` is (`pipe_into`). Part of each caller, so that a pipe finds out that
+    /// its right side is no function where a call does, in the one `match`, and a call that
+    /// works pays nothing for the message (FEEDBACK128.md, Q-2092; branch feedback123-130:
+    /// a check of the value before the call cost 3 to 4 instructions a pipe).
+    #[inline(always)]
+    fn call_or(&mut self, f: &Value, args: Vec<Value>, line: u32, no_function: impl FnOnce(&Value, &[Value]) -> String) -> Result<Value, Ctrl> {
         if self.fuel != u64::MAX {
             self.burn(line)?;
         }
@@ -8047,7 +8082,7 @@ impl Interp {
             Value::Func(c) => self.call_func(c, args, line),
             other => {
                 self.exact_div = None;
-                fail(line, not_callable(None, other))
+                fail(line, no_function(other, &args))
             }
         }
     }

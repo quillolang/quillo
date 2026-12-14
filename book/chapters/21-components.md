@@ -1113,7 +1113,12 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   gone (see [Whose a timer is](#whose-a-timer-is)).
 - `js("path.to.fn", args...)` calls a function of the page's scripts, found by its dotted
   name from the page's globals (`js("L.map", el)`, `js("analytics.track", "signup")`),
-  and gives its result; `js_new("Chart", ...)` makes an object of a class. A library's
+  and gives its result; `js_new("Chart", ...)` makes an object of a class. `quillo check`
+  asks about a first name that is near a browser's own and is not one (``` `AudioContex` is not
+  a standard browser global (did you mean `AudioContext`?) ```); the typed arrays
+  (`Float32Array`, `Uint16Array`), the graphics and audio classes and the window's own
+  values are known to it *(since 0.9.4, FEEDBACK128: `js_new("Float32Array", xs)` was asked
+  whether it meant `Float64Array`)*. A library's
   name from `use` is the same call written as JavaScript reads, with the same checks.
   The name is written in the code: one from data could reach anything on the page, so a variable is
   an error when the program loads, as are `eval`, `Function` and the like.

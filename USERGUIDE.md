@@ -985,7 +985,11 @@ in a pattern too; `-` comes after a call, so a method on it takes brackets,
 a float divided by zero is `inf` or `NaN`, written so, and ordering either is an error.
 There is no `**`, no bitwise `& | ^ << >>`, no `++`, no `*=` or `/=` (only `=`, `+=`,
 `-=`), no `?.`, no `===`, no `in`; `pow(a, b)` and `math.*` do the arithmetic, and
-[`bit.*`](#numbers-and-data) the bits (`|` is the pipe).
+[`bit.*`](#numbers-and-data) the bits (`|` is the pipe; `a | b` with two numbers is said as one,
+by `quillo check` where it knows them and at the run where it does not *(since 0.9.4,
+FEEDBACK128: a page object's fields, WebGL's `gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT`, said
+only "cannot call int 256")*: ``` `|` passes a value into a function, `x | f`, and `gl.DEPTH` is
+int 256: for bits, `bit.or(a, b)`; for or, `||` ```).
 Comparisons do not chain: `1 < x < 3` is a syntax error.
 
 From loosest to tightest: `? :`, `??`, `|` (a pipe), `||`, `&&`, comparisons, `..`,
@@ -3109,7 +3113,12 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   gone (see [Whose a timer is](#whose-a-timer-is)).
 - `js("path.to.fn", args...)` calls a function of the page's scripts, found by its dotted
   name from the page's globals (`js("L.map", el)`, `js("analytics.track", "signup")`),
-  and gives its result; `js_new("Chart", ...)` makes an object of a class. A library's
+  and gives its result; `js_new("Chart", ...)` makes an object of a class. `quillo check`
+  asks about a first name that is near a browser's own and is not one (``` `AudioContex` is not
+  a standard browser global (did you mean `AudioContext`?) ```); the typed arrays
+  (`Float32Array`, `Uint16Array`), the graphics and audio classes and the window's own
+  values are known to it *(since 0.9.4, FEEDBACK128: `js_new("Float32Array", xs)` was asked
+  whether it meant `Float64Array`)*. A library's
   name from `use` is the same call written as JavaScript reads, with the same checks.
   The name is written in the code: one from data could reach anything on the page, so a variable is
   an error when the program loads, as are `eval`, `Function` and the like.

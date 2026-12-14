@@ -1062,3 +1062,169 @@ fn q2073_a_piece_of_the_path_read_as_a_name_is_told_it_is_text() {
     // A parameter of that name is one: nothing to say.
     clean("route GET /users/id:int = id");
 }
+
+// ---- FEEDBACK128, Q-2090: the typed arrays and the page's other names are browser globals -------
+
+/// A component whose mount runs each of `lines`.
+fn mounts(lines: &[String]) -> String {
+    format!("component C() {{\n    <p onmount={{(el) => {{\n{}\n    }}}}></p>\n}}\n\nroute GET / = <html><body><C/></body></html>", lines.iter().map(|l| format!("        {}", l)).collect::<Vec<_>>().join("\n"))
+}
+
+#[test]
+fn q2090_the_typed_arrays_and_the_graphics_and_audio_classes_are_not_warned() {
+    // The report's program: WebGL's vertices and indices.
+    clean(&mounts(&["let verts = js_new(\"Float32Array\", [0.0, 1.0, 2.0])".into(), "let tris = js_new(\"Uint32Array\", [0, 1, 2])".into(), "let small = js_new(\"Uint16Array\", [0, 1, 2])".into(), "let pixels = js_new(\"Uint8ClampedArray\", 4)".into(), "el.dataset.sizes = `${verts.length} ${tris.length} ${small.length} ${pixels.length}`".into()]));
+    // Every name of the list, through `js` and through `js_new`, alone and as a path's start.
+    let all = quillo::check::BROWSER_GLOBALS;
+    for form in ["js(\"{}\")", "js_new(\"{}\")", "js(\"{}.x\")"] {
+        let said = diags(&mounts(&all.iter().map(|n| form.replace("{}", n)).collect::<Vec<_>>()));
+        let globals: Vec<&String> = said.iter().filter(|d| d.contains("browser global")).collect();
+        assert!(globals.is_empty(), "{:?}", globals);
+    }
+    // The ones that sat near a listed name and were warned, each by its name.
+    for n in ["Float32Array", "Float16Array", "Uint32Array", "Uint16Array", "Int16Array", "Int8Array", "Uint8ClampedArray", "BigInt64Array", "BigUint64Array", "WebGL2RenderingContext", "OffscreenCanvas", "AudioContext", "ImageData", "Path2D", "WeakRef", "Text", "Cache", "top", "parent", "name", "scrollX", "scrollY", "screenX", "screenY", "navigation", "Infinity", "NaN"] {
+        assert!(all.contains(&n), "{}", n);
+    }
+    // None that `js` refuses as text run as code, or that reaches around it: the list is what
+    // completion offers.
+    for n in ["eval", "Function", "setTimeout", "setInterval", "Reflect", "Proxy", "WebAssembly"] {
+        assert!(!all.contains(&n), "{}", n);
+    }
+    // No name twice, and none that is a module of Quillo's (`js(math.x)` is the module's).
+    let mut seen = std::collections::HashSet::new();
+    for n in all {
+        assert!(seen.insert(n), "`{}` is in the list twice", n);
+        assert!(*n == "crypto" || !quillo::check::MODULES.contains(n), "`{}` is a module", n);
+    }
+}
+
+#[test]
+fn q2090_a_name_near_one_of_them_is_still_asked_about() {
+    let said = diags(&mounts(&["js(\"Flaot32Array\")".into(), "js_new(\"Float32Arr\", 4)".into(), "js(\"AudioContex\")".into(), "js_new(\"Uint8ClampedArry\", 4)".into(), "js(\"myLib.go\")".into(), "js(\"gr\u{f6}\u{df}e.x\")".into()]));
+    assert_eq!(
+        said,
+        [
+            "3 warning: `js`: `Flaot32Array` is not a standard browser global (did you mean `Float32Array`?)",
+            "4 warning: `js_new`: `Float32Arr` is not a standard browser global (did you mean `Float32Array`?)",
+            "5 warning: `js`: `AudioContex` is not a standard browser global (did you mean `AudioContext`?)",
+            "6 warning: `js_new`: `Uint8ClampedArry` is not a standard browser global (did you mean `Uint8ClampedArray`?)",
+        ]
+    );
+}
+
+// ---- FEEDBACK128, Q-2092: a pipe into a number says what `|` is ---------------------------------
+
+mod q2092_a_pipe_into_a_number {
+    use super::support;
+    use quillo::Interp;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn loaded(src: &str) -> Interp {
+        let mut it = Interp::new(".");
+        it.load_source(src, "case.qwe").unwrap_or_else(|e| panic!("{}\n{}", e, src));
+        it
+    }
+
+    /// What the server's `__t` gives, as `repr` writes it, or "ERROR: ...".
+    fn server_of(it: &mut Interp) -> String {
+        match it.call(&quillo::value::lookup(&it.globals, "__t").unwrap(), vec![], 0) {
+            Ok(v) | Err(quillo::interp::Ctrl::Return(v)) => v.repr(),
+            Err(quillo::interp::Ctrl::Error(e)) => format!("ERROR: {}", e.msg),
+            Err(quillo::interp::Ctrl::Reply(_)) => "REPLY".into(),
+        }
+    }
+
+    /// What Node prints running `__t` compiled for the browser, under a deadline.
+    fn browser_of(it: &Interp) -> String {
+        let js = quillo::client::test_script(it, "__t").unwrap_or_else(|e| panic!("{}", e));
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let file = support::temp_dir(&format!("f123-130-node-{}", N.fetch_add(1, std::sync::atomic::Ordering::SeqCst))).join("t.cjs");
+        std::fs::write(&file, js).unwrap();
+        let mut child = Command::new("node").arg(&file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("node passed its deadline");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "node failed: {}", said);
+        said.trim().to_string()
+    }
+
+    /// The server says `server` and the browser `browser` for `body` as a function's, after
+    /// `defs`. Without Node, which is said (and fails the test under `QUILLO_REQUIRE_TOOLS`),
+    /// only the server's half is run.
+    #[track_caller]
+    fn each(defs: &str, body: &str, server: &str, browser: &str) {
+        let mut it = loaded(&format!("{}\nfn __t() {{\n{}\n}}\n", defs, body));
+        assert_eq!(server_of(&mut it), server, "server\n{}", body);
+        if !support::node_check() {
+            eprintln!("this test needs Node 22+ for the browser's half; only the server's was run");
+            return;
+        }
+        assert_eq!(browser_of(&it), browser, "browser\n{}", body);
+    }
+
+    const PIPE: &str = "ERROR: `|` passes a value into a function, `x | f`, and ";
+    const GIVEN: &str = "what it is passed into is ";
+    const BITS: &str = ": for bits, `bit.or(a, b)`; for or, `||`";
+    const F: &str = "fn f(a, b) = a | b";
+
+    /// The server names what is written on the right (`b`); the browser has the value alone.
+    #[track_caller]
+    fn piped(defs: &str, body: &str, name: &str, what: &str) {
+        let server = if name.is_empty() { format!("{}{}{}", PIPE, GIVEN, what) } else { format!("{}`{}` is {}", PIPE, name, what) };
+        each(defs, body, &server, &format!("{}{}{}", PIPE, GIVEN, what));
+    }
+
+    #[test]
+    fn two_ints_are_told_of_bit_or() {
+        // The report's case: two fields of an object no type is known of, as WebGL's
+        // `gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT`.
+        piped("", "let gl = json.parse(\"{\\\"COLOR\\\": 16384, \\\"DEPTH\\\": 256}\")\n    return gl.COLOR | gl.DEPTH", "gl.DEPTH", &format!("int 256{}", BITS));
+        piped(F, "return f(1, 2)", "b", &format!("int 2{}", BITS));
+        piped("", "let v = json.parse(\"[1, 2]\")\n    return v[0] | v[1]", "", &format!("int 2{}", BITS));
+        // The ints at their ends, a name in another script, and a name too long to repeat.
+        piped(F, "return f(1, -1)", "b", &format!("int -1{}", BITS));
+        piped(F, "return f(0, 0)", "b", &format!("int 0{}", BITS));
+        piped(F, "return f(1, 9007199254740993)", "b", &format!("int 9007199254740993{}", BITS));
+        piped("fn f(a, gr\u{f6}\u{df}e) = a | gr\u{f6}\u{df}e", "return f(1, 2)", "gr\u{f6}\u{df}e", &format!("int 2{}", BITS));
+        piped("", "let m = json.parse(\"{\\\"a_name_that_runs_on_past_forty_letters_in_all\\\": 2}\")\n    return 1 | m.a_name_that_runs_on_past_forty_letters_in_all", "", &format!("int 2{}", BITS));
+        // A quotient piped: whole, it is an int as any other; not whole, it is no int.
+        piped("", "let v = json.parse(\"[3]\")\n    return 8 / 2 | v[0]", "", &format!("int 3{}", BITS));
+        piped("", "let v = json.parse(\"[3]\")\n    return 7 / 2 | v[0]", "", "int 3");
+    }
+
+    #[test]
+    fn other_numbers_and_booleans_are_told_what_the_pipe_is() {
+        piped(F, "return f(true, false)", "b", "bool false: for or, `||`");
+        piped(F, "return f(1, 2.5)", "b", "float 2.5");
+        piped(F, "return f(1, math.inf)", "b", "float inf");
+        piped(F, "return f(1.5m, 2.50m)", "b", "dec 2.50m");
+        // Kinds that differ have no one meaning in another language: the pipe alone is said.
+        piped(F, "return f(\"a\", 7)", "b", "int 7");
+        piped(F, "return f(true, 1)", "b", "int 1");
+        piped(F, "return f(1, true)", "b", "bool true");
+        piped(F, "return f(null, 1)", "b", "int 1");
+    }
+
+    #[test]
+    fn what_is_no_number_and_what_is_no_pipe_say_what_they_said() {
+        let same = |defs: &str, body: &str, want: &str| each(defs, body, want, want);
+        same(F, "return f(1, \"x\")", "ERROR: cannot call str \"x\": it is not a function");
+        same(F, "return f(1, null)", "ERROR: cannot call null: it is not a function");
+        same(F, "return f(1, [1])", "ERROR: cannot call list [1]: it is not a function");
+        same(F, "return f(1, int(\"x\"))", "ERROR: cannot call an error: it is not a function: it failed before this, `int`: \"x\" is not an int (pass it on with `?`, or give a value with `??`)");
+        // A call written as one is no pipe.
+        same("", "let v = json.parse(\"[1, 2]\")\n    return v[0](v[1])", "ERROR: cannot call int 1: it is not a function");
+        // And a pipe into a function is the call it was: the program's, a builtin, a map's
+        // field, a quotient into `floor`, in ints.
+        same(&format!("{}\nfn inc(x) = x + 1", F), "let m = { f: inc }\n    return [f(1, inc), f([3, 1, 2], len), 5 | m.f, 7 / 2 | floor, f(7, str), [2, 1] | sort() | first]", "[2, 3, 6, 3, \"7\", 1]");
+    }
+}

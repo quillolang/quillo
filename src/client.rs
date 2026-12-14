@@ -7033,7 +7033,7 @@ impl<'a> Compiler<'a> {
                             let name = if let Expr::Ident(n, _) = other { n.to_string() } else { "this function".into() };
                             let call = match f.0.as_str() {
                                 "B.floor" | "B.ceil" | "B.round" => format!("W.idiv({}, {}, {}, {})", js_str(&f.0[2..]), x, y, f.0),
-                                _ => format!("W.divCall({}, {}, {})", f.0, x, y),
+                                _ => format!("W.divCall({}, {}, {}, 1)", f.0, x, y),
                             };
                             return self.finish_call(&name, f.1, call);
                         }
@@ -7047,11 +7047,13 @@ impl<'a> Compiler<'a> {
                     }
                     // `x | save` is a call, and refused as `save(x)` is in a
                     // component's markup (FEEDBACK16.md, Q-127; branch feedback20-fixes).
+                    // The `1` says a pipe made the call: a number piped into is told what `|` is
+                    // (`notCallable`; FEEDBACK128.md, Q-2092; branch feedback123-130).
                     other => {
                         let f = self.callee_value(other)?;
                         // `x | show` follows what `show` reads, as `show(x)` does (found in review).
                         self.follow_call(other, &f.0);
-                        self.finish_call(if let Expr::Ident(n, _) = other { n } else { "this function" }, f.1, format!("W.call({}, [{}])", f.0, v))?
+                        self.finish_call(if let Expr::Ident(n, _) = other { n } else { "this function" }, f.1, format!("W.call({}, [{}], 1)", f.0, v))?
                     }
                 }
             }

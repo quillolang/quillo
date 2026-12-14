@@ -1264,8 +1264,8 @@ function index(o, i) {
 }
 let indexed = { text: "", chars: null };
 
-function callFn(f, args) {
-  if (typeof f !== "function") notCallable(f);
+function callFn(f, args, piped) {
+  if (typeof f !== "function") notCallable(f, piped ? args : undefined);
   denied(f);
   // A builtin given more than it takes, as on the server (`most`; FEEDBACK55.md, Q-786; branch
   // feedback55), or fewer than it needs (FEEDBACK108.md, Q-1641; branch feedback107-109).
@@ -1288,8 +1288,19 @@ function most(f, name, n, shape, least) {
 }
 // What is no function, with its value, as the server's `not_callable` (FEEDBACK108.md, Q-1639 and
 // Q-1634; branch feedback107-109).
-function notCallable(f) {
+function notCallable(f, piped) {
   if (f instanceof Err) fail(`cannot call an error: it is not a function: it failed before this, ${errText(f)}${PASS_ON}`);
+  // `a | b` (`piped`, the pipe's arguments) where `b` is a number or a boolean: what `|` does, and
+  // the bits and the or other languages mean by it, as `quillo check` says where it knows the
+  // types and the server's `piped_into_no_function` does. A page object's field has no type
+  // there (`gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT`), and the page said only "cannot call int
+  // 256" (FEEDBACK128.md, Q-2092; branch feedback123-130).
+  const kind = typeName(f);
+  if (piped && (kind === "int" || kind === "float" || kind === "dec" || kind === "bool")) {
+    const from = typeName(piped[0]);
+    const tail = kind === "int" && from === "int" ? ": for bits, `bit.or(a, b)`; for or, `||`" : kind === "bool" && from === "bool" ? ": for or, `||`" : "";
+    fail(`\`|\` passes a value into a function, \`x | f\`, and what it is passed into is ${kind} ${short(f)}${tail}`);
+  }
   fail(`cannot call ${isNil(f) ? "null" : `${typeName(f)} ${short(f)}`}: it is not a function`);
 }
 // The server's `check::too_few_args` (Q-1641).
@@ -1337,8 +1348,8 @@ function divides(f, kind) {
 }
 // `f(a / b)` where `f` is not written as a builtin's name (`let fl = floor`, `[ceil][0]`, a pipe):
 // in ints when it is one of `floor`'s kind, as on the server (found in review).
-function divCall(f, a, b) {
-  return typeof f === "function" && f.$div ? idiv(f.$div, a, b, f) : callFn(f, [div(a, b)]);
+function divCall(f, a, b, piped) {
+  return typeof f === "function" && f.$div ? idiv(f.$div, a, b, f) : callFn(f, [div(a, b)], piped);
 }
 // `m.floor(a / b)`, `m` a map holding it (the `math` module in a variable).
 function mcallDiv(recv, name, fb, a, b) {

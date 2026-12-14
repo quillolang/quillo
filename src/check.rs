@@ -2868,6 +2868,36 @@ pub const BROWSER_GLOBALS: &[&str] = &[
     "Error", "TypeError", "RangeError", "ArrayBuffer", "DataView", "Uint8Array", "Int32Array",
     "Float64Array", "isNaN", "isFinite", "parseInt", "parseFloat", "encodeURIComponent",
     "decodeURIComponent", "encodeURI", "decodeURI",
+    // The typed arrays WebGL and audio take, the graphics and audio classes, and the other
+    // names a page has that sat near one above and were so called "not a standard browser
+    // global (did you mean `Float64Array`?)" (FEEDBACK128.md, Q-2090; branch feedback123-130).
+    // Not the names `js` refuses or that reach around it (`Function`, `setTimeout`, `Reflect`,
+    // `Proxy`, `WebAssembly`): completion offers this list.
+    "Float32Array", "Float16Array", "Uint32Array", "Uint16Array", "Int16Array", "Int8Array",
+    "Uint8ClampedArray", "BigInt64Array", "BigUint64Array", "SharedArrayBuffer", "Atomics",
+    "WebGL2RenderingContext", "WebGLRenderingContext", "OffscreenCanvas", "AudioContext",
+    "OfflineAudioContext", "ImageData", "ImageBitmap", "createImageBitmap", "Path2D", "DOMMatrix",
+    "DOMPoint", "DOMRect", "DOMException", "EvalError", "SyntaxError", "ReferenceError", "URIError",
+    "AggregateError", "WeakRef", "FinalizationRegistry", "Iterator", "postMessage",
+    "addEventListener", "removeEventListener", "dispatchEvent", "reportError",
+    "CanvasRenderingContext2D", "HTMLCanvasElement", "HTMLInputElement", "HTMLImageElement",
+    "HTMLVideoElement", "HTMLAudioElement", "SVGElement", "Text", "Comment", "DocumentFragment",
+    "ShadowRoot", "NodeList", "KeyboardEvent", "MouseEvent", "PointerEvent", "TouchEvent",
+    "WheelEvent", "InputEvent", "FocusEvent", "DragEvent", "ClipboardEvent", "MessageEvent",
+    "ErrorEvent", "StorageEvent", "PopStateEvent", "HashChangeEvent", "CloseEvent", "ProgressEvent",
+    "SubmitEvent", "AnimationEvent", "TransitionEvent", "EventTarget", "ReadableStream",
+    "WritableStream", "TransformStream", "CompressionStream", "DecompressionStream",
+    "TextEncoderStream", "TextDecoderStream", "MediaRecorder", "MediaStream", "MediaSource",
+    "MediaQueryList", "SpeechSynthesisUtterance", "speechSynthesis", "RTCPeerConnection",
+    "WebTransport", "FontFace", "Animation", "KeyframeEffect", "DOMTokenList", "DOMStringMap",
+    "CSSStyleSheet", "CSSStyleDeclaration", "IntersectionObserverEntry", "ResizeObserverEntry",
+    "ClipboardItem", "FileList", "DataTransfer", "Storage", "Location", "History", "Navigator",
+    "Screen", "Performance", "Crypto", "SubtleCrypto", "IDBKeyRange", "Cache", "GamepadEvent",
+    "Gamepad", "DeviceOrientationEvent", "DeviceMotionEvent", "VideoFrame", "AudioBuffer",
+    "GainNode", "OscillatorNode", "top", "parent", "frames", "name", "origin", "isSecureContext",
+    "crossOriginIsolated", "scrollX", "scrollY", "pageXOffset", "pageYOffset", "screenX", "screenY",
+    "XMLSerializer", "XPathResult", "TreeWalker", "NodeFilter", "Navigation", "navigation",
+    "scheduler", "trustedTypes", "Infinity", "NaN",
 ];
 
 pub const MODULES: &[&str] = &["json", "db", "http", "udp", "channel", "media", "crypto", "image", "later", "math", "bit", "stats", "vec", "date", "money", "re", "notification"];

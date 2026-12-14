@@ -55,7 +55,11 @@ in a pattern too; `-` comes after a call, so a method on it takes brackets,
 a float divided by zero is `inf` or `NaN`, written so, and ordering either is an error.
 There is no `**`, no bitwise `& | ^ << >>`, no `++`, no `*=` or `/=` (only `=`, `+=`,
 `-=`), no `?.`, no `===`, no `in`; `pow(a, b)` and `math.*` do the arithmetic, and
-[`bit.*`](#numbers-and-data) the bits (`|` is the pipe).
+[`bit.*`](#numbers-and-data) the bits (`|` is the pipe; `a | b` with two numbers is said as one,
+by `quillo check` where it knows them and at the run where it does not *(since 0.9.4,
+FEEDBACK128: a page object's fields, WebGL's `gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT`, said
+only "cannot call int 256")*: ``` `|` passes a value into a function, `x | f`, and `gl.DEPTH` is
+int 256: for bits, `bit.or(a, b)`; for or, `||` ```).
 Comparisons do not chain: `1 < x < 3` is a syntax error.
 
 From loosest to tightest: `? :`, `??`, `|` (a pipe), `||`, `&&`, comparisons, `..`,
