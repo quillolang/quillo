@@ -7,6 +7,11 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # A test that hangs ends the job here, not at GitHub's six hours: on 2026-12-14 a run sat
+    # for three hours in one PostgreSQL test (tests/f812_db.rs,
+    # q1060_r5_requests_never_wait_for_the_check, run 49180673370). The job takes 75 to 90
+    # minutes when nothing hangs.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with:
