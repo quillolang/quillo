@@ -159,7 +159,7 @@ translations({
     pl: { files: { one: "{count} plik", few: "{count} pliki", many: "{count} plików", other: "{count} pliku" } },
     ar: { files: { zero: "لا ملفات", one: "ملف", two: "ملفان", few: "{count} ملفات", many: "{count} ملفًا", other: "{count} ملف" } },
 })
-route GET /:n = t("files", { count: int(n) })
+route GET /n:str = t("files", { count: int(n) })
 "#,
     );
     let got = |it: &mut Interp, url: &str, lang: &str| get(it, url, &[("Accept-Language", lang)]).text();

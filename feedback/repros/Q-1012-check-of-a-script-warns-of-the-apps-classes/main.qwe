@@ -8,4 +8,4 @@
 // warned of the app's class.
 
 route GET / = <html><head><link rel="stylesheet" href="/style.css"/></head><body><p.card>hi</p></body></html>
-route GET /*path = files("public", path)
+route GET /path:path = files("public", path)

@@ -283,7 +283,7 @@ fn a_restart_under_watch_keeps_the_session() {
 const AFTER: &str = "if (sessionStorage.f54) (async () => { for (let i = 0; i < 300 && !(window[Symbol.for(\"quillo\")] || {}).booted; i++) await new Promise((r) => setTimeout(r, 30)); document.body.dataset.result = JSON.stringify({ reloaded: true, first: JSON.parse(sessionStorage.f54), n: document.getElementById(\"b\").textContent, hmr: JSON.parse(sessionStorage.f54hmr || \"[]\") }); })();\n";
 
 fn hot_program(other: &str, label: &str) -> String {
-    format!("let stage = 0\nroute GET /stage/:n(int) {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\nroute GET /other = \"{}\"\nroute GET /after.js = file(\"after.js\")\ncomponent Count() {{\n    state n = 0\n    <button id=\"b\" onclick={{() => {{ n += 1 }}}}>{}{{n}}</button>\n}}\nroute GET / = <html><body><div><Count/></div><script src=\"/after.js\"></script></body></html>\n", other, label)
+    format!("let stage = 0\nroute GET /stage/n:int {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\nroute GET /other = \"{}\"\nroute GET /after.js = file(\"after.js\")\ncomponent Count() {{\n    state n = 0\n    <button id=\"b\" onclick={{() => {{ n += 1 }}}}>{}{{n}}</button>\n}}\nroute GET / = <html><body><div><Count/></div><script src=\"/after.js\"></script></body></html>\n", other, label)
 }
 
 fn stage(port: u16, n: u64, page: &std::thread::JoinHandle<serde_json::Value>) {
@@ -464,7 +464,7 @@ fn a_page_whose_data_changed_is_kept_at_a_save_it_does_not_use() {
 }
 
 fn kept_program(n_init: &str, label: &str) -> String {
-    format!("let stage = 0\nroute GET /stage/:n(int) {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\nroute GET /after.js = file(\"after.js\")\ncomponent Count() {{\n    state n = {}\n    state note = \"\"\n    <div><button id=\"b\" onclick={{() => {{ n += 1; note = \"clicked\" }}}}>{}{{n}}</button><span id=\"note\">{{note}}</span></div>\n}}\nroute GET / = <html><body><div><Count/></div><input id=\"free\"/><details id=\"d\"><summary>more</summary>inside</details><script src=\"/after.js\"></script></body></html>\n", n_init, label)
+    format!("let stage = 0\nroute GET /stage/n:int {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\nroute GET /after.js = file(\"after.js\")\ncomponent Count() {{\n    state n = {}\n    state note = \"\"\n    <div><button id=\"b\" onclick={{() => {{ n += 1; note = \"clicked\" }}}}>{}{{n}}</button><span id=\"note\">{{note}}</span></div>\n}}\nroute GET / = <html><body><div><Count/></div><input id=\"free\"/><details id=\"d\"><summary>more</summary>inside</details><script src=\"/after.js\"></script></body></html>\n", n_init, label)
 }
 
 const KEPT_AFTER: &str = "if (sessionStorage.f54k) { const t = (ms) => new Promise((r) => setTimeout(r, ms)); (async () => { for (let i = 0; i < 300 && !(window[Symbol.for(\"quillo\")] || {}).booted; i++) await t(30); await t(100); const QW = window[Symbol.for(\"quillo\")]; document.body.dataset.result = JSON.stringify({ b: document.getElementById(\"b\").textContent, note: document.getElementById(\"note\").textContent, free: document.getElementById(\"free\").value, open: document.getElementById(\"d\").open, remade: QW.remade ?? 0, left: Object.keys(sessionStorage).filter((k) => k.startsWith(\"quillo-keep:\")).length, again: (() => { QW.keep(); const key = Object.keys(sessionStorage).find((k) => k.startsWith(\"quillo-keep:\")); const k = JSON.parse(sessionStorage.getItem(key)); sessionStorage.removeItem(key); return { islands: k.islands.filter(Boolean).length, fields: k.fields.length, open: k.open.length }; })(), errors: window.__quilloErrors }); })(); }\n";
@@ -525,7 +525,7 @@ fn chrome_or_skip() -> PathBuf {
 }
 
 fn swap_program(n_init: &str, label: &str) -> String {
-    format!("let stage = 0\nroute GET /stage/:n(int) {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\ncomponent Count() {{\n    state n = {}\n    state note = \"\"\n    <div><button id=\"b\" onclick={{() => {{ n += 1; note = \"clicked\" }}}}>{}{{n}}</button><span id=\"note\">{{note}}</span></div>\n}}\nroute GET / = <html><body><div><Count/></div><p id=\"outside\">outside</p></body></html>\n", n_init, label)
+    format!("let stage = 0\nroute GET /stage/n:int {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\ncomponent Count() {{\n    state n = {}\n    state note = \"\"\n    <div><button id=\"b\" onclick={{() => {{ n += 1; note = \"clicked\" }}}}>{}{{n}}</button><span id=\"note\">{{note}}</span></div>\n}}\nroute GET / = <html><body><div><Count/></div><p id=\"outside\">outside</p></body></html>\n", n_init, label)
 }
 
 const SWAP_SCRIPT: &str = r#"(async () => {
@@ -581,7 +581,7 @@ fn a_changed_component_is_swapped_in_place() {
 }
 
 fn nested_program(label: &str) -> String {
-    format!("let stage = 0\nroute GET /stage/:n(int) {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\ncomponent Inner(name: str) {{\n    state m = 0\n    <button class=\"in\" onclick={{() => {{ m += 1 }}}}>{{name}} {{m}}</button>\n}}\ncomponent Outer() {{\n    state open = false\n    <div><p id=\"o\">{}{{str(open)}}</p><button id=\"t\" onclick={{() => {{ open = !open }}}}>t</button><Inner name=\"a\"/><Inner name=\"b\"/></div>\n}}\nroute GET / = <html><body><div><Outer/></div></body></html>\n", label)
+    format!("let stage = 0\nroute GET /stage/n:int {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\ncomponent Inner(name: str) {{\n    state m = 0\n    <button class=\"in\" onclick={{() => {{ m += 1 }}}}>{{name}} {{m}}</button>\n}}\ncomponent Outer() {{\n    state open = false\n    <div><p id=\"o\">{}{{str(open)}}</p><button id=\"t\" onclick={{() => {{ open = !open }}}}>t</button><Inner name=\"a\"/><Inner name=\"b\"/></div>\n}}\nroute GET / = <html><body><div><Outer/></div></body></html>\n", label)
 }
 
 const NESTED_SCRIPT: &str = r##"(async () => {
@@ -698,7 +698,7 @@ fn a_save_keeps_the_servers_data_and_says_so() {
 fn morph_program(title: &str, label: &str, more: &str) -> String {
     // `Quiet`, never reached for, is not taken up: the page gives it its new HTML whole; the
     // stylesheet follows the title, so the page's sheets are swapped.
-    format!("let stage = 0\nroute GET /stage/:n(int) {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\ncomponent Count(label: str) {{\n    state n = 0\n    <button id=\"b\" onclick={{() => {{ n += 1 }}}}>{{label}} {{n}}</button>\n}}\ncomponent Quiet(label: str) {{\n    state m = 0\n    <i id=\"q\" onclick={{() => {{ m += 1 }}}}>{{label}}</i>\n}}\nroute GET / = <html><head><title>{}</title><link rel=\"stylesheet\" href=\"/{}.css\"/></head><body><h1 id=\"h\" class=\"{}\">{}</h1><div><Count label=\"{}\"/></div><section><Quiet label=\"{}\"/></section>{}</body></html>\n", title, title.to_lowercase(), title, title, label, title, more)
+    format!("let stage = 0\nroute GET /stage/n:int {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\ncomponent Count(label: str) {{\n    state n = 0\n    <button id=\"b\" onclick={{() => {{ n += 1 }}}}>{{label}} {{n}}</button>\n}}\ncomponent Quiet(label: str) {{\n    state m = 0\n    <i id=\"q\" onclick={{() => {{ m += 1 }}}}>{{label}}</i>\n}}\nroute GET / = <html><head><title>{}</title><link rel=\"stylesheet\" href=\"/{}.css\"/></head><body><h1 id=\"h\" class=\"{}\">{}</h1><div><Count label=\"{}\"/></div><section><Quiet label=\"{}\"/></section>{}</body></html>\n", title, title.to_lowercase(), title, title, label, title, more)
 }
 
 const MORPH_SCRIPT: &str = r##"(async () => {
@@ -820,7 +820,7 @@ fn the_old_versions_render_changes_nothing() {
 // page stayed on its placeholder, with an error in the log.
 #[test]
 fn the_old_render_leaves_the_requests_page_states_alone() {
-    let src = "state me = \"init\"\nfn mine() {\n    return me\n}\nserver fn slow() {\n    sleep(50)\n    return mine()\n}\ncomponent Page() {\n    state s = defer(slow())\n    <div>{s == null ? <p>still waiting</p> : <p id=\"d\">{s}</p>}</div>\n}\nroute GET /other = \"a\"\nroute GET /d/:who {\n    me = who\n    <html><body><Page/></body></html>\n}\n";
+    let src = "state me = \"init\"\nfn mine() {\n    return me\n}\nserver fn slow() {\n    sleep(50)\n    return mine()\n}\ncomponent Page() {\n    state s = defer(slow())\n    <div>{s == null ? <p>still waiting</p> : <p id=\"d\">{s}</p>}</div>\n}\nroute GET /other = \"a\"\nroute GET /d/who:str {\n    me = who\n    <html><body><Page/></body></html>\n}\n";
     let d = dir("old-render-states", src);
     let s = support::serve_with(&d.join("main.qwe"), &["--watch", "--no-check"]);
     let v1 = support::send(s.port, "GET", "/_quillo/events", &[], "").body;
@@ -864,7 +864,7 @@ fn silence() -> String {
 }
 
 fn dom_program(label: &str) -> String {
-    format!("let stage = 0\nroute GET /stage/:n(int) {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\ncomponent Form() {{\n    state n = 0\n    state bound = \"b\"\n    <div>\n        <button id=\"b\" onclick={{() => {{ n += 1 }}}}>{}{{n}}</button>\n        <input id=\"free\"/>\n        <input id=\"bound\" bind:value={{bound}}/>\n        <input id=\"tick\" type=\"checkbox\"/>\n        <details id=\"d\"><summary>more</summary>inside</details>\n        <div id=\"box\" style=\"height: 40px; overflow: auto\"><p style=\"height: 400px\">tall</p></div>\n        <audio id=\"au\" muted src=\"data:audio/wav;base64,{}\"></audio>\n        <dialog id=\"dlg\">a dialog</dialog>\n    </div>\n}}\nroute GET / = <html><body><div><Form/></div></body></html>\n", label, silence())
+    format!("let stage = 0\nroute GET /stage/n:int {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\ncomponent Form() {{\n    state n = 0\n    state bound = \"b\"\n    <div>\n        <button id=\"b\" onclick={{() => {{ n += 1 }}}}>{}{{n}}</button>\n        <input id=\"free\"/>\n        <input id=\"bound\" bind:value={{bound}}/>\n        <input id=\"tick\" type=\"checkbox\"/>\n        <details id=\"d\"><summary>more</summary>inside</details>\n        <div id=\"box\" style=\"height: 40px; overflow: auto\"><p style=\"height: 400px\">tall</p></div>\n        <audio id=\"au\" muted src=\"data:audio/wav;base64,{}\"></audio>\n        <dialog id=\"dlg\">a dialog</dialog>\n    </div>\n}}\nroute GET / = <html><body><div><Form/></div></body></html>\n", label, silence())
 }
 
 const DOM_SCRIPT: &str = r##"(async () => {

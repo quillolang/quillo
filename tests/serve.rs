@@ -239,7 +239,7 @@ fn http_client_talks_to_another_server() {
     let api = d.join("api.qwe");
     std::fs::write(
         &api,
-        "route GET /users/:id(int) = { id, name: `user ${id}` }\n\
+        "route GET /users/id:int = { id, name: `user ${id}` }\n\
          route POST /echo { json: { n: int } } = reply 201 { doubled: n * 2, agent: request.headers[\"user-agent\"] }\n\
          route GET /teapot = reply 418 \"short and stout\"\n",
     )
@@ -318,7 +318,7 @@ fn text_responses_are_gzipped_when_the_client_accepts_it() {
 fn a_files_gzipped_copy_is_kept_and_ranges_are_not_gzipped() {
     let d = temp_dir("gzip-file");
     let f = d.join("app.qwe");
-    std::fs::write(&f, "route GET /a/*p = file(p)\n").unwrap();
+    std::fs::write(&f, "route GET /a/p:path = file(p)\n").unwrap();
     std::fs::write(d.join("big.css"), "body { color: red }\n".repeat(500)).unwrap();
     let srv = start(&f, &[]);
     let raw = |extra: &str| {
@@ -605,7 +605,7 @@ fn large_files_are_sent_from_disk() {
     let f = d.join("app.qwe");
     std::fs::write(
         &f,
-        "route GET /f/*p = file(p)\nroute GET /forged = respond(200, \"\", { \"x-quillo-send\": \"L2V0Yy9wYXNzd2Q.AAAA\" })\n",
+        "route GET /f/p:path = file(p)\nroute GET /forged = respond(200, \"\", { \"x-quillo-send\": \"L2V0Yy9wYXNzd2Q.AAAA\" })\n",
     )
     .unwrap();
     let data: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
@@ -644,7 +644,7 @@ fn rss_kib(srv: &Server) -> u64 {
 fn a_client_that_sends_and_never_reads_holds_no_one_up() {
     let d = temp_dir("no-reader");
     let f = d.join("app.qwe");
-    std::fs::write(&f, "route GET /f/*p = file(p)\nroute GET /json = { ok: true }\n").unwrap();
+    std::fs::write(&f, "route GET /f/p:path = file(p)\nroute GET /json = { ok: true }\n").unwrap();
     std::fs::write(d.join("small.bin"), vec![7u8; 900_000]).unwrap();
     std::fs::write(d.join("big.bin"), vec![9u8; 3_000_000]).unwrap();
     let srv = start(&f, &[]);

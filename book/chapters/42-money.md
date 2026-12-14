@@ -269,7 +269,7 @@ view Statement(a, rows: list, locale: str) =
             </tr>}</table>
     </section>
 
-route GET /accounts/:id(int) { query: { locale: str = "en-US" } } with db {
+route GET /accounts/id:int { query: { locale: str = "en-US" } } with db {
     let a = db.one("select * from accounts where id = ? and owner = ?", id, me()) ?? reply 404 "No such account"
     let rows = db.query("select * from transfers where from_id = ? or to_id = ? order by id desc limit 50", id, id)
     <html><body><Statement a={a} rows={rows} locale={locale}/></body></html>

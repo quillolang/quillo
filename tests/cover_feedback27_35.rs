@@ -167,7 +167,7 @@ fn a_files_pattern_with_no_list_and_a_file_in_the_wrong_shape() {
 
 #[test]
 fn the_log_writes_a_carriage_return_and_keeps_a_tab() {
-    let d = dir("log", &[("main.qwe", b"route GET /e/:m = err(m)\n")]);
+    let d = dir("log", &[("main.qwe", b"route GET /e/m:str = err(m)\n")]);
     let log = d.join("log");
     let child = Command::new(env!("CARGO_BIN_EXE_quillo"))
         .arg("run")
@@ -304,7 +304,7 @@ fn a_page_whose_components_do_not_compile_still_carries_its_translations_under_w
 fn several_path_types_and_bodies_are_one_operation() {
     let d = dir("describe", &[(
         "main.qwe",
-        b"route GET /x/:a(int) = a\nroute GET /x/:b(int) = b\nroute GET /x/:c = c\nroute GET /x/:d(float) = d\n",
+        b"route GET /x/a:int = a\nroute GET /x/b:int = b\nroute GET /x/c:str = c\nroute GET /x/d:float = d\n",
     )]);
     let o = quillo(&d, &["docs", "main.qwe"]);
     let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();

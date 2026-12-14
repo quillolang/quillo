@@ -908,7 +908,7 @@ fn calls_in_a_log_of_json_can_be_followed() {
 fn a_call_made_later_waits_in_memory_when_no_database_can_keep_it() {
     let d = dir("later-memory");
     std::fs::write(d.join("mailer.qwe"), "let sent = []\nserver fn send(to: str) {\n sent = sent + [to]\n if to == \"bad\" { return err(\"no such address\") }\n to\n}\nroute GET /sent = sent | join(\",\")\n").unwrap();
-    std::fs::write(d.join("front.qwe"), "service mailer = \"mailer.qwe\"\nroute GET /send/:to = mailer.later.send(to)\n").unwrap();
+    std::fs::write(d.join("front.qwe"), "service mailer = \"mailer.qwe\"\nroute GET /send/to:str = mailer.later.send(to)\n").unwrap();
     let pm = support::free_port();
     let url = format!("http://127.0.0.1:{}", pm);
     let nowhere = d.join("no-such-folder").join("system.db").display().to_string();
@@ -932,7 +932,7 @@ fn a_call_made_later_waits_in_memory_when_no_database_can_keep_it() {
 fn a_call_made_later_kept_in_a_database_is_tried_until_it_gets_through() {
     let d = dir("later-db");
     std::fs::write(d.join("mailer.qwe"), "let sent = []\nserver fn send(to: str) {\n sent = sent + [to]\n err(\"refused\")\n}\nroute GET /sent = sent | join(\",\")\n").unwrap();
-    std::fs::write(d.join("front.qwe"), "db.open(\"front.db\")\nservice mailer = \"mailer.qwe\"\nroute GET /send/:to = mailer.later.send(to)\n").unwrap();
+    std::fs::write(d.join("front.qwe"), "db.open(\"front.db\")\nservice mailer = \"mailer.qwe\"\nroute GET /send/to:str = mailer.later.send(to)\n").unwrap();
     let pm = support::free_port();
     let url = format!("http://127.0.0.1:{}", pm);
     let f = run(&d.join("front.qwe"), 0, &[], &[("QUILLO_SERVICE_SECRET", SECRET), ("QUILLO_SERVICE_MAILER", url.as_str())]);
@@ -949,7 +949,7 @@ fn two_servers_on_one_database_make_each_call_made_later_once() {
     // Slow enough that the second server's turn comes while the first works
     // through what it saw due.
     std::fs::write(d.join("mailer.qwe"), "let sent = []\nserver fn send(to: str) {\n sent = sent + [to]\n sleep(700)\n}\nroute GET /sent = sent | join(\",\")\n").unwrap();
-    std::fs::write(d.join("front.qwe"), "db.open(\"front.db\")\nservice mailer = \"mailer.qwe\" { timeout: \"20s\" }\nroute GET /send/:to = mailer.later.send(to)\n").unwrap();
+    std::fs::write(d.join("front.qwe"), "db.open(\"front.db\")\nservice mailer = \"mailer.qwe\" { timeout: \"20s\" }\nroute GET /send/to:str = mailer.later.send(to)\n").unwrap();
     let m = run(&d.join("mailer.qwe"), 0, &["--workers", "8"], &[("QUILLO_SERVICE_SECRET", SECRET)]);
     let url = format!("http://127.0.0.1:{}", m.port);
     let env = [("QUILLO_SERVICE_SECRET", SECRET), ("QUILLO_SERVICE_MAILER", url.as_str())];

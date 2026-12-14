@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 const AT_ONCE: usize = 100;
 
 /// The program: `POST /take` adds one to the row `hot` in a transaction (an upsert, then a read
-/// of it), `POST /own/:i` the same on a row of its own; `GET /n` and `GET /own` count them.
+/// of it), `POST /own/i:str` the same on a row of its own; `GET /n` and `GET /own` count them.
 fn program(url: &str, mysql: bool, retries: bool) -> String {
     let upsert = if mysql {
         "db.exec(\"insert into q1168 (k, n) values (?, 1) on duplicate key update n = n + 1\", key)?"
@@ -43,7 +43,7 @@ fn add(key: str) {{
 }}
 
 route POST /take = add("hot")
-route POST /own/:i = add(`own${{i}}`)
+route POST /own/i:str = add(`own${{i}}`)
 route GET /n = str(db.one("select n from q1168 where k = 'hot'")?.n)
 route GET /own {{
     let rows = db.query("select n from q1168 where k <> 'hot'")?
@@ -286,7 +286,7 @@ fn a_transaction_waiting_for_a_mysql_connection_holds_no_thread() {
     let src = format!(
         r#"db.open("{}")
 
-route POST /slow/:i = db.transaction(() => {{
+route POST /slow/i:str = db.transaction(() => {{
     let r = db.one("select ? as i", i)?
     sleep(300)
     str(r.i)

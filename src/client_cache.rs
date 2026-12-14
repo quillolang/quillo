@@ -109,20 +109,9 @@ fn format_route_path(segs: &[crate::ast::Seg]) -> String {
         s.push('/');
         match seg {
             crate::ast::Seg::Lit(l) => s.push_str(l),
-            crate::ast::Seg::Param(name, ty, prefix) => {
-                s.push_str(prefix);
-                s.push(':');
-                s.push_str(name);
-                if let Some(t) = ty {
-                    s.push('(');
-                    s.push_str(t);
-                    s.push(')');
-                }
-            }
-            crate::ast::Seg::Rest(name) => {
-                s.push('*');
-                s.push_str(name);
-            }
+            // As the path writes it (FEEDBACK127.md, Q-2073; branch feedback123-130).
+            crate::ast::Seg::Param(name, ty, prefix) => s.push_str(&format!("{}{}:{}", prefix, name, ty.as_deref().unwrap_or("str"))),
+            crate::ast::Seg::Rest(name) => s.push_str(&format!("{}:path", name)),
         }
     }
     s

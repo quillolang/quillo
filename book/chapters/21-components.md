@@ -1241,7 +1241,7 @@ component App() {
     </div>
 }
 
-route GET /*rest = <html><body><App/></body></html>       // every path renders on the server
+route GET /rest:path = <html><body><App/></body></html>       // every path renders on the server
 ```
 
 And the pages it shows, with the `server fn`s that give them their data:
@@ -1318,7 +1318,7 @@ view Teapot(id: int) {
 }
 
 route GET / = <Layout title="Home"><main><h1>Home</h1></main></Layout>
-route GET /teapots/:id(int) = <Layout title="Teapots"><main><Teapot id={id}/></main></Layout>
+route GET /teapots/id:int = <Layout title="Teapots"><main><Teapot id={id}/></main></Layout>
 ```
 
 `/teapots/2` is sent with `<title>Teapot 2 · Shop</title>`, the layout's description, and
@@ -1363,7 +1363,7 @@ another path's: scheme, host, the [`--base`](#options-of-quillo-run) prefix, and
 path, for an `og:url`, a share link or an email:
 
 ```quillo
-route GET /posts/:id(int) = <html>
+route GET /posts/id:int = <html>
     <head><meta property="og:url" content={page_url()}/></head>
     <body><a href={page_url("/img/card.png")}>Card</a></body>
 </html>
@@ -1573,7 +1573,7 @@ grows on each. A note added from anywhere else (another tab, another visitor, a
       </section>
   }
 
-  route GET /threads/:id(int) = <html><body><Thread id={id}/></body></html>
+  route GET /threads/id:int = <html><body><Thread id={id}/></body></html>
   ```
 
   A reply on `/threads/7` shows on every page open on thread 7; pages on thread 8 do not

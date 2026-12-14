@@ -8,7 +8,7 @@
 db.open("data/{tenant}.db")
 service mailer = "mailer.qwe"
 
-route GET /rollback/:who = with_tenant("acme", () => {
+route GET /rollback/who:str = with_tenant("acme", () => {
     db.exec("create table if not exists orders (id integer primary key, who text)")
     db.transaction(() => {
         db.exec("insert into orders (who) values (?)", who)

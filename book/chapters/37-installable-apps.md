@@ -91,10 +91,10 @@ and three tags at the end of each page's `<head>`, 151 bytes with a theme colour
 - **A route of the program's own wins.** A route at the very path (`route GET
   /manifest.webmanifest = ...`) answers there, and Quillo adds no tags; one at
   `/apple-touch-icon.png` is the Apple icon, and pages get no Apple link. A route that takes
-  any path (`/*rest`, `/:page`, `files("public", path)`) is tried first, and wins only with
+  any path (`/rest:path`, `/page:str`, `files("public", path)`) is tried first, and wins only with
   a real answer: a `2xx` that is not HTML (a `public/manifest.webmanifest` of the program's,
-  served by `files()`) or a `3xx`. Anything else is Quillo's, so a last `route ANY /*rest`
-  for a 404 page, a front end's `route GET /*path = file("dist/index.html")`, and a group
+  served by `files()`) or a `3xx`. Anything else is Quillo's, so a last `route ANY /rest:path`
+  for a 404 page, a front end's `route GET /path:path = file("dist/index.html")`, and a group
   whose guard answers the browser's request (sent with no cookies) with a `401` keep the app
   installable. Nothing in the manifest or the icons is anyone's, so no guard holds them back.
 - **No service worker is needed to install**: Chrome stopped asking for one to install from
@@ -141,7 +141,7 @@ component Menu() {
 }
 
 route offline GET / = <html><head><title>Corner Shop</title></head><body><h1>Today</h1><Menu/></body></html>
-route offline GET /orders/:id(int) = <html><body><h1>Order {id}</h1></body></html>
+route offline GET /orders/id:int = <html><body><h1>Order {id}</h1></body></html>
 
 routes offline /help {
     route GET /returns = <html><body><h1>Returns</h1></body></html>
@@ -176,7 +176,7 @@ routes offline /help {
   opened) gets a page saying there is no connection, with a button to try again, named with
   `app.toml`'s `name` or "You are offline" (a `503`, `<html data-quillo-offline>`).
 - **Kept ahead**: as the worker installs, it keeps each offline route with no parameter in
-  its path (`/` and `/help/returns` above, not `/orders/:id`), with the files its page names
+  its path (`/` and `/help/returns` above, not `/orders/id:int`), with the files its page names
   (the runtime, the bundles, the sheets), so that a page never opened opens offline with its
   components working. A page with a parameter is kept once it is opened. The worker asks for
   them one at a time as a prefetch, which Quillo answers changing nothing (see
@@ -334,7 +334,7 @@ db.exec("create table if not exists orders (id integer primary key, user_id text
 fn staff(r) = session().role == "staff" ? r : respond(403, "staff only")
 
 routes /staff | staff {
-    route POST /orders/:id(int)/ship {
+    route POST /orders/id:int/ship {
         let o = db.one("update orders set shipped = 1 where id = ? returning user_id", id)
         notification.send(o.user_id, { title: "Shipped", body: `Order ${id} is on its way`, url: `/orders/${id}` })
     }
@@ -392,7 +392,7 @@ In the browser:
   fn staff(r) = session().role == "staff" ? r : respond(403, "staff only")
 
   routes /staff | staff {
-      route POST /orders/:id(int)/ship = notification.send(`order-${id}`, { title: "Shipped", url: "/thanks" })
+      route POST /orders/id:int/ship = notification.send(`order-${id}`, { title: "Shipped", url: "/thanks" })
   }
   ```
 

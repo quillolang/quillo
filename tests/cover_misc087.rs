@@ -595,7 +595,7 @@ routes offline /k | held {
 routes offline /ks | held_s {
     route GET /a = <html><body>{session().user}</body></html>
 }
-route GET /in/:who {
+route GET /in/who:str {
     set_session({ user: who })
     return "in"
 }

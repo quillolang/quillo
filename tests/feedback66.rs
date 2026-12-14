@@ -16,7 +16,7 @@ fn dir(name: &str, src: &str) -> PathBuf {
     d
 }
 
-const ROOM: &str = "channel.on(\"c\", (msg, peer) => null, { join: (peer) => true })\nroute GET / = \"hi\"\nroute GET /peers = len(channel.peers(\"c\"))\nroute GET /say/:n(int) {\n    let sent = 0\n    for i in 0..n {\n        sent = sent + channel.broadcast(\"c\", i)\n    }\n    sent\n}\n";
+const ROOM: &str = "channel.on(\"c\", (msg, peer) => null, { join: (peer) => true })\nroute GET / = \"hi\"\nroute GET /peers = len(channel.peers(\"c\"))\nroute GET /say/n:int {\n    let sent = 0\n    for i in 0..n {\n        sent = sent + channel.broadcast(\"c\", i)\n    }\n    sent\n}\n";
 
 fn until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
@@ -305,7 +305,7 @@ fn a_page_that_closes_or_hangs_up_is_let_go_and_its_place_given_back() {
 
 // ---- pages with live data (Q-954's second part) ----
 
-const LIVE: &str = "route GET / = \"hi\"\nroute GET /bump/:t {\n    publish(t)\n    \"ok\"\n}\n";
+const LIVE: &str = "route GET / = \"hi\"\nroute GET /bump/t:str {\n    publish(t)\n    \"ok\"\n}\n";
 
 fn seq(port: u16) -> u64 {
     let a = support::send(port, "GET", "/_quillo/live?since=0&t=x", &[], "");

@@ -15,18 +15,18 @@ itself, and the group's parameters are the routes' to use:
 routes /admin {
     route GET / = <AdminHome/>                      // GET /admin
     route GET /users = list_users()                 // GET /admin/users
-    route POST /users/:id(int)/ban { ban(id) }      // POST /admin/users/7/ban
+    route POST /users/id:int/ban { ban(id) }      // POST /admin/users/7/ban
 }
 
-routes /teams/:team(int) {
+routes /teams/team:int {
     route GET / = team_page(team)                   // GET /teams/7
     route GET /members = members(team)              // GET /teams/7/members
 }
 ```
 
-A typed parameter in the prefix (`:team(int)`) is matched and converted as in a route
+A typed parameter in the prefix (`team:int`) is matched and converted as in a route
 line, and a value that does not fit lets matching go on to the next route, so
-`/teams/abc` can still be answered by a later `route GET /teams/:slug`.
+`/teams/abc` can still be answered by a later `route GET /teams/slug:str`.
 
 The group's path starts with `/`: `routes admin-tools { ... }` is an error that says so
 (`` a group's path starts with `/`: `routes /admin-tools { ... }` ``) *(since 0.8.8: it
@@ -133,7 +133,7 @@ routes /api | api_key {
 
     routes /items | json_only {                      // /api/items, api_key then json_only
         route POST / = add_item(request.json)
-        route DELETE /:id(int) = remove_item(id)
+        route DELETE /id:int = remove_item(id)
     }
 }
 ```
@@ -153,7 +153,7 @@ routes /reports | signed_in with db, time {
 
 `quillo check` says it before the program runs, and the program refuses it as it runs:
 `` `http.post` needs the http effect, but `route GET /reports/daily` is declared `with db,
-time` ``. A route outside any group takes `with` the same way: `route GET /day/:d with db
+time` ``. A route outside any group takes `with` the same way: `route GET /day/d:str with db
 = ...` (see [Effects](#effects)).
 
 ## Tags for every route
@@ -169,7 +169,7 @@ routes offline /help {
 
 // Links in the letters the site sends: the writes are meant.
 routes writes /email | signed_in {
-    route GET /confirm/:code {
+    route GET /confirm/code:str {
         db.exec("update users set confirmed = 1 where id = ? and code = ?", session().user, code)
         redirect("/")
     }

@@ -171,7 +171,7 @@ for i in range(BOTS) { snakes = set(snakes, `bot${i}`, fresh(`bot ${i + 1}`, tru
 while len(keys(food)) < FOOD { add_food() }
 
 // More bots, from this machine: POST /bots/<n>.
-route POST /bots/:n(int) {
+route POST /bots/n:int {
     if request.ip != "127.0.0.1" && request.ip != "::1" { reply 403 "bots are added from this machine" }
     for _ in range(n) { snakes = set(snakes, `bot${hues}`, fresh(`bot ${hues + 1}`, true, new_colour(), 0)) }
     roster()

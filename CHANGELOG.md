@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+**Upgrading:** a route's path writes a parameter as `id:int`, and every program written for 0.9.3 or before stops with an error that names the rewrite until `quillo fix main.qwe` has rewritten its paths (see Changed).
+
+### Changed
+
+- A path parameter is written `name:type`, `/users/id:int`, and in no other way; the rest of the path is `rest:path` (`FEEDBACK127`, `Q-2073`, with `Q-2070` and `Q-2072`; the user's decisions of 2026-12-14: "only name:type no other options", "rest:path yes", "path only for typing"). The type was written in parentheses, `/users/:id(int)`, as no other framework writes one (there parentheses hold a pattern) and as nothing else in Quillo does (`fn f(id: int)`, `{ form: { age: int } }`); and a parameter with no type, `/users/:id`, was text, so that `id == 5` in its route was never true with nothing said.
+
+  ```quillo
+  route GET /users/id:int = `user ${id + 1}`
+  route GET /blog/slug:str = blog_post(slug)
+  route GET /@name:str = profile(name)
+  route GET /files/rest:path = file(`public/${rest}`)
+  routes /teams/team:int | member_of(team) { route POST /move { json: { to: int } } }
+  ```
+
+  - **Every parameter has a type**: `int`, `float`, `dec`, `num`, `str` or `date`, which take what they took in parentheses, and `path` for the rest of the path, last and alone in its piece. A piece with no `:` is text, so `/users/id` is the address `/users/id`.
+  - **The forms of 0.9.3 are errors that name the rewrite**, with no release that warns first: ``a path parameter is written `id:int`, as in `/users/id:int`, not `:id(int)`: `quillo fix` rewrites the program's paths``. `:id` is `id:str`, `*rest` is `rest:path`, and `*` alone is `rest:path`.
+  - **`quillo fix main.qwe` rewrites them**, in every file the program reads, those of the programs it mounts and calls as services too, and says each: `main.qwe:3: id:int (was :id(int))`. A route's line inside a text or a comment is left as it is, as are a file's byte-order mark and line ends. Where the program has another error, the paths are written all the same, and the error says so.
+  - **What other frameworks write says what to write here**: `/users/{id}` and `{id:int}`, `/users/:id(\d+)`, `/users/:id:int`, `/users/<int:id>`, `/users/[id]` and `/files/[...rest]`, and a type's name from another language (`id:integer` says `id:int`).
+  - **A route is named by its path as written** wherever Quillo names one: `quillo check`'s messages, the log, the debugger's frames, and a taken file's `routes` in `quillo.confirmed`. A `quillo.confirmed` written before is read as it is, `"GET /export/:id(int)"` as `GET /export/id:int`, so its routes stay served with no new `quillo confirm`; the next `quillo confirm` writes them the new way.
+  - Matching is as it was: the same pieces, read the same way at a request. OpenAPI (`quillo docs`) writes `/users/{id}` as before.
+
 ### Added
 
 - `date.valid(s, "time")`: whether text is a time of day as `date.at` takes it, `HH:MM` or `HH:MM:SS` (`FEEDBACK126`, `Q-2050`). A form's `<input type="time">` sends `14:30`, and the guide says to give it to `date.at`, which stops the request on anything else: a post made by hand with `25:99` answered 500, and no function checked a time (`date.valid("09:30")` is false, as a time is no date, and `date.valid(t, "time")` was refused). The same on the server and in the browser. `date.valid(s)` with no kind is unchanged.

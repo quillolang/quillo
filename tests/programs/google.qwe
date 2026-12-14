@@ -77,10 +77,10 @@ component AppLayout() {
 
 // ─── PUBLIC APP ROUTING OVERLAYS ───
 
-route GET /static/*path = files("public", path)
+route GET /static/path:path = files("public", path)
 
 // One route for every page: AppLayout picks what to show from the path
-route GET /*rest =
+route GET /rest:path =
     <html>
         <head>
             <meta charset="utf-8"/>

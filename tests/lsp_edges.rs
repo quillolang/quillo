@@ -234,7 +234,7 @@ fn keywords_are_explained_on_hover() {
     let mut s = Session::start();
     s.open(&uri, text);
     s.diags(&uri);
-    assert!(s.hover(&uri, 0, 2).starts_with("`route METHOD /path/:param"));
+    assert!(s.hover(&uri, 0, 2).starts_with("`route METHOD /path/name:type"));
     assert!(s.hover(&uri, 1, 8).contains("Declares the effects"));
     assert!(s.hover(&uri, 3, 2).contains("A name for this file only"));
     assert!(s.hover(&uri, 4, 2).contains("The default, said out loud"));

@@ -12,8 +12,8 @@ fn site(name: &str) -> (PathBuf, Interp) {
     let mut it = Interp::new(&d);
     it.load_source(
         r#"
-route GET /f/*path = file("public/" + path)
-route GET /v/*path = file("public/" + path, { cache: "1y" })
+route GET /f/path:path = file("public/" + path)
+route GET /v/path:path = file("public/" + path, { cache: "1y" })
 route GET /bad = file("public/a.txt", { cache: "soon" })
 "#,
         "app.qwe",

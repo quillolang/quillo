@@ -67,7 +67,7 @@ schedule("1h", clear_sessions)
 // Every day at 00:30 in Manila: matured deposits; on the 1st, the month's savings interest.
 schedule("30 16 * * *", daily)
 
-route GET /static/*path = files("public", path)
+route GET /static/path:path = files("public", path)
 
 // ---- public -------------------------------------------------------------------------
 
@@ -136,7 +136,7 @@ route GET /me {
     <Page title="My coop" me={u} here="/me"><MyCoop rates={deposit_rates()}/></Page>
 }
 
-route GET /me/accounts/:number {
+route GET /me/accounts/number:str {
     let u = signed_in_as("/me", ["member"])
     let a = db.one("select * from accounts where number = ? and member_id = ?", number, u.member_id) ?? reply 404 <NotFound me={u} what="No such account of yours"/>
     <Statement me={u} {a} entries={entries_of(a.id, 100)}/>
@@ -153,7 +153,7 @@ route GET /me/loans/new {
     <Page title="Apply for a loan" me={u} here="/me/loans"><LoanApplication products={active_products()} first_due={first_due()}/></Page>
 }
 
-route GET /me/loans/:number {
+route GET /me/loans/number:str {
     let u = signed_in_as("/me/loans", ["member"])
     <Page title={number} me={u} here="/me/loans"><LoanView {number} role="member"/></Page>
 }
@@ -172,7 +172,7 @@ route GET /me/help {
     </Page>
 }
 
-route GET /me/help/:id(int) {
+route GET /me/help/id:int {
     let u = signed_in_as("/me/help", ["member"])
     <Page title="Help desk" me={u} here="/me/help"><TicketThread {id} role="member"/></Page>
 }
@@ -191,7 +191,7 @@ route GET /store {
     <StoresPage me={u} rows={stores()}/>
 }
 
-route GET /store/:slug {
+route GET /store/slug:str {
     let u = signed_in("/store")
     let m = u.role == "member" ? db.one("select employer_id from members where id = ?", u.member_id) : null
     <Page title="Store" me={u} here="/store"><Shop {slug} member={u.role == "member"} can_salary={m.employer_id != null}/></Page>
@@ -221,19 +221,19 @@ route GET /office/members ? { q: str = "" } {
     <MembersPage me={u} {q} rows={search_members(q)}/>
 }
 
-route GET /office/members/:number {
+route GET /office/members/number:str {
     let u = signed_in_as("/office/members", ["clerk", "manager"])
     let m = member_by_number(number) ?? reply 404 <NotFound me={u} what={`No member ${number}`}/>
     let loans = db.query("select l.*, p.name as product from loans l join products p on p.id = l.product_id where l.member_id = ? order by l.id desc", m.id)
     <MemberDetail me={u} {m} accounts={accounts_of(m.id)} {loans}/>
 }
 
-route GET /office/loans/:number {
+route GET /office/loans/number:str {
     let u = signed_in_as("/office", ["clerk", "manager"])
     <Page title={number} me={u} here="/office"><LoanView {number} role={u.role}/></Page>
 }
 
-route GET /office/help/:id(int) {
+route GET /office/help/id:int {
     let u = signed_in_as("/office", ["clerk"])
     <Page title="Help desk" me={u} here="/office"><TicketThread {id} role="clerk"/></Page>
 }
@@ -246,7 +246,7 @@ route GET /office/payroll {
     </Page>
 }
 
-route GET /office/payroll/:id(int) {
+route GET /office/payroll/id:int {
     let u = signed_in_as("/office/payroll", ["clerk", "manager"])
     <Page title="Batch" me={u} here="/office/payroll"><BatchView {id} csv_href={`/office/payroll/${id}/csv`}/></Page>
 }
@@ -256,7 +256,7 @@ fn csv_answer(id: int) with db {
     respond(200, batch_csv(id), { "content-type": "text/csv; charset=utf-8", "content-disposition": `attachment; filename="${b.code}-${b.period}.csv"` })
 }
 
-route GET /office/payroll/:id(int)/csv {
+route GET /office/payroll/id:int/csv {
     signed_in_as("/office/payroll", ["clerk", "manager"])
     csv_answer(id)
 }
@@ -273,7 +273,7 @@ route GET /office/events {
     </Page>
 }
 
-route GET /office/events/:slug {
+route GET /office/events/slug:str {
     let u = signed_in_as("/office/events", ["clerk"])
     let e = db.one("select * from events where slug = ?", slug) ?? reply 404 <NotFound me={u} what="No such event"/>
     <Page title={e.title} me={u} here="/office/events"><CheckIn event_id={e.id} title={e.title}/></Page>
@@ -285,7 +285,7 @@ route GET /board = <Page title="Board" me={signed_in_as("/board", ["bod"])} here
 
 route GET /board/products = <Page title="Board" me={signed_in_as("/board", ["bod"])} here="/board/products"><BoardAgenda only="products"/></Page>
 
-route GET /board/loans/:number {
+route GET /board/loans/number:str {
     let u = signed_in_as("/board", ["bod"])
     <Page title={number} me={u} here="/board"><LoanView {number} role="bod"/></Page>
 }
@@ -299,7 +299,7 @@ route GET /products/new {
     <Page title="Design a product" me={u} here="/products"><Designer id={null} start={form_of(null)} status="draft" first_due={first_due()}/></Page>
 }
 
-route GET /products/:code {
+route GET /products/code:str {
     let u = signed_in_as("/products", ["manager"])
     let p = db.one("select * from products where code = ?", code) ?? reply 404 <NotFound me={u} what={`No product ${code}`}/>
     <Page title={p.name} me={u} here="/products">
@@ -368,12 +368,12 @@ route GET /payroll {
     </Page>
 }
 
-route GET /payroll/:id(int) {
+route GET /payroll/id:int {
     let u = signed_in_as("/payroll", ["employer"])
     <Page title="Batch" me={u} here="/payroll"><BatchView {id} csv_href={`/payroll/${id}/csv`}/></Page>
 }
 
-route GET /payroll/:id(int)/csv {
+route GET /payroll/id:int/csv {
     let u = signed_in_as("/payroll", ["employer"])
     let b = db.one("select employer_id from batches where id = ?", id)
     if b == null || b.employer_id != u.employer_id { reply 404 "No such batch" }

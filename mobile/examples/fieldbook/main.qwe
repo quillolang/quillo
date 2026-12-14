@@ -20,7 +20,7 @@ use "ui/device.qwe"
 
 route GET / = <Page title="Fieldbook" here="/"><NoteList initial={load_notes()}/></Page>
 route GET /new = <Page title="New note" here="/new"><Capture/></Page>
-route GET /n/:id(int) {
+route GET /n/id:int {
     let n = note_of(id) ?? reply 404 <Page title="Not found" here="/"><p.empty>No such note.</p></Page>
     <Page title={n.title} here="/"><NoteView initial={n}/></Page>
 }
@@ -28,5 +28,5 @@ route GET /probe = <Page title="What this phone can do" here="/probe"><Probe/></
 route GET /device = <Page title="This device" here="/device"><DevicePage p={platform()} beat={last_beat()}/></Page>
 route GET /export.csv = respond(200, notes_csv(), { "content-type": "text/csv; charset=utf-8", "content-disposition": "attachment; filename=\"fieldbook.csv\"" })
 
-route GET /media/*path = file("media/" + path, { cache: "1d" })
-route GET /static/*path = files("public", path)
+route GET /media/path:path = file("media/" + path, { cache: "1d" })
+route GET /static/path:path = files("public", path)

@@ -124,7 +124,7 @@ mod q1700_spare_stacks {
     }
     return 1 + deepwait(n - 1)
 }
-route GET /deepwait/:n(int) = str(deepwait(n))
+route GET /deepwait/n:int = str(deepwait(n))
 route GET /hello = "hello"
 "#;
 
@@ -201,7 +201,7 @@ route GET /hello = "hello"
 mod q1702_heap_given_back {
     use super::*;
 
-    const HOLD: &str = r#"route GET /hold/:n(int) {
+    const HOLD: &str = r#"route GET /hold/n:int {
     let xs = range(0, n) | map((i) => { id: i, name: "item " + str(i) })
     sleep(100)
     return str(len(xs))

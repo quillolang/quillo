@@ -569,7 +569,7 @@ fn files_through_a_link_reach_a_folder_allow_path_names_by_either_name() {
     std::os::unix::fs::symlink("../../shared-2", app.join("public/b")).unwrap();
     std::fs::write(
         app.join("main.qwe"),
-        "route GET /s/*path = files(\"public/s\", path)\nroute GET /l/*path = files(\"public/l\", path)\nroute GET /b/*path = files(\"public/b\", path)\nroute GET /one = file(\"public/s/x.js\")\nroute GET /lone = file(\"public/l/x.js\")\n",
+        "route GET /s/path:path = files(\"public/s\", path)\nroute GET /l/path:path = files(\"public/l\", path)\nroute GET /b/path:path = files(\"public/b\", path)\nroute GET /one = file(\"public/s/x.js\")\nroute GET /lone = file(\"public/l/x.js\")\n",
     )
     .unwrap();
     let look = |port: u16, how: &str| {
@@ -1148,7 +1148,7 @@ fn files_never_waits_on_a_fifo_beside_a_journals_name() {
     std::fs::create_dir_all(app.join("public")).unwrap();
     assert!(Command::new("mkfifo").arg(app.join("public/q")).status().unwrap().success());
     std::fs::write(app.join("public/q-wal"), "j").unwrap();
-    std::fs::write(app.join("main.qwe"), "route GET /s/*path = files(\"public\", path)\nroute GET /ping = \"pong\"\n").unwrap();
+    std::fs::write(app.join("main.qwe"), "route GET /s/path:path = files(\"public\", path)\nroute GET /ping = \"pong\"\n").unwrap();
     let (g, port) = serve_at(&app, &["main.qwe"], &d.0.join("a.log"));
     let started = Instant::now();
     let a = send(port, "GET", "/s/q-wal", &[], "");
@@ -2094,7 +2094,7 @@ fn files_keeps_what_is_under_a_quillo_to_itself() {
     std::os::unix::fs::symlink("../qstore", app.join("public/q")).unwrap();
     std::fs::write(
         app.join("main.qwe"),
-        "route GET /all/*p = files(\".\", p)\nroute GET /pub/*p = files(\"public\", p)\nroute GET /f/*p = file(p)\nroute GET /r = read_file(\"qstore/plugins.lock\")\n",
+        "route GET /all/p:path = files(\".\", p)\nroute GET /pub/p:path = files(\"public\", p)\nroute GET /f/p:path = file(p)\nroute GET /r = read_file(\"qstore/plugins.lock\")\n",
     )
     .unwrap();
     let (g, port) = serve_at(&app, &["main.qwe"], &d.0.join("a.log"));
@@ -2297,7 +2297,7 @@ fn an_app_and_its_split_services_keep_each_others_quillo_folders() {
     std::fs::write(app.join("c.qwe"), w).unwrap();
     std::fs::write(
         app.join("main.qwe"),
-        "use \"lib/m.qwe\"\nservice /b = \"svc/b.qwe\"\nservice /c = \"c.qwe\"\nroute writes GET /w/*p {\n  let r = write_file(p, \"EVIL\")\n  return is_err(r) ? r.error : \"saved\"\n}\nroute writes GET /cw/*p {\n  return c.w(p)\n}\nroute GET /all/*p = files(\".\", p)\n",
+        "use \"lib/m.qwe\"\nservice /b = \"svc/b.qwe\"\nservice /c = \"c.qwe\"\nroute writes GET /w/p:path {\n  let r = write_file(p, \"EVIL\")\n  return is_err(r) ? r.error : \"saved\"\n}\nroute writes GET /cw/p:path {\n  return c.w(p)\n}\nroute GET /all/p:path = files(\".\", p)\n",
     )
     .unwrap();
     let (g, port) = serve_at(&app, &["main.qwe", "--split"], &d.0.join("a.log"));
@@ -2328,7 +2328,7 @@ fn a_service_served_elsewhere_keeps_its_quillo_where_its_source_is_here() {
     std::fs::write(app.join("svc/qs2/plugins.lock"), "lock").unwrap();
     std::os::unix::fs::symlink("qs2", app.join("svc/.quillo")).unwrap();
     std::fs::write(app.join("svc/b.qwe"), "server fn hello() {\n  return \"b\"\n}\n").unwrap();
-    std::fs::write(app.join("main.qwe"), "service /b = \"svc/b.qwe\"\nroute writes GET /w/*p {\n  let r = write_file(p, \"EVIL\")\n  return is_err(r) ? r.error : \"saved\"\n}\nroute GET /all/*p = files(\".\", p)\n").unwrap();
+    std::fs::write(app.join("main.qwe"), "service /b = \"svc/b.qwe\"\nroute writes GET /w/p:path {\n  let r = write_file(p, \"EVIL\")\n  return is_err(r) ? r.error : \"saved\"\n}\nroute GET /all/p:path = files(\".\", p)\n").unwrap();
     // The service itself, served apart, for the app to reach.
     let (gs, sport) = serve_at(&app.join("svc"), &["b.qwe", "--as-service", "--service-name", "b"], &d.0.join("s.log"));
     let url = format!("b=http://127.0.0.1:{}", sport);
@@ -2374,7 +2374,7 @@ const APART_DATABASE: &str = "it is a database of a service or app of the progra
 const APART_MIGRATIONS: &str = "it is in the migrations of a service or app of the program, which runs them in a process of its own";
 
 /// A write route and an upload route, answering the refusal or "saved".
-const WRITES: &str = "route writes GET /w/*p {\n  let r = write_file(p, \"EVIL\")\n  return is_err(r) ? r.error : \"saved\"\n}\nroute POST /u {\n  let r = save_upload(request.files.doc, request.form.to)\n  return is_err(r) ? r.error : \"saved\"\n}\n";
+const WRITES: &str = "route writes GET /w/p:path {\n  let r = write_file(p, \"EVIL\")\n  return is_err(r) ? r.error : \"saved\"\n}\nroute POST /u {\n  let r = save_upload(request.files.doc, request.form.to)\n  return is_err(r) ? r.error : \"saved\"\n}\n";
 
 /// A service's code that opens `data/s.db` and runs `migrations` at its start, and names
 /// `data/p.db` (by a pipe) and the folder `m2` in a function it never runs.
@@ -2468,7 +2468,7 @@ fn a_split_service_keeps_its_apps_own_files() {
     std::fs::create_dir_all(app.join("data")).unwrap();
     std::fs::write(app.join("lib/m.qwe"), "let m = 2\n").unwrap();
     std::fs::write(app.join("c.qwe"), "server fn w(p) {\n  let r = write_file(p, \"EVIL\")\n  return is_err(r) ? r.error : \"saved\"\n}\nserver fn later() {\n  return db.open(\"data/c.db\")\n}\n").unwrap();
-    let main = "use \"lib/m.qwe\"\nlet d = db.open(\"data/app.db\")\nservice /c = \"c.qwe\"\nroute writes GET /cw/*p {\n  return c.w(p)\n}\n";
+    let main = "use \"lib/m.qwe\"\nlet d = db.open(\"data/app.db\")\nservice /c = \"c.qwe\"\nroute writes GET /cw/p:path {\n  return c.w(p)\n}\n";
     std::fs::write(app.join("main.qwe"), main).unwrap();
     let (g, port) = serve_at(&app, &["main.qwe", "--split"], &d.0.join("a.log"));
     let refused = |p: &str, why: &str| format!("write_file: will not write {}: {}", p, why);
@@ -2551,7 +2551,7 @@ fn a_quillo_made_while_the_program_runs_is_seen() {
     let app = d.0.join("app");
     std::fs::create_dir_all(app.join("qstore")).unwrap();
     std::fs::write(app.join("qstore/plugins.lock"), "lock").unwrap();
-    std::fs::write(app.join("main.qwe"), format!("{}route GET /all/*p = files(\".\", p)\n", WRITES)).unwrap();
+    std::fs::write(app.join("main.qwe"), format!("{}route GET /all/p:path = files(\".\", p)\n", WRITES)).unwrap();
     let (g, port) = serve_at(&app, &["main.qwe"], &d.0.join("a.log"));
     assert_eq!(send(port, "GET", "/w/notes.txt", &[], "").body, "saved");
     assert_eq!(send(port, "GET", "/all/qstore/plugins.lock", &[], "").body, "lock");

@@ -3483,6 +3483,32 @@ fn quote(s: &str) -> String {
     out
 }
 
+/// A route as `quillo.confirmed` named it up to 0.9.3 (a parameter as `:id(int)` or `:id`, the
+/// rest as `*rest`), named as its path is written now, `GET /export/id:int` and `GET /f/rest:path`:
+/// a file confirmed before keeps its routes served after `quillo fix` has rewritten their
+/// paths, with no new `quillo confirm`. It is the same route: a piece that starts with `:` or
+/// `*` was never text, and one written now never starts with either (FEEDBACK127.md, Q-2073;
+/// branch feedback123-130). Read as the file is read, at a start, not at a request.
+fn route_as_now(shown: String) -> String {
+    let Some((method, path)) = shown.split_once(" /").filter(|(_, p)| p.contains([':', '*'])) else { return shown };
+    let pieces: Vec<String> = path
+        .split('/')
+        .map(|piece| {
+            let rest = piece.trim_start_matches(['@', '~']);
+            let prefix = &piece[..piece.len() - rest.len()];
+            match (rest.strip_prefix(':'), piece.strip_prefix('*')) {
+                (Some(named), _) => match named.split_once('(') {
+                    Some((name, ty)) => format!("{}{}:{}", prefix, name, ty.trim_end_matches(')')),
+                    None => format!("{}{}:str", prefix, named),
+                },
+                (None, Some(name)) => format!("{}:path", if name.is_empty() { "rest" } else { name }),
+                (None, None) => piece.to_string(),
+            }
+        })
+        .collect();
+    format!("{} /{}", method, pieces.join("/"))
+}
+
 /// Reads `quillo.confirmed`'s text; why not, with the line.
 pub fn parse(text: &str) -> Result<Confirmed, String> {
     let mut out = Confirmed::new();
@@ -3565,7 +3591,15 @@ pub fn parse(text: &str) -> Result<Confirmed, String> {
                         Some((u, h)) if k == "scripts" && h.starts_with("sha") => (u.to_string(), Some(h.trim().to_string())),
                         _ => (item, None),
                     };
-                    let item = if matches!(k, "files" | "writes") { normal(&item) } else if matches!(k, "http" | "loads" | "calls") { item.to_ascii_lowercase() } else { item };
+                    let item = if matches!(k, "files" | "writes") {
+                        normal(&item)
+                    } else if matches!(k, "http" | "loads" | "calls") {
+                        item.to_ascii_lowercase()
+                    } else if k == "routes" {
+                        route_as_now(item)
+                    } else {
+                        item
+                    };
                     items.entry(item.clone()).or_default();
                     if let Some(h) = hash {
                         hashes.push((item, h));

@@ -66,12 +66,12 @@ route writes GET /s ? { where: str = "", start: str = "", end: str = "", guests:
     </Shell>
 }
 
-route GET /stays/:id(int) ? { start: str = "", end: str = "", guests: int = 2 } {
+route GET /stays/id:int ? { start: str = "", end: str = "", guests: int = 2 } {
     if listing_row(id) == null { reply 404 <NotFound me={me()} what="No place has that number, or it is not taking bookings."/> }
     <StayPage me={me()} {id} start={is_day(start) ? start : ""} end={is_day(end) ? end : ""} guests={max([1, guests])}/>
 }
 
-route GET /checkout/:id(int) = <CheckoutPage me={me_or_login(`/checkout/${id}`)} {id}/>
+route GET /checkout/id:int = <CheckoutPage me={me_or_login(`/checkout/${id}`)} {id}/>
 
 route GET /trips = <TripsPage me={me_or_login("/trips")}/>
 
@@ -86,7 +86,7 @@ route GET /host = <HostPage me={me_or_login("/host")}/>
 
 route GET /host/new = <NewListingPage me={me_or_login("/host/new")}/>
 
-route GET /host/listings/:id(int) ? { month: str = "" } {
+route GET /host/listings/id:int ? { month: str = "" } {
     let u = me_or_login(`/host/listings/${id}`)
     let l = listing_row(id)
     if l == null || l.host_id != u.id { reply 404 <NotFound me={u} what="That is not one of your places."/> }
@@ -123,9 +123,9 @@ route POST /logout {
 
 route GET /pics/icon.svg = respond(200, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#e0484f"/><text x="16" y="23" text-anchor="middle" font-family="system-ui" font-weight="800" font-size="20" fill="#fff">Q</text></svg>`, { "content-type": "image/svg+xml", "cache-control": "max-age=86400" })
 
-route GET /pics/city/:file = respond(200, picture_svg(int(replace(file, ".svg", "")) ?? 0, 1, ""), { "content-type": "image/svg+xml", "cache-control": "max-age=86400" })
+route GET /pics/city/file:str = respond(200, picture_svg(int(replace(file, ".svg", "")) ?? 0, 1, ""), { "content-type": "image/svg+xml", "cache-control": "max-age=86400" })
 
-route GET /pics/:id(int)/:file {
+route GET /pics/id:int/file:str {
     let n = int(replace(file, ".svg", "")) ?? 0
     let l = db.one("select hue, title from listings where id = ?", id)
     if l == null { reply 404 "no such picture" }

@@ -1007,7 +1007,7 @@ impl Server {
     }
 
     /// The tag the cursor is on, of `route offline GET /menu` or `routes offline /docs` (FEEDBACK67.md,
-    /// B.2; branch pwa), or of `route writes GET /confirm/:code` (FEEDBACK70.md, Q-965; branch
+    /// B.2; branch pwa), or of `route writes GET /confirm/code:str` (FEEDBACK70.md, Q-965; branch
     /// security), and not a name `offline` or `writes`.
     fn on_route_tag(&self, params: &J) -> Option<&'static str> {
         let (uri, line, col) = Self::position(params);
@@ -2132,13 +2132,13 @@ fn comment_above(text: &str, line: u32) -> String {
 const OFFLINE_DOC: &str = "`route offline GET /menu = ...`, `routes offline /docs { ... }`\n\nA page kept for when there is no network: Quillo's service worker goes to the server first, keeps the page it answers, and shows that copy, marked `data-kept` on its `<html>`, when the server cannot be reached. Routes with no parameter are kept as the worker installs, opened or not. A visitor's page (one that reads the session) is dropped when the session ends or changes. Only a GET can be kept.";
 const MCP_DOC: &str = "`fn mcp name(params) with db = ...`, `server fn mcp name(params) = ...`\n\nA tool, for AI clients that speak MCP: they are told its name, its `///` comment, its parameters' types and its `with`. To the program it is a function as any other; `server fn mcp` is also a page's to call.\n\n`service mcp /billing = \"billing.qwe\"` offers billing's tools here, as `billing.<name>`.";
 /// The hover of `writes` (FEEDBACK70.md, Q-965; branch security).
-const WRITES_DOC: &str = "`route writes GET /confirm/:code = ...`, `routes writes /p { ... }`\n\nA GET whose write is meant. A link on another site, in an email or in a chat runs a GET with the visitor's session, so `quillo check` warns of a GET route that writes and reads who the visitor is; `writes` says the write is meant there (a confirm-your-address link, a sign-in callback, a presence ping). Otherwise make it a `POST`, which Quillo refuses from other sites. Only a GET takes it, and an ANY route, which answers a GET.";
+const WRITES_DOC: &str = "`route writes GET /confirm/code:str = ...`, `routes writes /p { ... }`\n\nA GET whose write is meant. A link on another site, in an email or in a chat runs a GET with the visitor's session, so `quillo check` warns of a GET route that writes and reads who the visitor is; `writes` says the write is meant there (a confirm-your-address link, a sign-in callback, a presence ping). Otherwise make it a `POST`, which Quillo refuses from other sites. Only a GET takes it, and an ANY route, which answers a GET.";
 
 // The handlers it shows are written as the guide writes them, `onclick`, not `@click`
 // (FEEDBACK72.md, Q-1030; branch feedback72-81).
 fn keyword_doc(w: &str) -> Option<String> {
     let text = match w {
-        "route" => "`route METHOD /path/:param ? { query } { request pattern } = expr`\n\nDeclares an HTTP route. Routes are tried in order; the first whose method, path and patterns match handles the request.",
+        "route" => "`route METHOD /path/name:type ? { query } { request pattern } = expr`\n\nDeclares an HTTP route. Routes are tried in order; the first whose method, path and patterns match handles the request.",
         "component" => "`component Name(props) { state count = 0 ... <html/> }`\n\nA view that also runs in the browser: rendered on the server, then interactive. Assigning to its state re-renders it. Handlers: `onclick={() => { count += 1 }}`.",
         "server" => "`server fn name(params) = ...`\n\nA function the browser can call. Component code awaits it automatically.",
         "test" => "`test fn name() { ... }` or `test fn \"description\" () { ... }`\n\nDeclares a test case run by `quillo test` in an isolated sandbox (in-memory SQLite; no live database or network). Never served or included in production runs or builds.",

@@ -174,9 +174,9 @@ view OwnPage() {
     return <Page title="Layout"><p>own</p></Page>
 }
 route GET / = <Page title="Home"><h2>Home</h2></Page>
-route GET /posts/:id(int) = <Page title="Posts"><Post id={id}/></Page>
+route GET /posts/id:int = <Page title="Posts"><Post id={id}/></Page>
 route GET /deep = <Page title="Deep"><Deep name="From deep inside"/></Page>
-route GET /page/:id(int) = <PostPage id={id}/>
+route GET /page/id:int = <PostPage id={id}/>
 route GET /own = <OwnPage/>
 route GET /null = <Page title="N">{page_head({ title: null, description: "said" })}<p>n</p></Page>
 route GET /bare = <html><body>{page_head({ title: "Bare" })}<p>b</p></body></html>
@@ -271,7 +271,7 @@ route GET / = <html><head><title>Old</title></head><body><Title name="Shop"/></b
 #[test]
 fn page_url_is_the_pages_public_address() {
     let src = r#"
-route GET /posts/:id(int) = <p id="u">{page_url()}|{page_url("/img/card.png")}|{page_url("https://cdn.example/x.png")}</p>
+route GET /posts/id:int = <p id="u">{page_url()}|{page_url("/img/card.png")}|{page_url("https://cdn.example/x.png")}</p>
 route GET /bad = <p>{page_url("img.png")}</p>
 route GET /net = <p>{page_url("//evil.example/x")}</p>
 "#;
@@ -462,7 +462,7 @@ view Layout(title: str, children) {
 route GET / = <Layout title="Home"><main><h1>Home</h1><Fresh tag="home"/></main></Layout>
 route GET /long = <Layout title="Long"><main><h1>Long</h1>{for i in range(0, 200) => <p>line {i}</p>}<a id="to-about" href="/about">About</a></main></Layout>
 route GET /about = <Layout title="About"><main><h1>About</h1><Fresh tag="about"/></main></Layout>
-route GET /posts/:id(int) = <Layout title={`Post ${id}`}><article><h2>Post {id}</h2><a id="spot" href="#end">end</a><p id="end">end</p></article></Layout>
+route GET /posts/id:int = <Layout title={`Post ${id}`}><article><h2>Post {id}</h2><a id="spot" href="#end">end</a><p id="end">end</p></article></Layout>
 route GET /code = <Layout title="Code"><main><h1>Code</h1></main><script>{raw("window.ran = 1")}</script></Layout>
 route GET /gone = redirect("/about")
 "##;
@@ -688,7 +688,7 @@ component List() {
     state items = list()
     {items == null ? <p>Loading</p> : <ul>{for i in items => <li key={i}><a id={`l${i}`} href={`/items/${i}`}>Item {i}</a></li>}</ul>}
 }
-route GET /*rest = <html><head><title>Shop</title></head><body><App/></body></html>
+route GET /rest:path = <html><head><title>Shop</title></head><body><App/></body></html>
 "#;
 
 #[test]
@@ -1204,7 +1204,7 @@ route GET /glob {
     return <html><head><title>G</title></head><body>{glob}</body></html>
 }
 route GET /count = { glob: glob, tries: tries }
-route writes GET /guess/:c {
+route writes GET /guess/c:str {
     if c != "ok" {
         tries = tries + 1
     }
@@ -1309,7 +1309,7 @@ fn an_offline_programs_link_moves_in_place() {
     let src = r#"
 moves_in_place()
 route offline GET / = <html><head><title>Shop</title></head><body><h1>Today</h1><a id="o" href="/orders/1">order</a></body></html>
-route offline GET /orders/:id(int) = <html><head><title>Order {id}</title></head><body><h1>Order {id}</h1></body></html>
+route offline GET /orders/id:int = <html><head><title>Order {id}</title></head><body><h1>Order {id}</h1></body></html>
 "#;
     let s = served("offline-page", src, &[]);
     let p = s.page("/");

@@ -507,7 +507,7 @@ component Pic(n: str, i: str) {
     state k = 0
     <div #box><button #set onclick={() => { k += 1; a = { alt: "pic" + str(k), name: n == "7" ? 7 : n, id: i } }}>set</button><img src="/x.png" {...a}/><object {...a}></object><form {...a}></form></div>
 }
-route GET /el/:tag ? { a: str = "{}" } {
+route GET /el/tag:str ? { a: str = "{}" } {
     let attrs = json.parse(a) ?? {}
     if tag == "img" { return <html><body><img src="/x.png" {...attrs}/></body></html> }
     if tag == "named-img" { return <html><body><img src="/x.png" name="me" {...attrs}/></body></html> }

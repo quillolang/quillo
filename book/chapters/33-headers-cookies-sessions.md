@@ -170,7 +170,7 @@ let CORS = {
     "access-control-allow-headers": "content-type, authorization",
 }
 
-route OPTIONS /api/*rest = respond(204, null, CORS)
+route OPTIONS /api/rest:path = respond(204, null, CORS)
 route GET /api/items = respond(200, items(), CORS)
 ```
 
@@ -484,7 +484,7 @@ main.qwe:9: warning: `GET /dashboard` writes (`set_session`, in `touch`) and rea
 ```
 
 Make such a route a `POST`, from a form or a button. Where the write is meant, say so
-after `route`: `route writes GET /confirm/:code = ...`; after `routes`, `writes` tags each
+after `route`: `route writes GET /confirm/code:str = ...`; after `routes`, `writes` tags each
 `GET` and `ANY` route of the group. Three or more routes warned of through one write (a
 helper they all call) are said once, at the write.
 

@@ -44,7 +44,7 @@ fn the_root_is_a_slash_and_two_methods_share_a_path() {
 fn path_parameters_keep_their_types_and_a_rest_is_a_string() {
     let doc = doc_of(
         "params",
-        "route GET /a/:n(int)/:x(float)/:v(num)/:d(dec)/:on(date)/:s(str)/:plain = 1\nroute GET /files/*tail = tail\nroute GET /all/* = rest\n",
+        "route GET /a/n:int/x:float/v:num/d:dec/on:date/s:str/plain:str = 1\nroute GET /files/tail:path = tail\nroute GET /all/rest:path = rest\n",
     );
     let p = &doc["paths"]["/a/{n}/{x}/{v}/{d}/{on}/{s}/{plain}"]["get"]["parameters"];
     let schemas: Vec<&Value> = p.as_array().unwrap().iter().map(|x| &x["schema"]).collect();
@@ -188,7 +188,7 @@ fn a_file_that_cannot_be_read_or_parsed_is_an_error_with_its_name() {
 fn a_running_program_describes_its_own_and_its_mounts() {
     let dir = temp_dir("describe-interp");
     std::fs::write(dir.join("sub.qwe"), "route GET /inner = 1\nserver fn deep() = 1\n").unwrap();
-    let src = "mount /sub = \"sub.qwe\"\nfn hidden() = 1\nserver fn zeta() = 1\nserver fn alpha(n: int) -> int = n\nroute GET /outer/:id(int) = id\n";
+    let src = "mount /sub = \"sub.qwe\"\nfn hidden() = 1\nserver fn zeta() = 1\nserver fn alpha(n: int) -> int = n\nroute GET /outer/id:int = id\n";
     let mut it = Interp::new(dir.to_str().unwrap());
     it.load_source(src, "main.qwe").unwrap();
     let doc = of_interp(&it, "mine");

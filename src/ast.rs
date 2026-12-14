@@ -446,9 +446,11 @@ pub struct RecField {
 #[derive(Debug, Clone)]
 pub enum Seg {
     Lit(String),
-    /// `:name`, `:name(int)`; the last is what the piece starts with before the parameter,
-    /// `@` in `/@:name`, a profile's address (FEEDBACK53.md, Q-683; branch main), or "".
+    /// `name:str` (no type here: text is taken as it comes), `name:int`; the last is what the
+    /// piece starts with before the parameter, `@` in `/@name:str`, a profile's address
+    /// (FEEDBACK53.md, Q-683; branch main), or "".
     Param(String, Option<String>, String),
+    /// `name:path`: the rest of the path.
     Rest(String),
 }
 
@@ -485,33 +487,32 @@ pub struct RouteDef {
     /// Quillo's service worker keeps (see `Interp::middleware_beyond`; FEEDBACK67.md, B.2, review;
     /// branch pwa).
     pub middleware_beyond: std::sync::OnceLock<bool>,
-    /// `route GET /report/:day with db { ... }`: what its body, and the middleware of its
+    /// `route GET /report/day:str with db { ... }`: what its body, and the middleware of its
     /// groups, may do; the group's `with` narrowed by its own (branch feedback40-43).
     pub effects: Option<Vec<String>>,
     /// The same as a function the runtime holds while the route runs, for its messages
-    /// (`route GET /report/:day` is declared `with db`); made by `limited`.
+    /// (`route GET /report/day:str` is declared `with db`); made by `limited`.
     pub limit: Option<Arc<FnDef>>,
     /// `route offline GET /menu`, or a GET route in `routes offline /docs { ... }`: its page is
     /// kept by Quillo's service worker, for when there is no network (FEEDBACK67.md, B.2; branch
     /// pwa).
     pub offline: bool,
-    /// `route writes GET /confirm/:code`, or a GET route in `routes writes /p { ... }`: the GET
+    /// `route writes GET /confirm/code:str`, or a GET route in `routes writes /p { ... }`: the GET
     /// writes on purpose, so `quillo check` does not warn that a link from another site runs its
     /// write with the visitor's session (FEEDBACK70.md, Q-965; branch security).
     pub writes: bool,
 }
 
 impl RouteDef {
-    /// `GET /report/:day`, as written.
+    /// `GET /report/day:date`, as written.
     pub fn shown(&self) -> String {
         let mut s = String::new();
         for seg in &self.path {
             s.push('/');
             match seg {
                 Seg::Lit(l) => s.push_str(l),
-                Seg::Param(n, Some(t), p) => s.push_str(&format!("{}:{}({})", p, n, t)),
-                Seg::Param(n, None, p) => s.push_str(&format!("{}:{}", p, n)),
-                Seg::Rest(n) => s.push_str(&format!("*{}", n)),
+                Seg::Param(n, t, p) => s.push_str(&format!("{}{}:{}", p, n, t.as_deref().unwrap_or("str"))),
+                Seg::Rest(n) => s.push_str(&format!("{}:path", n)),
             }
         }
         if s.is_empty() {
@@ -519,7 +520,7 @@ impl RouteDef {
         }
         // A guarded group's hidden route is its group, in what a message says of it.
         if self.method == GUARD_METHOD {
-            let group = s.strip_suffix("/*__rest").unwrap_or(&s);
+            let group = s.strip_suffix("/__rest:path").unwrap_or(&s);
             return format!("routes {}", if group.is_empty() { "/" } else { group });
         }
         format!("{} {}", self.method, s)

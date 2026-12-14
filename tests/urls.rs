@@ -190,7 +190,7 @@ fn load(cases: &[(Case, &str)], args: &[&str], at: &str, wait_ms: u32) -> Page {
         tags.push_str(&format!("<Case{i}/>"));
     }
     let program = format!(
-        "{uses}route GET /assets/*path = file(\"public/\" + path)\n{components}route GET / = <html><head><title>urls</title></head><body>{tags}</body></html>\n"
+        "{uses}route GET /assets/path:path = file(\"public/\" + path)\n{components}route GET / = <html><head><title>urls</title></head><body>{tags}</body></html>\n"
     );
     std::fs::write(dir.join("main.qwe"), &program).unwrap();
     let script = dir.join("page.js");

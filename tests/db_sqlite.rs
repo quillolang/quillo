@@ -578,7 +578,7 @@ fn at_of(c: &rusqlite::Connection) -> i64 {
     c.query_row("select at from _quillo_later", [], |r| r.get(0)).unwrap()
 }
 
-const FRONT: &str = "service mailer = \"mailer.qwe\"\nroute GET /send/:to = mailer.later.send(to)\n";
+const FRONT: &str = "service mailer = \"mailer.qwe\"\nroute GET /send/to:str = mailer.later.send(to)\n";
 
 #[test]
 fn a_call_made_later_is_left_alone_by_a_server_that_cannot_take_it() {

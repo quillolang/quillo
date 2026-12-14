@@ -700,3 +700,273 @@ fn q2051_what_no_question_mark_of_the_test_ended_is_said_as_before() {
     assert!(failure_of(&said, "an_assert").starts_with("tests/a.qwe:28: "), "{}", said);
     assert!(!said.contains("gave an error"), "{}", said);
 }
+
+// ---- FEEDBACK127, Q-2073: a path parameter is `name:type`, the rest of the path `rest:path` --
+
+/// `quillo <args>` in `dir`: its exit code, and what it printed (stdout, then stderr).
+fn quillo_in(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(args).current_dir(dir).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(std::process::Stdio::null()).output().unwrap();
+    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+fn read(dir: &Path, f: &str) -> String {
+    std::fs::read_to_string(dir.join(f)).unwrap()
+}
+
+const FIX_SAYS: &str = ": `quillo fix` rewrites the program's paths";
+
+#[test]
+fn q2073_a_parameter_is_its_name_and_its_type_at_a_request() {
+    let app = App::new(
+        "q2073-serve",
+        &[(
+            "main.qwe",
+            "route GET /u/id:int = `int ${id + 1} ${type_of(id)}`\n\
+             route GET /u/id:str = `text ${id} ${type_of(id)}`\n\
+             route GET /f/x:float = `float ${type_of(x)}`\n\
+             route GET /d/amount:dec = `dec ${amount + 1}`\n\
+             route GET /n/v:num = `num ${type_of(v)}`\n\
+             route GET /day/d:date = `day ${d}`\n\
+             route GET /@who:str = `profile ${who}`\n\
+             route GET /~who:str/x = `home ${who}`\n\
+             route GET /users/id = \"the text id\"\n\
+             route GET /gr\u{f6}\u{df}e/gr\u{f6}\u{df}e:int = `size ${gr\u{f6}\u{df}e * 2}`\n\
+             route GET /int/int:int = `named int ${int}`\n\
+             routes /teams/team:int {\n    route GET /m/member:str = `team ${team + 1} ${member}`\n    route GET /files/rest:path = `team ${team} rest ${rest}`\n}\n\
+             route GET /files/rest:path = `rest [${rest}]`\n\
+             route GET /all:path = `all [${all}]`\n",
+        )],
+    );
+    assert_eq!(app.check(), Vec::<String>::new());
+    let s = support::serve(&app.0.join("main.qwe"), &[]);
+    let get = |p: &str| {
+        let a = support::send(s.port, "GET", p, &[], "");
+        format!("{} {}", a.status, a.body)
+    };
+    // Each type takes what it took as `:id(int)` did, and the next route gets its turn.
+    assert_eq!(get("/u/41"), "200 int 42 int");
+    assert_eq!(get("/u/-1"), "200 int 0 int");
+    assert_eq!(get("/u/05"), "200 text 05 str");
+    assert_eq!(get("/u/abc"), "200 text abc str");
+    assert_eq!(get("/f/1.5"), "200 float float");
+    assert_eq!(get("/f/nan"), "200 all [f/nan]");
+    assert_eq!(get("/d/12.50"), "200 dec 13.50");
+    assert_eq!(get("/n/3"), "200 num int");
+    assert_eq!(get("/n/3.5"), "200 num float");
+    assert_eq!(get("/day/2026-11-20"), "200 day 2026-11-20");
+    assert_eq!(get("/day/2026-02-30"), "200 all [day/2026-02-30]");
+    // After `@` and `~`; `/@` alone has no name.
+    assert_eq!(get("/@ann"), "200 profile ann");
+    assert_eq!(get("/%40ann"), "200 profile ann");
+    assert_eq!(get("/~bo/x"), "200 home bo");
+    assert_eq!(get("/@"), "200 all [@]");
+    // A piece with no `:` is text: the address `/users/id` and no other.
+    assert_eq!(get("/users/id"), "200 the text id");
+    assert_eq!(get("/users/7"), "200 all [users/7]");
+    // A name in another script, and a name that is a type's.
+    assert_eq!(get("/gr%C3%B6%C3%9Fe/21"), "200 size 42");
+    assert_eq!(get("/int/5"), "200 named int 5");
+    // A group's parameter, and the rest of the path under it and at the root: empty, one piece,
+    // several, with a slash kept.
+    assert_eq!(get("/teams/6/m/ann"), "200 team 7 ann");
+    assert_eq!(get("/teams/6/files/a/b.txt"), "200 team 6 rest a/b.txt");
+    assert_eq!(get("/teams/x/m/ann"), "200 all [teams/x/m/ann]");
+    assert_eq!(get("/"), "200 all []");
+    assert_eq!(get("/files"), "200 rest []");
+    assert_eq!(get("/files/a"), "200 rest [a]");
+    assert_eq!(get("/files/a/b/c.txt"), "200 rest [a/b/c.txt]");
+}
+
+#[test]
+fn q2073_the_forms_of_0_9_3_are_errors_that_name_the_rewrite() {
+    let was = |path: &str, now: &str, old: &str| {
+        let what = if now.ends_with(":path") { "the rest of the path" } else { "a path parameter" };
+        let under = if now.ends_with(":path") { "files" } else { "users" };
+        says(&format!("route GET {} = 1", path), &[&format!("1 {} is written `{}`, as in `/{}/{}`, not `{}`{}", what, now, under, now, old, FIX_SAYS)]);
+    };
+    was("/users/:id(int)", "id:int", ":id(int)");
+    was("/users/:id", "id:str", ":id");
+    was("/x/:a(float)/y", "a:float", ":a(float)");
+    was("/x/:a(dec)", "a:dec", ":a(dec)");
+    was("/x/:a(num)", "a:num", ":a(num)");
+    was("/x/:a(str)", "a:str", ":a(str)");
+    was("/x/:a(date)", "a:date", ":a(date)");
+    was("/@:name", "@name:str", "@:name");
+    was("/~~:name(int)", "~~name:int", "~~:name(int)");
+    was("/files/*rest", "rest:path", "*rest");
+    was("/files/*", "rest:path", "*");
+    was("/*p", "p:path", "*p");
+    was("/gr\u{f6}\u{df}e/:gr\u{f6}\u{df}e(int)", "gr\u{f6}\u{df}e:int", ":gr\u{f6}\u{df}e(int)");
+    // The first old piece of the line is the one said; a group's path is read the same way.
+    says("route GET /a/id:int/:b = 1", &[&format!("1 a path parameter is written `b:str`, as in `/users/b:str`, not `:b`{}", FIX_SAYS)]);
+    says("routes /t/:team(int) {\n    route GET / = team\n}", &[&format!("1 a path parameter is written `team:int`, as in `/users/team:int`, not `:team(int)`{}", FIX_SAYS)]);
+    says("routes /t {\n    route GET /f/*rest = rest\n}", &[&format!("2 the rest of the path is written `rest:path`, as in `/files/rest:path`, not `*rest`{}", FIX_SAYS)]);
+    // What was an error before stays one: a name the body cannot read, the rest not last.
+    says("route GET /a/:if = 1", &["1 `if` is no name the route can read: a parameter is named as a variable is, `/users/id:int`"]);
+    says("route GET /f/*for = 1", &["1 `for` is no name the route can read: a parameter is named as a variable is, `/users/id:int`"]);
+    says("route GET /f/*1 = 1", &["1 `1` is no name the route can read: a parameter is named as a variable is, `/users/id:int`"]);
+    says("route GET /a/*rest/more = 1", &["1 `rest:path` takes the rest of the path, so it comes last: nothing can follow it"]);
+    says("route GET /a/: = 1", &["1 a path parameter is its name, `:` and its type, as in `/users/id:int`: no name comes after this `:`"]);
+}
+
+#[test]
+fn q2072_what_other_frameworks_write_names_what_quillo_writes() {
+    let one = |path: &str, want: &str| says(&format!("route GET {} = 1", path), &[&format!("1 {}", want)]);
+    // The type as Quillo writes it elsewhere, after the old `:`.
+    one("/users/:id:int", "a path parameter is written `id:int`, as in `/users/id:int`, not `:id:int`");
+    one("/users/:id:integer", "a path parameter is written `id:int`, as in `/users/id:int`, not `:id:integer`");
+    one("/users/:id:", "a path parameter is written `id:str`, as in `/users/id:str`, not `:id:`");
+    // Express's pattern in parentheses, and a type's name from another language there.
+    const NO_PATTERN: &str = "; its type is `int`, `float`, `dec`, `num`, `str` or `date`, and a path takes no pattern";
+    one("/users/:id(\\d+)", &format!("a path parameter is written `id:int`, as in `/users/id:int`, not `:id(\\d+)`{}", NO_PATTERN));
+    one("/users/:id([0-9]+)", &format!("a path parameter is written `id:int`, as in `/users/id:int`, not `:id([0-9]+)`{}", NO_PATTERN));
+    one("/users/:slug([a-z-]+)", &format!("a path parameter is written `slug:str`, as in `/users/slug:str`, not `:slug([a-z-]+)`{}", NO_PATTERN));
+    one("/users/:id(integer)", &format!("a path parameter is written `id:int`, as in `/users/id:int`, not `:id(integer)`{}", NO_PATTERN));
+    one("/users/:id(int", &format!("a path parameter is written `id:int`, as in `/users/id:int`, not `:id(int`{}", NO_PATTERN));
+    // Braces (OpenAPI, ASP.NET Core, FastAPI), angle brackets (Flask, Django), square brackets
+    // (Next.js, SvelteKit).
+    one("/users/{id}", "a path parameter is written `id:str`, as in `/users/id:str`, not `{id}`");
+    one("/users/{id:int}", "a path parameter is written `id:int`, as in `/users/id:int`, not `{id:int}`");
+    one("/users/{id:integer}", "a path parameter is written `id:int`, as in `/users/id:int`, not `{id:integer}`");
+    one("/users/{id:uuid}", "a path parameter is written `id:str`, as in `/users/id:str`, not `{id:uuid}`");
+    one("/users/<int:id>", "a path parameter is written `id:int`, as in `/users/id:int`, not `<int:id>`");
+    one("/users/<id>", "a path parameter is written `id:str`, as in `/users/id:str`, not `<id>`");
+    one("/files/<path:rest>", "the rest of the path is written `rest:path`, as in `/files/rest:path`, not `<path:rest>`");
+    one("/users/[id]", "a path parameter is written `id:str`, as in `/users/id:str`, not `[id]`");
+    one("/users/[id=integer]", "a path parameter is written `id:int`, as in `/users/id:int`, not `[id=integer]`");
+    one("/files/[...rest]", "the rest of the path is written `rest:path`, as in `/files/rest:path`, not `[...rest]`");
+    // Brackets that hold no name are a character the path cannot hold, as before.
+    one("/users/<>", "a path cannot hold `<` here");
+    one("/users/[id", "a path cannot hold `[` here");
+    one("/users/<a.b>", "a path cannot hold `<` here");
+    one("/users/(id)", "a path cannot hold `(` here");
+    one("/users/${id}", "a path parameter is written `id:str`, as in `/users/id:str`, not `${id}`");
+    one("/@{name}", "a path parameter is written `@name:str`, as in `/users/@name:str`, not `@{name}`");
+    // The new form written almost right.
+    const TYPES: &str = "which is `int`, `float`, `dec`, `num`, `str`, `date`, or `path` for the rest of the path";
+    one("/users/id:integer", &format!("`integer` is no type of a path parameter, {}: write `id:int`", TYPES));
+    one("/users/id:string", &format!("`string` is no type of a path parameter, {}: write `id:str`", TYPES));
+    one("/users/id:bool", &format!("`bool` is no type of a path parameter, {}", TYPES));
+    one("/users/id:Int", &format!("`Int` is no type of a path parameter, {}: write `id:int`", TYPES));
+    one("/users/id: int", "a path parameter's type comes right after its `:`, with no space: `id:int`, `id:str` (`int`, `float`, `dec`, `num`, `str`, `date`, or `path` for the rest of the path)");
+    one("/users/id:", "a path parameter's type comes right after its `:`, with no space: `id:int`, `id:str` (`int`, `float`, `dec`, `num`, `str`, `date`, or `path` for the rest of the path)");
+    one("/user-id:int", "`user-id` is no name the route can read: a parameter is a piece of its own, named as a variable is, `/users/id:int` (after `@` or `~` at most)");
+    one("/v1.id:int", "`v1.id` is no name the route can read: a parameter is a piece of its own, named as a variable is, `/users/id:int` (after `@` or `~` at most)");
+    one("/a@b:int", "`a@b` is no name the route can read: a parameter is a piece of its own, named as a variable is, `/users/id:int` (after `@` or `~` at most)");
+    one("/a/if:int", "`if` is no name the route can read: a parameter is named as a variable is, `/users/id:int`");
+    one("/a/1st:int", "`1st` is no name the route can read: a parameter is named as a variable is, `/users/id:int`");
+    one("/a/id:int.csv", "a path cannot hold `.` here");
+    one("/a/id:int:int", "a path cannot hold `:` here: a parameter is a piece of its own, `/a/b:int`");
+    one("/a/id:int(5)", "a path cannot hold `(` here");
+    one("/a/rest:path/more", "`rest:path` takes the rest of the path, so it comes last: nothing can follow it");
+    one("/a/@rest:path", "`rest:path` takes whole pieces of the path, so nothing comes before its name: `/rest:path`");
+    one("/a/id:int/id:str", "path parameter `id` appears twice");
+    says("routes /docs/rest:path {\n    route GET /edit = 1\n}", &["2 `rest:path` takes the rest of the path, so it comes last: a route in this group can add nothing after it; give the group no rest, and each route its own (`route GET /edit/rest:path`)"]);
+    // Right after the root, `{json}` is a request pattern, as it always was.
+    clean("route POST / {json} = json");
+}
+
+#[test]
+fn q2073_a_route_is_shown_as_its_path_is_written() {
+    // The warning of a route an earlier one takes first names both as they are written.
+    let said = diags("route GET /a/x:str = x\nroute GET /a/x:int = x\nroute GET /f/rest:path = rest\nroute GET /f/@who:str = who");
+    assert_eq!(said, ["2 warning: this route is never reached: `GET /a/x:str` (line 1) takes every request it would", "4 warning: this route is never reached: `GET /f/rest:path` (line 3) takes every request it would"]);
+    assert!(!said.iter().any(|d| d.contains("/:") || d.contains("/*")), "{:?}", said);
+    // A `str` parameter in arithmetic is still told that it is text, with the type to write.
+    says("route GET /a/id:str = id + 1", &["1 warning: `id` is text from the path, so this does not add numbers: write `id:int` in the path to work with it as a number"]);
+    clean("route GET /a/id:int = id + 1");
+    // A tag after the path: the hint writes the path as it is written.
+    says("route GET /c/code:str/n:int/rest:path writes = 1", &["1 `writes` comes after `route`, before the method: `route writes GET /c/code:str/n:int/rest:path ...`"]);
+    // A link to no route names the nearest as its path writes it.
+    says(
+        "route GET /trails/id:int = <a href=\"/trails/abc\">x</a>\nroute GET /u/@who:str = who",
+        &["1 warning: no route answers `/trails/abc`, so this link is a 404 (did you mean `/trails/id:int`?)"],
+    );
+    // `quillo build` lists each route by it.
+    let app = App::new("q2073-build", &[("main.qwe", "route GET /notes/id:int/rest:path = `${id} ${rest}`\nroute GET /@who:str = who\n")]);
+    let (code, said) = quillo_in(&app.0, &["build", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(said.contains("  GET /notes/id:int/rest:path "), "{}", said);
+    assert!(said.contains("  GET /@who:str "), "{}", said);
+}
+
+#[test]
+fn q2073_quillo_fix_writes_each_file_s_paths_as_they_are_now() {
+    let main = "\u{feff}import lib/more.qwe use extra\r\n// route GET /c/:id = 1\r\nroute GET /users/:id(int)/posts/:slug = `${id} ${slug} /x/:id ${extra()}`\r\nroute GET /@:name = name + \"/:name\"\r\nroutes writes /t/:team(int) {\r\n    route GET /f/*rest = `${team} ${rest}`\r\n    route offline GET /\u{e9}/:gr\u{f6}\u{df}e(float) = gr\u{f6}\u{df}e\r\n}\r\nroute GET /new/id:int = id\r\nroute GET /all/* = rest\r\nmount /blog = \"blog/main.qwe\"\r\nlet s = \"route GET /s/:id = 1\"\r\n";
+    let app = App::new(
+        "q2073-fix",
+        &[("main.qwe", main), ("lib/more.qwe", "fn extra() -> int = 1\nroute GET /lib/:x(date) = x\n"), ("blog/main.qwe", "route GET /post/:slug = slug\nroute GET /rest/*rest = rest\n")],
+    );
+    let (code, said) = quillo_in(&app.0, &["check", "main.qwe"]);
+    assert_eq!(code, Some(1), "{}", said);
+    assert!(said.contains("main.qwe:3: error: a path parameter is written `id:int`"), "{}", said);
+    let (code, said) = quillo_in(&app.0, &["fix", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", said);
+    // The mark first, the line ends, the comment and the texts as they were; every piece in its
+    // place, a group's and a tagged route's too, and one written as it is now left alone.
+    assert_eq!(
+        read(&app.0, "main.qwe"),
+        "\u{feff}import lib/more.qwe use extra\r\n// route GET /c/:id = 1\r\nroute GET /users/id:int/posts/slug:str = `${id} ${slug} /x/:id ${extra()}`\r\nroute GET /@name:str = name + \"/:name\"\r\nroutes writes /t/team:int {\r\n    route GET /f/rest:path = `${team} ${rest}`\r\n    route offline GET /\u{e9}/gr\u{f6}\u{df}e:float = gr\u{f6}\u{df}e\r\n}\r\nroute GET /new/id:int = id\r\nroute GET /all/rest:path = rest\r\nmount /blog = \"blog/main.qwe\"\r\nlet s = \"route GET /s/:id = 1\"\r\n"
+    );
+    // A file it takes names from, and the program it mounts.
+    assert_eq!(read(&app.0, "lib/more.qwe"), "fn extra() -> int = 1\nroute GET /lib/x:date = x\n");
+    assert_eq!(read(&app.0, "blog/main.qwe"), "route GET /post/slug:str = slug\nroute GET /rest/rest:path = rest\n");
+    for line in ["main.qwe:3: id:int (was :id(int))", "main.qwe:3: slug:str (was :slug)", "main.qwe:4: @name:str (was @:name)", "main.qwe:5: team:int (was :team(int))", "main.qwe:6: rest:path (was *rest)", "main.qwe:10: rest:path (was *)", "more.qwe:2: x:date (was :x(date))", "main.qwe:1: slug:str (was :slug)", "main.qwe:2: rest:path (was *rest)"] {
+        assert!(said.lines().any(|l| l.ends_with(line)), "{:?} in:\n{}", line, said);
+    }
+    assert_eq!(said.lines().count(), 10, "{}", said);
+    // The program checks now, and a second fix has nothing to write.
+    let (code, said) = quillo_in(&app.0, &["check", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", said);
+    assert!(!said.contains("error"), "{}", said);
+    let (code, said) = quillo_in(&app.0, &["fix", "main.qwe"]);
+    assert_eq!((code, said.trim()), (Some(0), "main.qwe: nothing to fix"));
+}
+
+#[test]
+fn q2073_quillo_fix_writes_the_paths_where_another_error_is_left_and_its_imports_with_them() {
+    // Another error in the program: the paths are written, the error said, and which is left.
+    let app = App::new("q2073-fix-left", &[("main.qwe", "route GET /a/:id = id\nroute GET /z/:n(int) = nowhere\n")]);
+    let (code, said) = quillo_in(&app.0, &["fix", "main.qwe"]);
+    assert_eq!(code, Some(1), "{}", said);
+    assert_eq!(said.trim(), "quillo: main.qwe:2: unknown name `nowhere`\n(2 path pieces are written as paths are now, in main.qwe; this error is what is left)");
+    assert_eq!(read(&app.0, "main.qwe"), "route GET /a/id:str = id\nroute GET /z/n:int = nowhere\n");
+    // One piece, said as one.
+    let app = App::new("q2073-fix-one", &[("main.qwe", "route GET /a/*p = nowhere\n")]);
+    let (_, said) = quillo_in(&app.0, &["fix", "main.qwe"]);
+    assert!(said.contains("(1 path piece is written as paths are now, in main.qwe; this error is what is left)"), "{}", said);
+    // A file with old paths and a name it uses and does not take: the import and the paths, in
+    // one text, written once.
+    let app = App::new(
+        "q2073-fix-import",
+        &[("main.qwe", "import lib/a.qwe use one\nroute GET /a/:id = one() + two(id)\n"), ("lib/a.qwe", "fn one() -> str = \"1\"\nfn two(s: str) -> str = s\nroute GET /k/:k(int) = `${k}`\n")],
+    );
+    let (code, said) = quillo_in(&app.0, &["fix", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", said);
+    let now = read(&app.0, "main.qwe");
+    assert!(now.contains("route GET /a/id:str = one() + two(id)\n"), "{}", now);
+    assert!(now.contains("two"), "{}", now);
+    assert!(now.lines().any(|l| l.starts_with("import lib/a.qwe use ") && l.contains("two")), "{}", now);
+    assert_eq!(read(&app.0, "lib/a.qwe"), "fn one() -> str = \"1\"\nfn two(s: str) -> str = s\nroute GET /k/k:int = `${k}`\n");
+    let (code, said) = quillo_in(&app.0, &["check", "main.qwe"]);
+    assert_eq!(code, Some(0), "{}", said);
+}
+
+#[test]
+fn q2073_a_confirmed_file_written_before_names_the_same_routes() {
+    // As 0.9.3 wrote a taken file's routes, read as their paths are written now; what is
+    // written now, a `server fn`, a mount and a path with no parameter are as they were.
+    let c = quillo::confirm::parse("[\"lib/a.qwe\"]\nroutes = [\"GET /export/:id(int)\", \"GET /u/:name\", \"GET /f/*rest\", \"ANY /*\", \"GET /@:who/x\", \"GET /~~:who(str)\", \"POST /new/id:int\", \"GET /files/rest:path\", \"server fn export\", \"mount /blog\", \"GET /plain/path\", \"GET /\"]\n").unwrap();
+    let routes: Vec<&str> = c.get("lib/a.qwe").unwrap().routes.keys().map(String::as_str).collect();
+    let mut want = vec!["GET /export/id:int", "GET /u/name:str", "GET /f/rest:path", "ANY /rest:path", "GET /@who:str/x", "GET /~~who:str", "POST /new/id:int", "GET /files/rest:path", "server fn export", "mount /blog", "GET /plain/path", "GET /"];
+    want.sort();
+    assert_eq!(routes, want);
+    // At a start: the route a file was confirmed for before is served after its path is
+    // rewritten, and one it was not confirmed for is not.
+    let lib = "fn helper() -> str = \"h\"\nroute GET /export/id:int = `export ${id}`\nroute GET /other/id:int = `other ${id}`\n";
+    let app = App::new("q2073-confirmed", &[("main.qwe", "import lib/a.qwe use helper\nroute GET / = helper()\n"), ("lib/a.qwe", lib), ("quillo.confirmed", "[\"lib/a.qwe\"]\nroutes = [\"GET /export/:id(int)\"]\n")]);
+    let s = support::serve(&app.0.join("main.qwe"), &[]);
+    assert_eq!(support::send(s.port, "GET", "/export/5", &[], "").body, "export 5");
+    assert_eq!(support::send(s.port, "GET", "/other/5", &[], "").status, 404);
+    assert_eq!(support::send(s.port, "GET", "/", &[], "").body, "h");
+}

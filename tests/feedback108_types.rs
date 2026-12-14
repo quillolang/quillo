@@ -433,7 +433,7 @@ mod q1611_suggestions {
             ("fn f() -> unit { return 1 }", "1: there is no `void` or `unit`: a function that gives nothing has no `->`"),
             ("type Status = active | inactive", "1: unknown type `active`: the words of a union are quoted, `\"active\" | \"inactive\"`"),
             ("type Status = \"active\" | inactive", "1: unknown type `inactive`: the words of a union are quoted, `\"active\" | \"inactive\"`"),
-            ("route GET /users/{id:integer} {\n  return \"x\"\n}", "1: path parameters are written `:id(int)`, as in `/users/:id(int)`, not `{id:integer}`"),
+            ("route GET /users/{id:integer} {\n  return \"x\"\n}", "1: a path parameter is written `id:int`, as in `/users/id:int`, not `{id:integer}`"),
         ];
         for (src, want) in cases {
             exactly(src, &[want]);

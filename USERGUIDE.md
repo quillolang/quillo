@@ -132,7 +132,7 @@ one and for a folder, runs `quillo new` and opens the folder.
 
 The other commands: `quillo check` (below, and [Checking](#checking)), `quillo docs`
 (the API as OpenAPI 3, to stdout; see [Services](#services)), `quillo build` (the Rust
-files; see [Rust](#rust)), `quillo fix` *(since 0.7)* (the `import` lines a program's files need, and 0.6's lines turned around; see
+files; see [Rust](#rust)), `quillo fix` *(since 0.7)* (the `import` lines a program's files need, 0.6's lines turned around, and *(since 0.9.4)* route paths written as 0.9.3 wrote them, `/users/:id(int)` as `/users/id:int`; see
 [Files of a program](#files-of-a-program)), `quillo serve <folder>` *(since 0.7)* (a folder of files as
 they are, as a static host serves it; see [Static files](#static-files)), `quillo classes
 <file.qwe>` *(since 0.7)* (the classes the program's markup writes, one a line; see [HTML
@@ -502,10 +502,10 @@ and three tags at the end of each page's `<head>`, 151 bytes with a theme colour
 - **A route of the program's own wins.** A route at the very path (`route GET
   /manifest.webmanifest = ...`) answers there, and Quillo adds no tags; one at
   `/apple-touch-icon.png` is the Apple icon, and pages get no Apple link. A route that takes
-  any path (`/*rest`, `/:page`, `files("public", path)`) is tried first, and wins only with
+  any path (`/rest:path`, `/page:str`, `files("public", path)`) is tried first, and wins only with
   a real answer: a `2xx` that is not HTML (a `public/manifest.webmanifest` of the program's,
-  served by `files()`) or a `3xx`. Anything else is Quillo's, so a last `route ANY /*rest`
-  for a 404 page, a front end's `route GET /*path = file("dist/index.html")`, and a group
+  served by `files()`) or a `3xx`. Anything else is Quillo's, so a last `route ANY /rest:path`
+  for a 404 page, a front end's `route GET /path:path = file("dist/index.html")`, and a group
   whose guard answers the browser's request (sent with no cookies) with a `401` keep the app
   installable. Nothing in the manifest or the icons is anyone's, so no guard holds them back.
 - **No service worker is needed to install**: Chrome stopped asking for one to install from
@@ -552,7 +552,7 @@ component Menu() {
 }
 
 route offline GET / = <html><head><title>Corner Shop</title></head><body><h1>Today</h1><Menu/></body></html>
-route offline GET /orders/:id(int) = <html><body><h1>Order {id}</h1></body></html>
+route offline GET /orders/id:int = <html><body><h1>Order {id}</h1></body></html>
 
 routes offline /help {
     route GET /returns = <html><body><h1>Returns</h1></body></html>
@@ -587,7 +587,7 @@ routes offline /help {
   opened) gets a page saying there is no connection, with a button to try again, named with
   `app.toml`'s `name` or "You are offline" (a `503`, `<html data-quillo-offline>`).
 - **Kept ahead**: as the worker installs, it keeps each offline route with no parameter in
-  its path (`/` and `/help/returns` above, not `/orders/:id`), with the files its page names
+  its path (`/` and `/help/returns` above, not `/orders/id:int`), with the files its page names
   (the runtime, the bundles, the sheets), so that a page never opened opens offline with its
   components working. A page with a parameter is kept once it is opened. The worker asks for
   them one at a time as a prefetch, which Quillo answers changing nothing (see
@@ -745,7 +745,7 @@ db.exec("create table if not exists orders (id integer primary key, user_id text
 fn staff(r) = session().role == "staff" ? r : respond(403, "staff only")
 
 routes /staff | staff {
-    route POST /orders/:id(int)/ship {
+    route POST /orders/id:int/ship {
         let o = db.one("update orders set shipped = 1 where id = ? returning user_id", id)
         notification.send(o.user_id, { title: "Shipped", body: `Order ${id} is on its way`, url: `/orders/${id}` })
     }
@@ -803,7 +803,7 @@ In the browser:
   fn staff(r) = session().role == "staff" ? r : respond(403, "staff only")
 
   routes /staff | staff {
-      route POST /orders/:id(int)/ship = notification.send(`order-${id}`, { title: "Shipped", url: "/thanks" })
+      route POST /orders/id:int/ship = notification.send(`order-${id}`, { title: "Shipped", url: "/thanks" })
   }
   ```
 
@@ -1374,7 +1374,7 @@ anything and kept the last part. Each alternative of `|` binds its own. A tested
 binds its last name by itself, so `{ user.id: int, order.id: int }` may test two ids;
 but using `id` there is an error, since two fields bind it: name the one you mean,
 `user.id: int as user_id`. A route that binds one name by two of its path, its query
-pattern and its request pattern (`/a/:id ? { id: str }`) is an error too.
+pattern and its request pattern (`/a/id:str ? { id: str }`) is an error too.
 
 ```quillo
 match event {
@@ -1556,7 +1556,7 @@ groups. A group's `with` is what its routes may use at most; a route in it may n
 and one that asks for more is an error:
 
 ```quillo
-route GET /report/:day with db = db.query("select * from orders where day = ?", day)
+route GET /report/day:str with db = db.query("select * from orders where day = ?", day)
 route POST /notes ? { text: str } with db {
     db.exec("insert into notes (text) values (?)", text)
     redirect("/notes")
@@ -1570,7 +1570,7 @@ routes /admin | signed_in with db, time {
 
 A read-only page declared `with db` cannot post to another site by mistake, and a check
 in its middleware is held to the same: `` `http.post` needs the http effect, but `route
-GET /report/:day` is declared `with db` ``. A route without `with` may do anything, as
+GET /report/day:str` is declared `with db` ``. A route without `with` may do anything, as
 a function without it may. A job is a function given to `schedule`, so it takes `with`
 as a function does (see [Scheduled jobs](#scheduled-jobs)).
 
@@ -3237,7 +3237,7 @@ component App() {
     </div>
 }
 
-route GET /*rest = <html><body><App/></body></html>       // every path renders on the server
+route GET /rest:path = <html><body><App/></body></html>       // every path renders on the server
 ```
 
 And the pages it shows, with the `server fn`s that give them their data:
@@ -3314,7 +3314,7 @@ view Teapot(id: int) {
 }
 
 route GET / = <Layout title="Home"><main><h1>Home</h1></main></Layout>
-route GET /teapots/:id(int) = <Layout title="Teapots"><main><Teapot id={id}/></main></Layout>
+route GET /teapots/id:int = <Layout title="Teapots"><main><Teapot id={id}/></main></Layout>
 ```
 
 `/teapots/2` is sent with `<title>Teapot 2 · Shop</title>`, the layout's description, and
@@ -3359,7 +3359,7 @@ another path's: scheme, host, the [`--base`](#options-of-quillo-run) prefix, and
 path, for an `og:url`, a share link or an email:
 
 ```quillo
-route GET /posts/:id(int) = <html>
+route GET /posts/id:int = <html>
     <head><meta property="og:url" content={page_url()}/></head>
     <body><a href={page_url("/img/card.png")}>Card</a></body>
 </html>
@@ -3569,7 +3569,7 @@ grows on each. A note added from anywhere else (another tab, another visitor, a
       </section>
   }
 
-  route GET /threads/:id(int) = <html><body><Thread id={id}/></body></html>
+  route GET /threads/id:int = <html><body><Thread id={id}/></body></html>
   ```
 
   A reply on `/threads/7` shows on every page open on thread 7; pages on thread 8 do not
@@ -4704,7 +4704,7 @@ as can be *(since 0.8.5: every save reloaded every page, and the server's data s
 ## Routes
 
 ```quillo
-route [offline] [writes] METHOD /path/:param/:typed(int)/*rest [? { query pattern }] [{ request pattern }] [with effects] = expr
+route [offline] [writes] METHOD /path/name:type/rest:path [? { query pattern }] [{ request pattern }] [with effects] = expr
 route [offline] [writes] METHOD /path [with effects] { ... block ... }
 ```
 
@@ -4713,7 +4713,7 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   does so for each `GET` route of the group. It is a tag only there, and a name anywhere else
   (see [Pages that work offline](#pages-that-work-offline)).
 - **`writes`**, in the same place (either order with `offline`), says that a `GET` route's
-  write is meant: `route writes GET /confirm/:code = ...`; after `routes`, it does so for each
+  write is meant: `route writes GET /confirm/code:str = ...`; after `routes`, it does so for each
   `GET` and `ANY` route of the group *(since 0.8.7)*. A link on another site, in an email or in a chat opens a `GET` with
   the visitor's session (browsers send `SameSite=Lax` cookies when a link is followed), so
   `quillo check` warns of a `GET` (or `ANY`) route that surely writes (SQL as written in the program: SQL
@@ -4763,9 +4763,15 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   curl -X OPTIONS -i localhost:8080/items   # 204, allow: GET, HEAD, OPTIONS, POST
   curl -X PATCH localhost:8080/echo         # PATCH
   ```
-- **Path params** become variables. `:id(int)` only matches what parses as an int (also
-  `float`, `dec`, `num`, `str`, and `date`: `/day/:d(date)` takes `2026-11-20`, not
-  `2026-02-30`). A typed parameter takes its type written one way *(since 0.7)*: an `int`
+- **Path params** become variables. A parameter is its name, `:` and its type, with no
+  space, and a piece of its own: `/users/id:int`. It is written in no other way *(since
+  0.9.4, FEEDBACK127: `:id(int)` and `:id` before, which are now errors that name the
+  rewrite; `quillo fix` rewrites a program's paths, `:id(int)` as `id:int`, `:id` as
+  `id:str` and `*rest` as `rest:path`, in every file of it, and leaves texts and comments
+  alone)*. Every parameter has a type, so a piece with no `:` is text: `/users/id` takes
+  the address `/users/id` and nothing else. `id:int` only matches what parses as an int (also
+  `float`, `dec`, `num`, `str`, and `date`: `/day/d:date` takes `2026-11-20`, not
+  `2026-02-30`); `str` takes any piece, as text. A parameter takes its type written one way *(since 0.7)*: an `int`
   is an optional `-` and digits with no leading `0` (`05`, `+5` and ` 5` are not one, so a
   page has one address), a `float`, `num` or `dec` also takes a fraction and an exponent and
   is finite (`NaN`, `inf` and `1e999` are not), and nothing is trimmed, a `str` included.
@@ -4773,27 +4779,31 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   they take white space at either end, a leading `+` and leading zeros (`int(" 05")` is 5;
   see [Standard library](#standard-library)). A field taken as `str` and checked by hand
   takes the pattern's rule with `re.test(s, "^(0|-?[1-9][0-9]*)$")` before `int(s)`.
-  `*rest` (or `*name`) takes the rest
-  of the path, so it comes last: nothing can follow it, in the route or in its group's
-  routes *(since 0.7: what followed was ignored)*; `*` alone names it `rest`. `/users/{id}`, as OpenAPI and Express write a parameter, is an
-  error that says to write `:id`. The path is split at `/`, empty pieces dropped, so `/users`,
+  The type `path` takes the rest
+  of the path, slashes included, as text (`/files/rest:path`), so it comes last: nothing can
+  follow it, in the route or in its group's
+  routes *(since 0.7: what followed was ignored)*, and nothing but its name is in its piece. What other frameworks write is an
+  error that says what to write here: `/users/{id}` and `/users/{id:int}` (OpenAPI, ASP.NET
+  Core, FastAPI), `/users/:id(\d+)` (Express), `/users/<int:id>` (Flask, Django),
+  `/users/[id]` and `/files/[...rest]` (Next.js, SvelteKit), and a type's name from another
+  language (`id:integer` says `id:int`). The path is split at `/`, empty pieces dropped, so `/users`,
   `/users/` and `//users` are one path; each piece is percent-decoded after the split, so
   a `%2F` stays inside its piece. `request.path` is the path as it came, undecoded.
 - **What a piece may hold:** letters and digits (any script: `/café`), `- . _ ~` and the
   other characters a URL's path takes as they are, `@ + ! $ &` *(since 0.7: `@` and `+`
   were refused)*: `/u/@me`, `/c++`. A `%` escape is read as the request's is, so
   `/a%20b` takes `/a%20b` *(since 0.7: it never matched)*. `/users/${id}` and `/@{name}`,
-  a template's or OpenAPI's way, are an error that says to write `:id`. `= , ; ' ( ) *` are not, as the route line gives them
-  meanings of its own, and `:` starts a parameter. A parameter may follow `@` or `~` in
-  its piece, as profiles' addresses are written *(since 0.7)*: `route GET /@:name` takes
+  a template's or OpenAPI's way, are an error that says to write `id:str`. `= , ; ' ( ) *` are not, as the route line gives them
+  meanings of its own, and `:` ends a parameter's name. A parameter may follow `@` or `~` in
+  its piece, as profiles' addresses are written *(since 0.7)*: `route GET /@name:str` takes
   `/@ann` with `name` `"ann"` (and `/%40ann`, the same piece encoded); `/@` alone has no
   name, so a later route takes it. A route before it that takes the same requests is said
   by `quillo check`, as for any other route.
 
   ```quillo
-  route GET /users/:id(int) = `user ${id + 1}`     // id is an int: arithmetic works
-  route GET /day/:d(date) = `the ${d}`
-  route GET /files/*rest = rest
+  route GET /users/id:int = `user ${id + 1}`     // id is an int: arithmetic works
+  route GET /day/d:date = `the ${d}`
+  route GET /files/rest:path = rest
   ```
 
   ```sh
@@ -4910,8 +4920,8 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   your own under another path (`/stats`, `/admin/stats`). `quillo check` refuses one, and
   a `route HEAD` too (a HEAD is answered by the GET route), and warns of a route an
   earlier one with no pattern always takes first *(since 0.7)*, or with the same query
-  pattern, or with a type that takes every piece the later one's does (`/:x(str)` before
-  `/:x(int)`, `/:x(float)` before `/:x(int)`) *(since 0.8.28: only one with no pattern and
+  pattern, or with a type that takes every piece the later one's does (`/x:str` before
+  `/x:int`, `/x:float` before `/x:int`) *(since 0.8.28: only one with no pattern and
   the same types)*.
 - **Order:** routes are tried in the order they are declared, and the first whose method, path and patterns all match handles the request. A later route can be the fallback.
   Routes are declared at the top level of a file: `quillo check` refuses one inside a
@@ -4919,8 +4929,8 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
 
   ```quillo
   route GET /people/me = "you"                     // before :id, or "me" would not match
-  route GET /people/:id(int) = `person ${id}`
-  route ANY /*rest = respond(404, `Nothing at /${rest}`)   // last: everything else
+  route GET /people/id:int = `person ${id}`
+  route ANY /rest:path = respond(404, `Nothing at /${rest}`)   // last: everything else
   ```
 
   ```sh
@@ -4935,7 +4945,7 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   function (see [Effects](#effects)):
 
   ```quillo
-  route GET /report/:day with db = db.query("select * from orders where day = ?", day)
+  route GET /report/day:str with db = db.query("select * from orders where day = ?", day)
   ```
 
   A call in it (or in a group's middleware) that needs another effect is refused by
@@ -4953,7 +4963,7 @@ query and its group's pattern), then the one with the most fields sent that fit 
 left to its default counts as none), and on a tie the first written. Before any route is tried, a `POST`, `PUT`, `PATCH` or
 `DELETE` with a form, multipart or plain-text body (or none) that the browser marks as
 coming from another site is refused with 403 (see `allow_cross_site` under
-[Standard library](#standard-library)). A last `route ANY /*rest` is a 404 page of
+[Standard library](#standard-library)). A last `route ANY /rest:path` is a 404 page of
 your own; since `ANY` matches every method, no path then answers 405 or 400.
 
 The statuses the server answers by itself:
@@ -4992,9 +5002,9 @@ fn admins(r) = is_admin(session().user) ? r : respond(403, "admins only")
 routes /admin | signed_in | admins {
     route GET / = <AdminHome/>                      // GET /admin
     route GET /users = list_users()                 // GET /admin/users
-    route POST /users/:id(int)/ban { ban(id) }
+    route POST /users/id:int/ban { ban(id) }
 
-    routes /teams/:team(int) {                      // groups nest: /admin/teams/7/members
+    routes /teams/team:int {                      // groups nest: /admin/teams/7/members
         route GET /members = members(team)
     }
 }
@@ -5025,7 +5035,7 @@ routes /reports | signed_in with db {               // what its routes may do, a
   [Effects](#effects)).
 
 - **The path** goes before each route's own, parameters and types included
-  (`:team(int)`), which the routes' bodies and patterns can use; a group's `/` alone
+  (`team:int`), which the routes' bodies and patterns can use; a group's `/` alone
   adds nothing. It starts with `/`: `routes admin-tools { ... }` is an error that says so
   (`` a group's path starts with `/`: `routes /admin-tools { ... }` ``) *(since 0.8.8)*.
 - **Middleware** (each after a `|`, as in a pipeline) is called with the request before
@@ -5062,7 +5072,7 @@ routes /reports | signed_in with db {               // what its routes may do, a
   fn member_of(team: int) = (r) => my_teams() | contains(team) ? r : reply 403 "not your team"
   fn role(name: str) = (r) => session().role == name ? r : reply 403 "no"
 
-  routes /teams/:team(int) | member_of(team) {
+  routes /teams/team:int | member_of(team) {
       route GET /board = board(team)
   }
   routes /billing | role("admin") { route GET / = <Billing/> }
@@ -5164,7 +5174,7 @@ route POST /avatar {
     redirect(`/${path}`)
 }
 
-route GET /uploads/:name = file(`uploads/${name}`)
+route GET /uploads/name:str = file(`uploads/${name}`)
 ```
 
 The form needs `method="post"` and `enctype="multipart/form-data"`: without the enctype,
@@ -5373,12 +5383,12 @@ route POST /photos {
     redirect(`/photos/${id}`)
 }
 
-route GET /photos/:id = <figure>
+route GET /photos/id:str = <figure>
     <img src={`/thumbs/${id}.jpg`} width="800" alt="The uploaded photo"/>
     <figcaption>{image.info(`uploads/${id}`).width} pixels wide, shown at 800</figcaption>
 </figure>
 
-route GET /thumbs/:name = file(`thumbs/${name}`, { cache: "1y" })
+route GET /thumbs/name:str = file(`thumbs/${name}`, { cache: "1y" })
 ```
 
 A photo 1,600 pixels wide goes to its page, `1600 pixels wide, shown at 800`, with the
@@ -5531,7 +5541,7 @@ fn touch() {
   than `/` for `__Host-`) is an error: `` a `__Host-` cookie has no domain ``.
 
   ```quillo
-  route POST /cart/:id { set_cookie("__Host-cart", id, { max_age: "7d" }); "kept" }
+  route POST /cart/id:str { set_cookie("__Host-cart", id, { max_age: "7d" }); "kept" }
   // Set-Cookie: __Host-cart=...; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax
   // set_cookie("theme", "dark", { sameSite: "Strict" }) is an error: write it `same_site`
   ```
@@ -5820,7 +5830,7 @@ let auth = {
 
 route GET /me = request | auth.required | (r) => { ip: r.ip }
 
-route GET /users/:id(int) {
+route GET /users/id:int {
     let user = users | find((u) => u.id == id) ?? reply 404 { error: `no user ${id}` }
     user
 }
@@ -5835,7 +5845,7 @@ server's code:
   group with middleware around the routes that need it (see [Route groups](#route-groups));
   for one route, a pipeline stage that `reply`s (above). There is no global error
   handler: a runtime error is always the plain `internal error` 500, and a 404 page of
-  your own is a last `route ANY /*rest`.
+  your own is a last `route ANY /rest:path`.
 - **`request` in a helper:** `request` is read only in a route or a `server fn`; a
   function they call gets it as an argument. `session()`, `cookie(name)`, `tenant()`
   and `locale()` work in any function the request runs.
@@ -6161,7 +6171,7 @@ route GET /orders.csv with db = stream((send) => {
     for o in db.query("select id, total from orders") { send(`${o.id},${o.total}\n`) }
 }, { type: "text/csv", headers: { "content-disposition": "attachment" } })
 
-route GET /jobs/:id/progress = events((send) => {
+route GET /jobs/id:str/progress = events((send) => {
     for step in range(10) {
         work(id, step)
         send({ done: step + 1, of: 10 }, "progress")   // a value, and an event name
@@ -6664,8 +6674,8 @@ ffmpeg -f avfoundation -framerate 30 -video_size 1280x720 -i "0:0" \
 ### Static files
 
 ```quillo
-route GET /assets/*path = files("public", path)
-route GET /build/*path = files("dist", path, { cache: "1y" })   // names that change with content
+route GET /assets/path:path = files("public", path)
+route GET /build/path:path = files("dist", path, { cache: "1y" })   // names that change with content
 route GET /report = file("exports/report.pdf")
 ```
 
@@ -6735,8 +6745,8 @@ route GET /report = file("exports/report.pdf")
 A folder of files, as a static host serves it, is `files(folder, path, options)`:
 
 ```quillo
-route GET /*path = files("site", path)
-route GET /docs/*p = files("manual", p, { index: "home.htm", extensions: ["htm"], not_found: null, cache: "1h" })
+route GET /path:path = files("site", path)
+route GET /docs/p:path = files("manual", p, { index: "home.htm", extensions: ["htm"], not_found: null, cache: "1h" })
 ```
 
 - `/` and `/docs/` are their folder's `index.html`, `/about` finds `about.html`, and a
@@ -6831,10 +6841,10 @@ files of the app's `public/` folder at the top. The program serves it beside its
 
 ```quillo
 route GET /api/hello = { ok: true }                                    // the program's routes first
-route GET /assets/*path = files("dist/assets", path, { cache: "1y" })   // Vite's hashed files
+route GET /assets/path:path = files("dist/assets", path, { cache: "1y" })   // Vite's hashed files
 route GET /favicon.ico = file("dist/favicon.ico")                       // each file of public/
 route GET /robots.txt = file("dist/robots.txt")
-route GET /*path = file("dist/index.html")                              // the app's own paths
+route GET /path:path = file("dist/index.html")                              // the app's own paths
 ```
 
 - **A deep link** (`/products/42`, a reload, a link someone shared) gets `index.html` with
@@ -6855,7 +6865,7 @@ route GET /*path = file("dist/index.html")                              // the a
 - **The files at the top** (Vite copies the app's `public/` there: `favicon.ico`,
   `robots.txt`, `manifest.webmanifest`, icons) each need a route before the catch-all, or
   the catch-all answers them with `index.html`. Many of them are better in a folder of
-  their own: `public/static/` in the app, served with `route GET /static/*path =
+  their own: `public/static/` in the app, served with `route GET /static/path:path =
   files("dist/static", path)`. With an `app.toml` beside the program, Quillo makes the
   manifest and the icons, and answers `/manifest.webmanifest` and `/apple-touch-icon.png`
   past the catch-all, whose `index.html` is no answer for them (see [Installable
@@ -7689,7 +7699,7 @@ What the document holds:
   route requires them), the path template named as the first route names it (`/users/{id}`,
   its parameter a `oneOf` of the routes' types), and `x-quillo-at` a list of the places
   when there are several.
-- A rest parameter (`/files/*path`) is `/files/{path}`, with `"x-quillo-rest": true` and
+- A rest parameter (`/files/rest:path`) is `/files/{rest}`, with `"x-quillo-rest": true` and
   the description "the rest of the path, slashes included": an OpenAPI template matches one
   segment, so a gateway routes the rest itself.
 - Each operation has one response, 200, with no content schema.
@@ -7890,7 +7900,7 @@ route POST /order { form: { cents: int } } with db, random {
     redirect(`/order/${id}`)
 }
 
-route GET /order/:id with db {
+route GET /order/id:str with db {
     let s = db.one("select state, why from sagas where id = ?", id) ?? reply 404 "No such order"
     match s.state {
         "done" => <p>Your order is placed.</p>
@@ -8685,7 +8695,7 @@ dec("12.50")  dec(42)  dec(0.1)        // 12.50m, 42m, 0.1m
 - In a pattern or a record's field, `dec` takes a decimal, an int, numeric text
   (`"12.50"`, from a query, a form or JSON) or a JSON number (through its shortest
   text), and gives a decimal: `route GET /quote ? { amount: dec }`, `type Line = {
-  price: dec }`, `/pay/:amount(dec)`. A `server fn`'s `dec` parameter takes the same
+  price: dec }`, `/pay/amount:dec`. A `server fn`'s `dec` parameter takes the same
   from a page. In an annotation (`fn f(x: dec)`) it takes only a decimal.
 - In the browser decimals are the same, and compiled components give the server's
   answers: arithmetic, comparison, rounding, display. They cross between the server
@@ -10428,7 +10438,7 @@ of which leaves); code after a `return` or a `reply`, which never runs; a functi
 that returns a value on one path and gives null at its end (see [Coming from
 JavaScript](#coming-from-javascript)); a `while` whose condition
 nothing in it changes; `"Hello ${name}"` in a plain string; `index_of(...) == -1`, a
-function used as a condition (`if ready {`), and a path's untyped parameter added to a
+function used as a condition (`if ready {`), and a path's `str` parameter added to a
 number; a misspelt attribute or event (`clas`, `@clik`), `className`, and `<card>` for a
 view `Card`; a name imported as a builtin's; a key written twice in a map
 (`{ a: 1, b: 2, a: 3 }`, `{ a, "a": 2 }`: the last value is the one kept; a spread
@@ -11198,7 +11208,7 @@ gives the options:
 - **Runtime errors** (the mistakes that make a route answer 500) stop where they happen, with
   the error and the variables as they were. *Runtime errors*, in the breakpoints list, turns this off.
 - **Stepping**: over, into and out of calls. A frame is a function, a view, a component, a
-  route (`GET /notes/:id`) or a file's top level (`<main>`).
+  route (`GET /notes/id:str`) or a file's top level (`<main>`).
 - **Variables**: the frame's locals, the program's globals (without its functions and the
   builtins), and the request being answered. Lists and maps open; long lists come in pages.
 - **The debug console** runs code in the stopped frame: expressions, and assignments
@@ -11940,7 +11950,10 @@ build`, and a `--split` service, by its app's `quillo.confirmed`):
   and a service is not served at its path, while its functions are called as before
   (`service /jobs is not served at /jobs (its calls are made as before)`). The main file's
   routes and a mounted program's are the program's own, and so is a `server fn` or tool the
-  `use` names (`import lib/notes.qwe use load_notes`).
+  `use` names (`import lib/notes.qwe use load_notes`). A route is confirmed by its method
+  and its path as written, `GET /export/id:int`; one confirmed before 0.9.4, as
+  `GET /export/:id(int)`, is the same route and stays served, and the next `quillo confirm`
+  writes it the new way *(since 0.9.4, FEEDBACK127)*.
 - A site-wide call of such a file that was not confirmed is not applied, said once: `quillo:
   kit/k.qwe: allow_cross_site / is not applied: it is not confirmed for this file`. A kit
   taken for `Badge` could otherwise let other sites post to every route, or drop the
@@ -12452,7 +12465,7 @@ pub fn brightness(path: &str) -> Result<f64, String> {
 ```quillo
 use "imaging.qwer"
 
-route GET /photos/:name = { brightness: brightness(`photos/${name}.jpg`)? }
+route GET /photos/name:str = { brightness: brightness(`photos/${name}.jpg`)? }
 ```
 
 - Values cross as Quillo has them: `i64` and the other integers up to 64 bits are `int`
@@ -12824,7 +12837,7 @@ does not do it today; the way around it follows.
 | write middleware? | Yes, as a pipeline stage that `reply`s, or for many routes at once in a `routes` group (prefix, middleware, request pattern, nested; see [Route groups](#route-groups)); there is no global hook, and no custom 500 page |
 | answer CORS preflights? | Not by itself: declare `route OPTIONS` and set the headers with `respond` (with no such route, `OPTIONS` gets 204 and `Allow`, no CORS headers) |
 | serve a folder of HTML and other files as they are? | Yes: `quillo serve site`, or `files("site", path)` in a route, with `index.html`, clean URLs and `404.html`. See [Static files](#static-files) |
-| serve a React or Vite app's build, deep links included? | Yes: `files("dist/assets", path, { cache: "1y" })` for its hashed files and a last `route GET /*path = file("dist/index.html")`; the app is rendered in the browser and calls the program on its own origin. See [A front end built elsewhere](#a-front-end-built-elsewhere-react-vite) |
+| serve a React or Vite app's build, deep links included? | Yes: `files("dist/assets", path, { cache: "1y" })` for its hashed files and a last `route GET /path:path = file("dist/index.html")`; the app is rendered in the browser and calls the program on its own origin. See [A front end built elsewhere](#a-front-end-built-elsewhere-react-vite) |
 | open WebSockets of my own? | No: `live`, `events` with `listen`, and channels are the ways to push. See [Channels](#channels) |
 | receive or send binary data? | Only as files: `file()`, uploads, `image.*`, and an `http.*` answer written to a file with `save:` *(since 0.8.11)*. There is no bytes value; bodies are text. See [HTTP client](#http-client) |
 | stream a response? | Yes: `stream`, `events`. See [Streaming](#streaming) |

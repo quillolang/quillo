@@ -31,7 +31,7 @@ route GET / = <html><body><Go/><div style="height:3000px"></div><h2 id="middle">
 route GET /spa = <html><body><Routed/></body></html>
 
 // Slow, so that the page that asked is still there a moment after it asked.
-route GET /landed/:name {
+route GET /landed/name:str {
     sleep(600)
     let seen = json.stringify({ name, path: request.path, query: request.query })
     <html><body><script>{raw(`window.__seen = ${seen}`)}</script><script>{raw(REPORT)}</script></body></html>

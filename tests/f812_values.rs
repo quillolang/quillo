@@ -120,19 +120,19 @@ fn walk(kind, op, n) {
     return len(str(err(a))) > 0
 }
 
-route GET /drop/:kind/:n {
+route GET /drop/kind:str/n:str {
     let x = deep(kind, int(n))
     x = 0
     "dropped"
 }
 
-route GET /par/:kind/:n = str(parallel(() => built(kind, int(n)), () => built(kind, 3)))
+route GET /par/kind:str/n:str = str(parallel(() => built(kind, int(n)), () => built(kind, 3)))
 
-route GET /walk/:kind/:op/:n = str(walk(kind, op, int(n)))
+route GET /walk/kind:str/op:str/n:str = str(walk(kind, op, int(n)))
 
-route GET /parwalk/:kind/:op/:n = str(parallel(() => walk(kind, op, int(n))))
+route GET /parwalk/kind:str/op:str/n:str = str(parallel(() => walk(kind, op, int(n))))
 
-route GET /sort/:n {
+route GET /sort/n:str {
     let a = deep("list", int(n))
     str(parallel(() => len(sort([a, deep("list", int(n))]))))
 }

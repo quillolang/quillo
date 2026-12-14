@@ -1,0 +1,17 @@
+// Q-2070 An untyped path parameter is text: `==`, `contains` and `match` against a number are never true, and `quillo check` says nothing
+// mode: serve
+// get: /a/1
+// get: /h/1
+// get: /i/1
+// open-when: not one
+// open-when: out
+// open-when: other
+// fixed-when: /error: a path parameter is written `id:str`.* not `:id`/
+// From FEEDBACK127.md §Q-2070 (found on 0.9.1, 1110d0c). Fixed when a parameter with no type is
+// refused (the user's "enforce typing"): the fix built (branch feedback123-130) refuses `:id` and
+// names `id:str`, which `quillo fix` writes; Q-2071's warning then covers a `str` compared with a
+// number.
+
+route GET /a/:id = id == 1 ? "one" : "not one"
+route GET /h/:id = contains([1, 2, 3], id) ? "in" : "out"
+route GET /i/:id = match id { 1 => "one", _ => "other" }

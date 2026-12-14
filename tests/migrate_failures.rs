@@ -158,7 +158,7 @@ fn a_tenants_database_that_fails_to_migrate_names_the_tenant() {
     let d = dir("tenant");
     std::fs::create_dir(d.join("migrations")).unwrap();
     std::fs::write(d.join("migrations/001_bad.sql"), "create table broken (;\n").unwrap();
-    let src = "db.open(\"data/{tenant}.db\")\ndb.migrate()\nroute POST /signup/:name = str(with_tenant(name, () => db.query(\"select 1 as x\")))\n";
+    let src = "db.open(\"data/{tenant}.db\")\ndb.migrate()\nroute POST /signup/name:str = str(with_tenant(name, () => db.query(\"select 1 as x\")))\n";
     let mut it = load(&d, src);
     let r = it.handle(&HttpRequest { method: "POST".into(), url: "/signup/acme".into(), headers: vec![("Host".into(), "localhost".into())], body: Vec::new(), remote: "127.0.0.1".into() });
     let text = r.text();

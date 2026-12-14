@@ -583,7 +583,7 @@ fn a_local_link_does_not_stop_the_class_check() {
         "main.qwe",
         // With the route that serves the sheet it links: a link to no route is warned of (FEEDBACK79.md,
         // Q-1251; branch feedback72-81).
-        "css(\".chip { a: b }\")\nroute GET / = <html><head><link rel=\"stylesheet\" href=\"/x.css\"/></head><body><p.chipp>x</p></body></html>\nroute GET /*path = files(\"public\", path)\n",
+        "css(\".chip { a: b }\")\nroute GET / = <html><head><link rel=\"stylesheet\" href=\"/x.css\"/></head><body><p.chipp>x</p></body></html>\nroute GET /path:path = files(\"public\", path)\n",
     )]);
     assert_eq!(app.classes(), ["main.qwe:2 warning: no style sheet has a rule for `.chipp` (did you mean `chip`?)"]);
 }

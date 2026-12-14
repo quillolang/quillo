@@ -33,13 +33,13 @@ route GET / = <p>{len(invoices)} invoices</p>
 const SHOP: &str = r#"
 service billing = "billing.qwe"
 
-route GET /buy/:name {
+route GET /buy/name:str {
     let inv = billing.invoice(name, 1200)
     is_err(inv) ? `refused: ${inv.error}` : `#${inv.id} ${inv.customer} ${inv.note}`
 }
 route GET /free = str(billing.invoice("x", 0).error)
 route GET /count = str(billing.count())
-route GET /as/:t = with_tenant(t, () => str(billing.whose()))
+route GET /as/t:str = with_tenant(t, () => str(billing.whose()))
 "#;
 
 const APP: &str = r#"
@@ -441,7 +441,7 @@ route GET /count = str(len(entries))
 fn calls_go_to_each_address_in_turn_and_past_one_that_is_down() {
     let d = dir("replicas");
     std::fs::write(d.join("ledger.qwe"), LEDGER).unwrap();
-    std::fs::write(d.join("front.qwe"), "service ledger = \"ledger.qwe\" { failures: 1, cooldown: \"60s\" }\nroute GET /add/:x = str(ledger.add(int(x)))\n").unwrap();
+    std::fs::write(d.join("front.qwe"), "service ledger = \"ledger.qwe\" { failures: 1, cooldown: \"60s\" }\nroute GET /add/x:str = str(ledger.add(int(x)))\n").unwrap();
     let secret = "a-test-secret-for-services";
     std::env::set_var("QUILLO_SERVICE_SECRET", secret);
     let (a, b) = (free_port(), free_port());
@@ -512,7 +512,7 @@ fn calls_made_later_are_made_once_the_service_answers() {
         let d = dir(if with_db { "later-db" } else { "later" });
         std::fs::write(d.join("mailer.qwe"), "let sent = []\nserver fn send(to: str) -> int {\n    sent = sent + [to]\n    len(sent)\n}\nroute GET /sent = sent | join(\",\")\n").unwrap();
         let db = if with_db { "db.open(\"front.db\")\n" } else { "" };
-        std::fs::write(d.join("front.qwe"), format!("{}service mailer = \"mailer.qwe\"\nroute GET /send/:to = mailer.later.send(to)\n", db)).unwrap();
+        std::fs::write(d.join("front.qwe"), format!("{}service mailer = \"mailer.qwe\"\nroute GET /send/to:str = mailer.later.send(to)\n", db)).unwrap();
         let secret = "a-test-secret-for-services";
         let (pm, pf) = (free_port(), free_port());
         let url = format!("http://127.0.0.1:{}", pm);
@@ -583,7 +583,7 @@ const MAILER: &str = "let sent = []\nserver fn send(to: str) -> int {\n    sent 
 fn calls_made_later_outlive_a_restart_without_a_database() {
     let d = dir("later-restart");
     std::fs::write(d.join("mailer.qwe"), MAILER).unwrap();
-    std::fs::write(d.join("front.qwe"), "service mailer = \"mailer.qwe\"\nroute GET /send/:to = mailer.later.send(to)\n").unwrap();
+    std::fs::write(d.join("front.qwe"), "service mailer = \"mailer.qwe\"\nroute GET /send/to:str = mailer.later.send(to)\n").unwrap();
     let secret = "a-test-secret-for-services";
     let (pm, pf) = (free_port(), free_port());
     let url = format!("http://127.0.0.1:{}", pm);
@@ -608,7 +608,7 @@ fn a_version_that_first_calls_services_has_its_calls_made_later_made() {
     let url = format!("http://127.0.0.1:{}", pm);
     let _front = start(&d.join("front.qwe"), pf, &["--reload"], &[("QUILLO_SERVICE_SECRET", secret), ("QUILLO_SERVICE_MAILER", url.as_str())]);
     std::thread::sleep(Duration::from_millis(300));
-    std::fs::write(d.join("front.qwe"), "service mailer = \"mailer.qwe\"\nroute GET /send/:to = mailer.later.send(to)\n").unwrap();
+    std::fs::write(d.join("front.qwe"), "service mailer = \"mailer.qwe\"\nroute GET /send/to:str = mailer.later.send(to)\n").unwrap();
     eventually(10, "the program was not loaded again", || (http(pf, "GET", "/send/bo", &[], "").1.len() == 24).then_some(()));
     let _m = start(&d.join("mailer.qwe"), pm, &[], &[("QUILLO_SERVICE_SECRET", secret)]);
     eventually(15, "the call made later was not made", || (http(pm, "GET", "/sent", &[], "").1 == "bo").then_some(()));

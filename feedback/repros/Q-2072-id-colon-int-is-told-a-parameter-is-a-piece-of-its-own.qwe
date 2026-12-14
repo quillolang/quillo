@@ -1,0 +1,7 @@
+// Q-2072 `/users/:id:int`, the type written as Quillo writes it everywhere else, is told "a parameter is a piece of its own"
+// mode: check
+// open-when: a parameter is a piece of its own
+// fixed-when: `id:int`
+// From FEEDBACK127.md §Q-2072 (found on 0.9.1, 1110d0c).
+
+route GET /users/:id:int = `user ${id}`

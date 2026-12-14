@@ -320,13 +320,15 @@ fn log_messages_show_what_they_can() {
 
 #[test]
 fn a_route_with_parameters_is_named_by_its_path() {
-    let src = "route GET /notes/:id(int)/*rest = {\n    let a = id\n    a\n}\n";
+    let src = "route GET /notes/id:int/rest:path = {\n    let a = id\n    a\n}\n";
     let dir = program("route-name", &[("main.qwe", src)]);
     let port = free_port();
     let (mut d, _) = launch(&dir, port, &[("main.qwe", vec![json!({ "line": 2 })])], json!({}));
     let page = get(port, "/notes/7/a/b");
     d.stopped();
-    assert_eq!(d.stack(), vec![("GET /notes/:id/*rest".to_string(), 2)]);
+    // The frame is named as the path is written, its type with it (FEEDBACK127.md, Q-2073;
+    // branch feedback123-130).
+    assert_eq!(d.stack(), vec![("GET /notes/id:int/rest:path".to_string(), 2)]);
     d.call("continue", json!({ "threadId": 1 }));
     page.join().unwrap();
 }
@@ -350,13 +352,13 @@ fn an_error_in_a_body_of_one_expression_stops_there() {
 
 #[test]
 fn an_error_before_any_statement_still_shows_its_variables() {
-    let src = "route GET /m/:id = { a: 1, b: 1 / (len(id) - 1) }\n";
+    let src = "route GET /m/id:str = { a: 1, b: 1 / (len(id) - 1) }\n";
     let dir = program("no-statement", &[("main.qwe", src)]);
     let port = free_port();
     let (mut d, _) = launch(&dir, port, &[], json!({}));
     let page = get(port, "/m/7");
     assert_eq!(d.stopped()["reason"], "exception");
-    assert_eq!(d.stack()[0].0, "GET /m/:id");
+    assert_eq!(d.stack()[0].0, "GET /m/id:str");
     assert_eq!(d.vars("Locals"), vec![("id".to_string(), "\"7\"".to_string())]);
     d.call("continue", json!({ "threadId": 1 }));
     assert!(page.join().unwrap().contains("500"));

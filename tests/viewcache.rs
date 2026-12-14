@@ -56,7 +56,7 @@ route POST /set {
 
 #[test]
 fn different_arguments_are_kept_apart() {
-    let mut it = app("view N(n: int, s: str = \"\") = <b>{n}{s}</b>\nroute GET /n/:n(int) = <N n={n} s={request.query.s ?? \"\"}/>");
+    let mut it = app("view N(n: int, s: str = \"\") = <b>{n}{s}</b>\nroute GET /n/n:int = <N n={n} s={request.query.s ?? \"\"}/>");
     let mut h = 0;
     assert_eq!(get(&mut it, "/n/1"), "<b>1</b>");
     assert_eq!(get(&mut it, "/n/2"), "<b>2</b>");
@@ -152,7 +152,7 @@ component C() {
 }
 view WithC() = <div><C/></div>
 route GET /r = <R/>
-route GET /u/*rest = <U/>
+route GET /u/rest:path = <U/>
 route GET /d = <D/>
 route GET /c = <WithC/>
 route POST /add {

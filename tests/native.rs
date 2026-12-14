@@ -116,10 +116,10 @@ pub fn slow(ms: i64) -> i64 {
 
 const MAIN: &str = r#"use "maths.qwer"
 
-route GET /primes/:n(int) = primes_below(n)
-route GET /greet/:name = greet(name)
+route GET /primes/n:int = primes_below(n)
+route GET /greet/name:str = greet(name)
 route GET /summary = summary([1.0, 2.0, 4.5])
-route GET /ratio/:b(int) = ratio(1.0, float(b)) ?? "no ratio"
+route GET /ratio/b:int = ratio(1.0, float(b)) ?? "no ratio"
 route GET /word = { a: first_word("  hello world"), b: first_word(null) }
 route GET /echo = echo({ list: [1, 2.5, "x", true, null], nested: { k: "v" } })
 route GET /wrong = greet(json.parse("42"))
@@ -194,7 +194,7 @@ fn a_changed_file_is_built_again_and_a_broken_one_changes_nothing() {
     let d = dir("reload");
     let lib = |greeting: &str| format!("pub fn greet(name: &str) -> String {{ format!(\"{}, {{}}!\", name) }}\n", greeting);
     std::fs::write(d.join("hello.qwer"), lib("Hello")).unwrap();
-    std::fs::write(d.join("main.qwe"), "use \"hello.qwer\"\nroute GET /:name = greet(name)\n").unwrap();
+    std::fs::write(d.join("main.qwe"), "use \"hello.qwer\"\nroute GET /name:str = greet(name)\n").unwrap();
     let (_s, port) = start(&d.join("main.qwe"), &["--reload"], &[]);
     assert_eq!(get(port, "/Ana").1, "Hello, Ana!");
     std::fs::write(d.join("hello.qwer"), lib("Hi")).unwrap();

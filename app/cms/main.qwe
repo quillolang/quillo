@@ -61,7 +61,7 @@ schedule("1h", clear_sessions)
 
 route GET / = <FrontPage me={me()} articles={published()}/>
 
-route GET /news/:slug {
+route GET /news/slug:str {
     let a = db.one("select id, title, slug, author_id, published_at from articles where slug = ? and published_at is not null", slug)
         ?? reply 404 <NotFound me={me()} what="There is no such story, or it is not published."/>
     let author = db.one("select name from users where id = ?", a.author_id).name
@@ -80,7 +80,7 @@ route GET /desk/articles {
     <Desk title="Articles" me={u} on="Articles" wide={true}><ArticlesBoard me={u}/></Desk>
 }
 
-route writes GET /desk/a/:id(int) {
+route writes GET /desk/a/id:int {
     let u = signed_in(`/desk/a/${id}`)
     let a = article_row(id) ?? reply 404 <NotAllowed me={u} what="There is no such article, or it was deleted."/>
     <Desk title={a.title} me={u} on="Articles" wide={true}><ArticleRoom article_id={id}/></Desk>
@@ -91,7 +91,7 @@ route GET /desk/flows {
     <Desk title="Flows" me={u} on="Flows"><FlowsPage/></Desk>
 }
 
-route GET /desk/flows/:id(int) {
+route GET /desk/flows/id:int {
     let u = needs(`/desk/flows/${id}`, ["designer"])
     <Desk title="Flow" me={u} on="Flows" wide={true}><FlowDesigner flow_id={id}/></Desk>
 }
@@ -101,7 +101,7 @@ route GET /desk/objects {
     <Desk title="Objects" me={u} on="Objects"><ObjectsPage/></Desk>
 }
 
-route GET /desk/objects/:id(int) {
+route GET /desk/objects/id:int {
     let u = needs(`/desk/objects/${id}`, ["designer"])
     <Desk title="Object" me={u} on="Objects" wide={true}><ObjectDesigner object_id={id}/></Desk>
 }
@@ -111,7 +111,7 @@ route GET /desk/pages {
     <Desk title="Pages" me={u} on="Pages"><PagesPage me={u}/></Desk>
 }
 
-route GET /desk/p/:slug {
+route GET /desk/p/slug:str {
     let u = signed_in(`/desk/p/${slug}`)
     let p = db.one("select id, title, roles from pages where slug = ?", slug) ?? reply 404 <NotAllowed me={u} what="There is no such page."/>
     if !may_see_page(u, p) { reply 403 <NotAllowed me={u} what="This page is for other roles."/> }
@@ -148,4 +148,4 @@ route POST /logout {
     redirect("/")
 }
 
-route GET /static/*path = files("public", path)
+route GET /static/path:path = files("public", path)

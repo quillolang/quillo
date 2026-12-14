@@ -61,7 +61,7 @@ server fn seen() -> list<str> = calls
 const IDS_SHOP: &str = r#"service billing = "billing.qwe"
 db.open("shop.db")
 let failing = 0
-route POST /failing/:n {
+route POST /failing/n:str {
     failing = int(n)
     "ok"
 }
@@ -851,7 +851,7 @@ server fn charged() -> int with db = db.one("select coalesce(sum(cents), 0) as n
 
 const P1_SHOP: &str = r#"service billing = "billing.qwe"
 db.open("shop.db")
-route POST /buy/:item with http, db = idempotent(() => {
+route POST /buy/item:str with http, db = idempotent(() => {
     let cents = 100
     if item == "laptop" { cents = 150000 }
     let inv = billing.charge(cents) ?? reply 503 "busy"
@@ -1421,7 +1421,7 @@ server fn charged() -> int with db = db.one("select coalesce(sum(cents), 0) as n
 const TOKEN_SHOP: &str = r#"service billing = "billing.qwe" { retries: 0, auth: { bearer: env("TOKEN") } }
 db.open("shop.db")
 db.exec("create table if not exists cart (k int primary key, item text not null)")
-route POST /cart/:item with db {
+route POST /cart/item:str with db {
     db.exec("insert or replace into cart (k, item) values (1, ?)", item)
     "cart: " + item
 }
@@ -1610,7 +1610,7 @@ fn fake_billing(mark: bool) -> FakeBilling {
 const SECRET_SHOP: &str = r#"service billing = "billing.qwe" { retries: 0 }
 db.open("shop.db")
 db.exec("create table if not exists cart (k int primary key, item text not null)")
-route POST /cart/:item with db {
+route POST /cart/item:str with db {
     db.exec("insert or replace into cart (k, item) values (1, ?)", item)
     "cart: " + item
 }
@@ -1685,7 +1685,7 @@ fn q1394_derived_ids_only_to_a_callee_that_says_it_keeps_chains() {
 
 const Q1_SHOP: &str = r#"service billing = "billing.qwe" { retries: 0 }
 db.open("shop.db")
-route POST /buy/:item with http, db = idempotent(() => {
+route POST /buy/item:str with http, db = idempotent(() => {
     let cents = 100
     if item == "laptop" { cents = 150000 }
     let inv = billing.charge(cents) ?? reply 503 "busy"
@@ -1736,7 +1736,7 @@ server fn seen() -> list<str> = calls
 const ONE_CALL_SHOP: &str = r#"service billing = "billing.qwe" { retries: 0 }
 db.open("shop.db")
 let failing = 0
-route POST /failing/:n {
+route POST /failing/n:str {
     failing = int(n)
     "ok"
 }

@@ -762,7 +762,7 @@ dec("12.50")  dec(42)  dec(0.1)        // 12.50m, 42m, 0.1m
 - In a pattern or a record's field, `dec` takes a decimal, an int, numeric text
   (`"12.50"`, from a query, a form or JSON) or a JSON number (through its shortest
   text), and gives a decimal: `route GET /quote ? { amount: dec }`, `type Line = {
-  price: dec }`, `/pay/:amount(dec)`. A `server fn`'s `dec` parameter takes the same
+  price: dec }`, `/pay/amount:dec`. A `server fn`'s `dec` parameter takes the same
   from a page. In an annotation (`fn f(x: dec)`) it takes only a decimal.
 - In the browser decimals are the same, and compiled components give the server's
   answers: arithmetic, comparison, rounding, display. They cross between the server

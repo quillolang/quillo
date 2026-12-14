@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const PROGRAM: &str = r#"route GET /in/:who {
+const PROGRAM: &str = r#"route GET /in/who:str {
     set_session({ user: who })
     return "in"
 }
@@ -34,7 +34,7 @@ route GET /set {
 }
 route GET /proto = request.headers["x-forwarded-proto"] ?? "none"
 route POST /notes { form: { text: str } } = "saved"
-route POST /send/:who = notification.send(who, request.json)
+route POST /send/who:str = notification.send(who, request.json)
 "#;
 
 /// The line said once for a header from a peer `--trust-proxy` does not name.

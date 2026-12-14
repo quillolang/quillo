@@ -560,7 +560,7 @@ route GET /quick = db.one("select 'quick' as v").v
 route GET /bad = str(db.one("select 1", 2).error)
 route GET /badexec = str(db.exec("select 1", 2).error)
 route GET /cast = str(db.one("select ?::numeric(10,2) as v", "1.5").v)
-route GET /n/:i = str(db.one("select " + i + "::int as v").v)
+route GET /n/i:str = str(db.one("select " + i + "::int as v").v)
 route GET /tx = db.transaction(() => db.one("select pg_sleep(0.1) as s, 'done' as v").v)
 route GET /two = str(db.exec("insert into t values (1); insert into t values (2)").changes)
 route GET /count = str(db.one("select count(*) as n from t").n)

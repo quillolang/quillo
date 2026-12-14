@@ -319,10 +319,10 @@ fn q523_review_a_get_route_writing_through_an_alias_is_still_said() {
     let said = app.check();
     assert!(said.iter().any(|d| d.starts_with("main.qwe:4 warning: `GET /k` writes") && d.contains("in `save` at lib.qwe:2")), "{:#?}", said);
     // A route's parameter of the alias's name is said as written, the function's own place by its name.
-    let main = "import lib.qwe use save as p\nserver fn twice(p: int) -> int {\n    return p * 2\n}\nroute GET /t/:p = str(twice(int(p) ?? 0))\n";
+    let main = "import lib.qwe use save as p\nserver fn twice(p: int) -> int {\n    return p * 2\n}\nroute GET /t/p:str = str(twice(int(p) ?? 0))\n";
     let app = App::new("getw2", &[("lib.qwe", SAVE), ("main.qwe", main)]);
     let said = app.check();
-    assert!(said.iter().any(|d| d.starts_with("main.qwe:5 warning: `GET /t/:p` writes") && d.contains("in `save` at lib.qwe:2") && d.contains("route writes GET /t/:p")), "{:#?}", said);
+    assert!(said.iter().any(|d| d.starts_with("main.qwe:5 warning: `GET /t/p:str` writes") && d.contains("in `save` at lib.qwe:2") && d.contains("route writes GET /t/p:str")), "{:#?}", said);
 }
 
 #[test]
@@ -554,10 +554,10 @@ fn q523_review_l2_another_files_symbols_keep_their_declared_details() {
 #[test]
 fn q523_review_lsp3_a_routes_symbol_says_its_parameter_as_written() {
     let lib = "public fn price(n: int) -> int {\n    return n * 2\n}\n";
-    let main = "import lib.qwe use price as p\nroute GET /t/:p = str(p)\nroute GET /u = str(p(1))\n";
+    let main = "import lib.qwe use price as p\nroute GET /t/p:str = str(p)\nroute GET /u = str(p(1))\n";
     let r = lsp_results("lsp3", &[("lib.qwe", lib), ("main.qwe", main)], &[]);
     let t = r[0].as_array().unwrap().iter().find(|s| s["name"].as_str().is_some_and(|n| n.starts_with("GET /t"))).unwrap().clone();
-    assert_eq!((t["name"].clone(), t["detail"].clone()), (json!("GET /t/:p"), json!("route GET /t/:p")));
+    assert_eq!((t["name"].clone(), t["detail"].clone()), (json!("GET /t/p:str"), json!("route GET /t/p:str")));
 }
 
 // ---- The review of A2 round 3: Q-431's gaps ------------------------------------------------------
@@ -806,7 +806,7 @@ fn q431_review_r4_a_prop_shown_through_what_is_made_from_it() {
 
 #[test]
 fn q523_review_k4_routes_on_one_line_each_by_its_own_path() {
-    let main = "import lib.qwe use price as p\nfn bump() -> int {\n    db.exec(\"update items set price = 1\")\n    return 1\n}\nroute GET /a/:p = str(p); route GET /b = str(bump())\nroute GET /c = str(bump()); route GET /d/:p = str(p)\n";
+    let main = "import lib.qwe use price as p\nfn bump() -> int {\n    db.exec(\"update items set price = 1\")\n    return 1\n}\nroute GET /a/p:str = str(p); route GET /b = str(bump())\nroute GET /c = str(bump()); route GET /d/p:str = str(p)\n";
     let said: Vec<String> = App::new("k4", &[("lib.qwe", "public fn price(n: int) -> int {\n    return n\n}\n"), ("main.qwe", main)]).check().into_iter().filter(|d| d.contains("writes")).collect();
     assert!(said.iter().any(|d| d.starts_with("main.qwe:6 warning: `GET /b` writes")), "{:#?}", said);
     assert!(said.iter().any(|d| d.starts_with("main.qwe:7 warning: `GET /c` writes")), "{:#?}", said);
@@ -934,9 +934,9 @@ fn q431_review_the_prop_facts_grow_with_the_program() {
 
 #[test]
 fn q523_review_rt_r2_a_route_never_reached_is_said_as_written() {
-    let main = "import lib.qwe use save as p\nfn keep() -> int {\n    return p()\n}\ndb.open(\":memory:\")\nroute GET /a/:p { keep(); return \"a\" }; route GET /a/:p { keep(); return \"b\" }\n";
+    let main = "import lib.qwe use save as p\nfn keep() -> int {\n    return p()\n}\ndb.open(\":memory:\")\nroute GET /a/p:str { keep(); return \"a\" }; route GET /a/p:str { keep(); return \"b\" }\n";
     let said = App::new("rt2", &[("lib.qwe", "public fn save() -> int {\n    return 1\n}\n"), ("main.qwe", main)]).check();
-    assert!(said.iter().any(|d| d == "main.qwe:6 warning: this route is never reached: `GET /a/:p` (line 6) takes every request it would"), "{:#?}", said);
+    assert!(said.iter().any(|d| d == "main.qwe:6 warning: this route is never reached: `GET /a/p:str` (line 6) takes every request it would"), "{:#?}", said);
 }
 
 #[test]

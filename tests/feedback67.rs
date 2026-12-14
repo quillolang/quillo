@@ -46,7 +46,7 @@ fn refused(line: u32, name: &str, place: &str) -> String {
 
 // The report's two forms: `notify` in a route, and in a `server fn` a component calls. Both passed
 // the checker and failed every call with a 500.
-const ROUTE: &str = "route POST /orders/:id/ship ? { user: str } {\n    notify(`Order ${id} has shipped`, { title: \"Shop\", to: user })\n    { ok: true }\n}\n";
+const ROUTE: &str = "route POST /orders/id:str/ship ? { user: str } {\n    notify(`Order ${id} has shipped`, { title: \"Shop\", to: user })\n    { ok: true }\n}\n";
 const SERVER_FN: &str = "server fn ship(id: int) -> map {\n    notify(\"Order shipped\")\n    { ok: true }\n}\ncomponent C() { <button onclick={() => ship(1)}>Ship</button> }\nroute GET / = <html><body><C/></body></html>\n";
 
 #[test]
@@ -235,7 +235,7 @@ fn in_chrome(chrome: &Path, url: &str, script: &str) -> serde_json::Value {
 
 /// The repro's page, at `path`, with its script: a stage the test waits on, and the worker.
 fn sw_program(path: &str, h1: &str) -> String {
-    format!("let stage = 0\nroute GET /stage/:n(int) {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\nroute GET /sw.js = file(\"sw.js\")\nroute GET /t.js = file(\"t.js\")\nroute GET {} = <html><body><h1>{}</h1><script src=\"/t.js\"></script></body></html>\n", path, h1)
+    format!("let stage = 0\nroute GET /stage/n:int {{\n    stage = n\n    \"ok\"\n}}\nroute GET /stage = stage\nroute GET /sw.js = file(\"sw.js\")\nroute GET /t.js = file(\"t.js\")\nroute GET {} = <html><body><h1>{}</h1><script src=\"/t.js\"></script></body></html>\n", path, h1)
 }
 
 /// The tutorial worker of the report: the page kept at install, and every answer from the cache.
@@ -483,7 +483,7 @@ route GET /header = <html><body><header>Top</header></body></html>
 route GET /own = <html><head><link rel="manifest" href="/m.json"></head><body><h1>Own</h1></body></html>
 route GET /theme = <html><head><meta name="theme-color" content="red"></head><body><h1>Theme</h1></body></html>
 route GET /part = <p>a part</p>
-route GET /static/*p = files("public", p)
+route GET /static/p:path = files("public", p)
 route GET /apple = <html><head><meta charset="utf-8"><link rel="apple-touch-icon" href="/mine.png"></head><body>x</body></html>
 route GET /open = respond(200, "<html><head><link data-rel=\"manifest\" rel=stylesheet href=s.css><title>Open</title><body>x</body></html>", { "content-type": "text/html; charset=utf-8" })
 route GET /upper = respond(200, "<HTML><HEAD><TITLE>Up</TITLE></HEAD><BODY>x</BODY></HTML>", { "content-type": "text/html" })
@@ -722,9 +722,9 @@ const HEAD_PAGE: &str = "route GET / = <html><head><title>Shop</title></head><bo
 // B.1: a route of the program's own at /manifest.webmanifest wins: Quillo answers nothing there and
 // adds no tags (its Apple icon still answered); one at /apple-touch-icon.png: that one is the
 // program's, and the page gets no Apple link. A route that takes any path (review: the guide's last
-// `route ANY /*rest` for a 404 page, `files("public", path)`, `/:page`) is tried first: a real
+// `route ANY /rest:path` for a 404 page, `files("public", path)`, `/:page`) is tried first: a real
 // answer of its wins (a 2xx that is not HTML, a real public/manifest.webmanifest included, or a
-// 3xx), and anything else is Quillo's; its pages get the tags. One whose type the path does not fit (`:id(int)`) does not take
+// 3xx), and anything else is Quillo's; its pages get the tags. One whose type the path does not fit (`id:int`) does not take
 // it. A guarded group at / keeps its pages, and the app's two still answer: a browser asks for them
 // without cookies, and they hold nothing of anyone's.
 #[test]
@@ -743,14 +743,14 @@ fn b1_a_route_of_the_programs_own_wins() {
     assert_eq!(manifest(s.port)["name"], "Shop");
 
     let tagged = "<!doctype html><html><head><title>Shop</title><link rel=\"manifest\" href=\"/manifest.webmanifest\"><meta name=\"theme-color\" content=\"teal\"><link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\"></head><body>x</body></html>";
-    let d = app_dir("own-param", &[("main.qwe", format!("{}route GET /:page = page\n", HEAD_PAGE).as_bytes()), ("app.toml", toml)]);
+    let d = app_dir("own-param", &[("main.qwe", format!("{}route GET /page:str = page\n", HEAD_PAGE).as_bytes()), ("app.toml", toml)]);
     let (s, port) = logged(&d, &[]);
     assert_eq!(fetch(port, "GET", "/manifest.webmanifest", &[]).2, b"manifest.webmanifest");
     assert_eq!(page(port, "/"), tagged);
     assert!(!log_with(&s, "listening").contains("app.toml"), "nothing said at the start");
 
-    // The guide's 404 page: a last `route ANY /*rest`. Quillo's two answer, HEAD too.
-    let d = app_dir("own-rest", &[("main.qwe", format!("{}route ANY /*rest = respond(404, `Nothing at /${{rest}}`)\n", HEAD_PAGE).as_bytes()), ("app.toml", toml)]);
+    // The guide's 404 page: a last `route ANY /rest:path`. Quillo's two answer, HEAD too.
+    let d = app_dir("own-rest", &[("main.qwe", format!("{}route ANY /rest:path = respond(404, `Nothing at /${{rest}}`)\n", HEAD_PAGE).as_bytes()), ("app.toml", toml)]);
     let s = support::serve_with(&d.join("main.qwe"), &[]);
     assert_eq!(manifest(s.port)["name"], "Shop");
     assert_eq!(fetch(s.port, "HEAD", "/manifest.webmanifest", &[]).0, 200);
@@ -761,7 +761,7 @@ fn b1_a_route_of_the_programs_own_wins() {
     // files() of a folder: a manifest the program has is its own; Apple's icon, which it has not,
     // Quillo's.
     let own_manifest = br#"{"name":"From public"}"#;
-    let d = app_dir("own-files", &[("main.qwe", format!("{}route GET /*path = files(\"public\", path)\n", HEAD_PAGE).as_bytes()), ("public/manifest.webmanifest", own_manifest), ("app.toml", toml)]);
+    let d = app_dir("own-files", &[("main.qwe", format!("{}route GET /path:path = files(\"public\", path)\n", HEAD_PAGE).as_bytes()), ("public/manifest.webmanifest", own_manifest), ("app.toml", toml)]);
     let s = support::serve_with(&d.join("main.qwe"), &[]);
     assert_eq!(fetch(s.port, "GET", "/manifest.webmanifest", &[]).2, own_manifest);
     assert_eq!(icon_at(s.port, "/apple-touch-icon.png").width(), 180);
@@ -772,11 +772,11 @@ fn b1_a_route_of_the_programs_own_wins() {
     // guarded group's catch-all (401 to the browser's cookieless fetch) and one that fails (500)
     // give Quillo's; their own paths answer as before. A redirect is the program's.
     let spa_page: &[u8] = b"<!doctype html><html><head><title>SPA</title></head><body><div id=\"app\"></div></body></html>";
-    let guarded_rest = "fn signed_in(r) = session()?.user != null ? r : respond(401, \"sign in\")\nroutes / | signed_in {\n    route ANY /*rest = \"members\"\n}\n";
+    let guarded_rest = "fn signed_in(r) = session()?.user != null ? r : respond(401, \"sign in\")\nroutes / | signed_in {\n    route ANY /rest:path = \"members\"\n}\n";
     for (name, main, path, want) in [
-        ("spa", "route GET /*rest = file(\"dist/index.html\")\n", "/products/42", (200, spa_page)),
+        ("spa", "route GET /rest:path = file(\"dist/index.html\")\n", "/products/42", (200, spa_page)),
         ("guarded-rest", guarded_rest, "/products/42", (401, &b"sign in"[..])),
-        ("failing", "route ANY /*rest = respond(500, \"broken\")\n", "/products/42", (500, &b"broken"[..])),
+        ("failing", "route ANY /rest:path = respond(500, \"broken\")\n", "/products/42", (500, &b"broken"[..])),
     ] {
         let d = app_dir(&format!("own-{}", name), &[("main.qwe", main.as_bytes()), ("dist/index.html", spa_page), ("app.toml", toml)]);
         let s = support::serve_with(&d.join("main.qwe"), &[]);
@@ -785,14 +785,14 @@ fn b1_a_route_of_the_programs_own_wins() {
         let (status, _, body) = fetch(s.port, "GET", path, &[]);
         assert_eq!((status, &body[..]), want, "{}", name);
     }
-    let d = app_dir("own-redirect", &[("main.qwe", b"route GET /*rest = redirect(\"/home\")\n"), ("app.toml", toml)]);
+    let d = app_dir("own-redirect", &[("main.qwe", b"route GET /rest:path = redirect(\"/home\")\n"), ("app.toml", toml)]);
     let s = support::serve_with(&d.join("main.qwe"), &[]);
     for path in ["/manifest.webmanifest", "/apple-touch-icon.png"] {
         let (status, h, _) = fetch(s.port, "GET", path, &[]);
         assert!((300..400).contains(&status) && header(&h, "location") == Some("/home"), "{} {}", path, status);
     }
 
-    let d = app_dir("own-int", &[("main.qwe", format!("{}route GET /:id(int) = id\n", HEAD_PAGE).as_bytes()), ("app.toml", toml)]);
+    let d = app_dir("own-int", &[("main.qwe", format!("{}route GET /id:int = id\n", HEAD_PAGE).as_bytes()), ("app.toml", toml)]);
     let s = support::serve_with(&d.join("main.qwe"), &[]);
     assert_eq!(manifest(s.port)["name"], "Shop");
     assert!(page(s.port, "/").contains("<link rel=\"manifest\""));
@@ -1364,7 +1364,7 @@ fn b1_review_an_icon_in_a_missing_folder_leaves_the_watcher_as_it_was() {
 
 /// A server the page tells where it is (`fetch(STAGE + "/stage/<n>")`, no CORS needed), which
 /// stays up while the program's is stopped and started again.
-const STAGES: &str = "let stage = 0\nroute GET /stage/:n(int) {\n    stage = n\n    \"ok\"\n}\nroute GET /stage = stage\n";
+const STAGES: &str = "let stage = 0\nroute GET /stage/n:int {\n    stage = n\n    \"ok\"\n}\nroute GET /stage = stage\n";
 
 /// `in_chrome` with a deadline for pages that wait on the server's stages, and the stage
 /// server's address in the script (`@STAGE@`).
@@ -1472,7 +1472,7 @@ route offline GET /menu {
     <html><body><h1>Menu {loads}</h1></body></html>
 }
 route offline GET /never = <html><body><h1>Never</h1><Counter/></body></html>
-route offline GET /item/:id = <html><body><h1>Item {id}</h1></body></html>
+route offline GET /item/id:str = <html><body><h1>Item {id}</h1></body></html>
 route GET /plain = <html><body><h1>Plain</h1></body></html>
 route GET /ping = "pong"
 "#;
@@ -1576,7 +1576,7 @@ const SIGNED: &str = r#"server fn sign_out() {
 component Out() {
     <button id="out" onclick={() => { sign_out() }}>out</button>
 }
-route GET /in/:who {
+route GET /in/who:str {
     set_session({ user: who })
     redirect("/")
 }
@@ -1692,7 +1692,7 @@ fn register_script(base: &str) -> String {
 
 /// Under the guide's content policy, with nothing of its own on the page but the register script;
 /// its stages its own, as the policy lets the page reach no other server.
-const GUARDED: &str = "let stage = 0\nroute GET /stage/:n(int) {\n    stage = n\n    \"ok\"\n}\nroute GET /stage = stage\nsite_headers(\"/\", { \"content-security-policy\": \"default-src 'self'\" })\nroute offline GET / = <html><head><title>p</title></head><body><h1>Home</h1></body></html>\nroute offline GET /menu = <html><body><h1>Menu</h1></body></html>\nroute GET /ping = \"pong\"\n";
+const GUARDED: &str = "let stage = 0\nroute GET /stage/n:int {\n    stage = n\n    \"ok\"\n}\nroute GET /stage = stage\nsite_headers(\"/\", { \"content-security-policy\": \"default-src 'self'\" })\nroute offline GET / = <html><head><title>p</title></head><body><h1>Home</h1></body></html>\nroute offline GET /menu = <html><body><h1>Menu</h1></body></html>\nroute GET /ping = \"pong\"\n";
 
 const WATCHED_SCRIPT: &str = r#"(async () => {@KIT@
   const out = {}, refused = [];
@@ -1985,7 +1985,7 @@ const MARKED: &str = r#"server fn sign_out() {
 }
 server fn same() -> int = 1
 server fn who() -> str = session().user ?? "nobody"
-route GET /in/:who {
+route GET /in/who:str {
     set_session({ user: who })
     redirect("/")
 }
@@ -1994,7 +1994,7 @@ route GET /cart {
     "ok"
 }
 route offline GET / = <html><body><h1>Home</h1></body></html>
-route offline GET /item/:id = <html><body><h1>Item {id}</h1></body></html>
+route offline GET /item/id:str = <html><body><h1>Item {id}</h1></body></html>
 route offline GET /café = <html><body><h1>Café</h1></body></html>
 route offline GET /mine = <html><body><h1>{session().user ?? "nobody"}</h1></body></html>
 route offline GET /nulled = respond(200, <html><body>{session().user ?? "x"}</body></html>, { "cache-control": null })
@@ -2244,7 +2244,7 @@ fn b2_the_tag_is_parsed_and_checked() {
     let ok = [
         "let offline = true\nfn f(offline: bool) = !offline\nroute GET /x = f(offline) ? \"y\" : \"n\"\n",
         "route offline GET /x with db = db.query(\"select 1\")\n",
-        "route offline GET /x/:id(int) ? { page: int = 1 } = <p>{id} {page}</p>\n",
+        "route offline GET /x/id:int ? { page: int = 1 } = <p>{id} {page}</p>\n",
         "routes offline /docs {\n    routes /inner {\n        route GET /a = \"a\"\n    }\n    route DELETE /b = \"b\"\n}\n",
         "routes /docs {\n    routes offline /inner {\n        route GET /a = \"a\"\n    }\n    route offline GET /b = \"b\"\n}\n",
         "let routes = 2\nlet offline = 1\nroute GET / = str(routes / offline)\n",
@@ -2277,7 +2277,7 @@ fn b2_the_tag_is_parsed_and_checked() {
 // `routes`, and the path after it is still a path (its `/*` no comment); a name `offline` is none.
 #[test]
 fn b2_the_highlighter_knows_the_tag() {
-    let v = quillo::eval_str("highlight(\"route offline GET /docs/*rest = 1\\nroutes offline /api {\\n}\\nlet offline = f(offline)\\nroute GET /x = offline\", \"quillo\")").unwrap();
+    let v = quillo::eval_str("highlight(\"route offline GET /docs/rest:path = 1\\nroutes offline /api {\\n}\\nlet offline = f(offline)\\nroute GET /x = offline\", \"quillo\")").unwrap();
     assert_eq!(
         v.display(),
         "<span class=\"hl-k\">route</span> <span class=\"hl-k\">offline</span> <span class=\"hl-t\">GET</span> /docs/*rest = <span class=\"hl-n\">1</span>\n<span class=\"hl-k\">routes</span> <span class=\"hl-k\">offline</span> /api {\n}\n<span class=\"hl-k\">let</span> offline = <span class=\"hl-f\">f</span>(offline)\n<span class=\"hl-k\">route</span> <span class=\"hl-t\">GET</span> /x = offline"
@@ -2367,7 +2367,7 @@ fn b2_never_in_the_phone_shells() {
 /// stages on the stage server, which the policy lets the page reach.
 fn gated(stages: u16) -> String {
     format!(
-        "site_headers(\"/\", {{ \"content-security-policy\": \"default-src 'self'; connect-src 'self' http://127.0.0.1:{}\" }})\nroute GET /in/:who {{\n    set_session({{ user: who }})\n    redirect(\"/\")\n}}\nroute offline GET / = <html><head><title>Home</title></head><body><h1>Home</h1></body></html>\nroute offline GET /mine = <html><head><title>Mine</title></head><body><h1>Mine {{session().user ?? \"nobody\"}}</h1></body></html>\nroute offline GET /bare = <html><body><h1>Bare {{session().user ?? \"nobody\"}}</h1></body></html>\nroute GET /ping = \"pong\"\n",
+        "site_headers(\"/\", {{ \"content-security-policy\": \"default-src 'self'; connect-src 'self' http://127.0.0.1:{}\" }})\nroute GET /in/who:str {{\n    set_session({{ user: who }})\n    redirect(\"/\")\n}}\nroute offline GET / = <html><head><title>Home</title></head><body><h1>Home</h1></body></html>\nroute offline GET /mine = <html><head><title>Mine</title></head><body><h1>Mine {{session().user ?? \"nobody\"}}</h1></body></html>\nroute offline GET /bare = <html><body><h1>Bare {{session().user ?? \"nobody\"}}</h1></body></html>\nroute GET /ping = \"pong\"\n",
         stages
     )
 }
@@ -2539,7 +2539,7 @@ fn b2_a_failed_update_keeps_the_old_pages_until_the_new_ones_are_kept() {
     );
 }
 
-const BOUNDED: &str = "route GET /in/:who {\n    set_session({ user: who })\n    redirect(\"/\")\n}\nroute offline GET / = <html><body><h1>Home</h1></body></html>\nroute offline GET /item/:n = <html><body><h1>Item {n}</h1></body></html>\nroute offline GET /mine/:n = <html><body><h1>{session().user} {n}</h1></body></html>\n";
+const BOUNDED: &str = "route GET /in/who:str {\n    set_session({ user: who })\n    redirect(\"/\")\n}\nroute offline GET / = <html><body><h1>Home</h1></body></html>\nroute offline GET /item/n:str = <html><body><h1>Item {n}</h1></body></html>\nroute offline GET /mine/n:str = <html><body><h1>{session().user} {n}</h1></body></html>\n";
 
 const BOUNDED_SCRIPT: &str = r#"(async () => {@KIT@
   const out = {};
@@ -2809,19 +2809,19 @@ const SECOND: &str = r#"server fn sign_out() {
 }
 server fn slow_who() = session().user ?? "nobody"
 server fn whoami() -> str = session().user ?? "nobody"
-route GET /in/:who {
+route GET /in/who:str {
     set_session({ user: who })
     redirect("/")
 }
-route GET /uid/:who {
+route GET /uid/who:str {
     set_session({ uid: who })
     redirect("/")
 }
-route GET /name/:who {
+route GET /name/who:str {
     set_session({ name: who })
     redirect("/")
 }
-route GET /gh/:t {
+route GET /gh/t:str {
     set_session({ github_token: t })
     redirect("/")
 }
@@ -2837,7 +2837,7 @@ route GET /anon-cart {
     set_session({ cart: [1] })
     redirect("/")
 }
-route GET /cart/:n {
+route GET /cart/n:str {
     set_session({ user: session().user, cart: [n] })
     redirect("/")
 }
@@ -3087,7 +3087,7 @@ fn b2_review2_pages_that_read_other_things_leave_the_name_alone() {
     let gone = harness(port, OTHER_READS_SCRIPT);
     assert_eq!(gone, serde_json::json!({ "same": true, "offline": { "status": 200, "h1": "Mine ana", "kept": true, "session": gone["offline"]["session"], "offlinePage": false }, "gated": 0 }));
     // And a locale rule, which reads the request.
-    let d = dir("r2-locale", "translations({ en: { hi: \"Hi\" }, fr: { hi: \"Salut\" } })\nlocale_from((request) => request.query.lang ?? \"en\")\nroute GET /in/:who {\n    set_session({ user: who })\n    redirect(\"/\")\n}\nroute offline GET / = <html><body><h1>{t(\"hi\")}</h1></body></html>\nroute offline GET /mine = <html><body><h1>{session().user}</h1></body></html>\n");
+    let d = dir("r2-locale", "translations({ en: { hi: \"Hi\" }, fr: { hi: \"Salut\" } })\nlocale_from((request) => request.query.lang ?? \"en\")\nroute GET /in/who:str {\n    set_session({ user: who })\n    redirect(\"/\")\n}\nroute offline GET / = <html><body><h1>{t(\"hi\")}</h1></body></html>\nroute offline GET /mine = <html><body><h1>{session().user}</h1></body></html>\n");
     let (_s2, port) = logged(&d, &[]);
     let (ana, tag) = session_step(port, "/in/ana", "");
     assert_eq!(second_marks(port, "/?lang=fr", &format!("{}; quillo_tag={}", ana, tag), &[]).2, None);
@@ -3278,7 +3278,7 @@ fn b2_review2_the_programs_own_marks_are_not_taken_and_an_unmarked_answer_drops_
 /// A session's pages in every shape the review found: a conditional comment before the real
 /// `<html>`, a fragment, a page with no head, `<html>` in a script's string before the real one,
 /// and a comment before the doctype.
-const SHAPES: &str = r#"route GET /in/:who {
+const SHAPES: &str = r#"route GET /in/who:str {
     set_session({ user: who })
     redirect("/")
 }
@@ -3368,7 +3368,7 @@ fn b2_review2_the_marks_go_before_the_page_which_the_browser_merges() {
 /// A session's page and a page of no one's, neither with a component (no runtime on them), and a
 /// sign-out that leaves the site.
 fn told(stages: u16) -> String {
-    format!("route GET /in/:who {{\n    set_session({{ user: who }})\n    redirect(\"/\")\n}}\nroute GET /out {{\n    end_session()\n    redirect(\"http://127.0.0.1:{}/stage\")\n}}\nroute offline GET / = <html><body><h1>Home</h1></body></html>\nroute offline GET /mine = <html><body><h1>Mine {{session().user ?? \"nobody\"}}</h1></body></html>\nroute GET /ping = \"pong\"\n", stages)
+    format!("route GET /in/who:str {{\n    set_session({{ user: who }})\n    redirect(\"/\")\n}}\nroute GET /out {{\n    end_session()\n    redirect(\"http://127.0.0.1:{}/stage\")\n}}\nroute offline GET / = <html><body><h1>Home</h1></body></html>\nroute offline GET /mine = <html><body><h1>Mine {{session().user ?? \"nobody\"}}</h1></body></html>\nroute GET /ping = \"pong\"\n", stages)
 }
 
 const TOLD_SCRIPT: &str = r#"(async () => {@KIT@
@@ -3512,11 +3512,11 @@ fn b2_review2_a_refused_prefetch_leaves_the_kept_copy() {
 // ---- B.2, third review -------------------------------------------------------------------------
 
 const THIRD: &str = r#"fn mcp ping() = "pong"
-route GET /in/:who {
+route GET /in/who:str {
     set_session({ user: who })
     redirect("/")
 }
-route GET /short/:who {
+route GET /short/who:str {
     set_session({ user: who }, { max_age: 1 })
     redirect("/")
 }
@@ -3655,7 +3655,7 @@ fn b2_real_chrome_gate_hides_signed_out_private_page() {
     let _turn = chrome_turn();
     let d = dir(
         "sw-chrome-priv",
-        "route GET /in/:who { set_session({ user: who }); redirect(\"/\") }\n\
+        "route GET /in/who:str { set_session({ user: who }); redirect(\"/\") }\n\
          route offline GET / = <html><body><h1>Home</h1></body></html>\n\
          route offline GET /mine = <html><body><h1>Mine {session().user ?? \"nobody\"}</h1></body></html>\n\
          route GET /ping = \"pong\"\n",
@@ -3760,7 +3760,7 @@ fn b3_where_the_marks_go_and_whether_the_gate_runs() {
 // that session.
 #[test]
 fn q985_a_page_states_initializer_reads_the_session() {
-    let src = "state who = session().user ?? \"nobody\"\nstate at = url().path\nroute GET /in/:who {\n    set_session({ user: who })\n    redirect(\"/\")\n}\nroute GET /page = <html><body><h1>{who} {session().user ?? \"nobody\"} {at}</h1></body></html>\nroute offline GET /kept = <html><body><h1>{who}</h1></body></html>\n";
+    let src = "state who = session().user ?? \"nobody\"\nstate at = url().path\nroute GET /in/who:str {\n    set_session({ user: who })\n    redirect(\"/\")\n}\nroute GET /page = <html><body><h1>{who} {session().user ?? \"nobody\"} {at}</h1></body></html>\nroute offline GET /kept = <html><body><h1>{who}</h1></body></html>\n";
     let d = dir("q985", src);
     assert!(check(&d).0, "{:?}", check(&d));
     let (_s, port) = logged(&d, &[]);
@@ -3958,11 +3958,11 @@ fn push_key(port: u16) -> String {
 }
 
 /// A program that signs people in and sends to them.
-const PUSHER: &str = r#"route GET /in/:who {
+const PUSHER: &str = r#"route GET /in/who:str {
     set_session({ user: who })
     redirect("/")
 }
-route GET /in-int/:n(int) {
+route GET /in-int/n:int {
     set_session({ user: n })
     redirect("/")
 }
@@ -3974,20 +3974,20 @@ route GET /out {
     end_session()
     redirect("/")
 }
-route GET /ticket/:who {
+route GET /ticket/who:str {
     let t = notification.user(who)
     return is_err(t) ? { error: t.error } : t
 }
-route GET /signin-ticket/:who {
+route GET /signin-ticket/who:str {
     set_session({ user: who })
     return notification.user(who)
 }
-route POST /send/:who {
+route POST /send/who:str {
     let r = notification.send(who, request.json)
     is_err(r) ? { error: r.error } : r
 }
-route POST /send-int/:n(int) = notification.send(n, request.json)
-route POST /many/:who/:n(int) {
+route POST /send-int/n:int = notification.send(n, request.json)
+route POST /many/who:str/n:int {
     let sent = 0
     for i in 0..n {
         sent += notification.send(who, { title: `n${i}` }).sent
@@ -4232,7 +4232,7 @@ fn url_path(u: &str) -> String {
 // `db.atomic`, not after one.
 #[test]
 fn notification_send_in_a_transaction_is_refused() {
-    let src = "route GET /in/:who {\n    set_session({ user: who })\n    redirect(\"/\")\n}\nroute POST /send-tx/:who {\n    db.exec(\"create table if not exists t (x int)\")\n    let r = db.transaction(() => {\n        db.exec(\"insert into t values (1)\")\n        return notification.send(who, { title: \"in a transaction\" })\n    })\n    return is_err(r) ? { error: r.error } : r\n}\nroute POST /send-after/:who {\n    db.transaction(() => db.exec(\"insert into t values (2)\"))?\n    return notification.send(who, { title: \"after\" })\n}\nroute GET / = \"home\"\n";
+    let src = "route GET /in/who:str {\n    set_session({ user: who })\n    redirect(\"/\")\n}\nroute POST /send-tx/who:str {\n    db.exec(\"create table if not exists t (x int)\")\n    let r = db.transaction(() => {\n        db.exec(\"insert into t values (1)\")\n        return notification.send(who, { title: \"in a transaction\" })\n    })\n    return is_err(r) ? { error: r.error } : r\n}\nroute POST /send-after/who:str {\n    db.transaction(() => db.exec(\"insert into t values (2)\"))?\n    return notification.send(who, { title: \"after\" })\n}\nroute GET / = \"home\"\n";
     let d = dir("n-tx", src);
     std::fs::write(d.join(".env"), "QUILLO_DB=app.db\n").unwrap();
     let (ok, lines) = check_lines("n-tx-check", src);
@@ -4555,7 +4555,7 @@ fn notification_what_the_push_endpoint_refuses() {
 // sign-out make no table either.
 #[test]
 fn notification_a_program_without_it_pays_nothing() {
-    let plain = "route GET /in/:who {\n    set_session({ user: who })\n    redirect(\"/\")\n}\nroute GET /out {\n    end_session()\n    redirect(\"/\")\n}\nroute GET / = \"home\"\n";
+    let plain = "route GET /in/who:str {\n    set_session({ user: who })\n    redirect(\"/\")\n}\nroute GET /out {\n    end_session()\n    redirect(\"/\")\n}\nroute GET / = \"home\"\n";
     let d = dir("n-none", plain);
     let (_s, port) = push_server(&d, &[], &[]);
     assert_eq!(support::send(port, "GET", "/_quillo/push", &[], "").status, 404);
@@ -4608,7 +4608,7 @@ fn notification_a_variable_of_its_name_turns_nothing_on() {
         ("loop", "let notifications = [{ title: \"Welcome\" }, { title: \"Ship\" }]\nroute GET / {\n    let out = []\n    for notification in notifications {\n        out = out + [notification.title]\n    }\n    return out\n}\n"),
         ("param", "fn tell(notification) = notification.send(\"a\", { title: \"t\" })\nroute GET / = tell({ send: (a, b) => 1 })\n"),
         ("let", "route GET / {\n    let notification = { stop: () => 1 }\n    return notification.stop()\n}\n"),
-        ("path", "route GET /n/:notification = notification.state()\n"),
+        ("path", "route GET /n/notification:str = notification.state()\n"),
         ("arm", "route GET / = match { state: () => 1 } {\n    notification => notification.state()\n}\n"),
         ("top", "let notification = { send: (a, b) => 1 }\nroute GET / = notification.send(\"a\", { title: \"t\" })\n"),
     ];
@@ -4667,8 +4667,8 @@ const BROWSER_ONLY: &str = "`notification.ask`, `notification.state` and `notifi
 fn notification_quillo_check_says_where_each_belongs() {
     let good = r#"server fn save() -> int = 1
 server fn ship(who: str) -> map = notification.send(who, { title: "Shipped" })
-route POST /send/:who = notification.send(who, { title: "t", body: "b", url: "/x", tag: "t", badge: 1, silent: true, ttl: "1h", urgency: "high" })
-route GET /ticket/:who = notification.user(who)
+route POST /send/who:str = notification.send(who, { title: "t", body: "b", url: "/x", tag: "t", badge: 1, silent: true, ttl: "1h", urgency: "high" })
+route GET /ticket/who:str = notification.user(who)
 every(3600000, () => notification.send("x", { title: "tick" }))
 schedule("0 3 * * *", () => notification.send("x", { title: "job" }))
 component Alerts() {
@@ -4944,11 +4944,11 @@ fn notification_the_worker_shows_a_push_and_opens_its_page() {
 
 /// The Chrome cases' program: sign-in, a send, a worker of the page's own, and buttons for each
 /// of `ask` (its error value shown), `ask` given an option it does not have, `stop` and `state`.
-const CHROME_PUSH: &str = r#"route POST /in/:who {
+const CHROME_PUSH: &str = r#"route POST /in/who:str {
     set_session({ user: who })
     "ok"
 }
-route POST /send/:who = notification.send(who, request.json)
+route POST /send/who:str = notification.send(who, request.json)
 route GET /own-sw.js = file("own-sw.js")
 component Alerts() {
     state on = notification.state()
@@ -5352,7 +5352,7 @@ fn notification_a_device_moves_with_its_person() {
 // none open, and it held other requests for the push services.
 #[test]
 fn notification_send_in_a_service_in_a_transaction_is_refused() {
-    let main = "db.exec(\"create table if not exists t (id integer primary key, v text)\")\nservice notifier = \"notifier.qwe\"\nroute POST /tx-service/:who {\n    return db.transaction(() => {\n        db.exec(\"insert into t (v) values ('A1')\")\n        return notifier.tell(who)\n    })\n}\nroute POST /no-tx/:who = notifier.tell(who)\nroute GET /t = notification.user(\"x\")\n";
+    let main = "db.exec(\"create table if not exists t (id integer primary key, v text)\")\nservice notifier = \"notifier.qwe\"\nroute POST /tx-service/who:str {\n    return db.transaction(() => {\n        db.exec(\"insert into t (v) values ('A1')\")\n        return notifier.tell(who)\n    })\n}\nroute POST /no-tx/who:str = notifier.tell(who)\nroute GET /t = notification.user(\"x\")\n";
     let svc = "server fn tell(who: str) -> map {\n    let r = notification.send(who, { title: \"from the service\" })\n    return is_err(r) ? { error: r.error } : r\n}\n";
     let d = dir("n-svc-tx", main);
     std::fs::write(d.join("notifier.qwe"), svc).unwrap();

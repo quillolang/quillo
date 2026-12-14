@@ -21,4 +21,4 @@ component App() {
         {path == "/items" ? <Items/> : <p>home</p>}
     </div>
 }
-route GET /*rest = <html><body><App/></body></html>
+route GET /rest:path = <html><body><App/></body></html>

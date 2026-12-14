@@ -344,7 +344,7 @@ fn q965_the_writes_tag_silences_it() {
     return session().user
 }
 
-route writes GET /confirm/:code {
+route writes GET /confirm/code:str {
     db.exec("update notes set seen = 1 where title = ?", code)
     return str(session().user)
 }
@@ -400,7 +400,7 @@ fn q965_the_tag_is_parsed() {
     let ok = [
         "let writes = true\nfn f(writes: bool) = !writes\nroute GET /x = f(writes) ? \"y\" : \"n\"\n",
         "route writes GET /x with db = str(db.query(\"select 1\"))\n",
-        "route writes GET /x/:id(int) ? { page: int = 1 } = <p>{id} {page}</p>\n",
+        "route writes GET /x/id:int ? { page: int = 1 } = <p>{id} {page}</p>\n",
         "route offline writes GET /x = \"x\"\nroute writes  offline\tGET /y = \"y\"\n",
         "routes writes /docs {\n    routes /inner {\n        route GET /a = \"a\"\n    }\n    route DELETE /b = \"b\"\n}\n",
         "routes writes offline /p {\n    route GET /a = \"a\"\n}\nroutes offline  writes /q {\n    route GET /a = \"a\"\n}\n",
@@ -418,8 +418,8 @@ fn q965_the_tag_is_parsed() {
         ("route writes writes GET /x = \"x\"\n", "main.qwe:1: error: `writes` is written twice: once is enough, `route writes GET /...`"),
         ("route GET /confirm writes = \"x\"\n", "main.qwe:1: error: `writes` comes after `route`, before the method: `route writes GET /confirm ...`"),
         ("route GET writes /confirm = \"x\"\n", "main.qwe:1: error: `writes` comes after `route`, before the method: `route writes GET /...`"),
-        ("route writes /confirm = \"x\"\n", "main.qwe:1: error: `writes` comes before the method, and says that a GET's write is meant: `route writes GET /confirm/:code = ...`"),
-        ("route offline writes /confirm = \"x\"\n", "main.qwe:1: error: `writes` comes before the method, and says that a GET's write is meant: `route writes GET /confirm/:code = ...`"),
+        ("route writes /confirm = \"x\"\n", "main.qwe:1: error: `writes` comes before the method, and says that a GET's write is meant: `route writes GET /confirm/code:str = ...`"),
+        ("route offline writes /confirm = \"x\"\n", "main.qwe:1: error: `writes` comes before the method, and says that a GET's write is meant: `route writes GET /confirm/code:str = ...`"),
         ("routes writes /api {\n    route POST /a = \"a\"\n}\n", "main.qwe:1: error: this `routes writes` group has no GET route (nor an ANY one, which takes GET): `writes` says that a GET's write is meant, and its other routes are expected to write"),
         ("routes /api {\n    routes writes /in {\n        route PUT /a = \"a\"\n    }\n    route GET /b = \"b\"\n}\n", "main.qwe:2: error: this `routes writes` group has no GET route (nor an ANY one, which takes GET): `writes` says that a GET's write is meant, and its other routes are expected to write"),
         ("routes writes writes /api {\n    route GET /a = \"a\"\n}\n", "main.qwe:1: error: `writes` is written twice: once is enough, `routes writes /...`"),
@@ -532,7 +532,7 @@ fn q965_the_editor_offers_and_explains_the_tag() {
     let (mut l, uri) = Lsp::open(&d, text);
     let mut at = |method: &str, line: usize, character: usize| l.ask(method, json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": character } }));
     let tag = at("textDocument/hover", 0, 8)["contents"]["value"].as_str().unwrap_or("").to_string();
-    assert!(tag.starts_with("`route writes GET /confirm/:code = ...`") && tag.contains("Only a GET takes it, and an ANY route"), "{}", tag);
+    assert!(tag.starts_with("`route writes GET /confirm/code:str = ...`") && tag.contains("Only a GET takes it, and an ANY route"), "{}", tag);
     assert_eq!(at("textDocument/hover", 1, 17)["contents"]["value"].as_str().unwrap_or(""), tag);
     assert!(at("textDocument/hover", 1, 9)["contents"]["value"].as_str().unwrap_or("").contains("Only a GET can be kept."));
     assert!(!at("textDocument/hover", 3, 6).to_string().contains("Only a GET takes it"));

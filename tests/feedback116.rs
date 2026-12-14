@@ -190,7 +190,7 @@ const SECURITY: &[(&str, &str, u32, &str)] = &[
     ("style-tag", "route GET /s ? { c: str } = <style>{\".a { color: \" + c + \" }\"}</style>\n", 1, "`<style>` with CSS built from values"),
     ("tenant", "tenant_from(\"example.com\")\nlet last_seen = \"nobody\"\nroute GET /peek {\n    last_seen = str(tenant())\n    \"x\"\n}\n", 4, "is one copy for every tenant"),
     ("key", "let k = \"ql_live_0123456789abcdef\"\nroute GET / = \"x\"\n", 1, "this looks like a license key written in source code"),
-    ("file", "route GET /static/*path = file(\"public/\" + path)\n", 1, "`file` serves the one file it is given, whatever its name"),
+    ("file", "route GET /static/path:path = file(\"public/\" + path)\n", 1, "`file` serves the one file it is given, whatever its name"),
     ("upload", "route POST /a { let f = request.files.doc\n  save_upload(f, f.filename) }\n", 2, "the file is saved under the name the visitor gave"),
     ("cache", "route GET /me = respond(200, str(session().user), { \"cache-control\": \"public, max-age=60\" })\n", 1, "its `cache-control` lets a shared cache keep the answer"),
     ("secret", "service billing = \"https://billing.example\" { auth: { oauth: { client_secret: \"abc\" } } }\n", 1, "its `client_secret` is written in the source"),
@@ -198,11 +198,11 @@ const SECURITY: &[(&str, &str, u32, &str)] = &[
     ("media", "route GET /login ? { user: str } = set_session({ user: user })\nmedia.on(\"call:*\", { publish: (peer) => session().user != null, watch: (peer, name) => name != \"\" })\n", 2, "never reads which stream is asked for"),
     ("table", "server fn f(t: str) with db {\n    return db.query(`select * from ${sql_name(t)}`)\n}\n", 2, "the caller chooses the table `f` reads or writes"),
     ("state", "fn key() {\n    return env(\"API_KEY\") ?? \"none\"\n}\nstate k = key()\ncomponent Badge() {\n    <p>{k}</p>\n}\nroute GET / = <html><body><Badge/></body></html>\n", 4, "`k` is a page state that <Badge> reads"),
-    ("get", "route GET /del/:id(int) {\n    if session().user == null { return \"no\" }\n    db.exec(\"delete from notes where id = ?\", id)\n    \"ok\"\n}\n", 1, "writes (`db.exec(\"delete from notes where id = ?\")`) and reads who the visitor is"),
+    ("get", "route GET /del/id:int {\n    if session().user == null { return \"no\" }\n    db.exec(\"delete from notes where id = ?\", id)\n    \"ok\"\n}\n", 1, "writes (`db.exec(\"delete from notes where id = ?\")`) and reads who the visitor is"),
     // Three with the same write are said once, at the write.
     (
         "get-three",
-        "fn gone(id) with db {\n    db.exec(\"delete from notes where id = ?\", id)\n    \"ok\"\n}\nroute GET /a/:id(int) = session().user == null ? \"no\" : gone(id)\nroute GET /b/:id(int) = session().user == null ? \"no\" : gone(id)\nroute GET /c/:id(int) = session().user == null ? \"no\" : gone(id)\n",
+        "fn gone(id) with db {\n    db.exec(\"delete from notes where id = ?\", id)\n    \"ok\"\n}\nroute GET /a/id:int = session().user == null ? \"no\" : gone(id)\nroute GET /b/id:int = session().user == null ? \"no\" : gone(id)\nroute GET /c/id:int = session().user == null ? \"no\" : gone(id)\n",
         2,
         "is done by 3 GET routes that read who the visitor is",
     ),
@@ -370,7 +370,7 @@ fn q1850_each_way_a_door_is_given_money_is_read() {
         // Typed: JSON, the query, an optional field, a `money` field, the address's own.
         ("json", format!("route POST /pay {{ json: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `dec`"),
         ("money", format!("route POST /pay {{ form: {{ to: str, amount: money }} }} = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `money`"),
-        ("path", format!("route POST /pay/:to/:amount(dec) = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `dec`"),
+        ("path", format!("route POST /pay/to:str/amount:dec = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `dec`"),
         ("put", format!("route PUT /pay {{ json: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `dec`"),
         ("delete", format!("route DELETE /pay {{ json: {{ to: str, amount: dec }} }} = {{\n    {INSERT}\n    \"ok\"\n}}"), "its `amount` is `dec`"),
         // A record type that holds money, itself or one type in.
@@ -433,7 +433,7 @@ fn q1850_a_door_that_takes_no_money_or_writes_nothing_is_not_named() {
         ("get", format!("route GET /pay ? {{ to: str, amount: dec }} = {{\n    {INSERT}\n    \"ok\"\n}}\n")),
         // Money shown from what the database holds, not made of what the request gave: the id
         // goes to the database, and what comes back is not the visitor's.
-        ("shown", "route POST /mark/:id(int) = {\n    let row = db.one(\"select amount from payments where id = ?\", id)\n    db.exec(\"update payments set who = 'seen' where id = ?\", id)\n    str(money.from_minor(int(row.amount), \"USD\"))\n}\n".to_string()),
+        ("shown", "route POST /mark/id:int = {\n    let row = db.one(\"select amount from payments where id = ?\", id)\n    db.exec(\"update payments set who = 'seen' where id = ?\", id)\n    str(money.from_minor(int(row.amount), \"USD\"))\n}\n".to_string()),
         // Money made of a constant.
         ("constant", "route POST /fee { form: { to: str } } = {\n    let fee = dec(\"1.50\")\n    db.exec(\"insert into payments (who, amount) values (?, ?)\", to, str(fee))\n    \"ok\"\n}\n".to_string()),
         // A function that is not a door.
@@ -1240,7 +1240,7 @@ fn q1850_a_money_door_that_calls_a_service_is_named_by_what_the_service_does() {
         ("route", "route POST /pay { form: { to: str, amount: dec } } = {\n    accounts.deposit(to, 1)\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay` takes money (its `amount` is `dec`) and writes (`accounts.deposit`, a call of the service `accounts`)"]),
         ("param", "server fn charge(to: str, price: money) {\n    accounts.deposit(to, 1)\n    return \"ok\"\n}\n".to_string(), vec!["`charge` (a `server fn`) takes money (its parameter `price` is `money`) and writes (`accounts.deposit`, a call of the service `accounts`)"]),
         ("type", "type Pay = { to: str, amount: dec }\nroute POST /pay { json: { p: Pay } } = {\n    accounts.deposit(p.to, 1)\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay` takes money (its `p` is a `Pay`, which holds money)"]),
-        ("path", "route POST /pay/:to/:amount(dec) = {\n    accounts.deposit(to, 1)\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay/:to/:amount(dec)` takes money (its `amount` is `dec`)"]),
+        ("path", "route POST /pay/to:str/amount:dec = {\n    accounts.deposit(to, 1)\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay/to:str/amount:dec` takes money (its `amount` is `dec`)"]),
         ("named", "route POST /pay { form: { to: str, amount: str } } = {\n    let d = dec(amount)\n    accounts.deposit(to, int(d))\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay` takes money (its `amount` reaches `dec(...)`)"]),
         ("module", "route POST /pay { form: { to: str, amount: str } } = {\n    let d = money.parse(amount, \"USD\")\n    accounts.deposit(to, d.minor)\n    \"ok\"\n}\n".to_string(), vec!["`POST /pay` takes money (its `amount` reaches `money.parse"]),
         // A service function that surely writes nothing: the door is not named.

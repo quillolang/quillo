@@ -2192,7 +2192,7 @@ impl Interp {
             }
             // Its parameters typed when they are of their type, as the middleware expects them
             // (`member_of(team)` compares an int); as text when not, so `/t/abc/x` under
-            // `/t/:team(int)` goes through it too, or the 404 would say the type (found in review).
+            // `/t/team:int` goes through it too, or the 404 would say the type (found in review).
             let untyped: Vec<crate::ast::Seg> = r
                 .path
                 .iter()

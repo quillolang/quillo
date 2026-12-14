@@ -45,7 +45,7 @@ db.open("{}")
 db.exec("create table if not exists orders (id bigint primary key)")
 service mailer = "mailer.qwe"
 
-route GET /rollback/:id {{
+route GET /rollback/id:str {{
     let n = int(id)
     let r = db.transaction(() => {{
         db.exec("insert into orders (id) values (?)", n)
@@ -56,7 +56,7 @@ route GET /rollback/:id {{
     is_err(r)
 }}
 
-route GET /commit/:id {{
+route GET /commit/id:str {{
     db.transaction(() => {{
         later.status("nothing like it")
         db.exec("insert into orders (id) values (?)", int(id))
@@ -191,7 +191,7 @@ fn only_an_answer_finishes_a_call_made_later() {
 db.open("front.db")
 service mailer = "mailer.qwe"
 fn shown(s) = s == null ? null : merge(s, { error: error(s.error) })
-route GET /send/:f = match f {
+route GET /send/f:str = match f {
     "s401" => mailer.later.s401()
     "s404" => mailer.later.s404()
     "s409" => mailer.later.s409()
@@ -199,7 +199,7 @@ route GET /send/:f = match f {
     "bad" => mailer.later.bad()
     _ => mailer.later.said_no()
 }
-route GET /status/:id = json.stringify(shown(later.status(id)))
+route GET /status/id:str = json.stringify(shown(later.status(id)))
 route GET /kept = len(db.query("select id from _quillo_later"))
 "#;
     let d = dir("answers", &[("mailer.qwe", mailer), ("front.qwe", front)]);
@@ -244,8 +244,8 @@ fn shown(s) = s == null ? null : merge(s, { error: error(s.error) })
 route GET /send = mailer.later.s500()
 route GET /old = db.exec("update _quillo_later set tries = 289, at = 0")
 route GET /again = db.exec("update _quillo_later set at = 0, tries = 0 where tries < 0")
-route GET /status/:id = later.status(id)
-route GET /seen/:id = json.stringify(shown(later.status(id)))
+route GET /status/id:str = later.status(id)
+route GET /seen/id:str = json.stringify(shown(later.status(id)))
 "#;
     let d = dir("given-up", &[("mailer.qwe", "server fn s500() = 1\n"), ("front.qwe", front)]);
     let url = format!("http://127.0.0.1:{}", stand.port);
@@ -296,7 +296,7 @@ fn as_service(file: &Path, port: u16) -> Child {
 fn a_call_outlives_a_deploy_that_does_not_fit_it() {
     let right = "db.open(\"mailer.db\")\ndb.exec(\"create table if not exists sent (who text)\")\nserver fn send(who: str) {\n    db.exec(\"insert into sent (who) values (?)\", who)\n    who\n}\n";
     let wrong = right.replace("who: str)", "who: str, urgent: bool)");
-    let d = dir("deploy", &[("right.qwe", right), ("mailer.qwe", right), ("deployed.qwe", &wrong), ("front.qwe", "db.open(\"front.db\")\nservice mailer = \"mailer.qwe\"\nfn shown(s) = s == null ? null : merge(s, { error: error(s.error) })\nroute GET /send/:who = mailer.later.send(who)\nroute GET /status/:id = json.stringify(shown(later.status(id)))\n")]);
+    let d = dir("deploy", &[("right.qwe", right), ("mailer.qwe", right), ("deployed.qwe", &wrong), ("front.qwe", "db.open(\"front.db\")\nservice mailer = \"mailer.qwe\"\nfn shown(s) = s == null ? null : merge(s, { error: error(s.error) })\nroute GET /send/who:str = mailer.later.send(who)\nroute GET /status/id:str = json.stringify(shown(later.status(id)))\n")]);
     let port = support::free_port();
     let url = format!("http://127.0.0.1:{}", port);
     let mut service = as_service(&d.join("deployed.qwe"), port);
@@ -318,7 +318,7 @@ fn a_call_outlives_a_deploy_that_does_not_fit_it() {
 #[test]
 fn a_step_that_stops_with_an_error_runs_again() {
     let work = "let broken = true\nlet ran = 0\nserver fn mend() { broken = false }\nserver fn step(x: str) {\n    if broken {\n        json.parse(\"[]\").no.such\n    }\n    ran = ran + 1\n    x\n}\nserver fn times() = ran\n";
-    let front = "db.open(\"front.db\")\nservice work = \"work.qwe\"\nfn shown(s) = s == null ? null : merge(s, { error: error(s.error) })\nroute GET /go = work.later.step(\"x\")\nroute GET /mend = work.mend()\nroute GET /status/:id = json.stringify(shown(later.status(id)))\nroute GET /times = work.times()\n";
+    let front = "db.open(\"front.db\")\nservice work = \"work.qwe\"\nfn shown(s) = s == null ? null : merge(s, { error: error(s.error) })\nroute GET /go = work.later.step(\"x\")\nroute GET /mend = work.mend()\nroute GET /status/id:str = json.stringify(shown(later.status(id)))\nroute GET /times = work.times()\n";
     let d = dir("stops", &[("work.qwe", work), ("front.qwe", front)]);
     let s = serve(&d.join("front.qwe"), &[]);
     let id = get(&s, "/go");
@@ -332,7 +332,7 @@ fn a_step_that_stops_with_an_error_runs_again() {
 
 #[test]
 fn a_call_given_up_on_is_counted() {
-    let d = dir("counted", &[("work.qwe", "server fn step(x: int) = x\n"), ("front.qwe", "db.open(\"front.db\")\nservice work = \"work.qwe\"\nfn shown(s) = s == null ? null : merge(s, { error: error(s.error) })\nlet wrong = json.parse(\"[\\\"not a number\\\"]\")\nroute GET /go = work.later.step(wrong[0])\nroute GET /status/:id = json.stringify(shown(later.status(id)))\n")]);
+    let d = dir("counted", &[("work.qwe", "server fn step(x: int) = x\n"), ("front.qwe", "db.open(\"front.db\")\nservice work = \"work.qwe\"\nfn shown(s) = s == null ? null : merge(s, { error: error(s.error) })\nlet wrong = json.parse(\"[\\\"not a number\\\"]\")\nroute GET /go = work.later.step(wrong[0])\nroute GET /status/id:str = json.stringify(shown(later.status(id)))\n")]);
     // The system picks the port and the server says which: a port picked here could be taken by
     // another process first (a shown bug in the test; branch security).
     let child = Command::new(env!("CARGO_BIN_EXE_quillo"))
@@ -361,7 +361,7 @@ fn tenant_app(name: &str, open: &str) -> (PathBuf, PathBuf) {
         r#"
 {}
 service mailer = "mailer.qwe"
-route GET /rollback/:who = with_tenant("acme", () => {{
+route GET /rollback/who:str = with_tenant("acme", () => {{
     db.exec("create table if not exists orders (id bigint primary key, who text)")
     let r = db.transaction(() => {{
         db.exec("insert into orders (id, who) values (?, ?)", 1, who)
@@ -370,14 +370,14 @@ route GET /rollback/:who = with_tenant("acme", () => {{
     }})
     `tx: ${{r}}`
 }})
-route GET /commit/:who = with_tenant("acme", () => {{
+route GET /commit/who:str = with_tenant("acme", () => {{
     db.exec("create table if not exists orders (id bigint primary key, who text)")
     db.transaction(() => {{
         db.exec("insert into orders (id, who) values (?, ?)", 2, who)
         mailer.later.send(who)
     }})
 }})
-route GET /status/:id = with_tenant("acme", () => json.stringify(later.status(id)))
+route GET /status/id:str = with_tenant("acme", () => json.stringify(later.status(id)))
 route GET /orders = with_tenant("acme", () => len(db.query("select id from orders")))
 route GET /sent = mailer.seen_so_far()
 "#,
@@ -587,7 +587,7 @@ fn a_step_kept_by_idempotent_answers_as_it_did() {
 #[test]
 fn a_long_queue_is_not_held_to_fifty_a_second() {
     let work = "let n = 0\nserver fn hit(i: int) {\n    n = n + 1\n    n\n}\nserver fn count() = n\n";
-    let front = "db.open(\"front.db\")\nservice work = \"work.qwe\"\nroute GET /many/:n = db.transaction(() => {\n    for i in range(0, int(n)) {\n        work.later.hit(i)\n    }\n    \"kept\"\n})\nroute GET /count = work.count()\n";
+    let front = "db.open(\"front.db\")\nservice work = \"work.qwe\"\nroute GET /many/n:str = db.transaction(() => {\n    for i in range(0, int(n)) {\n        work.later.hit(i)\n    }\n    \"kept\"\n})\nroute GET /count = work.count()\n";
     let d = dir("queue", &[("work.qwe", work), ("front.qwe", front)]);
     let s = serve(&d.join("front.qwe"), &[]);
     assert_eq!(get(&s, "/many/300"), "kept");

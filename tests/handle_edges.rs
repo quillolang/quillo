@@ -62,7 +62,7 @@ fn says(r: HttpResponse, status: u16, text: &str) {
 
 #[test]
 fn a_percent_that_starts_no_escape_stays() {
-    let mut it = app("route GET /q ? { a: str } = a\nroute GET /p/:x = x\n");
+    let mut it = app("route GET /q ? { a: str } = a\nroute GET /p/x:str = x\n");
     assert_eq!(get(&mut it, "/q?a=100%25").text(), "100%");
     assert_eq!(get(&mut it, "/q?a=%zz").text(), "%zz");
     assert_eq!(get(&mut it, "/q?a=%a").text(), "%a");

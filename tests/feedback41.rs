@@ -33,7 +33,7 @@ const FILES: &str = r#"route GET /read ? { p: str } = read_file(p) ?? "refused"
 route GET /write ? { p: str } = is_err(write_file(p, "written")) ? "refused" : "written"
 route GET /delete ? { p: str } = is_err(delete_file(p)) ? "refused" : "deleted"
 route GET /file ? { p: str } = file(p)
-route GET /static/*path = files("data", path)
+route GET /static/path:path = files("data", path)
 route POST /up ? { to: str } = save_upload(request.files.doc, to) ?? "refused"
 "#;
 

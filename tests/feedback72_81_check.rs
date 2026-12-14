@@ -79,9 +79,9 @@ fn q1258_a_component_a_helper_shows_is_the_pages() {
 fn q1258_helpers_are_followed_as_far_as_they_go_and_a_recursive_one_ends() {
     // Three helpers deep, one of them calling itself, and the server fn named, not called.
     let src = format!(
-        "{GUARD}server fn load_replies() -> list = []\ncomponent Replies(id: int) {{\n    state rs = live(load_replies)\n    <ol>{{for r in rs ?? [] => <li>{{r}}</li>}}</ol>\n}}\nfn body_of(id: int, n: int) = n > 0 ? body_of(id, n - 1) : <Replies id={{id}}/>\nfn layout(inner) = <html><body>{{inner}}</body></html>\nfn ticket(id: int) = layout(body_of(id, 3))\nroutes /t | agent {{\n    route GET /:id(int) = ticket(id)\n}}\n"
+        "{GUARD}server fn load_replies() -> list = []\ncomponent Replies(id: int) {{\n    state rs = live(load_replies)\n    <ol>{{for r in rs ?? [] => <li>{{r}}</li>}}</ol>\n}}\nfn body_of(id: int, n: int) = n > 0 ? body_of(id, n - 1) : <Replies id={{id}}/>\nfn layout(inner) = <html><body>{{inner}}</body></html>\nfn ticket(id: int) = layout(body_of(id, 3))\nroutes /t | agent {{\n    route GET /id:int = ticket(id)\n}}\n"
     );
-    says(&src, &[&guard_warning(2, "load_replies", "GET /t/:id(int)")]);
+    says(&src, &[&guard_warning(2, "load_replies", "GET /t/id:int")]);
 }
 
 // (FEEDBACK79.md, Q-1258; branch feedback72-81)
@@ -130,7 +130,7 @@ fn q1258_a_name_bound_there_is_no_call_and_a_lambda_page_is_followed() {
     );
     says(&src, &[&guard_warning(3, "load_tickets", "GET /desk")]);
     // A route's own parameter named as a server fn.
-    let src = format!("{GUARD}server fn id() -> int = 1\nfn show(id: int) = <p>{{id}}</p>\nroutes /t | agent {{\n    route GET /:id(int) = <html><body>{{show(id)}}</body></html>\n}}\n");
+    let src = format!("{GUARD}server fn id() -> int = 1\nfn show(id: int) = <p>{{id}}</p>\nroutes /t | agent {{\n    route GET /id:int = <html><body>{{show(id)}}</body></html>\n}}\n");
     says(&src, &[]);
 }
 
@@ -521,7 +521,7 @@ fn q1272_a_let_set_from_a_call_that_can_fail() {
 // (FEEDBACK81.md, Q-1272, decided in review; branch feedback72-81)
 #[test]
 fn q1272_a_builtins_error_is_left_to_the_page() {
-    says("route GET /:n = <html><body><p>{int(n)}</p><p>{dec(n)}</p></body></html>\n", &[]);
+    says("route GET /n:str = <html><body><p>{int(n)}</p><p>{dec(n)}</p></body></html>\n", &[]);
     says("component N(s: str) {\n    let n = int(s)\n    <p>{n}</p>\n}\nroute GET / = <html><body><N s=\"1\"/></body></html>\n", &[]);
 }
 

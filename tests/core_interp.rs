@@ -471,7 +471,7 @@ fn only_a_global_map_s_own_fields_are_followed_one_by_one() {
 
 #[test]
 fn a_cached_view_tells_the_view_around_it_what_it_read() {
-    let mut it = app("let n = 1\nview Inner() = <i>{n}</i>\nview Outer(a) = <b>{a}<Inner/></b>\nroute GET /o/:a(int) = <Outer a={a}/>\nroute POST /n { n = n + 1 }");
+    let mut it = app("let n = 1\nview Inner() = <i>{n}</i>\nview Outer(a) = <b>{a}<Inner/></b>\nroute GET /o/a:int = <Outer a={a}/>\nroute POST /n { n = n + 1 }");
     assert_eq!(get(&mut it, "/o/1").text(), "<b>1<i>1</i></b>");
     // Outer is new here, and Inner comes from the cache.
     assert_eq!(get(&mut it, "/o/2").text(), "<b>2<i>1</i></b>");

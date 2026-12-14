@@ -1,7 +1,7 @@
 # Routes
 
 ```quillo
-route [offline] [writes] METHOD /path/:param/:typed(int)/*rest [? { query pattern }] [{ request pattern }] [with effects] = expr
+route [offline] [writes] METHOD /path/name:type/rest:path [? { query pattern }] [{ request pattern }] [with effects] = expr
 route [offline] [writes] METHOD /path [with effects] { ... block ... }
 ```
 
@@ -10,7 +10,7 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   does so for each `GET` route of the group. It is a tag only there, and a name anywhere else
   (see [Pages that work offline](#pages-that-work-offline)).
 - **`writes`**, in the same place (either order with `offline`), says that a `GET` route's
-  write is meant: `route writes GET /confirm/:code = ...`; after `routes`, it does so for each
+  write is meant: `route writes GET /confirm/code:str = ...`; after `routes`, it does so for each
   `GET` and `ANY` route of the group *(since 0.8.7)*. A link on another site, in an email or in a chat opens a `GET` with
   the visitor's session (browsers send `SameSite=Lax` cookies when a link is followed), so
   `quillo check` warns of a `GET` (or `ANY`) route that surely writes (SQL as written in the program: SQL
@@ -60,9 +60,15 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   curl -X OPTIONS -i localhost:8080/items   # 204, allow: GET, HEAD, OPTIONS, POST
   curl -X PATCH localhost:8080/echo         # PATCH
   ```
-- **Path params** become variables. `:id(int)` only matches what parses as an int (also
-  `float`, `dec`, `num`, `str`, and `date`: `/day/:d(date)` takes `2026-11-20`, not
-  `2026-02-30`). A typed parameter takes its type written one way *(since 0.7)*: an `int`
+- **Path params** become variables. A parameter is its name, `:` and its type, with no
+  space, and a piece of its own: `/users/id:int`. It is written in no other way *(since
+  0.9.4, FEEDBACK127: `:id(int)` and `:id` before, which are now errors that name the
+  rewrite; `quillo fix` rewrites a program's paths, `:id(int)` as `id:int`, `:id` as
+  `id:str` and `*rest` as `rest:path`, in every file of it, and leaves texts and comments
+  alone)*. Every parameter has a type, so a piece with no `:` is text: `/users/id` takes
+  the address `/users/id` and nothing else. `id:int` only matches what parses as an int (also
+  `float`, `dec`, `num`, `str`, and `date`: `/day/d:date` takes `2026-11-20`, not
+  `2026-02-30`); `str` takes any piece, as text. A parameter takes its type written one way *(since 0.7)*: an `int`
   is an optional `-` and digits with no leading `0` (`05`, `+5` and ` 5` are not one, so a
   page has one address), a `float`, `num` or `dec` also takes a fraction and an exponent and
   is finite (`NaN`, `inf` and `1e999` are not), and nothing is trimmed, a `str` included.
@@ -70,27 +76,31 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   they take white space at either end, a leading `+` and leading zeros (`int(" 05")` is 5;
   see [Standard library](#standard-library)). A field taken as `str` and checked by hand
   takes the pattern's rule with `re.test(s, "^(0|-?[1-9][0-9]*)$")` before `int(s)`.
-  `*rest` (or `*name`) takes the rest
-  of the path, so it comes last: nothing can follow it, in the route or in its group's
-  routes *(since 0.7: what followed was ignored)*; `*` alone names it `rest`. `/users/{id}`, as OpenAPI and Express write a parameter, is an
-  error that says to write `:id`. The path is split at `/`, empty pieces dropped, so `/users`,
+  The type `path` takes the rest
+  of the path, slashes included, as text (`/files/rest:path`), so it comes last: nothing can
+  follow it, in the route or in its group's
+  routes *(since 0.7: what followed was ignored)*, and nothing but its name is in its piece. What other frameworks write is an
+  error that says what to write here: `/users/{id}` and `/users/{id:int}` (OpenAPI, ASP.NET
+  Core, FastAPI), `/users/:id(\d+)` (Express), `/users/<int:id>` (Flask, Django),
+  `/users/[id]` and `/files/[...rest]` (Next.js, SvelteKit), and a type's name from another
+  language (`id:integer` says `id:int`). The path is split at `/`, empty pieces dropped, so `/users`,
   `/users/` and `//users` are one path; each piece is percent-decoded after the split, so
   a `%2F` stays inside its piece. `request.path` is the path as it came, undecoded.
 - **What a piece may hold:** letters and digits (any script: `/café`), `- . _ ~` and the
   other characters a URL's path takes as they are, `@ + ! $ &` *(since 0.7: `@` and `+`
   were refused)*: `/u/@me`, `/c++`. A `%` escape is read as the request's is, so
   `/a%20b` takes `/a%20b` *(since 0.7: it never matched)*. `/users/${id}` and `/@{name}`,
-  a template's or OpenAPI's way, are an error that says to write `:id`. `= , ; ' ( ) *` are not, as the route line gives them
-  meanings of its own, and `:` starts a parameter. A parameter may follow `@` or `~` in
-  its piece, as profiles' addresses are written *(since 0.7)*: `route GET /@:name` takes
+  a template's or OpenAPI's way, are an error that says to write `id:str`. `= , ; ' ( ) *` are not, as the route line gives them
+  meanings of its own, and `:` ends a parameter's name. A parameter may follow `@` or `~` in
+  its piece, as profiles' addresses are written *(since 0.7)*: `route GET /@name:str` takes
   `/@ann` with `name` `"ann"` (and `/%40ann`, the same piece encoded); `/@` alone has no
   name, so a later route takes it. A route before it that takes the same requests is said
   by `quillo check`, as for any other route.
 
   ```quillo
-  route GET /users/:id(int) = `user ${id + 1}`     // id is an int: arithmetic works
-  route GET /day/:d(date) = `the ${d}`
-  route GET /files/*rest = rest
+  route GET /users/id:int = `user ${id + 1}`     // id is an int: arithmetic works
+  route GET /day/d:date = `the ${d}`
+  route GET /files/rest:path = rest
   ```
 
   ```sh
@@ -207,8 +217,8 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   your own under another path (`/stats`, `/admin/stats`). `quillo check` refuses one, and
   a `route HEAD` too (a HEAD is answered by the GET route), and warns of a route an
   earlier one with no pattern always takes first *(since 0.7)*, or with the same query
-  pattern, or with a type that takes every piece the later one's does (`/:x(str)` before
-  `/:x(int)`, `/:x(float)` before `/:x(int)`) *(since 0.8.28: only one with no pattern and
+  pattern, or with a type that takes every piece the later one's does (`/x:str` before
+  `/x:int`, `/x:float` before `/x:int`) *(since 0.8.28: only one with no pattern and
   the same types)*.
 - **Order:** routes are tried in the order they are declared, and the first whose method, path and patterns all match handles the request. A later route can be the fallback.
   Routes are declared at the top level of a file: `quillo check` refuses one inside a
@@ -216,8 +226,8 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
 
   ```quillo
   route GET /people/me = "you"                     // before :id, or "me" would not match
-  route GET /people/:id(int) = `person ${id}`
-  route ANY /*rest = respond(404, `Nothing at /${rest}`)   // last: everything else
+  route GET /people/id:int = `person ${id}`
+  route ANY /rest:path = respond(404, `Nothing at /${rest}`)   // last: everything else
   ```
 
   ```sh
@@ -232,7 +242,7 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   function (see [Effects](#effects)):
 
   ```quillo
-  route GET /report/:day with db = db.query("select * from orders where day = ?", day)
+  route GET /report/day:str with db = db.query("select * from orders where day = ?", day)
   ```
 
   A call in it (or in a group's middleware) that needs another effect is refused by
@@ -250,7 +260,7 @@ query and its group's pattern), then the one with the most fields sent that fit 
 left to its default counts as none), and on a tie the first written. Before any route is tried, a `POST`, `PUT`, `PATCH` or
 `DELETE` with a form, multipart or plain-text body (or none) that the browser marks as
 coming from another site is refused with 403 (see `allow_cross_site` under
-[Standard library](#standard-library)). A last `route ANY /*rest` is a 404 page of
+[Standard library](#standard-library)). A last `route ANY /rest:path` is a 404 page of
 your own; since `ANY` matches every method, no path then answers 405 or 400.
 
 The statuses the server answers by itself:
@@ -289,9 +299,9 @@ fn admins(r) = is_admin(session().user) ? r : respond(403, "admins only")
 routes /admin | signed_in | admins {
     route GET / = <AdminHome/>                      // GET /admin
     route GET /users = list_users()                 // GET /admin/users
-    route POST /users/:id(int)/ban { ban(id) }
+    route POST /users/id:int/ban { ban(id) }
 
-    routes /teams/:team(int) {                      // groups nest: /admin/teams/7/members
+    routes /teams/team:int {                      // groups nest: /admin/teams/7/members
         route GET /members = members(team)
     }
 }
@@ -322,7 +332,7 @@ routes /reports | signed_in with db {               // what its routes may do, a
   [Effects](#effects)).
 
 - **The path** goes before each route's own, parameters and types included
-  (`:team(int)`), which the routes' bodies and patterns can use; a group's `/` alone
+  (`team:int`), which the routes' bodies and patterns can use; a group's `/` alone
   adds nothing. It starts with `/`: `routes admin-tools { ... }` is an error that says so
   (`` a group's path starts with `/`: `routes /admin-tools { ... }` ``) *(since 0.8.8)*.
 - **Middleware** (each after a `|`, as in a pipeline) is called with the request before
@@ -359,7 +369,7 @@ routes /reports | signed_in with db {               // what its routes may do, a
   fn member_of(team: int) = (r) => my_teams() | contains(team) ? r : reply 403 "not your team"
   fn role(name: str) = (r) => session().role == name ? r : reply 403 "no"
 
-  routes /teams/:team(int) | member_of(team) {
+  routes /teams/team:int | member_of(team) {
       route GET /board = board(team)
   }
   routes /billing | role("admin") { route GET / = <Billing/> }
@@ -461,7 +471,7 @@ route POST /avatar {
     redirect(`/${path}`)
 }
 
-route GET /uploads/:name = file(`uploads/${name}`)
+route GET /uploads/name:str = file(`uploads/${name}`)
 ```
 
 The form needs `method="post"` and `enctype="multipart/form-data"`: without the enctype,
@@ -670,12 +680,12 @@ route POST /photos {
     redirect(`/photos/${id}`)
 }
 
-route GET /photos/:id = <figure>
+route GET /photos/id:str = <figure>
     <img src={`/thumbs/${id}.jpg`} width="800" alt="The uploaded photo"/>
     <figcaption>{image.info(`uploads/${id}`).width} pixels wide, shown at 800</figcaption>
 </figure>
 
-route GET /thumbs/:name = file(`thumbs/${name}`, { cache: "1y" })
+route GET /thumbs/name:str = file(`thumbs/${name}`, { cache: "1y" })
 ```
 
 A photo 1,600 pixels wide goes to its page, `1600 pixels wide, shown at 800`, with the
@@ -828,7 +838,7 @@ fn touch() {
   than `/` for `__Host-`) is an error: `` a `__Host-` cookie has no domain ``.
 
   ```quillo
-  route POST /cart/:id { set_cookie("__Host-cart", id, { max_age: "7d" }); "kept" }
+  route POST /cart/id:str { set_cookie("__Host-cart", id, { max_age: "7d" }); "kept" }
   // Set-Cookie: __Host-cart=...; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=Lax
   // set_cookie("theme", "dark", { sameSite: "Strict" }) is an error: write it `same_site`
   ```
@@ -1117,7 +1127,7 @@ let auth = {
 
 route GET /me = request | auth.required | (r) => { ip: r.ip }
 
-route GET /users/:id(int) {
+route GET /users/id:int {
     let user = users | find((u) => u.id == id) ?? reply 404 { error: `no user ${id}` }
     user
 }
@@ -1132,7 +1142,7 @@ server's code:
   group with middleware around the routes that need it (see [Route groups](#routes-route-groups));
   for one route, a pipeline stage that `reply`s (above). There is no global error
   handler: a runtime error is always the plain `internal error` 500, and a 404 page of
-  your own is a last `route ANY /*rest`.
+  your own is a last `route ANY /rest:path`.
 - **`request` in a helper:** `request` is read only in a route or a `server fn`; a
   function they call gets it as an argument. `session()`, `cookie(name)`, `tenant()`
   and `locale()` work in any function the request runs.
@@ -1458,7 +1468,7 @@ route GET /orders.csv with db = stream((send) => {
     for o in db.query("select id, total from orders") { send(`${o.id},${o.total}\n`) }
 }, { type: "text/csv", headers: { "content-disposition": "attachment" } })
 
-route GET /jobs/:id/progress = events((send) => {
+route GET /jobs/id:str/progress = events((send) => {
     for step in range(10) {
         work(id, step)
         send({ done: step + 1, of: 10 }, "progress")   // a value, and an event name
@@ -1961,8 +1971,8 @@ ffmpeg -f avfoundation -framerate 30 -video_size 1280x720 -i "0:0" \
 ## Static files
 
 ```quillo
-route GET /assets/*path = files("public", path)
-route GET /build/*path = files("dist", path, { cache: "1y" })   // names that change with content
+route GET /assets/path:path = files("public", path)
+route GET /build/path:path = files("dist", path, { cache: "1y" })   // names that change with content
 route GET /report = file("exports/report.pdf")
 ```
 
@@ -2032,8 +2042,8 @@ route GET /report = file("exports/report.pdf")
 A folder of files, as a static host serves it, is `files(folder, path, options)`:
 
 ```quillo
-route GET /*path = files("site", path)
-route GET /docs/*p = files("manual", p, { index: "home.htm", extensions: ["htm"], not_found: null, cache: "1h" })
+route GET /path:path = files("site", path)
+route GET /docs/p:path = files("manual", p, { index: "home.htm", extensions: ["htm"], not_found: null, cache: "1h" })
 ```
 
 - `/` and `/docs/` are their folder's `index.html`, `/about` finds `about.html`, and a
@@ -2128,10 +2138,10 @@ files of the app's `public/` folder at the top. The program serves it beside its
 
 ```quillo
 route GET /api/hello = { ok: true }                                    // the program's routes first
-route GET /assets/*path = files("dist/assets", path, { cache: "1y" })   // Vite's hashed files
+route GET /assets/path:path = files("dist/assets", path, { cache: "1y" })   // Vite's hashed files
 route GET /favicon.ico = file("dist/favicon.ico")                       // each file of public/
 route GET /robots.txt = file("dist/robots.txt")
-route GET /*path = file("dist/index.html")                              // the app's own paths
+route GET /path:path = file("dist/index.html")                              // the app's own paths
 ```
 
 - **A deep link** (`/products/42`, a reload, a link someone shared) gets `index.html` with
@@ -2152,7 +2162,7 @@ route GET /*path = file("dist/index.html")                              // the a
 - **The files at the top** (Vite copies the app's `public/` there: `favicon.ico`,
   `robots.txt`, `manifest.webmanifest`, icons) each need a route before the catch-all, or
   the catch-all answers them with `index.html`. Many of them are better in a folder of
-  their own: `public/static/` in the app, served with `route GET /static/*path =
+  their own: `public/static/` in the app, served with `route GET /static/path:path =
   files("dist/static", path)`. With an `app.toml` beside the program, Quillo makes the
   manifest and the icons, and answers `/manifest.webmanifest` and `/apple-touch-icon.png`
   past the catch-all, whose `index.html` is no answer for them (see [Installable
@@ -2986,7 +2996,7 @@ What the document holds:
   route requires them), the path template named as the first route names it (`/users/{id}`,
   its parameter a `oneOf` of the routes' types), and `x-quillo-at` a list of the places
   when there are several.
-- A rest parameter (`/files/*path`) is `/files/{path}`, with `"x-quillo-rest": true` and
+- A rest parameter (`/files/rest:path`) is `/files/{rest}`, with `"x-quillo-rest": true` and
   the description "the rest of the path, slashes included": an OpenAPI template matches one
   segment, so a gateway routes the rest itself.
 - Each operation has one response, 200, with no content schema.
@@ -3187,7 +3197,7 @@ route POST /order { form: { cents: int } } with db, random {
     redirect(`/order/${id}`)
 }
 
-route GET /order/:id with db {
+route GET /order/id:str with db {
     let s = db.one("select state, why from sagas where id = ?", id) ?? reply 404 "No such order"
     match s.state {
         "done" => <p>Your order is placed.</p>

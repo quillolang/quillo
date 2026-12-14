@@ -171,7 +171,7 @@ fn ready(r: &Run) -> (u16, serde_json::Value) {
 
 const TENANTS: &str = r#"tenant_from("localhost")
 db.open(TARGET)
-route POST /teams/:name = new_tenant(name, () => "made")
+route POST /teams/name:str = new_tenant(name, () => "made")
 route GET / with db = `tenant ${tenant()}: ${len(db.query("select 1 as one"))} row`
 "#;
 
@@ -343,7 +343,7 @@ fn ready_is_neither_logged_nor_counted() {
     assert!(!logged(&r, "/_quillo/readyx").is_empty(), "{}", r.log());
     // A program's route that a path ending so reaches is the program's: logged and counted; a
     // mounted program's own ready is Quillo's, and is not.
-    let src = "let calls = 0\nroute POST /api/:thing/:verb { calls = calls + 1; `${thing} ${verb}` }\nroute GET /calls = calls\nmount /m = \"inner.qwe\"\n";
+    let src = "let calls = 0\nroute POST /api/thing:str/verb:str { calls = calls + 1; `${thing} ${verb}` }\nroute GET /calls = calls\nmount /m = \"inner.qwe\"\n";
     let d = Dir::new("rlog-route", &[("main.qwe", src), ("inner.qwe", "route GET / = \"inner\"\n")]);
     let r = run(&d.file("main.qwe"), &["--metrics"], &[]);
     assert_eq!(r.post("/api/_quillo/ready", &[], "").body, "_quillo ready");
@@ -585,9 +585,9 @@ fn a_file_in_a_form_field_is_said_to_be_one() {
 
 // ---- Q-1262: a 304 logged and counted as one -----------------------------------------------
 
-const ETAG: &str = r#"route GET /help/:slug = respond(200, <html><body><h1>{slug}</h1></body></html>, { etag: `"${slug}"` })
+const ETAG: &str = r#"route GET /help/slug:str = respond(200, <html><body><h1>{slug}</h1></body></html>, { etag: `"${slug}"` })
 route GET /weak = respond(200, "w", { etag: "W/\"w1\"" })
-route POST /help/:slug = respond(200, "posted", { etag: `"${slug}"` })
+route POST /help/slug:str = respond(200, "posted", { etag: `"${slug}"` })
 route GET /f = file("f.txt")
 "#;
 
@@ -711,7 +711,7 @@ fn a_clean_stop_leaves_each_sqlite_database_whole() {
 /// running, closes those not in a transaction (FEEDBACK80.md, Q-1260; branch feedback72-81).
 #[test]
 fn tenants_and_a_drain_cut_short_close_their_databases() {
-    let src = "tenant_from(\"localhost\")\ndb.open(\"tdata/{tenant}.db\")\nroute POST /teams/:name = new_tenant(name, () => \"made\")\nroute POST /put with db { db.exec(\"create table if not exists t (x int)\")?; db.exec(\"insert into t values (1)\")?; \"ok\" }\n";
+    let src = "tenant_from(\"localhost\")\ndb.open(\"tdata/{tenant}.db\")\nroute POST /teams/name:str = new_tenant(name, () => \"made\")\nroute POST /put with db { db.exec(\"create table if not exists t (x int)\")?; db.exec(\"insert into t values (1)\")?; \"ok\" }\n";
     let d = Dir::new("walt", &[("main.qwe", src)]);
     let mut r = run(&d.file("main.qwe"), &[], &[]);
     for t in ["a", "b"] {
@@ -1019,9 +1019,9 @@ channel.on("room", (msg, peer) => {
 })
 route GET /log = log
 route GET /gen = GEN
-route GET /mark/:m { log = log + [m]; "ok" }
+route GET /mark/m:str { log = log + [m]; "ok" }
 route GET /peers = str(len(channel.peers("room")))
-route GET /bcast/:t = str(channel.broadcast("room", { text: t }, { reliable: true }))
+route GET /bcast/t:str = str(channel.broadcast("room", { text: t }, { reliable: true }))
 "#;
 
 const PAGE: &str = r#"component C() {

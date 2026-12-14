@@ -252,7 +252,7 @@ fn calls_made_later_are_kept_on_mariadb() {
     let d = support::temp_dir("dbmy-later");
     std::fs::write(d.join("mailer.qwe"), "server fn send(to: str) = to\n").unwrap();
     let app = d.join("app.qwe");
-    std::fs::write(&app, format!("db.open(\"{}\")\nservice mailer = \"mailer.qwe\"\nroute GET /send/:to = mailer.later.send(to)\nroute GET /kept = str(db.one(\"select count(*) as n from _quillo_later\").n)\n", s.url("later"))).unwrap();
+    std::fs::write(&app, format!("db.open(\"{}\")\nservice mailer = \"mailer.qwe\"\nroute GET /send/to:str = mailer.later.send(to)\nroute GET /kept = str(db.one(\"select count(*) as n from _quillo_later\").n)\n", s.url("later"))).unwrap();
     let nobody = format!("http://127.0.0.1:{}", support::free_port());
     let srv = support::serve(&app, &[("QUILLO_SERVICE_MAILER", &nobody), ("QUILLO_SERVICE_SECRET", "a secret")]);
     assert_eq!(support::send(srv.port, "GET", "/send/ana", &[], "").status, 200);

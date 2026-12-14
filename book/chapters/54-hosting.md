@@ -507,7 +507,7 @@ are, with the options of `quillo run` (`--port`, `--host`, `--log`): a folder's
 `/docs/`, the folder's `404.html` for a miss (sent `no-cache`), and no file whose name
 starts with a dot (but `.well-known/`), no program source and no SQLite database,
 whatever its name. A file asked for with a `/` after it (`/about/`) is moved to its path
-without one (`301`), when it would be served there. Inside a program, `route GET /*path
+without one (`301`), when it would be served there. Inside a program, `route GET /path:path
 = files("site", path)` does the same beside its other routes, but serves `/about/` as
 `/about`, since a program's URLs are its own. Each file goes out as it is on disk, with
 its `ETag`, `Last-Modified`, ranges and gzip.

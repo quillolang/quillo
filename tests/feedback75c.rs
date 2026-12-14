@@ -1329,7 +1329,7 @@ fn quillo_serve_keeps_the_policy_it_was_given_to_itself() {
 fn files_keeps_the_policy_to_itself() {
     let d = dir("files");
     let _gone = Gone(d.clone());
-    std::fs::write(d.join("main.qwe"), "route GET /*path = files(\".\", path)\n").unwrap();
+    std::fs::write(d.join("main.qwe"), "route GET /path:path = files(\".\", path)\n").unwrap();
     std::fs::write(d.join("quillo.policy"), "[env]\nnames = [\"STRIPE_KEY\"]\n").unwrap();
     std::fs::write(d.join("a.txt"), "a").unwrap();
     let s = support::serve(&d.join("main.qwe"), &[]);

@@ -357,7 +357,7 @@ fn each_tenant_gets_a_schema_of_its_own(url: &str) {
         r#"tenant_from((request) => request.headers["x-tenant"])
 db.open("{url}?schema=t_{{tenant}}&pool_size=2")
 db.migrate()
-route POST /signup/:name = with_tenant(name, () => db.query("select 1 as x") | len)
+route POST /signup/name:str = with_tenant(name, () => db.query("select 1 as x") | len)
 route POST /notes {{ json: {{ text: str }} }} {{
     db.exec("insert into notes (text) values (?)", text)
     "ok"

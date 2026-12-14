@@ -53,7 +53,7 @@ fn sign_in(s: &Server, who: &str) -> String {
     a.header("set-cookie").unwrap().split(';').next().unwrap().to_string()
 }
 
-const SIGNS_IN: &str = "route GET /as/:who { set_session({ who }); \"ok\" }\n";
+const SIGNS_IN: &str = "route GET /as/who:str { set_session({ who }); \"ok\" }\n";
 
 /// A refresh of a loader, as a page's script sends it: JSON and the page's headers, and those
 /// `headers` say.
@@ -193,7 +193,7 @@ fn a_loader_after_a_route_that_read_the_tenant_is_its_tenants() {
 fn a_tenants_rows_stay_its_own() {
     let d = app("tenant-rows", &[(
         "main.qwe",
-        "tenant_from((r) => r.cookies.org)\ndb.open(\"data/{tenant}.db\")\nserver fn load_a() = db.one(\"select v from t\").v\nserver fn load_b() = db.one(\"select v from t\").v\ncomponent A() {\n    state a = live(load_a)\n    <p>{a}</p>\n}\ncomponent B() {\n    state b = live(load_b)\n    <p>{b}</p>\n}\nroute GET / = <html><body><A/><B/></body></html>\nroute GET /make/:v {\n    let _m = new_tenant(v, () => db.exec(\"create table t (v text)\"))\n    with_tenant(v, () => db.exec(\"insert into t values (?)\", v))\n    \"ok\"\n}\n",
+        "tenant_from((r) => r.cookies.org)\ndb.open(\"data/{tenant}.db\")\nserver fn load_a() = db.one(\"select v from t\").v\nserver fn load_b() = db.one(\"select v from t\").v\ncomponent A() {\n    state a = live(load_a)\n    <p>{a}</p>\n}\ncomponent B() {\n    state b = live(load_b)\n    <p>{b}</p>\n}\nroute GET / = <html><body><A/><B/></body></html>\nroute GET /make/v:str {\n    let _m = new_tenant(v, () => db.exec(\"create table t (v text)\"))\n    with_tenant(v, () => db.exec(\"insert into t values (?)\", v))\n    \"ok\"\n}\n",
     )]);
     std::fs::create_dir_all(d.join("data")).unwrap();
     let s = run(&d);
@@ -220,7 +220,7 @@ fn a_tenants_visitors_share_its_run() {
 fn a_tenant_named_around_a_page_is_the_runs() {
     let d = app("tenant-around", &[(
         "main.qwe",
-        "tenant_from((r) => r.cookies.org)\ndb.open(\"data/{tenant}.db\")\nserver fn rows() = db.one(\"select v from t\").v\nserver fn name() = tenant()\ncomponent R() {\n    state v = live(rows)\n    <p>{v}</p>\n}\ncomponent N() {\n    state v = live(name)\n    <p>{v}</p>\n}\nroute GET /make/:t = new_tenant(t, () => {\n    db.exec(\"create table t(v text)\")\n    db.exec(\"insert into t values (?)\", `secret of ${t}`)\n    \"made\"\n})\nroute GET /as/:org { set_session({ org }); \"ok\" }\nroute GET /mine = with_tenant(session().org, () => <html><body><R/></body></html>)\nroute GET /rows/:org = with_tenant(org, () => <html><body><R/></body></html>)\nroute GET /name/:org = with_tenant(org, () => <html><body><N/></body></html>)\n",
+        "tenant_from((r) => r.cookies.org)\ndb.open(\"data/{tenant}.db\")\nserver fn rows() = db.one(\"select v from t\").v\nserver fn name() = tenant()\ncomponent R() {\n    state v = live(rows)\n    <p>{v}</p>\n}\ncomponent N() {\n    state v = live(name)\n    <p>{v}</p>\n}\nroute GET /make/t:str = new_tenant(t, () => {\n    db.exec(\"create table t(v text)\")\n    db.exec(\"insert into t values (?)\", `secret of ${t}`)\n    \"made\"\n})\nroute GET /as/org:str { set_session({ org }); \"ok\" }\nroute GET /mine = with_tenant(session().org, () => <html><body><R/></body></html>)\nroute GET /rows/org:str = with_tenant(org, () => <html><body><R/></body></html>)\nroute GET /name/org:str = with_tenant(org, () => <html><body><N/></body></html>)\n",
     )]);
     std::fs::create_dir_all(d.join("data")).unwrap();
     let s = run(&d);
@@ -241,7 +241,7 @@ fn a_tenant_named_around_a_page_is_the_runs() {
 fn a_view_under_a_named_tenant_is_not_kept() {
     let (_d, s) = one(
         "tenant-view",
-        "view Who() = <p>{tenant()}</p>\nview Fixed() = <p>same</p>\nroute GET /who/:org = with_tenant(org, () => <html><body><Who/><Fixed/></body></html>)\n",
+        "view Who() = <p>{tenant()}</p>\nview Fixed() = <p>same</p>\nroute GET /who/org:str = with_tenant(org, () => <html><body><Who/><Fixed/></body></html>)\n",
     );
     assert_eq!(page(&s, "/who/acme", &[]), ["acme", "same"]);
     assert_eq!(page(&s, "/who/globex", &[]), ["globex", "same"]);
@@ -347,7 +347,7 @@ server fn mine() = session().who
 ";
 
 fn readers(name: &str) -> (PathBuf, Server) {
-    let routes = "component F() {\n    state v = live(by_form)\n    <p>{v}</p>\n}\nroute POST /form = <html><body><F/></body></html>\ncomponent P() {\n    state v = live(by_path)\n    <p>{v}</p>\n}\nroute GET /p/:x = <html><body><P/></body></html>\n";
+    let routes = "component F() {\n    state v = live(by_form)\n    <p>{v}</p>\n}\nroute POST /form = <html><body><F/></body></html>\ncomponent P() {\n    state v = live(by_path)\n    <p>{v}</p>\n}\nroute GET /p/x:str = <html><body><P/></body></html>\n";
     one(name, &format!("{}{}{}{}", READERS, pages_of(&["by_key", "by_query", "by_ip", "nobody", "mine"]), routes, SIGNS_IN))
 }
 
@@ -512,7 +512,7 @@ fn either_line_of_a_header_is_the_senders() {
 fn an_argument_a_key_cannot_hold_is_no_ones_key() {
     let (_d, s) = one(
         "unkeyed",
-        "route GET /as/:who { set_session({ who }); \"ok\" }\nserver fn by_fn(f) = str(f())\nserver fn by_num(x) = str(x)\ncomponent F(me) {\n    state v = live(by_fn, () => me)\n    <p>{v}</p>\n}\ncomponent N() {\n    state a = live(by_num, math.nan)\n    state b = live(by_num, math.inf)\n    state c = live(by_num, -math.inf)\n    state d = live(by_num, [math.nan])\n    <p>{a} {b} {c} {d}</p>\n}\nroute GET /f {\n    let me = session().who\n    <html><body><F me={me}/></body></html>\n}\nroute GET /n = <html><body><N/></body></html>\n",
+        "route GET /as/who:str { set_session({ who }); \"ok\" }\nserver fn by_fn(f) = str(f())\nserver fn by_num(x) = str(x)\ncomponent F(me) {\n    state v = live(by_fn, () => me)\n    <p>{v}</p>\n}\ncomponent N() {\n    state a = live(by_num, math.nan)\n    state b = live(by_num, math.inf)\n    state c = live(by_num, -math.inf)\n    state d = live(by_num, [math.nan])\n    <p>{a} {b} {c} {d}</p>\n}\nroute GET /f {\n    let me = session().who\n    <html><body><F me={me}/></body></html>\n}\nroute GET /n = <html><body><N/></body></html>\n",
     );
     let (alice, bob) = (sign_in(&s, "alice"), sign_in(&s, "bob"));
     assert_eq!(page(&s, "/f", &[("cookie", &alice)]), ["alice"]);
@@ -630,7 +630,7 @@ fn the_request_is_there_while_it_is_answered() {
 fn a_stream_goes_to_who_it_was_made_for() {
     let (_d, s) = one(
         "stream-yield",
-        "translations({ en: { hi: \"Hello\" } })\nlocale_from((r) => {\n    sleep(80)\n    return \"en\"\n})\ncomponent C() {\n    <i>x</i>\n}\nroute GET /s/:who {\n    let _p = <C/>\n    return stream((send) => send(`stream of ${who}`))\n}\n",
+        "translations({ en: { hi: \"Hello\" } })\nlocale_from((r) => {\n    sleep(80)\n    return \"en\"\n})\ncomponent C() {\n    <i>x</i>\n}\nroute GET /s/who:str {\n    let _p = <C/>\n    return stream((send) => send(`stream of ${who}`))\n}\n",
     );
     let port = s.port;
     let alice = std::thread::spawn(move || send(port, "GET", "/s/alice", &[], ""));
@@ -897,10 +897,10 @@ routes /reads | cookie_role(\"alice\") {
     route GET /grouped = <p>x</p>
 }
 route GET /path = <p>{request.path}</p>
-route GET /query/:id = <p>{request.query.a}{request.params.id}{request.method}{request.host}</p>
+route GET /query/id:str = <p>{request.query.a}{request.params.id}{request.method}{request.host}</p>
 route GET /sp = <p>{pathy()}</p>
 route GET /none = <p>x</p>
-route GET /as/:who { set_session({ who }); \"ok\" }
+route GET /as/who:str { set_session({ who }); \"ok\" }
 ";
 
 // Whatever the status, and however the visitor was read.
@@ -1036,11 +1036,11 @@ route GET /lease {{
     db.exec("update _quillo_idempotency set lease_until = 0 where done = 0")
     "ok"
 }}
-route GET /signin/:who {{ set_session({{ user: who }}); "ok" }}
+route GET /signin/who:str {{ set_session({{ user: who }}); "ok" }}
 route GET /guest {{ set_session({{ cart: 1 }}); "ok" }}
-route GET /record/:who {{ set_session({{ user: {{ id: who, credits: 10 }} }}); "ok" }}
+route GET /record/who:str {{ set_session({{ user: {{ id: who, credits: 10 }} }}); "ok" }}
 route GET /out {{ end_session(); "ok" }}
-route GET /anew/:who {{
+route GET /anew/who:str {{
     end_session()
     set_session({{ uid: who }})
     "ok"
@@ -1083,8 +1083,8 @@ route POST /named = idempotent({{ user: session().user }}, () => {{
     {{ charged: charge("named") }}
 }})
 route POST /session-user = idempotent({{ user: session().user }}, () => ({{ charged: charge("su") }}))
-route POST /account/:who = idempotent({{ user: who }}, () => ({{ charged: charge(who) }}))
-route POST /slow-account/:who = idempotent({{ user: who, transaction: false }}, () => {{
+route POST /account/who:str = idempotent({{ user: who }}, () => ({{ charged: charge(who) }}))
+route POST /slow-account/who:str = idempotent({{ user: who, transaction: false }}, () => {{
     let n = charge(who)
     sleep(300)
     {{ charged: n }}
@@ -1519,7 +1519,7 @@ fn a_sessions_id_is_hidden_kept_and_ended() {
 // What a program could keep in a session it still can: the id gives way, with no 500.
 #[test]
 fn the_hidden_id_takes_no_room_a_session_needs() {
-    let src = format!("{}route GET /fill/:n {{\n    set_session({{ user: \"alice\", pad: repeat(\"x\", int(n)) }})\n    \"ok\"\n}}\nroute GET /bare/:n {{\n    set_session({{ pad: repeat(\"x\", int(n)) }})\n    \"ok\"\n}}\nroute POST /rewrite = idempotent(() => {{\n    set_session(session())\n    {{ charged: charge(\"rewrite\") }}\n}})\n", charges("data.db"));
+    let src = format!("{}route GET /fill/n:str {{\n    set_session({{ user: \"alice\", pad: repeat(\"x\", int(n)) }})\n    \"ok\"\n}}\nroute GET /bare/n:str {{\n    set_session({{ pad: repeat(\"x\", int(n)) }})\n    \"ok\"\n}}\nroute POST /rewrite = idempotent(() => {{\n    set_session(session())\n    {{ charged: charge(\"rewrite\") }}\n}})\n", charges("data.db"));
     let (_d, s) = one("idem-room", &src);
     let fill = |n: usize| send(s.port, "GET", &format!("/fill/{}", n), &[], "");
     let room = (2000..3200).rev().find(|n| fill(*n).status == 200).unwrap();

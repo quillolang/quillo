@@ -127,7 +127,7 @@ one and for a folder, runs `quillo new` and opens the folder.
 
 The other commands: `quillo check` (below, and [Checking](#checking)), `quillo docs`
 (the API as OpenAPI 3, to stdout; see [Services](#services)), `quillo build` (the Rust
-files; see [Rust](#rust)), `quillo fix` *(since 0.7)* (the `import` lines a program's files need, and 0.6's lines turned around; see
+files; see [Rust](#rust)), `quillo fix` *(since 0.7)* (the `import` lines a program's files need, 0.6's lines turned around, and *(since 0.9.4)* route paths written as 0.9.3 wrote them, `/users/:id(int)` as `/users/id:int`; see
 [Files of a program](#files-of-a-program)), `quillo serve <folder>` *(since 0.7)* (a folder of files as
 they are, as a static host serves it; see [Static files](#static-files)), `quillo classes
 <file.qwe>` *(since 0.7)* (the classes the program's markup writes, one a line; see [HTML

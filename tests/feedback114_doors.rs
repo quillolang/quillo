@@ -28,7 +28,7 @@ table tags: Tag {
     note: notes
     read: all
 }
-route GET /login/:id {
+route GET /login/id:str {
     set_session({ user: int(request.params.id) })
     return "ok"
 }

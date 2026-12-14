@@ -397,7 +397,7 @@ fn warnings(name: &str, src: &str) -> Vec<String> {
     a.diagnostics.iter().filter(|x| x.severity == quillo::check::Severity::Warning).map(|x| format!("{}: {}", x.line, x.message)).collect()
 }
 
-const SITE: &str = "route GET /about = \"about\"\nroute GET /users/:id(int) = `user ${id}`\nroute POST /save = \"saved\"\nroute GET /search ?{ page: int } = `page ${page}`\nroute GET /logo.png = \"png\"\nroute GET /b ?{ page: int = 1 } = `b ${page}`\nroute GET /c ?{ page: int | null } = `c ${page}`\nroute GET /d ?{ on: bool } = `d ${on}`\nroute GET /e ?{ tag: [str] } = `e ${len(tag)}`\nroute GET /g ?{ when: date } = `g ${when}`\n";
+const SITE: &str = "route GET /about = \"about\"\nroute GET /users/id:int = `user ${id}`\nroute POST /save = \"saved\"\nroute GET /search ?{ page: int } = `page ${page}`\nroute GET /logo.png = \"png\"\nroute GET /b ?{ page: int = 1 } = `b ${page}`\nroute GET /c ?{ page: int | null } = `c ${page}`\nroute GET /d ?{ on: bool } = `d ${on}`\nroute GET /e ?{ tag: [str] } = `e ${len(tag)}`\nroute GET /g ?{ when: date } = `g ${when}`\n";
 
 /// The page of `links` (one per line, from line 2) and the routes of `SITE` after it.
 fn page(links: &[&str]) -> String {
@@ -410,7 +410,7 @@ const SAID: &[(&str, &str)] = &[
     ("<form action=\"/save\"><button>x</button></form>", "only `POST /save` answers `/save`, and this form sends GET, so it gets a 405"),
     ("<img alt=\"\" src=\"/logo.pnj\"/>", "no route answers `/logo.pnj`, so this `src` is a 404 (did you mean `/logo.png`?)"),
     ("<script src=\"/app.js\"></script>", "no route answers `/app.js`, so this `src` is a 404"),
-    ("<a href={\"/users/\" + \"ann\"}>x</a>", "no route answers `/users/ann`, so this link is a 404 (did you mean `/users/:id(int)`?)"),
+    ("<a href={\"/users/\" + \"ann\"}>x</a>", "no route answers `/users/ann`, so this link is a 404 (did you mean `/users/id:int`?)"),
     ("<a href=\"/search\">x</a>", "`GET /search` needs `page` (int), and this link has none, so it gets a 400"),
     ("<a href=\"/search?page=abc\">x</a>", "`GET /search` takes `page` as int, and this link gives `page=abc`, so it gets a 400"),
     ("<a href=\"/search?page=05#top\">x</a>", "`GET /search` takes `page` as int, and this link gives `page=05`, so it gets a 400"),
@@ -522,28 +522,28 @@ fn what_is_said_is_what_the_server_answers() {
 #[test]
 fn routes_a_type_or_the_same_query_takes_first_are_never_reached() {
     let src = "route GET / = \"home\"\n\
-               route GET /x/:s(str) = \"str\"\n\
-               route GET /x/:y = \"never\"\n\
-               route GET /f/:x(float) = \"float\"\n\
-               route GET /f/:n(int) = \"never\"\n\
-               route GET /m/:x(num) = \"num\"\n\
-               route GET /m/:n(int) = \"never\"\n\
-               route GET /m/:f(float) = \"never\"\n\
+               route GET /x/s:str = \"str\"\n\
+               route GET /x/y:str = \"never\"\n\
+               route GET /f/x:float = \"float\"\n\
+               route GET /f/n:int = \"never\"\n\
+               route GET /m/x:num = \"num\"\n\
+               route GET /m/n:int = \"never\"\n\
+               route GET /m/f:float = \"never\"\n\
                route GET /q ?{ page: int } = \"q\"\n\
                route GET /q ?{ page: int } = \"never\"\n\
-               route GET /p/@:s(str) = \"str\"\n\
-               route GET /p/@:y = \"never\"\n";
+               route GET /p/@s:str = \"str\"\n\
+               route GET /p/@y:str = \"never\"\n";
     let never = "takes every request it would";
     let said: Vec<String> = warnings("never", src).into_iter().filter(|w| w.contains(never)).collect();
     assert_eq!(
         said,
         vec![
-            format!("3: this route is never reached: `GET /x/:s(str)` (line 2) {}", never),
-            format!("5: this route is never reached: `GET /f/:x(float)` (line 4) {}", never),
-            format!("7: this route is never reached: `GET /m/:x(num)` (line 6) {}", never),
-            format!("8: this route is never reached: `GET /m/:x(num)` (line 6) {}", never),
+            format!("3: this route is never reached: `GET /x/s:str` (line 2) {}", never),
+            format!("5: this route is never reached: `GET /f/x:float` (line 4) {}", never),
+            format!("7: this route is never reached: `GET /m/x:num` (line 6) {}", never),
+            format!("8: this route is never reached: `GET /m/x:num` (line 6) {}", never),
             format!("10: this route is never reached: `GET /q` (line 9) {}", never),
-            format!("12: this route is never reached: `GET /p/@:s(str)` (line 11) {}", never),
+            format!("12: this route is never reached: `GET /p/@s:str` (line 11) {}", never),
         ]
     );
     // Running it, the routes said never answer.
@@ -559,17 +559,17 @@ fn routes_a_type_or_the_same_query_takes_first_are_never_reached() {
     assert_eq!(got, ["str", "str", "float", "float", "num", "num", "q", "str"]);
     // Each reached by what the first does not take.
     let reached = "route GET / = \"home\"\n\
-                   route GET /t/:x(date) = \"date\"\n\
-                   route GET /t/:s(str) = \"str\"\n\
-                   route GET /k/:a(int) = \"int\"\n\
-                   route GET /k/:b(float) = \"float\"\n\
-                   route GET /k/:c(str) = \"str\"\n\
-                   route GET /v/:a(dec) = \"dec\"\n\
-                   route GET /v/:b(float) = \"float\"\n\
-                   route GET /w/:a(float) = \"float\"\n\
-                   route GET /w/:b(dec) = \"dec\"\n\
-                   route GET /z/~:a(int) = \"int\"\n\
-                   route GET /z/:b(int) = \"int\"\n\
+                   route GET /t/x:date = \"date\"\n\
+                   route GET /t/s:str = \"str\"\n\
+                   route GET /k/a:int = \"int\"\n\
+                   route GET /k/b:float = \"float\"\n\
+                   route GET /k/c:str = \"str\"\n\
+                   route GET /v/a:dec = \"dec\"\n\
+                   route GET /v/b:float = \"float\"\n\
+                   route GET /w/a:float = \"float\"\n\
+                   route GET /w/b:dec = \"dec\"\n\
+                   route GET /z/~a:int = \"int\"\n\
+                   route GET /z/b:int = \"int\"\n\
                    route GET /r ?{ page: int } = \"int\"\n\
                    route GET /r ?{ page: str } = \"str\"\n\
                    route GET /r ?{ page: int = 1 } = \"default\"\n\
@@ -620,23 +620,23 @@ fn the_route_named_as_reaching_first_is_the_first_of_all() {
     };
     // A word before a parameter, and a parameter before a word.
     assert_eq!(
-        said("route GET /y = \"a\"\nroute GET /:p = \"b\"\nroute GET /y = \"c\"\nroute GET /w/:id(int) = \"d\"\nroute GET /:s/5 = \"e\"\nroute GET /w/5 = \"f\"\nroute GET /v/5 = \"g\"\nroute GET /@:name = \"h\"\nroute GET /@ann = \"i\"\nroute GET /ann = \"j\"\n"),
+        said("route GET /y = \"a\"\nroute GET /p:str = \"b\"\nroute GET /y = \"c\"\nroute GET /w/id:int = \"d\"\nroute GET /s:str/5 = \"e\"\nroute GET /w/5 = \"f\"\nroute GET /v/5 = \"g\"\nroute GET /@name:str = \"h\"\nroute GET /@ann = \"i\"\nroute GET /ann = \"j\"\n"),
         [
             "3: `GET /y` (line 1)",
-            "6: `GET /w/:id(int)` (line 4)",
-            "7: `GET /:s/5` (line 5)",
-            "8: `GET /:p` (line 2)",
-            "9: `GET /:p` (line 2)",
-            "10: `GET /:p` (line 2)",
+            "6: `GET /w/id:int` (line 4)",
+            "7: `GET /s:str/5` (line 5)",
+            "8: `GET /p:str` (line 2)",
+            "9: `GET /p:str` (line 2)",
+            "10: `GET /p:str` (line 2)",
         ]
     );
     // `/`, a rest, a method of its own, `ANY`, and words that differ (`/Z` from `/z/w`).
     assert_eq!(
-        said("route GET / = \"f\"\nroute GET /z/w = \"i\"\nroute GET /Z = \"j\"\nroute POST /y = \"k\"\nroute GET /y = \"y\"\nroute ANY /q = \"l\"\nroute POST /q = \"m\"\nroute GET /*rest = \"g\"\nroute GET / = \"h\"\nroute GET /z = \"z\"\nroute GET /q = \"q\"\n"),
-        ["7: `ANY /q` (line 6)", "9: `GET /` (line 1)", "10: `GET /*rest` (line 8)", "11: `ANY /q` (line 6)"]
+        said("route GET / = \"f\"\nroute GET /z/w = \"i\"\nroute GET /Z = \"j\"\nroute POST /y = \"k\"\nroute GET /y = \"y\"\nroute ANY /q = \"l\"\nroute POST /q = \"m\"\nroute GET /rest:path = \"g\"\nroute GET / = \"h\"\nroute GET /z = \"z\"\nroute GET /q = \"q\"\n"),
+        ["7: `ANY /q` (line 6)", "9: `GET /` (line 1)", "10: `GET /rest:path` (line 8)", "11: `ANY /q` (line 6)"]
     );
     // None reaches another: no warning.
-    assert_eq!(said("route GET /a = \"a\"\nroute GET /b = \"b\"\nroute GET /a/:x = \"c\"\nroute POST /a = \"d\"\nroute GET /:x/b = \"e\"\nroute GET /a/b/c = \"f\"\n"), Vec::<String>::new());
+    assert_eq!(said("route GET /a = \"a\"\nroute GET /b = \"b\"\nroute GET /a/x:str = \"c\"\nroute POST /a = \"d\"\nroute GET /x:str/b = \"e\"\nroute GET /a/b/c = \"f\"\n"), Vec::<String>::new());
 }
 
 /// What a component runs as it is drawn, read where no page is: a function piped to, a parameter's

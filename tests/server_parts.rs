@@ -631,7 +631,7 @@ fn a_view_is_reused_with_the_same_parameters_left_out() {
 
 #[test]
 fn a_view_keeps_its_latest_renders() {
-    let mut it = app("view V(n: int) = <b>{n}</b>\nroute GET /:n(int) = <V n={n}/>\n");
+    let mut it = app("view V(n: int) = <b>{n}</b>\nroute GET /n:int = <V n={n}/>\n");
     for n in 0..33 {
         get(&mut it, &format!("/{}", n));
     }

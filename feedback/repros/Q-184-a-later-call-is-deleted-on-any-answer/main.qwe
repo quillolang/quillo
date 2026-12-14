@@ -7,5 +7,5 @@
 
 db.open("front.db")
 service mailer = "mailer.qwe"
-route GET /send/:who = mailer.later.send(who)
+route GET /send/who:str = mailer.later.send(who)
 route GET /kept = `calls kept: ${len(db.query("select id from _quillo_later"))}`

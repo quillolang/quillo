@@ -249,7 +249,7 @@ fn json_too_large_or_too_deep_is_an_error_and_the_server_goes_on() {
         "json-big",
         &[(
             "main.qwe",
-            b"fn shared(n) {\n    let xs = [1]\n    for i in range(0, n) { xs = [xs, xs] }\n    xs\n}\nfn deep(n) {\n    let x = []\n    for i in range(0, n) { x = [x] }\n    x\n}\nfn told(r) = is_err(r) ? `ERR ${r.error}` : r\nroute GET /shared/:n(int) = told(json.stringify(shared(n)))\nroute GET /deep/:n(int) = told(json.stringify(deep(n)))\nroute GET /len/:n(int) = str(len(json.stringify(shared(n))))\nroute GET /answer/shared = shared(26)\nroute GET /answer/deep = deep(20000)\nroute GET /ping = \"pong\"\n",
+            b"fn shared(n) {\n    let xs = [1]\n    for i in range(0, n) { xs = [xs, xs] }\n    xs\n}\nfn deep(n) {\n    let x = []\n    for i in range(0, n) { x = [x] }\n    x\n}\nfn told(r) = is_err(r) ? `ERR ${r.error}` : r\nroute GET /shared/n:int = told(json.stringify(shared(n)))\nroute GET /deep/n:int = told(json.stringify(deep(n)))\nroute GET /len/n:int = str(len(json.stringify(shared(n))))\nroute GET /answer/shared = shared(26)\nroute GET /answer/deep = deep(20000)\nroute GET /ping = \"pong\"\n",
         )],
     );
     let s = support::serve(&d.join("main.qwe"), &[]);

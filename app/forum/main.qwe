@@ -72,16 +72,16 @@ fn side() with db = <Sidebar cats={categories()} tags={popular_tags()} people={t
 route GET / ? { sort: str = "latest", page: int = 1 } =
     <HomePage me={me()} cats={categories()} side={side()} sort={sort_of(sort)} {page}/>
 
-route GET /c/:slug ? { sort: str = "latest", page: int = 1 } {
+route GET /c/slug:str ? { sort: str = "latest", page: int = 1 } {
     let u = me()
     let cat = category(slug) ?? reply 404 <NotFoundPage me={u} what="There is no such category."/>
     <CategoryPage me={u} {cat} side={side()} sort={sort_of(sort)} {page}/>
 }
 
-route GET /tag/:tag ? { sort: str = "latest", page: int = 1 } =
+route GET /tag/tag:str ? { sort: str = "latest", page: int = 1 } =
     <TagPage me={me()} tag={lower(tag)} side={side()} sort={sort_of(sort)} {page}/>
 
-route writes GET /t/:id(int) {
+route writes GET /t/id:int {
     let u = me()
     let thread = load_thread(id) ?? reply 404 <NotFoundPage me={u} what="This thread does not exist, or was deleted."/>
     count_view(id)
@@ -90,7 +90,7 @@ route writes GET /t/:id(int) {
     <ThreadPage me={u} {thread} views={views_of(id)} last_read={seen_before}/>
 }
 
-route GET /u/:name {
+route GET /u/name:str {
     let u = me()
     let p = profile(name) ?? reply 404 <NotFoundPage me={u} what="Nobody here goes by that name."/>
     <ProfilePage me={u} {p} posts={posts_of(p.id)}/>
@@ -109,7 +109,7 @@ route GET /messages {
     <MessagesPage me={u}/>
 }
 
-route writes GET /messages/:name {
+route writes GET /messages/name:str {
     let u = signed_in(`/messages/${name}`)
     let other = profile(name) ?? reply 404 <NotFoundPage me={u} what="Nobody here goes by that name."/>
     if other.id == u.id { reply 303 redirect("/messages") }
@@ -188,7 +188,7 @@ route POST /settings {
     redirect(`/u/${u.name}`)
 }
 
-route POST /u/:name/role {
+route POST /u/name:str/role {
     let u = signed_in("/")
     if !is_admin(u) { reply 403 "Admins only" }
     let role = request.form.role
@@ -197,7 +197,7 @@ route POST /u/:name/role {
     redirect(`/u/${name}`)
 }
 
-route POST /u/:name/suspend {
+route POST /u/name:str/suspend {
     signed_in("/")
     let p = profile(name) ?? reply 404 "Nobody here goes by that name"
     let r = suspend(p.id, int(request.form.days ?? "") ?? 1)
@@ -207,14 +207,14 @@ route POST /u/:name/suspend {
 
 // ---- files and data ------------------------------------------------------
 
-route GET /static/*path = files("public", path)
+route GET /static/path:path = files("public", path)
 
 // Uploaded images: random names that never change content, so kept for good.
-route GET /media/:name {
+route GET /media/name:str {
     if !is_media_name(name) { reply 404 "No such image" }
     file(`uploads/images/${name}`, { cache: "1y" })
 }
 
 // Threads as JSON, for scripts and feeds.
 route GET /api/threads ? { sort: str = "latest", page: int = 1 } = load_threads(null, null, sort_of(sort), page)
-route writes GET /api/t/:id(int) = { thread: load_thread(id) ?? reply 404 { error: "no such thread" }, posts: load_posts(id) }
+route writes GET /api/t/id:int = { thread: load_thread(id) ?? reply 404 { error: "no such thread" }, posts: load_posts(id) }

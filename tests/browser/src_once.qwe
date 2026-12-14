@@ -43,7 +43,7 @@ route GET /film {
     film += 1
     <p>x</p>
 }
-route GET /odd/:x {
+route GET /odd/x:str {
     odd += 1
     <p>x</p>
 }

@@ -2114,7 +2114,7 @@ fn a_split_service_gives_the_tags_the_app_gives() {
 fn a_browser_name_from_two_scripts_is_refused() {
     let a = "client /m1.mjs use helper\ncomponent A() { state s = \"\"\n    <p id=\"a\" @mount={(el) => { s = helper() }}>{s}</p> }\n";
     let b = "client /m2.mjs use helper\ncomponent B() { state s = \"\"\n    <p id=\"b\" @mount={(el) => { s = helper() }}>{s}</p> }\n";
-    let main = "import a.qwe use A\nimport b.qwe use B\nroute GET /:f = file(f)\nroute GET / = <html><body><A/><B/></body></html>\n";
+    let main = "import a.qwe use A\nimport b.qwe use B\nroute GET /f:str = file(f)\nroute GET / = <html><body><A/><B/></body></html>\n";
     let d = s11_dir("q808", &[("a.qwe", a), ("b.qwe", b), ("main.qwe", main)]);
     let (ok, out, err) = s11_check(&d, "main.qwe");
     assert!(!ok, "{}{}", out, err);
@@ -3237,7 +3237,7 @@ fn statuses(port: u16, want: &[(&str, u16)], secret: &str) {
 fn files_judges_a_link_by_where_it_leads() {
     let d = dir(
         "links",
-        "route GET /s/*p = files(\"public\", p)\nroute GET /x/*p = files(\"site\", p)\nroute GET /p/*p = files(\"pub2\", p)\nroute GET /f = file(\"public/docs2/index.html\")\n",
+        "route GET /s/p:path = files(\"public\", p)\nroute GET /x/p:path = files(\"site\", p)\nroute GET /p/p:path = files(\"pub2\", p)\nroute GET /f = file(\"public/docs2/index.html\")\n",
     );
     for f in ["public/docs", "public/docs2", "public/sub", "public/.well-known", "pub2", "conf", ".git"] {
         std::fs::create_dir_all(d.join(f)).unwrap();
@@ -3365,8 +3365,8 @@ route GET /late {
     c.exec("create table if not exists t (x int)")
     "opened"
 }
-route GET /s/*p = files("public", p)
-route GET /r/*path = files(".", path)
+route GET /s/p:path = files("public", p)
+route GET /r/path:path = files(".", path)
 route GET /f = file("closed.db")
 route POST /into ? { to: str } {
     save_upload(request.files.doc, to) ?? "refused"
@@ -3783,7 +3783,7 @@ fn a_file_is_read_and_sent_as_it_was_looked_at() {
 #[cfg(unix)]
 #[test]
 fn files_follows_a_link_into_a_tools_output_only() {
-    let d = dir("dot-folders", "route GET /nm/*p = files(\"node_modules\", p)\nroute GET /site/*p = files(\"site\", p)\nroute GET /r/*p = files(\".\", p)\n");
+    let d = dir("dot-folders", "route GET /nm/p:path = files(\"node_modules\", p)\nroute GET /site/p:path = files(\"site\", p)\nroute GET /r/p:path = files(\".\", p)\n");
     let files = [
         ("node_modules/.pnpm/htmx.org@1.9.10/node_modules/htmx.org/dist/htmx.min.js", "htmx"),
         ("node_modules/.pnpm/htmx.org@1.9.10/node_modules/htmx.org/.npmrc", "SECRET token"),
@@ -3853,7 +3853,7 @@ fn files_follows_a_link_into_a_tools_output_only() {
 #[cfg(unix)]
 #[test]
 fn a_file_saved_anew_is_judged_as_it_is_now() {
-    let d = dir("saved-anew", "import lib.qwe use word\nroute GET /s/*p = files(\"public\", p)\nroute GET /w = is_err(write_file(\"public/copy.txt\", \"x\")) ? \"refused\" : \"written\"\nroute GET / = word()\n");
+    let d = dir("saved-anew", "import lib.qwe use word\nroute GET /s/p:path = files(\"public\", p)\nroute GET /w = is_err(write_file(\"public/copy.txt\", \"x\")) ? \"refused\" : \"written\"\nroute GET / = word()\n");
     for f in ["public", "conf"] {
         std::fs::create_dir_all(d.join(f)).unwrap();
     }
@@ -3912,7 +3912,7 @@ fn a_file_saved_anew_is_judged_as_it_is_now() {
 #[cfg(unix)]
 #[test]
 fn a_large_file_saved_anew_while_sent_is_served() {
-    let d = dir("large-swap", "route GET /s/*p = files(\"public\", p)\n");
+    let d = dir("large-swap", "route GET /s/p:path = files(\"public\", p)\n");
     std::fs::create_dir_all(d.join("public")).unwrap();
     let size = 2 << 20;
     std::fs::write(d.join("public/big.bin"), vec![b'a'; size]).unwrap();
@@ -3953,7 +3953,7 @@ fn a_large_file_saved_anew_while_sent_is_served() {
 // byte ranges, as a database read in the browser over HTTP (sql.js-httpvfs) asks for it.
 #[test]
 fn file_serves_a_database_named_on_purpose_in_ranges() {
-    let d = dir("db-ranges", "route GET /db = file(\"data.db\")\nroute GET /big = file(\"big.db\")\nroute GET /s/*p = files(\".\", p)\n");
+    let d = dir("db-ranges", "route GET /db = file(\"data.db\")\nroute GET /big = file(\"big.db\")\nroute GET /s/p:path = files(\".\", p)\n");
     rusqlite::Connection::open(d.join("data.db")).unwrap().execute_batch("create table t (x text); insert into t values ('row')").unwrap();
     let mut big = b"SQLite format 3\0".to_vec();
     big.resize(3 << 20, 7);
@@ -4053,10 +4053,10 @@ fn script_with_env(d: &Path, file: &str, env: &[(&str, &str)]) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
 }
 
-const NO_BODY: &str = r#"route GET /s/:n = stream((send) => { sleep(20); send("leftover") }, { status: int(n) })
-route GET /e/:n = events((send) => send({ a: 1 }), { status: int(n) })
-route GET /r/:n { reply int(n) stream((send) => send("x")) }
-route GET /re/:n { reply int(n) events((send) => send(1)) }
+const NO_BODY: &str = r#"route GET /s/n:str = stream((send) => { sleep(20); send("leftover") }, { status: int(n) })
+route GET /e/n:str = events((send) => send({ a: 1 }), { status: int(n) })
+route GET /r/n:str { reply int(n) stream((send) => send("x")) }
+route GET /re/n:str { reply int(n) events((send) => send(1)) }
 route GET /next = "next answer"
 "#;
 
@@ -4177,7 +4177,7 @@ route GET /empty { set_cookie("x", "v", {}); "ok" }
 route GET /nulls { set_cookie("x", "v", { max_age: null, same_site: null }); "ok" }
 route GET /del { delete_cookie("x", { path: "/a", domain: "example.com", secure: true, same_site: "Lax", http_only: true }); "ok" }
 route GET /zero { delete_cookie("x", { max_age: 0 }); "ok" }
-route GET /age/:n { delete_cookie("x", { max_age: int(n) }); "ok" }
+route GET /age/n:str { delete_cookie("x", { max_age: int(n) }); "ok" }
 "#,
     );
     let s = support::serve(&d.join("main.qwe"), &[]);
@@ -4231,7 +4231,7 @@ route GET /host-lower { set_cookie("__host-id", "v"); "ok" }
 route GET /secure { set_cookie("__Secure-t", "v", { path: "/x", domain: "example.com" }); "ok" }
 route GET /plain { set_cookie("__Hostx", "v"); "ok" }
 route GET /del { delete_cookie("__Host-id"); "ok" }
-route GET /c/:n ? { o: str } = { set_cookie(n, "v", json.parse(o)); "ok" }
+route GET /c/n:str ? { o: str } = { set_cookie(n, "v", json.parse(o)); "ok" }
 "#;
     let d = dir("prefixes", src);
     let (_g, port, log) = serve_logged(&d, &[]);
@@ -4296,7 +4296,7 @@ route GET /session { set_session({ a: 1 }); set_session({ a: 2 }); "ok" }
 fn files_site(name: &str) -> PathBuf {
     let d = dir(
         name,
-        "route GET /build/*p = files(\"dist\", p, { cache: \"1y\" })\nroute GET /plain/*p = files(\"dist\", p)\nroute GET /bare/*p = files(\"dist\", p, { not_found: null })\nroute GET /given = files(\"dist\", \"a.txt/\")\n",
+        "route GET /build/p:path = files(\"dist\", p, { cache: \"1y\" })\nroute GET /plain/p:path = files(\"dist\", p)\nroute GET /bare/p:path = files(\"dist\", p, { not_found: null })\nroute GET /given = files(\"dist\", \"a.txt/\")\n",
     );
     std::fs::create_dir_all(d.join("dist/docs")).unwrap();
     std::fs::write(d.join("dist/404.html"), "<h1>missing</h1>\n").unwrap();
@@ -4351,7 +4351,7 @@ fn a_programs_files_serve_a_path_as_its_routes_ask() {
     let a = support::send(s.port, "GET", "/build/docs", &[], "");
     assert_eq!((a.status, a.header("location")), (301, Some("/build/docs/")));
     // A site whose URLs end in `/`: no loop.
-    let d = dir("slash-site", "route GET /*p = ends_with(request.path, \"/\") ? files(\"public\", p) : redirect(request.path + \"/\", 301)\n");
+    let d = dir("slash-site", "route GET /p:path = ends_with(request.path, \"/\") ? files(\"public\", p) : redirect(request.path + \"/\", 301)\n");
     std::fs::create_dir_all(d.join("public")).unwrap();
     std::fs::write(d.join("public/about.html"), "<p>about</p>\n").unwrap();
     let s = support::serve(&d.join("main.qwe"), &[]);
@@ -4360,7 +4360,7 @@ fn a_programs_files_serve_a_path_as_its_routes_ask() {
     let a = support::send(s.port, "GET", "/about/", &[], "");
     assert_eq!((a.status, a.body.as_str()), (200, "<p>about</p>\n"));
     // A route declared with a `/`, and a database kept back: the same miss as a file not there.
-    let d = dir("slash-route", "route GET /about/ = files(\"s\", \"about\")\nroute GET /s/*p = files(\"s\", p)\n");
+    let d = dir("slash-route", "route GET /about/ = files(\"s\", \"about\")\nroute GET /s/p:path = files(\"s\", p)\n");
     std::fs::create_dir_all(d.join("s")).unwrap();
     std::fs::write(d.join("s/about.html"), "<p>s</p>\n").unwrap();
     rusqlite::Connection::open(d.join("s/app.db")).unwrap().execute_batch("create table t (x)").unwrap();
@@ -4579,7 +4579,7 @@ fn the_cookie_header_is_read_as_browsers_send_it() {
 // holds as they are.
 #[test]
 fn redirect_takes_redirect_statuses_and_a_url_location_holds() {
-    let d = dir("redirects", "route GET /r/:n = redirect(\"/x\", int(n))\nroute GET /d = redirect(\"/x\")\nroute GET /to ? { u: str } = redirect(u)\n");
+    let d = dir("redirects", "route GET /r/n:str = redirect(\"/x\", int(n))\nroute GET /d = redirect(\"/x\")\nroute GET /to ? { u: str } = redirect(u)\n");
     let (_g, port, log) = serve_logged(&d, &[]);
     for n in [301, 302, 303, 307, 308] {
         let a = support::send(port, "GET", &format!("/r/{}", n), &[], "");
@@ -4680,7 +4680,7 @@ fn a_checked_redirect_goes_where_the_check_meant() {
 fn a_path_of_the_sites_own_stays_on_it_with_or_without_base() {
     let d = dir(
         "redirect-base",
-        "route GET /to ? { u: str } = redirect(u)\nroute GET /lang/:l = redirect(\"/\" + l + \"/home\")\nroute GET /safe ? { u: str } = starts_with(u, \"/\") && !starts_with(u, \"//\") ? redirect(u) : \"no\"\n",
+        "route GET /to ? { u: str } = redirect(u)\nroute GET /lang/l:str = redirect(\"/\" + l + \"/home\")\nroute GET /safe ? { u: str } = starts_with(u, \"/\") && !starts_with(u, \"//\") ? redirect(u) : \"no\"\n",
     );
     for (base, opts) in [("", &[][..]), ("/app", &["--base", "/app"][..])] {
         let s = support::serve_with(&d.join("main.qwe"), opts);
@@ -4863,7 +4863,7 @@ fn ranges_and_conditionals_are_as_rfc_9110_has_them() {
 fn a_compressible_answer_varies_by_accept_encoding() {
     let d = dir(
         "vary",
-        "route GET /t/:n = repeat(\"x\", int(n))\nroute GET /j = for i in 0..300 => i\nroute GET /png = respond(200, repeat(\"x\", 2000), { \"content-type\": \"image/png\" })\nroute GET /own = respond(200, repeat(\"x\", 2000), { \"vary\": \"Accept-Encoding\" })\nroute GET /star = respond(200, repeat(\"x\", 2000), { \"vary\": \"*\" })\nroute GET /cookie = `${cookie(\"a\") ?? \"\"}${repeat(\"x\", 2000)}`\nroute GET /s/*p = files(\"pub\", p)\n",
+        "route GET /t/n:str = repeat(\"x\", int(n))\nroute GET /j = for i in 0..300 => i\nroute GET /png = respond(200, repeat(\"x\", 2000), { \"content-type\": \"image/png\" })\nroute GET /own = respond(200, repeat(\"x\", 2000), { \"vary\": \"Accept-Encoding\" })\nroute GET /star = respond(200, repeat(\"x\", 2000), { \"vary\": \"*\" })\nroute GET /cookie = `${cookie(\"a\") ?? \"\"}${repeat(\"x\", 2000)}`\nroute GET /s/p:path = files(\"pub\", p)\n",
     );
     std::fs::create_dir_all(d.join("pub")).unwrap();
     std::fs::write(d.join("pub/app.css"), ".a { color: red; margin: 0 auto; }\n".repeat(60)).unwrap();
@@ -5025,7 +5025,7 @@ fn cookies_and_types_say_what_is_wrong_with_them() {
 #[cfg(unix)]
 #[test]
 fn a_file_saved_anew_is_served_as_it_is_now() {
-    let d = dir("releases", "route GET /s/*p = files(\"public\", p)\n");
+    let d = dir("releases", "route GET /s/p:path = files(\"public\", p)\n");
     for (f, text) in [("releases/a/app.js", "release A".to_string()), ("releases/b/app.js", "release B, which is longer".to_string()), ("grow.txt", "small".to_string())] {
         std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
         std::fs::write(d.join(f), text).unwrap();
@@ -5062,7 +5062,7 @@ fn a_file_saved_anew_is_served_as_it_is_now() {
 #[cfg(unix)]
 #[test]
 fn files_answers_conditionals_ranges_and_heads_as_it_serves() {
-    let d = dir("conditionals", "db.open(\"app.db\")\ndb.exec(\"create table if not exists t (x text)\")\ndb.exec(\"insert into t values ('SECRET row')\")\nroute GET /s/*p = files(\"public\", p)\n");
+    let d = dir("conditionals", "db.open(\"app.db\")\ndb.exec(\"create table if not exists t (x text)\")\ndb.exec(\"insert into t values ('SECRET row')\")\nroute GET /s/p:path = files(\"public\", p)\n");
     std::fs::create_dir_all(d.join("public")).unwrap();
     std::fs::write(d.join(".env"), "SECRET=1\n").unwrap();
     std::fs::write(d.join("public/small.txt"), "0123456789").unwrap();
@@ -5121,7 +5121,7 @@ fn files_answers_conditionals_ranges_and_heads_as_it_serves() {
 #[cfg(unix)]
 #[test]
 fn files_follows_a_link_into_a_package_managers_store() {
-    let d = dir("stores", "route GET /nm/*p = files(\"node_modules\", p)\nroute GET /r/*p = files(\".\", p)\n");
+    let d = dir("stores", "route GET /nm/p:path = files(\"node_modules\", p)\nroute GET /r/p:path = files(\".\", p)\n");
     for store in [".pnpm", ".deno", ".bun", ".store"] {
         let f = format!("node_modules/{}/lib@1.0.0/node_modules/lib/index.js", store);
         std::fs::create_dir_all(d.join(&f).parent().unwrap()).unwrap();
@@ -5211,7 +5211,7 @@ fn quillo_serve_takes_a_folder_named_through_the_firmlink() {
 #[cfg(unix)]
 #[test]
 fn a_file_being_written_is_served_never_missed() {
-    let d = dir("busy", "route GET /f = file(\"public/w.txt\")\nroute GET /s/*p = files(\"public\", p)\n");
+    let d = dir("busy", "route GET /f = file(\"public/w.txt\")\nroute GET /s/p:path = files(\"public\", p)\n");
     std::fs::create_dir_all(d.join("public")).unwrap();
     std::fs::write(d.join("public/w.txt"), vec![b'w'; 20 << 10]).unwrap();
     std::fs::write(d.join("public/grow.bin"), vec![b'g'; 2 << 20]).unwrap();
@@ -5371,12 +5371,12 @@ fn best_of_three(f: &dyn Fn()) -> f64 {
         .fold(f64::MAX, f64::min)
 }
 
-/// Texts of `n` pieces that were quadratic, or could be: the report's (`route GET /*/*...`, read
+/// Texts of `n` pieces that were quadratic, or could be: the report's (`route GET /rest:path/rest:path...`, read
 /// again from the line's start for each `/*`), and each rule Q-834 added that looks along a line.
 fn slow_shapes(n: usize) -> Vec<(&'static str, String)> {
     vec![
         ("quillo", format!("route GET {}", "/*".repeat(n))),
-        ("quillo", "route GET /*a /*b\n".repeat(n / 8)),
+        ("quillo", "route GET /a:path /*b\n".repeat(n / 8)),
         ("quillo", format!("route GET /a {}", "/*".repeat(n))),
         ("js", format!("x = [{}", "/[".repeat(n))),
         ("js", "(/".repeat(n)),
@@ -5427,7 +5427,7 @@ fn the_browser_highlights_in_proportion_to_the_text() {
     let shape = |n: usize| -> Vec<String> {
         vec![
             format!("took(\"route GET \" + repeat(\"/*\", {}), \"quillo\")", n),
-            format!("took(repeat(\"route GET /*a /*b\\n\", {}), \"quillo\")", n / 8),
+            format!("took(repeat(\"route GET /a:path /*b\\n\", {}), \"quillo\")", n / 8),
             format!("took(\"x = [\" + repeat(\"/[\", {}), \"js\")", n),
             format!("took(repeat(\"(/\", {}), \"js\")", n),
             format!("took(\"x\" + repeat(\" \", {}) + repeat(\"/ /\", {}), \"js\")", n, n / 4),
@@ -5787,7 +5787,7 @@ fn a_word_of_marks_or_letter_numbers_is_the_same_word_on_both_sides() {
 #[cfg(unix)]
 #[test]
 fn a_database_header_written_in_place_is_never_sent() {
-    let d = dir("flip", "route GET /s/*p = files(\"public\", p)\n");
+    let d = dir("flip", "route GET /s/p:path = files(\"public\", p)\n");
     std::fs::create_dir_all(d.join("public")).unwrap();
     std::fs::write(d.join("public/small.bin"), vec![b's'; 4096]).unwrap();
     std::fs::write(d.join("public/large.bin"), vec![b'l'; 2 << 20]).unwrap();
@@ -5830,7 +5830,7 @@ fn a_database_header_written_in_place_is_never_sent() {
 #[cfg(unix)]
 #[test]
 fn a_large_file_renamed_into_place_is_never_missed() {
-    let d = dir("rename-large", "route GET /s/*p = files(\"public\", p)\n");
+    let d = dir("rename-large", "route GET /s/p:path = files(\"public\", p)\n");
     std::fs::create_dir_all(d.join("public")).unwrap();
     std::fs::write(d.join("public/big.bin"), vec![b'a'; 3 << 20]).unwrap();
     let s = support::serve(&d.join("main.qwe"), &[]);
@@ -5865,7 +5865,7 @@ fn a_large_file_renamed_into_place_is_never_missed() {
 #[cfg(unix)]
 #[test]
 fn a_large_files_judgement_holds_until_it_changes() {
-    let d = dir("judged-large", "route GET /s/*p = files(\"public\", p)\n");
+    let d = dir("judged-large", "route GET /s/p:path = files(\"public\", p)\n");
     std::fs::create_dir_all(d.join("public")).unwrap();
     std::fs::write(d.join("public/big.bin"), vec![b'b'; 2 << 20]).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(30));
@@ -5937,7 +5937,7 @@ fn a_file_changed_this_moment_is_not_kept() {
 // thread.
 #[test]
 fn files_read_side_by_side_and_in_a_transaction() {
-    let d = dir("side-by-side", "db.open(\"app.db\")\nroute GET /s/*p = files(\"public\", p)\nroute GET /t/*p = db.transaction(() => files(\"public\", p))\n");
+    let d = dir("side-by-side", "db.open(\"app.db\")\nroute GET /s/p:path = files(\"public\", p)\nroute GET /t/p:path = db.transaction(() => files(\"public\", p))\n");
     std::fs::create_dir_all(d.join("public")).unwrap();
     for i in 0..48 {
         std::fs::write(d.join(format!("public/f{}.bin", i)), vec![b'a' + (i % 26) as u8; (100 << 10) + i * 1000]).unwrap();
@@ -5966,7 +5966,7 @@ fn files_read_side_by_side_and_in_a_transaction() {
 #[cfg(unix)]
 #[test]
 fn the_named_paths_are_not_written_while_nothing_is_there() {
-    let d = dir("named-paths", "route GET /w/*p = is_err(write_file(p, \"x\")) ? \"refused\" : \"written\"\nroute GET /d/*p = is_err(delete_file(p)) ? \"refused\" : \"deleted\"\n");
+    let d = dir("named-paths", "route GET /w/p:path = is_err(write_file(p, \"x\")) ? \"refused\" : \"written\"\nroute GET /d/p:path = is_err(delete_file(p)) ? \"refused\" : \"deleted\"\n");
     std::fs::create_dir_all(d.join("conf")).unwrap();
     std::fs::write(d.join("conf/app.env"), "A=1\n").unwrap();
     std::fs::write(d.join("conf/key.pem"), "-----BEGIN PRIVATE KEY-----\n").unwrap();
@@ -6995,7 +6995,7 @@ fn a_select_that_writes_goes_to_the_primary_and_leaves_the_replica_in_use() {
     let name = replica.rsplit('/').next().unwrap().to_string();
     psql(&pg, &primary, &[&format!("alter database {} set default_transaction_read_only = on", name)]);
     let src = format!(
-        "db.open(\"{}\", {{ replicas: [\"{}\"] }})\nlet sqls = [\"select nextval('rs') as n, (select v from which) as w\", \"select setval('rs', 10) as n, (select v from which) as w\", \"select v as w, 1 as n from which for update\", \"select pg_catalog.nextval('rs') as n, (select v from which) as w\", \"select f55_mark() as w, 0 as n\", \"select n, (select v from which) as w from nv\", \"select (select v from which) as w, 1 as n from nv\"]\nfn w(i: int) = db.one(sqls[i]).w\nroute GET /read = db.one(\"select v from which\").v\nroute GET /w/:i = w(int(i))\nroute GET /only = str(len(db.query(\"select * from only_here\")))\n",
+        "db.open(\"{}\", {{ replicas: [\"{}\"] }})\nlet sqls = [\"select nextval('rs') as n, (select v from which) as w\", \"select setval('rs', 10) as n, (select v from which) as w\", \"select v as w, 1 as n from which for update\", \"select pg_catalog.nextval('rs') as n, (select v from which) as w\", \"select f55_mark() as w, 0 as n\", \"select n, (select v from which) as w from nv\", \"select (select v from which) as w, 1 as n from nv\"]\nfn w(i: int) = db.one(sqls[i]).w\nroute GET /read = db.one(\"select v from which\").v\nroute GET /w/i:str = w(int(i))\nroute GET /only = str(len(db.query(\"select * from only_here\")))\n",
         primary, replica
     );
     let d = dir("replicas-write", &src);
@@ -10255,15 +10255,15 @@ server fn load_hits(topic: str) -> int {
     watch(topic)
     unwatched(() => hits)
 }
-route GET /bump/:t = {
+route GET /bump/t:str = {
     hits += 1
     publish(t)
     hits
 }
 route GET /w = { let t = ""; watch(t); "no" }
 route GET /p = { let t = ""; publish("x", t); "no" }
-route GET /long/:n(int) = { publish("é".repeat(n)); "ok" }
-route GET /emoji/:n(int) = { watch("😀".repeat(n)); "ok" }
+route GET /long/n:int = { publish("é".repeat(n)); "ok" }
+route GET /emoji/n:int = { watch("😀".repeat(n)); "ok" }
 "#;
 
 /// `topics` as runtime.js's `liveKey` writes them: each signed, as the server gives it to a page
@@ -10515,7 +10515,7 @@ fn check_reads_every_and_schedule_as_the_start_does() {
 // The edges: several pages at once, each in order, text in unicode.
 #[test]
 fn a_page_reading_at_full_speed_gets_a_whole_burst() {
-    let src = "route GET /burst/:b(int)/:n(int) {\n    let sent = 0\n    for i in 0..n {\n        sent = sent + channel.broadcast(\"room\", { b, i, s: \"ünï\" })\n    }\n    sent\n}\nroute GET /peers = len(channel.peers(\"room\"))\n";
+    let src = "route GET /burst/b:int/n:int {\n    let sent = 0\n    for i in 0..n {\n        sent = sent + channel.broadcast(\"room\", { b, i, s: \"ünï\" })\n    }\n    sent\n}\nroute GET /peers = len(channel.peers(\"room\"))\n";
     let d = s7_dir("q806", src);
     let s = support::serve_with(&d.join("main.qwe"), &["--no-wt"]);
     let mut pages: Vec<S7Ws> = (0..3).map(|_| S7Ws::channels(s.port)).collect();
@@ -10575,7 +10575,7 @@ fn topics_after_the_address_are_held_to_what_a_page_follows() {
     // Each topic after its signature and a `.` (changed for 0.8.12: FEEDBACK51.md, Q-666; branch
     // feedback86-89).
     const MOST_TEXT: usize = 256 * (448 * 3 + 1) + 256 * (16 + 2);
-    let d = s7_dir("q801-later", "route GET /bump/:t = {\n    publish(t)\n    \"ok\"\n}\nroute GET / = \"ok\"\n");
+    let d = s7_dir("q801-later", "route GET /bump/t:str = {\n    publish(t)\n    \"ok\"\n}\nroute GET / = \"ok\"\n");
     let s = support::serve(&d.join("main.qwe"), &[]);
     // 255 topics of 448 commas each, the longest, and one to publish: padded to the limit.
     let longest = ",".repeat(448);
@@ -10817,7 +10817,7 @@ fn frames_of_every_length_go_out_whole_in_a_batch() {
 // thread wakes late too.
 #[test]
 fn a_short_sleep_is_as_long_as_asked() {
-    let d = s7_dir("q802-short", "route GET /acc/:ms(int)/:n(int) = {\n    let t = now()\n    for i in 0..n {\n        sleep(ms)\n    }\n    (now() - t) / float(n)\n}\n");
+    let d = s7_dir("q802-short", "route GET /acc/ms:int/n:int = {\n    let t = now()\n    for i in 0..n {\n        sleep(ms)\n    }\n    (now() - t) / float(n)\n}\n");
     let s = support::serve(&d.join("main.qwe"), &[]);
     let avg = |ms: u32, n: u32| -> f64 { support::send(s.port, "GET", &format!("/acc/{}/{}", ms, n), &[], "").body.parse().unwrap() };
     for ms in [0, 1, 4, 5, 6, 20] {
@@ -11177,8 +11177,8 @@ fn a_name_two_tested_fields_bind_is_refused_where_it_is_used() {
         ("route POST /a { json: { user.id: int, order.id: str } } = id\n", "`json.user.id` and `json.order.id`"),
         ("for { a.n: int, b.n: int } in [] {\n  print(n)\n}\n", "`a.n` and `b.n`"),
         ("fn f(v) {\n  let { a.é: int | null, b.é: str } = v\n  é\n}\n", "`a.é` and `b.é`, and the last one's value is taken: name the one you mean with `as`, `a.é: int | null as a_é`"),
-        ("route POST /a/:id ? { id: str } { json: { id: str } } = id\n", "`id` is bound twice by this route, by two of its path, its query pattern and its request pattern"),
-        ("route GET /a/:id ? { id: str } = \"x\"\n", "`id` is bound twice by this route"),
+        ("route POST /a/id:str ? { id: str } { json: { id: str } } = id\n", "`id` is bound twice by this route, by two of its path, its query pattern and its request pattern"),
+        ("route GET /a/id:str ? { id: str } = \"x\"\n", "`id` is bound twice by this route"),
         ("print(-9223372036854775808.abs())\n", "write `(-9223372036854775808).f()`"),
     ] {
         let (ok, out) = check(src);
@@ -11190,7 +11190,7 @@ fn a_name_two_tested_fields_bind_is_refused_where_it_is_used() {
     let ok_src = "fn f(v) = match v {\n  { user.id: int as u, order.id: int as o } => [u, o]\n  { user.id: int, order.id: int } => \"both\"\n  _ => 0\n}\nprint(f({ user: { id: 1 }, order: { id: 2 } }), f({ user: { id: \"x\" }, order: { id: 2 } }), (-9223372036854775807 - 1 + 1).abs())\n";
     let (ok, out) = check(ok_src);
     assert!(ok, "{}", out);
-    let (ok, out) = check("route POST /a/:id { json: { name: str } } = `${id} ${name}`\nroute POST /b ? { id: str as q } { json: { id: str } } = `${q} ${id}`\n");
+    let (ok, out) = check("route POST /a/id:str { json: { name: str } } = `${id} ${name}`\nroute POST /b ? { id: str as q } { json: { id: str } } = `${q} ${id}`\n");
     assert!(ok, "{}", out);
     assert_eq!(s10_run(ok_src), "[1, 2] 0 9223372036854775807\n");
 }
@@ -11533,8 +11533,8 @@ fn json_nests_128_levels_on_both_sides() {
 fn a_request_and_an_answer_nest_128_levels_of_json() {
     let src = r#"fn nest(n) = repeat("[", n) + "1" + repeat("]", n)
 route POST /j = type_of(request.json)
-route GET /deep/:n = respond(200, nest(int(n) ?? 0), { "content-type": "application/json" })
-route GET /far/:n {
+route GET /deep/n:str = respond(200, nest(int(n) ?? 0), { "content-type": "application/json" })
+route GET /far/n:str {
     let r = http.get(`http://127.0.0.1:${request.query.port}/deep/${n}`, {}, { public_only: false })
     type_of(r.json)
 }
@@ -11570,7 +11570,7 @@ server fn tag(k) = set({}, k, "boom")
 server fn tags(k) = [set({}, k, "123"), { inner: set({}, k, [1, 2]) }]
 server fn back(x) = `${type_of(x)} ${str(x)}`
 route POST /raw = `${request.body} => ${type_of(request.json)}`
-route GET /deep/:n = respond(200, repeat("[", int(n) ?? 0) + "1" + repeat("]", int(n) ?? 0), { "content-type": "application/json" })
+route GET /deep/n:str = respond(200, repeat("[", int(n) ?? 0) + "1" + repeat("]", int(n) ?? 0), { "content-type": "application/json" })
 let h = <b>hi</b>
 component Wire(p) {
     state got = ""

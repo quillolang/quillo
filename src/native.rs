@@ -10,7 +10,7 @@
 //!
 //! // main.qwe
 //! use "imaging.qwer"
-//! route GET /b/:name = brightness(`photos/${name}.jpg`)?
+//! route GET /b/name:str = brightness(`photos/${name}.jpg`)?
 //! ```
 //!
 //! A `.qwer` file is Rust. Its top-level `pub fn`s become the program's

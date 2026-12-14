@@ -65,7 +65,7 @@ route GET /c = <div><!-- note --><p class='a b' id=top>a</p><i data-x=1/></div>
 route GET /md = markdown_page("# Hello\n\ntext", { lang: "en" })
 route GET /md2 = markdown_page("no heading", { title: "T", html: true })
 route GET /page = <html><body><a href="/x">x</a></body></html>
-route GET /*path = files("site", path)
+route GET /path:path = files("site", path)
 "##;
 
 fn site() -> Vec<(&'static str, Vec<u8>)> {
@@ -122,7 +122,7 @@ fn files_takes_its_options_and_refuses_others() {
     let d = dir(
         "files-opts",
         &[
-            ("main.qwe", b"route GET /a/*p = files(\"pub\", p, { index: \"home.htm\", extensions: [\"htm\"], not_found: null, cache: \"1h\" })\nroute GET /b/*p = files(\"pub\", p, { nope: 1 })\nroute GET /c/*p = files(\"pub\", p, { index: 1 })\nroute GET /d/*p = files(\"pub\", 3)\nroute GET /e/*p = files(\"pub\", p, 3)\n"),
+            ("main.qwe", b"route GET /a/p:path = files(\"pub\", p, { index: \"home.htm\", extensions: [\"htm\"], not_found: null, cache: \"1h\" })\nroute GET /b/p:path = files(\"pub\", p, { nope: 1 })\nroute GET /c/p:path = files(\"pub\", p, { index: 1 })\nroute GET /d/p:path = files(\"pub\", 3)\nroute GET /e/p:path = files(\"pub\", p, 3)\n"),
             ("pub/home.htm", b"home"),
             ("pub/page.htm", b"page"),
             ("pub/404.html", b"not this"),

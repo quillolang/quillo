@@ -94,7 +94,7 @@ fn linked_app(name: &str) -> std::path::PathBuf {
     std::os::unix::fs::symlink("../../other", d.join("shared/web/elsewhere")).unwrap();
     std::fs::write(
         d.join("app/main.qwe"),
-        "use \"engine/lib.qwe\"\nroute GET / = hello()\nroute GET /e/*path = files(\"engine/web\", path)\nroute GET /own/*path = files(\"own\", path)\nroute GET /one = file(\"engine/web/x.js\")\n",
+        "use \"engine/lib.qwe\"\nroute GET / = hello()\nroute GET /e/path:path = files(\"engine/web\", path)\nroute GET /own/path:path = files(\"own\", path)\nroute GET /one = file(\"engine/web/x.js\")\n",
     )
     .unwrap();
     d

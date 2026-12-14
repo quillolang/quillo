@@ -198,7 +198,7 @@ an event loop, and each request is a coroutine that is set aside while it waits.
 ```quillo
 fn avatar(url: str) with http = http.get(url).body
 
-route GET /profile/:id(int) with db, http = {
+route GET /profile/id:int with db, http = {
     user: db.one("select * from users where id = ?", id),
     avatar: avatar(`https://avatars.example.com/${id}`),
 }

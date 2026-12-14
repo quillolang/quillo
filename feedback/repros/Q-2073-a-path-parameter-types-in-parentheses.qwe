@@ -1,0 +1,8 @@
+// Q-2073 A path parameter's type is written in parentheses, `:id(int)`; the decided form `/users/id:int` is refused
+// mode: check
+// open-when: a path cannot hold `:` here
+// fixed-when: ok (1 route
+// From FEEDBACK127.md §Q-2073 (found on 0.9.1, 1110d0c). Decided 2026-12-14: only `name:type`,
+// `/users/id:int`, every parameter typed. Fixed when that form is the one the language takes.
+
+route GET /users/id:int = `user ${id + 1}`

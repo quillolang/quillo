@@ -138,9 +138,12 @@ fn routes_and_their_paths() {
     refused(&[
         ("route FOO /x = 1", 1, "unknown HTTP method `FOO` (use one of GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, ANY)"),
         ("route GET x = 1", 1, "expected a path starting with `/` after the method"),
-        ("route GET /: = 1", 1, "expected a parameter name after `:` in the path"),
-        ("route GET /:id(foo) = 1", 1, "path parameter types are written :name(int), :name(float), :name(dec), :name(num), :name(str) or :name(date)"),
-        ("route GET /:id(int = 1", 1, "path parameter types are written :name(int), :name(float), :name(dec), :name(num), :name(str) or :name(date)"),
+        // A parameter is `name:type` (FEEDBACK127.md, Q-2073; branch feedback123-130): the forms
+        // of 0.9.3 written wrongly are told as the rewrite, as those written rightly are.
+        ("route GET /: = 1", 1, "a path parameter is its name, `:` and its type, as in `/users/id:int`: no name comes after this `:`"),
+        ("route GET /:id(foo) = 1", 1, "a path parameter is written `id:str`, as in `/users/id:str`, not `:id(foo)`; its type is `int`, `float`, `dec`, `num`, `str` or `date`, and a path takes no pattern"),
+        ("route GET /:id(int = 1", 1, "a path parameter is written `id:int`, as in `/users/id:int`, not `:id(int`; its type is `int`, `float`, `dec`, `num`, `str` or `date`, and a path takes no pattern"),
+        ("route GET /id:foo = 1", 1, "`foo` is no type of a path parameter, which is `int`, `float`, `dec`, `num`, `str`, `date`, or `path` for the rest of the path"),
         ("route GET /x? 1", 1, "expected `{` with query parameters after `?`"),
         ("route GET /x 1", 1, "expected `=` or `{` to start the route body"),
         ("routes /x 1", 1, "expected `{` and the group's routes"),

@@ -45,14 +45,14 @@ fn a_lone_carriage_return_ends_a_line() {
 // Q-506: `/a/{id}` was the path `/a/` and a request pattern, and matched nothing.
 #[test]
 fn a_braced_path_parameter_says_how_one_is_written() {
-    assert_eq!(diags("route GET /a/{id} = id\n"), ["1 path parameters are written `:id`, as in `/users/:id`, not `{id}`"]);
-    assert_eq!(diags("route GET /a/{id:int} = id\n"), ["1 path parameters are written `:id(int)`, as in `/users/:id(int)`, not `{id:int}`"]);
-    assert_eq!(diags("route GET /{x}/b = x\n"), ["1 path parameters are written `:x`, as in `/users/:x`, not `{x}`"]);
+    assert_eq!(diags("route GET /a/{id} = id\n"), ["1 a path parameter is written `id:str`, as in `/users/id:str`, not `{id}`"]);
+    assert_eq!(diags("route GET /a/{id:int} = id\n"), ["1 a path parameter is written `id:int`, as in `/users/id:int`, not `{id:int}`"]);
+    assert_eq!(diags("route GET /{x}/b = x\n"), ["1 a path parameter is written `x:str`, as in `/users/x:str`, not `{x}`"]);
     // A request pattern stays one, after a space or written out, or a request's field right
     // after the root `/` (found in review).
-    assert!(diags("route POST / { json: { a: str } } = a\nroute POST /{ json: { b: str } } = b\nroute GET /c/:id(int) = id\n").is_empty());
+    assert!(diags("route POST / { json: { a: str } } = a\nroute POST /{ json: { b: str } } = b\nroute GET /c/id:int = id\n").is_empty());
     assert!(diags("route POST /{json} = json\nroute GET /{query} = query\n").is_empty());
-    assert_eq!(diags("route GET /a/{json} = json\n"), ["1 path parameters are written `:json`, as in `/users/:json`, not `{json}`"]);
+    assert_eq!(diags("route GET /a/{json} = json\n"), ["1 a path parameter is written `json:str`, as in `/users/json:str`, not `{json}`"]);
 }
 
 // Q-510: `"Hello ${name}"` is text; said when `name` is one of the program's here.
@@ -253,12 +253,12 @@ fn a_list_with_one_item_of_another_type_is_refused() {
 // Q-513: JavaScript habits that run and mean something else.
 #[test]
 fn javascript_habits_that_mean_something_else_are_said() {
-    let d = diags("print(index_of(\"abc\", \"x\") == -1)\nfn is_ready() = false\nif is_ready { print(\"yes\") }\nprint(is_ready == false)\nroute GET /b/:id = id + 1\n");
+    let d = diags("print(index_of(\"abc\", \"x\") == -1)\nfn is_ready() = false\nif is_ready { print(\"yes\") }\nprint(is_ready == false)\nroute GET /b/id:str = id + 1\n");
     assert!(has(&d, 1, "`index_of` gives null when it is not there, never -1"), "{:?}", d);
     assert!(has(&d, 3, "`is_ready` is a function, which counts as true: to test its answer, `is_ready()`"), "{:?}", d);
     assert!(has(&d, 4, "compares the function, not its answer"), "{:?}", d);
     assert!(has(&d, 5, "`id` is text from the path"), "{:?}", d);
-    assert!(diags("fn is_ready() = false\nlet r = is_ready() ? 1 : 2\nprint(index_of(\"a\", \"a\") == null)\nroute GET /c/:id(int) = id + 1\nroute GET /d/:id = `${id}1`\n").is_empty());
+    assert!(diags("fn is_ready() = false\nlet r = is_ready() ? 1 : 2\nprint(index_of(\"a\", \"a\") == null)\nroute GET /c/id:int = id + 1\nroute GET /d/id:str = `${id}1`\n").is_empty());
 }
 
 // Q-514: top-level code calling what reads a global not yet defined.
@@ -538,7 +538,7 @@ fn the_reviews_cases_for_imports_and_scopes() {
     // program wrote the call, not `price` (changed for the coordinator's decision on A2 rounds 2 and
     // 4: a call is named as written, taken from its node; FEEDBACK45.md, Q-523; branch
     // feedback86-89).
-    assert_eq!(d("import lib/m.qwe use price as p\nroute GET /item/:price {\n    let n = int(price) ?? 0\n    p(n)\n}\n"), ["4 cannot call `p`: it is str, not a function"]);
+    assert_eq!(d("import lib/m.qwe use price as p\nroute GET /item/price:str {\n    let n = int(price) ?? 0\n    p(n)\n}\n"), ["4 cannot call `p`: it is str, not a function"]);
     // A name another file's import could not take is still said in this one.
     let sub = d("import lib/m.qwe use pricee\nimport lib/sub.qwe use helper\nprint(helper())\n");
     assert!(sub.iter().any(|w| w.contains("unknown name `pricee`")), "{:?}", sub);

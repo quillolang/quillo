@@ -28,11 +28,11 @@ fn g() {
     h(1, 2)
 }
 let one_ok = match 1.0 { 1 => "one", _ => "other" }
-route GET /a/:id {
+route GET /a/id:str {
     let id2 = int(id) ?? 0
     id2 + 1
 }
-route GET /b/:n = [1, 2] | map((n) => n * 2)
+route GET /b/n:str = [1, 2] | map((n) => n * 2)
 route POST /c { json: body } = body
 route GET /d ? { q: name } = name
 view V() = <div><link rel="preload" href="https://cdn.example/x.css" onload="this.rel='stylesheet'"/><img src="/a.png" alt="" ismap/><div x-data="{}"></div><svg><filter><feTurbulence seed="2"/><feDisplacementMap scale="3"/></filter></svg><p @changed={() => 1} @shown={() => 2}>p</p></div>

@@ -12,7 +12,7 @@ const DB: &str = "db.open(\":memory:\")\n\
 db.exec(\"create table notes (id integer primary key, owner int not null, text text not null, done boolean not null default false, secret text default 'argon2-SECRET')\")\n\
 db.exec(\"insert into notes (owner, text) values (1, 'mine'), (2, 'theirs'), (1, 'also mine')\")\n";
 const NOTE: &str = "type Note = { id: int, owner: int, text: str, done: bool = false }\n";
-const LOGIN: &str = "route GET /login/:id {\n    set_session({ user: int(request.params.id) })\n    return \"ok\"\n}\n";
+const LOGIN: &str = "route GET /login/id:str {\n    set_session({ user: int(request.params.id) })\n    return \"ok\"\n}\n";
 const RULED: &str = "table notes: Note { read: { owner: session().user }, write: { owner: session().user } }\n";
 const NOTES: &str = "component Notes() {\n    state shown = false\n    state mine = notes.where({ done: shown }, { order: \"id\" })\n    <div>\n        <ul>{for x in mine ?? [] => <li>{x.text}</li>}</ul>\n        <button onclick={() => notes.insert({ text: \"new\", owner: 99 })}>+</button>\n    </div>\n}\n";
 

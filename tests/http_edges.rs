@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 
 const APP: &str = r#"
 route GET / = "hi"
-route GET /s/:n = respond(int(n), "x")
+route GET /s/n:str = respond(int(n), "x")
 route POST /echo = request.body
 route GET /big = repeat("b", 8000000)
 route GET /big-later { sleep(250); repeat("b", 8000000) }
 route GET /nap { sleep(120); "ok" }
 route GET /p = str(parallel([]))
-route GET /each/:n = str(parallel(map(range(int(n)), (i) => () => { sleep(30); i })))
+route GET /each/n:str = str(parallel(map(range(int(n)), (i) => () => { sleep(30); i })))
 route GET /bad-header = stream((send) => send("x"), { headers: { "x-bad": "a\nb", "x-fine": "yes" } })
 route GET /forever = stream((send) => { while true { send(repeat("y", 65536)) } })
 route GET /short = stream((send) => { send("one"); send({ two: 2 }); send(null) })

@@ -289,7 +289,7 @@ component App() {
     <div id="page">{path == "/" ? <a #go href="/trails/5">Open the trail</a> : path == "/lab" ? <Lab/> : <TrailPage id={5}/>}</div>
 }
 
-route GET /*rest = <html><body><App/></body></html>
+route GET /rest:path = <html><body><App/></body></html>
 "##;
 
 const NULL_LEVEL: &str = "argument `level` of `Level` must be str, got null null";
@@ -606,7 +606,7 @@ component App() {
     <div id="page">{path == "/" ? <a #go href="/l">go</a> : <Lab/>}</div>
 }
 
-route GET /*rest = <html><body><App/></body></html>
+route GET /rest:path = <html><body><App/></body></html>
 "##;
 
 /// A `live` state of a component whose first draw failed still follows the server: a change of
@@ -736,7 +736,7 @@ component Box() {
         {on ? <Search/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -769,7 +769,7 @@ fn a_lasting_failure_is_said_once() {
 /// again, the row among its table's rows and the `<g>` drawn in its `<svg>`. Before the fix each
 /// stayed in the `<quillo-island>` its swap made it in.
 const SWAP1: &str = r##"let stage = 0
-route GET /stage/:n(int) {
+route GET /stage/n:int {
     stage = n
     return "ok"
 }
@@ -790,7 +790,7 @@ component Shape() {
 route GET / = <html><body><table><tbody id="rows"><Row/></tbody></table><svg id="pic"><Shape/></svg></body></html>
 "##;
 const SWAP2: &str = r##"let stage = 0
-route GET /stage/:n(int) {
+route GET /stage/n:int {
     stage = n
     return "ok"
 }
@@ -914,7 +914,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -965,7 +965,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <L/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1016,7 +1016,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <Two/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1076,7 +1076,7 @@ component Lab() {
     </div>
 }
 
-route GET /*rest = <html><body><Lab/></body></html>
+route GET /rest:path = <html><body><Lab/></body></html>
 "##;
 
 #[test]
@@ -1137,7 +1137,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <T2/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const LATE_TIMER_CTL: &str = r##"
 view Level(level: str) = <span class="lvl">{level}</span>
@@ -1174,7 +1174,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? [<T2/>, <T3/>] : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1240,7 +1240,7 @@ component Holder() {
     </div>
 }
 route GET /odd = <html><body><Odd/></body></html>
-route GET /*rest = <html><body><Holder/></body></html>
+route GET /rest:path = <html><body><Holder/></body></html>
 "##;
 
 #[test]
@@ -1306,7 +1306,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? [<TrailPage id={5}/>, <ViewPage id={5}/>] : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1353,7 +1353,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <Page id={5}/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1396,7 +1396,7 @@ component Box() {
         {on ? [<P/>, <Q2/>] : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1442,7 +1442,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <Feed/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1491,7 +1491,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <L/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1531,7 +1531,7 @@ component Odd() {
     state items = [1, 2]
     <div #odd><ul>{for r in items => <li>{r}<Level level={n}/></li>}</ul><p #pl>{items[0] == 1 ? <Level level={n}/> : null}</p></div>
 }
-route GET /*rest = <html><body><Odd/></body></html>
+route GET /rest:path = <html><body><Odd/></body></html>
 "##;
 
 #[test]
@@ -1571,7 +1571,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? [<C/>, <D/>] : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1639,7 +1639,7 @@ component App() {
     <div id="page">{path == "/" ? <a #go href="/l">go</a> : <Lab/>}</div>
 }
 
-route GET /*rest = <html><body><App/></body></html>
+route GET /rest:path = <html><body><App/></body></html>
 "##;
 
 #[test]
@@ -1704,7 +1704,7 @@ component Box() {
         {on ? <Page id={id}/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1770,7 +1770,7 @@ component Box() {
         {which == 1 ? <Place id={9}/> : which == 2 ? <Rows id={9}/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1810,7 +1810,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <C/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1855,7 +1855,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? [<C/>, <E/>] : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -1909,7 +1909,7 @@ component App() {
     let path = url().path
     <div id="page">{path == "/" ? <a #go href="/l">go</a> : <Lab/>}</div>
 }
-route GET /*rest = <html><body><App/></body></html>
+route GET /rest:path = <html><body><App/></body></html>
 "##;
 
 #[test]
@@ -1954,7 +1954,7 @@ component Box() {
         <P/>
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2003,7 +2003,7 @@ component Box() {
         <Q/>
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2089,7 +2089,7 @@ component Box() {
         {on ? <p #p><Level level={seen(t)}/></p> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2173,7 +2173,7 @@ fn swap_page(name: &str, v1: &str, v2: &str, script: &str) -> Option<(serde_json
 /// the counter still at 3. Before the fix the failed draw used the kept state up, and the counter
 /// drawn again started at 0.
 const KEPT1: &str = r##"let stage = 0
-route GET /stage/:n(int) {
+route GET /stage/n:int {
     stage = n
     return "ok"
 }
@@ -2193,7 +2193,7 @@ component Outer() {
 route GET / = <html><body><Outer/></body></html>
 "##;
 const KEPT2: &str = r##"let stage = 0
-route GET /stage/:n(int) {
+route GET /stage/n:int {
     stage = n
     return "ok"
 }
@@ -2261,7 +2261,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <Pic id={5}/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2329,7 +2329,7 @@ component Box() {
         <Q/>
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2369,7 +2369,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const PROBE2: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -2384,7 +2384,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2431,7 +2431,7 @@ component Box() {
         {on ? <p #p><Level level={seen(t)}/></p> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2474,7 +2474,7 @@ component Box() {
         <Q/>
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2517,7 +2517,7 @@ component Box() {
         <Q/>
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2556,7 +2556,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2595,7 +2595,7 @@ component Box() {
     state foot = false
     <div><button #on onclick={() => { on = true }}>on</button><button #foot onclick={() => { foot = true }}>foot</button>{on ? <P/> : null}{foot ? <footer #f><Home/></footer> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2643,7 +2643,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button><i #hits>{hits}</i><u #last>{seen_last}</u>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2701,7 +2701,7 @@ component Box() {
         {late ? <Late/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -2754,7 +2754,7 @@ component Form() {
     </div>
 }
 route GET /hikes/7 = "hike 7"
-route GET /*rest = <html><body><Form/></body></html>
+route GET /rest:path = <html><body><Form/></body></html>
 "##;
 
 /// The report's case: the call's value is an error value that says why, the page stays where it
@@ -2850,7 +2850,7 @@ component DB() {
 route GET /g = <html><body><G/></body></html>
 route GET /d = <html><body><DA/><DB/></body></html>
 route GET /login = "login"
-route GET /p/:n(int) = "p"
+route GET /p/n:int = "p"
 component Late(n: int) {
     state x = perm(n)
     <p>{str(is_err(x))} {str(x)}</p>
@@ -2860,7 +2860,7 @@ component Early() {
     <p>{str(x)}</p>
 }
 route GET /go = redirect("/hikes/7")
-route GET /late/:n(int) = <html><body><Late n={n}/></body></html>
+route GET /late/n:int = <html><body><Late n={n}/></body></html>
 route GET /early = <html><body><Early/></body></html>
 "##;
     let s = served("statuses", src);
@@ -2974,7 +2974,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3033,7 +3033,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3081,7 +3081,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3116,7 +3116,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3156,7 +3156,7 @@ component Box() {
         <section #s2>{on2 ? <Q/> : null}</section>
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3202,7 +3202,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3252,7 +3252,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3306,7 +3306,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3354,7 +3354,7 @@ component Box() {
         {on ? [<P/>, <Q/>] : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3399,7 +3399,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3442,7 +3442,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3481,7 +3481,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><head><title>start</title></head><body><Box/></body></html>
+route GET /rest:path = <html><head><title>start</title></head><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3532,7 +3532,7 @@ component Box() {
         {on ? <P/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3589,7 +3589,7 @@ component Box() {
         {on ? <P/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3639,7 +3639,7 @@ component Box() {
     state on = false
     <div><i #f>{fired}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3692,7 +3692,7 @@ component Box() {
         {on ? <P/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3748,7 +3748,7 @@ component Box() {
         {ready ? <i #src data-l="hard" @mount={(el) => { box = el }}></i> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3796,7 +3796,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button><R/>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3838,7 +3838,7 @@ component Box() {
     <div><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { lv = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
 route GET /said = sent
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -3899,7 +3899,7 @@ component Box() {
         {on ? <P/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 /// rl whose write reads its own state (`seen += 1`): loaded twice, not at each tick. Before the fix
@@ -3933,7 +3933,7 @@ component Box() {
         {on ? <P/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 /// rl+(a) whose markup writes a new value at each tick (`seen = clock`) and reads, after the write, a
@@ -3969,7 +3969,7 @@ component Box() {
         {on ? <P/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -4026,7 +4026,7 @@ component Box() {
         {on ? <P/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -4064,7 +4064,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -4116,7 +4116,7 @@ component Box() {
         {on ? <P/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -4163,7 +4163,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const FACTS_V: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -4182,7 +4182,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const FACTS_RW: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -4201,7 +4201,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -4245,7 +4245,7 @@ component Box() {
         {on ? <p #p><Level level={seen(t)}/></p> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -4300,7 +4300,7 @@ component Box() {
         {on ? <p #p><Level level={check(k)}/></p> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const TRIES_MANY: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 state tries = 0
@@ -4331,7 +4331,7 @@ component Box() {
         {on ? <p #p><Level level={check(k)}/></p> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -4378,7 +4378,7 @@ component Box() {
         {on2 ? <Q/> : null}
     </div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 fn is_rec_request(line: &str) -> bool {
@@ -4477,7 +4477,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const F_LETLAM: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -4493,7 +4493,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const F_INNERFN: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -4511,7 +4511,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -4547,7 +4547,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const V_FORL: &str = r##"fn nothing() -> any = null
 state pg = nothing()
@@ -4559,7 +4559,7 @@ component Box() {
     state on = false
     <div><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -4762,7 +4762,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const F_ONLY2: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -4778,7 +4778,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const F_CYCLE3: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -4805,7 +4805,7 @@ component Box() {
     state on = false
     <div><X/><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -4935,7 +4935,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const F_STORE: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -4954,7 +4954,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const F_MAPR: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -4970,7 +4970,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const F_NAMED: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -4992,7 +4992,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const F_THENOBJ: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -5008,7 +5008,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const F_CHAN: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -5024,7 +5024,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -5205,7 +5205,7 @@ component Box() {
     state on = false
     <div><A/><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]
@@ -5298,7 +5298,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 const S_PAR: &str = r##"view Level(level: str) = <span class="lvl">{level}</span>
 fn nothing() -> any = null
@@ -5316,7 +5316,7 @@ component Box() {
     state on = false
     <div><i #h>{hits}</i><button #on onclick={() => { on = true }}>on</button><button #set onclick={() => { pg = "hard" }}>set</button>{on ? <P/> : null}</div>
 }
-route GET /*rest = <html><body><Box/></body></html>
+route GET /rest:path = <html><body><Box/></body></html>
 "##;
 
 #[test]

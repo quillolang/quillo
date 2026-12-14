@@ -50,15 +50,15 @@ route GET /broken = stream((send) => {
     send(int("x") + 1)
 })
 
-route GET /relay/:port = events((send) => http.stream(`http://127.0.0.1:${port}/progress`, send))
+route GET /relay/port:str = events((send) => http.stream(`http://127.0.0.1:${port}/progress`, send))
 
-route GET /collect/:port {
+route GET /collect/port:str {
     let got = []
     let r = http.stream(`http://127.0.0.1:${port}/lines`, (x) => { got = got + [x] })
     { status: r.status, got }
 }
 
-route GET /first/:port {
+route GET /first/port:str {
     let got = []
     http.stream(`http://127.0.0.1:${port}/forever`, (x) => {
         got = got + [x]
@@ -67,7 +67,7 @@ route GET /first/:port {
     got
 }
 
-route GET /text/:port {
+route GET /text/port:str {
     let pieces = []
     http.stream(`http://127.0.0.1:${port}/count`, (t) => { pieces = pieces + [t] })
     join(pieces, "")

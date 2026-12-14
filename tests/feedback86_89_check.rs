@@ -830,7 +830,7 @@ component TrailPage(id: int) {{
 component App() {{
     <div>{{url().path == \"/\" ? <a href=\"/t\">Open</a> : <TrailPage id={{5}}/>}}</div>
 }}
-route GET /*rest = <html><body><App/></body></html>
+route GET /rest:path = <html><body><App/></body></html>
 "
     )
 }

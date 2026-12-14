@@ -564,7 +564,7 @@ fn a_page_joining_as_the_server_stops_does_not_hold_it_up() {
 /// more, and only one of them can have the next. It is done, and the request answered.
 #[test]
 fn waits_one_after_another_are_all_done() {
-    let src = "route GET /w/:n {\n    parallel(() => sleep(0), () => sleep(0))\n    sleep(0)\n    n\n}\n";
+    let src = "route GET /w/n:str {\n    parallel(() => sleep(0), () => sleep(0))\n    sleep(0)\n    n\n}\n";
     let d = folder("waiting", &[("app.qwe", src)]);
     let srv = run(&d, &[], None);
     let mut s = connect(srv.port);
@@ -661,7 +661,7 @@ fn a_link_with_no_browser_to_open_it_is_reported() {
     if std::env::var("QUILLO_TEST_WINDOW").is_err() {
         return;
     }
-    let src = "route GET / = <html><body><script src=\"/assets/go.js\"></script></body></html>\nroute GET /assets/*path = file(\"public/\" + path)\n";
+    let src = "route GET / = <html><body><script src=\"/assets/go.js\"></script></body></html>\nroute GET /assets/path:path = file(\"public/\" + path)\n";
     let d = folder("no-open", &[("app.qwe", src)]);
     std::fs::create_dir_all(d.join("public")).unwrap();
     std::fs::write(d.join("public/go.js"), "location.href = \"https://example.test/away\";\n").unwrap();

@@ -535,7 +535,7 @@ gives the options:
 - **Runtime errors** (the mistakes that make a route answer 500) stop where they happen, with
   the error and the variables as they were. *Runtime errors*, in the breakpoints list, turns this off.
 - **Stepping**: over, into and out of calls. A frame is a function, a view, a component, a
-  route (`GET /notes/:id`) or a file's top level (`<main>`).
+  route (`GET /notes/id:str`) or a file's top level (`<main>`).
 - **Variables**: the frame's locals, the program's globals (without its functions and the
   builtins), and the request being answered. Lists and maps open; long lists come in pages.
 - **The debug console** runs code in the stopped frame: expressions, and assignments
@@ -1277,7 +1277,10 @@ build`, and a `--split` service, by its app's `quillo.confirmed`):
   and a service is not served at its path, while its functions are called as before
   (`service /jobs is not served at /jobs (its calls are made as before)`). The main file's
   routes and a mounted program's are the program's own, and so is a `server fn` or tool the
-  `use` names (`import lib/notes.qwe use load_notes`).
+  `use` names (`import lib/notes.qwe use load_notes`). A route is confirmed by its method
+  and its path as written, `GET /export/id:int`; one confirmed before 0.9.4, as
+  `GET /export/:id(int)`, is the same route and stays served, and the next `quillo confirm`
+  writes it the new way *(since 0.9.4, FEEDBACK127)*.
 - A site-wide call of such a file that was not confirmed is not applied, said once: `quillo:
   kit/k.qwe: allow_cross_site / is not applied: it is not confirmed for this file`. A kit
   taken for `Badge` could otherwise let other sites post to every route, or drop the

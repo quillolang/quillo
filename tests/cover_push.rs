@@ -184,7 +184,7 @@ fn send_to(port: u16, who: &str, msg: serde_json::Value) -> serde_json::Value {
 }
 
 /// A program that signs people in and out, and sends to them.
-const PUSHER: &str = r#"route GET /in/:who {
+const PUSHER: &str = r#"route GET /in/who:str {
     set_session({ user: who })
     redirect("/")
 }
@@ -192,7 +192,7 @@ route GET /out {
     end_session()
     redirect("/")
 }
-route POST /send/:who {
+route POST /send/who:str {
     let r = notification.send(who, request.json)
     return is_err(r) ? { error: r.error } : r
 }
@@ -913,11 +913,11 @@ fn vapid_headers_kept_past_a_thousand_are_signed_anew() {
 
 // ---- sessions and the worker's marks ------------------------------------------------------------
 
-const OFFLINE: &str = r#"route GET /in/:who {
+const OFFLINE: &str = r#"route GET /in/who:str {
     set_session({ user: who })
     redirect("/")
 }
-route GET /fill/:n(int) {
+route GET /fill/n:int {
     set_session({ pad: repeat("x", n) })
     "filled"
 }
@@ -1081,7 +1081,7 @@ fn png(w: u32, h: u32, len: usize) -> Vec<u8> {
 /// B.1; coverage of 0.8.7; branch coverage-087).
 #[test]
 fn an_icons_size_is_kept_for_sixteen_files() {
-    let d = dir("icons", "route GET /c/:n(int) = check_program(`p${n}/main.qwe`)\n");
+    let d = dir("icons", "route GET /c/n:int = check_program(`p${n}/main.qwe`)\n");
     for i in 0..17 {
         let p = d.join(format!("p{}", i));
         std::fs::create_dir_all(&p).unwrap();
@@ -1202,7 +1202,7 @@ fn rows_past_max_memory_end_a_push_request() {
 #[test]
 fn sw_handles_pushsubscriptionchange_and_replaces_endpoint() {
     let guest_prog = format!(
-        "{}\nroute GET /guest/:id {{\n    set_session({{ g: id }})\n    notification.user(id)\n}}\n",
+        "{}\nroute GET /guest/id:str {{\n    set_session({{ g: id }})\n    notification.user(id)\n}}\n",
         PUSHER
     );
     let d = dir("sw-renew", &guest_prog);

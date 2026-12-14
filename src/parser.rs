@@ -878,7 +878,50 @@ fn fn_head(name: &str, params: &[Param]) -> String {
     format!("fn {}({})", name, ps.join(", "))
 }
 
-/// A path parameter's type as written elsewhere (`integer`, `string`), as `:id(int)` takes it.
+/// What a path parameter's type may be; `path` takes the rest of the path, and comes last.
+const PATH_TYPES: &[&str] = &["int", "float", "dec", "num", "str", "date", "path"];
+
+/// The type meant by `t`, another language's name for it too; `str` where it is none, or not
+/// written.
+fn path_type_or_str(t: Option<&str>) -> &str {
+    t.map(path_type_meant).filter(|t| PATH_TYPES.contains(t)).unwrap_or("str")
+}
+
+/// What is said of a path's piece written `wrote`, which Quillo writes `now`.
+fn not_written(now: &str, wrote: &str) -> String {
+    let (what, under) = if now.ends_with(":path") { ("the rest of the path", "files") } else { ("a path parameter", "users") };
+    format!("{} is written `{1}`, as in `/{2}/{1}`, not `{3}`", what, now, under, wrote)
+}
+
+/// A path's piece written as 0.9.3 and before wrote it (`:id(int)`, `*rest`), where it is in
+/// its file, and as it is written now (`id:int`, `rest:path`): what `quillo fix` writes
+/// (FEEDBACK127.md, Q-2073; branch feedback123-130).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PathFix {
+    pub line: u32,
+    /// Where the piece starts in its line, in characters.
+    pub col: usize,
+    pub old: String,
+    pub new: String,
+}
+
+thread_local! {
+    /// While `quillo fix` reads a program on this thread: the old pieces met, which are then no
+    /// errors. `None` at any other time, and on every other thread. Asked only where a path has
+    /// an old piece, never on a path written as it is now.
+    static PATH_FIXES: std::cell::RefCell<Option<Vec<PathFix>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Starts (`true`) or ends (`false`) the noting of old path pieces on this thread, for
+/// `quillo fix`; what was noted since it started, each piece once, in the order of the text.
+pub fn noting_path_fixes(on: bool) -> Vec<PathFix> {
+    let mut noted = PATH_FIXES.with(|f| f.replace(on.then(Vec::new))).unwrap_or_default();
+    noted.sort();
+    noted.dedup();
+    noted
+}
+
+/// A path parameter's type as written elsewhere (`integer`, `string`), as `id:int` takes it.
 fn path_type_meant(t: &str) -> &str {
     match t {
         "integer" | "long" | "i64" | "i32" | "Int" | "Integer" => "int",
@@ -3226,7 +3269,7 @@ impl Parser {
     fn parse_route(&mut self, line: u32) -> PResult<RouteDef> {
         // `route offline GET /menu = ...`: the tag, after the keyword as `fn mcp`'s is; `route` is
         // a keyword, so the word after it is the tag or the method, and `offline` stays a name
-        // everywhere else (FEEDBACK67.md, B.2; branch pwa). `route writes GET /confirm/:code`
+        // everywhere else (FEEDBACK67.md, B.2; branch pwa). `route writes GET /confirm/code:str`
         // says that a GET's write is meant, read the same way; the two tags in either order, each
         // once (FEEDBACK70.md, Q-965; branch security).
         let (mut offline, mut writes) = (false, false);
@@ -3255,7 +3298,7 @@ impl Parser {
             return Err(QuilloError::new("`offline` comes before the method, and a page kept for offline is a GET: `route offline GET /menu = ...`", line));
         }
         if method == "writes" {
-            return Err(QuilloError::new("`writes` comes before the method, and says that a GET's write is meant: `route writes GET /confirm/:code = ...`", line));
+            return Err(QuilloError::new("`writes` comes before the method, and says that a GET's write is meant: `route writes GET /confirm/code:str = ...`", line));
         }
         if !METHODS.contains(&method.as_str()) {
             return Err(QuilloError::new(
@@ -3339,8 +3382,11 @@ impl Parser {
         Ok((offline, writes))
     }
 
-    /// A route's or a group's path, read character by character:
-    /// `/users/:id(int)/*rest`.
+    /// A route's or a group's path, read character by character: `/users/id:int/rest:path`.
+    /// A parameter is its name, `:` and its type, and is written in no other way; the rest of
+    /// the path is the type `path` (FEEDBACK127.md, Q-2073, the user's decisions of 2026-12-14;
+    /// branch feedback123-130). `:id`, `:id(int)` and `*rest`, as 0.9.3 and before wrote them, are
+    /// errors that name the rewrite, which `quillo fix` writes (`old_piece`).
     fn parse_path(&mut self, after: &str) -> PResult<Vec<Seg>> {
         self.lx.skip_spaces();
         if self.lx.peek_char() != Some('/') {
@@ -3357,65 +3403,92 @@ impl Parser {
             // Not `id` or `path`: there, `/{id}` is a parameter meant (found in review).
             const REQUEST: &[&str] = &["method", "query", "query_string", "params", "headers", "cookies", "body", "json", "form", "files", "ip"];
             if let Some((name, ty)) = self.braced_param().filter(|(n, _)| !(path.is_empty() && REQUEST.contains(&n.as_str()))) {
-                // `{id:integer}`: the type as a path parameter takes it, `(int)`, which `(integer)` is
+                // `{id:integer}`: the type as a path parameter takes it, `int`, which `integer` is
                 // not (FEEDBACK108.md, Q-1611; branch feedback107-109).
-                let typed = ty.as_ref().map_or(String::new(), |t| format!("({})", path_type_meant(t)));
                 let written = ty.as_ref().map_or(name.clone(), |t| format!("{}:{}", name, t));
-                return Err(QuilloError::new(format!("path parameters are written `:{0}{1}`, as in `/users/:{0}{1}`, not `{{{2}}}`", name, typed, written), self.lx.line));
+                return Err(QuilloError::new(not_written(&format!("{}:{}", name, path_type_or_str(ty.as_deref())), &format!("{{{}}}", written)), self.lx.line));
             }
-            // `/@:name`, `/~:name`: a parameter after a prefix of `@` or `~`, as profiles'
+            let start = self.lx.pos;
+            // `/@name:str`, `/~name:str`: a parameter after a prefix of `@` or `~`, as profiles'
             // addresses are written (FEEDBACK53.md, Q-683; branch main).
             let mut prefix = String::new();
-            let mut k = 0;
-            while let Some(c @ ('@' | '~')) = self.lx.peek_char_at(k) {
+            while let Some(c @ ('@' | '~')) = self.lx.peek_char_at(prefix.len()) {
                 prefix.push(c);
-                k += 1;
             }
-            if !prefix.is_empty() && self.lx.peek_char_at(k) == Some(':') {
-                for _ in 0..k {
-                    self.lx.bump();
-                }
-            } else {
-                prefix.clear();
-            }
-            match self.lx.peek_char() {
+            // What the piece starts with, past a prefix where a `:` follows it (`/@:name`, as it
+            // was written): `/@` and `/@ann` are text.
+            let first = match self.lx.peek_char_at(prefix.len()) {
+                Some(':') => Some(':'),
+                _ => self.lx.peek_char(),
+            };
+            match first {
+                // As it was written up to 0.9.3: `:id`, `:id(int)`; and `:id:int`, `:id(\d+)`,
+                // which were never taken (Q-2072).
                 Some(':') => {
-                    self.lx.bump();
+                    for _ in 0..=prefix.len() {
+                        self.lx.bump();
+                    }
                     let name = self.read_word();
                     if name.is_empty() {
-                        return Err(QuilloError::new("expected a parameter name after `:` in the path", self.lx.line));
+                        return Err(QuilloError::new("a path parameter is its name, `:` and its type, as in `/users/id:int`: no name comes after this `:`", self.lx.line));
                     }
-                    // `/:if`, `/:1`: a name the route's body can never read (Q-546).
-                    if KEYWORDS.contains(&name.as_str()) || name.starts_with(|c: char| c.is_ascii_digit()) {
-                        return Err(QuilloError::new(format!("`:{}` is no name the route can read: a parameter is named as a variable is, `/users/:id`", name), self.lx.line));
-                    }
-                    let ty = if self.lx.peek_char() == Some('(') {
-                        self.lx.bump();
-                        let t = self.read_word();
-                        if self.lx.bump() != Some(')') || !matches!(t.as_str(), "int" | "float" | "dec" | "num" | "str" | "date") {
-                            return Err(QuilloError::new(
-                                "path parameter types are written :name(int), :name(float), :name(dec), :name(num), :name(str) or :name(date)",
-                                self.lx.line,
-                            ));
+                    self.path_name(&name)?;
+                    let mut ty = "str".to_string();
+                    match self.lx.peek_char() {
+                        Some('(') => {
+                            // To the `)` that closes it, or the piece's end: a type, or another
+                            // framework's pattern (`:id(\d+)`).
+                            let mut inner = String::new();
+                            let mut depth = 0;
+                            while let Some(c) = self.lx.peek_char().filter(|c| !c.is_whitespace()) {
+                                self.lx.bump();
+                                match c {
+                                    '(' => depth += 1,
+                                    ')' => depth -= 1,
+                                    _ => {}
+                                }
+                                if depth == 0 {
+                                    break;
+                                }
+                                inner.push(c);
+                            }
+                            let inner = inner.get(1..).unwrap_or("").to_string();
+                            if depth != 0 || !PATH_TYPES.contains(&inner.as_str()) {
+                                let meant = path_type_meant(&inner);
+                                let now = if PATH_TYPES.contains(&meant) {
+                                    meant
+                                } else if inner.contains("\\d") || inner.contains("0-9") {
+                                    "int"
+                                } else {
+                                    "str"
+                                };
+                                let old: String = self.lx.text()[start..self.lx.pos].iter().collect();
+                                return Err(QuilloError::new(
+                                    format!("{}; its type is `int`, `float`, `dec`, `num`, `str` or `date`, and a path takes no pattern", not_written(&format!("{}{}:{}", prefix, name, now), &old)),
+                                    self.lx.line,
+                                ));
+                            }
+                            ty = inner;
                         }
-                        Some(t)
-                    } else {
-                        None
-                    };
-                    path.push(Seg::Param(name, ty, prefix));
+                        Some(':') => {
+                            self.lx.bump();
+                            let t = self.read_word();
+                            let old: String = self.lx.text()[start..self.lx.pos].iter().collect();
+                            return Err(QuilloError::new(not_written(&format!("{}{}:{}", prefix, name, path_type_or_str(Some(&t))), &old), self.lx.line));
+                        }
+                        _ => {}
+                    }
+                    self.old_piece(start, &format!("{}{}:{}", prefix, name, ty))?;
+                    path.push(Seg::Param(name, (ty != "str").then_some(ty), prefix));
                 }
+                // `*rest`, `*`: the rest of the path, as it was written up to 0.9.3.
                 Some('*') => {
                     self.lx.bump();
                     let name = self.read_word();
-                    if KEYWORDS.contains(&name.as_str()) || name.starts_with(|c: char| c.is_ascii_digit()) {
-                        return Err(QuilloError::new(format!("`*{}` is no name the route can read: the rest is named as a variable is, `/files/*path`", name), self.lx.line));
-                    }
+                    self.path_name(&name)?;
                     let name = if name.is_empty() { "rest".to_string() } else { name };
-                    // `/f/*rest/more`: what came after the rest was never compared (FEEDBACK47.md,
-                    // Q-540; branch feedback40-43).
-                    if self.lx.peek_char() == Some('/') {
-                        return Err(QuilloError::new(format!("`*{}` takes the rest of the path, so it comes last: nothing can follow it", name), self.lx.line));
-                    }
+                    self.rest_is_last(&name)?;
+                    self.old_piece(start, &format!("{}:path", name))?;
                     path.push(Seg::Rest(name));
                 }
                 Some(c) if is_path_char(c) => {
@@ -3434,26 +3507,131 @@ impl Parser {
                         let name: String = (1..).map_while(|i| self.lx.peek_char_at(i).filter(|c| c.is_alphanumeric() || *c == '_')).collect();
                         let name = if name.is_empty() { "name".to_string() } else { name };
                         let before = s.trim_end_matches('$');
-                        let (wrote, want) = (format!("{}{{{}}}", s, name), format!("{}:{}", before, name));
-                        return Err(QuilloError::new(format!("path parameters are written `:{}`, as in `/{}`, not `{}`", name, want, wrote), self.lx.line));
+                        return Err(QuilloError::new(not_written(&format!("{}{}:str", before, name), &format!("{}{{{}}}", s, name)), self.lx.line));
                     }
-                    // Decoded, as a request's pieces are before they are compared: `/a%20b` took
-                    // only `/a%2520b` (found in review).
-                    path.push(Seg::Lit(if s.contains('%') { crate::server::percent_decode(&s, false) } else { s }));
+                    if self.lx.peek_char() == Some(':') {
+                        // `id:int`: the piece is a parameter's name, and its type follows.
+                        let name = s[prefix.len()..].to_string();
+                        self.lx.bump();
+                        let t = self.read_word();
+                        // `/user-id:int`, `/v1.id:int`: more than a name before the `:`.
+                        if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                            return Err(QuilloError::new(
+                                format!("`{}` is no name the route can read: a parameter is a piece of its own, named as a variable is, `/users/id:int` (after `@` or `~` at most)", name),
+                                self.lx.line,
+                            ));
+                        }
+                        self.path_name(&name)?;
+                        match t.as_str() {
+                            // Text needs no reading: as it comes, at a request.
+                            "str" => path.push(Seg::Param(name, None, prefix)),
+                            "int" | "float" | "dec" | "num" | "date" => path.push(Seg::Param(name, Some(t), prefix)),
+                            "path" => {
+                                if !prefix.is_empty() {
+                                    return Err(QuilloError::new(format!("`{0}:path` takes whole pieces of the path, so nothing comes before its name: `/{0}:path`", name), self.lx.line));
+                                }
+                                self.rest_is_last(&name)?;
+                                path.push(Seg::Rest(name));
+                            }
+                            "" => {
+                                return Err(QuilloError::new(
+                                    format!("a path parameter's type comes right after its `:`, with no space: `{0}:int`, `{0}:str` (`int`, `float`, `dec`, `num`, `str`, `date`, or `path` for the rest of the path)", name),
+                                    self.lx.line,
+                                ));
+                            }
+                            other => {
+                                let meant = path_type_meant(other);
+                                let hint = if PATH_TYPES.contains(&meant) { format!(": write `{}:{}`", name, meant) } else { String::new() };
+                                return Err(QuilloError::new(
+                                    format!("`{}` is no type of a path parameter, which is `int`, `float`, `dec`, `num`, `str`, `date`, or `path` for the rest of the path{}", other, hint),
+                                    self.lx.line,
+                                ));
+                            }
+                        }
+                    } else {
+                        // Decoded, as a request's pieces are before they are compared: `/a%20b` took
+                        // only `/a%2520b` (found in review).
+                        path.push(Seg::Lit(if s.contains('%') { crate::server::percent_decode(&s, false) } else { s }));
+                    }
                 }
                 _ => {}
             }
-            // `/a/:id(int)x`, `/a:b`, `/a+b`: a character the path cannot hold, where the route
-            // line went on to say it expected its body (Q-546).
+            // `/a/id:int.csv`, `/a+b`, `/<int:id>`: a character the path cannot hold, where the
+            // route line went on to say it expected its body (Q-546).
             if let Some(c) = self.lx.peek_char() {
                 if !c.is_whitespace() && !matches!(c, '/' | '{' | '=' | '?' | '|' | ')' | ',' | ';') {
-                    let hint = if c == ':' { ": a parameter is a piece of its own, `/a/:b`" } else { "" };
+                    // `<int:id>` (Flask, Django), `[id]` and `[...rest]` (Next.js, SvelteKit).
+                    if let Some((now, wrote)) = self.foreign_param() {
+                        return Err(QuilloError::new(not_written(&now, &wrote), self.lx.line));
+                    }
+                    let hint = if c == ':' { ": a parameter is a piece of its own, `/a/b:int`" } else { "" };
                     return Err(QuilloError::new(format!("a path cannot hold `{}` here{}", c, hint), self.lx.line));
                 }
             }
         }
         self.lx.last = Some(Tok::RParen);
         Ok(path)
+    }
+
+    /// `/users/if:int`, `/users/1st:int`: a name the route's body can never read (Q-546).
+    fn path_name(&self, name: &str) -> PResult<()> {
+        if KEYWORDS.contains(&name) || name.starts_with(|c: char| c.is_ascii_digit()) {
+            return Err(QuilloError::new(format!("`{}` is no name the route can read: a parameter is named as a variable is, `/users/id:int`", name), self.lx.line));
+        }
+        Ok(())
+    }
+
+    /// `/f/rest:path/more`: what came after the rest was never compared (FEEDBACK47.md, Q-540;
+    /// branch feedback40-43).
+    fn rest_is_last(&self, name: &str) -> PResult<()> {
+        if self.lx.peek_char() == Some('/') {
+            return Err(QuilloError::new(format!("`{}:path` takes the rest of the path, so it comes last: nothing can follow it", name), self.lx.line));
+        }
+        Ok(())
+    }
+
+    /// A piece written as 0.9.3 and before wrote it, from `start` to here, and as it is written
+    /// now, `new`: an error that names the rewrite; and under `quillo fix`, which notes the
+    /// rewrite and writes it, no error (FEEDBACK127.md, Q-2073; branch feedback123-130).
+    fn old_piece(&self, start: usize, new: &str) -> PResult<()> {
+        let text = self.lx.text();
+        let old: String = text[start..self.lx.pos].iter().collect();
+        let noted = PATH_FIXES.with(|f| match f.borrow_mut().as_mut() {
+            Some(list) => {
+                let from = text[..start].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+                list.push(PathFix { line: self.lx.line, col: start - from, old: old.clone(), new: new.to_string() });
+                true
+            }
+            None => false,
+        });
+        if noted {
+            return Ok(());
+        }
+        Err(QuilloError::new(format!("{}: `quillo fix` rewrites the program's paths", not_written(new, &old)), self.lx.line))
+    }
+
+    /// At a `<` or a `[` in a path: `<int:id>`, `<id>`, `[id]` or `[...rest]`, as other frameworks
+    /// write a parameter, as Quillo writes it, and as it is written here.
+    fn foreign_param(&self) -> Option<(String, String)> {
+        let (open, close) = match self.lx.peek_char()? {
+            '<' => ('<', '>'),
+            '[' => ('[', ']'),
+            _ => return None,
+        };
+        let inner: String = (1..).map_while(|i| self.lx.peek_char_at(i).filter(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '.' | '='))).collect();
+        if inner.is_empty() || self.lx.peek_char_at(1 + inner.chars().count()) != Some(close) {
+            return None;
+        }
+        let wrote = format!("{}{}{}", open, inner, close);
+        let now = match (inner.strip_prefix("..."), inner.split_once(':'), inner.split_once('=')) {
+            (Some(rest), _, _) => format!("{}:path", rest),
+            // Flask's `<path:rest>` is the rest of the path too.
+            (_, Some((t, n)), _) => format!("{}:{}", n, path_type_or_str(Some(t))),
+            (_, _, Some((n, t))) => format!("{}:{}", n, path_type_or_str(Some(t))),
+            _ => format!("{}:str", inner),
+        };
+        let name = now.split(':').next().unwrap_or("");
+        (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some((now, wrote))
     }
 
     /// A parameter's `: type`, if it has one, and what other languages' forms of it mean
@@ -3831,18 +4009,18 @@ impl Parser {
                 Tok::Ident(k) if k == "route" => {
                     self.next()?;
                     let mut r = self.parse_route(at)?;
-                    // `routes /docs/*path { route GET /edit ... }`: the group's rest took every
+                    // `routes /docs/rest:path { route GET /edit ... }`: the group's rest took every
                     // path under it, so its first route answered them all (Q-540).
                     if let (Some(Seg::Rest(name)), false) = (path.last(), r.path.is_empty()) {
                         return Err(QuilloError::new(format!(
-                            "`*{0}` takes the rest of the path, so it comes last: a route in this group can add nothing after it; give the group no rest, and each route its own (`route GET /edit/*{0}`)",
+                            "`{0}:path` takes the rest of the path, so it comes last: a route in this group can add nothing after it; give the group no rest, and each route its own (`route GET /edit/{0}:path`)",
                             name
                         ), at));
                     }
                     let mut full = path.clone();
                     full.append(&mut r.path);
                     r.path = full;
-                    // `routes /t/:team(int) | member_of(team) { route POST /move { json: { team: int } } }`:
+                    // `routes /t/team:int | member_of(team) { route POST /move { json: { team: int } } }`:
                     // the body's `team` took the path's place in the middleware's call, so a
                     // request chose whose team it was checked against (found in review).
                     let mut bound = Vec::new();
@@ -6462,15 +6640,14 @@ fn bare_alternative(p: &Pattern) -> Option<String> {
     }
 }
 
-/// A route path as written: `/admin/:id`.
+/// A route path as written: `/admin/id:int`.
 fn shown_path(path: &[Seg]) -> String {
     let s: String = path
         .iter()
         .map(|seg| match seg {
             Seg::Lit(l) => format!("/{}", l),
-            Seg::Param(n, Some(t), p) => format!("/{}:{}({})", p, n, t),
-            Seg::Param(n, None, p) => format!("/{}:{}", p, n),
-            Seg::Rest(n) => format!("/*{}", n),
+            Seg::Param(n, t, p) => format!("/{}{}:{}", p, n, t.as_deref().unwrap_or("str")),
+            Seg::Rest(n) => format!("/{}:path", n),
         })
         .collect();
     if s.is_empty() { "/".to_string() } else { s }

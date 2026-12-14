@@ -53,7 +53,7 @@ component Room(start: bool = true) {
 route GET / = <html><body><Room/><Early/></body></html>
 // No channel until one is shown.
 route GET /plain = <html><body><Room start={false}/></body></html>
-route GET /bcast/:t = str(channel.broadcast("room", { text: t }, { reliable: true }))
+route GET /bcast/t:str = str(channel.broadcast("room", { text: t }, { reliable: true }))
 route GET /peers = str(len(channel.peers("room")))
 route GET /log = log
 route GET /gen = GEN

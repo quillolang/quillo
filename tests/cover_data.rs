@@ -326,7 +326,7 @@ fn a_call_made_later_whose_arguments_are_spoiled_is_made_without_them() {
     std::fs::write(d.join("mailer.qwe"), "let sent = []\nserver fn send(to: str = \"nobody\") -> int {\n    sent = sent + [to]\n    len(sent)\n}\nroute GET /sent = sent | join(\",\")\n").unwrap();
     std::fs::write(
         d.join("front.qwe"),
-        "db.open(\"front.db\")\nservice mailer = \"mailer.qwe\"\nroute GET /send/:to = mailer.later.send(to)\nroute POST /spoil = db.exec(\"update _quillo_later set args = 'not json'\").changes\n",
+        "db.open(\"front.db\")\nservice mailer = \"mailer.qwe\"\nroute GET /send/to:str = mailer.later.send(to)\nroute POST /spoil = db.exec(\"update _quillo_later set args = 'not json'\").changes\n",
     )
     .unwrap();
     let pm = free_port();

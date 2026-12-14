@@ -500,7 +500,7 @@ pub fn answer(it: &mut Interp, path: &str, req: &HttpRequest) -> Option<HttpResp
 /// What an app adds once a route answered: at the manifest's or Apple icon's path, a route that
 /// takes any path keeps the request only with a real answer, a 2xx that is not HTML (a real
 /// public/manifest.webmanifest that `files()` serves) or a 3xx; anything else is Quillo's. A last
-/// `route ANY /*rest` for a 404 page, a front end's `route GET /*rest = file("dist/index.html")`
+/// `route ANY /rest:path` for a 404 page, a front end's `route GET /rest:path = file("dist/index.html")`
 /// (HTML for every path), a guarded group's 401 to the browser's cookieless fetch and a 500 would
 /// each have stopped the install. A route at the very path keeps it whatever it answers (`answer`
 /// gives none then). And the tags in the head of a page a route made, a HEAD's too, whose length

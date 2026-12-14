@@ -833,14 +833,14 @@ fn deep_values_compare_and_show_without_stopping_the_server() {
     }
     x
 }
-route GET /eq/:n = {
+route GET /eq/n:str = {
     let a = deep(int(n))
     let b = deep(int(n))
     `${a == b} ${a == [b]}`
 }
-route GET /str/:n = `${len(str(deep(int(n))))}`
-route GET /json/:n = `${is_err(json.stringify(deep(int(n))))}`
-route GET /sort/:n = {
+route GET /str/n:str = `${len(str(deep(int(n))))}`
+route GET /json/n:str = `${is_err(json.stringify(deep(int(n))))}`
+route GET /sort/n:str = {
     let a = deep(int(n))
     `${len(sort([a, a]))}`
 }
@@ -949,7 +949,7 @@ fn chunked_framing_takes_no_control_characters() {
 // `plug.rſ`, folded to `plug.rs`. Q-671: its folder redirect for `//docs` went to host `docs`.
 #[test]
 fn files_hides_the_programs_files_however_named() {
-    let d = dir("files", "route GET /*path = files(\"site\", path)\n");
+    let d = dir("files", "route GET /path:path = files(\"site\", path)\n");
     std::fs::create_dir_all(d.join("site/docs")).unwrap();
     std::fs::write(d.join("site/lib.qwe"), "let SECRET = \"s3cr3t\"\n").unwrap();
     std::fs::write(d.join("site/plug.rs"), "// secret\n").unwrap();
@@ -978,13 +978,13 @@ fn files_hides_the_programs_files_however_named() {
 fn check_warns_about_a_file_named_by_the_visitor() {
     let diags = |src: &str| -> Vec<String> { quillo::check::check_source(src, "t.qwe", Path::new(".")).diagnostics.iter().map(|d| d.message.clone()).collect() };
     let warned = |src: &str| diags(src).iter().any(|d| d.contains("`file` serves the one file it is given, whatever its name"));
-    assert!(warned("route GET /static/*path = file(\"public/\" + path)\n"));
-    assert!(warned("route GET /f/:name = file(`public/${name}`)\n"));
-    assert!(warned("route GET /f/:name(str) = file(\"up/\" + name)\n"));
+    assert!(warned("route GET /static/path:path = file(\"public/\" + path)\n"));
+    assert!(warned("route GET /f/name:str = file(`public/${name}`)\n"));
+    assert!(warned("route GET /f/name:str = file(\"up/\" + name)\n"));
     // A number, a name the program wrote, or `files`: nothing said.
-    assert!(!warned("route GET /f/:id(int) = file(`exports/${id}.pdf`)\n"));
+    assert!(!warned("route GET /f/id:int = file(`exports/${id}.pdf`)\n"));
     assert!(!warned("let name = \"a.pdf\"\nroute GET /f = file(\"exports/\" + name)\n"));
-    assert!(!warned("route GET /static/*path = files(\"public\", path)\n"));
+    assert!(!warned("route GET /static/path:path = files(\"public\", path)\n"));
     // The template is clean.
     let t = quillo::check::check_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/app/main.qwe")));
     assert!(t.diagnostics.is_empty(), "{:#?}", t.diagnostics);

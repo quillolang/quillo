@@ -519,7 +519,7 @@ fn a_join_is_refused_by_its_size_before_it_is_read() {
 /// is the join's (FEEDBACK75.md, Q-1052's review; branch feedback75)
 #[test]
 fn only_the_joins_own_path_skips_the_held_body() {
-    let d = dir("join-path", &[("app.qwe", "route GET / = \"ok\"\nroute POST /*rest = `${len(keys(request.form))} ${len(request.body)}`\n")]);
+    let d = dir("join-path", &[("app.qwe", "route GET / = \"ok\"\nroute POST /rest:path = `${len(keys(request.form))} ${len(request.body)}`\n")]);
     let _gone = Gone(d.clone());
     checked(&d, "app.qwe");
     let (g, port) = serve(&d, "app.qwe", &["--max-memory", "64MB"], &[], "join-path.log");

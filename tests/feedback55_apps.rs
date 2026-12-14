@@ -53,7 +53,7 @@ component B() {
     state b = live(load_b)
     <p>{b.who}</p>
 }
-route GET /as/:who(int) { set_session({ who }); "ok" }
+route GET /as/who:int { set_session({ who }); "ok" }
 route GET / = <html><body><A/><B/></body></html>
 "#;
 
@@ -62,7 +62,7 @@ component Me() {
     state me = live(load_me)
     <p>{me.who}</p>
 }
-route GET /as/:who(int) { set_session({ who }); "ok" }
+route GET /as/who:int { set_session({ who }); "ok" }
 route GET / {
     let s = session()
     <html><body><p>{s.who}</p><Me/></body></html>
@@ -147,7 +147,7 @@ component All() {
     state v = live(load_all)
     <p>{v.n}</p>
 }
-route GET /as/:who(int) { set_session({ who }); "ok" }
+route GET /as/who:int { set_session({ who }); "ok" }
 route GET / {
     let s = session()
     <html><body><p>{s.who}</p><All/></body></html>

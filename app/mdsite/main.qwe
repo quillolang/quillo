@@ -107,10 +107,10 @@ route GET /sitemap.xml = <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/
     {for p in NAV => <url key={p.path}><loc>{`http://localhost:8080${p.path}`}</loc></url>}
 </urlset>
 
-route GET /assets/*path = files("public", path, { not_found: null })
+route GET /assets/path:path = files("public", path, { not_found: null })
 
 // A page's Markdown, as it is written.
-route GET /*path {
+route GET /path:path {
     if ends_with(path, ".md") {
         let page = page_at(path == "index.md" ? "/" : "/" + slice(path, 0, -3))
         if page == null { reply 404 "no such page\n" }

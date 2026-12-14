@@ -228,7 +228,7 @@ impl Parts {
         }
         let mut paths = Map::new();
         let mut schemas = Schemas::new(&self.types, "#/components/schemas/");
-        // One template for a shape, whatever the method: `GET /u/:a` and `POST /u/:b` were the
+        // One template for a shape, whatever the method: `GET /u/a:str` and `POST /u/b:str` were the
         // two paths `/u/{a}` and `/u/{b}`, which OpenAPI does not allow; the later takes the
         // first's names, in order (found in review of FEEDBACK53.md, Q-683).
         let mut named: std::collections::HashMap<String, (String, Vec<J>)> = std::collections::HashMap::new();
@@ -807,7 +807,7 @@ pub(crate) fn literal(e: &Expr) -> Option<J> {
     }
 }
 
-/// `/users/:id(int)` as `/users/{id}`, with the parameter.
+/// `/users/id:int` as `/users/{id}`, with the parameter.
 fn openapi_path(prefix: &str, segs: &[Seg]) -> (String, Vec<J>) {
     let mut path = prefix.to_string();
     let mut params = Vec::new();
@@ -863,7 +863,7 @@ mod tests {
 
     #[test]
     fn a_contract_and_a_document() {
-        let src = "route GET /users/:id(int) ? { full: bool = false } = id\nroute POST /signup { form: { name: str, age: int | null } } = 1\nserver fn assess(n: int, size: int = 3) -> map ! str = { n }\n";
+        let src = "route GET /users/id:int ? { full: bool = false } = id\nroute POST /signup { form: { name: str, age: int | null } } = 1\nserver fn assess(n: int, size: int = 3) -> map ! str = { n }\n";
         let dir = std::env::temp_dir().join(format!("quillo-describe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("api.qwe");

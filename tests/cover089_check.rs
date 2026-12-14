@@ -567,7 +567,7 @@ fn the_bundle_guard_reads_a_blocks_own_function() {
 fn files_keeps_a_link_to_the_policy_to_itself() {
     let d = dir("policy-link");
     let _gone = Gone(d.clone());
-    std::fs::write(d.join("main.qwe"), "route GET /*path = files(\".\", path)\n").unwrap();
+    std::fs::write(d.join("main.qwe"), "route GET /path:path = files(\".\", path)\n").unwrap();
     std::fs::write(d.join("quillo.policy"), "[env]\nnames = [\"STRIPE_KEY\"]\n").unwrap();
     std::fs::write(d.join("prod.policy"), "[env]\nnames = [\"OTHER_KEY\"]\n").unwrap();
     std::fs::write(d.join("a.txt"), "ünï").unwrap();

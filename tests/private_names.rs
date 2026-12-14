@@ -150,9 +150,9 @@ private fn rest() = "the function"
 private let q = "the variable"
 private let name = "the variable"
 
-route GET /p/:id = id
-route GET /t/:id(int) = str(id + 1)
-route GET /r/*rest = rest
+route GET /p/id:str = id
+route GET /t/id:int = str(id + 1)
+route GET /r/rest:path = rest
 route GET /q ? { q } = q
 route POST /b { json: { name } } = name
 route GET /h { headers: { x_a: q } } = q

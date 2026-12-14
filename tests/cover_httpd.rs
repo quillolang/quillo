@@ -110,7 +110,7 @@ fn all(s: &mut TcpStream) -> String {
 
 const APP: &str = r#"
 route GET / = "hi"
-route GET /s/:n = respond(int(n), "x")
+route GET /s/n:str = respond(int(n), "x")
 route POST /echo = `${request.headers["content-length"]}:${request.body}`
 route GET /ip = request.ip
 route GET /big = repeat("b", 40000000)

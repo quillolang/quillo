@@ -89,7 +89,7 @@ route POST /logout {
     redirect("/login")
 }
 
-route GET /accounts/:id(int) {
+route GET /accounts/id:int {
     let c = client_or_login(`/accounts/${id}`)
     if load_account(id) == null { reply 404 <ClientNotFound me={c} what="That is not one of your accounts."/> }
     <AccountPage me={c} {id}/>
@@ -138,7 +138,7 @@ route GET /staff/customers ? { q: str = "" } {
     <CustomersPage me={s} q={trim(q)} found={find_customers(q)}/>
 }
 
-route GET /staff/customers/:number {
+route GET /staff/customers/number:str {
     let s = staff_or_login(`/staff/customers/${number}`)
     if load_customer(number) == null { reply 404 <StaffNotFound me={s} what="No customer has that number."/> }
     <CustomerPage me={s} {number}/>
@@ -151,7 +151,7 @@ route POST /staff/desk {
     redirect(`/staff/desk/${code}`)
 }
 
-route GET /staff/desk/:code {
+route GET /staff/desk/code:str {
     let s = staff_or_login(`/staff/desk/${code}`)
     if desk_row(code) == null { reply 404 <StaffNotFound me={s} what="No desk session has that code."/> }
     <DeskClerkPage me={s} {code}/>
@@ -159,7 +159,7 @@ route GET /staff/desk/:code {
 
 // ---- files, and health ------------------------------------------------------
 
-route GET /static/*path = files("public", path)
+route GET /static/path:path = files("public", path)
 
 // For a load balancer: whether the services answer, and the ledger adds up.
 route GET /health {

@@ -67,7 +67,7 @@ impl Drop for App {
 #[test]
 fn q1251_a_link_no_route_answers_is_said_with_the_route_near_it() {
     says(
-        "route GET / = <ul>{for id in [1, 2] => <li><a href={`/trail/${id}`}>trail {id}</a></li>}</ul>\nroute GET /trails/:id(int) = `trail ${id}`\n",
+        "route GET / = <ul>{for id in [1, 2] => <li><a href={`/trail/${id}`}>trail {id}</a></li>}</ul>\nroute GET /trails/id:int = `trail ${id}`\n",
         &["1 warning: no route answers `/trail/…`, so this link is a 404 (did you mean `/trails/…`?)"],
     );
 }
@@ -101,9 +101,9 @@ route GET / = <nav>
 </nav>
 route GET /about = "about"
 route GET /search ? { q: str = "" } = q
-route GET /trails/:id(int) = `trail ${id}`
+route GET /trails/id:int = `trail ${id}`
 route GET /café = "café"
-route GET /@:name = name
+route GET /@name:str = name
 "##;
     says(src, &[]);
 }
@@ -119,13 +119,13 @@ fn q1251_what_no_route_takes() {
     <a href="/about/more">deeper</a>
 </nav>
 route GET /about = "about"
-route GET /trails/:id(int) = `trail ${id}`
-route GET /@:name = name
+route GET /trails/id:int = `trail ${id}`
+route GET /@name:str = name
 "#;
     says(
         src,
         &[
-            "2 warning: no route answers `/trails/abc`, so this link is a 404 (did you mean `/trails/:id(int)`?)",
+            "2 warning: no route answers `/trails/abc`, so this link is a 404 (did you mean `/trails/id:int`?)",
             "3 warning: no route answers `/trail/…`, so this link is a 404 (did you mean `/trails/…`?)",
             "4 warning: no route answers `/ada`, so this link is a 404 (did you mean `/@ada`?)",
             "5 warning: no route answers `/@`, so this link is a 404",
@@ -195,10 +195,10 @@ route GET / = <html><body><Go/><a href="/notes">notes</a></body></html>
 #[test]
 fn q1251_a_templates_next_piece_base_and_dots() {
     let src = r#"route POST /todos = "made"
-route POST /orders/:id(int)/paid = "paid"
-route GET /done/:id(int) = redirect(`/todos/${id}`)
-route GET /pay/:id(int) = redirect(`/orders/${id}`)
-route GET /c/:name = name
+route POST /orders/id:int/paid = "paid"
+route GET /done/id:int = redirect(`/todos/${id}`)
+route GET /pay/id:int = redirect(`/orders/${id}`)
+route GET /c/name:str = name
 route GET / = <html><head><base href="/app/"/></head><body>
     <a href="/c/./x">dot</a>
     <a href="/zz/../c/y">up</a>
@@ -237,7 +237,7 @@ route GET / = <html><body><NavLink href="/inbox" label="Inbox"/><Pagination href
 fn q1251_many_routes_and_links() {
     let mut src = String::new();
     for i in 0..600 {
-        src.push_str(&format!("route GET /r{}/:id(int) = id\n", i));
+        src.push_str(&format!("route GET /r{}/id:int = id\n", i));
     }
     let links: String = (0..1800).map(|i| format!("<a href=\"/r{}/{}\">a</a>", i % 600, i)).collect();
     let dead: String = (0..600).map(|i| format!("<a href=\"/x{}/{}\">a</a>", i, i)).collect();
@@ -250,7 +250,7 @@ fn q1251_many_routes_and_links() {
     // review): each link meets only the routes of its own pieces.
     let mut src = String::new();
     for i in 0..300 {
-        src.push_str(&format!("route GET /app/r{}/:id(int) = id\nroute GET /:lang/p{} = lang\n", i, i));
+        src.push_str(&format!("route GET /app/r{}/id:int = id\nroute GET /lang:str/p{} = lang\n", i, i));
     }
     let links: String = (0..1800).map(|i| format!("<a href=\"/app/r{}/{}\">a</a><a href=\"/en/p{}\">b</a>", i % 300, i, i % 300)).collect();
     src.push_str(&format!("route GET / = <nav>{}<a href=\"/app/rx/1\">c</a></nav>\n", links));
@@ -261,9 +261,9 @@ fn q1251_many_routes_and_links() {
 // program's prefix. (FEEDBACK79.md, Q-1251; branch feedback72-81)
 #[test]
 fn q1251_what_takes_any_address_and_programs_with_none() {
-    says("route GET /x = <a href=\"/anything/at/all\">a</a>\nroute GET /*path = files(\"public\", path)\n", &[]);
-    says("route GET /assets/*path = files(\"public\", path)\nroute GET / = <a href=\"/assets/app.css\">a</a>\n", &[]);
-    says("route GET /x = <a href=\"/about\">a</a>\nroute GET /:page = page\n", &[]);
+    says("route GET /x = <a href=\"/anything/at/all\">a</a>\nroute GET /path:path = files(\"public\", path)\n", &[]);
+    says("route GET /assets/path:path = files(\"public\", path)\nroute GET / = <a href=\"/assets/app.css\">a</a>\n", &[]);
+    says("route GET /x = <a href=\"/about\">a</a>\nroute GET /page:str = page\n", &[]);
     says("route GET / {\n    let redirect = (to) => to\n    redirect(\"/nowhere\")\n}\n", &[]);
     says("view Nav() = <a href=\"/nowhere\">nowhere</a>\n", &[]);
     // A program with no `/` is part of a site whose home is elsewhere, or a fragment.
@@ -287,7 +287,7 @@ fn q1012_a_script_beside_an_app_is_not_told_of_the_apps_classes() {
     let app = App::new(
         "q1012",
         &[
-            ("main.qwe", "route GET / = <html><head><link rel=\"stylesheet\" href=\"/style.css\"/></head><body><p.card>hi</p></body></html>\nroute GET /*path = files(\"public\", path)\n"),
+            ("main.qwe", "route GET / = <html><head><link rel=\"stylesheet\" href=\"/style.css\"/></head><body><p.card>hi</p></body></html>\nroute GET /path:path = files(\"public\", path)\n"),
             ("tool.qwe", "print(len(read_file(\"public/style.css\") ?? \"\"))\n"),
             ("api.qwe", "route GET /n = { n: 1 }\n"),
             ("public/style.css", ".card { color: red; }\n.gone { color: blue; }\n"),
@@ -315,7 +315,7 @@ fn q1022_the_classes_public_pages_and_served_folders_write_are_written() {
     let app = App::new(
         "q1022",
         &[
-            ("main.qwe", "route GET /site/*path = files(\"./site/\", path)\nroute GET /*path = files(\"public\", path)\n"),
+            ("main.qwe", "route GET /site/path:path = files(\"./site/\", path)\nroute GET /path:path = files(\"public\", path)\n"),
             (
                 "public/index.html",
                 "<link rel=\"stylesheet\" href=\"style.css\"><h1 class=\"hero  big\">Hi</h1><p class='single'>a</p><p class=bare>b</p><p data-class=\"nope\">c</p><p class=\"café\">d</p>\n<script>document.body.classList.add(\"from-script\")</script>\n",
@@ -347,7 +347,7 @@ fn q1022_links_to_folders_are_followed_once() {
     let app = App::new(
         "q1022-links",
         &[
-            ("main.qwe", "route GET /site/*path = files(\"site\", path)\nroute GET /loops/*path = files(\"loops\", path)\nroute GET /*path = files(\"public\", path)\n"),
+            ("main.qwe", "route GET /site/path:path = files(\"site\", path)\nroute GET /loops/path:path = files(\"loops\", path)\nroute GET /path:path = files(\"public\", path)\n"),
             ("loops/page.html", "<p class=\"inside\">x</p>\n"),
             ("public/pub.html", "<p class=\"pub\">x</p>\n"),
             ("public/style.css", ".outside { }\n.inside { }\n.pub { }\n.lonely { }\n"),
@@ -382,7 +382,7 @@ fn q1022_a_served_folders_scripts_are_not_read() {
     let app = App::new(
         "q1022-dist",
         &[
-            ("main.qwe", "let page_css = css`\n.shell { margin: 0; }\n.in-page { }\n.in-bundle { }\n`\nroute GET /x = <html><head><style>{page_css}</style></head><body><div class=\"shell\">x</div></body></html>\nroute GET /*path = files(\"dist\", path)\n"),
+            ("main.qwe", "let page_css = css`\n.shell { margin: 0; }\n.in-page { }\n.in-bundle { }\n`\nroute GET /x = <html><head><style>{page_css}</style></head><body><div class=\"shell\">x</div></body></html>\nroute GET /path:path = files(\"dist\", path)\n"),
             ("dist/index.html", "<div id=\"app\"></div><script>document.body.classList.add(\"in-page\")</script>\n"),
             ("dist/assets/app.js", "el.classList.add(\"in-bundle\")\n"),
         ],
@@ -526,7 +526,7 @@ fn q1019_a_click_on_what_no_key_reaches_and_an_image_with_no_alt() {
 route GET / = <html><body><Signup/></body></html>
 fn close() = null
 // The images, as the guide serves them (quillo check reads an `src` as a link since FEEDBACK113.md, Q-1794).
-route GET /*file = files("public", file)
+route GET /file:path = files("public", file)
 "#;
     says(
         src,
@@ -578,7 +578,7 @@ fn q1019_what_a_keyboard_or_a_reader_reaches_is_left_alone() {
 }
 route GET / = <html><body><Box/></body></html>
 // The images, as the guide serves them (quillo check reads an `src` as a link since FEEDBACK113.md, Q-1794).
-route GET /*file = files("public", file)
+route GET /file:path = files("public", file)
 "#;
     says(src, &[]);
 }
@@ -586,7 +586,7 @@ route GET /*file = files("public", file)
 // (FEEDBACK72.md, Q-1019; branch feedback72-81)
 #[test]
 fn q1019_a_sheet_that_takes_the_focus_ring_away() {
-    let page = "route GET / = <html><head><link rel=\"stylesheet\" href=\"/s.css\"/></head><body><button.b>a</button></body></html>\nroute GET /*path = files(\"public\", path)\n";
+    let page = "route GET / = <html><head><link rel=\"stylesheet\" href=\"/s.css\"/></head><body><button.b>a</button></body></html>\nroute GET /path:path = files(\"public\", path)\n";
     let ring = "warning: `outline: none` on `:focus` takes the keyboard's ring away everywhere: style `:focus-visible` instead";
     let app = App::new(
         "q1019-ring",

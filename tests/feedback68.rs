@@ -25,7 +25,7 @@ fn get(port: u16, path: &str) -> String {
 // its markup; a top-level `let` stays the server's, one for all.
 #[test]
 fn each_page_has_its_own_and_a_route_sets_where_it_starts() {
-    let d = dir("own", "state visits = 0\nstate cart = []\nstate label = \"items: \" + str(len(cart))\nlet total = 0\nview Badge() = <span id=\"b\">{len(cart)}</span>\nroute GET /a {\n    visits += 1\n    total += 1\n    `${visits} ${total}`\n}\nroute GET /:n(int) {\n    cart = range(0, n)\n    <html><body><Badge/><p>{label}</p></body></html>\n}\n");
+    let d = dir("own", "state visits = 0\nstate cart = []\nstate label = \"items: \" + str(len(cart))\nlet total = 0\nview Badge() = <span id=\"b\">{len(cart)}</span>\nroute GET /a {\n    visits += 1\n    total += 1\n    `${visits} ${total}`\n}\nroute GET /n:int {\n    cart = range(0, n)\n    <html><body><Badge/><p>{label}</p></body></html>\n}\n");
     assert!(check(&d).0, "{}", check(&d).1);
     let s = support::serve(&d.join("main.qwe"), &[]);
     assert_eq!((get(s.port, "/a"), get(s.port, "/a")), ("1 1".to_string(), "1 2".to_string()));
@@ -202,17 +202,17 @@ fn until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
 const WAITS: &str = r#"state me = ""
 component Hello() = <span id="me">{me}</span>
 server fn ping() = "pong"
-route GET /login/:who {
+route GET /login/who:str {
     me = who
     let _h = crypto.hash_password("pw")
     <html><body><div><Hello/></div></body></html>
 }
-route GET /slow/:who {
+route GET /slow/who:str {
     me = who
     sleep(300)
     <html><body><div><Hello/></div><p id="after">{me}</p></body></html>
 }
-route GET /both/:who {
+route GET /both/who:str {
     me = who
     let got = parallel(() => { sleep(50); return me }, () => me)
     `${got[0]} ${got[1]}`
@@ -283,7 +283,7 @@ component Show() {
     <b id="v">{v}</b>
 }
 
-route GET /p/:who {
+route GET /p/who:str {
     me = who
     <html><body><div><Show/></div></body></html>
 }

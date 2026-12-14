@@ -112,7 +112,7 @@ fn a_services_jobs_and_ticks_run_in_the_apps_process() {
 #[test]
 fn a_call_made_later_in_a_tenant_is_made_in_that_tenant() {
     let mailer = "let sent = []\nserver fn send(to: str) -> int {\n    sent = sent + [tenant() + \":\" + to]\n    len(sent)\n}\nserver fn outbox() = sent | join(\",\")\n";
-    let front = "service mailer = \"mailer.qwe\"\nroute GET /send/:to = with_tenant(\"acme\", () => mailer.later.send(to))\nroute GET /outbox = mailer.outbox()\n";
+    let front = "service mailer = \"mailer.qwe\"\nroute GET /send/to:str = with_tenant(\"acme\", () => mailer.later.send(to))\nroute GET /outbox = mailer.outbox()\n";
     let d = dir("later", &[("mailer.qwe", mailer), ("front.qwe", front)]);
     let r = run(&d.join("front.qwe"), &[]);
     let id = r.get("/send/ana");

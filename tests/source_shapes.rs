@@ -95,7 +95,7 @@ fn records_are_made_inside_a_list_of_lists() {
 #[test]
 fn a_path_segment_read_as_num_is_an_int_or_a_float() {
     let mut it = Interp::new(&std::env::temp_dir());
-    it.load_source("route GET /n/:x(num) = type_of(x) + \" \" + str(x)\n", "app.qwe").unwrap();
+    it.load_source("route GET /n/x:num = type_of(x) + \" \" + str(x)\n", "app.qwe").unwrap();
     assert_eq!(get(&mut it, "/n/7"), (200, "int 7".to_string()));
     assert_eq!(get(&mut it, "/n/2.5"), (200, "float 2.5".to_string()));
     assert_eq!(get(&mut it, "/n/seven").0, 404);
@@ -104,7 +104,7 @@ fn a_path_segment_read_as_num_is_an_int_or_a_float() {
 #[test]
 fn a_path_segment_read_as_a_date_stays_as_written() {
     let mut it = Interp::new(&std::env::temp_dir());
-    it.load_source("route GET /d/:x(date) = x\n", "app.qwe").unwrap();
+    it.load_source("route GET /d/x:date = x\n", "app.qwe").unwrap();
     assert_eq!(get(&mut it, "/d/2026-02-28"), (200, "2026-02-28".to_string()));
     assert_eq!(get(&mut it, "/d/2026-02-30").0, 404);
     assert_eq!(get(&mut it, "/d/soon").0, 404);

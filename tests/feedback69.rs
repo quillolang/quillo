@@ -20,15 +20,15 @@ const MAIN: &str = r#"
 route GET /made = respond(404, <html><body><a href="/x">x</a></body></html>)
 route GET /forged = respond(404, <html><body><a href="/x">x</a></body></html>, { "x-quillo-as-written": "1" })
 route GET /forged-stream = stream((send) => send("x"), { headers: { "X-Quillo-As-Written": "1" } })
-route GET /r200/*p { reply 200 files("site", p) }
-route GET /r404/*p { reply 404 files("site", p) }
-route GET /r410/*p { reply 410 files("site", p) }
-route GET /seen/*p = files("site", p).headers
-route GET /copied/*p = respond(404, <html><body><a href="/x">x</a></body></html>, files("site", p).headers)
-route GET /txt/*p = files("site", p, { not_found: "missing.txt" })
-route GET /named/*p = files("site", p, { not_found: "gone.html" })
+route GET /r200/p:path { reply 200 files("site", p) }
+route GET /r404/p:path { reply 404 files("site", p) }
+route GET /r410/p:path { reply 410 files("site", p) }
+route GET /seen/p:path = files("site", p).headers
+route GET /copied/p:path = respond(404, <html><body><a href="/x">x</a></body></html>, files("site", p).headers)
+route GET /txt/p:path = files("site", p, { not_found: "missing.txt" })
+route GET /named/p:path = files("site", p, { not_found: "gone.html" })
 mount /docs = "docs/app.qwe"
-route GET /*p = files("site", p)
+route GET /p:path = files("site", p)
 "#;
 
 const PREFETCH: &str = "w.pf=1";
@@ -43,7 +43,7 @@ fn site(name: &str) -> PathBuf {
         ("site/404.html", PAGE.as_bytes()),
         ("site/gone.html", PAGE.as_bytes()),
         ("site/missing.txt", b"gone"),
-        ("docs/app.qwe", b"route GET /*p = files(\"site\", p)\n"),
+        ("docs/app.qwe", b"route GET /p:path = files(\"site\", p)\n"),
         ("docs/site/index.html", b"<html><body>docs</body></html>"),
         ("docs/site/404.html", DOCS_PAGE.as_bytes()),
     ];

@@ -4078,7 +4078,7 @@ route POST /login ? { user: str } = set_session({ user: user })
 route POST /anon = set_session({ cart: [1] })
 route POST /token = mcp_token()
 route POST /token_for ? { user: str, age: str = "30d" } = mcp_token({ user: user, max_age: age })
-route POST /token_bad/:how(int) = mcp_token(bad[how])
+route POST /token_bad/how:int = mcp_token(bad[how])
 route GET /tokens = mcp_tokens()
 route GET /tokens_of ? { user: str } = mcp_tokens({ user: user })
 route POST /revoke ? { id: str } = str(revoke_mcp_token(id))
@@ -4530,7 +4530,7 @@ route POST /login ? { user: str } = set_session({ user: user })
 route POST /anon = set_session({ cart: [1] })
 route POST /token = mcp_token()
 route POST /token_for ? { user: str, age: str = "30d" } = mcp_token({ user: user, max_age: age })
-route POST /token_bad/:how(int) = mcp_token(bad[how])
+route POST /token_bad/how:int = mcp_token(bad[how])
 route GET /tokens = mcp_tokens()
 route GET /tokens_of ? { user: str } = mcp_tokens({ user: user })
 route POST /revoke ? { id: str } = str(revoke_mcp_token(id))
@@ -5462,7 +5462,7 @@ server fn mcp whoami() -> map with time = { user: session().user, tenant: tenant
 
     #[test]
     fn c3_second_review_memory_holds_100_a_user_and_10000_in_all() {
-        let d = review_dir("memory-bounds", "", "route POST /many/:n(int) = len(for i in 0..n => mcp_token())\n");
+        let d = review_dir("memory-bounds", "", "route POST /many/n:int = len(for i in 0..n => mcp_token())\n");
         let (g, p, _) = watched(&d, &["--watch"]);
         // A stranger's token, before and after 10,000 are kept: one look-up each, not a copy of
         // them all.
@@ -8168,7 +8168,7 @@ service /plain = "plain.qwe"
 route POST /login ? { user: str } = set_session({ user: user })
 route POST /token = mcp_token()
 route GET /total = str(billing.total())
-route GET /later/:id = later_state(id)
+route GET /later/id:str = later_state(id)
 route POST /notify_page = billing.later.send_note("from a page")
 
 fn later_state(id: str) -> map {
@@ -10847,7 +10847,7 @@ fn unseen_a_services_question_in_a_tools_call_is_refused_here_and_apart() {
 /// was a page's and its `confirm` true.
 #[test]
 fn unseen_a_call_made_later_from_a_tool_that_asks_nothing_has_no_one_to_ask() {
-    let main = "db.open(\":memory:\")\nservice /billing = \"billing.qwe\"\nroute POST /login ? { user: str } = set_session({ user: user })\nroute GET /later/:id = later_state(id)\n\nfn later_state(id: str) -> map {\n    let s = later.status(id) ?? { state: \"none\" }\n    { state: s.state, result: s.state == \"done\" ? s.result : null, why: s.state == \"failed\" ? error(s.error) : null }\n}\n\n/// Sends a note later.\nfn mcp send_later() -> str with http = billing.later.note()\n";
+    let main = "db.open(\":memory:\")\nservice /billing = \"billing.qwe\"\nroute POST /login ? { user: str } = set_session({ user: user })\nroute GET /later/id:str = later_state(id)\n\nfn later_state(id: str) -> map {\n    let s = later.status(id) ?? { state: \"none\" }\n    { state: s.state, result: s.state == \"done\" ? s.result : null, why: s.state == \"failed\" ? error(s.error) : null }\n}\n\n/// Sends a note later.\nfn mcp send_later() -> str with http = billing.later.note()\n";
     let d = dir("unseen-later", main);
     // Billing's question is in its locale rule, which `quillo check` does not follow.
     let billing = "translations({ en: { hi: \"Hi\" }, fr: { hi: \"Salut\" } })\nlocale_from((request) => confirm(\"In French?\") ? \"fr\" : \"en\")\n\nserver fn note() -> str = t(\"hi\")\n";

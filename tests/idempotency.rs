@@ -77,7 +77,7 @@ component Adder() {
 }
 route GET / = <html><body><Adder/></body></html>
 
-route GET /runs/:what = ran(what)
+route GET /runs/what:str = ran(what)
 route GET /keys = db.one("select count(*) as c from _quillo_idempotency").c
 "#;
 

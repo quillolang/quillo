@@ -83,7 +83,7 @@ fn described(port: u16) -> J {
 
 const BILLING: &[(&str, &str)] = &[
     ("main.qwe", "service /billing = \"billing.qwe\"\nroute GET / = \"shop\"\nserver fn hello() = \"hi\"\n"),
-    ("billing.qwe", "route POST /buy = \"bought\"\nroute GET /files/*path = path\nserver fn invoice(name: str, cents: int) -> map = { name, cents }\n"),
+    ("billing.qwe", "route POST /buy = \"bought\"\nroute GET /files/path:path = path\nserver fn invoice(name: str, cents: int) -> map = { name, cents }\n"),
 ];
 
 #[test]
@@ -128,7 +128,7 @@ fn under_split_the_services_routes_stay_and_its_own_document_answers() {
 
 #[test]
 fn under_base_the_document_says_where_it_is_served() {
-    let d = dir("base", &[("main.qwe", "route GET /users/:id(int) = id\n")]);
+    let d = dir("base", &[("main.qwe", "route GET /users/id:int = id\n")]);
     let r = run(&d, &["--base", "/shop"]);
     let doc = described(r.1);
     assert_eq!(doc["servers"], json!([{ "url": "/shop" }]));
@@ -145,9 +145,9 @@ route GET /search ? { q: str } = "by q"
 route GET /search ? { tag: str, page: int = 1 } = "by tag"
 route GET /both ? { q: str } = "a"
 route GET /both ? { q: str, more: str = "" } = "b"
-route GET /users/:id(int) = id
-route GET /users/:name = name
-route DELETE /users/:id(int) = id
+route GET /users/id:int = id
+route GET /users/name:str = name
+route DELETE /users/id:int = id
 route GET /one ? { x: int } = x
 "#,
     )]);

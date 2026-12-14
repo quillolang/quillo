@@ -444,7 +444,7 @@ anything and kept the last part. Each alternative of `|` binds its own. A tested
 binds its last name by itself, so `{ user.id: int, order.id: int }` may test two ids;
 but using `id` there is an error, since two fields bind it: name the one you mean,
 `user.id: int as user_id`. A route that binds one name by two of its path, its query
-pattern and its request pattern (`/a/:id ? { id: str }`) is an error too.
+pattern and its request pattern (`/a/id:str ? { id: str }`) is an error too.
 
 ```quillo
 match event {
@@ -626,7 +626,7 @@ groups. A group's `with` is what its routes may use at most; a route in it may n
 and one that asks for more is an error:
 
 ```quillo
-route GET /report/:day with db = db.query("select * from orders where day = ?", day)
+route GET /report/day:str with db = db.query("select * from orders where day = ?", day)
 route POST /notes ? { text: str } with db {
     db.exec("insert into notes (text) values (?)", text)
     redirect("/notes")
@@ -640,7 +640,7 @@ routes /admin | signed_in with db, time {
 
 A read-only page declared `with db` cannot post to another site by mistake, and a check
 in its middleware is held to the same: `` `http.post` needs the http effect, but `route
-GET /report/:day` is declared `with db` ``. A route without `with` may do anything, as
+GET /report/day:str` is declared `with db` ``. A route without `with` may do anything, as
 a function without it may. A job is a function given to `schedule`, so it takes `with`
 as a function does (see [Scheduled jobs](#scheduled-jobs)).
 

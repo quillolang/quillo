@@ -173,7 +173,7 @@ route GET /own {
     is_err(r) ? "no such customer here" : r
 }
 route GET /who = str(tenant())
-route POST /make/:name = new_tenant(name, () => "made")
+route POST /make/name:str = new_tenant(name, () => "made")
 "#;
 
 #[test]
@@ -202,7 +202,7 @@ fn a_second_signup_does_not_land_in_the_first_customers_data() {
 tenant_from("example.com")
 db.open("data/{tenant}.db")
 db.migrate()
-route POST /signup/:name {
+route POST /signup/name:str {
     let r = new_tenant(name, () => db.exec("insert into settings (plan) values ('free')"))
     if is_err(r) { reply 409 "taken" }
     "made"
@@ -272,7 +272,7 @@ fn pids(port: u16, tenants: usize) -> Vec<String> {
 fn how_many_tenants_stay_open_is_the_programs_to_say() {
     let Some(pg) = support::postgres("feedback20-open") else { return };
     let src = |query: &str| format!(
-        "tenant_from(\"example.com\")\ndb.open(\"{}?schema=t_{{tenant}}&pool_size=1{}\")\nroute POST /make/:name = new_tenant(name, () => \"made\")\nroute GET /pid = str(db.one(\"select pg_backend_pid() as p\").p)\n",
+        "tenant_from(\"example.com\")\ndb.open(\"{}?schema=t_{{tenant}}&pool_size=1{}\")\nroute POST /make/name:str = new_tenant(name, () => \"made\")\nroute GET /pid = str(db.one(\"select pg_backend_pid() as p\").p)\n",
         pg.url, query
     );
     let (_d, f) = app("open-20", &src("&open_tenants=20"));
@@ -298,7 +298,7 @@ fn how_many_tenants_stay_open_is_the_programs_to_say() {
 fn a_signup_on_postgres_is_made_once_and_a_made_up_one_is_not_found() {
     let Some(pg) = support::postgres("feedback20-signup") else { return };
     let src = format!(
-        "tenant_from(\"example.com\")\ndb.open(\"{}?schema=t_{{tenant}}\")\nroute POST /make/:name = new_tenant(name, () => \"made\")\nroute GET /one = db.one(\"select 1 as one\").one\n",
+        "tenant_from(\"example.com\")\ndb.open(\"{}?schema=t_{{tenant}}\")\nroute POST /make/name:str = new_tenant(name, () => \"made\")\nroute GET /one = db.one(\"select 1 as one\").one\n",
         pg.url
     );
     let (_d, f) = app("pg-signup", &src);
@@ -315,7 +315,7 @@ fn a_signup_on_postgres_is_made_once_and_a_made_up_one_is_not_found() {
 fn a_signup_on_mariadb_is_made_once_and_a_made_up_one_is_not_found() {
     let Some(m) = support::mariadb("feedback20-signup") else { return };
     let src = format!(
-        "tenant_from(\"example.com\")\ndb.open(\"{}\")\nroute POST /make/:name = new_tenant(name, () => \"made\")\nroute GET /one = db.one(\"select 1 as one\").one\n",
+        "tenant_from(\"example.com\")\ndb.open(\"{}\")\nroute POST /make/name:str = new_tenant(name, () => \"made\")\nroute GET /one = db.one(\"select 1 as one\").one\n",
         m.url("app_{tenant}")
     );
     let (_d, f) = app("my-signup", &src);

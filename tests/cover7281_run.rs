@@ -314,7 +314,7 @@ fn a_drain_cut_short_leaves_a_database_in_a_transaction_or_held_and_closes_the_r
 
 const TENANTS: &str = r#"tenant_from("localhost")
 db.open(TARGET)
-route POST /teams/:name = new_tenant(name, () => "made")
+route POST /teams/name:str = new_tenant(name, () => "made")
 route GET / with db = `tenant ${tenant()}: ${len(db.query("select 1 as one"))} row`
 "#;
 

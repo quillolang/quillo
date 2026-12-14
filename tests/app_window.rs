@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 const PROGRAM: &str = r#"route GET / = <html><head><title>First</title></head><body><script src="/assets/first.js"></script></body></html>
 route GET /second = <html><body><p>second</p><script src="/assets/second.js"></script></body></html>
-route GET /assets/*path = files("public", path)
-route GET /seen/:what {
+route GET /assets/path:path = files("public", path)
+route GET /seen/what:str {
     print(`seen ${what}`)
     "ok"
 }

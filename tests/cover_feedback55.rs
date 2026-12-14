@@ -261,7 +261,7 @@ fn a_roots_attributes_are_kept_but_an_islands() {
 // starts no `%25` or `%2C` is kept as written; a body past what a page may follow is refused.
 #[test]
 fn topics_after_the_address_are_read_by_the_program_too() {
-    let (_d, mut it) = program("live-tm", "route GET /pub/*t {\n    publish(t)\n    \"ok\"\n}\n", &[]);
+    let (_d, mut it) = program("live-tm", "route GET /pub/t:path {\n    publish(t)\n    \"ok\"\n}\n", &[]);
     let seq = |it: &mut Interp, since: u64, body: &str| -> serde_json::Value {
         let r = ask(it, "POST", &format!("/_quillo/live?since={}&tm=1", since), &[("Content-Type", "text/plain")], body.as_bytes());
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
@@ -563,7 +563,7 @@ fn written_a_while_ago(p: &Path, n: usize, b: u8) {
 // not.
 #[test]
 fn a_large_file_judged_once_is_answered_from_the_look() {
-    let (d, mut it) = program("large-head", "route GET /s/*p = files(\"public\", p)\n", &[]);
+    let (d, mut it) = program("large-head", "route GET /s/p:path = files(\"public\", p)\n", &[]);
     written_a_while_ago(&d.join("public/big.bin"), 2 << 20, b'a');
     let r = ask(&mut it, "HEAD", "/s/big.bin", &[], b"");
     assert_eq!(r.status, 200);
@@ -588,7 +588,7 @@ fn a_large_file_judged_once_is_answered_from_the_look() {
 #[cfg(unix)]
 #[test]
 fn a_large_journal_behind_a_link_is_refused_however_it_is_asked_for() {
-    let (d, mut it) = program("large-wal", "route GET /s/*p = files(\"public\", p)\n", &[]);
+    let (d, mut it) = program("large-wal", "route GET /s/p:path = files(\"public\", p)\n", &[]);
     let mut db = b"SQLite format 3\0".to_vec();
     db.resize(4096, 0);
     std::fs::create_dir_all(d.join("data")).unwrap();
@@ -616,7 +616,7 @@ fn a_large_journal_behind_a_link_is_refused_however_it_is_asked_for() {
 #[cfg(unix)]
 #[test]
 fn files_of_a_folder_that_is_not_there_behind_a_link_is_a_miss() {
-    let (d, mut it) = program("link-missing", "route GET /m/*p = files(\"link/missing\", p)\nroute GET /r/*p = files(\"link\", p)\n", &[("real/a.txt", b"here")]);
+    let (d, mut it) = program("link-missing", "route GET /m/p:path = files(\"link/missing\", p)\nroute GET /r/p:path = files(\"link\", p)\n", &[("real/a.txt", b"here")]);
     std::os::unix::fs::symlink("real", d.join("link")).unwrap();
     assert_eq!(ask(&mut it, "GET", "/m/a.txt", &[], b"").status, 404);
     assert_eq!(ask(&mut it, "GET", "/m/", &[], b"").status, 404);
@@ -636,7 +636,7 @@ fn saved_anew(p: &Path, text: &str) {
 #[cfg(unix)]
 #[test]
 fn a_keys_earlier_versions_are_kept_eight_at_most() {
-    let (d, mut it) = program("eight", "route GET /s/*p = files(\"public\", p)\n", &[("key.pem", b"FIRST"), ("public/x.txt", b"x")]);
+    let (d, mut it) = program("eight", "route GET /s/p:path = files(\"public\", p)\n", &[("key.pem", b"FIRST"), ("public/x.txt", b"x")]);
     let key = d.join("key.pem");
     std::fs::hard_link(&key, d.join("public/copy.pem")).unwrap();
     quillo::builtins::protect(&key, quillo::builtins::OWN_TLS_KEY);
@@ -968,7 +968,7 @@ fn live_seq(port: u16) -> u64 {
 // text, or not masked as a page masks it, ends the socket.
 #[test]
 fn a_live_sockets_first_message_takes_any_form_a_page_sends() {
-    let d = main_dir("live-ws", "route GET /bump/*t {\n    publish(t)\n    \"ok\"\n}\n");
+    let d = main_dir("live-ws", "route GET /bump/t:path {\n    publish(t)\n    \"ok\"\n}\n");
     let s = support::serve(&d.join("main.qwe"), &[]);
     let changed = |ws: &mut Ws| -> serde_json::Value { serde_json::from_str::<serde_json::Value>(&ws.read().expect("closed")).unwrap()["changed"].clone() };
     // Short: one frame of fewer than 126 bytes.
@@ -1007,7 +1007,7 @@ fn a_live_sockets_first_message_takes_any_form_a_page_sends() {
 // off the request's thread, whole, and the same from memory next time.
 #[test]
 fn a_mid_sized_file_is_read_off_the_requests_thread() {
-    let d = main_dir("mid-file", "route GET /s/*p = files(\"public\", p)\n");
+    let d = main_dir("mid-file", "route GET /s/p:path = files(\"public\", p)\n");
     std::fs::create_dir_all(d.join("public")).unwrap();
     for (f, n) in [("mid.bin", 200 << 10), ("edge.bin", (64 << 10) + 1), ("small.bin", 64 << 10)] {
         std::fs::write(d.join("public").join(f), vec![b'm'; n]).unwrap();
@@ -1286,7 +1286,7 @@ fn mariadb_names_and_columns_past_what_is_kept() {
 // as before (files of 2 MiB that take no room: holes).
 #[test]
 fn more_large_files_judged_than_are_kept_are_each_answered() {
-    let (d, mut it) = program("many-large", "route GET /s/*p = files(\"public\", p)\n", &[]);
+    let (d, mut it) = program("many-large", "route GET /s/p:path = files(\"public\", p)\n", &[]);
     std::fs::create_dir_all(d.join("public")).unwrap();
     for i in 0..4100 {
         std::fs::File::create(d.join(format!("public/{}.bin", i))).unwrap().set_len(2 << 20).unwrap();
@@ -1463,7 +1463,7 @@ route GET /g {
     }
 }
 fn x2() = 4
-route GET /h/:id {
+route GET /h/id:str {
     fn h() = 1
     match id {
         \"1\" => { a: h() }

@@ -36,7 +36,7 @@ route GET / {
     set_session({ name: "ana" })
     <html><body><Room/></body></html>
 }
-route GET /bcast/:t = str(channel.broadcast("room", { text: t }))
+route GET /bcast/t:str = str(channel.broadcast("room", { text: t }))
 route GET /vip = str(channel.broadcast("vip", "secret"))
 route GET /peers = str(len(channel.peers("room")))
 route GET /log = log

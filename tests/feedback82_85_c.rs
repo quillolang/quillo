@@ -414,7 +414,7 @@ fn a_folder_is_confirmed_by_what_its_path_starts_with() {
     write(
         &d,
         "main.qwe",
-        "route GET /up/:name = read_file(\"uploads/\" + name) ?? \"refused\"\nroute GET /raw = read_file(request.query.p) ?? \"refused\"\nroute GET /de = read_file(\"données/é.txt\") ?? \"refused\"\n",
+        "route GET /up/name:str = read_file(\"uploads/\" + name) ?? \"refused\"\nroute GET /raw = read_file(request.query.p) ?? \"refused\"\nroute GET /de = read_file(\"données/é.txt\") ?? \"refused\"\n",
     );
     write(&d, "uploads/a.txt", "a");
     write(&d, "uploadsX/a.txt", "x");
@@ -636,7 +636,7 @@ fn check_holds_a_written_address_to_the_policy_hosts() {
     write(
         &d,
         "main.qwe",
-        "route GET /a = http.get(\"https://api.example.com/x\")\nroute GET /b = http.get(\"http://127.0.0.1:9/x\")\nroute GET /c/:h = http.get(\"https://\" + h + \"/x\")\nroute GET /d = http.post(`https://other.example/${1}`, {})\n",
+        "route GET /a = http.get(\"https://api.example.com/x\")\nroute GET /b = http.get(\"http://127.0.0.1:9/x\")\nroute GET /c/h:str = http.get(\"https://\" + h + \"/x\")\nroute GET /d = http.post(`https://other.example/${1}`, {})\n",
     );
     write(&d, "p.toml", "[http]\nhosts = [\"api.example.com\"]\n");
     let (code, out) = quillo(&d, &["check", "main.qwe", "--policy", "p.toml"]);
@@ -1293,7 +1293,7 @@ fn every_file_builtin_is_held() {
     write(
         &d,
         "main.qwe",
-        "route GET /f = file(\".env\")\nroute GET /p/*rest = files(\"public\", rest)\nroute GET /i = image.info(\"pic.png\").error ?? \"read\"\nroute GET /c = check_program(\"main.qwe\").error ?? \"checked\"\nroute GET /d = db.open(\"data/app.db\").error ?? \"opened\"\nroute POST /up = save_upload(request.files.doc, \"up/x.txt\") ?? \"refused\"\n",
+        "route GET /f = file(\".env\")\nroute GET /p/rest:path = files(\"public\", rest)\nroute GET /i = image.info(\"pic.png\").error ?? \"read\"\nroute GET /c = check_program(\"main.qwe\").error ?? \"checked\"\nroute GET /d = db.open(\"data/app.db\").error ?? \"opened\"\nroute POST /up = save_upload(request.files.doc, \"up/x.txt\") ?? \"refused\"\n",
     );
     write(&d, ".env", "K=1\n");
     write(&d, "public/a.txt", "a");

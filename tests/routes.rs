@@ -56,9 +56,9 @@ route GET /empty = null
 fn path_params_are_typed() {
     let mut it = app(
         r#"
-route GET /add/:a(int)/:b(int) = { sum: a + b }
-route GET /hello/:name = `Hello, ${name}!`
-route GET /files/*path = path
+route GET /add/a:int/b:int = { sum: a + b }
+route GET /hello/name:str = `Hello, ${name}!`
+route GET /files/path:path = path
 "#,
     );
     assert_eq!(get(&mut it, "/add/2/40").text(), r#"{"sum":42}"#);
@@ -159,7 +159,7 @@ route GET / = "home"
 routes /admin | note | signed | admins {
     route GET / = "admin home"
     route GET /users = ["ana"]
-    routes /teams/:team(int) | note {
+    routes /teams/team:int | note {
         route GET /members = { team }
     }
 }
@@ -209,7 +209,7 @@ fn not_found_with_coalesce() {
     let mut it = app(
         r#"
 let users = [{ id: 1, name: "Ada" }]
-route GET /users/:id(int) {
+route GET /users/id:int {
     let user = users | find((u) => u.id == id) ?? reply 404 { error: `no user ${id}` }
     user.name
 }
@@ -258,7 +258,7 @@ route GET /who = reply 401
 
 #[test]
 fn static_files_refuse_traversal() {
-    let mut it = app(r#"route GET /static/*path = file("tests/programs/public/" + path)"#);
+    let mut it = app(r#"route GET /static/path:path = file("tests/programs/public/" + path)"#);
     let r = get(&mut it, "/static/style.css");
     assert_eq!((r.status, r.header("content-type")), (200, Some("text/css; charset=utf-8")));
     assert_eq!(get(&mut it, "/static/../../Cargo.toml").status, 404);
@@ -427,7 +427,7 @@ component W7() = <W n={7}/>
 component W8() = <W n={8}/>
 component W9() = <W n={9}/>
 fn on(bits: str, i: int) = slice(bits, i, i + 1) == "1"
-route GET /:bits = <html><body>
+route GET /bits:str = <html><body>
     {on(bits, 0) ? <W0/> : null}{on(bits, 1) ? <W1/> : null}{on(bits, 2) ? <W2/> : null}{on(bits, 3) ? <W3/> : null}{on(bits, 4) ? <W4/> : null}
     {on(bits, 5) ? <W5/> : null}{on(bits, 6) ? <W6/> : null}{on(bits, 7) ? <W7/> : null}{on(bits, 8) ? <W8/> : null}{on(bits, 9) ? <W9/> : null}
 </body></html>
@@ -722,10 +722,10 @@ fn routes_that_do_not_name_request_still_answer_what_asks_for_it() {
     // The request map is made only when something asks for it.
     let mut it = app(
         "server fn who() = request.path\n\
-         route GET /u/:id = url().path\n\
+         route GET /u/id:str = url().path\n\
          route GET /w = who()\n\
          route GET /c = (() => request.path)()\n\
-         route GET /p/:id = { id, n: len(keys(request.params)) }\n",
+         route GET /p/id:str = { id, n: len(keys(request.params)) }\n",
     );
     assert_eq!(get(&mut it, "/u/7").text(), "/u/7");
     assert_eq!(get(&mut it, "/w").text(), "/w");
@@ -1168,7 +1168,7 @@ component App() {{
     let p = url().path
     <div>{{p == "/heavy" ? <Heavy/> : <Light/>}}</div>
 }}
-route GET /*rest = <html><body><App/></body></html>
+route GET /rest:path = <html><body><App/></body></html>
 "#
     );
     let mut it = app(&src);

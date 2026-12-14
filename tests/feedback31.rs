@@ -97,7 +97,7 @@ fn raw(port: u16, req: &[u8]) -> String {
 
 #[test]
 fn what_a_visitor_sends_cannot_add_lines_to_the_log_or_reach_a_terminal() {
-    let d = dir("log", &[("main.qwe", b"route GET /crash/:m = err(`bad \"${m}\"`)\n")]);
+    let d = dir("log", &[("main.qwe", b"route GET /crash/m:str = err(`bad \"${m}\"`)\n")]);
     for mode in ["text", "json"] {
         let s = serve(&d, "main.qwe", &["--log", mode]);
         send(s.port, "GET", "/crash/x%0Aquillo:%20error:%20GET%20%2Fadmin%20-%3E%20500", &[], "");
@@ -411,7 +411,7 @@ fn a_page_made_for_one_visitor_is_private_and_no_site_frames_a_page() {
 #[cfg(unix)]
 #[test]
 fn a_file_replaced_by_one_of_the_same_size_and_time_is_served_new() {
-    let d = dir("same-time", &[("main.qwe", b"route GET /static/*p = file(\"public/\" + p)\n"), ("public/app.css", b"body { color: red  }\n")]);
+    let d = dir("same-time", &[("main.qwe", b"route GET /static/p:path = file(\"public/\" + p)\n"), ("public/app.css", b"body { color: red  }\n")]);
     let touch = |p: &Path| Command::new("touch").args(["-t", "202601010000"]).arg(p).status().unwrap();
     touch(&d.join("public/app.css"));
     let s = serve(&d, "main.qwe", &[]);

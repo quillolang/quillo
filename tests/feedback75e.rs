@@ -935,7 +935,7 @@ fn in_chrome(chrome: &Path, url: &str, script: &str, stages: u16) -> serde_json:
 }
 
 /// The stage server: where a page says how far it got, and the other site a sign-out goes to.
-const STAGES: &str = "let stage = 0\nroute GET /stage/:n(int) {\n    stage = n\n    \"ok\"\n}\nroute GET /stage = stage\nroute GET /bye = \"bye\"\n";
+const STAGES: &str = "let stage = 0\nroute GET /stage/n:int {\n    stage = n\n    \"ok\"\n}\nroute GET /stage = stage\nroute GET /bye = \"bye\"\n";
 
 /// Waits until the page says it reached `n` (or finished, which fails the test with its answer).
 fn stage_reached(stages: u16, n: u32, page: &std::thread::JoinHandle<serde_json::Value>) {
@@ -1421,7 +1421,7 @@ fn q1078_a_kept_page_sandboxed_without_its_origin_is_not_given_back() {
     let stages = support::serve(&dir("q1078-stages", STAGES).join("main.qwe"), &[]);
     let src = r#"site_headers("/mine", { "content-security-policy": "sandbox allow-scripts allow-forms" })
 site_headers("/both", { "content-security-policy": "sandbox allow-scripts allow-same-origin" })
-route GET /in/:who {
+route GET /in/who:str {
     set_session({ user: who })
     redirect("/")
 }
@@ -1486,7 +1486,7 @@ route GET /ping = "pong"
 /// A site whose sign-outs redirect to another site (the stage server's /bye), as SSO sign-outs do.
 fn signing(stages: u16) -> String {
     format!(
-        r#"route GET /in/:who {{
+        r#"route GET /in/who:str {{
     set_session({{ user: who }})
     redirect("/mine")
 }}

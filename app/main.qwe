@@ -30,6 +30,6 @@ route GET / =
 
 // The same data as JSON, and a route with a typed path parameter.
 route GET /api/todos = all_todos()
-route GET /hello/:name = `Hello, ${name}!`
+route GET /hello/name:str = `Hello, ${name}!`
 
-route GET /static/*path = files("public", path)
+route GET /static/path:path = files("public", path)

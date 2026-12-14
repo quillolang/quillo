@@ -229,22 +229,16 @@ impl Interp {
     }
 }
 
-/// The name a route's frame goes by: `GET /notes/:id`.
+/// The name a route's frame goes by: `GET /notes/id:str`.
 pub fn route_name(r: &RouteDef) -> String {
     let mut s = String::new();
     for seg in &r.path {
         s.push('/');
         match seg {
             Seg::Lit(l) => s.push_str(l),
-            Seg::Param(n, _, p) => {
-                s.push_str(p);
-                s.push(':');
-                s.push_str(n);
-            }
-            Seg::Rest(n) => {
-                s.push('*');
-                s.push_str(n);
-            }
+            // As the path writes it (FEEDBACK127.md, Q-2073; branch feedback123-130).
+            Seg::Param(n, t, p) => s.push_str(&format!("{}{}:{}", p, n, t.as_deref().unwrap_or("str"))),
+            Seg::Rest(n) => s.push_str(&format!("{}:path", n)),
         }
     }
     format!("{} {}", r.method, if s.is_empty() { "/" } else { &s })

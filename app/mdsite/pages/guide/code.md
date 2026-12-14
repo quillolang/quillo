@@ -3,7 +3,7 @@
 A fenced block that names its language is highlighted:
 
 ```quillo
-route GET /hello/:name = <p>Hello, {name}</p>
+route GET /hello/name:str = <p>Hello, {name}</p>
 ```
 
 ```js

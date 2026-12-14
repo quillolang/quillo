@@ -19,4 +19,4 @@ component Form() {
     </div>
 }
 
-route GET /*rest = <html><body><Form/></body></html>
+route GET /rest:path = <html><body><Form/></body></html>

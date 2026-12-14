@@ -33,12 +33,12 @@ fn a_path_takes_at_and_a_parameter_after_it() {
     let d = dir("at");
     std::fs::write(
         d.join("main.qwe"),
-        r#"route GET /@:name = `profile ${name}`
-route GET /~:user(int) = `user ${user + 1}`
+        r#"route GET /@name:str = `profile ${name}`
+route GET /~user:int = `user ${user + 1}`
 route GET /u/@me = "me"
 route GET /c++ = "plus"
 route GET /a@b!$& = "chars"
-route GET /:page = `page ${page}`
+route GET /page:str = `page ${page}`
 "#,
     )
     .unwrap();
@@ -62,26 +62,27 @@ route GET /:page = `page ${page}`
 #[test]
 fn a_parameter_after_a_prefix_is_checked_shown_and_described() {
     // One that takes every request a later one would is said.
-    let d = diags("route GET /@:name = name\nroute GET /@@:x = x\nroute GET /@ann = \"ann\"\nroute GET /:page = page\nroute GET /@ = \"at\"\n");
-    assert!(d.iter().any(|x| x.starts_with("2 warning: this route is never reached: `GET /@:name` (line 1)")), "{:?}", d);
-    assert!(d.iter().any(|x| x.starts_with("3 warning: this route is never reached: `GET /@:name` (line 1)")), "{:?}", d);
+    let d = diags("route GET /@name:str = name\nroute GET /@@x:str = x\nroute GET /@ann = \"ann\"\nroute GET /page:str = page\nroute GET /@ = \"at\"\n");
+    assert!(d.iter().any(|x| x.starts_with("2 warning: this route is never reached: `GET /@name:str` (line 1)")), "{:?}", d);
+    assert!(d.iter().any(|x| x.starts_with("3 warning: this route is never reached: `GET /@name:str` (line 1)")), "{:?}", d);
     // `/@` alone is not one of them: `/:page` takes it, which says so in its own words.
-    assert!(!d.iter().any(|x| x.starts_with("5 ") && x.contains("/@:name")), "{:?}", d);
-    assert!(d.iter().any(|x| x.starts_with("5 warning: this route is never reached: `GET /:page` (line 4)")), "{:?}", d);
+    assert!(!d.iter().any(|x| x.starts_with("5 ") && x.contains("/@name:str")), "{:?}", d);
+    assert!(d.iter().any(|x| x.starts_with("5 warning: this route is never reached: `GET /page:str` (line 4)")), "{:?}", d);
     assert!(!d.iter().any(|x| x.starts_with("4 ")), "{:?}", d);
     // The parameter is the route's, typed as written.
-    assert_eq!(diags("route GET /~:n(int) = n + 1\n"), Vec::<String>::new());
-    assert!(diags("route GET /@:n/@:n = n\n").iter().any(|x| x.contains("path parameter `n` appears twice")));
+    assert_eq!(diags("route GET /~n:int = n + 1\n"), Vec::<String>::new());
+    assert!(diags("route GET /@n:str/@n:str = n\n").iter().any(|x| x.contains("path parameter `n` appears twice")));
     // Shown as written, and in OpenAPI with its prefix before the template.
     let d = dir("describe");
-    std::fs::write(d.join("main.qwe"), "route GET /@:name = name\n").unwrap();
+    std::fs::write(d.join("main.qwe"), "route GET /@name:str = name\n").unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(["docs", "main.qwe"]).current_dir(&d).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("/@{name}"), "{}", text);
     // What a path still cannot hold says so.
     assert!(run("route GET /a=b = 1").contains("error"), "{}", run("route GET /a=b = 1"));
     let e = run("route GET /a:b = 1");
-    assert!(e.contains("a path cannot hold `:` here: a parameter is a piece of its own"), "{}", e);
+    // A `:` after a piece is its type's (FEEDBACK127.md, Q-2073; branch feedback123-130).
+    assert!(e.contains("`b` is no type of a path parameter"), "{}", e);
 }
 
 // Q-682: `<script>{x}</script>` wrote nothing for null and false, and a string written in the
@@ -184,20 +185,20 @@ fn the_reviews_cases_for_paths() {
     // A template's or OpenAPI's parameter after what a piece may hold: said, not taken for the
     // text `$` and a request pattern.
     let e = run("route GET /users/${id} = 1");
-    assert!(e.contains("path parameters are written `:id`, as in `/:id`, not `${id}`"), "{}", e);
+    assert!(e.contains("a path parameter is written `id:str`, as in `/users/id:str`, not `${id}`"), "{}", e);
     let e = run("route GET /p/@{name} = 1");
-    assert!(e.contains("path parameters are written `:name`, as in `/@:name`, not `@{name}`"), "{}", e);
+    assert!(e.contains("a path parameter is written `@name:str`, as in `/users/@name:str`, not `@{name}`"), "{}", e);
     // A request pattern after a space is one, as ever.
     assert_eq!(diags("route POST /x { json: { a: int } } = a\n"), Vec::<String>::new());
     // A typed parameter's prefix is part of what is checked: no false "never reached".
-    assert!(diags("route GET /:id(int) = id\nroute GET /~:id(int) = id\n").is_empty(), "{:?}", diags("route GET /:id(int) = id\nroute GET /~:id(int) = id\n"));
-    assert!(diags("route GET /:s(str) = s\nroute GET /~:t(str) = t\n").iter().any(|d| d.contains("never reached")));
+    assert!(diags("route GET /id:int = id\nroute GET /~id:int = id\n").is_empty(), "{:?}", diags("route GET /id:int = id\nroute GET /~id:int = id\n"));
+    assert!(diags("route GET /s:str = s\nroute GET /~t:str = t\n").iter().any(|d| d.contains("never reached")));
     // Groups at the top level whose path starts with what a piece may now hold, and a `%`
     // escape in a fixed piece read as the request's is.
     let d = dir("groups");
     std::fs::write(
         d.join("main.qwe"),
-        "routes /@:name {\n    route GET /posts = `posts of ${name}`\n}\nroutes /~me {\n    route GET /a = \"tilde\"\n}\nroute GET /a%20b = \"space\"\nroute GET /x%40y = \"at\"\n",
+        "routes /@name:str {\n    route GET /posts = `posts of ${name}`\n}\nroutes /~me {\n    route GET /a = \"tilde\"\n}\nroute GET /a%20b = \"space\"\nroute GET /x%40y = \"at\"\n",
     )
     .unwrap();
     let s = support::serve(&d.join("main.qwe"), &[]);
@@ -208,7 +209,7 @@ fn the_reviews_cases_for_paths() {
     assert_eq!(get("/x@y"), "at");
     assert_eq!(get("/x%40y"), "at");
     // One OpenAPI path for one shape, whatever its parameter is named.
-    std::fs::write(d.join("api.qwe"), "route GET /@:name ? { tab: str } = name\nroute POST /@:user = user\n").unwrap();
+    std::fs::write(d.join("api.qwe"), "route GET /@name:str ? { tab: str } = name\nroute POST /@user:str = user\n").unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(["docs", "api.qwe"]).current_dir(&d).output().unwrap();
     let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let paths: Vec<&String> = j["paths"].as_object().unwrap().keys().collect();

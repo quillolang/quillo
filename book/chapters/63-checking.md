@@ -77,7 +77,7 @@ of which leaves); code after a `return` or a `reply`, which never runs; a functi
 that returns a value on one path and gives null at its end (see [Coming from
 JavaScript](#coming-from-javascript)); a `while` whose condition
 nothing in it changes; `"Hello ${name}"` in a plain string; `index_of(...) == -1`, a
-function used as a condition (`if ready {`), and a path's untyped parameter added to a
+function used as a condition (`if ready {`), and a path's `str` parameter added to a
 number; a misspelt attribute or event (`clas`, `@clik`), `className`, and `<card>` for a
 view `Card`; a name imported as a builtin's; a key written twice in a map
 (`{ a: 1, b: 2, a: 3 }`, `{ a, "a": 2 }`: the last value is the one kept; a spread

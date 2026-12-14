@@ -38,7 +38,7 @@ route GET / =
         <Counter start={0}/>
     </Page>
 
-route GET /hello/:name = greeting(name)
+route GET /hello/name:str = greeting(name)
 "#;
 
 const MINIMAL_GREET: &str = r#"// Plain functions: the server and the browser both use them.

@@ -95,7 +95,7 @@ fn changed(answer: &str) -> Vec<String> {
 // with a signature made up, nor another topic's signature on it.
 #[test]
 fn a_topic_the_server_never_signed_is_not_followed() {
-    let d = dir("made-up", "server fn load_dm(with: str) {\n    watch(`dm:alice:${with}`)\n    return []\n}\nroute POST /send/:to = { publish(`dm:alice:${to}`); return \"sent\" }\n");
+    let d = dir("made-up", "server fn load_dm(with: str) {\n    watch(`dm:alice:${with}`)\n    return []\n}\nroute POST /send/to:str = { publish(`dm:alice:${to}`); return \"sent\" }\n");
     let s = support::serve(&d.join("main.qwe"), &[]);
     let since = seq(s.port, "", "localhost");
     let q = format!("since={}", since);
@@ -155,7 +155,7 @@ fn another_tenants_topic_is_not_followed_under_a_mount() {
 // user's decision): another page of acme's given that topic follows it.
 #[test]
 fn the_same_tenants_topic_not_signed_for_the_page_is_not_followed() {
-    let d = dir("tenant", "tenant_from(\"example.com\")\nserver fn load_dm(with: str) {\n    watch(`dm:alice:${with}`)\n    return []\n}\nroute POST /send/:to = { publish(`dm:alice:${to}`); return \"sent\" }\n");
+    let d = dir("tenant", "tenant_from(\"example.com\")\nserver fn load_dm(with: str) {\n    watch(`dm:alice:${with}`)\n    return []\n}\nroute POST /send/to:str = { publish(`dm:alice:${to}`); return \"sent\" }\n");
     let s = support::serve(&d.join("main.qwe"), &[]);
     let host = "acme.example.com";
     let since = seq(s.port, "", host);

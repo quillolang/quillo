@@ -110,7 +110,7 @@ fn me() {
     return session().user ?? "nobody"
 }
 route GET /helper = respond(200, me(), { "cache-control": "public, max-age=60" })
-route GET /n/:name {
+route GET /n/name:str {
     let _u = session().user
     respond(200, name, { "cache-control": "public, max-age=60" })
 }

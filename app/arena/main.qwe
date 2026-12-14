@@ -164,7 +164,7 @@ component Game(room: str) {
     </div>
 }
 
-route GET /room/:room {
+route GET /room/room:str {
     if !contains(ROOMS, room) { reply 404 "no such room" }
     if session().name == null { reply 303 redirect("/") }
     <Page title={room}>
@@ -175,7 +175,7 @@ route GET /room/:room {
 
 // Spectators: the room's scores twice a second, over Server-Sent Events, for as
 // long as they watch.
-route GET /watch/:room/scores = events((send) => {
+route GET /watch/room:str/scores = events((send) => {
     if !contains(ROOMS, room) { return null }
     while true {
         send(game.top(room) ?? [])
@@ -189,7 +189,7 @@ component Watch(room: str) {
     <ol>{for r in rows => <li>{r.name}: {r.score}</li>}</ol>
 }
 
-route GET /watch/:room {
+route GET /watch/room:str {
     if !contains(ROOMS, room) { reply 404 "no such room" }
     <Page title={`Watching ${room}`}>
         <p><a href="/">← Lobby</a></p>

@@ -111,7 +111,7 @@ fn check_refuses_middleware_that_can_only_be_a_predicate_or_text() {
         "fn g(r) = r.headers.a == \"1\" ? null : respond(403, \"no\")\nroutes /a | g { route GET /x = 1 }\n",
         "fn g(r) = r.headers.a == \"1\" ? r : false\nroutes /a | g { route GET /x = 1 }\n",
         "fn g(r) = r\nroutes /a | g { route GET /x = 1 }\n",
-        "fn member_of(team) = (r) => team == 7 ? r : reply 403 \"no\"\nroutes /t/:team(int) | member_of(team) { route GET /x = team }\n",
+        "fn member_of(team) = (r) => team == 7 ? r : reply 403 \"no\"\nroutes /t/team:int | member_of(team) { route GET /x = team }\n",
     ] {
         assert!(diags(ok).is_empty(), "{} {:?}", ok, diags(ok));
     }
@@ -127,7 +127,7 @@ fn signed_in(r) = r.headers.authorization == "Bearer s3cret" ? r : reply 401 "si
 routes /api | signed_in {
     route POST /approve { json: { request: map } } = `approved ${request.id}`
     route POST /whole { json: request } = "whole secret"
-    route GET /p/:request = `param ${request}`
+    route GET /p/request:str = `param ${request}`
     route GET /q ? { request: str } = `query ${request}`
 }
 "#,
@@ -177,7 +177,7 @@ routes /admin {
     route GET /users = <html><body>users</body></html>
 }
 route GET /administrator = <html><body>other</body></html>
-route GET /raw/*rest = `${request.path} ${request.route_path}`
+route GET /raw/rest:path = `${request.path} ${request.route_path}`
 "#,
     );
     for path in ["/admin/users", "//admin/users", "/%61dmin/users", "/admin//users", "/admin/users/", "/admin%2Fusers"] {
@@ -225,12 +225,12 @@ fn g(r) = r.headers["x-ok"] == "1" ? r : reply 401 "no"
 routes /admin | g {
     route GET /users ? { page: int } = `users page ${page}`
     route POST /users { json: { name: str } } = `made ${name}`
-    route DELETE /users/:id(int) = `deleted ${id}`
+    route DELETE /users/id:int = `deleted ${id}`
     routes /deep | inner { route GET /x = "deep" }
 }
 fn inner(r) = r.headers["x-deep"] == "1" ? r : reply 403 "not deep"
 fn member_of(team) = (r) => team == 7 ? r : reply 403 "not your team"
-routes /t/:team(int) | member_of(team) { route GET /x = `team ${team}` }
+routes /t/team:int | member_of(team) { route GET /x = `team ${team}` }
 routes /open { route GET /x = "open" }
 route GET /admin2 = "outside"
 "#,
@@ -270,12 +270,12 @@ route GET /admin2 = "outside"
 // Q-540: what followed `*rest` was never compared.
 #[test]
 fn nothing_follows_a_rest() {
-    assert!(parse_error("route GET /f/*rest/more = rest\n").contains("`*rest` takes the rest of the path, so it comes last: nothing can follow it"));
-    assert!(parse_error("route GET /two/*a/*b = a\n").contains("`*a` takes the rest of the path"));
-    let group = parse_error("routes /docs/*path {\n    route GET /edit = path\n}\n");
-    assert!(group.contains("a route in this group can add nothing after it; give the group no rest, and each route its own (`route GET /edit/*path`)"), "{}", group);
+    assert!(parse_error("route GET /f/rest:path/more = rest\n").contains("`rest:path` takes the rest of the path, so it comes last: nothing can follow it"));
+    assert!(parse_error("route GET /two/a:path/b:path = a\n").contains("`a:path` takes the rest of the path"));
+    let group = parse_error("routes /docs/path:path {\n    route GET /edit = path\n}\n");
+    assert!(group.contains("a route in this group can add nothing after it; give the group no rest, and each route its own (`route GET /edit/path:path`)"), "{}", group);
     // Its edges: a rest at the end, alone, in a group's route, and a group's rest with `/`.
-    let mut it = app("route GET /files/*rest = rest\nroutes /docs { route GET /*p = p }\nroutes /all/*p { route GET / = p }\nroute GET /*any = `any ${any}`\n");
+    let mut it = app("route GET /files/rest:path = rest\nroutes /docs { route GET /p:path = p }\nroutes /all/p:path { route GET / = p }\nroute GET /any:path = `any ${any}`\n");
     assert_eq!(get(&mut it, "/files/a/b", &[]).text(), "a/b");
     assert_eq!(get(&mut it, "/files", &[]).text(), "");
     assert_eq!(get(&mut it, "/docs/x/y", &[]).text(), "x/y");
@@ -288,12 +288,12 @@ fn nothing_follows_a_rest() {
 fn typed_values_are_written_one_way() {
     let mut it = app(
         r#"
-route GET /n/:id(int) = `int ${id}`
-route GET /f/:x(float) = json.stringify({ x })
-route GET /d/:x(dec) = `dec ${x}`
-route GET /m/:x(num) = `num ${x}`
-route GET /s/:x(str) = json.stringify({ x })
-route GET /u/:x = json.stringify({ x })
+route GET /n/id:int = `int ${id}`
+route GET /f/x:float = json.stringify({ x })
+route GET /d/x:dec = `dec ${x}`
+route GET /m/x:num = `num ${x}`
+route GET /s/x:str = json.stringify({ x })
+route GET /u/x:str = json.stringify({ x })
 route GET /q ? { x: float } = json.stringify({ x })
 route GET /i ? { n: int } = `n ${n}`
 "#,
@@ -396,17 +396,17 @@ fn routes_no_request_reaches_are_said() {
             "7 a route under `/_quillo/` is never called: Quillo answers those paths itself, so pick another",
         ]
     );
-    assert_eq!(diags("route GET /u/:id = 1\nroute GET /u/:id(int) = 2\n").len(), 1);
-    assert_eq!(diags("route GET /v/:id(int) = 1\nroute GET /v/7 = 2\n").len(), 1);
-    assert_eq!(diags("route ANY /a/*rest = 1\nroute POST /a/b = 2\n").len(), 1);
+    assert_eq!(diags("route GET /u/id:str = 1\nroute GET /u/id:int = 2\n").len(), 1);
+    assert_eq!(diags("route GET /v/id:int = 1\nroute GET /v/7 = 2\n").len(), 1);
+    assert_eq!(diags("route ANY /a/rest:path = 1\nroute POST /a/b = 2\n").len(), 1);
     // Its edges: what a pattern or a type lets through, another method, a later general route.
     for ok in [
         "route GET /w ? { q: str } = 1\nroute GET /w = 2\n",
         "route POST /j { json: { a: int } } = a\nroute POST /j = 2\n",
-        "route GET /v/:id(int) = 1\nroute GET /v/new = 2\n",
+        "route GET /v/id:int = 1\nroute GET /v/new = 2\n",
         "route GET /x = 1\nroute POST /x = 2\n",
-        "route GET /p/7 = 1\nroute GET /p/:id(int) = 2\n",
-        "route GET /s/:a = 1\nroute GET /s/:a/:b = 2\n",
+        "route GET /p/7 = 1\nroute GET /p/id:int = 2\n",
+        "route GET /s/a:str = 1\nroute GET /s/a:str/b:str = 2\n",
         "routes /h { headers: { host: \"a.example\" } } { route GET /me = 1 }\nroute GET /h/me = 2\n",
     ] {
         assert!(diags(ok).is_empty(), "{} {:?}", ok, diags(ok));
@@ -462,14 +462,14 @@ fn mistakes_on_the_route_line_say_what_they_are() {
         ("fn g(r) = r\nroutes /admin with db | g { route GET /x = 1 }\n", "a group's middleware goes before `with`"),
         ("routes /x ? { q: str } { route GET /y = q }\n", "a group takes no query pattern"),
         ("fn g(r) = r\nroute GET /x | g = 1\n", "a route has no middleware of its own"),
-        ("route GET /a/:id(int)x = 1\n", "a path cannot hold `x` here"),
-        ("route GET /a:b = 1\n", "a path cannot hold `:` here: a parameter is a piece of its own, `/a/:b`"),
+        ("route GET /a/id:int.x = 1\n", "a path cannot hold `.` here"),
+        ("route GET /a:b = 1\n", "`b` is no type of a path parameter"),
         // `+`, `@` and the others a URL's path takes are taken since FEEDBACK53.md, Q-683.
         ("route GET /a'b = 1\n", "a path cannot hold `'` here"),
         ("route GET /a /b = 1\n", "a path has no spaces"),
-        ("route GET /:if = 1\n", "`:if` is no name the route can read"),
-        ("route GET /:1 = 1\n", "`:1` is no name the route can read"),
-        ("route GET /f/*for = 1\n", "`*for` is no name the route can read"),
+        ("route GET /if:str = 1\n", "`if` is no name the route can read"),
+        ("route GET /1:str = 1\n", "`1` is no name the route can read"),
+        ("route GET /f/for:path = 1\n", "`for` is no name the route can read"),
         ("routes /a { route GET /x = 1\n routes /b { } }\n", "this `routes` group has no routes in it"),
         ("fn g(r) = r\nroutes /a | g { }\n", "this `routes` group has no routes in it"),
     ] {
@@ -502,12 +502,12 @@ fn the_reviews_cases_for_middleware_and_patterns() {
 route POST /login { form: { password: str = "x", n: int } } = `[${password}]`
 fn tenant_ok(r) = r.headers["x-tenant"] == "1" ? r : reply 401 "tenant"
 fn admins(r) = r.headers["x-admin"] == "1" ? r : reply 403 "admins"
-routes /:tenant | tenant_ok { route GET /home = "home" }
+routes /tenant:str | tenant_ok { route GET /home = "home" }
 routes /admin | admins { route GET /users ? { page: int } = `users ${page}` }
 fn member_of(team) = (r) => team == 7 ? r : reply 403 "not your team"
-routes /t/:team(int) | member_of(team) { route GET /x = `team ${team}` }
+routes /t/team:int | member_of(team) { route GET /x = `team ${team}` }
 allow_cross_site("/payments/return")
-route POST /payments/:page = `page ${page}`
+route POST /payments/page:str = `page ${page}`
 "#,
     );
     // No secret and no value sent in a 400, under `--watch` either.
@@ -542,7 +542,7 @@ route POST /payments/:page = `page ${page}`
     assert_eq!(send(&mut it, "POST", "/payments%2Freturn", &cross, "a=1").status, 403);
     assert_eq!(send(&mut it, "POST", "/payments/return", &cross, "a=1").text(), "page return");
     // `num` takes no `-0`; a method named as the hidden route's is unknown.
-    let mut plain = app("route GET /n/:x(num) = `num ${x}`\nfn g(r) = r\nroutes /admin | g { route GET /users = \"u\" }\n");
+    let mut plain = app("route GET /n/x:num = `num ${x}`\nfn g(r) = r\nroutes /admin | g { route GET /users = \"u\" }\n");
     assert_eq!(get(&mut plain, "/n/-0", &[]).status, 404);
     assert_eq!(get(&mut plain, "/n/-0.5", &[]).text(), "num -0.5");
     assert_eq!(send(&mut plain, "__GUARD", "/admin/users", &[], "").status, 501);
@@ -551,10 +551,10 @@ route POST /payments/:page = `page ${page}`
 
 #[test]
 fn a_pattern_cannot_rebind_what_the_middleware_reads() {
-    let e = parse_error("fn member_of(team) = (r) => team == 7 ? r : reply 403 \"no\"\nroutes /t/:team(int) | member_of(team) {\n    route POST /move { json: { team: int } } = team\n}\n");
+    let e = parse_error("fn member_of(team) = (r) => team == 7 ? r : reply 403 \"no\"\nroutes /t/team:int | member_of(team) {\n    route POST /move { json: { team: int } } = team\n}\n");
     assert!(e.contains("this route's pattern binds `team`, which the group's middleware reads"), "{}", e);
     // Its edges: another name is fine, and `__request` is never a pattern's.
-    let mut it = app("fn g(r) = r.headers.ok == \"1\" ? r : reply 401 \"no\"\nroutes /a | g { route GET /q ? { __request: str } = \"q\" }\nfn member_of(team) = (r) => team == 7 ? r : reply 403 \"no\"\nroutes /t/:team(int) | member_of(team) { route POST /move { json: { to: int } } = `${team} ${to}` }\n");
+    let mut it = app("fn g(r) = r.headers.ok == \"1\" ? r : reply 401 \"no\"\nroutes /a | g { route GET /q ? { __request: str } = \"q\" }\nfn member_of(team) = (r) => team == 7 ? r : reply 403 \"no\"\nroutes /t/team:int | member_of(team) { route POST /move { json: { to: int } } = `${team} ${to}` }\n");
     assert_eq!(get(&mut it, "/a/q?__request=x", &[("ok", "1")]).text(), "q");
     assert_eq!(get(&mut it, "/a/q?__request=x", &[]).status, 401);
     assert_eq!(send(&mut it, "POST", "/t/7/move", &[("content-type", "application/json")], r#"{"to":3}"#).text(), "7 3");

@@ -182,7 +182,7 @@ type Order = { lines: list<Line>, tip: dec? }
 
 fn total(o: Order) -> dec = sum(o.lines | map((l) => l.price * l.qty)) + (o.tip ?? 0m)
 
-route GET /pay/:amount(dec) = { amount, doubled: amount * 2 }
+route GET /pay/amount:dec = { amount, doubled: amount * 2 }
 route GET /quote ? { amount: dec, rate: dec = 0.2m } = { amount, tax: round(amount * rate, 2) }
 route POST /orders { json: Order } = { total: total(json), lines: len(json.lines) }
 route POST /orders = respond(422, "not an order")

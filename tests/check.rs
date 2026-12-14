@@ -218,11 +218,11 @@ fn spread_attributes() {
 
 #[test]
 fn routes() {
-    one("route GET /a/:id/:id = id", "path parameter `id` appears twice");
+    one("route GET /a/id:str/id:str = id", "path parameter `id` appears twice");
     one("route GET /x = reply 999", "reply status must be an HTTP status code (200-599), got 999");
-    one("route GET /x/:id(int) = id + \"\" + nope", "unknown name `nope`");
-    clean("route GET /users/:id(int) ? { page: int = 1 } { json: { name: str } } = { id, page, name, path: request.path }");
-    clean("route GET /files/*path = path");
+    one("route GET /x/id:int = id + \"\" + nope", "unknown name `nope`");
+    clean("route GET /users/id:int ? { page: int = 1 } { json: { name: str } } = { id, page, name, path: request.path }");
+    clean("route GET /files/path:path = path");
 }
 
 #[test]
@@ -639,8 +639,8 @@ fn a_parse_error_comes_before_what_it_causes() {
 /// A route's wildcard starts with `/*`, which is not a comment there.
 #[test]
 fn a_wildcard_route_is_not_a_comment() {
-    clean("route GET /*rest = rest");
-    clean("route GET /files/*path = path");
+    clean("route GET /rest:path = rest");
+    clean("route GET /files/path:path = path");
 }
 
 

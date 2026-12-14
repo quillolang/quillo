@@ -530,8 +530,8 @@ component Host(n: int, now: bool) {
     state on = now
     <div><button #show @click={() => { on = true }}>show</button>{on ? <Big {n}/> : null}</div>
 }
-route GET /h/:n = <html><head><title>t</title></head><body><Host n={int(n)} now={true}/></body></html>
-route GET /b/:n = <html><head><title>t</title></head><body><Host n={int(n)} now={false}/></body></html>
+route GET /h/n:str = <html><head><title>t</title></head><body><Host n={int(n)} now={true}/></body></html>
+route GET /b/n:str = <html><head><title>t</title></head><body><Host n={int(n)} now={false}/></body></html>
 "###;
     let body = r#"const shows = () => {
       const xs = JSON.parse($("truth").textContent), got = [...$("l").children].map((e) => e.textContent);
@@ -782,7 +782,7 @@ route GET /h = page(true, false)
 route GET /b = page(false, false)
 route GET /hs = page(true, true)
 route GET /bs = page(false, true)
-route GET /inner/:n = <html><body>inner {n}</body></html>
+route GET /inner/n:str = <html><body>inner {n}</body></html>
 "###;
 
 const MOVES_BODY: &str = r#"const frames = () => [...document.querySelectorAll("iframe")];
@@ -957,7 +957,7 @@ component Host(now: bool) {
         {on ? <V {id}/> : <p #gone>gone</p>}
     </div>
 }
-route POST /t/set/:v(int) { db.exec("update t set v = ? where id = 1", v); "ok" }
+route POST /t/set/v:int { db.exec("update t set v = ? where id = 1", v); "ok" }
 route GET /h = <html><head><title>t</title></head><body><Host now={true}/></body></html>
 route GET /f = <html><head><title>t</title></head><body><Host now={false}/></body></html>
 "###;
@@ -1090,9 +1090,9 @@ component App() {
         {path == "/g" && on ? <V/> : <p #none>none</p>}
     </div>
 }
-route POST /t/set/:v(int) { db.exec("update t set v = ? where id = 1", v); "ok" }
+route POST /t/set/v:int { db.exec("update t set v = ? where id = 1", v); "ok" }
 route GET /g = <html><head><title>t</title></head><body><App/></body></html>
-route GET /g/:x = <html><head><title>t</title></head><body><App/></body></html>
+route GET /g/x:str = <html><head><title>t</title></head><body><App/></body></html>
 "###;
 
 #[test]
@@ -1353,7 +1353,7 @@ component App() {
     </div>
 }
 route GET /q = <html><head><title>t</title></head><body><App/></body></html>
-route GET /q/:x = <html><head><title>t</title></head><body><App/></body></html>
+route GET /q/x:str = <html><head><title>t</title></head><body><App/></body></html>
 "###;
 
 #[test]
@@ -1614,7 +1614,7 @@ fn a_card_dropped_into_another_list_hears_its_dragend() {
 // request. The server's side is tried with a
 // plain client, the page's in Chrome.
 
-const LIVE_SOCKET: &str = "route POST /bump/*t {\n    publish(t)\n    \"ok\"\n}\nroute GET / = \"ok\"\n";
+const LIVE_SOCKET: &str = "route POST /bump/t:path {\n    publish(t)\n    \"ok\"\n}\nroute GET / = \"ok\"\n";
 
 /// A server for one program, of the quillo `quillo()` gives, with its metrics.
 struct Served {
@@ -2067,15 +2067,15 @@ let outage = "window.__made = 0; window.__asks = []; window.__down = false; wind
 let late = "window.__made = 0; window.__opened = 0; { const Real = WebSocket; window.WebSocket = class { constructor(u) { window.__made++; this.readyState = 0; setTimeout(() => { if (this.readyState === 3) return; const r = this.r = new Real(u); r.onopen = (e) => { this.readyState = 1; window.__opened = performance.now(); if (this.onopen) this.onopen(e); }; r.onmessage = (e) => { if (this.onmessage) this.onmessage(e); }; r.onclose = (e) => { this.readyState = 3; if (this.onclose) this.onclose(e); }; }, 5000); } send(d) { if (this.r) this.r.send(d); } close() { this.readyState = 3; if (this.r) this.r.close(); } }; }"
 let old = "window.__made = 0; { const Real = WebSocket; window.WebSocket = class extends Real { constructor(...a) { super(...a); window.__made++; } set onmessage(f) { super.onmessage = (m) => f({ data: String(m.data).replace(',\"takes\":\"topics\"', '') }); } }; }"
 fn page(head: str) = <html><head><title>t</title><script>{raw(head)}</script></head><body><App/></body></html>
-route POST /t/a/:v(int) { db.exec("update a set v = ? where id = 1", v); "ok" }
-route POST /t/b/:v(int) { db.exec("update b set v = ? where id = 1", v); "ok" }
-route GET /m/:x = page(count)
-route GET /never/:x = page(never)
-route GET /late/:x = page(late)
-route GET /fails/:x = page(fails)
-route GET /outage/:x = page(outage)
-route GET /revive/:x = page(revive)
-route GET /old/:x = page(old)
+route POST /t/a/v:int { db.exec("update a set v = ? where id = 1", v); "ok" }
+route POST /t/b/v:int { db.exec("update b set v = ? where id = 1", v); "ok" }
+route GET /m/x:str = page(count)
+route GET /never/x:str = page(never)
+route GET /late/x:str = page(late)
+route GET /fails/x:str = page(fails)
+route GET /outage/x:str = page(outage)
+route GET /revive/x:str = page(revive)
+route GET /old/x:str = page(old)
 "###;
 
 /// The page script's helpers: what `#va` or `#vb` shows, how long until it shows a value, a write.
@@ -2436,7 +2436,7 @@ component Host(now: bool) {
     state k = 0
     <div><button #show @click={() => { on = true }}>show</button><button #again @click={() => { k += 1 }}>again</button>{on ? <E key={k}/> : null}</div>
 }
-route POST /t/mode/:m(int) { mode = m; "ok" }
+route POST /t/mode/m:int { mode = m; "ok" }
 route GET /f = <html><head><title>t</title></head><body><Host now={false}/></body></html>
 "###;
 
@@ -2858,7 +2858,7 @@ fn a_plain_request_that_fails_while_a_socket_connects_is_tried_again() {
 // timer hid the next toast of the same name early, and what a branch's timer started outlived the
 // branch. A parent's callback that a child's own `if` calls keeps its timer, as one a child's
 // handler calls does.
-const OWNERS: &str = r###"route GET /ticks/:n = events((send) => {
+const OWNERS: &str = r###"route GET /ticks/n:str = events((send) => {
     for i in range(100000) {
         send(i)
         sleep(100)
@@ -2978,7 +2978,7 @@ component P() {
     state r = live(load_p)
     <p #p class={{ behind: waiting(r) }}>{r == null ? "none" : r[0]}</p>
 }
-route POST /t/mode/:m(int) { mode = m; "ok" }
+route POST /t/mode/m:int { mode = m; "ok" }
 route GET /h = <html><head><title>t</title></head><body><P/></body></html>
 "###;
 
@@ -4030,7 +4030,7 @@ route GET /b = <html><head><title>t</title></head><body><Host now={false}/></bod
 // code, and they piled up as rows came and went, or as the part was shown again. The compiler stamps
 // a component's markup with that component now, and a part, or an `@mount`, is the code of the
 // component its stamp names: each keeps one interval while it is on the page, as on main.
-const STAMPS: &str = r###"route GET /ticks/:n = events((send) => {
+const STAMPS: &str = r###"route GET /ticks/n:str = events((send) => {
     for i in range(100000) {
         send(i)
         sleep(100)

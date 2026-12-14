@@ -7,5 +7,5 @@
 
 db.open("front.db")
 service ledger = "ledger.qwe"
-route GET /post/:who = ledger.later.post(who)
+route GET /post/who:str = ledger.later.post(who)
 route GET /waiting = `calls waiting: ${len(db.query("select id from _quillo_later"))}`

@@ -24,17 +24,17 @@ fn quillo() -> PathBuf {
 
 const PROGRAM: &str = r#"route GET / = "home"
 route GET /after = "after"
-route GET /slow/:ms(int) {
+route GET /slow/ms:int {
     sleep(ms)
     return "slow"
 }
-route GET /stream/:n(int)/:ms(int) = events((send) => {
+route GET /stream/n:int/ms:int = events((send) => {
     for i in range(n) {
         send({ i, s: "é😀" })
         sleep(ms)
     }
 })
-route GET /quiet/:ms(int) = events((send) => {
+route GET /quiet/ms:int = events((send) => {
     sleep(ms)
 })
 route POST /posted = events((send) => {
@@ -46,7 +46,7 @@ route GET /closing = stream((send) => {
     send("b")
 }, { headers: { connection: "Close" } })
 route GET /closing-whole = respond(200, "ab", { connection: "close" })
-route GET /big/:n(int) = repeat("x", n)
+route GET /big/n:int = repeat("x", n)
 "#;
 
 /// `IDLE` as these tests make it.
@@ -787,7 +787,7 @@ fn boom(n) {
     return f(len(big)) + unwrap(err("no"))
 }
 route GET /fails = boom(1)
-route GET /match/:n(int) = match n {
+route GET /match/n:int = match n {
     1 => {
         let big = rows()
         let f = (x) => x + 1
@@ -856,7 +856,7 @@ fn pick(v) {
     }
 }
 route GET /match-bind = `${pick({ data: rows() })}`
-route GET /param/:n {
+route GET /param/n:str {
     let big = rows()
     n = () => len(big)
     return `${len(big)}`

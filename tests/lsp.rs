@@ -805,7 +805,7 @@ fn completion_offers_the_variables_in_scope() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let dir = dir.canonicalize().unwrap();
-    let src = "fn other(far) {\n    let elsewhere = far\n    elsewhere\n}\n\nfn f(first, second) {\n    let early = first\n    if early {\n        let inner = second\n        inner\n    }\n    let late = early\n    for item in [late] {\n        item\n    }\n    late\n}\n\nroute GET /rooms/:room {\n    let found = room\n    found\n}\n";
+    let src = "fn other(far) {\n    let elsewhere = far\n    elsewhere\n}\n\nfn f(first, second) {\n    let early = first\n    if early {\n        let inner = second\n        inner\n    }\n    let late = early\n    for item in [late] {\n        item\n    }\n    late\n}\n\nroute GET /rooms/room:str {\n    let found = room\n    found\n}\n";
     std::fs::write(dir.join("main.qwe"), src).unwrap();
     let uri = format!("file://{}/main.qwe", dir.display());
     let mut c = Client::start();

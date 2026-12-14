@@ -457,7 +457,7 @@ fn q1015_markup_given_with_return() {
 /// keeps nothing of `/b` (FEEDBACK79.md, Q-1251, found by the coverage tests of feedback72-81).
 #[test]
 fn q1251_dots_a_plain_template_a_rest_and_a_typed_piece() {
-    let src = "route GET / = <nav>\n    <a href=\"/a/../b\">up</a>\n    <a href={`/nowhere`}>tpl</a>\n    <a href={`/about`}>tpl ok</a>\n    <a href={`/assets/${1}`}>asset</a>\n    <a href={`/u/7/${1}`}>posts</a>\n    <a href={`/u/x/${1}`}>bad id</a>\n    <a href=\"/about\">about</a>\n    <a href=\"/abou\">near</a>\n</nav>\nroute GET /about/team = \"team\"\nroute GET /assets/*path = files(\"public\", path)\nroute GET /u/:id(int)/posts = \"posts\"\n";
+    let src = "route GET / = <nav>\n    <a href=\"/a/../b\">up</a>\n    <a href={`/nowhere`}>tpl</a>\n    <a href={`/about`}>tpl ok</a>\n    <a href={`/assets/${1}`}>asset</a>\n    <a href={`/u/7/${1}`}>posts</a>\n    <a href={`/u/x/${1}`}>bad id</a>\n    <a href=\"/about\">about</a>\n    <a href=\"/abou\">near</a>\n</nav>\nroute GET /about/team = \"team\"\nroute GET /assets/path:path = files(\"public\", path)\nroute GET /u/id:int/posts = \"posts\"\n";
     says(
         src,
         &[
@@ -508,7 +508,7 @@ fn q1022_class_attributes_spaced_or_cut_short() {
     let app = App::new(
         "html-classes",
         &[
-            ("main.qwe", "route GET /*path = files(\"public\", path)\n"),
+            ("main.qwe", "route GET /path:path = files(\"public\", path)\n"),
             ("public/index.html", "<p>a class act</p>\n<p class = \"spaced\">x</p>\n<p class=\n  \"wrapped\">y</p>\n<p class="),
             ("public/style.css", ".act { }\n.spaced { }\n.wrapped { }\n.lonely { }\n"),
         ],
@@ -527,7 +527,7 @@ fn q1022_class_attributes_spaced_or_cut_short() {
 /// feedback72-81)
 #[test]
 fn q1019_a_sheet_without_focus_beside_one_with_it() {
-    let page = "route GET / = <html><head><link rel=\"stylesheet\" href=\"/s.css\"/></head><body><button.b>a</button></body></html>\nroute GET /*path = files(\"public\", path)\n";
+    let page = "route GET / = <html><head><link rel=\"stylesheet\" href=\"/s.css\"/></head><body><button.b>a</button></body></html>\nroute GET /path:path = files(\"public\", path)\n";
     let app = App::new("focus", &[("main.qwe", page), ("public/a.css", ".b { color: red }\n"), ("public/s.css", "button { color: blue }\n:focus { outline: none }\n")]);
     assert_eq!(app.check("main.qwe"), ["public/s.css:2 warning: `outline: none` on `:focus` takes the keyboard's ring away everywhere: style `:focus-visible` instead"]);
 }
@@ -540,9 +540,9 @@ fn q1022_a_folder_given_as_a_value() {
     fn files(main: &str) -> [(&str, &str); 3] {
         [("main.qwe", main), ("site/page.html", "<p class=\"served\">x</p>\n"), ("public/style.css", ".served { }\n")]
     }
-    let app = App::new("folder-value", &files("let dir = \"site\"\nroute GET /site/*path = files(dir, path)\nroute GET /*path = files(\"public\", path)\n"));
+    let app = App::new("folder-value", &files("let dir = \"site\"\nroute GET /site/path:path = files(dir, path)\nroute GET /path:path = files(\"public\", path)\n"));
     assert_eq!(app.check("main.qwe"), ["public/style.css:1 warning: `.served` is styled here, but nothing in the program writes it"]);
-    let app = App::new("folder-literal", &files("route GET /site/*path = files(\"site\", path)\nroute GET /*path = files(\"public\", path)\n"));
+    let app = App::new("folder-literal", &files("route GET /site/path:path = files(\"site\", path)\nroute GET /path:path = files(\"public\", path)\n"));
     assert_eq!(app.check("main.qwe"), Vec::<String>::new());
 }
 
@@ -557,7 +557,7 @@ fn q1022_the_served_pages_stop_at_16_mb() {
         let app = App::new(
             &format!("room-{}", extra),
             &[
-                ("main.qwe", "route GET /big/*path = files(\"big\", path)\nroute GET /site/*path = files(\"site\", path)\nroute GET /*path = files(\"public\", path)\n"),
+                ("main.qwe", "route GET /big/path:path = files(\"big\", path)\nroute GET /site/path:path = files(\"site\", path)\nroute GET /path:path = files(\"public\", path)\n"),
                 ("site/page.html", late),
                 ("public/style.css", ".late { }\n"),
             ],
@@ -576,7 +576,7 @@ fn q1022_the_served_pages_stop_at_16_mb() {
 #[test]
 fn q1022_a_served_folder_gives_at_most_4096_pages() {
     for n in [4096usize, 4097] {
-        let app = App::new(&format!("cap-{}", n), &[("main.qwe", "route GET /site/*path = files(\"site\", path)\nroute GET /*path = files(\"public\", path)\n")]);
+        let app = App::new(&format!("cap-{}", n), &[("main.qwe", "route GET /site/path:path = files(\"site\", path)\nroute GET /path:path = files(\"public\", path)\n")]);
         let mut sheet = String::new();
         for i in 0..n {
             app.put(&format!("site/p{}.html", i), format!("<p class=\"c{}\">x</p>\n", i).as_bytes());
@@ -606,7 +606,7 @@ fn q1022_a_link_whose_real_path_is_too_long() {
     use std::os::unix::fs::symlink;
     let app = App::new(
         "long-path",
-        &[("main.qwe", "route GET /*path = files(\"public\", path)\n"), ("public/style.css", ".deep { }\n.card { }\n"), ("public/index.html", "<p class=\"card\">x</p>\n")],
+        &[("main.qwe", "route GET /path:path = files(\"public\", path)\n"), ("public/style.css", ".deep { }\n.card { }\n"), ("public/index.html", "<p class=\"card\">x</p>\n")],
     );
     // Each system call's path stays short: `s` stands for three pieces of 240 letters, and two
     // more are made through it, so the folder's real path is four pieces deep in `a`.

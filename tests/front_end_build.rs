@@ -17,10 +17,10 @@ const MAIN: &str = r#"
 server fn add_note(text: str) = `saved ${text}`
 
 route GET /api/hello = { ok: true }                                    // the program's routes first
-route GET /assets/*path = files("dist/assets", path, { cache: "1y" })   // Vite's hashed files
+route GET /assets/path:path = files("dist/assets", path, { cache: "1y" })   // Vite's hashed files
 route GET /favicon.ico = file("dist/favicon.ico")                       // each file of public/
 route GET /robots.txt = file("dist/robots.txt")
-route GET /*path = file("dist/index.html")                              // the app's own paths
+route GET /path:path = file("dist/index.html")                              // the app's own paths
 route GET /never = "shadowed by the catch-all"
 "#;
 
@@ -66,7 +66,7 @@ fn a_built_app_answers_its_deep_links_with_its_page() {
     let check = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["check", "main.qwe"]).current_dir(&d).stdin(Stdio::null()).output().unwrap();
     let said = String::from_utf8_lossy(&check.stderr).into_owned() + &String::from_utf8_lossy(&check.stdout);
     assert!(check.status.success(), "a warning, not an error: {}", said);
-    assert!(said.contains("main.qwe:9: warning: this route is never reached: `GET /*path` (line 8) takes every request it would"), "{}", said);
+    assert!(said.contains("main.qwe:9: warning: this route is never reached: `GET /path:path` (line 8) takes every request it would"), "{}", said);
 
     // The hashed files are kept for a year; the ones at the top are asked for each time.
     let js = get("/assets/index-3f9a1c.js");
@@ -123,7 +123,7 @@ fn a_built_app_misses_stay_misses_and_its_page_answers_as_a_file() {
 #[test]
 fn not_found_and_quillo_serve_answer_a_deep_link_with_a_404() {
     // Why the guide's catch-all is `file()`: the folder's page for a miss goes out as a 404.
-    let d = build("not-found", "route GET /*path = files(\"dist\", path, { not_found: \"index.html\" })\n");
+    let d = build("not-found", "route GET /path:path = files(\"dist\", path, { not_found: \"index.html\" })\n");
     let s = support::serve(&d.join("main.qwe"), &[]);
     let deep = send(s.port, "GET", "/products/42", &[], "");
     // The page as built, but as a miss. It had the prefetching script added until FEEDBACK69.md,

@@ -35,7 +35,7 @@ fn sent<'a>(r: &'a HttpResponse, name: &str) -> Option<&'a str> {
 }
 
 const FILES: &str = r#"route GET / = <html><head><link rel="stylesheet" href="/static/a.css"/></head><body><a href="/two">two</a></body></html>
-route GET /static/*path = files("public", path)
+route GET /static/path:path = files("public", path)
 route GET /one = file("public/a.css")
 route GET /own = respond(200, "version one", { etag: "\"v1\"" })
 route GET /asked = (request.headers["if-none-match"] ?? "none") + " " + (request.headers["if-modified-since"] ?? "none") + " " + (request.headers["x-kept"] ?? "none")
@@ -105,7 +105,7 @@ fn a_routes_own_etag_is_answered_whole_and_the_program_sees_neither_header() {
 #[test]
 fn a_large_file_asked_for_again_is_sent_whole_and_a_range_stays_a_range() {
     let big = vec![7u8; 2 << 20];
-    let p = open("big", "route GET /static/*path = files(\"public\", path)\n", &[("public/big.bin", &big)]);
+    let p = open("big", "route GET /static/path:path = files(\"public\", path)\n", &[("public/big.bin", &big)]);
     let first = ask(&p, "GET", "/static/big.bin", &[]);
     assert_eq!((first.status, first.body.len()), (200, big.len()));
     let etag = sent(&first, "etag").unwrap().to_string();
@@ -118,14 +118,14 @@ fn a_large_file_asked_for_again_is_sent_whole_and_a_range_stays_a_range() {
     p.stop();
 }
 
-const OWN: &str = r#"route GET /s/:code(int) = respond(code, "the program's own")
+const OWN: &str = r#"route GET /s/code:int = respond(code, "the program's own")
 route GET /moved = respond(301, "", { location: "/there" })
 route GET /Moved = respond(302, "", { "Location": "/there" })
 route GET /redirected = redirect("/there")
 route GET /nowhere = respond(302, "", { location: "" })
 route GET /blank = respond(302, "", { location: "   " })
 route GET /there = "there"
-route POST /form/:code(int) = respond(code, "posted")
+route POST /form/code:int = respond(code, "posted")
 route POST /form-moved = redirect("/there")
 "#;
 
@@ -397,7 +397,7 @@ mod q1971 {
     /// The report's route: one warning at its line, naming the element, and the check passes.
     #[test]
     fn a_fallback_after_an_element_is_warned_of() {
-        let src = "type Account = { id: int, name: str }\nfn find_account(id: int) -> Account? {\n    return id == 1 ? { id: 1, name: \"Checking\" } : null\n}\n\nview AccountPage(id: int) {\n    let a = find_account(id) ?? return null\n    return <h1>{a.name}</h1>\n}\n\nroute GET /a/:id(int) = <AccountPage id={id}/> ?? reply 404 \"no such account\"\n";
+        let src = "type Account = { id: int, name: str }\nfn find_account(id: int) -> Account? {\n    return id == 1 ? { id: 1, name: \"Checking\" } : null\n}\n\nview AccountPage(id: int) {\n    let a = find_account(id) ?? return null\n    return <h1>{a.name}</h1>\n}\n\nroute GET /a/id:int = <AccountPage id={id}/> ?? reply 404 \"no such account\"\n";
         let (ok, out) = check("report", src);
         assert!(ok, "{}", out);
         assert_eq!(out.matches("warning:").count(), 1, "{}", out);
@@ -427,7 +427,7 @@ mod q1971 {
     #[test]
     fn a_fallback_after_what_may_be_null_is_not_warned_of() {
         for (name, src) in [
-            ("call", "fn page(id: int) {\n    return id == 1 ? <h1>one</h1> : null\n}\nroute GET /a/:id(int) = page(id) ?? reply 404 \"no such account\"\n"),
+            ("call", "fn page(id: int) {\n    return id == 1 ? <h1>one</h1> : null\n}\nroute GET /a/id:int = page(id) ?? reply 404 \"no such account\"\n"),
             ("choice", "fn f(on: bool) {\n    return (on ? <p>a</p> : null) ?? <p>b</p>\n}\nprint(f(true))\n"),
             ("name", "fn f(on: bool) {\n    let x = on ? <p>a</p> : null\n    return x ?? \"none\"\n}\nprint(f(true))\n"),
             ("right", "fn f(x: str?) {\n    return x ?? <p>none</p>\n}\nprint(f(null))\n"),

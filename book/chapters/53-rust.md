@@ -22,7 +22,7 @@ pub fn brightness(path: &str) -> Result<f64, String> {
 ```quillo
 use "imaging.qwer"
 
-route GET /photos/:name = { brightness: brightness(`photos/${name}.jpg`)? }
+route GET /photos/name:str = { brightness: brightness(`photos/${name}.jpg`)? }
 ```
 
 - Values cross as Quillo has them: `i64` and the other integers up to 64 bits are `int`

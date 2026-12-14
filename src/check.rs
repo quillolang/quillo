@@ -1762,7 +1762,7 @@ fn route_covers(e: &RouteDef, r: &RouteDef) -> bool {
             // goes on (FEEDBACK53.md, Q-683).
             (Seg::Param(_, None, p), Seg::Lit(l)) => l.strip_prefix(p.as_str()).is_some_and(|v| p.is_empty() || !v.is_empty()),
             (Seg::Param(_, None, p), Seg::Param(_, _, q)) => q.starts_with(p.as_str()),
-            // Typed, the prefix is part of the text checked: `/:id(int)` does not take `/~5`
+            // Typed, the prefix is part of the text checked: `/id:int` does not take `/~5`
             // (found in review). A type takes another's every piece where all the text that one
             // takes, it does too (`float` an `int`'s; `str` any piece, an untyped parameter's too)
             // (FEEDBACK113.md, Q-1796; branch feedback113).
@@ -5071,7 +5071,7 @@ impl Checker {
         }
         crate::privacy::rename_as(&mut stmts, names, "a name another file has too")?;
         // Each route by its line and its path as linking renamed it, which two on one line do not
-        // share (found in review: by line alone, `route GET /a/:p = ...; route GET /b = ...` were one).
+        // share (found in review: by line alone, `route GET /a/p:str = ...; route GET /b = ...` were one).
         for (i, path, shown) in routes {
             if let Stmt::Route(r) = &stmts[i] {
                 self.written_routes.insert((Arc::from(file), r.line, route_path(r)), (path, shown));
@@ -15852,7 +15852,7 @@ impl Checker {
                 if let Expr::Ident(n, _) = p {
                     let the_routes = self.scopes.iter().rposition(|s| s.contains_key(&**n)).map_or(false, |i| i + 1 == self.text_params_depth);
                     if the_routes && self.text_params.iter().any(|t| t == &**n) && other.bits != 0 && other.bits & !(INT | FLOAT | NIL) == 0 {
-                        self.warn(format!("`{n}` is text from the path, so this does not add numbers: declare `:{n}(int)` to work with it as a number"));
+                        self.warn(format!("`{n}` is text from the path, so this does not add numbers: write `{n}:int` in the path to work with it as a number"));
                         return;
                     }
                 }
@@ -18725,7 +18725,8 @@ impl Checker {
                                 let p: &str = p;
                                 let v = p.strip_prefix(prefix.as_str()).unwrap_or(p);
                                 if v.is_empty() || ty.as_ref().is_some_and(|t| crate::interp::coerce(t, v).is_none()) {
-                                    s.push_str(&format!("{}:{}{}", prefix, n, ty.as_ref().map_or(String::new(), |t| format!("({})", t))));
+                                    // As the path writes it (FEEDBACK127.md, Q-2073; branch feedback123-130).
+                                    s.push_str(&format!("{}{}:{}", prefix, n, ty.as_deref().unwrap_or("str")));
                                 } else {
                                     s.push_str(&format!("{}{}", prefix, v));
                                 }
@@ -20680,9 +20681,8 @@ fn route_path(r: &RouteDef) -> String {
         s.push('/');
         match seg {
             Seg::Lit(l) => s.push_str(l),
-            Seg::Param(n, Some(t), p) => s.push_str(&format!("{}:{}({})", p, n, t)),
-            Seg::Param(n, None, p) => s.push_str(&format!("{}:{}", p, n)),
-            Seg::Rest(n) => s.push_str(&format!("*{}", n)),
+            Seg::Param(n, t, p) => s.push_str(&format!("{}{}:{}", p, n, t.as_deref().unwrap_or("str"))),
+            Seg::Rest(n) => s.push_str(&format!("{}:path", n)),
         }
     }
     if s.is_empty() {

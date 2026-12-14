@@ -6,4 +6,4 @@
 // `.card` warning is right (nothing writes it); `.hero` is written by public/index.html.
 
 // A static site: the program serves public/, whose page writes .hero.
-route GET /*path = files("public", path)
+route GET /path:path = files("public", path)

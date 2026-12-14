@@ -787,10 +787,107 @@ fn script_line(all: &[Respell], file: &str, line: u32) -> Result<String, String>
     })
 }
 
+/// The files `quillo fix` writes, each as it leaves it. A file is one file by whatever name a
+/// line of the program reaches it (`lib/a.qwe`, `./lib/a.qwe`, a link's): its paths are
+/// rewritten under one name and its imports written under another, into one text
+/// (FEEDBACK127.md, Q-2073; branch feedback123-130).
+#[derive(Default)]
+struct Written {
+    /// By the file's real path: the name it was first met by, and its text.
+    files: BTreeMap<PathBuf, (String, String)>,
+}
+
+impl Written {
+    fn real(f: &str) -> PathBuf {
+        std::fs::canonicalize(f).unwrap_or_else(|_| PathBuf::from(f))
+    }
+
+    fn has(&self, f: &str) -> bool {
+        self.files.contains_key(&Written::real(f))
+    }
+
+    fn get(&self, f: &str) -> Option<String> {
+        self.files.get(&Written::real(f)).map(|(_, text)| text.clone())
+    }
+
+    fn insert(&mut self, f: &str, text: String) {
+        self.files.entry(Written::real(f)).or_insert_with(|| (f.to_string(), String::new())).1 = text;
+    }
+
+    /// The names, in their order.
+    fn names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.files.values().map(|(n, _)| n.as_str()).collect();
+        names.sort();
+        names
+    }
+
+    fn write(&self) -> Result<(), String> {
+        let mut by_name: Vec<&(String, String)> = self.files.values().collect();
+        by_name.sort();
+        for (f, text) in by_name {
+            std::fs::write(f, text).map_err(|e| format!("cannot write {}: {}", crate::confirm::escaped(f), e))?;
+        }
+        Ok(())
+    }
+}
+
+/// `text` with each of `fixes`' path pieces written as it is now (`:id(int)` as `id:int`), and
+/// how many were: one whose place no longer holds what was read there stays as it is.
+fn paths_rewritten(text: &str, fixes: &[crate::parser::PathFix]) -> (String, usize) {
+    let (bom, text) = without_bom(text);
+    let mut lines: Vec<Vec<char>> = text.split('\n').map(|l| l.chars().collect()).collect();
+    let mut n = 0;
+    // From the end of each line: a piece rewritten moves those after it.
+    for f in fixes.iter().rev() {
+        let old: Vec<char> = f.old.chars().collect();
+        let Some(line) = lines.get_mut(f.line as usize - 1) else { continue };
+        if line.get(f.col..f.col + old.len()) == Some(&old[..]) {
+            line.splice(f.col..f.col + old.len(), f.new.chars());
+            n += 1;
+        }
+    }
+    (format!("{}{}", bom, lines.iter().map(|l| l.iter().collect::<String>()).collect::<Vec<_>>().join("\n")), n)
+}
+
+/// The path pieces of `text` written as 0.9.3 and before wrote them, as the parser meets them
+/// (a route's line in a text or a comment is none).
+fn old_paths(text: &str) -> Vec<crate::parser::PathFix> {
+    crate::parser::noting_path_fixes(true);
+    let _ = crate::parser::Parser::new(without_bom(text).1).parse_program();
+    crate::parser::noting_path_fixes(false)
+}
+
 /// `quillo fix`: writes the `import` each file needs for the names it uses and does not
-/// take, and turns a `use` written as 0.6 did around. Says what it did, a line each.
+/// take, turns a `use` written as 0.6 did around, and writes each route's path as it is
+/// written now, `/users/:id(int)` as `/users/id:int`, `/u/:name` as `/u/name:str` and `/f/*rest`
+/// as `/f/rest:path` (FEEDBACK127.md, Q-2073; branch feedback123-130). Says what it did, a
+/// line each.
 pub fn fix(main: &Path) -> Result<Vec<String>, String> {
-    let a = crate::check::check_file_opts(main, Default::default(), crate::check::Options::plain());
+    // A path written as before is an error everywhere but here, where the program is read
+    // with them, and each file's are then found and written.
+    crate::parser::noting_path_fixes(true);
+    let (a, read_too) = crate::error::noting_reads(|| crate::check::check_file_opts(main, Default::default(), crate::check::Options::plain()));
+    crate::parser::noting_path_fixes(false);
+    // Each file as this leaves it, under the name it was first met by: a file met by two names
+    // (`lib/a.qwe`, `./lib/a.qwe`) is one file, written once.
+    let mut files: Written = Written::default();
+    let mut said = Vec::new();
+    // Every file the check read: the program's, and those of the programs it mounts and calls
+    // as services, whose paths the start reads as well.
+    let of_the_program = a.files.iter().cloned().chain([main.to_string_lossy().into_owned()]).chain(read_too.iter().map(|p| p.to_string_lossy().into_owned()));
+    for f in of_the_program.filter(|f| f.ends_with(".qwe")) {
+        if files.has(&f) {
+            continue;
+        }
+        let Ok(text) = crate::error::read_source(&f) else { continue };
+        let found = old_paths(&text);
+        let (now, n) = paths_rewritten(&text, &found);
+        if n > 0 {
+            said.extend(found.iter().map(|p| crate::confirm::escaped(&format!("{}:{}: {} (was {})", f, p.line, p.new, p.old)).into_owned()));
+            files.insert(&f, now);
+        }
+    }
+    let paths_written = said.len();
     // Under a `quillo.confirmed` a name a file uses and does not take is an error, not the warning
     // it is elsewhere (`Analysis::untaken`), and writing its import is what this is for: it stopped
     // on it, so a held program could not be fixed. Each such error whose import this writes is
@@ -812,22 +909,27 @@ pub fn fix(main: &Path) -> Result<Vec<String>, String> {
         // The file's name and the message as a terminal shows them, as `quillo check` shows them
         // (Diagnostic's Display): a file named `kit/x\u{1b}[2Ky.qwe` was printed as it was
         // (FEEDBACK83.md, Q-1300 D.2, found by the review of 2a1d3f7; branch feedback82-85).
-        return Err(format!("{}:{}: {}{}", crate::confirm::escaped(&d.file), d.line, shown_lines(&d.message), elsewhere));
+        // The paths are written all the same: with them as they were, `quillo check` says
+        // nothing of the program but its first old path.
+        let mut paths = String::new();
+        if paths_written > 0 {
+            files.write()?;
+            paths = format!("\n({} written as paths are now, in {}; this error is what is left)", if paths_written == 1 { "1 path piece is".to_string() } else { format!("{} path pieces are", paths_written) }, files.names().iter().map(|f| crate::confirm::escaped(f).into_owned()).collect::<Vec<_>>().join(", "));
+        }
+        return Err(format!("{}:{}: {}{}{}", crate::confirm::escaped(&d.file), d.line, shown_lines(&d.message), elsewhere, paths));
     }
     // What the held program reached unconfirmed before: the imports may make a file a taken one,
     // whose routes are then held, which is said after (`confirm::fix_note`).
     let before = if a.untaken.is_empty() { None } else { crate::confirm::left_unconfirmed(main) };
-    let mut files: BTreeMap<String, String> = BTreeMap::new();
-    let mut said = Vec::new();
     // A file as it stands: as this has left it, or as it is.
-    let read = |files: &BTreeMap<String, String>, f: &str| files.get(f).cloned().map_or_else(|| crate::error::read_source(f).map_err(|e| format!("cannot read {}: {}", crate::confirm::escaped(f), e)), Ok);
+    let read = |files: &Written, f: &str| files.get(f).map_or_else(|| crate::error::read_source(f).map_err(|e| format!("cannot read {}: {}", crate::confirm::escaped(f), e)), Ok);
     let mut respell = a.respell.clone();
     respell.sort_by(|x, y| (&x.file, x.line).cmp(&(&y.file, y.line)));
     respell.dedup_by(|x, y| (&x.file, x.line) == (&y.file, y.line));
     // From the end of each file: one that takes two lines moves those after it.
     for r in respell.iter().rev() {
         let text = read(&files, &r.file)?;
-        files.insert(r.file.clone(), respelled(&text, r));
+        files.insert(&r.file, respelled(&text, r));
     }
     // Each line as a terminal shows it, as the error above (Q-1300 D.2).
     said.extend(respell.iter().map(|r| crate::confirm::escaped(&format!("{}:{}: {}", r.file, r.line, r.written().replace("\n   ", ""))).into_owned()));
@@ -853,11 +955,9 @@ pub fn fix(main: &Path) -> Result<Vec<String>, String> {
             text = with_use(&text, &line);
             said.push(crate::confirm::escaped(&format!("{}: {}", f, line.replace("\n   ", ""))).into_owned());
         }
-        files.insert(f.to_string(), text);
+        files.insert(f, text);
     }
-    for (f, text) in files {
-        std::fs::write(&f, text).map_err(|e| format!("cannot write {}: {}", crate::confirm::escaped(&f), e))?;
-    }
+    files.write()?;
     if let Some(b) = before {
         said.extend(crate::confirm::fix_note(main, &b));
     }

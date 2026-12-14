@@ -41,7 +41,7 @@ each builtin's edge cases are only there. Rules for working on a Quillo program:
 | `main.qwe` | the program: what it opens, the files it uses, its routes |
 | `lib/*.qwe`, `ui/*.qwe` | its parts, by convention: helpers and server fns; views and components |
 | `migrations/NNN_name.sql` | the database's tables, run once each, in order, by `db.migrate("migrations")` |
-| `public/` | files served as they are (with a route: `route GET /assets/*path = files("public", path)`) |
+| `public/` | files served as they are (with a route: `route GET /assets/path:path = files("public", path)`) |
 | `*.qwer`, `*.rs` *(since 0.7)* | Rust a program `use`s (`quillo install <name>` fetches a `.qwer` plugin from quillolang.org/plugins) |
 | `quillo.policy` | what this program may do, narrowed further (TOML); `quillo policy` shows every layer in force |
 | `quillo.confirmed` *(since 0.8.11)* | what each file was confirmed to reach (hosts, paths, scripts, Rust files by SHA-256), written by `quillo confirm` and committed; `run` holds the program to it, and `quillo check` fails on what it leaves out. Never write it by hand to make a check pass: ask the user to run `quillo confirm` |
@@ -200,7 +200,7 @@ import lib/notes.qwe use load_notes, add_note
 ```quillo
 route GET /hello = "Hello"                                   // text
 route GET /api/todos with db = db.query("select * from todos")   // a list or map is JSON
-route GET /todos/:id(int) with db {
+route GET /todos/id:int with db {
     let t = db.one("select * from todos where id = ?", id)
     t ?? respond(404, "no such todo")
 }
@@ -210,7 +210,7 @@ route POST /todos { form: { text: str } } with db {
     redirect("/")
 }
 route POST /api/users { json: User } = respond(201, save(json))      // body made a User
-route GET /assets/*path = files("public", path)
+route GET /assets/path:path = files("public", path)
 ```
 
 - A route gives: HTML (200 html), a string (200 text), a map, list, number or bool

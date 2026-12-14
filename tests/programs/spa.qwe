@@ -185,7 +185,7 @@ button:disabled { opacity: .4; cursor: default; }
 `
 
 // Every path renders the app; the server answers 404 for unknown ones.
-route GET /*rest {
+route GET /rest:path {
     let page =
         <html>
             <head>

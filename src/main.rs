@@ -425,7 +425,7 @@ fn program_and_flags(args: &[String]) -> Result<(String, Vec<String>), String> {
     let ext = Path::new(&named).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let folder = Path::new(&named).parent().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty()).unwrap_or_else(|| ".".into());
     match ext.as_str() {
-        "html" | "htm" => return Err(format!("{} is HTML, not a Quillo program: serve its folder as it is with `quillo serve {}`, or from a program with `route GET /*path = files(\"{}\", path)`", named, folder, folder)),
+        "html" | "htm" => return Err(format!("{} is HTML, not a Quillo program: serve its folder as it is with `quillo serve {}`, or from a program with `route GET /file:path = files(\"{}\", file)`", named, folder, folder)),
         "md" | "markdown" => return Err(format!("{} is Markdown, not a Quillo program: show it as a page with `route GET / = markdown_page(read_file(\"{}\"))`, or serve its folder with `quillo serve {}`", named, named, folder)),
         "rs" | "qwer" => return Err(format!("{} is Rust, not a Quillo program: a program uses it with `use \"{}\"`, and calls its `pub fn`s", named, Path::new(&named).file_name().map_or(named.clone(), |n| n.to_string_lossy().into_owned()))),
         "css" | "js" | "mjs" | "json" | "txt" | "xml" | "csv" | "svg" => return Err(format!("{} is not a Quillo program (a .qwe file): serve it with `file(\"{}\")` in a route, or its folder with `quillo serve {}`", named, named, folder)),
@@ -510,7 +510,7 @@ fn serve(args: &[String]) -> i32 {
         return 2;
     }
     let program = Path::new(&dir).join(".quillo-serve.qwe");
-    quillo::error::set_virtual(program.clone(), "route GET /*path = files(\".\", path)\n".into());
+    quillo::error::set_virtual(program.clone(), "route GET /file:path = files(\".\", file)\n".into());
     // Its URLs are its own (FEEDBACK55.md, Q-721; branch feedback55).
     quillo::builtins::SERVES_FOLDER.store(true, std::sync::atomic::Ordering::Relaxed);
     run(&program.to_string_lossy(), &flags)

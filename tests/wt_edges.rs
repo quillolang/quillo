@@ -225,7 +225,7 @@ channel.on("chat", (m, p) => {
 })
 media.on("cam", { publish: (p) => true, watch: (p) => true })
 route GET /heard = heard
-route GET /say/:n(int) {
+route GET /say/n:int {
     let sent = 0
     for i in 0..n {
         sent = channel.broadcast("chat", `line ${i}`, { reliable: true })
@@ -628,7 +628,7 @@ channel.on("room", (m, p) => {
 })
 route GET /said = said
 route GET /in-room = channel.peers("room")
-route GET /to/:who = str(channel.send("room", who, "by id"))
+route GET /to/who:str = str(channel.send("room", who, "by id"))
 route GET /all = str(channel.broadcast("room", "to all", { reliable: true }))
 "#;
 

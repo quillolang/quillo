@@ -298,7 +298,7 @@ route POST /f { form: { s: str } } = <Box style={s}/>
 route POST /j { json: { s: any } } = <Box style={s}/>
 route GET /h = <Box style={request.headers["x-s"]}/>
 route GET /c = <Box style={request.cookies.s}/>
-route GET /p/:s = <Box style={s}/>
+route GET /p/s:str = <Box style={s}/>
 route GET /e = <Box style={env("CSS_PROBE")}/>
 route GET /file = <Box style={read_file("s.txt")}/>
 server fn probe(s) -> str {

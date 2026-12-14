@@ -31,7 +31,7 @@ const APP: &str = r#"
 tenant_from("example.com")
 db.open("data/{tenant}.db")
 db.migrate()
-route POST /signup/:name = with_tenant(name, () => len(db.query("select 1 as x")))
+route POST /signup/name:str = with_tenant(name, () => len(db.query("select 1 as x")))
 route GET /who = tenant() ?? "none"
 route POST /notes { json: { text: str } } {
     db.exec("insert into notes (text) values (?)", text)
@@ -115,7 +115,7 @@ route GET /notes = db.query("select text from notes") | map((n) => n.text)
 #[test]
 fn tenants_can_be_listed_and_looked_up_without_making_them() {
     let d = dir("listed");
-    let mut it = app(&d, &format!("{}\nroute GET /all = db.tenants()\nroute GET /exists/:n = db.tenant_exists(n)\n", APP));
+    let mut it = app(&d, &format!("{}\nroute GET /all = db.tenants()\nroute GET /exists/n:str = db.tenant_exists(n)\n", APP));
     assert_eq!(send(&mut it, "GET", "example.com", "/all", "").text(), "[]");
     assert_eq!(send(&mut it, "GET", "example.com", "/exists/acme", "").text(), "false");
     assert!(!d.join("data/acme.db").exists());
