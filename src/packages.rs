@@ -484,6 +484,37 @@ fn catalog_fresh(text: &str, url: &str, registry: &str, record: Option<&Path>, n
     crate::signed::catalog_fresh(&j, "vendors", url, registry, false, record, now)
 }
 
+/// Where a license key is sent is https, and names no credentials: a vendor's `endpoint`
+/// (its `/activate`, `/verify` and `/release` are posted the key) and its `catalog`. A
+/// package's download URL was held to that (`lock_url_matches_vendor`) and these were not.
+/// The catalog is Quillo's to sign, so this guards against Quillo's own mistake: a catalog
+/// with one such entry is not taken at all, fetched or kept, as one wrongly signed is not,
+/// and no key leaves in the clear. A registry on this machine over plain http (a test's, a
+/// developer's) may name vendors on this machine over plain http
+/// (FEEDBACK121.md, Q-1954; branch feedback123-130).
+fn endpoints_are_https(text: &str, url: &str, registry: &str) -> Result<(), String> {
+    let j: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("{}: not a vendor catalog ({})", url, e))?;
+    for v in j["vendors"].as_array().into_iter().flatten() {
+        for field in ["endpoint", "catalog"] {
+            let said = match &v[field] {
+                serde_json::Value::Null => continue,
+                serde_json::Value::String(u) => u.as_str(),
+                other => return Err(format!("{}: vendor {}'s `{}` is {}, not an address: the catalog is not taken", url, v["name"], field, other)),
+            };
+            let parsed = url::Url::parse(said).ok();
+            let plain = parsed.as_ref().is_some_and(|u| u.username().is_empty() && u.password().is_none() && u.host_str().is_some());
+            let https = parsed.as_ref().is_some_and(|u| u.scheme() == "https");
+            let here = crate::install::is_loopback_http(registry) && crate::install::is_loopback_http(said);
+            if !(plain && (https || here)) {
+                // Without what it may hold of a password.
+                let shown = parsed.map_or_else(|| "not an address".to_string(), |u| format!("{}://{}", u.scheme(), u.host_str().unwrap_or("")));
+                return Err(format!("{}: vendor {}'s `{}` ({}) is not https without credentials, and license keys are sent there: the catalog is not taken", url, v["name"], field, shown));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `line` has not been said by this process: the catalog is read again every few
 /// minutes while a paid package is loaded, and its age is said once.
 fn first_time(line: &str) -> bool {
@@ -520,6 +551,7 @@ fn catalog_with(dir: &Path, registry: &str, force_fetch: bool, keys: &crate::sig
             }
             let text = String::from_utf8(bytes).map_err(|_| format!("{}: invalid UTF-8", url))?;
             vault(&text)?;
+            endpoints_are_https(&text, &url, registry)?;
             // Not an older one than was read before: refused as one wrongly signed is, and
             // the kept copy stays (FEEDBACK121.md, Q-1951; branch feedback123-130).
             for line in catalog_fresh(&text, &url, registry, record, now)? {
@@ -552,6 +584,7 @@ fn cached_catalog(dir: &Path, registry: &str, keys: &crate::signed::Keys, vault:
     keys.check(&bytes, Some(&ed), Some(&ml)).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     vault(&text).ok()?;
+    endpoints_are_https(&text, &catalog_cache_path(dir).display().to_string(), registry).ok()?;
     // At time 0 nothing is old: no line to say comes back.
     catalog_fresh(&text, &catalog_cache_path(dir).display().to_string(), registry, record, 0).ok()?;
     Some(text)
@@ -825,7 +858,7 @@ pub fn unlock_qwep<T>(
     let machine = quillo_vault::machine_id();
     let agent = http_agent();
 
-    let (lease_json, allow_grace) = if let Some(license_key) = read_license_key(program_dir, &hdr.vendor) {
+    let (lease_json, allow_grace, fresh) = if let Some(license_key) = read_license_key(program_dir, &hdr.vendor) {
         let verify_url = format!("{}/verify", vendor_entry.endpoint.trim_end_matches('/'));
         let body = serde_json::json!({
             "vendor": hdr.vendor,
@@ -836,10 +869,8 @@ pub fn unlock_qwep<T>(
             "machine": machine,
         });
         match http_post_json(&agent, &verify_url, &body) {
-            Ok((status, text)) if (200..300).contains(&status) => {
-                let _ = write_atomic(&cache_file, text.as_bytes());
-                (text, false)
-            }
+            // Kept once it has opened the package, not here (`keep_checked`).
+            Ok((status, text)) if (200..300).contains(&status) => (text, false, true),
             Ok((status, text)) if status == 401 || status == 403 || status == 404 => {
                 let _ = std::fs::remove_file(&cache_file);
                 let msg = serde_json::from_str::<serde_json::Value>(&text)
@@ -849,7 +880,7 @@ pub fn unlock_qwep<T>(
                 return Err(format!("{}/{}: {}", hdr.vendor, hdr.product, msg));
             }
             _ => match cached_lease {
-                Some(cached) => (cached, true),
+                Some(cached) => (cached, true, false),
                 None => {
                     return Err(format!(
                         "{}/{}: could not verify license with `{}` and no cached lease exists",
@@ -859,7 +890,7 @@ pub fn unlock_qwep<T>(
             },
         }
     } else if let Some(cached) = cached_lease {
-        (cached, true)
+        (cached, true, false)
     } else {
         return Err(format!(
             "{}/{}: missing license key (set {} or put it in {})",
@@ -871,13 +902,30 @@ pub fn unlock_qwep<T>(
     };
 
     let secret: BuildSecret = build_secret();
-    unlock_and_parse(&bytes, &lease_json, &cat_json, &secret, now, allow_grace, parser).map_err(|e| match e {
-        VaultError::LicenseRefused(_) | VaultError::LicenseExpired(_) => {
-            let _ = std::fs::remove_file(&cache_file);
-            e.to_string()
+    keep_checked(&cache_file, &lease_json, fresh, unlock_and_parse(&bytes, &lease_json, &cat_json, &secret, now, allow_grace, parser))
+}
+
+/// What becomes of the kept lease once the vault has answered. A lease the vendor just sent
+/// (`fresh`) is kept when it has opened the package, and not before: it was written first and
+/// checked after, so one answer with a bad signature (a vendor's server gone wrong, a proxy's
+/// page with a 200) took the place of the good lease, and the next start with the vendor out
+/// of reach had no lease to run on. Such an answer now leaves the kept one as it is. A lease
+/// the vault refuses or finds expired is removed, as before
+/// (FEEDBACK121.md, Q-1955; branch feedback123-130).
+fn keep_checked<T>(cache_file: &Path, lease_json: &str, fresh: bool, opened: Result<T, VaultError>) -> Result<T, String> {
+    match opened {
+        Ok(v) => {
+            if fresh {
+                let _ = write_atomic(cache_file, lease_json.as_bytes());
+            }
+            Ok(v)
         }
-        other => other.to_string(),
-    })
+        Err(e @ (VaultError::LicenseRefused(_) | VaultError::LicenseExpired(_))) => {
+            let _ = std::fs::remove_file(cache_file);
+            Err(e.to_string())
+        }
+        Err(other) => Err(other.to_string()),
+    }
 }
 
 /// Registers an unlocked package so background lease refresh and refusal handling apply.
@@ -1809,5 +1857,186 @@ mod feedback121_tests {
         if !quillo_vault::is_official() {
             assert!(vault_takes(std::str::from_utf8(CATALOG).unwrap()).is_err());
         }
+    }
+
+    // ---- Q-1954 (branch feedback123-130): where license keys are sent is https -----------------
+
+    fn vendors(entries: &str) -> String {
+        format!(r#"{{"format":1,"issued":1796000000,"vendors":[{}],"signature":"x"}}"#, entries)
+    }
+
+    fn vendor(name: &str, rest: &str) -> String {
+        format!(r#"{{"name":"{}","title":"T","website":"http://plain.example","public_key":"k","status":"active"{}}}"#, name, rest)
+    }
+
+    const WEB: &str = "https://quillolang.org";
+
+    #[test]
+    fn q1954_a_vendor_whose_endpoint_or_catalog_is_not_https_is_no_catalog() {
+        let check = |entries: &str, registry: &str| endpoints_are_https(&vendors(entries), "URL", registry);
+        // As a catalog is written: https, with or without a catalog of its own, any number of vendors.
+        for good in [
+            String::new(),
+            vendor("acme", r#","endpoint":"https://license.acme.example/v1""#),
+            vendor("acme", r#","endpoint":"https://license.acme.example","catalog":"https://acme.example/catalog.json""#),
+            vendor("acme", r#","endpoint":"https://license.acme.example","catalog":null"#),
+            vendor("acme", r#","endpoint":"HTTPS://License.Acme.Example:8443/a?b=c""#),
+            vendor("acme", r#","endpoint":"https://münchen.example/""#),
+            vendor("acme", r#","endpoint":"https://[2001:db8::1]/""#),
+            format!("{},{}", vendor("a", r#","endpoint":"https://a.example""#), vendor("b", r#","endpoint":"https://b.example""#)),
+            // `website` is a page to read, not where a key goes: not held to it.
+            vendor("acme", r#","endpoint":"https://x.example","website":"http://also-plain.example""#).replacen(r#""website":"http://plain.example","#, "", 1),
+        ] {
+            assert_eq!(check(&good, WEB), Ok(()), "{}", good);
+        }
+        // Not https, or with credentials, or no address at all: in `endpoint` and in `catalog`.
+        for (bad, shown) in [
+            ("http://license.acme.example/v1", "http://license.acme.example"),
+            ("HTTP://license.acme.example", "http://license.acme.example"),
+            ("https://user@license.acme.example", "https://license.acme.example"),
+            ("https://user:hunter2@license.acme.example", "https://license.acme.example"),
+            ("https://:hunter2@license.acme.example", "https://license.acme.example"),
+            ("ftp://license.acme.example", "ftp://license.acme.example"),
+            ("file:///etc/passwd", "file://"),
+            ("//license.acme.example", "not an address"),
+            ("license.acme.example", "not an address"),
+            ("https://", "not an address"),
+            ("", "not an address"),
+            (" ", "not an address"),
+            ("http://127.0.0.1:9000", "http://127.0.0.1"),
+            ("http://localhost:9000", "http://localhost"),
+        ] {
+            for field in ["endpoint", "catalog"] {
+                let rest = if field == "endpoint" { format!(r#","endpoint":"{}""#, bad) } else { format!(r#","endpoint":"https://ok.example","catalog":"{}""#, bad) };
+                let said = check(&vendor("acme", &rest), WEB).unwrap_err();
+                assert_eq!(said, format!("URL: vendor \"acme\"'s `{}` ({}) is not https without credentials, and license keys are sent there: the catalog is not taken", field, shown), "{:?}", bad);
+                assert!(!said.contains("hunter2"), "{}", said);
+            }
+        }
+        // The second vendor's: one such entry and the catalog is not taken.
+        let two = format!("{},{}", vendor("good", r#","endpoint":"https://a.example""#), vendor("café", r#","endpoint":"http://b.example""#));
+        assert!(check(&two, WEB).unwrap_err().contains("vendor \"café\"'s `endpoint` (http://b.example)"));
+        // What is no text is no address.
+        for (not, shown) in [("7", "7"), ("true", "true"), ("[\"https://a.example\"]", "[\"https://a.example\"]"), ("{}", "{}")] {
+            let said = check(&vendor("acme", &format!(r#","endpoint":{}"#, not)), WEB).unwrap_err();
+            assert_eq!(said, format!("URL: vendor \"acme\"'s `endpoint` is {}, not an address: the catalog is not taken", shown));
+        }
+        assert!(endpoints_are_https("{", "URL", WEB).unwrap_err().starts_with("URL: not a vendor catalog ("));
+        // No list of vendors: nothing to hold (the vault's own reading refuses such a file).
+        assert_eq!(endpoints_are_https(r#"{"vendors":7}"#, "URL", WEB), Ok(()));
+        assert_eq!(endpoints_are_https("{}", "URL", WEB), Ok(()));
+    }
+
+    #[test]
+    fn q1954_a_registry_on_this_machine_may_name_vendors_on_this_machine() {
+        let check = |endpoint: &str, registry: &str| endpoints_are_https(&vendors(&vendor("acme", &format!(r#","endpoint":"{}""#, endpoint))), "URL", registry);
+        for here in ["http://127.0.0.1:9000", "http://localhost:9000/v1", "http://[::1]:9000"] {
+            for registry in ["http://127.0.0.1:18000", "http://localhost:18000", "http://[::1]:18000"] {
+                assert_eq!(check(here, registry), Ok(()), "{} from {}", here, registry);
+            }
+            // Not from a registry on the network, whatever its scheme, nor from none.
+            for registry in [WEB, "http://registry.example", "https://127.0.0.1", "https://localhost", ""] {
+                assert!(check(here, registry).is_err(), "{} from {}", here, registry);
+            }
+        }
+        // A registry here does not make a vendor elsewhere fine over plain http, nor credentials.
+        for elsewhere in ["http://license.acme.example", "http://127.0.0.1.example", "http://10.0.0.1", "http://0.0.0.0", "http://user:pw@127.0.0.1:9000", "http://user@localhost"] {
+            assert!(check(elsewhere, "http://127.0.0.1:18000").is_err(), "{}", elsewhere);
+        }
+        // https stays fine from a registry here.
+        assert_eq!(check("https://license.acme.example", "http://127.0.0.1:18000"), Ok(()));
+    }
+
+    #[test]
+    fn q1954_such_a_catalog_is_not_taken_fetched_or_kept_and_leaves_the_kept_one() {
+        let signer = Signer::new();
+        let keys = signer.keys();
+        let yes = |_: &str| -> Result<(), String> { Ok(()) };
+        let dir = folder("q1954");
+        let record = dir.join("cache").join("catalogs.txt");
+        let files = Arc::new(Mutex::new(Vec::new()));
+        let reg = registry_of(files.clone());
+        let serve_now = |c: &[u8]| *files.lock().unwrap() = vec![("/vendors/index.json", c.to_vec()), ("/vendors/index.json.sig", signer.ed_sig(c)), ("/vendors/index.json.mldsa.sig", signer.ml_sig(c))];
+        let at = |issued: u64, endpoint: &str| format!(r#"{{"format":1,"issued":{},"vendors":[{}],"signature":"x"}}"#, issued, vendor("acme", &format!(r#","endpoint":"{}""#, endpoint))).into_bytes();
+        let t = 1_797_000_000u64;
+        // A good one is taken and kept.
+        let good = at(t, "https://license.acme.example");
+        serve_now(&good);
+        assert_eq!(catalog_with(&dir, &reg, true, &keys, &yes, Some(&record), t + 60).unwrap().as_bytes(), &good[..]);
+        // A newer one, signed, that sends keys over plain http: refused, the kept one stays,
+        // and its issue time is not the newest read (the good one of the same time as the kept
+        // one is still taken after it).
+        let bad = at(t + 3600, "http://license.acme.example");
+        serve_now(&bad);
+        let said = catalog_with(&dir, &reg, true, &keys, &yes, Some(&record), t + 7200).unwrap_err();
+        assert!(said.ends_with("/vendors/index.json: vendor \"acme\"'s `endpoint` (http://license.acme.example) is not https without credentials, and license keys are sent there: the catalog is not taken"), "{}", said);
+        assert_eq!(std::fs::read(catalog_cache_path(&dir)).unwrap(), good);
+        // Not forced: the same refusal, not the kept one in its place (the registry answered).
+        assert_eq!(catalog_with(&dir, &reg, false, &keys, &yes, Some(&record), t + 7200).unwrap_err(), said);
+        serve_now(&good);
+        assert_eq!(catalog_with(&dir, &reg, true, &keys, &yes, Some(&record), t + 7200).unwrap().as_bytes(), &good[..]);
+        // One kept with its signatures (a repository brings the folder) is not taken either.
+        std::fs::write(catalog_cache_path(&dir), &bad).unwrap();
+        std::fs::write(catalog_sig_path(&dir, ".sig"), signer.ed_sig(&bad)).unwrap();
+        std::fs::write(catalog_sig_path(&dir, ".mldsa.sig"), signer.ml_sig(&bad)).unwrap();
+        assert_eq!(cached_catalog(&dir, WEB, &keys, &yes, None), None);
+        assert!(catalog_with(&dir, &gone(), false, &keys, &yes, None, t + 7200).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Q-1955 (branch feedback123-130): a lease is kept once it is checked, not before -------
+
+    #[test]
+    fn q1955_a_lease_is_kept_when_it_has_opened_the_package_and_not_before() {
+        let dir = folder("q1955");
+        let file = dir.join(".quillo").join("leases").join("acme--charts.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let kept = || std::fs::read_to_string(&file).ok();
+        let bad = || -> Result<u8, VaultError> { Err(VaultError::Tampered("acme/charts: failed vendor signature check".into())) };
+        // No lease kept yet, and the vendor's answer does not hold: nothing is written.
+        assert_eq!(keep_checked(&file, "{\"not\":\"a lease\"}", true, bad()).unwrap_err(), "acme/charts: failed vendor signature check");
+        assert_eq!(kept(), None);
+        // A fresh one that opened the package is kept, as the bytes the vendor sent.
+        assert_eq!(keep_checked(&file, "{\"lease\": \"é 1\"}\n", true, Ok::<u8, VaultError>(7)), Ok(7));
+        assert_eq!(kept().as_deref(), Some("{\"lease\": \"é 1\"}\n"));
+        // The finding: an answer that does not hold leaves the good one where it is, whatever
+        // way it does not hold.
+        for wrong in [
+            VaultError::Tampered("t".into()),
+            VaultError::Message("m".into()),
+            VaultError::StubBuild("s".into()),
+            VaultError::NewerQuilloNeeded("n".into()),
+        ] {
+            let said = wrong.to_string();
+            assert_eq!(keep_checked::<u8>(&file, "garbage from a proxy", true, Err(wrong)).unwrap_err(), said);
+            assert_eq!(kept().as_deref(), Some("{\"lease\": \"é 1\"}\n"), "{}", said);
+        }
+        // The kept one opened the package (the vendor out of reach): not written again.
+        let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(keep_checked(&file, "something else", false, Ok::<u8, VaultError>(1)), Ok(1));
+        assert_eq!(kept().as_deref(), Some("{\"lease\": \"é 1\"}\n"));
+        assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), before);
+        // A newer fresh one replaces it; an empty answer that somehow opened it is kept as it is.
+        assert_eq!(keep_checked(&file, "{\"lease\":2}", true, Ok::<u8, VaultError>(2)), Ok(2));
+        assert_eq!(kept().as_deref(), Some("{\"lease\":2}"));
+        // Refused or expired, fresh or kept: the kept lease goes, as before.
+        for (fresh, gone) in [(true, VaultError::LicenseRefused("refused".into())), (false, VaultError::LicenseExpired("expired".into())), (true, VaultError::LicenseExpired("expired".into())), (false, VaultError::LicenseRefused("refused".into()))] {
+            std::fs::write(&file, "{\"lease\":2}").unwrap();
+            let said = gone.to_string();
+            assert_eq!(keep_checked::<u8>(&file, "{\"lease\":3}", fresh, Err(gone)).unwrap_err(), said);
+            assert_eq!(kept(), None, "{} {}", fresh, said);
+        }
+        // With none kept, a refusal is still the refusal.
+        assert_eq!(keep_checked::<u8>(&file, "x", true, Err(VaultError::LicenseRefused("refused".into()))).unwrap_err(), "refused");
+        // A link in the lease's place is not written through (`write_atomic`).
+        #[cfg(unix)]
+        {
+            let target = dir.join("elsewhere.txt");
+            std::fs::write(&target, "mine").unwrap();
+            std::os::unix::fs::symlink(&target, &file).unwrap();
+            assert_eq!(keep_checked(&file, "{\"lease\":4}", true, Ok::<u8, VaultError>(4)), Ok(4));
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

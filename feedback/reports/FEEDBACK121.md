@@ -20,7 +20,9 @@ since 0.8.30 (FEEDBACK117, Q-1871).
 **State (2026-12-12):** the three questions were answered by the user the same day ("proceed
 with your recommendations") and their three items are done: Q-1950's two signatures (branch
 `feedback121`, the site's files live), Q-1960's OpenSSL under Limer (live), Q-1962's HSTS
-(live). The other findings are open. At the time of the audit nothing had been changed in
+(live). Since then, on branch `feedback123-130` (the user's decision 19 of 2026-12-15: one
+at a time, each with tests): Q-1951, Q-1954 and Q-1955, each recorded under its finding.
+The other findings are open. At the time of the audit nothing had been changed in
 `quillo-vault`, in Limer, on the VPS or in Quillo's source. The live vendor catalog
 (`https://quillolang.org/vendors/index.json`) lists no vendor today, so every vault finding
 is before the first paid package, not a live exposure.
@@ -242,6 +244,21 @@ against Quillo's own mistake, read from the code.
 **Recommendation:** refuse a catalog whose `endpoint` or `catalog` is not https without
 credentials, where the catalog is verified. No trade-off found.
 
+**Fixed (2026-12-16, branch `feedback123-130`; the user's decision 19 of 2026-12-15):**
+`endpoints_are_https` in `src/packages.rs`, asked after the two signatures and the vault's
+check, for a catalog fetched and for the kept one. A catalog with one vendor whose `endpoint`
+or `catalog` is not https, names a user or a password, is no address or is no text is refused
+whole, as one wrongly signed is: the kept copy stays, and its issue time is not recorded as
+the newest read (Q-1951). The message names the vendor and the scheme and host, not the
+credentials. Mine, to confirm: `website` is not held to it (no key goes there); a registry on
+this machine over plain http may name vendors on this machine over plain http, as
+`install.rs` allows a test registry's files (FEEDBACK104, Q-1567); a running program whose
+catalog refresh reads such a catalog has its paid packages refused, as with any catalog that
+fails its check. Tests: 3 in `src/packages.rs` (9 good forms, 14 bad addresses in each field
+with the message whole, the second vendor's, what is no text, the loopback rule from each
+side, and a signed catalog over a registry: refused forced or not, the kept one untouched and
+still taken after). Read from tests with a stand-in vault and keys of the test's own.
+
 ### Q-1955: a lease is written to the cache before it is checked (LOW)
 
 **Category:** silent.
@@ -260,6 +277,17 @@ offline grace then has nothing to fall back on. Read from the code.
 | **Security** | No change: the cached file is always verified |
 
 **Recommendation:** verify, then write. No trade-off found.
+
+**Fixed (2026-12-16, branch `feedback123-130`):** `unlock_qwep` no longer writes the
+vendor's answer where it receives it; `keep_checked` writes it when `unlock_and_parse` has
+opened the package with it. An answer that does not hold (tampered, unreadable, for a newer
+Quillo) leaves the kept lease as it is, and the start fails with the vault's message as
+before; a lease refused or expired is removed, as before. The two other places a lease is
+written (`quillo add`, the refresh while running) checked first already. Test: 1 in
+`src/packages.rs` (nothing written with none kept; a fresh one kept as the bytes sent; each
+of four failures leaving the good one; the kept one not rewritten; refused and expired
+removing it, fresh or kept; a link in the lease's place not written through). The vault's
+answer is the test's own value: the round trip with a real lease needs the private crate.
 
 ### Q-1956: version ranges take versions a vendor would not expect (LOW)
 
