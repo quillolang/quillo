@@ -894,9 +894,22 @@ memory and its environment through `/proc`; so no debugger and no `perf` attache
 either. `--no-core-dumps` does the same for a start that is not held to `--secure`. On
 Unix; Windows writes no core file of its own accord.
 
-**What it does not do.** It adds no headers (`x-content-type-options`, `x-frame-options`
-and `SameSite=Lax` are sent already; a content security policy is the program's, with
-`site_headers`), no rate limits (the catalog's plugin does that), and it reads no names.
+**HTTPS only, said to the browser** *(since 0.9.4)*. A server that ends TLS itself
+(`--https`) has no proxy in front to send `strict-transport-security`, and without it a
+visitor's next `http://` request can be answered by anyone on the path, whatever the TLS
+behind it. Under `--secure` such a server sends `strict-transport-security:
+max-age=31536000` on every answer the program gives, its misses and refusals too: a browser
+that has seen the site once keeps this host to HTTPS for a year. (A request Quillo refuses
+before the program is asked, a 400 for what is no HTTP or a 413 for a body past the limit,
+is answered without it: no rule of the program is read for those.) This host alone: no `includeSubDomains` and no `preload`, which bind
+other hosts and are hard to take back. A site that will drop HTTPS within the year says so
+first, `site_headers({ "strict-transport-security": "max-age=0" })`; `null` there sends
+none, and any rule or answer of the program that names the header is kept. Not under
+`--watch`, and not where Quillo serves plain HTTP behind a proxy, which sends it.
+
+**What it does not do.** It adds no headers but one (`x-content-type-options`,
+`x-frame-options` and `SameSite=Lax` are sent already; a content security policy is the
+program's, with `site_headers`), no rate limits (the catalog's plugin does that), and it reads no names.
 
 ## Held by the system: `--sandbox`
 
@@ -1057,8 +1070,9 @@ What to do meanwhile, in the order it matters:
   to it, after one more round trip, for nothing against a recording. So a client set to
   P-384 and nothing else is refused unless the policy names it *(since 0.9.4; before, it
   was served)*.
-- Send `strict-transport-security` through `site_headers`, so no visit starts over plain
-  HTTP.
+- Send `strict-transport-security`, so no later visit starts over plain HTTP: `--https
+  --secure` sends it *(since 0.9.4)*; behind a proxy that ends TLS the proxy does, or the
+  program's `site_headers`.
 - Pin plugins by hash (`quillo.lock`, the policy's `name@sha256:...`), which no signature
   scheme's fate changes.
 - Data that must stay secret for many years and is encrypted to a *public* key in your own

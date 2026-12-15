@@ -58,7 +58,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--policy FILE` *(since 0.7)* | before a deploy, or on a server you share: narrow what the program may do, after the host's layers (`/etc/quillo/policy.toml`, what it includes, `policy.d/`, `$QUILLO_POLICY_PATH`) and before the `quillo.policy` beside it; may be given more than once (see [The policy](#the-policy)). `quillo policy` shows what is in force |
 | `--no-build` *(since 0.7)* | on a server with no Rust, or one that must never run cargo: load only libraries `quillo build` made, as `.quillo/plugins.lock` names them (see [Rust](#rust)) |
 | `--no-check` | when the program is known to check (a deploy that ran `quillo check` already) and starting must be quick: skip the static checks |
-| `--secure` *(since 0.8.30)* | in production, and in CI: each warning of a security risk stops the start as an error, a weak start is refused, a crash writes no core file *(since 0.9.4)*, and a request with no key does not run `idempotent`; the same as `[run] secure = true` in `quillo.policy` (see [Held to its security checks](#held-to-its-security-checks---secure)); `fcgi`, `mcp` and `build --binary` take it too |
+| `--secure` *(since 0.8.30)* | in production, and in CI: each warning of a security risk stops the start as an error, a weak start is refused, a crash writes no core file *(since 0.9.4)*, with `--https` every answer says `strict-transport-security` for a year *(since 0.9.4)*, and a request with no key does not run `idempotent`; the same as `[run] secure = true` in `quillo.policy` (see [Held to its security checks](#held-to-its-security-checks---secure)); `fcgi`, `mcp` and `build --binary` take it too |
 | `--sandbox` *(since 0.9.2)* | on Linux, where the program takes Rust files or plugins you did not write: the kernel holds the whole process, their machine code too, to the policy and `quillo.confirmed`: the files read and written, the TCP ports, the programs run; the same as `[run] sandbox = true` in `quillo.policy` (see [Held by the system](#held-by-the-system---sandbox)) |
 | `--max-body N` | when visitors send larger files or bodies than 10MB: the largest request body to accept, a size such as `50MB` (`KB`, `MB` and `GB`, in any case, are 1024-based) or bytes; default 10MB; a larger body gets 413 (see [Uploads](#uploads)) |
 | `--max-compute 2s` *(since 0.7)* | when a request that computes for long must not hold up the others: end one that computes this long without letting go, as a 500 (see [Concurrency](#concurrency-and-reloading)) |
@@ -5760,7 +5760,7 @@ route GET /intranet {
   `x-request-id` and `x-content-type-options: nosniff`. Every HTML page carries
   `x-frame-options: SAMEORIGIN`, unless the route sets one or a
   `content-security-policy` with `frame-ancestors`. Quillo sends no `Strict-Transport-Security` by default (behind a proxy that ends TLS, the proxy sends it); under `--https` or behind TLS, a program can set it with
-  `site_headers({ "strict-transport-security": "max-age=31536000" })`. A page made from who the visitor is
+  `site_headers({ "strict-transport-security": "max-age=31536000" })`. A server that ends TLS itself under `--secure` (`--https --secure`) sends that header on every answer *(since 0.9.4)*: a year, for this host alone, with no `includeSubDomains` and no `preload`, which bind other hosts and are hard to take back. The program's own rule or an answer's own header is kept in its place, and `null` is none, by path as for any header. It is not sent under `--watch` (a browser would keep `localhost` to HTTPS for every other program tried there), nor over plain HTTP. Without `--secure`, a start with `--https` says where the header is set, unless a rule of the program names it (nor under `--watch`). A page made from who the visitor is
   (it called `session()` or `cookie()`, set a cookie, or read a header of the request or its
   `ip`) carries `cache-control: private` and `vary: cookie`, so a shared cache never gives
   one visitor's page to another. That holds whatever time the route gave *(since 0.8.6: the
@@ -11590,9 +11590,22 @@ memory and its environment through `/proc`; so no debugger and no `perf` attache
 either. `--no-core-dumps` does the same for a start that is not held to `--secure`. On
 Unix; Windows writes no core file of its own accord.
 
-**What it does not do.** It adds no headers (`x-content-type-options`, `x-frame-options`
-and `SameSite=Lax` are sent already; a content security policy is the program's, with
-`site_headers`), no rate limits (the catalog's plugin does that), and it reads no names.
+**HTTPS only, said to the browser** *(since 0.9.4)*. A server that ends TLS itself
+(`--https`) has no proxy in front to send `strict-transport-security`, and without it a
+visitor's next `http://` request can be answered by anyone on the path, whatever the TLS
+behind it. Under `--secure` such a server sends `strict-transport-security:
+max-age=31536000` on every answer the program gives, its misses and refusals too: a browser
+that has seen the site once keeps this host to HTTPS for a year. (A request Quillo refuses
+before the program is asked, a 400 for what is no HTTP or a 413 for a body past the limit,
+is answered without it: no rule of the program is read for those.) This host alone: no `includeSubDomains` and no `preload`, which bind
+other hosts and are hard to take back. A site that will drop HTTPS within the year says so
+first, `site_headers({ "strict-transport-security": "max-age=0" })`; `null` there sends
+none, and any rule or answer of the program that names the header is kept. Not under
+`--watch`, and not where Quillo serves plain HTTP behind a proxy, which sends it.
+
+**What it does not do.** It adds no headers but one (`x-content-type-options`,
+`x-frame-options` and `SameSite=Lax` are sent already; a content security policy is the
+program's, with `site_headers`), no rate limits (the catalog's plugin does that), and it reads no names.
 
 ### Held by the system: `--sandbox`
 
@@ -11753,8 +11766,9 @@ What to do meanwhile, in the order it matters:
   to it, after one more round trip, for nothing against a recording. So a client set to
   P-384 and nothing else is refused unless the policy names it *(since 0.9.4; before, it
   was served)*.
-- Send `strict-transport-security` through `site_headers`, so no visit starts over plain
-  HTTP.
+- Send `strict-transport-security`, so no later visit starts over plain HTTP: `--https
+  --secure` sends it *(since 0.9.4)*; behind a proxy that ends TLS the proxy does, or the
+  program's `site_headers`.
 - Pin plugins by hash (`quillo.lock`, the policy's `name@sha256:...`), which no signature
   scheme's fate changes.
 - Data that must stay secret for many years and is encrypted to a *public* key in your own

@@ -2498,6 +2498,12 @@ impl Interp {
         if html && !framed_by_policy && !want.iter().any(|(k, _)| k == "x-frame-options") {
             want.push(("x-frame-options".into(), Some("SAMEORIGIN".into())));
         }
+        // A server that ends TLS itself under `--secure`: a browser keeps this host to HTTPS for
+        // a year, unless a rule of the program names the header (null: none), or the answer
+        // (FEEDBACK125.md, Q-2034; branch feedback123-130).
+        if hsts() {
+            hsts_wanted(&mut want);
+        }
         // A program held to its `quillo.confirmed`: its pages say what they were confirmed to load
         // and call, report-only, where the program sets no policy of its own (FEEDBACK83.md,
         // Q-1303; branch feedback82-85).
@@ -7408,6 +7414,49 @@ pub(crate) fn serving_https() -> bool {
     SERVING_HTTPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+const HSTS_NAME: &str = "strict-transport-security";
+/// A year, for this host alone: no `includeSubDomains` and no `preload`, which bind other
+/// hosts and are hard to take back.
+const HSTS_YEAR: &str = "max-age=31536000";
+static HSTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether answers say `strict-transport-security` where the program says nothing of it.
+#[inline(always)]
+fn hsts() -> bool {
+    HSTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The header among what an answer is to have, unless a rule named it. Apart from the answers'
+/// path, which only asks `hsts()`: a server that does not send it pays for a flag read.
+#[cold]
+#[inline(never)]
+fn hsts_wanted(want: &mut Vec<(String, Option<String>)>) {
+    if !want.iter().any(|(k, _)| k == HSTS_NAME) {
+        want.push((HSTS_NAME.into(), Some(HSTS_YEAR.into())));
+    }
+}
+
+/// What a start over TCP with or without TLS sets. A server that ends TLS itself (`--https`)
+/// under `--secure` sends `strict-transport-security` by default: no proxy in front will, and
+/// without it a visitor's next `http://` request is anyone's on the path to answer. Not under
+/// `--watch`, where a browser would keep `localhost` to HTTPS for every other program tried
+/// there. Without `--secure` nothing is sent, as before (a site that drops HTTPS later is out
+/// of its visitors' reach for the header's time), and the start says where the header is set
+/// (the user's decision of 2026-12-15; FEEDBACK125.md, Q-2034; branch feedback123-130).
+fn serving_over(has_tcp_tls: bool, watch: bool, current: &Loaded) {
+    SERVING_HTTPS.store(has_tcp_tls, std::sync::atomic::Ordering::Relaxed);
+    let secure = crate::policy::secure();
+    HSTS.store(has_tcp_tls && secure && !watch, std::sync::atomic::Ordering::Relaxed);
+    if let (true, false, false, Loaded::Ready(it)) = (has_tcp_tls, secure, watch, current) {
+        if !it.site.headers.iter().any(|(_, hs)| hs.iter().any(|(k, _)| k == HSTS_NAME)) {
+            eprintln!(
+                "quillo: note: --https answers carry no strict-transport-security, so a visitor's later http:// request is not kept to HTTPS: site_headers({{ \"{}\": \"{}\" }}) sends it (null there: none, and no note), --secure sends it by default",
+                HSTS_NAME, HSTS_YEAR
+            );
+        }
+    }
+}
+
 pub fn serve(app: App, addr: &str, workers: usize) -> Result<(), String> {
     serve_with(app, addr, workers, |_| {})
 }
@@ -8206,7 +8255,7 @@ fn serve_from_with_tls(
             .map_err(|e| format!("cannot start file watcher: {}", e))?;
     }
     let has_tcp_tls = tls.as_ref().is_some_and(|t| t.tcp.is_some());
-    SERVING_HTTPS.store(has_tcp_tls, std::sync::atomic::Ordering::Relaxed);
+    serving_over(has_tcp_tls, app.watch, &app.current().1);
     let h3_cfg = tls.as_ref().and_then(|t| t.h3.clone());
     let (listener, self_bound) = match (listener, tls.and_then(|t| t.tcp)) {
         (crate::httpd::Listener::Tcp(tcp), Some(cfg)) => https_listener_with_self(tcp, cfg, vec![app.clone()]),
@@ -8323,7 +8372,9 @@ fn serve_many_with_tls(
     let shown = listener.local_addr().map_or_else(|_| addr.to_string(), |a| a.to_string());
     let apps: Vec<Arc<App>> = apps.into_iter().map(Arc::new).collect();
     let has_tcp_tls = tls.as_ref().is_some_and(|t| t.tcp.is_some());
-    SERVING_HTTPS.store(has_tcp_tls, std::sync::atomic::Ordering::Relaxed);
+    if let Some(app) = apps.first() {
+        serving_over(has_tcp_tls, app.watch, &app.current().1);
+    }
     if let Some(Loaded::Ready(it)) = apps.first().map(|a| a.current().1).as_deref() {
         let n = it.routes.iter().filter(|r| r.method != crate::ast::GUARD_METHOD).count();
         let scheme = if has_tcp_tls { "https" } else { "http" };

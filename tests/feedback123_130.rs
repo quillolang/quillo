@@ -2165,9 +2165,9 @@ mod q2037_the_groups_a_door_takes {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    type Kx = &'static dyn SupportedKxGroup;
-    type Versions = &'static [&'static rustls::SupportedProtocolVersion];
-    const V13: Versions = &[&rustls::version::TLS13];
+    pub(super) type Kx = &'static dyn SupportedKxGroup;
+    pub(super) type Versions = &'static [&'static rustls::SupportedProtocolVersion];
+    pub(super) const V13: Versions = &[&rustls::version::TLS13];
     const V12: Versions = &[&rustls::version::TLS12];
     const BOTH: Versions = &[&rustls::version::TLS13, &rustls::version::TLS12];
 
@@ -2187,7 +2187,7 @@ mod q2037_the_groups_a_door_takes {
         d
     }
 
-    fn quillo(d: &Path, args: &[&str]) -> Command {
+    pub(super) fn quillo(d: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_quillo"));
         c.args(args).current_dir(d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(Stdio::null());
         c
@@ -2233,7 +2233,7 @@ mod q2037_the_groups_a_door_takes {
     }
 
     /// A client held to `groups`, in that order, and to `versions`.
-    fn client(groups: &[Kx], versions: Versions) -> rustls::ClientConfig {
+    pub(super) fn client(groups: &[Kx], versions: Versions) -> rustls::ClientConfig {
         let mut p = rustls::crypto::aws_lc_rs::default_provider();
         p.kx_groups = groups.to_vec();
         let p = Arc::new(p);
@@ -2944,5 +2944,233 @@ mod q2136_a_parse_for_each_instance {
             std::fs::write(dir.join("lib.qwe"), format!("fn twice(x: int) = x * {}\n", n + 3)).unwrap();
             all_say(&format!("{} {}", word, 45 * (n + 3)));
         }
+    }
+}
+
+/// FEEDBACK125.md, Q-2034: a server that ends TLS itself (`--https`) under `--secure` sent no
+/// `strict-transport-security`, so a visitor's later `http://` request was anyone's on the
+/// path to answer. It now says a year, for this host alone, unless the program's
+/// `site_headers` or the answer names the header (the user's decision of 2026-12-15).
+mod q2034_https_under_secure_says_a_year {
+    use super::q2037_the_groups_a_door_takes::{client, quillo, V13};
+    use super::support;
+    use rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const YEAR: &str = "max-age=31536000";
+    const ROUTES: &str = r#"route GET /static/path:path = files("public", path)
+route GET / = "hello"
+route GET /page = <html><body><p>page</p></body></html>
+route GET /go = redirect("/")
+route GET /own = respond(200, "own", { "Strict-Transport-Security": "max-age=60" })
+route GET /none = respond(200, "none", { "strict-transport-security": null })
+route GET /s = stream((send) => send("s"))
+route GET /app/in = "in"
+route GET /app/deep/in = "deep"
+route POST /post = "posted"
+"#;
+
+    /// A program of `ROUTES` after `top`, a file to serve, a certificate, and `policy`.
+    fn folder(name: &str, top: &str, policy: Option<&str>) -> PathBuf {
+        let d = support::temp_dir(&format!("q2034-{}", name));
+        std::fs::write(d.join("main.qwe"), format!("{}{}", top, ROUTES)).unwrap();
+        std::fs::create_dir_all(d.join("public")).unwrap();
+        std::fs::write(d.join("public/a.css"), "body{}").unwrap();
+        if let Some(text) = policy {
+            std::fs::write(d.join("quillo.policy"), text).unwrap();
+        }
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        std::fs::write(d.join("cert.pem"), cert.cert.pem()).unwrap();
+        std::fs::write(d.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+        d
+    }
+
+    /// `quillo run` of it with `args`, what it says kept in `log`.
+    fn started(d: &Path, args: &[&str]) -> (support::Guard, u16) {
+        let log = std::fs::File::create(d.join("log")).unwrap();
+        let mut child = quillo(d, &["run", "--port", "0"]).args(args).arg("main.qwe").env("QUILLO_SECRET", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").stdout(Stdio::null()).stderr(log).spawn().expect("start quillo");
+        let port = support::port_in_log(&mut child, &d.join("log"), Duration::from_secs(20));
+        (support::Guard::new(child), port)
+    }
+
+    const CERT: [&str; 4] = ["--tls-cert", "cert.pem", "--tls-key", "key.pem"];
+
+    fn https(d: &Path, more: &[&str]) -> (support::Guard, u16) {
+        started(d, &[&["--https", "--no-wt"][..], &CERT, more].concat())
+    }
+
+    /// The answer's head, in lower case, over HTTP/1.1 and TLS.
+    fn head(port: u16, method: &str, path: &str) -> String {
+        let mut conn = rustls::ClientConnection::new(Arc::new(client(&[X25519MLKEM768], V13)), "localhost".try_into().unwrap()).unwrap();
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut answer = Vec::new();
+        let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+        tls.write_all(format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        let _ = tls.read_to_end(&mut answer);
+        let answer = String::from_utf8_lossy(&answer).to_string();
+        answer.split_once("\r\n\r\n").unwrap_or_else(|| panic!("no head: {:?}", answer)).0.to_ascii_lowercase()
+    }
+
+    /// Each `strict-transport-security` an answer's head has.
+    fn hsts(head: &str) -> Vec<&str> {
+        head.lines().filter_map(|l| l.strip_prefix("strict-transport-security: ")).collect()
+    }
+
+    /// The same over HTTP/2: the status, and each such header.
+    fn hsts_h2(port: u16, path: &str) -> (u16, Vec<String>) {
+        let mut cfg = client(&[X25519MLKEM768], V13);
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let tls = tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect("localhost".try_into().unwrap(), tcp).await.unwrap();
+            let (mut send, conn) = h2::client::handshake(tls).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = http::Request::builder().method("GET").uri(format!("https://localhost{path}")).body(()).unwrap();
+            let resp = send.send_request(req, true).unwrap().0.await.unwrap();
+            (resp.status().as_u16(), resp.headers().get_all("strict-transport-security").iter().map(|v| v.to_str().unwrap().to_string()).collect())
+        })
+    }
+
+    /// And over HTTP/3, by Quillo's own client: what it read of the header.
+    fn hsts_h3(d: &Path, port: u16, path: &str) -> String {
+        let call = format!("let r = http.get(\"https://127.0.0.1:{port}{path}\", {{}}, {{ ca: \"cert.pem\", http: \"3\", public_only: false }})\nprint(`${{r.status}} ${{r.headers[\"strict-transport-security\"] ?? \"none\"}} ${{r.error ?? \"\"}}`)\n");
+        std::fs::write(d.join("call.qwe"), call).unwrap();
+        let out = quillo(d, &["run", "call.qwe"]).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).trim().to_string()
+    }
+
+    fn log(d: &Path) -> String {
+        std::fs::read_to_string(d.join("log")).unwrap()
+    }
+
+    #[test]
+    fn every_answer_says_a_year_for_this_host_once() {
+        let d = folder("year", "", None);
+        let (_s, port) = https(&d, &["--secure"]);
+        // Text, a page, a redirect, a streamed answer, a file, what is not there, a method
+        // no route has, a HEAD and a POST: each says it once, with no `includeSubDomains`
+        // and no `preload`.
+        for (method, path, status) in [("GET", "/", "200"), ("GET", "/page", "200"), ("GET", "/go", "30"), ("GET", "/s", "200"), ("GET", "/static/a.css", "200"), ("GET", "/nothing", "404"), ("DELETE", "/", "405"), ("HEAD", "/", "200"), ("POST", "/post", "")] {
+            let h = head(port, method, path);
+            assert!(h.starts_with(&format!("http/1.1 {}", status)), "{} {}: {}", method, path, h);
+            assert_eq!(hsts(&h), [YEAR], "{} {}: {}", method, path, h);
+        }
+        // What the answer says itself is kept, in any case of the name, and `null` is none.
+        assert_eq!(hsts(&head(port, "GET", "/own")), ["max-age=60"]);
+        assert_eq!(hsts(&head(port, "GET", "/none")), [""; 0]);
+        // HTTP/2 and HTTP/3 say the same.
+        assert_eq!(hsts_h2(port, "/"), (200, vec![YEAR.to_string()]));
+        assert_eq!(hsts_h2(port, "/nothing"), (404, vec![YEAR.to_string()]));
+        assert_eq!(hsts_h2(port, "/own"), (200, vec!["max-age=60".to_string()]));
+        assert_eq!(hsts_h2(port, "/none"), (200, vec![]));
+        assert_eq!(hsts_h3(&d, port, "/"), format!("200 {}", YEAR));
+        assert_eq!(hsts_h3(&d, port, "/none"), "200 none");
+        // Nothing to say at the start: it is sent.
+        assert!(!log(&d).contains("strict-transport-security"), "{}", log(&d));
+    }
+
+    #[test]
+    fn a_policy_that_says_secure_and_several_instances_send_it_too() {
+        let d = folder("policy", "", Some("[run]\nsecure = true\n"));
+        let (_s, port) = https(&d, &[]);
+        assert_eq!(hsts(&head(port, "GET", "/")), [YEAR]);
+        drop(_s);
+        let d = folder("instances", "", None);
+        let (_s, port) = https(&d, &["--secure", "--instances", "2"]);
+        for _ in 0..6 {
+            assert_eq!(hsts(&head(port, "GET", "/")), [YEAR]);
+            assert_eq!(hsts(&head(port, "GET", "/none")), [""; 0]);
+        }
+        assert!(!log(&d).contains("strict-transport-security"), "{}", log(&d));
+    }
+
+    #[test]
+    fn the_programs_own_rule_is_kept_by_path() {
+        // Its own for the whole site, none under one path, another under a deeper one.
+        let top = "site_headers({ \"Strict-Transport-Security\": \"max-age=600; includeSubDomains\" })\nsite_headers(\"/app\", { \"strict-transport-security\": null })\nsite_headers(\"/app/deep\", { \"strict-transport-security\": \"max-age=5\" })\n";
+        let d = folder("own", top, None);
+        let (_s, port) = https(&d, &["--secure"]);
+        for path in ["/", "/page", "/nothing", "/static/a.css", "/go"] {
+            assert_eq!(hsts(&head(port, "GET", path)), ["max-age=600; includesubdomains"], "{}", path);
+        }
+        assert_eq!(hsts(&head(port, "GET", "/app/in")), [""; 0]);
+        assert_eq!(hsts(&head(port, "GET", "/app/nothing")), [""; 0]);
+        assert_eq!(hsts(&head(port, "GET", "/app/deep/in")), ["max-age=5"]);
+        // The answer's own over the site's.
+        assert_eq!(hsts(&head(port, "GET", "/own")), ["max-age=60"]);
+        assert_eq!(hsts(&head(port, "GET", "/none")), [""; 0]);
+        drop(_s);
+        // A rule for one path alone: Quillo's default everywhere else.
+        let d = folder("one-path", "site_headers(\"/app\", { \"strict-transport-security\": null })\n", None);
+        let (_s, port) = https(&d, &["--secure"]);
+        assert_eq!(hsts(&head(port, "GET", "/")), [YEAR]);
+        assert_eq!(hsts(&head(port, "GET", "/application")), [YEAR], "a path that only starts alike");
+        assert_eq!(hsts(&head(port, "GET", "/app/in")), [""; 0]);
+    }
+
+    #[test]
+    fn without_secure_nothing_is_sent_and_the_start_says_where_it_is_set() {
+        let note = "quillo: note: --https answers carry no strict-transport-security";
+        // As before: no header. The start names `site_headers` and `--secure`, once.
+        let d = folder("plain", "", None);
+        let (_s, port) = https(&d, &[]);
+        for path in ["/", "/page", "/nothing"] {
+            assert_eq!(hsts(&head(port, "GET", path)), [""; 0], "{}", path);
+        }
+        assert_eq!(hsts_h2(port, "/"), (200, vec![]));
+        assert_eq!(hsts(&head(port, "GET", "/own")), ["max-age=60"]);
+        let said = log(&d);
+        assert_eq!(said.matches(note).count(), 1, "{}", said);
+        assert!(said.contains("site_headers({ \"strict-transport-security\": \"max-age=31536000\" })") && said.contains("--secure sends it by default"), "{}", said);
+        drop(_s);
+        // Several instances say it once too.
+        let d = folder("plain-instances", "", None);
+        let (_s, port) = https(&d, &["--instances", "3"]);
+        assert_eq!(hsts(&head(port, "GET", "/")), [""; 0]);
+        assert_eq!(log(&d).matches(note).count(), 1, "{}", log(&d));
+        drop(_s);
+        // A program that says something of the header, a value or none, for any path, is told nothing.
+        for (name, top) in [("value", "site_headers({ \"strict-transport-security\": \"max-age=60\" })\n"), ("null", "site_headers({ \"Strict-Transport-Security\": null })\n"), ("path", "site_headers(\"/app\", { \"strict-transport-security\": \"max-age=60\" })\n")] {
+            let d = folder(&format!("plain-{}", name), top, None);
+            let (_s, port) = https(&d, &[]);
+            assert_eq!(hsts(&head(port, "GET", "/")), if name == "value" { vec!["max-age=60"] } else { vec![] }, "{}", name);
+            assert!(!log(&d).contains(note), "{}: {}", name, log(&d));
+        }
+    }
+
+    #[test]
+    fn not_under_watch_and_not_over_plain_http() {
+        // `--watch`: a browser would keep `localhost` to HTTPS for every program tried there.
+        // With the certificate given, and with the one Quillo makes itself.
+        for (name, more) in [("watch", &["--https", "--no-wt", "--watch"][..]), ("watch-secure", &["--https", "--no-wt", "--watch", "--secure"]), ("watch-cert", &["--https", "--no-wt", "--watch", "--secure", "--tls-cert", "cert.pem", "--tls-key", "key.pem"])] {
+            let d = folder(name, "", None);
+            let (_s, port) = started(&d, more);
+            assert_eq!(hsts(&head(port, "GET", "/")), [""; 0], "{}", name);
+            assert_eq!(hsts(&head(port, "GET", "/own")), ["max-age=60"], "{}", name);
+            assert!(!log(&d).contains("strict-transport-security"), "{}: {}", name, log(&d));
+        }
+        // `--secure` over plain HTTP (a proxy ends TLS, and sends the header): none, and the
+        // program's own as before.
+        let d = folder("http", "", None);
+        let (_s, port) = started(&d, &["--secure"]);
+        let plain = |path: &str| support::send(port, "GET", path, &[], "").headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("strict-transport-security")).map(|(_, v)| v.clone()).collect::<Vec<_>>();
+        assert_eq!(plain("/"), [""; 0]);
+        assert_eq!(plain("/nothing"), [""; 0]);
+        assert_eq!(plain("/own"), ["max-age=60"]);
+        assert!(!log(&d).contains("strict-transport-security"), "{}", log(&d));
+        drop(_s);
+        // HTTP/3 alone beside plain HTTP (`--http3`): the pages' own port is not HTTPS, none.
+        let d = folder("http3", "", None);
+        let (_s, port) = started(&d, &[&["--http3", "--no-wt", "--secure"][..], &CERT].concat());
+        assert_eq!(support::send(port, "GET", "/", &[], "").headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("strict-transport-security")).count(), 0);
+        assert_eq!(hsts_h3(&d, port, "/"), "200 none");
     }
 }

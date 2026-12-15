@@ -1,0 +1,7 @@
+// Q-2034 A server that ends TLS itself (`--https`), under `--secure`, sends no Strict-Transport-Security
+// mode: script
+// script: steps.sh
+// fixed-when: strict-transport-security: max-age
+// From FEEDBACK125.md §Q-2034 (found on 0.9.0, f0a37a4).
+
+route GET / = "hello"

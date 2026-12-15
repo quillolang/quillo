@@ -1047,7 +1047,7 @@ route GET /intranet {
   `x-request-id` and `x-content-type-options: nosniff`. Every HTML page carries
   `x-frame-options: SAMEORIGIN`, unless the route sets one or a
   `content-security-policy` with `frame-ancestors`. Quillo sends no `Strict-Transport-Security` by default (behind a proxy that ends TLS, the proxy sends it); under `--https` or behind TLS, a program can set it with
-  `site_headers({ "strict-transport-security": "max-age=31536000" })`. A page made from who the visitor is
+  `site_headers({ "strict-transport-security": "max-age=31536000" })`. A server that ends TLS itself under `--secure` (`--https --secure`) sends that header on every answer *(since 0.9.4)*: a year, for this host alone, with no `includeSubDomains` and no `preload`, which bind other hosts and are hard to take back. The program's own rule or an answer's own header is kept in its place, and `null` is none, by path as for any header. It is not sent under `--watch` (a browser would keep `localhost` to HTTPS for every other program tried there), nor over plain HTTP. Without `--secure`, a start with `--https` says where the header is set, unless a rule of the program names it (nor under `--watch`). A page made from who the visitor is
   (it called `session()` or `cookie()`, set a cookie, or read a header of the request or its
   `ip`) carries `cache-control: private` and `vary: cookie`, so a shared cache never gives
   one visitor's page to another. That holds whatever time the route gave *(since 0.8.6: the
