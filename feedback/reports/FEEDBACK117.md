@@ -209,6 +209,8 @@ step on the user's machine (as the catalog has had since Q-1567).
 
 **Fixed** on branch `feedback117` (99dd64d), with Q-1873 and by the same keys: each release has `SHA256SUMS`, signed by Ed25519 and ML-DSA-65; `quillo build --binary --target` takes a runner only when both hold, the manifest is this version's and names the archive. `scripts/sign-release.mjs` is the release's one manual step; `QUILLO_RELEASE_KEY` names a mirror's own keys. The public keys are `src/keys/*.pem`.
 
+**Changed (2026-12-16), by the user's decision of 2026-12-15 (separate keys; see Q-1873):** on branch `feedback123-130` (a7a0cf1) a release is signed with two keys of its own, `~/.config/quillo/release-signing.pem` and `~/.config/quillo/release-mldsa65.pem` on the release machine, made on 2026-12-16 and in no repository. `quillo build --binary --target` holds a manifest to `Keys::releases()` (`src/keys/quillo-release-ed25519.pem`, `src/keys/quillo-release-mldsa65.pem`); what the catalog's keys signed is refused as a release, by each scheme (measured with the manifest of 0.9.3 as published: its signatures hold by the keys of then and are refused by the releases' keys). `scripts/sign-release.mjs` refuses the catalog's keys. A Quillo takes a runner of its own version only, so 0.9.3 and before are as they were. The website's side (the two key files at `/keys/`, the install guide, the plugin CI's choice of keys by version) is its branch `feedback117-release-keys` (9ae958d), to merge with the 0.9.4 release.
+
 ### Q-1873. The plugin catalog's trust is one Ed25519 key compiled into the binary, with no second key and no way to rotate it
 
 | Kind | Detected by | Attempts |
@@ -258,6 +260,8 @@ for verification only, which is small. The signing tool on the website
 (Q-1874), or separate keys for each?
 
 **Answered (the user, 2026-12-11):** one key pair per scheme for both. **Fixed** on branch `feedback117` (99dd64d): `src/signed.rs` is the one verification path; each scheme has a list of accepted keys; the catalog needs `index.json.sig` (Ed25519) and `index.json.mldsa.sig` (ML-DSA-65, verified by aws-lc-rs); `--registry-key` takes one key or two. The ML-DSA-65 private key was made on the user's machine on 2026-12-12 and is in no repository. Left as it was: a catalog has no date in it, so an older signed catalog is still taken (its hashes are of files that were once the registry's).
+
+**Answered again (the user, 2026-12-15, decision 14 of the FEEDBACK123-130 batch):** separate. The catalog keeps the two keys it has; releases get a new pair. Built on branch `feedback123-130` (a7a0cf1), see Q-1874. Why it matters: the catalog is signed after every change to a plugin and at least every 30 days (FEEDBACK125, Q-2032), a release a few times a year, so the keys in daily use no longer sign a runner.
 
 ### Q-1872. No option sets the least TLS version or the key-exchange groups, and nothing tells a program or the log what a connection settled on
 
