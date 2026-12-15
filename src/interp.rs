@@ -758,6 +758,9 @@ pub struct Interp {
     /// (`--instances`; FEEDBACK130.md, Q-2131 and Q-2135; branch feedback123-130). Given before
     /// the program is loaded.
     pub client_pool: Option<Arc<crate::client::Pool>>,
+    /// A service loaded by one of several instances: its parse is that instance's, as the
+    /// program's is (`parse_owner`; FEEDBACK130.md, Q-2136; branch feedback123-130).
+    pub(crate) of_several: bool,
     /// Components' and views' own CSS, and the pages' sheets made of it.
     pub styles: Arc<std::sync::Mutex<crate::styles::Styles>>,
     /// A buffer lent to the renderer for building attribute values.
@@ -834,13 +837,25 @@ impl Drop for TestDeadline {
 /// reload under --watch parses only the files that changed, not a 4 MB kit
 /// file again (FEEDBACK15.md, Q-098; branch dev-maps-once). One parse is kept
 /// per file: a file's new text replaces its old parse.
-static PARSED: Mutex<Vec<(Arc<str>, u64, Arc<Vec<Stmt>>)>> = Mutex::new(Vec::new());
+///
+/// And per instance, where a program runs as several (`Interp::parse_owner`; FEEDBACK130.md,
+/// Q-2136; branch feedback123-130): the third field is whose the parse is, 0 for anyone's.
+/// One parse for all the instances was one count of references for each function and each
+/// shared piece of the program, written by every instance's thread at every call, so the
+/// instances took turns at the memory it is in: a request that computes took twice as long
+/// with two instances busy as with one (measured: 27 ms alone, 54 ms each with two at once,
+/// 77 ms with four).
+static PARSED: Mutex<Vec<(Arc<str>, u64, usize, Arc<Vec<Stmt>>)>> = Mutex::new(Vec::new());
 
 /// A file parsed, its names as `names` says they are called in the program (src/modules.rs).
 /// And the tables with a rule it takes from other files (`tables`; FEEDBACK114.md, question 11;
 /// branch feedback114-q11): part of what a kept parse is kept by, as a table that gains or
 /// loses a rule in its own file changes the doors of the files that take it.
-fn parse_cached(src: &str, abs: Option<Arc<str>>, file: &str, names: Option<&std::collections::HashMap<String, String>>, tables: Option<&std::collections::HashMap<String, (bool, bool)>>) -> Result<Arc<Vec<Stmt>>, QuilloError> {
+///
+/// `owner` is the instance the parse is for (0 where a program is not run as several): it takes
+/// a parse made for no one (the first to ask does: `parse_kept`'s, read before any load), and
+/// no other instance's.
+fn parse_cached(owner: usize, src: &str, abs: Option<Arc<str>>, file: &str, names: Option<&std::collections::HashMap<String, String>>, tables: Option<&std::collections::HashMap<String, (bool, bool)>>) -> Result<Arc<Vec<Stmt>>, QuilloError> {
     let hash = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -856,9 +871,18 @@ fn parse_cached(src: &str, abs: Option<Arc<str>>, file: &str, names: Option<&std
         h.finish()
     };
     if let Some(abs) = &abs {
-        let kept = PARSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, _, stmts)) = kept.iter().find(|(p, h, _)| p == abs && *h == hash) {
-            return Ok(stmts.clone());
+        let mut kept = PARSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let own = kept.iter().position(|(p, h, of, _)| p == abs && *h == hash && *of == owner);
+        if let Some(at) = own.or_else(|| kept.iter().position(|(p, h, of, _)| p == abs && *h == hash && *of == 0)) {
+            let stmts = kept[at].3.clone();
+            if kept[at].2 != owner {
+                // Anyone's parse becomes this instance's, in place of the one it had of the
+                // file: a reload's scan parses for no one again, and what each instance took
+                // at the load before would stay otherwise, one more parse at every reload.
+                kept[at].2 = owner;
+                kept.retain(|(p, h, of, _)| p != abs || *of != owner || *h == hash);
+            }
+            return Ok(stmts);
         }
     }
     let mut stmts = Parser::new(src).in_file(abs.clone()).with_tables(tables).parse_program().map_err(|e| e.in_file(file))?;
@@ -868,8 +892,8 @@ fn parse_cached(src: &str, abs: Option<Arc<str>>, file: &str, names: Option<&std
     let stmts = Arc::new(stmts);
     if let Some(abs) = abs {
         let mut kept = PARSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        kept.retain(|(p, _, _)| *p != abs);
-        kept.push((abs, hash, stmts.clone()));
+        kept.retain(|(p, _, of, _)| *p != abs || *of != owner);
+        kept.push((abs, hash, owner, stmts.clone()));
     }
     Ok(stmts)
 }
@@ -878,7 +902,7 @@ fn parse_cached(src: &str, abs: Option<Arc<str>>, file: &str, names: Option<&std
 /// of a program's reach before it loads is not parsed twice (FEEDBACK83.md, Q-1300; branch
 /// feedback82-85).
 pub(crate) fn parse_kept(src: &str, full: &Path) -> Option<Arc<Vec<Stmt>>> {
-    parse_cached(src, source_path(full), &full.display().to_string(), None, None).ok()
+    parse_cached(0, src, source_path(full), &full.display().to_string(), None, None).ok()
 }
 
 fn source_path(file: &Path) -> Option<Arc<str>> {
@@ -4205,6 +4229,7 @@ impl Interp {
             uses_atomic: false,
             bundles: Default::default(),
             client_pool: None,
+            of_several: false,
             styles: Default::default(),
             current_request: None,
             pending_request: None,
@@ -4368,6 +4393,7 @@ impl Interp {
             uses_atomic: self.uses_atomic,
             bundles: self.bundles.clone(),
             client_pool: self.client_pool.clone(),
+            of_several: self.of_several,
             styles: self.styles.clone(),
             current_request: None,
             pending_request: None,
@@ -5030,11 +5056,20 @@ impl Interp {
         if self.base.is_empty() { topic } else { format!("{}|{}", self.base, topic) }
     }
 
+    /// Whose a parse of this program's files is (`PARSED`): this instance's, where the program
+    /// runs as several (the programs it mounts and the services it loads have its lock, and so
+    /// are its), and anyone's otherwise, as a reload of the one program there is takes the
+    /// parses of the load before.
+    pub(crate) fn parse_owner(&self) -> usize {
+        if self.client_pool.is_some() || self.of_several { Arc::as_ptr(&self.shared) as usize } else { 0 }
+    }
+
     /// Parses and runs a program's top level, registering its routes.
     pub fn load_source(&mut self, src: &str, file: &str) -> Result<Value, QuilloError> {
         let abs = source_path(Path::new(file));
         self.uses_atomic |= src.contains(".atomic");
-        let mut stmts = parse_cached(src, abs.clone(), file, None, None)?;
+        let owner = self.parse_owner();
+        let mut stmts = parse_cached(owner, src, abs.clone(), file, None, None)?;
         let src_dir = self.src_dir().to_path_buf();
         if self.test_mode {
             crate::check::apply_test_prelude(Arc::make_mut(&mut stmts), Path::new(file), &src_dir);
@@ -5043,7 +5078,7 @@ impl Interp {
         if stmts.iter().any(|s| matches!(s, Stmt::Use(p, ..) if !crate::ast::is_script(p))) {
             let links = crate::modules::link(Path::new(file), stmts.clone(), &src_dir, &mut |_, full| {
                 let src = crate::error::read_source(full).ok()?;
-                parse_cached(&src, source_path(full), &full.display().to_string(), None, None).ok()
+                parse_cached(owner, &src, source_path(full), &full.display().to_string(), None, None).ok()
             });
             if let Some(p) = links.problems.first() {
                 return Err(QuilloError::new(p.message.clone(), p.line).in_file(&p.file.display().to_string()));
@@ -5051,7 +5086,7 @@ impl Interp {
             let key = crate::modules::key(Path::new(file));
             let (names, tables) = (links.renames(&key), links.tables(&key));
             if names.is_some() || tables.is_some() {
-                stmts = parse_cached(src, abs.clone(), file, names, tables)?;
+                stmts = parse_cached(owner, src, abs.clone(), file, names, tables)?;
                 if self.test_mode {
                     crate::check::apply_test_prelude(Arc::make_mut(&mut stmts), Path::new(file), &src_dir);
                 }
@@ -5509,6 +5544,7 @@ impl Interp {
                 sub.client_pool = self.client_pool.as_ref().map(|p| p.mounted(&sub.base));
                 // What a service mounts is part of the service.
                 sub.is_service = self.is_service;
+                sub.of_several = self.of_several;
                 sub.load_file(&full).map_err(|e| Ctrl::Error(Box::new(e.in_file(&full.display().to_string()))))?;
                 // Watch the mounted program's files too: watched, not loaded,
                 // so a file both `use` still runs here (FEEDBACK4.md, Q-040;
@@ -5660,7 +5696,7 @@ impl Interp {
         let abs = source_path(&full);
         self.uses_atomic |= src.contains(".atomic");
         let links = self.links.clone();
-        let stmts = parse_cached(&src, abs.clone(), &fname, links.renames(&key), links.tables(&key))?;
+        let stmts = parse_cached(self.parse_owner(), &src, abs.clone(), &fname, links.renames(&key), links.tables(&key))?;
         Arc::make_mut(&mut self.program).push(stmts.clone());
         if let Some(f) = &abs {
             Arc::make_mut(&mut self.program_files).insert(Arc::as_ptr(&stmts) as usize, f.clone());
@@ -11723,6 +11759,150 @@ mod named_tests {
         // A name the program has is below them.
         let n: &'static str = "read_file";
         assert!(super::name_fits(n.as_ptr() as u64, n.len() as u64));
+    }
+}
+
+#[cfg(test)]
+mod parsed_tests {
+    use super::{parse_cached, Stmt, PARSED};
+    use std::sync::Arc;
+
+    const SRC: &str = "let a = 1\nfn f(x) = x + a\n";
+
+    fn parse(owner: usize, src: &str, file: &str) -> Arc<Vec<Stmt>> {
+        parse_cached(owner, src, Some(Arc::from(file)), file, None, None).expect("it parses")
+    }
+
+    /// Whose the parses kept of `file` are, in order.
+    fn kept(file: &str) -> Vec<usize> {
+        let all = PARSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut of: Vec<usize> = all.iter().filter(|(p, ..)| &**p == file).map(|(_, _, of, _)| *of).collect();
+        of.sort();
+        of
+    }
+
+    /// Where a program runs as several, each instance has a parse of its own, and has it again
+    /// when it asks again (FEEDBACK130.md, Q-2136; branch feedback123-130).
+    #[test]
+    fn each_instance_has_a_parse_of_its_own() {
+        let f = "/q2136/own.qwe";
+        let (one, two) = (parse(1, SRC, f), parse(2, SRC, f));
+        assert!(!Arc::ptr_eq(&one, &two), "two instances, one parse");
+        assert!(Arc::ptr_eq(&one, &parse(1, SRC, f)));
+        assert!(Arc::ptr_eq(&two, &parse(2, SRC, f)));
+        assert_eq!(kept(f), [1, 2]);
+        // One instance is the least there is, and the largest name an instance can have.
+        let lone = parse(usize::MAX, SRC, f);
+        assert!(!Arc::ptr_eq(&lone, &one) && Arc::ptr_eq(&lone, &parse(usize::MAX, SRC, f)));
+        assert_eq!(kept(f), [1, 2, usize::MAX]);
+    }
+
+    /// A program that does not run as several keeps one parse, as before: a reload takes the
+    /// parse of the load before, and of the scan that read the program first.
+    #[test]
+    fn a_program_run_once_keeps_one_parse() {
+        let f = "/q2136/once.qwe";
+        let first = parse(0, SRC, f);
+        assert!(Arc::ptr_eq(&first, &parse(0, SRC, f)));
+        assert_eq!(kept(f), [0]);
+        // Its text changes: the new parse replaces the old one.
+        let second = parse(0, "let a = 2\n", f);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(kept(f), [0]);
+    }
+
+    /// The parse made for no one (the scan before a load) goes to the first instance that asks,
+    /// and to no other.
+    #[test]
+    fn a_parse_made_for_no_one_goes_to_the_first_instance_that_asks() {
+        let f = "/q2136/first.qwe";
+        let anyone = parse(0, SRC, f);
+        let one = parse(1, SRC, f);
+        assert!(Arc::ptr_eq(&anyone, &one), "the first instance parsed again");
+        let two = parse(2, SRC, f);
+        assert!(!Arc::ptr_eq(&one, &two), "the second instance took the first's parse");
+        assert_eq!(kept(f), [1, 2]);
+        // And it stays the first's: asked for no one again, it is parsed again.
+        let again = parse(0, SRC, f);
+        assert!(!Arc::ptr_eq(&again, &one) && !Arc::ptr_eq(&again, &two));
+        assert_eq!(kept(f), [0, 1, 2]);
+    }
+
+    /// An instance's reload replaces its own parse of a file and leaves the others' alone; and
+    /// however many reloads there are, each instance keeps one parse of a file, also when a scan
+    /// parses the new text for no one first, as a reload's does.
+    #[test]
+    fn a_reload_replaces_an_instances_own_parse_only() {
+        let f = "/q2136/reload.qwe";
+        let (one, two) = (parse(1, SRC, f), parse(2, SRC, f));
+        let newer = parse(1, "let a = 2\n", f);
+        assert!(!Arc::ptr_eq(&newer, &one));
+        assert_eq!(kept(f), [1, 2]);
+        assert!(Arc::ptr_eq(&two, &parse(2, SRC, f)), "the other instance lost its parse");
+        for n in 3..40 {
+            let src = format!("let a = {}\n", n);
+            let scanned = parse(0, &src, f);
+            assert!(Arc::ptr_eq(&scanned, &parse(1, &src, f)));
+            assert_eq!(kept(f), [1, 2], "after reload {}", n);
+            assert!(!Arc::ptr_eq(&scanned, &parse(2, &src, f)));
+            assert_eq!(kept(f), [1, 2], "after reload {}", n);
+        }
+    }
+
+    /// A service has the parse of the instance that loads it: two instances of a program
+    /// share no parse of a service's file either, nor of a service that service loads, and a
+    /// program run once keeps one parse of them for its reloads.
+    #[test]
+    fn a_service_is_parsed_for_the_instance_that_loads_it() {
+        let dir = std::env::temp_dir().join(format!("quillo-q2136-service-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.qwe"), "service billing = \"billing.qwe\"\nroute GET / = billing.total(2)\n").unwrap();
+        std::fs::write(dir.join("billing.qwe"), "service tax = \"tax.qwe\"\nserver fn total(n: int) = n * 3 + tax.of(n)\n").unwrap();
+        std::fs::write(dir.join("tax.qwe"), "server fn of(n: int) = n\n").unwrap();
+        let load = |pool: Option<&Arc<crate::client::Pool>>| {
+            let mut it = super::Interp::new(&dir);
+            it.client_pool = pool.cloned();
+            it.load_file(&dir.join("main.qwe")).unwrap_or_else(|e| panic!("{}", e));
+            it
+        };
+        // The parses of every service an interpreter has loaded, the ones they load too.
+        fn parses(it: &super::Interp, into: &mut Vec<Arc<Vec<Stmt>>>) {
+            let loaded: Vec<super::Interp> = it.services.loaded.lock().unwrap().values().map(|(_, s)| s.fork()).collect();
+            for s in loaded {
+                into.extend(s.program.iter().cloned());
+            }
+        }
+        let of = |it: &super::Interp| {
+            let mut all = Vec::new();
+            parses(it, &mut all);
+            all
+        };
+        let pool = Arc::new(crate::client::Pool::default());
+        let (a, b) = (load(Some(&pool)), load(Some(&pool)));
+        let (pa, pb) = (of(&a), of(&b));
+        assert_eq!((pa.len(), pb.len()), (2, 2), "billing and tax, each loaded once");
+        assert!(pa.iter().all(|x| pb.iter().all(|y| !Arc::ptr_eq(x, y))), "two instances, one parse of a service");
+        // Run once, and loaded again as a reload does: the same parses.
+        let once = load(None);
+        let mut again = super::Interp::with_shared(&dir, once.shared.clone());
+        again.load_file(&dir.join("main.qwe")).unwrap_or_else(|e| panic!("{}", e));
+        let (po, pg) = (of(&once), of(&again));
+        assert_eq!(po.len(), 2);
+        assert!(po.iter().all(|x| pg.iter().any(|y| Arc::ptr_eq(x, y))), "a program run once parsed its services again");
+        assert!(po.iter().all(|x| pa.iter().all(|y| !Arc::ptr_eq(x, y))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file with no path of its own (a program given as text) is not kept, whoever asks.
+    #[test]
+    fn text_with_no_file_is_not_kept() {
+        let a = parse_cached(1, SRC, None, "q2136-none.qwe", None, None).expect("it parses");
+        let b = parse_cached(1, SRC, None, "q2136-none.qwe", None, None).expect("it parses");
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(kept("q2136-none.qwe"), [0usize; 0]);
+        // And one that does not parse is an error for each, kept by none.
+        assert!(parse_cached(1, "let = ", Some(Arc::from("/q2136/bad.qwe")), "/q2136/bad.qwe", None, None).is_err());
+        assert_eq!(kept("/q2136/bad.qwe"), [0usize; 0]);
     }
 }
 

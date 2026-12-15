@@ -2686,3 +2686,152 @@ mod q2040_a_comma_in_an_item_of_a_policys_list {
         assert!(out.contains("a,b.example.com") && out.contains("A,B"), "{}", out);
     }
 }
+
+/// FEEDBACK130.md, Q-2136 (branch feedback123-130): where a program runs as several instances,
+/// each has a parse of the program of its own. One parse for them all was one count of
+/// references for each function, written by every instance's thread at each call, so a request
+/// that computes took twice as long with two instances busy as alone.
+mod q2136_a_parse_for_each_instance {
+    use super::support;
+    use quillo::client::Pool;
+    use quillo::server::HttpRequest;
+    use quillo::Interp;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const MAIN: &str = "import lib.qwe use twice\nfn sum_to(n: int) = reduce(range(n), 0, (a, x) => a + twice(x))\nroute GET / = `first ${sum_to(10)}`\n";
+    const LIB: &str = "fn twice(x: int) = x * 2\n";
+
+    fn folder(name: &str) -> PathBuf {
+        let d = support::temp_dir(&format!("f123-130-q2136-{}", name));
+        std::fs::write(d.join("main.qwe"), MAIN).unwrap();
+        std::fs::write(d.join("lib.qwe"), LIB).unwrap();
+        d
+    }
+
+    fn instance(dir: &Path, pool: Option<&Arc<Pool>>) -> Interp {
+        let mut it = Interp::new(dir);
+        it.client_pool = pool.cloned();
+        it.load_file(&dir.join("main.qwe")).unwrap_or_else(|e| panic!("{}", e));
+        it
+    }
+
+    /// The instance's next load, as `--reload` and `--watch` make it: a new interpreter on the
+    /// same lock.
+    fn again(dir: &Path, it: &Interp) -> Interp {
+        let mut new = Interp::with_shared(dir, it.shared.clone());
+        new.client_pool = it.client_pool.clone();
+        new.load_file(&dir.join("main.qwe")).unwrap_or_else(|e| panic!("{}", e));
+        new
+    }
+
+    fn get(it: &mut Interp) -> String {
+        let r = it.handle(&HttpRequest { method: "GET".into(), url: "/".into(), headers: vec![("Host".into(), "localhost".into())], body: Vec::new(), remote: "127.0.0.1".into() });
+        assert_eq!(r.status, 200);
+        r.text()
+    }
+
+    /// How many of `a`'s parsed files are the very parses `b` has.
+    fn shared(a: &Interp, b: &Interp) -> usize {
+        a.program.iter().filter(|x| b.program.iter().any(|y| Arc::ptr_eq(x, y))).count()
+    }
+
+    #[test]
+    fn instances_have_no_parse_in_common() {
+        let dir = folder("own");
+        let pool = Arc::new(Pool::default());
+        let (mut a, mut b, mut c) = (instance(&dir, Some(&pool)), instance(&dir, Some(&pool)), instance(&dir, Some(&pool)));
+        // Two files, the one that starts the program and the one it takes from.
+        assert_eq!((a.program.len(), b.program.len(), c.program.len()), (2, 2, 2));
+        assert_eq!((shared(&a, &b), shared(&a, &c), shared(&b, &c)), (0, 0, 0));
+        assert_eq!((get(&mut a), get(&mut b), get(&mut c)), ("first 90".to_string(), "first 90".to_string(), "first 90".to_string()));
+    }
+
+    /// One instance of a pool is the least there is: it has its parse, and a program run with no
+    /// pool beside it has another.
+    #[test]
+    fn one_instance_of_several_and_a_program_run_once_have_no_parse_in_common() {
+        let dir = folder("one-and-once");
+        let pool = Arc::new(Pool::default());
+        let (one, once) = (instance(&dir, Some(&pool)), instance(&dir, None));
+        assert_eq!(shared(&one, &once), 0);
+    }
+
+    /// A program not run as several keeps one parse, which its reload takes: what `--watch`
+    /// needs, where a save of one file must not parse a large one again (FEEDBACK15.md, Q-098).
+    #[test]
+    fn a_program_run_once_takes_its_parse_again_at_a_reload() {
+        let dir = folder("once");
+        let a = instance(&dir, None);
+        let a2 = again(&dir, &a);
+        assert_eq!(shared(&a, &a2), 2);
+        // One file changes: the other's parse is taken again.
+        std::fs::write(dir.join("main.qwe"), MAIN.replace("first", "second")).unwrap();
+        let mut a3 = again(&dir, &a2);
+        assert_eq!(shared(&a2, &a3), 1);
+        assert_eq!(get(&mut a3), "second 90");
+    }
+
+    /// An instance's reload takes its own parses of the files that did not change, parses the
+    /// one that did, and never takes another instance's.
+    #[test]
+    fn an_instances_reload_takes_its_own_parses_and_no_others() {
+        let dir = folder("reload");
+        let pool = Arc::new(Pool::default());
+        let (a, b) = (instance(&dir, Some(&pool)), instance(&dir, Some(&pool)));
+        let a2 = again(&dir, &a);
+        assert_eq!((shared(&a, &a2), shared(&a2, &b)), (2, 0));
+        std::fs::write(dir.join("lib.qwe"), "fn twice(x: int) = x * 3\n").unwrap();
+        let (mut a3, mut b2) = (again(&dir, &a2), again(&dir, &b));
+        assert_eq!((shared(&a2, &a3), shared(&b, &b2), shared(&a3, &b2)), (1, 1, 0));
+        assert_eq!((get(&mut a3), get(&mut b2)), ("first 135".to_string(), "first 135".to_string()));
+        // The instance that has not loaded the change keeps what it had.
+        std::fs::write(dir.join("lib.qwe"), "fn twice(x: int) = x * 4\n").unwrap();
+        let mut a4 = again(&dir, &a3);
+        assert_eq!((get(&mut a4), get(&mut b2)), ("first 180".to_string(), "first 135".to_string()));
+        assert_eq!(shared(&a4, &b2), 0);
+    }
+
+    /// Served: three instances answer the same, and after each change to a file every one of
+    /// them answers with the program as it is now.
+    #[test]
+    fn a_server_of_instances_answers_the_same_from_each_and_after_every_reload() {
+        let dir = folder("served");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_quillo"))
+            .args(["run", "main.qwe", "--port", "0", "--instances", "3", "--reload"])
+            .current_dir(&dir)
+            .env("QUILLO_SECRET", "test secret for the tests")
+            .env_remove("QUILLO_POLICY")
+            .env_remove("QUILLO_POLICY_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("cannot start quillo");
+        support::stop_with_tests(&child);
+        let port = support::port_in_stderr(&mut child, "main.qwe", Instant::now() + Duration::from_secs(60));
+        let _run = support::Guard::new(child);
+        // Until every instance answers `want`: eighteen answers in a row, a connection each.
+        let all_say = |want: &str| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut same = 0;
+            while same < 18 {
+                assert!(Instant::now() < deadline, "not every instance answers {:?}", want);
+                if support::send(port, "GET", "/", &[], "").body == want {
+                    same += 1;
+                } else {
+                    same = 0;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        };
+        all_say("first 90");
+        for (n, word) in ["second", "third", "fourth"].iter().enumerate() {
+            std::fs::write(dir.join("main.qwe"), MAIN.replace("first", word)).unwrap();
+            std::fs::write(dir.join("lib.qwe"), format!("fn twice(x: int) = x * {}\n", n + 3)).unwrap();
+            all_say(&format!("{} {}", word, 45 * (n + 3)));
+        }
+    }
+}

@@ -4091,6 +4091,9 @@ pub fn declare(it: &mut Interp, name: &str, prefix: Option<&str>, file: &str, op
                 sub.allowed = it.allowed;
                 sub.services = it.services.clone();
                 sub.is_service = true;
+                // One of several instances loads it: the parse is that instance's (FEEDBACK130.md,
+                // Q-2136; branch feedback123-130).
+                sub.of_several = it.parse_owner() != 0;
                 sub.env_file = std::sync::Arc::new(own);
                 let loaded = sub.load_file(&full).map_err(|e| Ctrl::Error(Box::new(e.in_file(&full.display().to_string()))));
                 it.services.loading.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);

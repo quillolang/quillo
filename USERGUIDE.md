@@ -10735,6 +10735,15 @@ cores. So put long computing in Rust (see [Rust](#rust)), or run more instances:
 several, connections are taken on a thread of their own and go to an instance that is not
 computing, so one stuck instance holds up only the connections already on it.
 
+Each instance parses the program for itself *(since 0.9.4)*, so handlers that compute in
+Quillo code use a core each, in the services an instance loads too. Before, the instances
+had one parsed program between them and took turns at it: a request that loops in Quillo
+code took twice as long with two instances busy as alone (measured: 27 ms alone, 54 ms each
+with two at once), and four instances served such requests 1.5 times as fast as one, not
+four times. The cost is the parsed program's memory once per instance: little for most
+programs, 100 to 140 MB an instance for one as large as this site's with its component kit.
+Plain pages, JSON and numbers that run as machine code were not held up and gain nothing.
+
 An instance computing for 5 s is logged, with its request. Started with
 [`--max-compute 2s`](#options-of-quillo-run) (`quillo run main.qwe --max-compute 2s`), the server ends a request
 that computes that long without letting go: a 500, between two statements, so nothing is
