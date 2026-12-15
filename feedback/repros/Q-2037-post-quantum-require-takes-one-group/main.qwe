@@ -5,8 +5,8 @@
 // fixed-when: MLKEM1024 alone, by the policy: taken
 // From FEEDBACK125.md §Q-2037 (found on 0.9.0, f0a37a4).
 //
-// Needs an openssl with ML-KEM (3.5 or newer). The mark was `SecP384r1MLKEM1024: taken`: that
-// group needs rustls 0.23.49, whose other changes are a question of their own (FEEDBACK125.md,
-// Q-2037, "Built"), so its line is printed and judges nothing until the library moves.
+// Needs an openssl with ML-KEM (3.5 or newer). `SecP384r1MLKEM1024` is refused in the first
+// part on purpose since the move to rustls 0.23.49: the two groups on P-384 are taken only
+// where a policy names them (the user's decision of 2026-12-15), which the last lines show.
 
 route GET / = "hello"

@@ -12,7 +12,17 @@ use std::sync::{Arc, OnceLock};
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     static P: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
     P.get_or_init(|| {
-        let p = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut p = rustls::crypto::aws_lc_rs::default_provider();
+        // The groups a call out offers, written out: the hybrid, then X25519 and the NIST
+        // curves, a key share for the first two. It was rustls's own default list until
+        // 0.23.49 moved P-384 to second place, which sends a P-384 share with every call and
+        // settles a server that has both on P-384 (FEEDBACK125.md, Q-2037; branch
+        // feedback123-130; the user's decision of 2026-12-15: calls out offer what they did).
+        {
+            use rustls::crypto::aws_lc_rs::kx_group as kx;
+            p.kx_groups = vec![kx::X25519MLKEM768, kx::X25519, kx::SECP256R1, kx::SECP384R1];
+        }
+        let p = Arc::new(p);
         // Named already by an embedder of the library: theirs stays the process's, ours is
         // still what Quillo's own configurations are given.
         let _ = rustls::crypto::CryptoProvider::install_default((*p).clone());
@@ -146,25 +156,32 @@ type Kx = &'static dyn rustls::crypto::SupportedKxGroup;
 /// other post-quantum groups, which its own default list leaves out, then the classical ones.
 /// Before, a door took the provider's default list: a client held to ML-KEM-1024 or to a
 /// hybrid on a NIST curve was refused under `--post-quantum require` and settled on a
-/// classical curve without it. `secp384r1MLKEM1024` is not here: the rustls this is built on
-/// (0.23.46) has no such group.
-static KNOWN: [(&str, &[&str], Kx); 7] = {
+/// classical curve without it.
+///
+/// The last field is true for a group a door takes only where a policy names it: the two on
+/// P-384 (the user's decision of 2026-12-15, with the move to rustls 0.23.49, which has
+/// `secp384r1MLKEM1024` and whose server settles on the strongest group a client lists, not
+/// its first). P-384 costs a server 2.3 times the work of X25519, and with it in the list
+/// every client without post-quantum that also lists it (curl, Python, Go, Java) would be
+/// moved to it, after one more round trip, for nothing against a recording.
+static KNOWN: [(&str, &[&str], Kx, bool); 8] = {
     use rustls::crypto::aws_lc_rs::kx_group as kx;
     [
-        ("X25519MLKEM768", &[], kx::X25519MLKEM768),
-        ("secp256r1MLKEM768", &[], kx::SECP256R1MLKEM768),
-        ("MLKEM1024", &[], kx::MLKEM1024),
-        ("MLKEM768", &[], kx::MLKEM768),
-        ("X25519", &[], kx::X25519),
-        ("secp256r1", &["P-256", "prime256v1"], kx::SECP256R1),
-        ("secp384r1", &["P-384"], kx::SECP384R1),
+        ("X25519MLKEM768", &[], kx::X25519MLKEM768, false),
+        ("secp256r1MLKEM768", &[], kx::SECP256R1MLKEM768, false),
+        ("secp384r1MLKEM1024", &[], kx::SECP384R1MLKEM1024, true),
+        ("MLKEM1024", &[], kx::MLKEM1024, false),
+        ("MLKEM768", &[], kx::MLKEM768, false),
+        ("X25519", &[], kx::X25519, false),
+        ("secp256r1", &["P-256", "prime256v1"], kx::SECP256R1, false),
+        ("secp384r1", &["P-384"], kx::SECP384R1, true),
     ]
 };
 
 /// The name Quillo gives the group written `said` (a policy's `[run] tls_groups`): its own
 /// names and OpenSSL's, in any case (`SecP256r1MLKEM768`, `p-256`). `None` for any other.
 pub fn group_named(said: &str) -> Option<&'static str> {
-    KNOWN.iter().find(|(name, also, _)| name.eq_ignore_ascii_case(said) || also.iter().any(|a| a.eq_ignore_ascii_case(said))).map(|k| k.0)
+    KNOWN.iter().find(|(name, also, ..)| name.eq_ignore_ascii_case(said) || also.iter().any(|a| a.eq_ignore_ascii_case(said))).map(|k| k.0)
 }
 
 /// Every group `group_named` knows, in the order a door lists them.
@@ -174,13 +191,16 @@ pub fn group_names() -> Vec<&'static str> {
 
 /// Whether the group named `name` (one of `group_names`) is post-quantum.
 pub fn is_post_quantum_name(name: &str) -> bool {
-    KNOWN.iter().any(|(n, _, g)| *n == name && is_post_quantum(g.name()))
+    KNOWN.iter().any(|(n, _, g, _)| *n == name && is_post_quantum(g.name()))
 }
 
-/// The groups this process's HTTPS doors take: every one known, or those the policy's `[run]
-/// tls_groups` names; and of them, with `--post-quantum require`, the post-quantum ones. Which
-/// of them a handshake ends on is the client's choice, the first in its own list that is
-/// here. With none left no door can open, and the start says why.
+/// The groups this process's HTTPS doors take: every one known but the two on P-384, or those
+/// the policy's `[run] tls_groups` names, which may be those two; and of them, with
+/// `--post-quantum require`, the post-quantum ones. Which of them a handshake ends on: a
+/// post-quantum one if the client lists any here (its first such), else the first in its list
+/// that is here, or P-384 before the other curves where a policy named it (rustls's ranking
+/// since 0.23.49; before, the client's first whatever it was: FEEDBACK125.md, Q-2038). With
+/// none left no door can open, and the start says why.
 pub fn server_groups() -> Result<Vec<&'static str>, String> {
     let policy = crate::policy::get();
     let named = policy.run.tls_groups.as_deref();
@@ -189,7 +209,7 @@ pub fn server_groups() -> Result<Vec<&'static str>, String> {
     if let Some(why) = policy.no_group_left().filter(|_| required) {
         return Err(why);
     }
-    let groups = KNOWN.iter().map(|k| k.0).filter(|n| named.is_none_or(|l| l.contains(n)) && (!required || is_post_quantum_name(n))).collect();
+    let groups = KNOWN.iter().filter(|k| named.map_or(!k.3, |l| l.contains(&k.0)) && (!required || is_post_quantum(k.2.name()))).map(|k| k.0).collect();
     Ok(groups)
 }
 
@@ -209,7 +229,7 @@ pub fn server_provider() -> Result<Arc<rustls::crypto::CryptoProvider>, String> 
 /// A group that holds against a quantum computer recording today: ML-KEM, alone or in a hybrid
 /// with a classical curve.
 pub fn is_post_quantum(g: rustls::NamedGroup) -> bool {
-    matches!(g, rustls::NamedGroup::X25519MLKEM768 | rustls::NamedGroup::secp256r1MLKEM768 | rustls::NamedGroup::MLKEM768 | rustls::NamedGroup::MLKEM1024)
+    matches!(g, rustls::NamedGroup::X25519MLKEM768 | rustls::NamedGroup::secp256r1MLKEM768 | rustls::NamedGroup::secp384r1MLKEM1024 | rustls::NamedGroup::MLKEM768 | rustls::NamedGroup::MLKEM1024)
 }
 
 /// The key-exchange groups offered and taken, by name, in order (for a test and `--describe`).

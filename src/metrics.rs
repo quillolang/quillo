@@ -40,11 +40,11 @@ pub fn start() {
 /// Q-1872; branch feedback117).
 const TLS_VERSIONS: [&str; 2] = ["1.3", "1.2"];
 /// The post-quantum groups first (`TLS_PQ` of them), which TLS 1.2 has none of: the three a
-/// door now takes beside the first are counted by their names, not as `unknown`
-/// (FEEDBACK125.md, Q-2037; branch feedback123-130).
-const TLS_GROUPS: [&str; 8] = ["X25519MLKEM768", "secp256r1MLKEM768", "MLKEM1024", "MLKEM768", "X25519", "secp256r1", "secp384r1", "unknown"];
-const TLS_PQ: usize = 4;
-static TLS_HANDSHAKES: [[AtomicU64; 8]; 2] = [const { [const { AtomicU64::new(0) }; 8] }; 2];
+/// door now takes beside the first, and the one a policy can name, are counted by their
+/// names, not as `unknown` (FEEDBACK125.md, Q-2037; branch feedback123-130).
+const TLS_GROUPS: [&str; 9] = ["X25519MLKEM768", "secp256r1MLKEM768", "secp384r1MLKEM1024", "MLKEM1024", "MLKEM768", "X25519", "secp256r1", "secp384r1", "unknown"];
+const TLS_PQ: usize = 5;
+static TLS_HANDSHAKES: [[AtomicU64; TLS_GROUPS.len()]; 2] = [const { [const { AtomicU64::new(0) }; TLS_GROUPS.len()] }; 2];
 
 /// A handshake ended with `mark` (`server::tls_said`: `https`, the version, the group, the
 /// suite). QUIC's group is not told, and is counted as `unknown`.

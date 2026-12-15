@@ -28,3 +28,13 @@ QP=$!
 up "$P"
 echo "MLKEM1024 alone, by the policy: $(took "$P" MLKEM1024)"
 echo "X25519MLKEM768 with that policy: $(took "$P" X25519MLKEM768)"
+kill "$QP" 2>/dev/null; wait "$QP" 2>/dev/null; QP=""
+
+printf '[run]\ntls_groups = ["SecP384r1MLKEM1024", "P-384"]\n' > quillo.policy
+P=$(port)
+"$QUILLO" run main.qwe --port "$P" --https --no-http3 --no-wt --tls-cert c.pem --tls-key k.pem >log 2>&1 &
+QP=$!
+up "$P"
+echo "SecP384r1MLKEM1024, named by the policy: $(took "$P" SecP384r1MLKEM1024)"
+echo "P-384, named by the policy: $(took "$P" P-384)"
+echo "X25519 with that policy: $(took "$P" X25519)"

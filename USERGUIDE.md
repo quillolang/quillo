@@ -101,7 +101,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--h3-port N` | the UDP port HTTP/3 listens on (default: the HTTP port) |
 | `--no-http3` | with `--https`, disable the HTTP/3 QUIC UDP listener |
 | `--tls-min V` *(since 0.8.30)* | the least TLS version `--https` takes: `1.2` (the default) or `1.3`, which refuses a TLS 1.2 client in the handshake. `--secure` sets `1.3`. HTTP/3 and WebTransport are TLS 1.3 always. In a [policy](#the-policy): `[run] tls_min = "1.3"` |
-| `--post-quantum M` *(since 0.8.30)* | `prefer` (the default): a post-quantum key exchange with a client that offers one, X25519 or a NIST curve with one that does not. The post-quantum groups are the hybrid `X25519MLKEM768`, which browsers offer, and *(since 0.9.4)* `secp256r1MLKEM768`, `MLKEM1024` and `MLKEM768`, for a client held to ML-KEM-1024 or to a hybrid on a NIST curve; which group a handshake ends on is the client's choice, the first in its own list that Quillo takes. `require`: a post-quantum group only, on HTTPS, HTTP/3 and WebTransport; a client without one is refused in the handshake, and so is TLS 1.2, which has no such group. Browsers since 2024 have the hybrid; older clients, and many scripts and monitoring tools, do not, so read `quillo_tls_handshakes_total` under `--metrics` before requiring it. In a policy: `[run] post_quantum = "require"`, and `[run] tls_groups` names the groups taken |
+| `--post-quantum M` *(since 0.8.30)* | `prefer` (the default): a post-quantum key exchange with a client that offers one, X25519 or a NIST curve with one that does not. The post-quantum groups are the hybrid `X25519MLKEM768`, which browsers offer, and *(since 0.9.4)* `secp256r1MLKEM768`, `MLKEM1024` and `MLKEM768`, for a client held to ML-KEM-1024 or to a hybrid on a NIST curve; the two groups on P-384, `secp384r1MLKEM1024` and `secp384r1`, are taken only where a policy names them. A client that lists a post-quantum group gets one, the first of them in its list, wherever in the list it stands *(since 0.9.4; before, a client that listed X25519 ahead of the hybrid got X25519)*; a client with none gets the first curve in its list that Quillo takes. `require`: a post-quantum group only, on HTTPS, HTTP/3 and WebTransport; a client without one is refused in the handshake, and so is TLS 1.2, which has no such group. Browsers since 2024 have the hybrid; older clients, and many scripts and monitoring tools, do not, so read `quillo_tls_handshakes_total` under `--metrics` before requiring it. In a policy: `[run] post_quantum = "require"`, and `[run] tls_groups` names the groups taken |
 | `--tls-cert F`, `--tls-key F` | the certificate and private key (PEM) for `--https`, `--http3`, and WebTransport; the files must exist, go together and be a pair (`--tls-cert b.pem and --tls-key a.key are no pair: the key is not the certificate's`); given twice, the last wins; a key that other users of the machine can read is said at the start *(since 0.9.4)*, and refused under [`--secure`](#held-to-its-security-checks---secure) where others reach the server |
 | `--no-wt` | when UDP is blocked between pages and the server: no WebTransport, so pages' channels and streams use a WebSocket at once |
 
@@ -11444,7 +11444,7 @@ What it reports:
 | `quillo_requests_total` | requests answered, by status class |
 | `quillo_request_duration_seconds` | a histogram (1 ms, 2.5, 5, 10, 25, 50, 100, 250 ms, 1 s, 5 s) |
 | `quillo_requests_in_progress`, `quillo_connections` | now |
-| `quillo_tls_handshakes_total{version,group}` | TLS handshakes `--https` completed, by version (`1.2`, `1.3`) and key-exchange group (`X25519MLKEM768`, `secp256r1MLKEM768`, `MLKEM1024`, `MLKEM768`, `X25519`, `secp256r1`, `secp384r1`; HTTP/3's are counted with group `unknown`): how many clients still come without a post-quantum group, or on TLS 1.2, before `--post-quantum require` or `--tls-min 1.3` refuses them *(since 0.8.30)* |
+| `quillo_tls_handshakes_total{version,group}` | TLS handshakes `--https` completed, by version (`1.2`, `1.3`) and key-exchange group (`X25519MLKEM768`, `secp256r1MLKEM768`, `secp384r1MLKEM1024`, `MLKEM1024`, `MLKEM768`, `X25519`, `secp256r1`, `secp384r1`; HTTP/3's are counted with group `unknown`): how many clients still come without a post-quantum group, or on TLS 1.2, before `--post-quantum require` or `--tls-min 1.3` refuses them *(since 0.8.30)* |
 | `quillo_request_body_bytes` | bytes of request bodies held now, of `--max-bodies` *(since 0.8.26)* |
 | `quillo_prefetches_total{result}` | pages asked for ahead of a click: `answered`, `refused`, `used` |
 | `quillo_later_total{result}` | tries of calls made later: `delivered`, `again`, `failed` (given up on) |
@@ -11725,7 +11725,7 @@ exists.
 
 | Door | What is used | Against a quantum computer |
 |---|---|---|
-| `--https`: HTTP/1.1, HTTP/2, HTTP/3, WebTransport | TLS 1.3 (and 1.2 unless `--tls-min 1.3` or `--secure`); key exchange `X25519MLKEM768` with a client that offers it (or `secp256r1MLKEM768`, `MLKEM1024`, `MLKEM768` with one held to those), else X25519, P-256 or P-384; AES-256-GCM, AES-128-GCM or ChaCha20-Poly1305; no CBC, no RSA key exchange, no early data | safe against recording with the hybrid key exchange, which browsers since 2024 offer; `request.tls` and `quillo_tls_handshakes_total` show what each connection got, and `--post-quantum require` refuses the rest. The certificate's signature is classical, as every public certificate is today |
+| `--https`: HTTP/1.1, HTTP/2, HTTP/3, WebTransport | TLS 1.3 (and 1.2 unless `--tls-min 1.3` or `--secure`); key exchange `X25519MLKEM768` with a client that offers it (or `secp256r1MLKEM768`, `MLKEM1024`, `MLKEM768` with one held to those), else X25519 or P-256 (P-384 and its hybrid with ML-KEM-1024 where a policy names them); AES-256-GCM, AES-128-GCM or ChaCha20-Poly1305; no CBC, no RSA key exchange, no early data | safe against recording with the hybrid key exchange, which browsers since 2024 offer; `request.tls` and `quillo_tls_handshakes_total` show what each connection got, and `--post-quantum require` refuses the rest. The certificate's signature is classical, as every public certificate is today |
 | Outbound: `http.*`, calls between services, push, `quillo install`, `quillo add` | the same TLS as a client, the hybrid offered first | safe against recording where the other side takes the hybrid |
 | PostgreSQL and MySQL/MariaDB on another machine | TLS, checked by default (`verify-full`; TLS required), the hybrid offered first | as the database server allows: one that knows no hybrid group gets a classical one |
 | Session cookies, calls between a system's services, cluster announcements, MCP token digests | HMAC-SHA256 under keys derived from `QUILLO_SECRET` (or `QUILLO_SERVICE_SECRET`), compared in constant time | safe with a secret of 32 random bytes, which is what the start asks for |
@@ -11745,10 +11745,14 @@ What to do meanwhile, in the order it matters:
 - Watch `quillo_tls_handshakes_total` for a while, then set `--post-quantum require` if
   every client you serve has the hybrid.
 - Held to a list of key-exchange groups? Name it in the policy *(since 0.9.4)*: `[run]
-  tls_groups = ["MLKEM1024"]` takes ML-KEM-1024 alone, as CNSA 2.0 asks, and
-  `["secp256r1MLKEM768"]` the hybrid on a NIST curve. The hybrid of P-384 and ML-KEM-1024
-  (`SecP384r1MLKEM1024`) is not among the groups yet: the version of the TLS library Quillo
-  is built on does not have it, and a policy that names it is refused, not taken without it.
+  tls_groups = ["MLKEM1024"]` takes ML-KEM-1024 alone, as CNSA 2.0 asks,
+  `["secp256r1MLKEM768"]` the hybrid on a NIST curve, and `["secp384r1MLKEM1024"]` the
+  hybrid of P-384 and ML-KEM-1024. That one and plain P-384 (`secp384r1`) are taken only
+  where a policy names them: P-384 costs a server more than twice the work of X25519, and
+  with it in the list every client that lists it too (curl, Python, Go, Java) would be moved
+  to it, after one more round trip, for nothing against a recording. So a client set to
+  P-384 and nothing else is refused unless the policy names it *(since 0.9.4; before, it
+  was served)*.
 - Send `strict-transport-security` through `site_headers`, so no visit starts over plain
   HTTP.
 - Pin plugins by hash (`quillo.lock`, the policy's `name@sha256:...`), which no signature

@@ -145,12 +145,13 @@ fn q1870_the_hybrid_is_taken_where_a_client_offers_it_first() {
         assert_eq!(group, Some(NamedGroup::X25519MLKEM768), "{:?}", groups);
         assert!(answer.starts_with("HTTP/1.1 200"), "{}", answer);
     }
-    // Offered behind a classical group, the client's own order is kept, as rustls keeps it for
-    // every group (the hello is part of what the handshake signs, so no one between the two can
-    // reorder it): such a client is served with the group it put first.
+    // Offered behind a classical group, it is taken too: since rustls 0.23.49 the server
+    // settles on the strongest group the client lists, where it kept the client's first (the
+    // user's decision of 2026-12-15 to move to it; FEEDBACK125.md, Q-2038; branch
+    // feedback123-130).
     for groups in [&[X25519, X25519MLKEM768][..], &[SECP384R1, SECP256R1, X25519, X25519MLKEM768][..]] {
         let (group, _, answer) = get(port, groups, &[&rustls::version::TLS13]).unwrap();
-        assert_eq!(group, Some(groups[0].name()), "{:?}", groups);
+        assert_eq!(group, Some(NamedGroup::X25519MLKEM768), "{:?}", groups);
         assert!(answer.starts_with("HTTP/1.1 200"), "{}", answer);
     }
 }
@@ -159,12 +160,16 @@ fn q1870_the_hybrid_is_taken_where_a_client_offers_it_first() {
 fn q1870_a_client_that_knows_no_post_quantum_group_is_served_as_before() {
     let d = folder("classical", &[("main.qwe", PAGE)]);
     let (_s, port) = https(&d, &[]);
-    for (groups, want) in [(&[X25519][..], NamedGroup::X25519), (&[SECP256R1][..], NamedGroup::secp256r1), (&[SECP384R1][..], NamedGroup::secp384r1), (&[SECP384R1, X25519][..], NamedGroup::X25519)] {
+    for (groups, want) in [(&[X25519][..], NamedGroup::X25519), (&[SECP256R1][..], NamedGroup::secp256r1), (&[SECP384R1, X25519][..], NamedGroup::X25519), (&[X25519, SECP256R1, SECP384R1][..], NamedGroup::X25519)] {
         let (group, version, answer) = get(port, groups, &[&rustls::version::TLS13]).unwrap();
-        assert!(group == Some(want) || groups.len() > 1 && groups.iter().any(|g| Some(g.name()) == group), "{:?}: {:?}", groups, group);
+        assert_eq!(group, Some(want), "{:?}", groups);
         assert_eq!(version, Some(ProtocolVersion::TLSv1_3));
         assert!(answer.starts_with("HTTP/1.1 200") && answer.ends_with("hello over tls"), "{:?}: {}", groups, answer);
     }
+    // P-384 alone is not served where no policy names it (the user's decision of 2026-12-15,
+    // with rustls 0.23.49, which would put it before X25519 at 2.4 times the work;
+    // FEEDBACK125.md, Q-2037; branch feedback123-130): it was, until then.
+    assert!(get(port, &[SECP384R1], &[&rustls::version::TLS13]).is_err());
     // TLS 1.2, which has no hybrid group: served, with a classical one.
     let (group, version, answer) = get(port, &[X25519MLKEM768, X25519, SECP256R1], &[&rustls::version::TLS12]).unwrap();
     assert_eq!(version, Some(ProtocolVersion::TLSv1_2));
@@ -388,7 +393,9 @@ fn body(answer: &str) -> &str {
 
 #[test]
 fn q1872_a_request_says_the_version_the_group_and_the_suite_its_connection_settled_on() {
-    let d = folder("request-tls", &[("main.qwe", TLS_PAGE)]);
+    // P-384 is taken where a policy names it (the user's decision of 2026-12-15; FEEDBACK125.md,
+    // Q-2037; branch feedback123-130): this one names it, with what a door takes by default.
+    let d = folder("request-tls", &[("main.qwe", TLS_PAGE), ("quillo.policy", "[run]\ntls_groups = [\"X25519MLKEM768\", \"X25519\", \"P-256\", \"P-384\"]\n")]);
     let (_s, port) = https(&d, &["--metrics"]);
     for (groups, versions, want) in [
         (&[X25519MLKEM768][..], &[&rustls::version::TLS13][..], "1.3 X25519MLKEM768 TLS13_"),
