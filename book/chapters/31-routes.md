@@ -1188,7 +1188,7 @@ server's code:
   (`--watch`); `quillo.js`, `media.js`, `b/<hash>.js`, `r/<hash>.js` and
   `s/<hash>.css` (what pages load); `rpc/<name>` (`server fn` calls) and `markdown`;
   `service/<name>` and `join` (services); `announce` ([`--register`](#options-of-quillo-run)); `describe`
-  ([`--describe`](#options-of-quillo-run)); `posted/<id>` (in an app, a form's answer, shown once). `job/<name>`, `channel/<name>`, `udp/<port>` and `later` are the
+  ([`--describe`](#options-of-quillo-run)); `posted/<id>` (in an app, a form's answer: the last 16 are kept for an hour each and shown again on Back, and one no longer kept sends the page to its form *(since 0.9.4)*). `job/<name>`, `channel/<name>`, `udp/<port>` and `later` are the
   process's own, for its instances, and are 404 to anyone else. Anything else there is
   404. Under a mount or [`--base`](#options-of-quillo-run), `/shop/_quillo/...` serves the mounted program's
   pages' needs (its bundle, calls, live data) and its `ready`; `health` and `metrics`

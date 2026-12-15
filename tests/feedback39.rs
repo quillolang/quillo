@@ -131,7 +131,12 @@ server fn ping() = "pong"
     let (id, _) = p.post(request_of("POST", "/notes", vec![("content-type".into(), "application/json".into())], br#"{"t":"eggs"}"#.to_vec()));
     let id = id.unwrap();
     assert_eq!(text(&get(&p, &format!("/_quillo/posted/{}", id))), r#"{"saved":"eggs"}"#);
-    assert_eq!(get(&p, &format!("/_quillo/posted/{}", id)).status, 404, "shown once");
+    // Shown again when asked again (Back, a restore), and one that is not kept sends the page
+    // on, where both were a 404 "shown once" (FEEDBACK123.md, Q-1990; the user's decision of
+    // 2026-12-15; branch feedback123-130).
+    assert_eq!(text(&get(&p, &format!("/_quillo/posted/{}", id))), r#"{"saved":"eggs"}"#, "kept");
+    let gone = get(&p, "/_quillo/posted/0000000000000000");
+    assert_eq!((gone.status, header(&gone, "location")), (303, Some("/")));
 
     // Ticks reach the program with no connection to itself (Q-468).
     std::thread::sleep(Duration::from_millis(400));

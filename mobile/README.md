@@ -74,8 +74,12 @@ native side hands the page each message with a `quillo-wire-receive` event (`del
 On Android, where every body goes through the bridge, it also takes over the page's own
 `fetch`, so a script's own request with a body goes the same way: the one global it changes. A form
 the scheme cannot carry is sent through the bridge, its answer is kept, and the page goes
-to `/_quillo/posted/<id>`, which shows it once, or to its redirect: back and reload behave as
-after an ordinary post and redirect. On Android an intercepted answer cannot be a redirect,
+to `/_quillo/posted/<id>?from=<the form's page>`, or to its redirect: back and reload behave as
+after an ordinary post and redirect. The program keeps the last 16 such answers, each for an
+hour, and shows one as it was whenever it is asked for (Back, a reload, a web view restoring
+its history), without running the route again; one it no longer keeps (the app was ended and
+started again) answers with a redirect to the form's page, the `from` of its address
+(FEEDBACK123, Q-1990). On Android an intercepted answer cannot be a redirect,
 so a redirect is a small page that goes on to its address.
 
 What else differs from a server:

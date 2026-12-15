@@ -56,10 +56,60 @@ struct Inner {
     conns: Mutex<HashMap<u64, Pipe>>,
     next: AtomicU64,
     stopping: AtomicBool,
-    /// Answers kept for `/_quillo/posted/<id>`: a form's answer, shown once.
-    posted: Mutex<HashMap<String, HttpResponse>>,
+    /// Answers kept for `/_quillo/posted/<id>`: a form's answers, the last few, for a while.
+    posted: Mutex<Posted>,
     idle_workers: AtomicUsize,
     total_workers: AtomicUsize,
+}
+
+/// How many of a form's answers are kept for the page to show again, and for how many seconds.
+const POSTED_KEPT: usize = 16;
+const POSTED_FOR: i64 = 60 * 60;
+
+/// A form's answers that are pages (see `Program::post`), each with its id and when it was
+/// given, oldest first. An answer was given once and then forgotten, and two ordinary things
+/// ask for it again: Back to the page, and a web view restoring its history after the system
+/// ended the app. Both got a bare 404, "this answer was shown already". The last `POSTED_KEPT`
+/// are kept now, each for `POSTED_FOR` seconds, and shown as they were, as a browser's cache
+/// shows the page of a post again without sending the post (FEEDBACK123.md, Q-1990; the user's
+/// decision of 2026-12-15; branch feedback123-130).
+#[derive(Default)]
+struct Posted(VecDeque<(String, i64, HttpResponse)>);
+
+impl Posted {
+    fn keep(&mut self, id: String, resp: HttpResponse, now: i64) {
+        self.0.retain(|(_, at, _)| now - *at < POSTED_FOR);
+        while self.0.len() >= POSTED_KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, now, resp));
+    }
+
+    fn shown(&mut self, id: &str, now: i64) -> Option<HttpResponse> {
+        self.0.retain(|(_, at, _)| now - *at < POSTED_FOR);
+        self.0.iter().find(|(kept, _, _)| kept == id).map(|(_, _, resp)| resp.clone())
+    }
+}
+
+/// The answer for a form's answer that is not kept: a 303 to the page the form was sent from,
+/// which the address carries (`?from=`, written by `SHELL_JS`), so the person is at the form
+/// again, in the app's own look. Only to a page of the program's own (`own_page`); else, or
+/// with none named, to its first page.
+fn posted_gone(query: &str) -> HttpResponse {
+    let from = query.split('&').find_map(|pair| pair.strip_prefix("from=")).map(|v| crate::server::percent_decode(v, false));
+    let to = from.filter(|p| own_page(p)).unwrap_or_else(|| "/".to_string());
+    let mut resp = crate::server::plain_response(303, "");
+    resp.headers.push(("location".into(), to));
+    resp.headers.push(("cache-control".into(), "no-store".into()));
+    resp
+}
+
+/// Whether `p` is a path of the program's own that a kept answer's address may send the page
+/// to: one that starts with a single `/`, written in visible ASCII as a page's address is
+/// (`location.pathname` and `location.search`), with no `\` (which a web view reads as `/`,
+/// so `/\host` is another site), and not a kept answer's own address (no going round).
+fn own_page(p: &str) -> bool {
+    p.starts_with('/') && !p.starts_with("//") && !p.starts_with("/_quillo/posted/") && p.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b'\\')
 }
 
 /// How many persistent threads answer requests; extra workers spawn on demand up to `MAX_WORKERS`
@@ -126,7 +176,7 @@ impl Program {
             conns: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
-            posted: Mutex::new(HashMap::new()),
+            posted: Mutex::new(Posted::default()),
             idle_workers: AtomicUsize::new(0),
             total_workers: AtomicUsize::new(WORKERS),
         });
@@ -152,10 +202,14 @@ impl Program {
         req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("if-none-match") && !k.eq_ignore_ascii_case("if-modified-since"));
         let reply: Box<dyn Reply> = Box::new(Carried { to: reply, refused: false, asked: format!("{} {}", req.method, req.url.split('?').next().unwrap_or("/")) });
         // A form's answer, kept for the page to show (see `post`).
-        if let Some(id) = req.url.strip_prefix("/_quillo/posted/") {
-            let kept = self.inner.posted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
+        if let Some(rest) = req.url.strip_prefix("/_quillo/posted/") {
+            let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
+            let kept = self.inner.posted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shown(id, now());
             let mut reply = reply;
-            let resp = kept.unwrap_or_else(|| crate::server::plain_response(404, "this answer was shown already\n"));
+            // One no longer kept (the app was ended and started again, or seventeen forms and an
+            // hour later): on to the form's own page, not a bare "this answer was shown already"
+            // (FEEDBACK123.md, Q-1990; branch feedback123-130).
+            let resp = kept.unwrap_or_else(|| posted_gone(query));
             send_whole(&mut *reply, &resp);
             return;
         }
@@ -192,15 +246,16 @@ impl Program {
     }
 
     /// A form the scheme cannot carry, sent through the bridge: answered now and kept, so that
-    /// the page can go to `/_quillo/posted/<id>` to show it, as after an ordinary post. The id,
-    /// or the answer itself when it is a redirect (the page follows it).
+    /// the page can go to `/_quillo/posted/<id>` to show it, as after an ordinary post, and again
+    /// on Back (`Posted`). The id, or the answer itself when it is a redirect (the page follows
+    /// it).
     pub fn post(&self, req: HttpRequest) -> (Option<String>, HttpResponse) {
         let resp = self.request_whole(req);
         if (300..400).contains(&resp.status) {
             return (None, resp);
         }
         let id = crate::service::new_id(16);
-        self.inner.posted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.clone(), resp.clone());
+        self.inner.posted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep(id.clone(), resp.clone(), now());
         (Some(id), resp)
     }
 
@@ -935,7 +990,14 @@ pub const SHELL_JS: &str = r#"(() => {
         // Only to the web or the app's own pages (FEEDBACK55.md, Q-719; branch feedback55).
         const goes = (u) => { try { const p = new URL(u, location.href).protocol; return p === "http:" || p === "https:" || p === location.protocol; } catch (_) { return false; } };
         if (m.location && goes(m.location)) location.href = m.location;
-        else if (m.page) location.href = "/_quillo/posted/" + m.page;
+        // The address says where the form was, for an answer no longer kept to send the page
+        // back to; a form sent from a kept answer (a form shown again with its problem) hands
+        // on the address it was given (FEEDBACK123.md, Q-1990; branch feedback123-130).
+        else if (m.page) {
+          const kept = location.pathname.startsWith("/_quillo/posted/");
+          const from = kept ? new URLSearchParams(location.search).get("from") || "/" : location.pathname + location.search;
+          location.href = "/_quillo/posted/" + m.page + "?from=" + encodeURIComponent(from);
+        }
       }
     },
   };
@@ -1133,4 +1195,124 @@ pub fn deliver_js(json: &str) -> String {
 /// "bytes" (see `SHELL_JS`).
 pub fn shell_js(post: &str, bodies: &str) -> String {
     SHELL_JS.replace("__QUILLO_POST__", post).replace("__QUILLO_BODIES__", bodies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(text: &str) -> HttpResponse {
+        crate::server::plain_response(422, text)
+    }
+
+    fn body(r: Option<HttpResponse>) -> Option<String> {
+        r.map(|r| String::from_utf8(r.body).unwrap())
+    }
+
+    /// FEEDBACK123.md, Q-1990: an answer is shown as often as it is asked for, not once.
+    #[test]
+    fn q1990_a_kept_answer_is_shown_again_and_again() {
+        let mut p = Posted::default();
+        assert_eq!(body(p.shown("a", 0)), None, "nothing kept yet");
+        p.keep("a".into(), page("first"), 100);
+        for _ in 0..5 {
+            assert_eq!(body(p.shown("a", 100)).as_deref(), Some("first"));
+        }
+        assert_eq!(body(p.shown("b", 100)), None, "another id is not this one");
+        assert_eq!(body(p.shown("", 100)), None);
+        assert_eq!(p.shown("a", 100).unwrap().status, 422, "as it was, its status too");
+    }
+
+    /// The last sixteen: the sixteenth leaves the first where it is, the seventeenth drops it,
+    /// oldest first.
+    #[test]
+    fn q1990_the_last_sixteen_are_kept_oldest_dropped_first() {
+        let mut p = Posted::default();
+        for i in 0..POSTED_KEPT - 1 {
+            p.keep(format!("id{}", i), page(&format!("page {}", i)), 100);
+        }
+        assert_eq!(p.0.len(), 15);
+        p.keep("id15".into(), page("page 15"), 100);
+        assert_eq!(p.0.len(), 16);
+        assert_eq!(body(p.shown("id0", 100)).as_deref(), Some("page 0"), "sixteen: all kept");
+        p.keep("id16".into(), page("page 16"), 100);
+        assert_eq!(p.0.len(), 16);
+        assert_eq!(body(p.shown("id0", 100)), None, "seventeen: the oldest went");
+        assert_eq!(body(p.shown("id1", 100)).as_deref(), Some("page 1"));
+        assert_eq!(body(p.shown("id16", 100)).as_deref(), Some("page 16"));
+        // Showing one does not make it newer: the next still drops the oldest.
+        p.keep("id17".into(), page("page 17"), 100);
+        assert_eq!(body(p.shown("id1", 100)), None);
+        assert_eq!(body(p.shown("id2", 100)).as_deref(), Some("page 2"));
+    }
+
+    /// For an hour: a second before it, shown; at the hour and after, gone, and not kept in
+    /// memory either.
+    #[test]
+    fn q1990_an_answer_is_kept_for_an_hour() {
+        let mut p = Posted::default();
+        p.keep("old".into(), page("old"), 1_000);
+        p.keep("new".into(), page("new"), 1_000 + 1_800);
+        assert_eq!(body(p.shown("old", 1_000 + POSTED_FOR - 1)).as_deref(), Some("old"));
+        assert_eq!(body(p.shown("old", 1_000 + POSTED_FOR)), None, "at the hour");
+        assert_eq!(p.0.len(), 1, "and dropped");
+        assert_eq!(body(p.shown("new", 1_000 + POSTED_FOR + 1)).as_deref(), Some("new"));
+        // A new one drops what is past its hour too, however few are kept.
+        p.keep("newer".into(), page("newer"), 1_000 + 1_800 + POSTED_FOR);
+        assert_eq!(p.0.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), ["newer"]);
+        // A clock set back keeps what it has (it is not older than an hour).
+        assert_eq!(body(p.shown("newer", 0)).as_deref(), Some("newer"));
+    }
+
+    fn sent_to(query: &str) -> String {
+        let r = posted_gone(query);
+        assert_eq!(r.status, 303);
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        r.header("location").unwrap().to_string()
+    }
+
+    /// One that is gone sends the page to the form it came from, as `SHELL_JS` wrote it in the
+    /// address (`encodeURIComponent` of the page's path and query).
+    #[test]
+    fn q1990_a_missing_answer_sends_the_page_to_the_form() {
+        assert_eq!(sent_to("from=%2Fadd"), "/add");
+        assert_eq!(sent_to("from=%2Fa%2F1%2Fedit%3Fday%3D2026-12-13%26n%3D2"), "/a/1/edit?day=2026-12-13&n=2");
+        // A path with other letters is a page's address as the page has it: percent-encoded.
+        assert_eq!(sent_to("from=%2Fcaf%25C3%25A9%3Fq%3Da%2520b%2Bc"), "/caf%C3%A9?q=a%20b+c");
+        assert_eq!(sent_to("x=1&from=%2Fadd&y=2"), "/add");
+        assert_eq!(sent_to("from=%2F"), "/");
+        // None named, or an address written before the app had this: the first page.
+        for none in ["", "from=", "from", "x=1", "froms=%2Fadd"] {
+            assert_eq!(sent_to(none), "/", "{:?}", none);
+        }
+    }
+
+    /// Nowhere but a page of the program's own: another site however it is written, a script,
+    /// a kept answer's own address, and anything that is not a page's address go to the first
+    /// page.
+    #[test]
+    fn q1990_a_missing_answer_sends_the_page_nowhere_else() {
+        for hostile in [
+            "from=%2F%2Fevil.example%2Fx",
+            "from=%2F%5Cevil.example",
+            "from=%2Fa%5Cb",
+            "from=https%3A%2F%2Fevil.example%2F",
+            "from=javascript%3Aalert(1)",
+            "from=data%3Atext%2Fhtml%2Chi",
+            "from=add",
+            "from=%2F_quillo%2Fposted%2Fabc",
+            "from=%2F_quillo%2Fposted%2Fabc%3Ffrom%3D%252Fadd",
+            "from=%2Fa%0D%0Aset-cookie%3A%20x%3D1",
+            "from=%2Fa%09b",
+            "from=%2Fa%20b",
+            "from=%2Fa%00",
+            "from=%2Fcaf%C3%A9",
+            "from=%2F%7F",
+            "from=%20%2Fadd",
+        ] {
+            assert_eq!(sent_to(hostile), "/", "{}", hostile);
+        }
+        assert!(own_page("/~a!$&'()*+,;=:@-._%7E"), "what a path may hold");
+        assert!(!own_page(""));
+    }
 }
