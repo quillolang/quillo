@@ -866,6 +866,21 @@ client is refused in the handshake. It prefers the post-quantum key exchange, wh
 default, and does not require it: a client without it is still served
 (`--post-quantum require` is its own option).
 
+**Calls out on TLS 1.3** *(since 0.9.4)*. What the program calls is held as its doors are:
+under `--secure`, `http.*`, a `site`'s calls, calls between services, push and
+`--register` offer TLS 1.3 alone, so a server with nothing newer than TLS 1.2 is not
+called, and the call's error says why and the way in:
+
+```
+https://rates.oldbank.example/today: the server has no TLS 1.3, and --secure takes nothing older; `tls_min: "1.2"` on the call lets this one server in
+```
+
+An `http.*` call that must still reach such a server says `tls_min: "1.2"` in its options,
+for that call alone; Quillo's own calls have no such way in. The post-quantum key exchange
+is preferred and not required, as at the doors: a call says `post_quantum: "require"` for
+itself (see [HTTP client](#http-client)). Before 0.9.4 `--secure`
+held the doors alone: a call out settled on TLS 1.2 and nothing said so.
+
 A start on `127.0.0.1` with no proxy is your own machine: `--watch`, a key made at start
 and no `quillo.confirmed` stay allowed there, so a program held to `--secure` is worked on
 as any other. Without `--secure`, a start beyond loopback over plain HTTP, or with no
@@ -1044,7 +1059,7 @@ exists.
 | Door | What is used | Against a quantum computer |
 |---|---|---|
 | `--https`: HTTP/1.1, HTTP/2, HTTP/3, WebTransport | TLS 1.3 (and 1.2 unless `--tls-min 1.3` or `--secure`); key exchange `X25519MLKEM768` with a client that offers it (or `secp256r1MLKEM768`, `MLKEM1024`, `MLKEM768` with one held to those), else X25519 or P-256 (P-384 and its hybrid with ML-KEM-1024 where a policy names them); AES-256-GCM, AES-128-GCM or ChaCha20-Poly1305; no CBC, no RSA key exchange, no early data | safe against recording with the hybrid key exchange, which browsers since 2024 offer; `request.tls` and `quillo_tls_handshakes_total` show what each connection got, and `--post-quantum require` refuses the rest. The certificate's signature is classical, as every public certificate is today |
-| Outbound: `http.*`, calls between services, push, `quillo install`, `quillo add` | the same TLS as a client, the hybrid offered first; an `http.*` answer says what it settled on (`tls`) *(since 0.9.4)* | safe against recording where the other side takes the hybrid |
+| Outbound: `http.*`, calls between services, push, `quillo install`, `quillo add` | the same TLS as a client, the hybrid offered first; TLS 1.3 alone under `--secure` or where an `http.*` call says `tls_min: "1.3"`, post-quantum key exchange alone where it says `post_quantum: "require"`; an `http.*` answer says what it settled on (`tls`) *(all since 0.9.4)* | safe against recording where the other side takes the hybrid; `post_quantum: "require"` refuses a server that does not |
 | PostgreSQL and MySQL/MariaDB on another machine | TLS, checked by default (`verify-full`; TLS required), the hybrid offered first | as the database server allows: one that knows no hybrid group gets a classical one |
 | Session cookies, calls between a system's services, cluster announcements, MCP token digests | HMAC-SHA256 under keys derived from `QUILLO_SECRET` (or `QUILLO_SERVICE_SECRET`), compared in constant time | safe with a secret of 32 random bytes, which is what the start asks for |
 | Passwords: `crypto.hash_password` | Argon2id, salted | safe |
@@ -1056,8 +1071,8 @@ exists.
 
 What to do meanwhile, in the order it matters:
 
-- Run with [`--secure`](#held-to-its-security-checks---secure): TLS 1.3 only, and a
-  `QUILLO_SECRET` of 32 random bytes or a refusal.
+- Run with [`--secure`](#held-to-its-security-checks---secure): TLS 1.3 only, in and
+  *(since 0.9.4)* out, and a `QUILLO_SECRET` of 32 random bytes or a refusal.
 - Behind a proxy, the visitor's TLS is the proxy's: check that it offers `X25519MLKEM768`
   (`request.tls` is `null` there, because Quillo does not see that handshake).
 - Watch `quillo_tls_handshakes_total` for a while, then set `--post-quantum require` if

@@ -31,27 +31,118 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     .clone()
 }
 
+/// What a call out's handshake may settle on (FEEDBACK125.md, Q-2033; branch feedback123-130;
+/// the user's decision of 2026-12-15: per-call `tls_min` and `post_quantum`, and `--secure`
+/// sets TLS 1.3 outbound). A door could be held (`--tls-min 1.3`, `--post-quantum require`);
+/// a call out took whatever its peer had, TLS 1.2 on a classical curve under `--secure` too.
+/// It is held in the handshake itself: a version or a group that is not offered cannot be
+/// settled on, whatever the peer answers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct Floor {
+    /// TLS 1.3 alone is offered.
+    pub min13: bool,
+    /// The post-quantum key exchanges alone are offered (TLS 1.3 then, which alone has them).
+    pub pq: bool,
+}
+
+impl Floor {
+    /// The floor of a call that says none: TLS 1.3 under `--secure`, as its doors have. The
+    /// post-quantum key exchange is offered first and not required, as at the doors (the
+    /// user's decision 3 on FEEDBACK117).
+    pub fn of_run() -> Floor {
+        Floor { min13: crate::policy::secure(), pq: false }
+    }
+
+    /// The floor of a call that said `tls_min` (`Some(true)`: "1.3", `Some(false)`: "1.2",
+    /// which lets one named old server in under `--secure`) and `post_quantum: "require"`.
+    pub fn said(min13: Option<bool>, pq: bool) -> Floor {
+        Floor { min13: pq || min13.unwrap_or_else(crate::policy::secure), pq }
+    }
+
+    /// The protocol versions offered.
+    pub fn versions(self) -> &'static [&'static rustls::SupportedProtocolVersion] {
+        if self.min13 || self.pq {
+            &ONLY13
+        } else {
+            rustls::DEFAULT_VERSIONS
+        }
+    }
+
+    /// The provider: `provider()`, or with `pq` one that offers the post-quantum groups alone,
+    /// every one known (a peer held to ML-KEM-1024 or to a hybrid on a NIST curve is reached
+    /// too), the hybrid on X25519 first, whose key share goes with the first message.
+    pub fn provider(self) -> Arc<rustls::crypto::CryptoProvider> {
+        if !self.pq {
+            return provider();
+        }
+        static PQ: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+        PQ.get_or_init(|| {
+            let mut p = (*provider()).clone();
+            p.kx_groups = KNOWN.iter().filter(|k| is_post_quantum(k.2.name())).map(|k| k.2).collect();
+            Arc::new(p)
+        })
+        .clone()
+    }
+
+    /// What a handshake's failure `e` means under this floor, for the call's error: a peer
+    /// with TLS 1.2 alone ends a handshake that offers 1.3 alone with the alert
+    /// `protocol_version`, and one with no post-quantum group ends it with
+    /// `handshake_failure` (or, rustls's own doors, says that no group is shared). `from`:
+    /// what set the floor, as the program or the operator wrote it; `way_in`: where it was
+    /// the run's (`--secure`), how the call or the URL names a server with TLS 1.2 to let it
+    /// in (`WAY_IN_CALL`, `WAY_IN_URL`), else nothing.
+    pub fn refusal(self, e: &str, from: &str, way_in: &str) -> Option<String> {
+        if self.min13 && (e.contains("ProtocolVersion") || e.contains("protocol version")) {
+            return Some(format!("the server has no TLS 1.3, and {} takes nothing older{}", from, way_in));
+        }
+        if self.pq && (e.contains("HandshakeFailure") || e.contains("handshake failure") || e.contains("no kx group overlap") || e.contains("NoKxGroupsInCommon")) {
+            return Some(format!("the server ended the handshake, and {} offers post-quantum key exchange alone: the server has none of ML-KEM's groups, or none of what else was offered", from));
+        }
+        None
+    }
+}
+
+static ONLY13: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
+
+/// The way under `--secure`'s floor for one server, as an `http.*` call and as a database's
+/// URL say it.
+pub const WAY_IN_CALL: &str = "; `tls_min: \"1.2\"` on the call lets this one server in";
+pub const WAY_IN_URL: &str = "; `tls_min=1.2` in the database's URL lets this server in";
+
 /// The client configuration of a call that names no certificate of its own: the bundled roots
 /// (as ureq's own default has), this provider. Given to every `ureq` agent, which would
-/// otherwise build its own with ring and offer no post-quantum key exchange.
+/// otherwise build its own with ring and offer no post-quantum key exchange. Under the run's
+/// floor (`Floor::of_run`): Quillo's own calls too (between services, push, an install) are
+/// on TLS 1.3 under `--secure`.
 pub fn client() -> Arc<rustls::ClientConfig> {
-    static C: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    C.get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .expect("the provider has the default protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Arc::new(config)
-    })
-    .clone()
+    client_for(Floor::of_run())
+}
+
+/// `client()` under `floor`, each made once.
+pub fn client_for(floor: Floor) -> Arc<rustls::ClientConfig> {
+    static C: [OnceLock<Arc<rustls::ClientConfig>>; 4] = [OnceLock::new(), OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    C[usize::from(floor.min13) | usize::from(floor.pq) << 1]
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config = rustls::ClientConfig::builder_with_provider(floor.provider())
+                .with_protocol_versions(floor.versions())
+                .expect("the provider has the protocol versions offered")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Arc::new(config)
+        })
+        .clone()
 }
 
 /// A new `ureq` agent builder with `client()` as its TLS, each handshake seen (`Seen`).
 pub fn agent() -> ureq::AgentBuilder {
     ureq::AgentBuilder::new().tls_connector(seen(client()))
+}
+
+/// `agent()` for a call that says its own floor (`http.*`'s `tls_min` and `post_quantum`).
+pub fn agent_for(floor: Floor) -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new().tls_connector(seen(client_for(floor)))
 }
 
 /// `config` as a connector that sees what each handshake settles on.
@@ -283,7 +374,6 @@ fn only_post_quantum_named() -> bool {
 
 /// The protocol versions an HTTPS door of this process takes.
 pub fn server_versions() -> &'static [&'static rustls::SupportedProtocolVersion] {
-    static ONLY13: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
     if min13() {
         &ONLY13
     } else {
@@ -473,6 +563,72 @@ mod tests {
 
     // What fails is said by `ureq`'s own connector, in its words and by its kind, as before: a
     // call between services is sent again by the kind.
+    #[test]
+    fn q2033_a_floor_is_the_versions_and_the_groups_offered() {
+        // This process's tests run under no `--secure`: the run's floor is none.
+        assert_eq!(Floor::of_run(), Floor::default());
+        assert_eq!(Floor::said(None, false), Floor::default());
+        assert_eq!(Floor::said(Some(false), false), Floor::default());
+        assert_eq!(Floor::said(Some(true), false), Floor { min13: true, pq: false });
+        // Post-quantum is TLS 1.3's alone, whatever was said of the version.
+        assert_eq!(Floor::said(None, true), Floor { min13: true, pq: true });
+        assert_eq!(Floor::said(Some(false), true), Floor { min13: true, pq: true });
+        let names = |f: Floor| -> Vec<String> { f.provider().kx_groups.iter().map(|g| format!("{:?}", g.name())).collect() };
+        let versions = |f: Floor| -> Vec<rustls::ProtocolVersion> { f.versions().iter().map(|v| v.version).collect() };
+        // None: what a call offered before, both versions.
+        assert_eq!(names(Floor::default()), groups());
+        assert_eq!(names(Floor::default()), ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]);
+        assert_eq!(versions(Floor::default()).len(), 2);
+        assert!(versions(Floor::default()).contains(&rustls::ProtocolVersion::TLSv1_2));
+        // TLS 1.3: the same groups, one version.
+        let min13 = Floor { min13: true, pq: false };
+        assert_eq!(names(min13), groups());
+        assert_eq!(versions(min13), [rustls::ProtocolVersion::TLSv1_3]);
+        // Post-quantum: every such group known, the hybrid on X25519 first, no classical one;
+        // and one version, also for a floor written by hand with `min13` left out.
+        for pq in [Floor { min13: true, pq: true }, Floor { min13: false, pq: true }] {
+            assert_eq!(names(pq), ["X25519MLKEM768", "secp256r1MLKEM768", "secp384r1MLKEM1024", "MLKEM1024", "MLKEM768"]);
+            assert!(pq.provider().kx_groups.iter().all(|g| is_post_quantum(g.name())));
+            assert_eq!(versions(pq), [rustls::ProtocolVersion::TLSv1_3]);
+        }
+        // Each floor's client settings are its own, made once.
+        let all = [Floor::default(), min13, Floor { min13: true, pq: true }, Floor { min13: false, pq: true }];
+        for (i, a) in all.iter().enumerate() {
+            assert!(Arc::ptr_eq(&client_for(*a), &client_for(*a)));
+            for b in &all[i + 1..] {
+                assert!(!Arc::ptr_eq(&client_for(*a), &client_for(*b)), "{:?} {:?}", a, b);
+            }
+        }
+        assert!(Arc::ptr_eq(&client(), &client_for(Floor::default())));
+        assert!(Arc::ptr_eq(&Floor::default().provider(), &provider()));
+    }
+
+    #[test]
+    fn q2033_a_floors_refusal_is_said_for_its_own_alerts_alone() {
+        let none = Floor::default();
+        let min13 = Floor { min13: true, pq: false };
+        let pq = Floor { min13: true, pq: true };
+        let version = "Connection Failed: tls connection init failed: received fatal alert: ProtocolVersion";
+        let failure = "received fatal alert: HandshakeFailure";
+        // No floor: nothing to say, the library's words stay.
+        assert_eq!(none.refusal(version, "--secure", WAY_IN_CALL), None);
+        assert_eq!(none.refusal(failure, "--secure", WAY_IN_CALL), None);
+        // TLS 1.3: the version alert, with the way in for the run's floor alone.
+        assert_eq!(min13.refusal(version, "--secure", WAY_IN_CALL).unwrap(), "the server has no TLS 1.3, and --secure takes nothing older; `tls_min: \"1.2\"` on the call lets this one server in");
+        assert_eq!(min13.refusal(version, "--secure", WAY_IN_URL).unwrap(), "the server has no TLS 1.3, and --secure takes nothing older; `tls_min=1.2` in the database's URL lets this server in");
+        assert_eq!(min13.refusal(version, "this call", "").unwrap(), "the server has no TLS 1.3, and this call takes nothing older");
+        // A handshake failure there is not the floor's: any server may end one.
+        assert_eq!(min13.refusal(failure, "--secure", WAY_IN_CALL), None);
+        // Post-quantum: both.
+        assert!(pq.refusal(failure, "this call", "").unwrap().starts_with("the server ended the handshake, and this call offers post-quantum key exchange alone"));
+        assert!(pq.refusal("peer is incompatible: NoKxGroupsInCommon", "this call", "").is_some());
+        assert_eq!(pq.refusal(version, "this call", "").unwrap(), "the server has no TLS 1.3, and this call takes nothing older");
+        // What is no alert of the floor's: a certificate, a refused connection, nothing.
+        for other in ["invalid peer certificate: UnknownIssuer", "Connection refused", "timed out", ""] {
+            assert_eq!((min13.refusal(other, "x", WAY_IN_CALL), pq.refusal(other, "x", WAY_IN_URL)), (None, None), "{}", other);
+        }
+    }
+
     #[test]
     fn q2033_a_handshake_that_fails_is_said_as_before() {
         let config = client();

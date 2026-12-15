@@ -1521,10 +1521,10 @@ route POST /ask with http, env = events((send) => http.stream("https://api.examp
   id and its `retry`: `(data, name, id, retry)`, the id being the last one the stream
   gave, as a browser keeps it), each line of newline-delimited JSON, or each piece of
   text, and may stop it by returning `false`. Given `send`, what arrives goes straight
-  on. It gives `{ status, ok, headers, trailers, cookies }` once the answer has ended (with the
+  on. It gives `{ status, ok, headers, trailers, cookies, tls }` once the answer has ended (with the
   `body` when it is not a success), or an error value when it could not be had (also
   when one event or line goes past 16 MiB without ending). The map also takes
-  `redirects`, `public_only`, `ca`, `cert`, `key` and `http` (`"auto"`, `"1"`, `"2"`, `"h2c"` or `"3"`) (see [HTTP client](#http-client)).
+  `redirects`, `public_only`, `ca`, `cert`, `key`, `http` (`"auto"`, `"1"`, `"2"`, `"h2c"` or `"3"`), and *(since 0.9.4)* `tls_min` and `post_quantum` (see [HTTP client](#http-client)).
   In `stream(f, options)` and `events(f, options)`, you can pass `trailers` in `options` or inside `headers`, or pass `send(data, { trailers: { ... } })` during a `stream` to send HTTP/2 or HTTP/3 trailers at the end.
 
 ```quillo

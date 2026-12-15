@@ -87,8 +87,27 @@ fn options_are_checked() {
     assert!(opt("{ timeout: 0 }").contains("`timeout` is seconds, more than 0 and up to 300, got 0"));
     assert!(opt("{ timeout: 301.5 }").contains("got 301.5"));
     // `save` and `max_bytes` since FEEDBACK85.md, Q-1342 (branch feedback82-85); not http.stream's.
-    assert!(opt("{ retries: 1 }").contains("unknown option `retries` (the options are redirects, public_only, cache, timeout, ca, cert, key, save, max_bytes, http)"));
-    assert!(fails(&format!("http.stream({}, (x) => x, {{ retries: 1 }})", u)).contains("(the options are method, body, headers, redirects, public_only, cache, timeout, ca, cert, key, http)"));
+    // `tls_min` and `post_quantum` since FEEDBACK125.md, Q-2033 (branch feedback123-130).
+    assert!(opt("{ retries: 1 }").contains("unknown option `retries` (the options are redirects, public_only, cache, timeout, ca, cert, key, save, max_bytes, http, tls_min, post_quantum)"));
+    assert!(fails(&format!("http.stream({}, (x) => x, {{ retries: 1 }})", u)).contains("(the options are method, body, headers, redirects, public_only, cache, timeout, ca, cert, key, http, tls_min, post_quantum)"));
+    // Each is one of its two words, as text; and the two that cannot both hold are refused
+    // before any call is made (to port 9, where nothing listens).
+    for wrong in ["\"1.1\"", "\"1.0\"", "\"1.4\"", "\"\"", "\"TLS 1.3\"", "\"1.3 \"", "1.3", "13", "true", "[\"1.3\"]"] {
+        let said = opt(&format!("{{ tls_min: {} }}", wrong));
+        assert!(said.contains("`http.get`: `tls_min` is \"1.2\" or \"1.3\", got "), "{}: {}", wrong, said);
+    }
+    for wrong in ["\"required\"", "\"Require\"", "\"\"", "\"none\"", "true", "1", "{}"] {
+        let said = opt(&format!("{{ post_quantum: {} }}", wrong));
+        assert!(said.contains("`http.get`: `post_quantum` is \"prefer\" or \"require\", got "), "{}: {}", wrong, said);
+    }
+    assert!(opt("{ tls_min: \"1.2\", post_quantum: \"require\" }").contains("`post_quantum: \"require\"` with `tls_min: \"1.2\"`: TLS 1.2 has no post-quantum key exchange"));
+    assert!(fails(&format!("http.stream({}, (x) => x, {{ tls_min: 12 }})", u)).contains("`http.stream`: `tls_min` is \"1.2\" or \"1.3\", got 12"));
+    // What is valid goes on to the call, which reaches no one: null is an option not said,
+    // and each pair that can hold.
+    for fine in ["{ tls_min: null, post_quantum: null }", "{ tls_min: \"1.2\" }", "{ tls_min: \"1.3\" }", "{ post_quantum: \"prefer\" }", "{ post_quantum: \"require\" }", "{ tls_min: \"1.3\", post_quantum: \"require\" }", "{ tls_min: \"1.2\", post_quantum: \"prefer\" }"] {
+        let said = fails(&format!("let r = http.get({}, {{}}, {})\nhttp.get(5)", u, fine));
+        assert!(said.contains("`http.get` expects a URL string, got int") && !said.contains("tls_min") && !said.contains("post_quantum"), "{}: {}", fine, said);
+    }
     assert!(fails(&format!("http.post({}, null, {{}}, {{ cache: 5 }})", u)).contains("`cache` keeps the answers of GET requests, not POST"));
     assert!(fails("http.get(5)").contains("`http.get` expects a URL string, got int"));
     assert!(fails(&format!("http.get({}, 5)", u)).contains("expects headers as a map, got int"));

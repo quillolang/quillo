@@ -2367,10 +2367,32 @@ http.get(url, {}, { timeout: 5 })                   // an error value after 5 se
   as some banks' and governments' APIs ask (mutual TLS). One without the other is an error
   (`` `cert` and `key` go together ``), and so is a file with no certificate in it.
 
+- `tls_min` *(since 0.9.4)*: the least TLS version the call's connection may be on,
+  `"1.2"` or `"1.3"`. A call takes TLS 1.2 from a server that has nothing newer, unless it
+  says `tls_min: "1.3"`: such a server is then not called, and the answer is an error value
+  (``... the server has no TLS 1.3, and this call (`tls_min: "1.3"`) takes nothing older``).
+  Under [`--secure`](#held-to-its-security-checks---secure) every call out is on TLS 1.3
+  without saying so, and `tls_min: "1.2"` is how one call names the old server it must
+  still reach (some banks' and governments' APIs).
+- `post_quantum` *(since 0.9.4)*: `"prefer"` (as without it: the hybrid `X25519MLKEM768`
+  is offered first, and a classical curve is taken from a server that has no hybrid) or
+  `"require"`: the call offers post-quantum key exchange alone, the hybrids and ML-KEM, on
+  TLS 1.3, and a server that has none of them is not called (``... the server ended the
+  handshake, and this call (`post_quantum: "require"`) offers post-quantum key exchange
+  alone ...``). For the links whose traffic must not be read later by whoever records it
+  today. With `tls_min: "1.2"` it is an error, since TLS 1.2 has no such key exchange.
+
+  Both hold in the handshake itself, for every connection of the call: over HTTP/1.1,
+  HTTP/2 and HTTP/3, on each redirect, and a connection another call left open is not
+  used unless that call was held to the same. The answer's `tls` says what was settled on.
+  Before 0.9.4 a call took whatever its server had, under `--secure` too.
+
 ```quillo
 http.get("https://ledger.internal/balance", {}, { ca: "certs/internal-ca.pem" })
 http.post("https://api.bank.example/payments", order, {}, { cert: "certs/client.pem", key: "certs/client.key" })
 http.get("https://api.example.com/status", {}, { http: "3" })   // HTTP/3 over QUIC
+http.post("https://vault.internal/keys", wrapped, {}, { post_quantum: "require" })   // no classical key exchange
+http.get("https://rates.oldbank.example/today", {}, { tls_min: "1.2" })   // under --secure: this server alone
 ```
 
 - `http`: selects the HTTP version (`"auto"`, `"1"`, `"2"`, `"h2c"` or `"3"`). By default (`"auto"`), `https://` calls negotiate HTTP/2 (`h2` ALPN) and fall back to HTTP/1.1 cleanly, while `http://` calls use HTTP/1.1 unless `"2"` or `"h2c"` (HTTP/2 prior knowledge) is passed. `"3"` / `"h3"` connects over HTTP/3 (QUIC/UDP).

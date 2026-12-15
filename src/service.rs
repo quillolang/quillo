@@ -2596,7 +2596,7 @@ fn remote_tries(
                 }
                 // Why, in words, the address said once (FEEDBACK108.md, Q-1647; branch
                 // feedback107-109).
-                let e = crate::fetch::net_words(&url, &e, false).unwrap_or_else(|| crate::fetch::scrub_credentials(&e));
+                let e = crate::fetch::own_net_words(&url, &e).unwrap_or_else(|| crate::fetch::scrub_credentials(&e));
                 why = format!("service {}: unreachable at {} ({})", name, crate::fetch::url_shown(&url), e);
                 tried.push(url);
             }
@@ -2609,7 +2609,7 @@ fn remote_tries(
                     let secs = timeout.as_secs_f64();
                     format!("service {}: took more than {} s ({}), at {}", name, (secs * 1000.0).round() / 1000.0, if theirs { "the time its caller had left" } else { "its timeout" }, crate::fetch::url_shown(&url))
                 } else {
-                    format!("service {}: no answer from {} ({})", name, crate::fetch::url_shown(&url), crate::fetch::net_words(&url, &e, false).unwrap_or_else(|| crate::fetch::scrub_credentials(&e)))
+                    format!("service {}: no answer from {} ({})", name, crate::fetch::url_shown(&url), crate::fetch::own_net_words(&url, &e).unwrap_or_else(|| crate::fetch::scrub_credentials(&e)))
                 };
                 same = Some(url);
                 if theirs {

@@ -82,7 +82,7 @@ impl Membership {
                 Err(format!("{} {}", code, resp.into_string().unwrap_or_default().trim()))
             }
             // In words, without the address again (FEEDBACK108.md, Q-1647; branch feedback107-109).
-            Err(e) => Err(crate::fetch::net_words(&to, &e.to_string(), false).unwrap_or_else(|| crate::fetch::scrub_credentials(&e.to_string()))),
+            Err(e) => Err(crate::fetch::own_net_words(&to, &e.to_string()).unwrap_or_else(|| crate::fetch::scrub_credentials(&e.to_string()))),
         }
     }
 }

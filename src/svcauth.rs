@@ -273,7 +273,7 @@ pub fn agent_for(mtls: Option<&(Option<String>, Option<String>, Option<String>)>
     }
     let b = crate::tls::agent().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(60)).redirects(0).user_agent(concat!("quillo/", env!("CARGO_PKG_VERSION")));
     let b = match mtls {
-        Some((ca, cert, k)) => b.tls_connector(crate::tls::seen(crate::fetch::client_tls(ca.as_deref(), cert.as_deref(), k.as_deref())?)),
+        Some((ca, cert, k)) => b.tls_connector(crate::tls::seen(crate::fetch::client_tls(ca.as_deref(), cert.as_deref(), k.as_deref(), crate::tls::Floor::of_run())?)),
         None => b,
     };
     let a = b.build();

@@ -111,14 +111,43 @@ struct Opts {
     held: u32,
     /// Preferred HTTP version (`"auto"`, `"1"`, `"2"`, `"h2c"`).
     http: HttpProto,
+    /// What the call said of its TLS, which its handshake is held to (FEEDBACK125.md, Q-2033;
+    /// branch feedback123-130): `tls_min` (0: not said, 12, 13), with `PQ` added where it
+    /// said `post_quantum: "require"`. One byte, in room the options had to spare.
+    floor_said: u8,
 }
 
-const DEFAULT_OPTS: Opts = Opts { redirects: 5, public_only: false, cache: 0, timeout_ms: 0, tls: 0, same_origin: false, held: 0, http: HttpProto::Auto };
+/// `Opts::floor_said`'s mark of `post_quantum: "require"`.
+const PQ: u8 = 0x80;
+
+impl Opts {
+    /// The floor of this call's handshake: what it said, else the run's (`--secure`).
+    #[inline]
+    fn floor(self) -> crate::tls::Floor {
+        match self.floor_said {
+            0 => crate::tls::Floor::of_run(),
+            said => crate::tls::Floor::said((said & !PQ != 0).then_some(said & !PQ == 13), said & PQ != 0),
+        }
+    }
+
+    /// What set the floor, for an error's words: the call's own option, or `--secure`.
+    fn floor_from(self) -> String {
+        match self.floor_said {
+            said if said & PQ != 0 => "this call (`post_quantum: \"require\"`)".to_string(),
+            13 => "this call (`tls_min: \"1.3\"`)".to_string(),
+            _ => crate::policy::secure_from(),
+        }
+    }
+}
+
+const DEFAULT_OPTS: Opts = Opts { redirects: 5, public_only: false, cache: 0, timeout_ms: 0, tls: 0, same_origin: false, held: 0, http: HttpProto::Auto, floor_said: 0 };
 
 /// The options there are; `http.stream`'s map also has its request's. `save`, a file to write the
 /// answer's body to, with `max_bytes`, the most it writes: the others' alone, as `http.stream`
 /// hands its answer over as it arrives (FEEDBACK85.md, Q-1342; branch feedback82-85).
-pub(crate) const OPTION_NAMES: &[&str] = &["redirects", "public_only", "cache", "timeout", "ca", "cert", "key", "save", "max_bytes", "http"];
+/// `tls_min` and `post_quantum`: what the call's TLS may settle on (FEEDBACK125.md, Q-2033;
+/// branch feedback123-130).
+pub(crate) const OPTION_NAMES: &[&str] = &["redirects", "public_only", "cache", "timeout", "ca", "cert", "key", "save", "max_bytes", "http", "tls_min", "post_quantum"];
 
 /// Where a call's options are among its arguments, by its name.
 fn options_at(name: &str) -> Option<usize> {
@@ -166,8 +195,8 @@ fn tls_number(ca: Option<String>, cert: Option<String>, key: Option<String>) -> 
 
 /// A client's TLS settings: the CAs in `ca` (a PEM file, or "system" for the machine's), or the
 /// usual public ones; and `cert` with its `key` presented to the server.
-pub(crate) fn client_tls(ca: Option<&str>, cert: Option<&str>, key: Option<&str>) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
-    client_tls_alpn(ca, cert, key, Vec::new())
+pub(crate) fn client_tls(ca: Option<&str>, cert: Option<&str>, key: Option<&str>, floor: crate::tls::Floor) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    client_tls_alpn(ca, cert, key, Vec::new(), floor)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -176,6 +205,9 @@ struct ClientTlsCacheKey {
     cert: Option<String>,
     key: Option<String>,
     alpn: Vec<Vec<u8>>,
+    /// Each floor its own settings: one made for a call without a floor is not a call's that
+    /// has one (FEEDBACK125.md, Q-2033; branch feedback123-130).
+    floor: crate::tls::Floor,
     ca_mtime: Option<std::time::SystemTime>,
     cert_mtime: Option<std::time::SystemTime>,
     key_mtime: Option<std::time::SystemTime>,
@@ -186,6 +218,7 @@ fn client_tls_alpn(
     cert: Option<&str>,
     key: Option<&str>,
     alpn: Vec<Vec<u8>>,
+    floor: crate::tls::Floor,
 ) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     use std::sync::{Mutex, OnceLock};
@@ -202,6 +235,7 @@ fn client_tls_alpn(
             cert: cert.map(str::to_string),
             key: key.map(str::to_string),
             alpn: alpn.clone(),
+            floor,
             ca_mtime: file_mtime(ca),
             cert_mtime: file_mtime(cert),
             key_mtime: file_mtime(key),
@@ -239,9 +273,10 @@ fn client_tls_alpn(
             }
         }
     }
-    let provider = crate::tls::provider();
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    // The versions and the key exchanges the call's floor leaves (FEEDBACK125.md, Q-2033; branch
+    // feedback123-130): the provider's own without one.
+    let builder = rustls::ClientConfig::builder_with_provider(floor.provider())
+        .with_protocol_versions(floor.versions())
         .map_err(|e| e.to_string())?
         .with_root_certificates(roots);
     let mut config = match (cert, key) {
@@ -368,7 +403,19 @@ fn opts_of(v: Option<&Value>, fname: &str, line: u32, it: &Interp, saving: &mut 
         Some(s) => return fail(line, format!("`{}`: `timeout` is seconds, more than 0 and up to {}, got {}", fname, MAX_TIMEOUT_SECS, s)),
     };
     let stream = fname == "http.stream";
-    *saving = m.keys().any(|k| matches!(k.as_ref(), "save" | "max_bytes"));
+    // One look over the names for the options few calls say, `save` with `max_bytes` and the
+    // two of the TLS floor, so that a call without them looks nothing up for them
+    // (FEEDBACK125.md, Q-2033; branch feedback123-130: looked up in every call's map, the
+    // two cost each call some 100 instructions).
+    let mut floor_said = false;
+    *saving = false;
+    for k in m.keys() {
+        match k.as_ref() {
+            "save" | "max_bytes" => *saving = true,
+            "tls_min" | "post_quantum" => floor_said = true,
+            _ => {}
+        }
+    }
     if stream && *saving {
         // A null is no option, as `http.get` reads `save: null` (FEEDBACK85.md, Q-1342, found by
         // the coverage tests; branch feedback82-85): `http.stream(url, f, { save: null })` was
@@ -409,7 +456,25 @@ fn opts_of(v: Option<&Value>, fname: &str, line: u32, it: &Interp, saving: &mut 
         },
         Some(other) => return fail(line, format!("`{}`: `http` is \"auto\", \"1\", \"2\", \"h2c\" or \"3\", got {}", fname, other.repr())),
     };
-    Ok(Ok(Opts { redirects, public_only, cache, timeout_ms, tls: tls_number(ca, cert, key), same_origin: false, held: 0, http }))
+    // What the call's TLS may settle on (FEEDBACK125.md, Q-2033; branch feedback123-130; the
+    // user's decision of 2026-12-15). `tls_min: "1.2"` says nothing where the run has no
+    // floor; under `--secure`, whose calls out are on TLS 1.3, it lets this call's server in.
+    let tls_min = match floor_said.then(|| m.get("tls_min")).flatten() {
+        None | Some(Value::Nil) => 0,
+        Some(Value::Str(s) | Value::Css(s)) if &**s == "1.2" => 12,
+        Some(Value::Str(s) | Value::Css(s)) if &**s == "1.3" => 13,
+        Some(other) => return fail(line, format!("`{}`: `tls_min` is \"1.2\" or \"1.3\", got {}", fname, other.repr())),
+    };
+    let pq = match floor_said.then(|| m.get("post_quantum")).flatten() {
+        None | Some(Value::Nil) => false,
+        Some(Value::Str(s) | Value::Css(s)) if &**s == "prefer" => false,
+        Some(Value::Str(s) | Value::Css(s)) if &**s == "require" => true,
+        Some(other) => return fail(line, format!("`{}`: `post_quantum` is \"prefer\" or \"require\", got {}", fname, other.repr())),
+    };
+    if pq && tls_min == 12 {
+        return fail(line, format!("`{}`: `post_quantum: \"require\"` with `tls_min: \"1.2\"`: TLS 1.2 has no post-quantum key exchange, so the call is on TLS 1.3 or it is not made; say one of the two", fname));
+    }
+    Ok(Ok(Opts { redirects, public_only, cache, timeout_ms, tls: tls_number(ca, cert, key), same_origin: false, held: 0, http, floor_said: tls_min | if pq { PQ } else { 0 } }))
 }
 
 /// What `http.get(url, { timeout: 5 })` is told, in `quillo check` and as it runs: the headers'
@@ -566,15 +631,18 @@ pub(crate) fn resolve_public(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
 /// The agent for calls with these options to `url` (`stream`: for `http.stream`, which has no
 /// limit on the whole answer, only on a silence in it).
 fn agent(o: Opts, stream: bool, url: &str) -> Result<ureq::Agent, String> {
+    // The first is the floor (FEEDBACK125.md, Q-2033; branch feedback123-130): a connection
+    // kept by a call with none is not a call's that has one.
     type Key = (u32, bool, bool, u32, Option<String>);
     static AGENTS: OnceLock<Mutex<HashMap<Key, ureq::Agent>>> = OnceLock::new();
     let proxy = proxy_for(url);
     let mut agents = AGENTS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (0, o.public_only, stream, o.tls, proxy.clone());
+    let floor = o.floor();
+    let key = (u32::from(floor.min13) | u32::from(floor.pq) << 1, o.public_only, stream, o.tls, proxy.clone());
     if let Some(a) = agents.get(&key) {
         return Ok(a.clone());
     }
-    let b = crate::tls::agent()
+    let b = crate::tls::agent_for(floor)
         .timeout_connect(Duration::from_secs(10))
         // Each redirect is followed here (see `follow`), its address judged, never by the
         // client: it sent the program's headers to another port, through a proxy it went past
@@ -594,7 +662,7 @@ fn agent(o: Opts, stream: bool, url: &str) -> Result<ureq::Agent, String> {
     };
     let b = if o.tls > 0 {
         let entry = TLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[o.tls as usize - 1].clone();
-        b.tls_connector(crate::tls::seen(client_tls(entry.0.as_deref(), entry.1.as_deref(), entry.2.as_deref())?))
+        b.tls_connector(crate::tls::seen(client_tls(entry.0.as_deref(), entry.1.as_deref(), entry.2.as_deref(), floor)?))
     } else {
         b
     };
@@ -838,7 +906,7 @@ fn prepare_async_call(
         } else {
             (None, None, None)
         };
-        Some(client_tls_alpn(ca.as_deref(), cert.as_deref(), key.as_deref(), alpn)?)
+        Some(client_tls_alpn(ca.as_deref(), cert.as_deref(), key.as_deref(), alpn, o.floor())?)
     } else {
         None
     };
@@ -2147,6 +2215,19 @@ pub(crate) fn net_words(url: &str, e: &str, long: bool) -> Option<String> {
     None
 }
 
+/// `net_words` for a call of Quillo's own (between services, to the cluster's proxy), which is
+/// under the run's floor: TLS 1.3 under `--secure`, and a server that has none is said so, not
+/// by its alert alone (FEEDBACK125.md, Q-2033; branch feedback123-130).
+pub(crate) fn own_net_words(url: &str, e: &str) -> Option<String> {
+    let floor = crate::tls::Floor::of_run();
+    if floor.min13 && url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://")) {
+        if let Some(w) = floor.refusal(e, &crate::policy::secure_from(), "") {
+            return Some(w);
+        }
+    }
+    net_words(url, e, false)
+}
+
 /// Formats a TLS/transport error with human advice and the target URL (F93-17).
 fn friendly_tls_err(url: &str, e: &str) -> String {
     // In words, once, and never with the URL's password (FEEDBACK108.md, Q-1647; branch
@@ -2182,6 +2263,17 @@ fn timed_out(o: Opts, url: &str, e: String) -> String {
         let host = e[..at].rsplit(": ").next().unwrap_or("").trim();
         return format!("{}: refused by public_only: {} is not on the public internet", url_shown(url), host);
     }
+    // A handshake the call's floor ended, in words (FEEDBACK125.md, Q-2033; branch
+    // feedback123-130): the peer's alert alone ("received fatal alert: ProtocolVersion") says
+    // nothing of the floor, nor of the one way past it.
+    let floor = o.floor();
+    if floor != crate::tls::Floor::default() {
+        // The way in is an `http.*` call's: a `site`'s call has no options to say it in.
+        let way_in = if o.floor_said == 0 && !o.same_origin { crate::tls::WAY_IN_CALL } else { "" };
+        if let Some(w) = floor.refusal(&e, &o.floor_from(), way_in) {
+            return format!("{}: {}", url_shown(url), w);
+        }
+    }
     friendly_tls_err(url, &e)
 }
 
@@ -2208,8 +2300,8 @@ fn cache() -> std::sync::MutexGuard<'static, (HashMap<String, Cached>, usize)> {
 /// the client drops) was the same call as one with headers that held the rest (FEEDBACK71.md,
 /// Q-974; branch security). Each option is named, so that one added later cannot be left out.
 fn cache_key(o: Opts, method: &str, url: &str, headers: &[(String, String)], body: Option<&(String, Vec<u8>)>) -> String {
-    let Opts { redirects, public_only, cache, timeout_ms, tls, same_origin, held, http } = o;
-    let opts = format!("{} {} {} {} {} {} {} {}", redirects, public_only, cache, timeout_ms, tls, same_origin, held, http.tag());
+    let Opts { redirects, public_only, cache, timeout_ms, tls, same_origin, held, http, floor_said } = o;
+    let opts = format!("{} {} {} {} {} {} {} {} {}", redirects, public_only, cache, timeout_ms, tls, same_origin, held, http.tag(), floor_said);
     let mut hs: Vec<(String, &str)> = headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.as_str())).collect();
     hs.sort();
     let (ctype, bytes) = body.map_or(("", &[][..]), |(t, b)| (t.as_str(), b.as_slice()));
@@ -2775,6 +2867,12 @@ mod tests {
             Opts { same_origin: true, ..DEFAULT_OPTS },
             Opts { http: HttpProto::H2, ..DEFAULT_OPTS },
             Opts { http: HttpProto::H3, ..DEFAULT_OPTS },
+            // And its floor (FEEDBACK125.md, Q-2033; branch feedback123-130): an answer kept
+            // for a call that takes any TLS is not one that requires more.
+            Opts { floor_said: 12, ..DEFAULT_OPTS },
+            Opts { floor_said: 13, ..DEFAULT_OPTS },
+            Opts { floor_said: PQ, ..DEFAULT_OPTS },
+            Opts { floor_said: 13 | PQ, ..DEFAULT_OPTS },
         ];
         let url = "https://127.0.0.1:4863/balance";
         let keys: std::collections::HashSet<String> = all.iter().map(|o| cache_key(*o, "GET", url, &[], None)).collect();

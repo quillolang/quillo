@@ -3645,6 +3645,12 @@ mod q2033_a_call_out_says_what_its_tls_settled_on {
 fn options(how, more) {
     return { ca: "cert.pem", public_only: false, http: how ?? "auto" } + more
 }
+fn held(q) {
+    return { tls_min: q.min, post_quantum: q.pq }
+}
+route GET /floor/port:int = said(http.get(`https://localhost:${port}/`, {}, options(request.query.http, held(request.query))))
+route GET /keptfloor/port:int = said(http.get(`https://localhost:${port}/`, {}, options(request.query.http, held(request.query) + { cache: 60 })))
+route GET /streamfloor/port:int = said(http.stream(`https://localhost:${port}/`, (x) => x, options(request.query.http, held(request.query))))
 route GET /call/port:int = said(http.get(`https://localhost:${port}/`, {}, options(request.query.http, {})))
 route writes GET /post/port:int = said(http.post(`https://localhost:${port}/`, "x", {}, options(request.query.http, {})))
 route GET /plain/port:int = said(http.get(`http://127.0.0.1:${port}/`, {}, { public_only: false }))
@@ -3797,5 +3803,202 @@ route POST / = "peer"
         // The door's own counter is another: no call out moved it (the caller has no HTTPS door).
         let text = get(app, "/_quillo/metrics");
         assert!(text.lines().filter(|l| l.starts_with("quillo_tls_handshakes_total{")).all(|l| l.ends_with(" 0")), "{}", text);
+    }
+}
+
+// ---- FEEDBACK125, Q-2033, the floor: a call out is held to what it, or `--secure`, says --------
+
+mod q2033_a_call_out_is_held_to_its_floor {
+    use super::q2033_a_call_out_says_what_its_tls_settled_on::{counted, folder, get, peer, started, Kx, V12, V13};
+    use super::q2037_the_groups_a_door_takes::quillo;
+    use super::support;
+    use rustls::crypto::aws_lc_rs::kx_group::{MLKEM1024, SECP256R1MLKEM768, X25519, X25519MLKEM768};
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    static CLASSICAL: [Kx; 1] = [X25519];
+    static HYBRID: [Kx; 1] = [X25519MLKEM768];
+    static NIST_HYBRID: [Kx; 1] = [SECP256R1MLKEM768];
+    static BIG: [Kx; 1] = [MLKEM1024];
+
+    const TLS12: &str = "200 1.2 X25519 TLS_ECDHE_";
+    const TLS13: &str = "200 1.3 X25519 TLS13_AES_256_GCM_SHA384";
+    const WAY_IN: &str = "; `tls_min: \"1.2\"` on the call lets this one server in";
+    const NO_PQ: &str = "offers post-quantum key exchange alone: the server has none of ML-KEM's groups, or none of what else was offered - - -";
+
+    /// What a call to `port` says where the server has no TLS 1.3 and `from` set the floor.
+    fn no13(port: u16, from: &str, way_in: &str) -> String {
+        format!("http: https://localhost:{}/: the server has no TLS 1.3, and {} takes nothing older{} - - -", port, from, way_in)
+    }
+
+    /// And where the server ended a handshake that offered post-quantum groups alone.
+    fn no_pq(port: u16) -> String {
+        format!("http: https://localhost:{}/: the server ended the handshake, and this call (`post_quantum: \"require\"`) {}", port, NO_PQ)
+    }
+
+    /// Every count of handshakes out the caller has.
+    fn counts(app: u16) -> Vec<String> {
+        get(app, "/_quillo/metrics").lines().filter(|l| l.starts_with("quillo_tls_client_handshakes_total{")).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_call_says_what_its_own_handshake_may_settle_on() {
+        let d = folder("own");
+        let (old, classical, hybrid, nist, big) = (peer(&d, V12, &CLASSICAL), peer(&d, V13, &CLASSICAL), peer(&d, V13, &HYBRID), peer(&d, V13, &NIST_HYBRID), peer(&d, V13, &BIG));
+        let (_app, app) = started(&d, &["--metrics"]);
+        let call = |port: u16, how: &str| get(app, &format!("/floor/{}?{}", port, how));
+        // No floor said and none in the run: as it was. `tls_min: "1.2"` and `post_quantum:
+        // "prefer"` say what a call does anyway.
+        for how in ["http=1", "http=1&min=1.2", "http=1&pq=prefer", "http=1&min=1.2&pq=prefer"] {
+            assert!(call(old, how).starts_with(TLS12), "{}: {}", how, call(old, how));
+            assert_eq!(call(classical, how), TLS13, "{}", how);
+        }
+        // `tls_min: "1.3"`: a server with TLS 1.2 alone is not called, over HTTP/1.1, over
+        // HTTP/2 asked for, and where HTTP/2 is tried first; one with 1.3 is, on any group.
+        let before = counts(app);
+        for how in ["http=1&min=1.3", "http=2&min=1.3", "min=1.3", "http=1&min=1.3&pq=prefer"] {
+            assert_eq!(call(old, how), no13(old, "this call (`tls_min: \"1.3\"`)", ""), "{}", how);
+        }
+        assert_eq!(get(app, &format!("/streamfloor/{}?http=1&min=1.3", old)), no13(old, "this call (`tls_min: \"1.3\"`)", ""));
+        assert_eq!(counts(app), before, "a handshake the floor ended is not counted");
+        assert_eq!(call(classical, "http=1&min=1.3"), TLS13);
+        assert_eq!(call(hybrid, "http=1&min=1.3"), "200 1.3 X25519MLKEM768 TLS13_AES_256_GCM_SHA384");
+        // `post_quantum: "require"`: a server with a classical curve alone is not called, nor
+        // one with TLS 1.2 (which has no post-quantum group: said as the version it is).
+        let before = counts(app);
+        for how in ["http=1&pq=require", "http=2&pq=require", "pq=require", "http=1&pq=require&min=1.3"] {
+            assert_eq!(call(classical, how), no_pq(classical), "{}", how);
+            assert_eq!(call(old, how), no13(old, "this call (`post_quantum: \"require\"`)", ""), "{}", how);
+        }
+        assert_eq!(get(app, &format!("/streamfloor/{}?http=1&pq=require", classical)), no_pq(classical));
+        assert_eq!(counts(app), before);
+        // Every post-quantum group is offered then: the hybrid a call offers anyway, and the
+        // two a call without the option does not, which it cannot reach.
+        assert_eq!(call(hybrid, "http=1&pq=require"), "200 1.3 X25519MLKEM768 TLS13_AES_256_GCM_SHA384");
+        assert_eq!(call(nist, "http=1&pq=require"), "200 1.3 secp256r1MLKEM768 TLS13_AES_256_GCM_SHA384");
+        assert_eq!(call(big, "http=1&pq=require&min=1.3"), "200 1.3 MLKEM1024 TLS13_AES_256_GCM_SHA384");
+        assert!(call(big, "http=1").contains("Connection Failed: tls connection init failed: "), "{}", call(big, "http=1"));
+        assert_eq!((counted(app, "1.3", "secp256r1MLKEM768"), counted(app, "1.3", "MLKEM1024")), (1, 1));
+        // The two that cannot both hold: the route stops, and no call is made.
+        let before = counts(app);
+        assert_eq!(support::send(app, "GET", &format!("/floor/{}?http=1&min=1.2&pq=require", hybrid), &[], "").status, 500);
+        assert_eq!(counts(app), before);
+    }
+
+    /// A second `quillo run --https` with the first folder's certificate, whose doors take
+    /// X25519 alone (its policy): a peer with HTTP/2, HTTP/3 and connections that stay open.
+    fn classical_door(d: &Path, name: &str) -> (support::Guard, u16) {
+        let pd = folder(name);
+        for f in ["cert.pem", "key.pem"] {
+            std::fs::copy(d.join(f), pd.join(f)).unwrap();
+        }
+        std::fs::write(pd.join("quillo.policy"), "[run]\ntls_groups = [\"X25519\"]\n").unwrap();
+        started(&pd, &["--https", "--tls-cert", "cert.pem", "--tls-key", "key.pem"])
+    }
+
+    #[test]
+    fn a_kept_connection_or_answer_is_not_handed_to_a_call_with_another_floor() {
+        let d = folder("kept");
+        let (_peer, door) = classical_door(&d, "kept-peer");
+        let (_app, app) = started(&d, &["--metrics"]);
+        // A connection over HTTP/1.1 stays open: the second call makes no handshake.
+        assert_eq!(get(app, &format!("/call/{}?http=1", door)), TLS13);
+        assert_eq!(get(app, &format!("/call/{}?http=1", door)), TLS13);
+        assert_eq!(counted(app, "1.3", "X25519"), 1);
+        // It is on a classical curve, and open. A call that requires post-quantum is not sent
+        // on it: it makes its own handshake, which ends.
+        assert_eq!(get(app, &format!("/floor/{}?http=1&pq=require", door)), no_pq(door));
+        assert_eq!(counted(app, "1.3", "X25519"), 1);
+        // A call held to TLS 1.3 has its own connections too, kept among such calls.
+        assert_eq!(get(app, &format!("/floor/{}?http=1&min=1.3", door)), TLS13);
+        assert_eq!(get(app, &format!("/floor/{}?http=1&min=1.3", door)), TLS13);
+        assert_eq!(counted(app, "1.3", "X25519"), 2);
+        // And the first one is still the plain calls'.
+        assert_eq!(get(app, &format!("/call/{}?http=1", door)), TLS13);
+        assert_eq!(counted(app, "1.3", "X25519"), 2);
+        // Over HTTP/2 and HTTP/3, the same floor: held, and passed where the door has it.
+        assert_eq!(get(app, &format!("/floor/{}?http=2&min=1.3", door)), TLS13);
+        assert_eq!(get(app, &format!("/floor/{}?http=3&min=1.3", door)), "200 1.3 - -");
+        assert_eq!(get(app, &format!("/floor/{}?http=2&pq=require", door)), no_pq(door));
+        assert_eq!(get(app, &format!("/floor/{}?pq=require", door)), no_pq(door));
+        assert_eq!(get(app, &format!("/floor/{}?http=3&pq=require", door)), no_pq(door));
+        // An answer kept by `cache` is its call's, floor and all.
+        assert_eq!(get(app, &format!("/keptfloor/{}?http=1", door)), TLS13);
+        assert_eq!(get(app, &format!("/keptfloor/{}?http=1", door)), TLS13);
+        assert_eq!(get(app, &format!("/keptfloor/{}?http=1&pq=require", door)), no_pq(door));
+        assert_eq!(get(app, &format!("/keptfloor/{}?http=1&min=1.3", door)), TLS13);
+    }
+
+    #[test]
+    fn under_secure_a_call_out_is_on_tls_13_unless_it_names_12() {
+        let d = folder("secure");
+        let (old, classical, hybrid) = (peer(&d, V12, &CLASSICAL), peer(&d, V13, &CLASSICAL), peer(&d, V13, &HYBRID));
+        let (_door, door) = classical_door(&d, "secure-peer");
+        let (_app, app) = started(&d, &["--secure", "--metrics"]);
+        // The call that said nothing: refused, with the one way in, over each HTTP version.
+        for how in ["?http=1", "?http=2", ""] {
+            assert_eq!(get(app, &format!("/call/{}{}", old, how)), no13(old, "--secure", WAY_IN), "{}", how);
+        }
+        assert_eq!(get(app, &format!("/stream/{}?http=1", old)), no13(old, "--secure", WAY_IN));
+        assert_eq!(get(app, &format!("/kept/{}?http=1", old)), no13(old, "--secure", WAY_IN));
+        assert_eq!(counts(app).iter().filter(|l| !l.ends_with(" 0")).count(), 0, "{:?}", counts(app));
+        // The way in, by name, for this call alone.
+        assert!(get(app, &format!("/floor/{}?http=1&min=1.2", old)).starts_with(TLS12));
+        assert_eq!(counted(app, "1.2", "X25519"), 1);
+        assert_eq!(get(app, &format!("/call/{}?http=1", old)), no13(old, "--secure", WAY_IN), "the next call that does not say it is held again");
+        // A call that says "1.3" itself is told so, with no way in that would undo its own word.
+        assert_eq!(get(app, &format!("/floor/{}?http=1&min=1.3", old)), no13(old, "this call (`tls_min: \"1.3\"`)", ""));
+        // TLS 1.3 on a classical curve is taken: `--secure` prefers post-quantum, as at its
+        // doors, and a call that requires it says so.
+        assert_eq!(get(app, &format!("/call/{}?http=1", classical)), TLS13);
+        assert_eq!(get(app, &format!("/call/{}?http=1", hybrid)), "200 1.3 X25519MLKEM768 TLS13_AES_256_GCM_SHA384");
+        assert_eq!(get(app, &format!("/floor/{}?http=1&pq=require", classical)), no_pq(classical));
+        assert_eq!(get(app, &format!("/call/{}?http=2", door)), TLS13);
+        assert_eq!(get(app, &format!("/call/{}?http=3", door)), "200 1.3 - -");
+    }
+
+    #[test]
+    fn a_policy_that_says_secure_is_named_in_the_refusal() {
+        let d = folder("policy");
+        std::fs::write(d.join("quillo.policy"), "[run]\nsecure = true\n").unwrap();
+        let old = peer(&d, V12, &CLASSICAL);
+        let (_app, app) = started(&d, &[]);
+        let said = get(app, &format!("/call/{}?http=1", old));
+        assert!(said.starts_with(&format!("http: https://localhost:{}/: the server has no TLS 1.3, and the policy ", old)), "{}", said);
+        assert!(said.ends_with(&format!("quillo.policy (run.secure = true) takes nothing older{} - - -", WAY_IN)), "{}", said);
+        assert!(get(app, &format!("/floor/{}?http=1&min=1.2", old)).starts_with(TLS12));
+    }
+
+    /// What `quillo run --register https://localhost:<port>` says of its first try, with `how`.
+    fn register_said(d: &Path, port: u16, how: &[&str]) -> String {
+        let log = d.join(format!("register{}.log", how.len()));
+        let err = std::fs::File::create(&log).unwrap();
+        let own = support::free_port().to_string();
+        let child = quillo(d, &["run", "main.qwe", "--port", &own, "--register", &format!("https://localhost:{}", port)]).args(how).env("LIMER_ADMIN_SECRET", "a limer secret for this test, long enough").stdout(Stdio::null()).stderr(Stdio::from(err)).spawn().expect("start quillo");
+        let _guard = support::Guard::new(child);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let said = std::fs::read_to_string(&log).unwrap_or_default();
+            if let Some(line) = said.lines().find(|l| l.contains("cannot register with limer at ")) {
+                return line.to_string();
+            }
+            assert!(Instant::now() < deadline, "no try was said: {}", said);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn quillos_own_calls_are_on_tls_13_under_secure_too() {
+        // `--register` is a call of Quillo's own, with its own agent: the proxy's admin door.
+        // A stand-in with TLS 1.2 alone: without `--secure` the handshake goes on as far as
+        // its certificate (which no public authority signed); with it, no further than the
+        // version.
+        let d = folder("own-calls");
+        let old = peer(&d, V12, &CLASSICAL);
+        let plain = register_said(&d, old, &[]);
+        assert!(plain.contains("its certificate is not signed by an authority this machine trusts"), "{}", plain);
+        let secure = register_said(&d, old, &["--secure"]);
+        assert_eq!(secure, format!("quillo: cannot register with limer at https://localhost:{}: the server has no TLS 1.3, and --secure takes nothing older (trying again)", old));
     }
 }

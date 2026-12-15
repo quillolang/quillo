@@ -1,0 +1,10 @@
+// Q-2033 Outbound TLS has no floor: under `--secure`, `http.get` takes a TLS 1.2 server, and the answer says nothing of the connection
+// mode: script
+// script: steps.sh
+// open-when: TLS 1.2 server under --secure: 200
+// fixed-when: /TLS 1.2 server under --secure: (?!200)\S/
+// From FEEDBACK125.md §Q-2033 (found on 0.9.0, f0a37a4).
+
+let r = http.get(`https://localhost:${env("PORT")}/`, {}, { ca: "tmp/ca.pem", public_only: false })
+print(`TLS 1.2 server under --secure: ${r.status ?? r.error}`)
+print(`what the answer says of its connection: ${r.tls ?? "nothing"}`)

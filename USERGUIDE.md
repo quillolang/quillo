@@ -58,7 +58,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--policy FILE` *(since 0.7)* | before a deploy, or on a server you share: narrow what the program may do, after the host's layers (`/etc/quillo/policy.toml`, what it includes, `policy.d/`, `$QUILLO_POLICY_PATH`) and before the `quillo.policy` beside it; may be given more than once (see [The policy](#the-policy)). `quillo policy` shows what is in force |
 | `--no-build` *(since 0.7)* | on a server with no Rust, or one that must never run cargo: load only libraries `quillo build` made, as `.quillo/plugins.lock` names them (see [Rust](#rust)) |
 | `--no-check` | when the program is known to check (a deploy that ran `quillo check` already) and starting must be quick: skip the static checks |
-| `--secure` *(since 0.8.30)* | in production, and in CI: each warning of a security risk stops the start as an error, a weak start is refused, a crash writes no core file *(since 0.9.4)*, with `--https` every answer says `strict-transport-security` for a year *(since 0.9.4)*, and a request with no key does not run `idempotent`; the same as `[run] secure = true` in `quillo.policy` (see [Held to its security checks](#held-to-its-security-checks---secure)); `fcgi`, `mcp` and `build --binary` take it too |
+| `--secure` *(since 0.8.30)* | in production, and in CI: each warning of a security risk stops the start as an error, a weak start is refused, a crash writes no core file *(since 0.9.4)*, with `--https` every answer says `strict-transport-security` for a year *(since 0.9.4)*, calls out are on TLS 1.3 *(since 0.9.4)*, and a request with no key does not run `idempotent`; the same as `[run] secure = true` in `quillo.policy` (see [Held to its security checks](#held-to-its-security-checks---secure)); `fcgi`, `mcp` and `build --binary` take it too |
 | `--sandbox` *(since 0.9.2)* | on Linux, where the program takes Rust files or plugins you did not write: the kernel holds the whole process, their machine code too, to the policy and `quillo.confirmed`: the files read and written, the TCP ports, the programs run; the same as `[run] sandbox = true` in `quillo.policy` (see [Held by the system](#held-by-the-system---sandbox)) |
 | `--max-body N` | when visitors send larger files or bodies than 10MB: the largest request body to accept, a size such as `50MB` (`KB`, `MB` and `GB`, in any case, are 1024-based) or bytes; default 10MB; a larger body gets 413 (see [Uploads](#uploads)) |
 | `--max-compute 2s` *(since 0.7)* | when a request that computes for long must not hold up the others: end one that computes this long without letting go, as a 500 (see [Concurrency](#concurrency-and-reloading)) |
@@ -6237,10 +6237,10 @@ route POST /ask with http, env = events((send) => http.stream("https://api.examp
   id and its `retry`: `(data, name, id, retry)`, the id being the last one the stream
   gave, as a browser keeps it), each line of newline-delimited JSON, or each piece of
   text, and may stop it by returning `false`. Given `send`, what arrives goes straight
-  on. It gives `{ status, ok, headers, trailers, cookies }` once the answer has ended (with the
+  on. It gives `{ status, ok, headers, trailers, cookies, tls }` once the answer has ended (with the
   `body` when it is not a success), or an error value when it could not be had (also
   when one event or line goes past 16 MiB without ending). The map also takes
-  `redirects`, `public_only`, `ca`, `cert`, `key` and `http` (`"auto"`, `"1"`, `"2"`, `"h2c"` or `"3"`) (see [HTTP client](#http-client)).
+  `redirects`, `public_only`, `ca`, `cert`, `key`, `http` (`"auto"`, `"1"`, `"2"`, `"h2c"` or `"3"`), and *(since 0.9.4)* `tls_min` and `post_quantum` (see [HTTP client](#http-client)).
   In `stream(f, options)` and `events(f, options)`, you can pass `trailers` in `options` or inside `headers`, or pass `send(data, { trailers: { ... } })` during a `stream` to send HTTP/2 or HTTP/3 trailers at the end.
 
 ```quillo
@@ -10315,10 +10315,32 @@ http.get(url, {}, { timeout: 5 })                   // an error value after 5 se
   as some banks' and governments' APIs ask (mutual TLS). One without the other is an error
   (`` `cert` and `key` go together ``), and so is a file with no certificate in it.
 
+- `tls_min` *(since 0.9.4)*: the least TLS version the call's connection may be on,
+  `"1.2"` or `"1.3"`. A call takes TLS 1.2 from a server that has nothing newer, unless it
+  says `tls_min: "1.3"`: such a server is then not called, and the answer is an error value
+  (``... the server has no TLS 1.3, and this call (`tls_min: "1.3"`) takes nothing older``).
+  Under [`--secure`](#held-to-its-security-checks---secure) every call out is on TLS 1.3
+  without saying so, and `tls_min: "1.2"` is how one call names the old server it must
+  still reach (some banks' and governments' APIs).
+- `post_quantum` *(since 0.9.4)*: `"prefer"` (as without it: the hybrid `X25519MLKEM768`
+  is offered first, and a classical curve is taken from a server that has no hybrid) or
+  `"require"`: the call offers post-quantum key exchange alone, the hybrids and ML-KEM, on
+  TLS 1.3, and a server that has none of them is not called (``... the server ended the
+  handshake, and this call (`post_quantum: "require"`) offers post-quantum key exchange
+  alone ...``). For the links whose traffic must not be read later by whoever records it
+  today. With `tls_min: "1.2"` it is an error, since TLS 1.2 has no such key exchange.
+
+  Both hold in the handshake itself, for every connection of the call: over HTTP/1.1,
+  HTTP/2 and HTTP/3, on each redirect, and a connection another call left open is not
+  used unless that call was held to the same. The answer's `tls` says what was settled on.
+  Before 0.9.4 a call took whatever its server had, under `--secure` too.
+
 ```quillo
 http.get("https://ledger.internal/balance", {}, { ca: "certs/internal-ca.pem" })
 http.post("https://api.bank.example/payments", order, {}, { cert: "certs/client.pem", key: "certs/client.key" })
 http.get("https://api.example.com/status", {}, { http: "3" })   // HTTP/3 over QUIC
+http.post("https://vault.internal/keys", wrapped, {}, { post_quantum: "require" })   // no classical key exchange
+http.get("https://rates.oldbank.example/today", {}, { tls_min: "1.2" })   // under --secure: this server alone
 ```
 
 - `http`: selects the HTTP version (`"auto"`, `"1"`, `"2"`, `"h2c"` or `"3"`). By default (`"auto"`), `https://` calls negotiate HTTP/2 (`h2` ALPN) and fall back to HTTP/1.1 cleanly, while `http://` calls use HTTP/1.1 unless `"2"` or `"h2c"` (HTTP/2 prior knowledge) is passed. `"3"` / `"h3"` connects over HTTP/3 (QUIC/UDP).
@@ -11572,6 +11594,21 @@ client is refused in the handshake. It prefers the post-quantum key exchange, wh
 default, and does not require it: a client without it is still served
 (`--post-quantum require` is its own option).
 
+**Calls out on TLS 1.3** *(since 0.9.4)*. What the program calls is held as its doors are:
+under `--secure`, `http.*`, a `site`'s calls, calls between services, push and
+`--register` offer TLS 1.3 alone, so a server with nothing newer than TLS 1.2 is not
+called, and the call's error says why and the way in:
+
+```
+https://rates.oldbank.example/today: the server has no TLS 1.3, and --secure takes nothing older; `tls_min: "1.2"` on the call lets this one server in
+```
+
+An `http.*` call that must still reach such a server says `tls_min: "1.2"` in its options,
+for that call alone; Quillo's own calls have no such way in. The post-quantum key exchange
+is preferred and not required, as at the doors: a call says `post_quantum: "require"` for
+itself (see [HTTP client](#http-client)). Before 0.9.4 `--secure`
+held the doors alone: a call out settled on TLS 1.2 and nothing said so.
+
 A start on `127.0.0.1` with no proxy is your own machine: `--watch`, a key made at start
 and no `quillo.confirmed` stay allowed there, so a program held to `--secure` is worked on
 as any other. Without `--secure`, a start beyond loopback over plain HTTP, or with no
@@ -11750,7 +11787,7 @@ exists.
 | Door | What is used | Against a quantum computer |
 |---|---|---|
 | `--https`: HTTP/1.1, HTTP/2, HTTP/3, WebTransport | TLS 1.3 (and 1.2 unless `--tls-min 1.3` or `--secure`); key exchange `X25519MLKEM768` with a client that offers it (or `secp256r1MLKEM768`, `MLKEM1024`, `MLKEM768` with one held to those), else X25519 or P-256 (P-384 and its hybrid with ML-KEM-1024 where a policy names them); AES-256-GCM, AES-128-GCM or ChaCha20-Poly1305; no CBC, no RSA key exchange, no early data | safe against recording with the hybrid key exchange, which browsers since 2024 offer; `request.tls` and `quillo_tls_handshakes_total` show what each connection got, and `--post-quantum require` refuses the rest. The certificate's signature is classical, as every public certificate is today |
-| Outbound: `http.*`, calls between services, push, `quillo install`, `quillo add` | the same TLS as a client, the hybrid offered first; an `http.*` answer says what it settled on (`tls`) *(since 0.9.4)* | safe against recording where the other side takes the hybrid |
+| Outbound: `http.*`, calls between services, push, `quillo install`, `quillo add` | the same TLS as a client, the hybrid offered first; TLS 1.3 alone under `--secure` or where an `http.*` call says `tls_min: "1.3"`, post-quantum key exchange alone where it says `post_quantum: "require"`; an `http.*` answer says what it settled on (`tls`) *(all since 0.9.4)* | safe against recording where the other side takes the hybrid; `post_quantum: "require"` refuses a server that does not |
 | PostgreSQL and MySQL/MariaDB on another machine | TLS, checked by default (`verify-full`; TLS required), the hybrid offered first | as the database server allows: one that knows no hybrid group gets a classical one |
 | Session cookies, calls between a system's services, cluster announcements, MCP token digests | HMAC-SHA256 under keys derived from `QUILLO_SECRET` (or `QUILLO_SERVICE_SECRET`), compared in constant time | safe with a secret of 32 random bytes, which is what the start asks for |
 | Passwords: `crypto.hash_password` | Argon2id, salted | safe |
@@ -11762,8 +11799,8 @@ exists.
 
 What to do meanwhile, in the order it matters:
 
-- Run with [`--secure`](#held-to-its-security-checks---secure): TLS 1.3 only, and a
-  `QUILLO_SECRET` of 32 random bytes or a refusal.
+- Run with [`--secure`](#held-to-its-security-checks---secure): TLS 1.3 only, in and
+  *(since 0.9.4)* out, and a `QUILLO_SECRET` of 32 random bytes or a refusal.
 - Behind a proxy, the visitor's TLS is the proxy's: check that it offers `X25519MLKEM768`
   (`request.tls` is `null` there, because Quillo does not see that handshake).
 - Watch `quillo_tls_handshakes_total` for a while, then set `--post-quantum require` if
