@@ -79,13 +79,7 @@ fn emit_vault_secret() {
         (ver, sha256_bytes(&domain))
     };
 
-    let mask_seed = format!(
-        "quillo-mask-v1:{}:{}:{:?}",
-        version,
-        std::process::id(),
-        std::time::SystemTime::now()
-    );
-    let share_a = sha256_bytes(mask_seed.as_bytes());
+    let share_a = random_mask(version);
     let mut share_b = [0u8; 32];
     for i in 0..32 {
         share_b[i] = key[i] ^ share_a[i];
@@ -101,6 +95,38 @@ fn emit_vault_secret() {
         version, share_a, share_b
     );
     std::fs::write(&dst, code).expect("write vault_secret.rs");
+}
+
+/// The mask the build secret is split under: random bytes from the system. It was made of
+/// the build's process id and the time, which whoever knows roughly when a release was built
+/// can list (FEEDBACK121.md, Q-1957; branch feedback123-130). Small beside what Q-1958 says,
+/// since both shares are in the binary whatever the mask is; a mask is still not a guess.
+///
+/// With no crate to ask (a build script's dependencies are built for every build), the bytes
+/// come from the system's own device where there is one, and from the keys the standard
+/// library draws from the system for its hash maps (two fresh 64-bit keys a thread, on every
+/// system); the process id and the time are still mixed in, and are no longer all there is.
+fn random_mask(version: u32) -> [u8; 32] {
+    use std::hash::{BuildHasher, Hasher};
+    let mut seed = format!("quillo-mask-v2:{}:{}:{:?}", version, std::process::id(), std::time::SystemTime::now()).into_bytes();
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut bytes = [0u8; 32];
+        if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok() {
+            seed.extend_from_slice(&bytes);
+        }
+    }
+    // Each thread's keys are drawn anew from the system: four threads, 64 bits out of each.
+    for i in 0..4u64 {
+        let drawn = std::thread::spawn(move || {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(i);
+            h.finish()
+        });
+        seed.extend_from_slice(&drawn.join().unwrap_or(0).to_le_bytes());
+    }
+    sha256_bytes(&seed)
 }
 
 fn sha256_bytes(input: &[u8]) -> [u8; 32] {

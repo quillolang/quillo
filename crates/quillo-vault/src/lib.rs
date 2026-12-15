@@ -11,16 +11,25 @@ use std::fmt;
 pub const MAGIC: &[u8; 8] = b"QWEP\x01\x00\x00\x00";
 pub const DEFAULT_GRACE_SECS: u64 = 7 * 24 * 3600;
 
-#[derive(Clone, Debug)]
+/// The build's secret, as the private crate has it: neither `Clone` nor printable, so that
+/// code written against this stub does not copy or print what an official build holds
+/// (FEEDBACK121.md, Q-1957; branch feedback123-130). Its `Debug` says its version only.
 pub struct BuildSecret {
     pub version: u32,
     pub share_a: [u8; 32],
     pub share_b: [u8; 32],
 }
 
+impl fmt::Debug for BuildSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BuildSecret {{ version: {}, .. }}", self.version)
+    }
+}
+
 impl BuildSecret {
-    pub fn from_raw(version: u32, raw: &[u8; 32]) -> Self {
-        Self { version, share_a: *raw, share_b: [0u8; 32] }
+    /// As the private crate's: there it fails where the system gives no random bytes.
+    pub fn from_raw(version: u32, raw: &[u8; 32]) -> Result<Self, VaultError> {
+        Ok(Self { version, share_a: *raw, share_b: [0u8; 32] })
     }
 }
 
@@ -248,9 +257,11 @@ pub fn machine_id() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// The private crate reads semver's ranges; here, where no package opens, only `*` and the
+/// version itself. An empty range covers nothing, there and here (FEEDBACK121.md, Q-1956).
 pub fn version_matches(version: &str, range: &str) -> bool {
     let range = range.trim();
-    range.is_empty() || range == "*" || range == version
+    range == "*" || (!range.is_empty() && range == version)
 }
 
 pub fn verify_catalog(_catalog_json: &str) -> Result<SignedCatalog, VaultError> {

@@ -86,6 +86,29 @@ jobs:
           echo "HAS_DEPLOY_KEY=$([ -n "$VK_DEPLOY" ] && echo true || echo false)" >> "$GITHUB_ENV"
           echo "HAS_VAULT_TOKEN=$([ -n "$VK_TOKEN" ] && echo true || echo false)" >> "$GITHUB_ENV"
           echo "HAS_PACKAGE_SECRET=$([ -n "$VP_SECRET" ] && echo true || echo false)" >> "$GITHUB_ENV"
+      # The private crate at the commit this source names (.github/vault-commit), not at
+      # whatever its `main` holds the minute the tag is pushed: a release can be built again
+      # from its tag, and a push to the private `main` reaches no release that Quillo's own
+      # history does not name (FEEDBACK121.md, Q-1959; branch feedback123-130). A tag from
+      # before the file has none: its build takes the private crate's default branch, as it
+      # did, and says so.
+      - name: The private vault's commit
+        if: env.GO == 'true'
+        shell: bash
+        run: |
+          if [ ! -f .github/vault-commit ]; then
+            echo "no .github/vault-commit in ${TAG}: the private crate's default branch is taken"
+            echo "VAULT_COMMIT=" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          # The file is there: it names one whole commit, or the release stops. An empty or
+          # a cut-off file is a fault, not a wish for the default branch.
+          commit=$(tr -d ' \r\n' < .github/vault-commit)
+          case "$commit" in
+            ""|*[!0-9a-f]*) echo ".github/vault-commit is not a commit: '$commit'" >&2; exit 1 ;;
+          esac
+          if [ ${#commit} -ne 40 ]; then echo ".github/vault-commit is not a whole commit id: $commit" >&2; exit 1; fi
+          echo "VAULT_COMMIT=$commit" >> "$GITHUB_ENV"
       - name: Clear stub vault crate before private checkout
         if: env.GO == 'true' && (env.HAS_DEPLOY_KEY == 'true' || env.HAS_VAULT_TOKEN == 'true')
         shell: bash
@@ -95,6 +118,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: quillolang/quillo-vault
+          ref: ${{ env.VAULT_COMMIT }}
           ssh-key: ${{ secrets.VAULT_DEPLOY_KEY }}
           path: crates/quillo-vault
       - name: Private quillo-vault crate (via VAULT_TOKEN)
@@ -102,12 +126,24 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: quillolang/quillo-vault
+          ref: ${{ env.VAULT_COMMIT }}
           token: ${{ secrets.VAULT_TOKEN }}
           path: crates/quillo-vault
       - name: Mark official vault status
         if: env.GO == 'true'
         shell: bash
         run: |
+          # Which vault this build holds, in the release's log; and it is the one named.
+          if [ -d crates/quillo-vault/.git ]; then
+            got=$(git -C crates/quillo-vault rev-parse HEAD)
+            echo "quillo-vault at $got"
+            if [ -n "${VAULT_COMMIT:-}" ] && [ "$got" != "$VAULT_COMMIT" ]; then
+              echo "quillo-vault is at $got, and .github/vault-commit names $VAULT_COMMIT" >&2
+              exit 1
+            fi
+          else
+            echo "quillo-vault: the public stand-in (no private crate in this build)"
+          fi
           if [ -d crates/quillo-vault/src/bin ] && [ "${HAS_PACKAGE_SECRET:-}" = "true" ]; then
             echo "OFFICIAL_VAULT=true" >> "$GITHUB_ENV"
           fi

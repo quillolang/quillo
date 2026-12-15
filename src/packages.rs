@@ -2039,4 +2039,50 @@ mod feedback121_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- Q-1957, Q-1956 (branch feedback123-130): what this build holds of the vault's ---------
+
+    #[test]
+    fn q1957_the_build_secret_is_masked_and_does_not_print_itself() {
+        let s = build_secret();
+        // Its Debug says its version and no byte of a share.
+        assert_eq!(format!("{:?}", s), format!("BuildSecret {{ version: {}, .. }}", s.version));
+        assert_eq!(format!("{:#?}", s), format!("BuildSecret {{ version: {}, .. }}", s.version));
+        // The mask is drawn, not left at zero (a build with all 32 bytes zero by chance is
+        // one in 2^256).
+        assert_ne!(s.share_a, [0u8; 32]);
+        // A build with no secret holds zeros under the mask: the two shares are the mask.
+        #[cfg(not(feature = "vault"))]
+        assert_eq!((s.version, s.share_a), (0, s.share_b));
+        // The stand-in for the vault takes any 32 bytes; the vault fails without random ones.
+        if !quillo_vault::is_official() {
+            assert!(BuildSecret::from_raw(1, &[7u8; 32]).is_ok());
+        }
+    }
+
+    #[test]
+    fn q1956_an_empty_range_covers_no_version_in_any_build() {
+        for empty in ["", " ", "\t\n"] {
+            assert!(!quillo_vault::version_matches("1.2.0", empty), "{:?}", empty);
+        }
+        assert!(quillo_vault::version_matches("1.2.0", "*"));
+        assert!(quillo_vault::version_matches("1.2.0", " * "));
+        assert!(!quillo_vault::version_matches("1.2.0", "1.3.0"));
+        // The vault's own reading (an official build): semver's caret, as its tests hold.
+        if quillo_vault::is_official() {
+            assert!(quillo_vault::version_matches("1", "^1.0"));
+            assert!(!quillo_vault::version_matches("0.9.0", "^0.1"));
+            assert!(!quillo_vault::version_matches("1.2-3", "=1.2.3"));
+        } else {
+            assert!(quillo_vault::version_matches("1.2.0", "1.2.0"));
+        }
+    }
+
+    /// The machine id is the same each time it is asked, whatever the environment says now.
+    #[test]
+    fn q1952_the_machine_id_is_one_for_the_process() {
+        let id = quillo_vault::machine_id();
+        assert!(!id.is_empty());
+        assert_eq!(quillo_vault::machine_id(), id);
+    }
 }

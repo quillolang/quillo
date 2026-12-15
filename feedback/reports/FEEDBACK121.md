@@ -21,7 +21,9 @@ since 0.8.30 (FEEDBACK117, Q-1871).
 with your recommendations") and their three items are done: Q-1950's two signatures (branch
 `feedback121`, the site's files live), Q-1960's OpenSSL under Limer (live), Q-1962's HSTS
 (live). Since then, on branch `feedback123-130` (the user's decision 19 of 2026-12-15: one
-at a time, each with tests): Q-1951, Q-1954 and Q-1955, each recorded under its finding.
+at a time, each with tests): Q-1951, Q-1954, Q-1955, then Q-1952, Q-1956, Q-1957 and Q-1959
+(the private crate's branch `feedback121`, commit `83e90f0`, and Quillo's side), each
+recorded under its finding. Open: Q-1953, Q-1958 (two pages), Q-1961, Q-1963 (Limer).
 The other findings are open. At the time of the audit nothing had been changed in
 `quillo-vault`, in Limer, on the VPS or in Quillo's source. The live vendor catalog
 (`https://quillolang.org/vendors/index.json`) lists no vendor today, so every vault finding
@@ -194,6 +196,31 @@ binding is three strings anyone can set on another machine.
 `/etc/machine-id` on Linux, `IOPlatformUUID` on macOS, `MachineGuid` on Windows. The
 trade-off: every lease issued under the old id is refused once and must be fetched again.
 
+**Fixed (2026-12-16; the private crate's branch `feedback121`, commit `83e90f0`; the user's
+decision 19 of 2026-12-15):** `machine_id()` reads the system's id and no environment
+variable: `/etc/machine-id` (or `/var/lib/dbus/machine-id`) on Linux, `kern.uuid` on macOS
+(measured equal to `IOPlatformUUID` on the Mac of this report, and read by `sysctlbyname`,
+so no other program is started), `MachineGuid` on Windows (`RegGetValueW`, the 64-bit view
+of the registry whatever the binary is). It is hashed with the OS and the architecture
+under a new domain (`quillo-machine-v2`), once per process. The refusal now reads
+`is bound to another machine (<8 characters>, and this one is <8 characters>): it is
+fetched again with the license key`. Measured on the same Mac with the four runs of the
+table above: one id. The vault's tests hold the function to it
+(`q1952_the_machine_id_is_the_systems_own_and_reads_no_environment`,
+`q1952_the_same_machine_under_any_environment`, which starts itself under `env -i` and
+under other `HOSTNAME`/`USER`/`HOME`/`COMPUTERNAME`), on macOS here and on Linux and
+Windows in the vault's CI (run 49669915429, green); Quillo's test
+`q1952_the_machine_id_is_one_for_the_process` in `src/packages.rs` holds either crate.
+Read from code, not run: the Windows registry call's value on a real install (the CI run
+shows it gives an id, not which). **A choice of mine to confirm:** a system that keeps no
+id (an empty `/etc/machine-id` in a container image, an OS other than the three) gets the
+id of "none", shared with every system like it, so a lease moves freely between such
+systems; refusing to bind there would refuse every paid package in a minimal container.
+The trade-off the recommendation named holds: a lease from before is refused once and
+fetched again, and a vendor that counts machines sees each once more under its new id (the
+old id cannot be made again, so the old activation cannot be released by the client). The
+signed catalog holds no vendor today, so no lease in use is touched.
+
 ### Q-1953: a lease is signed over serde_json's exact output, and no page tells a vendor what that is (MEDIUM)
 
 **Category:** docs.
@@ -312,6 +339,21 @@ Measured with the probe (`version_matches`, `lib.rs:364-394`):
 **Recommendation:** semver's caret rule for 0.x, and refuse an empty range. The trade-off:
 a lease already issued with an empty range stops working.
 
+**Fixed (2026-12-16; the private crate's `feedback121`, `83e90f0`; Quillo's branch
+`feedback123-130`):** `version_matches` parses both sides (one to three numbers after an
+optional `v`, a pre-release after `-`, build metadata dropped) and reads a range as `*`,
+`=1.2.3`, semver's caret (`^0.1` is `0.1.x`, `^0.0.3` is `0.0.3`, `^0` is `0.x`) or a bare
+prefix (`1.2` is `1.2.x`). The table's four rows now read: not covered, covered, not
+covered, not covered. A pre-release is covered only by `*` or by its own `=`.
+**Choices of mine to confirm:** every other form (`~1.2`, `>=1.0`, `1.x`, `a || b`) and an
+empty range cover nothing, so a vendor's typing mistake sells nothing instead of
+everything; a number may carry leading zeros (`2026.01`), which strict semver refuses and
+date-like versions need. The public stand-in's `version_matches` (which opens no package)
+takes an empty range for nothing too. Tests: the vault's
+`q1956_a_range_covers_what_semver_says_it_covers` (32 ranges with what each covers and
+does not, the largest number and one more, unicode digits, what is no version), and
+Quillo's `q1956_an_empty_range_covers_no_version_in_any_build`.
+
 ### Q-1957: key bytes left in memory, and the build secret prints itself (LOW)
 
 **Category:** security.
@@ -333,6 +375,23 @@ not from random bytes.
 
 **Recommendation:** drop `Debug` and `Clone` from `BuildSecret`, wipe the `Vec`s, fail on a
 failed fill. No trade-off found.
+
+**Fixed (2026-12-16; the private crate's `feedback121`, `83e90f0`; Quillo's branch
+`feedback123-130`):** `BuildSecret` has neither `Clone` nor a derived `Debug` (its `Debug`
+prints `BuildSecret { version: N, .. }`), in the private crate and in the public stand-in,
+so code written against either cannot print or copy it. `from_raw` returns a `Result` and
+fails where the system gives no random bytes. In `unlock_impl` the keys are moved out of
+their `Vec`s into arrays and the `Vec`s wiped, the plain text grows through a helper that
+wipes the buffer it leaves at each growth, and every exit wipes what it held. `build.rs`
+makes the mask from 32 bytes of `/dev/urandom` (on Unix), the hashes of four threads'
+`RandomState`, the process id and the time, in place of the process id and the time alone.
+The report's judgement stands: both shares are in the binary whatever the mask is
+(Q-1958). Tests: the vault's
+`q1957_the_build_secret_does_not_print_itself_and_its_mask_is_random` and
+`q1957_a_key_is_taken_out_of_its_vec_and_a_growing_text_keeps_what_it_held`; Quillo's
+`q1957_the_build_secret_is_masked_and_does_not_print_itself`. Not measured: that no copy
+of a key stays in freed memory (a test cannot read freed memory soundly); the wipes are
+read from code.
 
 ### Q-1958: what the vault can hold is less than the pages say (MEDIUM)
 
@@ -381,6 +440,28 @@ or a nonce. It builds on `ring` 0.17.
 
 **Recommendation:** pin the vault's commit in the workflow and print it in the release's
 log; add the failure-side tests. The trade-off: one more line to change at a vault update.
+
+**Fixed (2026-12-16; Quillo's branch `feedback123-130`, the private crate's `feedback121`,
+`83e90f0`):** the tagged source names the vault's commit in `.github/vault-commit` (one
+line, 40 hex characters), and `release.yml` reads it before the checkouts: both doors to
+the private repository (deploy key, token) take `ref: ${{ env.VAULT_COMMIT }}`, the status
+step prints `quillo-vault at <commit>` in each build's log and stops the release when the
+checkout is another commit. A file that is there and is not one whole lower-case commit id
+(empty, a short id, a branch name, two lines) stops the release; a tag from before the
+file has none, is built with the default branch as it was, and says so. The private crate
+went from 1 test to 17: a package changed by one byte or cut short, each nonce and the
+sealed key changed, a catalog or a lease changed after signing or signed by another key,
+a lease rightly signed for another product, version, vendor or machine, a lease at its
+last second and its grace at its last, a package larger unpacked than the limit, and two
+for the admin tool. Those found one fault: `vault-admin keygen` wrote the private key and
+then set its mode, and wrote over a key that was there; it now creates the file new with
+mode 0600 and refuses when one exists. The vault's CI ran on its `main` and on Linux only;
+it runs on every branch, on Linux and Windows. Quillo's tests: `tests/feedback121.rs` (the
+file's form, both checkouts held to it, and on Unix the two steps' scripts run as GitHub
+runs them on right and wrong files). Not changed: the crate builds on `ring` 0.17. **To
+know at a release:** the named commit must be reachable in the private repository (today
+it is on its branch `feedback121`, not merged into its `main`), and an update of the vault
+is now a change of that one line in Quillo.
 
 ### Q-1960: quillolang.org refuses every post-quantum key exchange, and the cause is the VPS's OpenSSL (MEDIUM)
 
