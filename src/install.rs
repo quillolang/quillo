@@ -251,7 +251,7 @@ fn catalog(agent: &ureq::Agent, registry: &str, keys: Option<&crate::signed::Key
         .unwrap_or_default())
 }
 
-fn is_loopback_http(u: &str) -> bool {
+pub(crate) fn is_loopback_http(u: &str) -> bool {
     url::Url::parse(u).ok().is_some_and(|p| {
         p.scheme() == "http"
             && match p.host() {

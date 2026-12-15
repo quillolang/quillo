@@ -458,8 +458,42 @@ fn key_for(vendor: &str, product: &str) -> String {
 /// every binary; a forged catalog names where license keys are sent and which vendors are
 /// revoked (FEEDBACK121.md, Q-1950; branch feedback121). The two signatures are kept beside
 /// the cached catalog and asked of it again when it is read.
+///
+/// Signed is not the same as today's: a catalog from before a vendor was revoked carries the
+/// same signatures, and it was taken, and written over a newer one. Its issue time (`issued`,
+/// under both signatures and the vault's) is now read as the plugin catalog's is
+/// (`signed::catalog_fresh`): one older than the newest read from the registry before is
+/// refused, fetched or kept, and one older than 30 days is taken with a warning
+/// (FEEDBACK121.md, Q-1951; branch feedback123-130; the user's decision of 2026-12-15).
 fn fetch_or_cached_catalog(dir: &Path, registry: &str, force_fetch: bool) -> Result<String, String> {
-    catalog_with(dir, registry, force_fetch, &crate::signed::Keys::quillos(), &vault_takes)
+    catalog_with(dir, registry, force_fetch, &crate::signed::Keys::quillos(), &vault_takes, catalog_record(registry).as_deref(), now_unix())
+}
+
+/// Where the newest issue time read from `registry`'s vendor catalog is kept: the file the
+/// plugin catalog's is in (`signed::catalog_record`), in the user's own cache folder, which a
+/// repository cannot bring as it can bring `.quillo/vendors-index.json`.
+fn catalog_record(registry: &str) -> Option<PathBuf> {
+    crate::signed::catalog_record(crate::install::is_loopback_http(registry))
+}
+
+/// What a vendor catalog's issue time allows (`signed::catalog_fresh`, as a catalog of
+/// `vendors`): the lines to say, or why it is not taken. Its `kind` is not asked for: the
+/// vault takes a vendor catalog alone, and its signer writes none.
+fn catalog_fresh(text: &str, url: &str, registry: &str, record: Option<&Path>, now: u64) -> Result<Vec<String>, String> {
+    let j: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("{}: not a vendor catalog ({})", url, e))?;
+    crate::signed::catalog_fresh(&j, "vendors", url, registry, false, record, now)
+}
+
+/// Whether `line` has not been said by this process: the catalog is read again every few
+/// minutes while a paid package is loaded, and its age is said once.
+fn first_time(line: &str) -> bool {
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let new = !said.iter().any(|l| l == line);
+    if new {
+        said.push(line.to_string());
+    }
+    new
 }
 
 /// The vault's own check of a vendor catalog.
@@ -468,7 +502,8 @@ fn vault_takes(text: &str) -> Result<(), String> {
 }
 
 /// `fetch_or_cached_catalog`, by `keys` and with `vault` as the vault's check.
-fn catalog_with(dir: &Path, registry: &str, force_fetch: bool, keys: &crate::signed::Keys, vault: &dyn Fn(&str) -> Result<(), String>) -> Result<String, String> {
+/// `record` and `now`: `signed::catalog_fresh`'s.
+fn catalog_with(dir: &Path, registry: &str, force_fetch: bool, keys: &crate::signed::Keys, vault: &dyn Fn(&str) -> Result<(), String>, record: Option<&Path>, now: u64) -> Result<String, String> {
     let cache = catalog_cache_path(dir);
     let url = format!("{}/vendors/index.json", registry);
     let agent = http_agent();
@@ -485,6 +520,13 @@ fn catalog_with(dir: &Path, registry: &str, force_fetch: bool, keys: &crate::sig
             }
             let text = String::from_utf8(bytes).map_err(|_| format!("{}: invalid UTF-8", url))?;
             vault(&text)?;
+            // Not an older one than was read before: refused as one wrongly signed is, and
+            // the kept copy stays (FEEDBACK121.md, Q-1951; branch feedback123-130).
+            for line in catalog_fresh(&text, &url, registry, record, now)? {
+                if first_time(&line) {
+                    eprintln!("quillo: {}", line);
+                }
+            }
             let _ = write_atomic(&cache, text.as_bytes());
             let _ = write_atomic(&catalog_sig_path(dir, ".sig"), &ed);
             let _ = write_atomic(&catalog_sig_path(dir, ".mldsa.sig"), &ml);
@@ -492,20 +534,26 @@ fn catalog_with(dir: &Path, registry: &str, force_fetch: bool, keys: &crate::sig
         }
         Err(fetch_err) => match force_fetch {
             true => Err(fetch_err),
-            false => cached_catalog(dir, keys, vault).ok_or(fetch_err),
+            false => cached_catalog(dir, registry, keys, vault, record).ok_or(fetch_err),
         },
     }
 }
 
 /// The cached vendor catalog, where it still carries both signatures and the vault takes it.
 /// One kept by a Quillo before the two signatures has none beside it, and is not taken.
-fn cached_catalog(dir: &Path, keys: &crate::signed::Keys, vault: &dyn Fn(&str) -> Result<(), String>) -> Option<String> {
+/// Nor is one older than the newest read from `registry` before (`record`): the folder it is
+/// kept in comes with the program, and a repository or an archive can bring last month's
+/// catalog with its signatures (FEEDBACK121.md, Q-1951; branch feedback123-130). Its age is
+/// not said: with the registry out of reach, the kept one is as old as it is.
+fn cached_catalog(dir: &Path, registry: &str, keys: &crate::signed::Keys, vault: &dyn Fn(&str) -> Result<(), String>, record: Option<&Path>) -> Option<String> {
     let bytes = crate::error::read_file(&catalog_cache_path(dir)).ok()?;
     let ed = crate::error::read_file(&catalog_sig_path(dir, ".sig")).ok()?;
     let ml = crate::error::read_file(&catalog_sig_path(dir, ".mldsa.sig")).ok()?;
     keys.check(&bytes, Some(&ed), Some(&ml)).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     vault(&text).ok()?;
+    // At time 0 nothing is old: no line to say comes back.
+    catalog_fresh(&text, &catalog_cache_path(dir).display().to_string(), registry, record, 0).ok()?;
     Some(text)
 }
 
@@ -543,7 +591,7 @@ fn refresh_active_leases() {
             Ok(c) => c,
             // The kept one only with its two signatures (FEEDBACK121.md, Q-1950; branch
             // feedback121).
-            Err(_) => match cached_catalog(&pkg.program_dir, &crate::signed::Keys::quillos(), &vault_takes) {
+            Err(_) => match cached_catalog(&pkg.program_dir, &pkg.registry, &crate::signed::Keys::quillos(), &vault_takes, catalog_record(&pkg.registry).as_deref()) {
                 Some(c) => c,
                 None => continue,
             },
@@ -1485,9 +1533,15 @@ mod feedback121_tests {
     use ring::signature::KeyPair as _;
     use std::io::Write;
     use std::net::TcpListener;
+    use std::sync::Arc;
 
     /// A registry on a port of its own, `files` by path; anything else is a 404.
     fn registry(files: Vec<(&'static str, Vec<u8>)>) -> String {
+        registry_of(Arc::new(Mutex::new(files)))
+    }
+
+    /// `registry`, serving what `files` holds at the time of each request.
+    fn registry_of(files: Arc<Mutex<Vec<(&'static str, Vec<u8>)>>>) -> String {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -1496,7 +1550,7 @@ mod feedback121_tests {
                 let n = s.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let (status, body) = files.iter().find(|(p, _)| *p == path).map(|(_, b)| ("200 OK", b.clone())).unwrap_or(("404 Not Found", b"no".to_vec()));
+                let (status, body) = files.lock().unwrap().iter().find(|(p, _)| *p == path).map(|(_, b)| ("200 OK", b.clone())).unwrap_or(("404 Not Found", b"no".to_vec()));
                 let _ = write!(s, "HTTP/1.1 {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", status, body.len());
                 let _ = s.write_all(&body);
             }
@@ -1540,6 +1594,8 @@ mod feedback121_tests {
     }
 
     const CATALOG: &[u8] = br#"{"format":1,"issued":1796000000,"vendors":[],"signature":"x"}"#;
+    /// A day after `CATALOG` was issued.
+    const NOW: u64 = 1_796_086_400;
 
     fn serve(catalog: &[u8], ed: Option<Vec<u8>>, ml: Option<Vec<u8>>) -> String {
         let mut files = vec![("/vendors/index.json", catalog.to_vec())];
@@ -1559,35 +1615,35 @@ mod feedback121_tests {
         let yes = |_: &str| -> Result<(), String> { Ok(()) };
         let dir = folder("good");
         let reg = serve(CATALOG, Some(signer.ed_sig(CATALOG)), Some(signer.ml_sig(CATALOG)));
-        assert_eq!(catalog_with(&dir, &reg, true, &keys, &yes).unwrap().as_bytes(), CATALOG);
+        assert_eq!(catalog_with(&dir, &reg, true, &keys, &yes, None, NOW).unwrap().as_bytes(), CATALOG);
         assert_eq!(kept(&dir), (true, true, true));
         assert_eq!(catalog_sig_path(&dir, ".mldsa.sig"), dir.join(".quillo").join("vendors-index.json.mldsa.sig"));
         // The registry not reached: the kept one, with its signatures; not when a fetch is asked for.
-        assert_eq!(catalog_with(&dir, &gone(), false, &keys, &yes).unwrap().as_bytes(), CATALOG);
-        assert!(catalog_with(&dir, &gone(), true, &keys, &yes).is_err());
+        assert_eq!(catalog_with(&dir, &gone(), false, &keys, &yes, None, NOW).unwrap().as_bytes(), CATALOG);
+        assert!(catalog_with(&dir, &gone(), true, &keys, &yes, None, NOW).is_err());
         // Kept, and then the vault refuses it (a vendor catalog of another root): not taken.
         let no = |_: &str| -> Result<(), String> { Err("the vault says no".into()) };
-        assert!(catalog_with(&dir, &gone(), false, &keys, &no).is_err());
-        assert_eq!(cached_catalog(&dir, &keys, &no), None);
+        assert!(catalog_with(&dir, &gone(), false, &keys, &no, None, NOW).is_err());
+        assert_eq!(cached_catalog(&dir, "http://127.0.0.1:9", &keys, &no, None), None);
         // Other keys than it was signed with: the kept one is not theirs.
-        assert_eq!(cached_catalog(&dir, &Signer::new().keys(), &yes), None);
+        assert_eq!(cached_catalog(&dir, "http://127.0.0.1:9", &Signer::new().keys(), &yes, None), None);
         // The kept catalog changed by one byte, or one signature gone: not taken.
         let cache = catalog_cache_path(&dir);
         let mut changed = CATALOG.to_vec();
         changed[10] ^= 1;
         std::fs::write(&cache, &changed).unwrap();
-        assert_eq!(cached_catalog(&dir, &keys, &yes), None);
+        assert_eq!(cached_catalog(&dir, "http://127.0.0.1:9", &keys, &yes, None), None);
         std::fs::write(&cache, CATALOG).unwrap();
-        assert_eq!(cached_catalog(&dir, &keys, &yes).as_deref().map(str::as_bytes), Some(CATALOG));
+        assert_eq!(cached_catalog(&dir, "http://127.0.0.1:9", &keys, &yes, None).as_deref().map(str::as_bytes), Some(CATALOG));
         for ending in [".sig", ".mldsa.sig"] {
             let at = catalog_sig_path(&dir, ending);
             let was = std::fs::read(&at).unwrap();
             std::fs::remove_file(&at).unwrap();
-            assert_eq!(cached_catalog(&dir, &keys, &yes), None, "{}", ending);
+            assert_eq!(cached_catalog(&dir, "http://127.0.0.1:9", &keys, &yes, None), None, "{}", ending);
             std::fs::write(&at, was).unwrap();
         }
         std::fs::remove_file(&cache).unwrap();
-        assert_eq!(cached_catalog(&dir, &keys, &yes), None);
+        assert_eq!(cached_catalog(&dir, "http://127.0.0.1:9", &keys, &yes, None), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1600,7 +1656,7 @@ mod feedback121_tests {
         let other = Signer::new();
         let try_it = |name: &str, reg: String| -> String {
             let dir = folder(name);
-            let said = catalog_with(&dir, &reg, false, &keys, &yes).unwrap_err();
+            let said = catalog_with(&dir, &reg, false, &keys, &yes, None, NOW).unwrap_err();
             assert_eq!(kept(&dir), (false, false, false), "{}", name);
             let _ = std::fs::remove_dir_all(&dir);
             said
@@ -1624,14 +1680,120 @@ mod feedback121_tests {
         assert!(try_it("not-text", serve(&raw, Some(signer.ed_sig(&raw)), Some(signer.ml_sig(&raw)))).contains("invalid UTF-8"));
         let dir = folder("vault-no");
         let no = |_: &str| -> Result<(), String> { Err("the vault says no".into()) };
-        assert_eq!(catalog_with(&dir, &serve(CATALOG, Some(ed.clone()), Some(ml.clone())), false, &keys, &no).unwrap_err(), "the vault says no");
+        assert_eq!(catalog_with(&dir, &serve(CATALOG, Some(ed.clone()), Some(ml.clone())), false, &keys, &no, None, NOW).unwrap_err(), "the vault says no");
         assert_eq!(kept(&dir), (false, false, false));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(try_it("nothing", registry(Vec::new())).contains("answered 404"));
-        // An empty catalog, signed: taken as the bytes it is.
-        let dir = folder("empty");
-        assert_eq!(catalog_with(&dir, &serve(b"", Some(signer.ed_sig(b"")), Some(signer.ml_sig(b""))), false, &keys, &yes).unwrap(), "");
+        // An empty catalog, signed, and a vault that takes it: its issue time is read now
+        // (FEEDBACK121.md, Q-1951; branch feedback123-130), so what has none is no catalog.
+        // Before, it was taken as the bytes it is.
+        let said = try_it("empty", serve(b"", Some(signer.ed_sig(b"")), Some(signer.ml_sig(b""))));
+        assert!(said.contains("/vendors/index.json: not a vendor catalog ("), "{}", said);
+    }
+
+    /// A vendor catalog signed at `issued`, as the vault's signer writes one.
+    fn issued_at(issued: u64) -> Vec<u8> {
+        format!(r#"{{"format":1,"issued":{},"vendors":[],"signature":"x"}}"#, issued).into_bytes()
+    }
+
+    // FEEDBACK121.md, Q-1951 (branch feedback123-130): a catalog from before a vendor was
+    // revoked is signed as well as today's, and replaced the newer one.
+    #[test]
+    fn q1951_a_vendor_catalog_older_than_one_read_before_is_refused() {
+        let signer = Signer::new();
+        let keys = signer.keys();
+        let yes = |_: &str| -> Result<(), String> { Ok(()) };
+        let dir = folder("q1951-older");
+        let record = dir.join("cache").join("catalogs.txt");
+        let files = Arc::new(Mutex::new(Vec::new()));
+        let reg = registry_of(files.clone());
+        let serve_now = |c: &[u8]| *files.lock().unwrap() = vec![("/vendors/index.json", c.to_vec()), ("/vendors/index.json.sig", signer.ed_sig(c)), ("/vendors/index.json.mldsa.sig", signer.ml_sig(c))];
+        let (t, day) = (1_797_000_000u64, 86_400u64);
+        let take = |force: bool| catalog_with(&dir, &reg, force, &keys, &yes, Some(&record), t + day);
+        let recorded = || std::fs::read_to_string(&record).unwrap();
+        let kept = || std::fs::read(catalog_cache_path(&dir)).unwrap();
+
+        // The first one read is taken and kept, and its time is recorded for this registry.
+        serve_now(&issued_at(t));
+        assert_eq!(take(true).unwrap().into_bytes(), issued_at(t));
+        assert_eq!(recorded(), format!("vendors {} {}\n", t, reg));
+        // The same again, and a newer one: taken.
+        assert!(take(false).is_ok());
+        serve_now(&issued_at(t + 60));
+        assert_eq!(take(true).unwrap().into_bytes(), issued_at(t + 60));
+        assert_eq!(recorded(), format!("vendors {} {}\n", t + 60, reg));
+        // An older one, by a second, by a month or from 1970, signed as well as today's:
+        // refused whether or not a fetch is asked for, and the kept copy stays the newer.
+        for older in [t + 59, t, t - 30 * day, 0] {
+            serve_now(&issued_at(older));
+            for force in [true, false] {
+                let said = take(force).unwrap_err();
+                assert!(said.starts_with(&format!("{}/vendors/index.json: this catalog was signed on ", reg)), "{}: {}", older, said);
+                assert!(said.contains("was read from this registry before: an old copy is being served") && said.ends_with(&format!("; if the registry did go back, remove its line from {}", record.display())), "{}: {}", older, said);
+            }
+            assert_eq!(kept(), issued_at(t + 60), "{}", older);
+        }
+        assert_eq!(recorded(), format!("vendors {} {}\n", t + 60, reg));
+
+        // The kept copy is held the same way: one older than the newest read (a repository
+        // can bring last month's, with its signatures) is not taken when the registry is
+        // out of reach; the newest is.
+        files.lock().unwrap().clear();
+        assert_eq!(take(false).unwrap().into_bytes(), issued_at(t + 60));
+        let old = issued_at(t);
+        std::fs::write(catalog_cache_path(&dir), &old).unwrap();
+        std::fs::write(catalog_sig_path(&dir, ".sig"), signer.ed_sig(&old)).unwrap();
+        std::fs::write(catalog_sig_path(&dir, ".mldsa.sig"), signer.ml_sig(&old)).unwrap();
+        assert_eq!(cached_catalog(&dir, &reg, &keys, &yes, Some(&record)), None);
+        assert!(take(false).unwrap_err().contains("answered 404"));
+        // With nothing recorded (no cache folder, a registry on this machine) it is taken,
+        // as before; and what another registry, or this one's plugin catalog, has recorded
+        // is not this catalog's.
+        assert_eq!(cached_catalog(&dir, &reg, &keys, &yes, None).map(String::into_bytes), Some(old.clone()));
+        std::fs::write(&record, format!("plugins {} {}\nvendors {} https://elsewhere.example\n", t + 999, reg, t + 999)).unwrap();
+        assert_eq!(cached_catalog(&dir, &reg, &keys, &yes, Some(&record)).map(String::into_bytes), Some(old.clone()));
+        assert!(recorded().ends_with(&format!("vendors {} {}\n", t, reg)) && recorded().starts_with("plugins "), "{}", recorded());
+
+        // Older than 30 days: taken, its age said (once a process).
+        serve_now(&old);
+        assert_eq!(catalog_with(&dir, &reg, true, &keys, &yes, Some(&record), t + 31 * day).unwrap().into_bytes(), old);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn q1951_a_vendor_catalogs_age_is_said_and_what_is_no_catalog_is_refused() {
+        let (url, reg) = ("https://r.example/vendors/index.json", "https://r.example");
+        let (t, day) = (1_797_000_000u64, 86_400u64);
+        let text = |c: Vec<u8>| String::from_utf8(c).unwrap();
+        let fresh = |now: u64| catalog_fresh(&text(issued_at(t)), url, reg, None, now);
+        // 30 days to the second says nothing; a second more is said, in a vendor
+        // catalog's words; a clock behind the catalog says nothing.
+        assert_eq!(fresh(t + 30 * day), Ok(Vec::new()));
+        assert_eq!(fresh(t), Ok(Vec::new()));
+        assert_eq!(fresh(t - day), Ok(Vec::new()));
+        let said = fresh(t + 30 * day + 1).unwrap();
+        assert_eq!(said.len(), 1);
+        assert!(said[0].starts_with("warning: the vendor catalog at https://r.example was signed 30 days ago (2026-12-11 "), "{}", said[0]);
+        assert!(said[0].ends_with(" UTC): a registry signs its catalog anew within 30 days, so this may be an old copy, in which a vendor revoked since is still active"), "{}", said[0]);
+        // A `kind` is not asked for, and one that is there is this catalog's.
+        let kind = |k: &str| catalog_fresh(&format!(r#"{{"format":1,"kind":{},"issued":{},"vendors":[],"signature":"x"}}"#, k, t), url, reg, None, t);
+        assert_eq!(kind("\"vendors\""), Ok(Vec::new()));
+        for other in ["\"plugins\"", "\"Vendors\"", "\"\"", "7", "[\"vendors\"]"] {
+            assert!(kind(other).unwrap_err().contains("not as a catalog of vendors: it is another file the same keys signed"), "{}", other);
+        }
+        // What is not a catalog, or says no time, is not taken.
+        for not in ["", "vendors", "[1", "\u{0}"] {
+            assert!(catalog_fresh(not, url, reg, None, t).unwrap_err().starts_with("https://r.example/vendors/index.json: not a vendor catalog ("), "{:?}", not);
+        }
+        for (time, shown) in [("\"soon\"", "\"soon\""), ("-1", "-1"), ("1.5", "1.5"), ("[]", "[]")] {
+            let said = catalog_fresh(&format!(r#"{{"format":1,"issued":{},"vendors":[]}}"#, time), url, reg, None, t).unwrap_err();
+            assert_eq!(said, format!("{}: the catalog's issue time (`issued`) is {}, not a time in seconds", url, shown));
+        }
+        // A line is said once a process.
+        assert!(first_time("q1951: a line of this test"));
+        assert!(!first_time("q1951: a line of this test"));
+        assert!(first_time("q1951: another line of this test"));
+        assert!(!first_time("q1951: another line of this test"));
     }
 
     // Quillo's own keys are the ones asked: a catalog signed by any other pair is refused

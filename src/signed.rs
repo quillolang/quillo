@@ -195,13 +195,21 @@ pub fn catalog_fresh(j: &serde_json::Value, kind: &str, url: &str, registry: &st
         record_put(r, kind, registry, issued);
     }
     let age = now.saturating_sub(issued);
+    // What an old copy of each catalog is without (the vendor catalog: FEEDBACK121.md,
+    // Q-1951; branch feedback123-130).
+    let (name, lost) = match kind {
+        "vendors" => ("vendor catalog", "in which a vendor revoked since is still active"),
+        _ => ("catalog", "without a plugin's latest fix"),
+    };
     Ok(match age > CATALOG_AGE_SAID {
         true => vec![format!(
-            "warning: the catalog at {} was signed {} days ago ({}): a registry signs its catalog anew within {} days, so this may be an old copy, without a plugin's latest fix",
+            "warning: the {} at {} was signed {} days ago ({}): a registry signs its catalog anew within {} days, so this may be an old copy, {}",
+            name,
             registry,
             age / 86_400,
             when(issued),
-            CATALOG_AGE_SAID / 86_400
+            CATALOG_AGE_SAID / 86_400,
+            lost
         )],
         false => Vec::new(),
     })
