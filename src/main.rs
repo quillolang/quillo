@@ -188,6 +188,8 @@ options for `run`:
   --no-view-cache  render views every time, instead of reusing their HTML
                  while their arguments and the globals they read are unchanged
   --no-jobs      run none of the program's `schedule`d jobs on this server
+  --no-core-dumps  a crash writes no core file, which would hold the secrets
+                 (on Unix; `--secure` does it too)
   --no-prefetch  pages do not prefetch the links pointed at (see Prefetching
                  in the user guide)
   --plain-http   the site is served over plain HTTP on purpose, on a network
@@ -358,7 +360,7 @@ const VALUE_OPTIONS: &[&str] = &[
 /// Options of `run`, `app` and `check` that take no value.
 const FLAG_OPTIONS: &[&str] = &[
     "--watch", "--watch=reload", "--reload", "--no-check", "--split", "--as-service", "--no-wt", "--no-prefetch", "--no-view-cache",
-    "--no-jobs", "--plain-http", "--https", "--http3", "--no-http3", "--metrics", "--query-stats", "--strict-null", "--describe", "--no-join", "--checked", "--no-build", "--client-cert-subject", "--binary", "--secure", "--sandbox",
+    "--no-jobs", "--no-core-dumps", "--plain-http", "--https", "--http3", "--no-http3", "--metrics", "--query-stats", "--strict-null", "--describe", "--no-join", "--checked", "--no-build", "--client-cert-subject", "--binary", "--secure", "--sandbox",
 ];
 
 /// What an unknown option was probably meant to be: the nearest known one
@@ -1783,6 +1785,12 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
                 i += 1;
                 continue;
             }
+            // A crash leaves no core file (FEEDBACK125.md, Q-2036; branch feedback123-130).
+            ("--no-core-dumps", _) => {
+                NO_CORE_DUMPS.store(true, std::sync::atomic::Ordering::Relaxed);
+                i += 1;
+                continue;
+            }
             ("--describe", _) => {
                 quillo::describe::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
                 o.asks_port = true;
@@ -2927,7 +2935,16 @@ fn warn_of_secrets() {
 
 /// What `run` and `app` do before the program: `app` used to skip it
 /// (FEEDBACK16.md, Q-124; branch feedback20-fixes).
+/// `--no-core-dumps` was given (`server::no_core_dumps`).
+static NO_CORE_DUMPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn before_the_program(file: &str, o: &RunOptions) -> Result<(), i32> {
+    // Before any secret is in this process: a start held to `--secure`, or told so, leaves no
+    // core file for a crash to write them into (FEEDBACK125.md, Q-2036; branch
+    // feedback123-130).
+    if NO_CORE_DUMPS.load(std::sync::atomic::Ordering::Relaxed) || quillo::policy::secure() {
+        quillo::server::no_core_dumps();
+    }
     // The program's `.env`, before anything reads the environment
     // (FEEDBACK9.md, Q-071; branch feedback9-fixes).
     let env_file = match &o.env_file {

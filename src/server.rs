@@ -7298,6 +7298,32 @@ fn body_budget() {
     }
 }
 
+/// No core file from here on: a crash writes none, so the session key, the TLS key, the service
+/// secret and the database's password, which are in this process's memory for its whole life,
+/// are not left on disk by one (FEEDBACK125.md, Q-2036; branch feedback123-130). Under
+/// `--secure` and for `--no-core-dumps`, before the program's `.env` is read.
+///
+/// The limit is set for good (the hard one too), and what the process starts takes it with it:
+/// the program's services, the commands of `--with`, what a plugin runs. On Linux the process
+/// is also marked as not dumped, which keeps a core from a handler that pipes it elsewhere
+/// (`systemd-coredump` reads the limit; a `core_pattern` pipe does not), and keeps another
+/// process of the same user from reading this one's memory and environment through `/proc`:
+/// so no debugger or `perf` attaches to it either. A kernel that takes neither stops the
+/// start: it does not happen, and a server that said it left no dumps and did would be worse.
+#[cfg(unix)]
+pub fn no_core_dumps() {
+    let none = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `none` is a live rlimit for the call to read.
+    assert!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } == 0, "the limit on core files could not be set to none");
+    // SAFETY: an option of this process, taking no pointer.
+    #[cfg(target_os = "linux")]
+    assert!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0, "the process could not be marked as not dumped");
+}
+
+/// Windows writes no core file of its own accord.
+#[cfg(not(unix))]
+pub fn no_core_dumps() {}
+
 #[cfg(unix)]
 fn take_descriptors() {
     body_budget();

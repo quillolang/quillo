@@ -1,0 +1,8 @@
+// Q-2036 Nothing keeps a server's secrets out of a core dump: no option sets the limit on core files to none, and `--secure` does not either. Here a command started beside the server records the limits it inherits. Expected: with `--no-core-dumps` (and under `--secure`) the limit is none, soft and hard, for the server and what it starts
+// mode: script
+// script: steps.sh
+// open-when: no option leaves no core file
+// fixed-when: --no-core-dumps: no core file, for what the server starts too (0 0)
+// From FEEDBACK125.md §Q-2036 (found on 0.9.0). `--secure` refuses `--with`, so the option is what is shown here; on Linux `/proc/PID/limits` shows the same for `--secure` (tests/feedback123_130.rs).
+
+route GET / = "served"

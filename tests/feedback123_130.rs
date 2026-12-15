@@ -2043,3 +2043,100 @@ route GET /seeds = db.query("select name from seeds")
         assert_eq!(names.iter().filter(|n| n.contains("/_quillo/b/")).collect::<Vec<_>>(), kept.iter().collect::<Vec<_>>(), "{:?}", names);
     }
 }
+
+/// FEEDBACK125.md, Q-2036 (branch feedback123-130): a start held to `--secure`, or given
+/// `--no-core-dumps`, leaves no core file for a crash to write its secrets into.
+#[cfg(unix)]
+mod q2036_no_core_file {
+    use super::support;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// Records the limits it was started with, soft then hard, and stays.
+    const LIMITS: &str = "sh -c 'ulimit -c > limit.txt; ulimit -Hc >> limit.txt; sleep 60'";
+
+    fn folder(name: &str) -> PathBuf {
+        let d = support::temp_dir(&format!("f123-130-q2036-{}", name));
+        std::fs::write(d.join("main.qwe"), "route GET / = \"served\"\n").unwrap();
+        d
+    }
+
+    /// `quillo run main.qwe <args>` in `dir`, on a port the system picks.
+    fn served(dir: &Path, args: &[&str]) -> (support::Guard, u16) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_quillo"))
+            .args(["run", "main.qwe", "--port", "0"])
+            .args(args)
+            .current_dir(dir)
+            .env("QUILLO_SECRET", "a secret of sixty-four characters for the tests of FEEDBACK125 ..")
+            .env_remove("QUILLO_POLICY")
+            .env_remove("QUILLO_POLICY_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("cannot start quillo");
+        support::stop_with_tests(&child);
+        let port = support::port_in_stderr(&mut child, "main.qwe", Instant::now() + Duration::from_secs(60));
+        (support::Guard::new(child), port)
+    }
+
+    /// What the command of `--with` wrote of its limits, once both lines are there.
+    fn limits_of_what_it_started(dir: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let said = std::fs::read_to_string(dir.join("limit.txt")).unwrap_or_default();
+            if said.lines().count() == 2 {
+                return said;
+            }
+            assert!(Instant::now() < deadline, "the command wrote no limits: {:?}", said);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn what_the_server_starts_can_write_no_core_file_either() {
+        // As this test's own children have them: what a server not told so passes on.
+        let own = Command::new("sh").args(["-c", "ulimit -c; ulimit -Hc"]).output().unwrap();
+        let own = String::from_utf8_lossy(&own.stdout).into_owned();
+        for (name, args, want) in [
+            ("plain", &["--with", LIMITS][..], own.as_str()),
+            ("told", &["--no-core-dumps", "--with", LIMITS], "0\n0\n"),
+            ("told-twice", &["--with", LIMITS, "--no-core-dumps", "--no-core-dumps"], "0\n0\n"),
+        ] {
+            let dir = folder(name);
+            let (_run, port) = served(&dir, args);
+            assert_eq!(limits_of_what_it_started(&dir), want, "{}", name);
+            // And it serves as it did.
+            assert_eq!(support::send(port, "GET", "/", &[], "").body, "served", "{}", name);
+        }
+    }
+
+    /// The line of a process's limits for core files, as Linux shows it.
+    #[cfg(target_os = "linux")]
+    fn core_limit(pid: &str) -> String {
+        let all = std::fs::read_to_string(format!("/proc/{}/limits", pid)).unwrap();
+        all.lines().find(|l| l.starts_with("Max core file size")).expect("the line").split_whitespace().skip(4).take(2).collect::<Vec<_>>().join(" ")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_process_has_no_core_file_and_is_not_dumped() {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: no argument, no failure.
+        let me = unsafe { libc::getuid() };
+        let owner = |pid: u32| std::fs::metadata(format!("/proc/{}/environ", pid)).unwrap().uid();
+        for (name, args, held) in [("plain", &[][..], false), ("secure", &["--secure"][..], true), ("option", &["--no-core-dumps"][..], true), ("both", &["--secure", "--no-core-dumps", "--instances", "2"][..], true)] {
+            let dir = folder(&format!("proc-{}", name));
+            let (run, port) = served(&dir, args);
+            assert_eq!(support::send(port, "GET", "/", &[], "").body, "served", "{}", name);
+            let pid = run.0.id();
+            // Soft and hard, both none; a start not told so keeps this test's own.
+            assert_eq!(core_limit(&pid.to_string()), if held { "0 0".to_string() } else { core_limit("self") }, "{}", name);
+            // A process that is not dumped has its /proc files owned by root, so that no other
+            // process of its user reads its memory or its environment. (As root, they are root's
+            // either way, and only the limit is told apart.)
+            assert_eq!(owner(pid), if held { 0 } else { me }, "{}", name);
+        }
+    }
+}

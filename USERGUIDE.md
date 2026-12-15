@@ -58,7 +58,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--policy FILE` *(since 0.7)* | before a deploy, or on a server you share: narrow what the program may do, after the host's layers (`/etc/quillo/policy.toml`, what it includes, `policy.d/`, `$QUILLO_POLICY_PATH`) and before the `quillo.policy` beside it; may be given more than once (see [The policy](#the-policy)). `quillo policy` shows what is in force |
 | `--no-build` *(since 0.7)* | on a server with no Rust, or one that must never run cargo: load only libraries `quillo build` made, as `.quillo/plugins.lock` names them (see [Rust](#rust)) |
 | `--no-check` | when the program is known to check (a deploy that ran `quillo check` already) and starting must be quick: skip the static checks |
-| `--secure` *(since 0.8.30)* | in production, and in CI: each warning of a security risk stops the start as an error, a weak start is refused, and a request with no key does not run `idempotent`; the same as `[run] secure = true` in `quillo.policy` (see [Held to its security checks](#held-to-its-security-checks---secure)); `fcgi`, `mcp` and `build --binary` take it too |
+| `--secure` *(since 0.8.30)* | in production, and in CI: each warning of a security risk stops the start as an error, a weak start is refused, a crash writes no core file *(since 0.9.4)*, and a request with no key does not run `idempotent`; the same as `[run] secure = true` in `quillo.policy` (see [Held to its security checks](#held-to-its-security-checks---secure)); `fcgi`, `mcp` and `build --binary` take it too |
 | `--sandbox` *(since 0.9.2)* | on Linux, where the program takes Rust files or plugins you did not write: the kernel holds the whole process, their machine code too, to the policy and `quillo.confirmed`: the files read and written, the TCP ports, the programs run; the same as `[run] sandbox = true` in `quillo.policy` (see [Held by the system](#held-by-the-system---sandbox)) |
 | `--max-body N` | when visitors send larger files or bodies than 10MB: the largest request body to accept, a size such as `50MB` (`KB`, `MB` and `GB`, in any case, are 1024-based) or bytes; default 10MB; a larger body gets 413 (see [Uploads](#uploads)) |
 | `--max-compute 2s` *(since 0.7)* | when a request that computes for long must not hold up the others: end one that computes this long without letting go, as a 500 (see [Concurrency](#concurrency-and-reloading)) |
@@ -81,6 +81,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--query-stats` *(since 0.7)* | to find slow queries on a running server: time database queries for `GET /_quillo/health/queries`, the last 100, overall and per statement (on under `--watch`; see [Stopping and health](#stopping-and-health)) |
 | `--describe` | when a gateway imports the program's API: answer `GET /_quillo/describe` with it, as `quillo docs` writes it (see [The program's API](#the-programs-api-openapi)) |
 | `--no-view-cache` | to measure, or to rule the cache out while looking for a bug: render views every time (see [Cached views](#cached-views)) |
+| `--no-core-dumps` *(since 0.9.4)* | where a crash file would hold the server's secrets: a crash writes no core file, and on Linux no other process reads the server's memory; [`--secure`](#held-to-its-security-checks---secure) does it too (see there); on Unix |
 | `--no-jobs` | on all but one of several servers that do not share a database, or on a copy that must not run them: run none of the program's scheduled jobs here (see [Scheduled jobs](#scheduled-jobs)) |
 | `--no-prefetch` | when links must not be fetched before they are clicked (to measure, or a site whose `GET`s are counted): turn prefetching off (see [Prefetching](#prefetching)) |
 | `--base PATH` | when a proxy serves the program under a path (`/shop`) and takes the path off before passing a request on: the program sees `/x` for `/shop/x`, and its links and redirects carry the prefix (`/y` is written `/shop/y`) |
@@ -11562,6 +11563,18 @@ A container that mounts its secrets for everyone to read (mode 444) sets the mod
 mount (`defaultMode: 0400` in Kubernetes). A database's client key (`sslkey`, `ssl_key`) is
 held the same way: said once, and under `--secure` the `db.open` is refused, on any
 listener. Not on Windows, which has no such modes.
+
+**No core file** *(since 0.9.4)*. A crash of a process held to `--secure` writes no core
+file: the session key, the TLS key, the service secret and the database's password are in
+the server's memory for its whole life, and where a system keeps core files (many Linux
+distributions do, and send them to a crash collector) one crash would leave them on disk,
+outside every mode set on the key files. The limit on core files is set to none before the
+program's `.env` is read, for good, and what the server starts takes it along: its services,
+what a plugin runs. On Linux the process is also marked as not dumped, which holds where
+cores are piped to a handler, and keeps other processes of the same user from reading its
+memory and its environment through `/proc`; so no debugger and no `perf` attaches to it
+either. `--no-core-dumps` does the same for a start that is not held to `--secure`. On
+Unix; Windows writes no core file of its own accord.
 
 **What it does not do.** It adds no headers (`x-content-type-options`, `x-frame-options`
 and `SameSite=Lax` are sent already; a content security policy is the program's, with

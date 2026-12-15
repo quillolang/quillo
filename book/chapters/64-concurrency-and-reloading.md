@@ -873,6 +873,18 @@ mount (`defaultMode: 0400` in Kubernetes). A database's client key (`sslkey`, `s
 held the same way: said once, and under `--secure` the `db.open` is refused, on any
 listener. Not on Windows, which has no such modes.
 
+**No core file** *(since 0.9.4)*. A crash of a process held to `--secure` writes no core
+file: the session key, the TLS key, the service secret and the database's password are in
+the server's memory for its whole life, and where a system keeps core files (many Linux
+distributions do, and send them to a crash collector) one crash would leave them on disk,
+outside every mode set on the key files. The limit on core files is set to none before the
+program's `.env` is read, for good, and what the server starts takes it along: its services,
+what a plugin runs. On Linux the process is also marked as not dumped, which holds where
+cores are piped to a handler, and keeps other processes of the same user from reading its
+memory and its environment through `/proc`; so no debugger and no `perf` attaches to it
+either. `--no-core-dumps` does the same for a start that is not held to `--secure`. On
+Unix; Windows writes no core file of its own accord.
+
 **What it does not do.** It adds no headers (`x-content-type-options`, `x-frame-options`
 and `SameSite=Lax` are sent already; a content security policy is the program's, with
 `site_headers`), no rate limits (the catalog's plugin does that), and it reads no names.
