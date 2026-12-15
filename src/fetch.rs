@@ -594,7 +594,7 @@ fn agent(o: Opts, stream: bool, url: &str) -> Result<ureq::Agent, String> {
     };
     let b = if o.tls > 0 {
         let entry = TLS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[o.tls as usize - 1].clone();
-        b.tls_config(client_tls(entry.0.as_deref(), entry.1.as_deref(), entry.2.as_deref())?)
+        b.tls_connector(crate::tls::seen(client_tls(entry.0.as_deref(), entry.1.as_deref(), entry.2.as_deref())?))
     } else {
         b
     };
@@ -611,6 +611,34 @@ struct Reply {
     cookies: Vec<String>,
     body: String,
     trailers: Vec<(String, String)>,
+    /// What the TLS of the connection the answer came over settled on (`server::tls_said`);
+    /// None over plain HTTP (FEEDBACK125.md, Q-2033; branch feedback123-130).
+    tls: Tls,
+}
+
+/// A connection's TLS as `server::tls_said` words it: `https`, the version, the group, the suite.
+type Tls = Option<&'static str>;
+
+/// The `tls` of an answer: `{ version, group, cipher }` as `request.tls` has them, null over
+/// plain HTTP.
+fn tls_value(tls: Tls) -> Value {
+    thread_local! {
+        /// The value of each mark this thread has said: a handful (versions by groups by
+        /// suites), found by the mark's address, so an answer takes a count and makes no text.
+        static SAID: std::cell::RefCell<Vec<(&'static str, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let Some(mark) = tls else { return Value::Nil };
+    SAID.with_borrow_mut(|said| match said.iter().find(|(m, _)| std::ptr::eq(*m, mark)) {
+        Some((_, v)) => v.clone(),
+        None => {
+            let v = crate::server::tls_of(mark).unwrap_or(Value::Nil);
+            // Past what any handshake of this build can settle on, nothing more is kept.
+            if said.len() < 64 {
+                said.push((mark, v.clone()));
+            }
+            v
+        }
+    })
 }
 
 type TrailerSlot = std::sync::Arc<Mutex<Option<Vec<(String, String)>>>>;
@@ -623,6 +651,7 @@ struct H2Resp {
     status: u16,
     headers: Vec<(String, String)>,
     cookies: Vec<String>,
+    tls: Tls,
     recv: h2::RecvStream,
     stream: bool,
     deadline: Option<Instant>,
@@ -677,6 +706,19 @@ impl TransportResponse {
             Self::H3(r) => r.cookies.clone(),
         }
     }
+
+    /// What the TLS of the connection this came over settled on: the client's own record of
+    /// the connection for HTTP/1.1, the handshake's for HTTP/2; QUIC is TLS 1.3, and its
+    /// library does not tell the group or the suite.
+    fn tls(&self) -> Tls {
+        match self {
+            // Asked only of an answer to an `https://` address: one over plain HTTP pays nothing.
+            Self::H1(r) => r.get_url().starts_with("https://").then(|| crate::tls::link_said(r.local_addr(), r.remote_addr())).flatten(),
+            Self::H2(r) => r.tls,
+            #[cfg(feature = "realtime")]
+            Self::H3(_) => Some(crate::server::TLS_QUIC),
+        }
+    }
 }
 
 /// One call: its answer, the head read, the body not yet. `left`: what is left of the whole
@@ -711,6 +753,9 @@ fn call(o: Opts, stream: bool, method: &str, url: &str, headers: &[(String, Stri
         let at = if host.contains(':') { format!("[{}]:{}", host, port) } else { format!("{}:{}", host, port) };
         resolve_public(&at).map_err(|e| timed_out(o, url, format!("{}: {}", url, e)))?;
     }
+    // What this call's answer says of its TLS is this call's connection's (FEEDBACK125.md,
+    // Q-2033; branch feedback123-130).
+    crate::tls::call_starts();
     let mut req = agent(o, stream, url)?.request(method, url);
     if let Some(left) = left {
         req = req.timeout(left);
@@ -945,6 +990,7 @@ fn h3_call(
             }
         }
         let conn = connected.ok_or_else(|| last_err.unwrap_or_else(|| "cannot connect over HTTP/3".into()))?;
+        crate::tls::client_handshake(crate::server::TLS_QUIC);
         let h3_conn = h3_quinn::Connection::new(conn);
         let (mut driver, mut send_req) = h3::client::new(h3_conn).await.map_err(|e| e.to_string())?;
         tokio::spawn(async move {
@@ -1033,7 +1079,7 @@ fn h2_call(
             .max_frame_size(32 * 1024)
             .max_header_list_size(64 * 1024)
             .max_concurrent_streams(256);
-        let (mut send_req, conn_task): (h2::client::SendRequest<bytes::Bytes>, tokio::task::JoinHandle<()>) = if let Some(cfg) = tls_cfg {
+        let (mut send_req, conn_task, tls_said): (h2::client::SendRequest<bytes::Bytes>, tokio::task::JoinHandle<()>, Tls) = if let Some(cfg) = tls_cfg {
             let sni = rustls::pki_types::ServerName::try_from(host_bare.to_string()).map_err(|_| format!("{}: invalid TLS server name {}", url, host_bare))?;
             let connector = tokio_rustls::TlsConnector::from(cfg);
             let wait = op_timeout();
@@ -1050,6 +1096,10 @@ fn h2_call(
                 }
                 Err(_) => return Err("timed out".into()),
             };
+            // Each handshake is counted, this one too where the server then has no HTTP/2 and
+            // the call is made again over HTTP/1.1 (FEEDBACK125.md, Q-2033; branch
+            // feedback123-130).
+            let said = crate::tls::client_handshake(crate::server::tls_said(tls.get_ref().1));
             if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
                 if o.http == HttpProto::Auto {
                     return Ok(None);
@@ -1064,7 +1114,7 @@ fn h2_call(
                 .await
                 .map_err(|_| "timed out".to_string())?
                 .map_err(|e| e.to_string())?;
-            (sr, tokio::spawn(async move { let _ = conn.await; }))
+            (sr, tokio::spawn(async move { let _ = conn.await; }), Some(said))
         } else {
             let wait = op_timeout();
             if wait.is_zero() {
@@ -1074,7 +1124,7 @@ fn h2_call(
                 .await
                 .map_err(|_| "timed out".to_string())?
                 .map_err(|e| e.to_string())?;
-            (sr, tokio::spawn(async move { let _ = conn.await; }))
+            (sr, tokio::spawn(async move { let _ = conn.await; }), None)
         };
 
         let end_stream = payload.is_none();
@@ -1104,6 +1154,7 @@ fn h2_call(
             status: parts.status.as_u16(),
             headers,
             cookies,
+            tls: tls_said,
             recv,
             stream,
             deadline,
@@ -1555,12 +1606,13 @@ fn too_busy(url: &str) -> String {
 fn send(o: Opts, method: &str, url: &str, headers: &[(String, String)], body: Option<(String, Vec<u8>)>, most: u64) -> Result<Reply, Unsent> {
     let mut passed = Vec::new();
     let (url, resp) = follow(o, false, method, url, headers, body, &mut passed)?;
+    let tls = resp.tls();
     let (status, headers, last, reader, trailers) = head_of(o, &url, method, resp)?;
     // Those set on the way first, so that the last answer's have the last word.
     passed.extend(last);
     let cookies = passed;
     let body = read_text(o, &url, reader, most)?;
-    Ok(Reply { status, headers, cookies, body, trailers: take_trailers(&trailers) })
+    Ok(Reply { status, headers, cookies, body, trailers: take_trailers(&trailers), tls })
 }
 
 /// An answer's body read whole, as its text, held to `most` (`send`'s, and `save`'s for an answer
@@ -1646,14 +1698,15 @@ fn save_to(it: &Interp, fname: &str, opts: Option<&Value>, o: Opts, line: u32) -
 fn send_saved(o: Opts, method: &str, url: &str, headers: &[(String, String)], body: Option<(String, Vec<u8>)>, most: u64, to: &SaveTo) -> Result<(Reply, Option<u64>), Unsent> {
     let mut passed = Vec::new();
     let (url, resp) = follow(o, false, method, url, headers, body, &mut passed)?;
+    let tls = resp.tls();
     let (status, headers, last, reader, trailers) = head_of(o, &url, method, resp)?;
     passed.extend(last);
     if !(200..300).contains(&status) {
         let body = read_text(o, &url, reader, most)?;
-        return Ok((Reply { status, headers, cookies: passed, body, trailers: take_trailers(&trailers) }, None));
+        return Ok((Reply { status, headers, cookies: passed, body, trailers: take_trailers(&trailers), tls }, None));
     }
     let n = write_answer(o, &url, reader, to).map_err(Unsent::Said)?;
-    Ok((Reply { status, headers, cookies: passed, body: String::new(), trailers: take_trailers(&trailers) }, Some(n)))
+    Ok((Reply { status, headers, cookies: passed, body: String::new(), trailers: take_trailers(&trailers), tls }, Some(n)))
 }
 
 /// The files a save of this name left beside it when its process ended as it wrote (a crash, a
@@ -1855,9 +1908,11 @@ fn head_of(o: Opts, url: &str, method: &str, resp: TransportResponse) -> Result<
     }
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut cookies = Vec::new();
+    // The client gives each name in lower case already; making it so again was a copy of
+    // every name of every answer, which pays for the answer's `tls` (FEEDBACK125.md, Q-2033;
+    // branch feedback123-130).
     for n in resp.headers_names() {
         let values = resp.all(&n);
-        let n = n.to_ascii_lowercase();
         if headers.iter().any(|(k, _)| *k == n) {
             continue;
         }
@@ -2274,11 +2329,12 @@ fn do_request(it: &mut Interp, fname: &str, method: &str, url: &Value, body: &Va
                 Err(Unsent::OverMemory) => return Err(crate::httpd::OverMemory.at(line)),
                 Err(Unsent::Said(e)) => return Ok(Value::err(Value::str(format!("http: {}", scrub_credentials(&e))))),
             };
-            let mut m = Map::new();
+            let mut m = Map::with_capacity(8);
             m.insert("status".into(), Value::Int(reply.status as i64));
             m.insert("ok".into(), Value::Bool((200..300).contains(&reply.status)));
             m.insert("headers".into(), Value::map(reply.headers.into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
             m.insert("trailers".into(), Value::map(reply.trailers.into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
+            m.insert("tls".into(), tls_value(reply.tls));
             m.insert("file".into(), if bytes.is_some() { Value::str(shown) } else { Value::Nil });
             m.insert("bytes".into(), Value::Int(bytes.unwrap_or(0) as i64));
             // An answer not saved says why in its own words.
@@ -2323,7 +2379,9 @@ fn do_request(it: &mut Interp, fname: &str, method: &str, url: &Value, body: &Va
         }
         Err(_) => Value::Nil,
     };
-    let mut m = Map::new();
+    // Room for its eight fields at once: the one more it has (`tls`; FEEDBACK125.md, Q-2033;
+    // branch feedback123-130) is paid for by the map not growing twice on the way.
+    let mut m = Map::with_capacity(8);
     m.insert("status".into(), Value::Int(reply.status as i64));
     m.insert("ok".into(), Value::Bool((200..300).contains(&reply.status)));
     m.insert("headers".into(), Value::map(reply.headers.into_iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
@@ -2332,6 +2390,7 @@ fn do_request(it: &mut Interp, fname: &str, method: &str, url: &Value, body: &Va
     m.insert("cookies".into(), Value::list(reply.cookies.into_iter().map(Value::str).collect()));
     m.insert("body".into(), Value::str(reply.body));
     m.insert("json".into(), json);
+    m.insert("tls".into(), tls_value(reply.tls));
     Ok(Value::map(m))
 }
 
@@ -2406,9 +2465,10 @@ fn not_a_method(m: &str) -> Option<Value> {
 
 type Body = Box<dyn Read + Send + Sync>;
 
-fn open(o: Opts, method: &str, url: &str, headers: &[(String, String)], body: Option<(String, Vec<u8>)>) -> Result<Head, String> {
+fn open(o: Opts, method: &str, url: &str, headers: &[(String, String)], body: Option<(String, Vec<u8>)>) -> Result<(Head, Tls), String> {
     let (url, resp) = follow(o, true, method, url, headers, body, &mut Vec::new())?;
-    head_of(o, &url, method, resp)
+    let tls = resp.tls();
+    head_of(o, &url, method, resp).map(|head| (head, tls))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2594,7 +2654,7 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         },
     };
     let u = url.to_string();
-    let (status, headers, cookies, mut reader, trailers) = match it.unlocked(move || open(o, &method, &u, &hdrs, payload)) {
+    let ((status, headers, cookies, mut reader, trailers), tls) = match it.unlocked(move || open(o, &method, &u, &hdrs, payload)) {
         Ok(r) => r,
         Err(e) => return Ok(Value::err(Value::str(format!("http: {}", scrub_credentials(&e))))),
     };
@@ -2604,6 +2664,7 @@ fn stream(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     m.insert("ok".into(), Value::Bool(ok));
     m.insert("headers".into(), Value::map(headers.iter().map(|(k, v)| (k.into(), Value::str(v))).collect()));
     m.insert("cookies".into(), Value::list(cookies.into_iter().map(Value::str).collect()));
+    m.insert("tls".into(), tls_value(tls));
     if !ok {
         // No further than one value may be, and made text held to it (FEEDBACK71.md, Q-977;
         // branch security).

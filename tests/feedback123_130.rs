@@ -389,9 +389,25 @@ fn q2031_no_call_out_goes_around_quillos_own_agent() {
         }
     }
     assert_eq!(found, Vec::<String>::new(), "a call out that does not use `crate::tls::agent()`");
-    // The one place that makes a builder gives it Quillo's configuration.
+    // The one place that makes a builder gives it Quillo's configuration, each handshake seen
+    // (Q-2033: `.tls_config(client())` before it, which this line named).
     let tls = std::fs::read_to_string(src.join("tls.rs")).unwrap();
-    assert!(tls.contains("ureq::AgentBuilder::new().tls_config(client())"), "src/tls.rs");
+    assert!(tls.contains("ureq::AgentBuilder::new().tls_connector(seen(client()))"), "src/tls.rs");
+    // And no agent is given a configuration that is not seen (Q-2033): `.tls_config(` nowhere,
+    // `.tls_connector(` with `tls::seen(` alone. A call out made so would be counted nowhere
+    // and its answer would say no `tls`.
+    let mut unseen = Vec::new();
+    for (file, text) in &files {
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            let seen = code.contains(".tls_connector(crate::tls::seen(") || code.contains(".tls_connector(seen(");
+            if code.contains(".tls_config(") || (code.contains(".tls_connector(") && !seen) {
+                unseen.push(format!("{}:{}: {}", file.strip_prefix(&src).unwrap().display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert_eq!(unseen, Vec::<String>::new(), "an agent whose handshakes are not seen");
+    assert!(files.iter().map(|(_, t)| t.matches(".tls_connector(").count()).sum::<usize>() >= 3, "the agents with a certificate of their own are still looked at");
 }
 
 // ---- FEEDBACK125, Q-2035: a key or an env file that other users of the machine can read --------
@@ -3599,5 +3615,187 @@ mod q2032_an_old_signed_catalog_is_not_taken_for_todays {
             }
         }
         assert!(!record.exists());
+    }
+}
+
+/// FEEDBACK125.md, Q-2033 (the user's decision 12 of 2026-12-15; branch feedback123-130),
+/// its first part, sight: an `http.*` answer says what the TLS of its connection settled on
+/// (`tls`, as `request.tls`), and each handshake a call out makes is counted by version and
+/// group (`quillo_tls_client_handshakes_total`). Before, a call out settled on whatever its
+/// peer offered, down to TLS 1.2 on a classical curve, and nothing said so.
+mod q2033_a_call_out_says_what_its_tls_settled_on {
+    use super::q2037_the_groups_a_door_takes::quillo;
+    use super::support;
+    use rustls::crypto::aws_lc_rs::kx_group::{MLKEM1024, SECP256R1, X25519, X25519MLKEM768};
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    pub(super) type Kx = &'static dyn rustls::crypto::SupportedKxGroup;
+    pub(super) type Versions = &'static [&'static rustls::SupportedProtocolVersion];
+    pub(super) const V13: Versions = &[&rustls::version::TLS13];
+    pub(super) const V12: Versions = &[&rustls::version::TLS12];
+
+    /// What each route answers: the call's status (or its error), then the answer's `tls`.
+    pub(super) const PROGRAM: &str = r#"fn said(r) {
+    return `${r.status ?? r.error} ${r.tls?.version ?? "-"} ${r.tls?.group ?? "-"} ${r.tls?.cipher ?? "-"}`
+}
+fn options(how, more) {
+    return { ca: "cert.pem", public_only: false, http: how ?? "auto" } + more
+}
+route GET /call/port:int = said(http.get(`https://localhost:${port}/`, {}, options(request.query.http, {})))
+route writes GET /post/port:int = said(http.post(`https://localhost:${port}/`, "x", {}, options(request.query.http, {})))
+route GET /plain/port:int = said(http.get(`http://127.0.0.1:${port}/`, {}, { public_only: false }))
+route GET /stream/port:int = said(http.stream(`https://localhost:${port}/`, (x) => x, options(request.query.http, {})))
+route writes GET /save/port:int = said(http.get(`https://localhost:${port}/`, {}, options(request.query.http, { save: "out.txt" })))
+route GET /kept/port:int = said(http.get(`https://localhost:${port}/`, {}, options(request.query.http, { cache: 60 })))
+route GET /whole/port:int = json.stringify(http.get(`https://localhost:${port}/`, {}, options(request.query.http, {})).tls)
+route GET / = "peer"
+route POST / = "peer"
+"#;
+
+    /// A folder with the program and a certificate for `localhost`, which the program trusts
+    /// (`ca: "cert.pem"`) and a peer serves.
+    pub(super) fn folder(name: &str) -> PathBuf {
+        let d = support::temp_dir(&format!("q2033-{}", name));
+        std::fs::write(d.join("main.qwe"), PROGRAM).unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        std::fs::write(d.join("cert.pem"), cert.cert.pem()).unwrap();
+        std::fs::write(d.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(d.join("key.pem"), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        d
+    }
+
+    /// `quillo run` of the program in `d` with `how`: over plain HTTP, the caller; with
+    /// `--https` and the certificate, a peer that has HTTP/2 and HTTP/3.
+    pub(super) fn started(d: &Path, how: &[&str]) -> (support::Guard, u16) {
+        let mut child = quillo(d, &["run", "--port", "0"]).args(how).arg("main.qwe").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("start quillo");
+        let port = support::port_in_stderr(&mut child, "main.qwe", Instant::now() + Duration::from_secs(20));
+        (support::Guard::new(child), port)
+    }
+
+    /// A TLS server that speaks `versions` and takes `groups`, has no HTTP/2, and answers each
+    /// request `ok` on a connection it then closes: so each call to it is a handshake.
+    pub(super) fn peer(d: &Path, versions: Versions, groups: &'static [Kx]) -> u16 {
+        use rustls::pki_types::pem::PemObject;
+        let chain: Vec<_> = rustls::pki_types::CertificateDer::pem_file_iter(d.join("cert.pem")).unwrap().map(|c| c.unwrap()).collect();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_file(d.join("key.pem")).unwrap();
+        let mut p = rustls::crypto::aws_lc_rs::default_provider();
+        p.kx_groups = groups.to_vec();
+        let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(p)).with_protocol_versions(versions).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                let cfg = cfg.clone();
+                std::thread::spawn(move || {
+                    sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                    let mut conn = rustls::ServerConnection::new(cfg).unwrap();
+                    let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+                    let mut seen = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buf) {
+                            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                    let _ = tls.flush();
+                    conn.send_close_notify();
+                    let _ = conn.complete_io(&mut sock);
+                });
+            }
+        });
+        port
+    }
+
+    pub(super) fn get(port: u16, path: &str) -> String {
+        support::send(port, "GET", path, &[], "").body
+    }
+
+    /// The caller's count of handshakes out for `version` and `group`.
+    pub(super) fn counted(port: u16, version: &str, group: &str) -> u64 {
+        let line = format!("quillo_tls_client_handshakes_total{{version=\"{}\",group=\"{}\"}} ", version, group);
+        let text = get(port, "/_quillo/metrics");
+        text.lines().find_map(|l| l.strip_prefix(&line).map(|n| n.parse().unwrap())).unwrap_or_else(|| panic!("no line {} in {}", line, text))
+    }
+
+    const HYBRID: &str = "200 1.3 X25519MLKEM768 TLS13_AES_256_GCM_SHA384";
+
+    #[test]
+    fn an_answer_says_its_connections_tls_over_each_http_version() {
+        let d = folder("versions");
+        let (_peer, peer) = started(&d, &["--https", "--tls-cert", "cert.pem", "--tls-key", "key.pem"]);
+        let (_app, app) = started(&d, &["--metrics"]);
+        // HTTP/2 where the peer has it (the default), HTTP/1.1, HTTP/2 asked for: the version,
+        // the group and the suite, as `request.tls` names them.
+        for path in ["/call/PORT", "/call/PORT?http=1", "/call/PORT?http=2", "/post/PORT", "/post/PORT?http=1"] {
+            assert_eq!(get(app, &path.replace("PORT", &peer.to_string())), HYBRID, "{}", path);
+        }
+        assert_eq!(get(app, &format!("/whole/{}", peer)), r#"{"version":"1.3","group":"X25519MLKEM768","cipher":"TLS13_AES_256_GCM_SHA384"}"#);
+        // HTTP/3: QUIC is TLS 1.3, and its group and suite are not told, as on the way in.
+        assert_eq!(get(app, &format!("/call/{}?http=3", peer)), "200 1.3 - -");
+        // An answer handed over as it arrives, one written to a file, and one kept: the
+        // second time it is the kept answer, with what it said.
+        assert_eq!(get(app, &format!("/stream/{}", peer)), HYBRID);
+        assert_eq!(get(app, &format!("/save/{}", peer)), HYBRID);
+        assert_eq!(std::fs::read_to_string(d.join("out.txt")).unwrap(), "peer");
+        let before = counted(app, "1.3", "X25519MLKEM768");
+        assert_eq!(get(app, &format!("/kept/{}", peer)), HYBRID);
+        assert_eq!(counted(app, "1.3", "X25519MLKEM768"), before + 1);
+        assert_eq!(get(app, &format!("/kept/{}", peer)), HYBRID);
+        assert_eq!(counted(app, "1.3", "X25519MLKEM768"), before + 1, "a kept answer is no handshake");
+        // Plain HTTP: null, and an answer over it after TLS ones is not given theirs.
+        assert_eq!(get(app, &format!("/plain/{}", app)), "200 - - -");
+        assert_eq!(get(app, &format!("/whole/{}", peer)).len(), 78);
+        assert_eq!(get(app, &format!("/plain/{}", app)), "200 - - -");
+        // A call that reached no one has no answer to say it on.
+        assert!(get(app, "/call/1").starts_with("http: https://localhost:1/: connection refused"), "{}", get(app, "/call/1"));
+        // HTTP/3's one handshake is counted with its group not known.
+        assert_eq!(counted(app, "1.3", "unknown"), 1);
+    }
+
+    #[test]
+    fn a_peer_on_tls_12_or_a_classical_group_is_seen_and_counted() {
+        let d = folder("peers");
+        static X: [Kx; 1] = [X25519];
+        static P256: [Kx; 1] = [SECP256R1];
+        static HYBRID_ONLY: [Kx; 1] = [X25519MLKEM768];
+        static NOT_OFFERED: [Kx; 1] = [MLKEM1024];
+        let (old, classical, nist, hybrid, other) = (peer(&d, V12, &X), peer(&d, V13, &X), peer(&d, V13, &P256), peer(&d, V13, &HYBRID_ONLY), peer(&d, V13, &NOT_OFFERED));
+        let (_app, app) = started(&d, &["--metrics"]);
+        // TLS 1.2: its suite is one of TLS 1.2's, and no group of its is post-quantum.
+        let said = get(app, &format!("/call/{}?http=1", old));
+        assert!(said.starts_with("200 1.2 X25519 TLS_ECDHE_"), "{}", said);
+        assert_eq!(get(app, &format!("/call/{}?http=1", classical)), "200 1.3 X25519 TLS13_AES_256_GCM_SHA384");
+        assert_eq!(get(app, &format!("/call/{}?http=1", nist)), "200 1.3 secp256r1 TLS13_AES_256_GCM_SHA384");
+        assert_eq!(get(app, &format!("/call/{}?http=1", hybrid)), "200 1.3 X25519MLKEM768 TLS13_AES_256_GCM_SHA384");
+        // One handshake each, by what it settled on.
+        assert_eq!((counted(app, "1.2", "X25519"), counted(app, "1.3", "X25519"), counted(app, "1.3", "secp256r1"), counted(app, "1.3", "X25519MLKEM768")), (1, 1, 1, 1));
+        // These peers close after each answer: a second call is a second handshake, and says
+        // its own. A streamed answer, and one after a POST, the same.
+        assert_eq!(get(app, &format!("/call/{}?http=1", classical)), "200 1.3 X25519 TLS13_AES_256_GCM_SHA384");
+        assert_eq!(get(app, &format!("/stream/{}?http=1", old)).get(..14), Some("200 1.2 X25519"));
+        assert_eq!(get(app, &format!("/post/{}?http=1", nist)), "200 1.3 secp256r1 TLS13_AES_256_GCM_SHA384");
+        assert_eq!((counted(app, "1.2", "X25519"), counted(app, "1.3", "X25519"), counted(app, "1.3", "secp256r1")), (2, 2, 2));
+        // With no HTTP version named, HTTP/2 is tried first on a connection of its own; this
+        // peer has none, so the call is made again over HTTP/1.1: two handshakes, both counted.
+        assert_eq!(get(app, &format!("/call/{}", classical)), "200 1.3 X25519 TLS13_AES_256_GCM_SHA384");
+        assert_eq!(counted(app, "1.3", "X25519"), 4);
+        // A handshake that fails (the peer takes one group, which a call out does not offer)
+        // is not counted, and is said as it was before.
+        let before: Vec<u64> = ["X25519MLKEM768", "X25519", "secp256r1", "unknown"].iter().map(|g| counted(app, "1.3", g)).collect();
+        let said = get(app, &format!("/call/{}?http=1", other));
+        assert!(said.starts_with(&format!("http: https://localhost:{}/: Connection Failed: tls connection init failed: ", other)), "{}", said);
+        assert!(said.ends_with(" - - -"), "{}", said);
+        let after: Vec<u64> = ["X25519MLKEM768", "X25519", "secp256r1", "unknown"].iter().map(|g| counted(app, "1.3", g)).collect();
+        assert_eq!(before, after);
+        // The door's own counter is another: no call out moved it (the caller has no HTTPS door).
+        let text = get(app, "/_quillo/metrics");
+        assert!(text.lines().filter(|l| l.starts_with("quillo_tls_handshakes_total{")).all(|l| l.ends_with(" 0")), "{}", text);
     }
 }

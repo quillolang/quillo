@@ -2277,12 +2277,19 @@ options)`. A method is an HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), 
 upper case; another (a space, a line break, an empty one) is an error value before anything
 is sent, `http.stream`'s `method` too (`http: not an HTTP method: "GET\r\nX: y"`)
 *(since 0.8.7: a line break in it rewrote the request)*. The
-answer is `{ status, ok, headers, trailers, cookies, body, json }`: `ok` for a 2xx,
+answer is `{ status, ok, headers, trailers, cookies, body, json, tls }`: `ok` for a 2xx,
 header names in lower case, a header sent more than once joined with `, ` (two `Link`s are
 one `</x>; rel=a, </y>; rel=b`), `set-cookie`'s lines joined by a line break, as they
 cannot be by a comma, and also given one by one in `cookies`, a list; `trailers` holds
 any HTTP/2 or HTTP/3 trailing headers (an empty map on HTTP/1.1); `body` as text
-(bytes that are not UTF-8 replaced), `json` the body parsed, or `null`. A body longer than
+(bytes that are not UTF-8 replaced), `json` the body parsed, or `null`. `tls` *(since
+0.9.4)* is what the TLS of the connection the answer came over settled on, `{ version,
+group, cipher }` as `request.tls` names them (`{ version: "1.3", group: "X25519MLKEM768",
+cipher: "TLS13_AES_256_GCM_SHA384" }`): the version alone over HTTP/3, and `null` over plain
+`http://` and where the call runs in a browser. A group with `MLKEM` in its name is
+post-quantum, so `r.tls?.version == "1.2"` or a group without it is a peer that a recording
+made today will be read from. After redirects it is the last answer's connection; an
+`http.stream` answer and one written with `save:` have it too. A body longer than
 64 MiB is an error value that says to read it with `http.stream` (or write it to a file
 with `save:`, below) *(since 0.7: it was cut
 there, and cut JSON was `null`)*. The answers being read whole, every call's at once, take

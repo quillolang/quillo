@@ -36,6 +36,7 @@
 
 ### Added
 
+- An `http.*` answer says what the TLS of its connection settled on, and calls out are counted by it (`FEEDBACK125`, `Q-2033`, its first part; the user's decision of 2026-12-15). The inbound side could be seen (`request.tls`, `quillo_tls_handshakes_total`); a call out settled on whatever its peer offered, down to TLS 1.2 on a classical curve, and nothing said so. An answer now has `tls`, `{ version, group, cipher }` as `request.tls` names them (the version alone over HTTP/3, `null` over plain `http://`), on `http.stream` and `save:` answers too. `quillo_tls_client_handshakes_total{version,group}` counts each handshake a call out makes (`http.*`, calls between services, push). A database's link is not seen.
 - HTTPS takes the other post-quantum key-exchange groups, and a policy names the list (`FEEDBACK125`, `Q-2037`). A door took the TLS library's default list, which has one post-quantum group, `X25519MLKEM768`: under `--post-quantum require` a client held to ML-KEM-1024 (CNSA 2.0) or to the hybrid on P-256 was refused, and without the option it ended on a classical curve. HTTPS, HTTP/3 and WebTransport now also take `secp256r1MLKEM768`, `MLKEM1024` and `MLKEM768`, and `secp384r1MLKEM1024` where a policy names it; a browser gets `X25519MLKEM768` as before. `request.tls.group` and `quillo_tls_handshakes_total` give each by its name. For an operator held to a list:
 
   ```toml

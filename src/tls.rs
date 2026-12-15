@@ -49,9 +49,153 @@ pub fn client() -> Arc<rustls::ClientConfig> {
     .clone()
 }
 
-/// A new `ureq` agent builder with `client()` as its TLS.
+/// A new `ureq` agent builder with `client()` as its TLS, each handshake seen (`Seen`).
 pub fn agent() -> ureq::AgentBuilder {
-    ureq::AgentBuilder::new().tls_config(client())
+    ureq::AgentBuilder::new().tls_connector(seen(client()))
+}
+
+/// `config` as a connector that sees what each handshake settles on.
+pub fn seen(config: Arc<rustls::ClientConfig>) -> Arc<Seen> {
+    Arc::new(Seen(config))
+}
+
+/// A call out's TLS, made as `ureq` makes it and seen: what each handshake settled on is
+/// counted (`quillo_tls_client_handshakes_total`) and kept for the connection, so that an
+/// `http.*` answer says it (`tls`). The inbound side could be seen and held (`request.tls`,
+/// the handshake counter, `--tls-min`); a call out settled on whatever the peer offered,
+/// down to TLS 1.2 with a classical curve, and nothing said so (FEEDBACK125.md, Q-2033;
+/// branch feedback123-130).
+pub struct Seen(Arc<rustls::ClientConfig>);
+
+type Link = (std::net::SocketAddr, std::net::SocketAddr);
+
+/// What the handshake of each open connection settled on (`server::tls_said`), by its two
+/// addresses: an answer names the connection it came over by them.
+fn links() -> std::sync::MutexGuard<'static, std::collections::HashMap<Link, &'static str, crate::value::BuildFx>> {
+    static LINKS: OnceLock<std::sync::Mutex<std::collections::HashMap<Link, &'static str, crate::value::BuildFx>>> = OnceLock::new();
+    LINKS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+thread_local! {
+    /// The handshake this thread's call made, if it made one: a connection the peer closes
+    /// with its answer is gone, and forgotten, by the time the answer is looked at.
+    static MADE: std::cell::Cell<Option<(Link, &'static str)>> = const { std::cell::Cell::new(None) };
+}
+
+/// A call of this thread starts: the handshake its last call made is no longer its own.
+pub fn call_starts() {
+    MADE.set(None);
+}
+
+/// What the TLS of the connection between `local` and `remote` settled on: `https`, the
+/// version, the group, the suite. None for a connection that is not TLS, or not one of
+/// `Seen`'s. An open connection's, or the one this thread's call made (`call_starts`).
+pub fn link_said(local: std::net::SocketAddr, remote: std::net::SocketAddr) -> Option<&'static str> {
+    let open = links().get(&(local, remote)).copied();
+    open.or_else(|| MADE.get().filter(|(at, _)| *at == (local, remote)).map(|(_, mark)| mark))
+}
+
+/// A handshake a call out made ended with `mark`: counted.
+pub fn client_handshake(mark: &'static str) -> &'static str {
+    crate::metrics::tls_client_handshake(mark);
+    mark
+}
+
+impl ureq::TlsConnector for Seen {
+    fn connect(&self, dns_name: &str, mut io: Box<dyn ureq::ReadWrite>) -> Result<Box<dyn ureq::ReadWrite>, ureq::Error> {
+        // As `ureq`'s own connector does, step for step. Where a step fails the error is
+        // `ureq`'s to make (its kinds cannot be made outside it, and a call between services
+        // is sent again by the kind): its own connector is asked, and fails the same way.
+        let bare = dns_name.strip_prefix('[').and_then(|n| n.strip_suffix(']')).unwrap_or(dns_name);
+        let conn = rustls::pki_types::ServerName::try_from(bare).ok().and_then(|name| rustls::ClientConnection::new(self.0.clone(), name.to_owned()).ok());
+        let Some(mut conn) = conn else { return ureq::TlsConnector::connect(&self.0, dns_name, io) };
+        if let Err(e) = conn.complete_io(&mut io) {
+            return ureq::TlsConnector::connect(&self.0, dns_name, Box::new(Failed(std::sync::Mutex::new(Some(e)))));
+        }
+        let mark = client_handshake(crate::server::tls_said(&conn));
+        let at = io.socket().and_then(|s| Some((s.local_addr().ok()?, s.peer_addr().ok()?)));
+        if let Some(at) = at {
+            links().insert(at, mark);
+            MADE.set(Some((at, mark)));
+        }
+        Ok(Box::new(SeenStream { tls: rustls::StreamOwned::new(conn, io), at }))
+    }
+}
+
+/// A connection `Seen` made: forgotten when it is closed.
+struct SeenStream {
+    tls: rustls::StreamOwned<rustls::ClientConnection, Box<dyn ureq::ReadWrite>>,
+    at: Option<Link>,
+}
+
+impl Drop for SeenStream {
+    fn drop(&mut self) {
+        if let Some(at) = self.at {
+            links().remove(&at);
+        }
+    }
+}
+
+impl std::fmt::Debug for SeenStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SeenStream")
+    }
+}
+
+impl ureq::ReadWrite for SeenStream {
+    fn socket(&self) -> Option<&std::net::TcpStream> {
+        self.tls.get_ref().socket()
+    }
+}
+
+impl std::io::Read for SeenStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.tls.read(buf)
+    }
+}
+
+impl std::io::Write for SeenStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tls.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tls.flush()
+    }
+}
+
+/// A connection that fails with the error a handshake ended on, for `ureq`'s own connector to
+/// say it.
+#[derive(Debug)]
+struct Failed(std::sync::Mutex<Option<std::io::Error>>);
+
+impl Failed {
+    fn error(&self) -> std::io::Error {
+        let kept = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        kept.unwrap_or_else(|| std::io::Error::other("the TLS handshake failed"))
+    }
+}
+
+impl ureq::ReadWrite for Failed {
+    fn socket(&self) -> Option<&std::net::TcpStream> {
+        None
+    }
+}
+
+impl std::io::Read for Failed {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(self.error())
+    }
+}
+
+impl std::io::Write for Failed {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(self.error())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(self.error())
+    }
 }
 
 /// The mode of the file at `p` where users of this machine other than its owner can read it,
@@ -235,4 +379,124 @@ pub fn is_post_quantum(g: rustls::NamedGroup) -> bool {
 /// The key-exchange groups offered and taken, by name, in order (for a test and `--describe`).
 pub fn groups() -> Vec<String> {
     provider().kx_groups.iter().map(|g| format!("{:?}", g.name())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A TLS server on this machine with a certificate of its own for `localhost`, which
+    /// answers each connection `ok` once it has read a line: its port, and a client
+    /// configuration that trusts it.
+    fn peer() -> (u16, Arc<rustls::ClientConfig>) {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert = made.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![cert.clone()], key).unwrap();
+        let server = Arc::new(server);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                let mut conn = rustls::ServerConnection::new(server.clone()).unwrap();
+                let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+                let mut buf = [0u8; 64];
+                if tls.read(&mut buf).is_ok_and(|n| n > 0) {
+                    let _ = tls.write_all(b"ok");
+                    let _ = tls.flush();
+                }
+                conn.send_close_notify();
+                let _ = conn.complete_io(&mut sock);
+            }
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+        (port, Arc::new(client))
+    }
+
+    // FEEDBACK125 Q-2033 (branch feedback123-130): the connector sees what a handshake settled
+    // on, keeps it for the connection by its two addresses, and forgets it when the connection
+    // closes.
+    #[test]
+    fn q2033_a_connection_is_seen_while_it_is_open() {
+        let (port, config) = peer();
+        let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let at = (sock.local_addr().unwrap(), sock.peer_addr().unwrap());
+        assert_eq!(link_said(at.0, at.1), None, "not before the handshake");
+        let mut tls = ureq::TlsConnector::connect(&*seen(config.clone()), "localhost", Box::new(sock)).unwrap();
+        assert_eq!(link_said(at.0, at.1), Some("https 1.3 X25519MLKEM768 TLS13_AES_256_GCM_SHA384"));
+        // Open, it is said to every thread.
+        assert_eq!(std::thread::spawn(move || link_said(at.0, at.1)).join().unwrap().map(|m| m.len()), Some(49));
+        // Not by its addresses the other way round, nor by another port.
+        assert_eq!(link_said(at.1, at.0), None);
+        assert_eq!(link_said(at.0, std::net::SocketAddr::from(([127, 0, 0, 1], 1))), None);
+        // It is the connection: what is written is read by the peer, and its answer read here.
+        assert_eq!(tls.socket().map(|s| s.peer_addr().unwrap()), Some(at.1));
+        tls.write_all(b"hello\n").unwrap();
+        tls.flush().unwrap();
+        let mut answer = String::new();
+        tls.read_to_string(&mut answer).unwrap();
+        assert_eq!(answer, "ok");
+        assert_eq!(format!("{:?}", tls), "SeenStream");
+        assert_eq!(link_said(at.0, at.1).map(|m| m.len()), Some(49), "still, while it is open");
+        // Closed, it is still the connection this thread's call made, until its next call starts:
+        // a peer that closes with its answer has closed before the answer is looked at.
+        drop(tls);
+        assert_eq!(link_said(at.0, at.1).map(|m| m.len()), Some(49));
+        assert_eq!(link_said(at.1, at.0), None);
+        assert_eq!(std::thread::spawn(move || link_said(at.0, at.1)).join().unwrap(), None, "another thread's call did not make it");
+        call_starts();
+        assert_eq!(link_said(at.0, at.1), None, "forgotten when it is closed");
+        // A connection still open when this thread's next call starts is said all the same.
+        let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let kept = (sock.local_addr().unwrap(), sock.peer_addr().unwrap());
+        let open = ureq::TlsConnector::connect(&*seen(config.clone()), "localhost", Box::new(sock)).unwrap();
+        call_starts();
+        assert_eq!(link_said(kept.0, kept.1).map(|m| m.len()), Some(49));
+        // What two handshakes settled on alike is one text, found again and not made again.
+        let again = link_said(kept.0, kept.1).unwrap();
+        assert_eq!(again, "https 1.3 X25519MLKEM768 TLS13_AES_256_GCM_SHA384");
+        assert!(std::ptr::eq(again, crate::server::tls_mark("1.3", "X25519MLKEM768", "TLS13_AES_256_GCM_SHA384")));
+        drop(open);
+        assert_eq!(link_said(kept.0, kept.1), None);
+        // A second connection is another, with its own addresses; a name in brackets is the
+        // address it is.
+        let sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let second = (sock.local_addr().unwrap(), sock.peer_addr().unwrap());
+        // The certificate is for `localhost`: an address is refused, after the name was read.
+        let refused = ureq::TlsConnector::connect(&*seen(config), "[::1]", Box::new(sock)).unwrap_err();
+        assert_eq!(refused.kind(), ureq::ErrorKind::ConnectionFailed, "{}", refused);
+        assert_eq!(link_said(second.0, second.1), None, "nothing is kept of a handshake that failed");
+    }
+
+    // What fails is said by `ureq`'s own connector, in its words and by its kind, as before: a
+    // call between services is sent again by the kind.
+    #[test]
+    fn q2033_a_handshake_that_fails_is_said_as_before() {
+        let config = client();
+        let failing = |why: &str| Box::new(Failed(std::sync::Mutex::new(Some(std::io::Error::other(why.to_string())))));
+        let e = ureq::TlsConnector::connect(&*seen(config.clone()), "localhost", failing("the line went quiet")).unwrap_err();
+        assert_eq!(e.kind(), ureq::ErrorKind::ConnectionFailed);
+        assert_eq!(e.to_string(), "Connection Failed: tls connection init failed: the line went quiet");
+        // The same from `ureq`'s own connector, which this one stands in for.
+        let own = ureq::TlsConnector::connect(&config, "localhost", failing("the line went quiet")).unwrap_err();
+        assert_eq!((own.kind(), own.to_string()), (e.kind(), e.to_string()));
+        // A name that is no host: `ureq`'s words for it.
+        for name in ["not a name", "", "[not a name]"] {
+            let e = ureq::TlsConnector::connect(&*seen(config.clone()), name, failing("unused")).unwrap_err();
+            let own = ureq::TlsConnector::connect(&config, name, failing("unused")).unwrap_err();
+            assert_eq!(e.kind(), ureq::ErrorKind::Dns, "{:?}: {}", name, e);
+            assert_eq!(e.to_string(), own.to_string(), "{:?}", name);
+        }
+        // The stand-in connection fails every way it is used: with the handshake's error
+        // once, then in words of its own; it is no socket.
+        let mut f = Failed(std::sync::Mutex::new(Some(std::io::Error::other("first"))));
+        assert!(ureq::ReadWrite::socket(&f).is_none());
+        assert_eq!(f.read(&mut [0u8; 4]).unwrap_err().to_string(), "first");
+        assert_eq!(f.write(b"x").unwrap_err().to_string(), "the TLS handshake failed");
+        assert_eq!(f.flush().unwrap_err().to_string(), "the TLS handshake failed");
+        assert_eq!(f.read(&mut [0u8; 4]).unwrap_err().to_string(), "the TLS handshake failed");
+    }
 }

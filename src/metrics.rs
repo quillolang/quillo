@@ -55,6 +55,19 @@ pub fn tls_handshake(mark: &str) {
     TLS_HANDSHAKES[v][g].fetch_add(1, Relaxed);
 }
 
+/// The handshakes calls out made (`http.*`, calls between services, push, `quillo install`),
+/// by what they settled on, as the door's own are counted: which peers are still classical,
+/// or still TLS 1.2, was not known (FEEDBACK125.md, Q-2033; branch feedback123-130).
+static TLS_CLIENT_HANDSHAKES: [[AtomicU64; TLS_GROUPS.len()]; 2] = [const { [const { AtomicU64::new(0) }; TLS_GROUPS.len()] }; 2];
+
+/// A call out's handshake ended with `mark` (as `tls_handshake`'s).
+pub fn tls_client_handshake(mark: &str) {
+    let mut words = mark.split(' ').skip(1);
+    let Some(v) = words.next().and_then(|v| TLS_VERSIONS.iter().position(|x| *x == v)) else { return };
+    let g = words.next().and_then(|g| TLS_GROUPS.iter().position(|x| *x == g)).unwrap_or(TLS_GROUPS.len() - 1);
+    TLS_CLIENT_HANDSHAKES[v][g].fetch_add(1, Relaxed);
+}
+
 /// What became of prefetches: answered, refused, and used by a click (FEEDBACK22.md, Q-181;
 /// branch feedback22-fixes).
 static PREFETCHES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -164,6 +177,14 @@ pub fn render() -> String {
             }
         }
     }
+    s.push_str("# HELP quillo_tls_client_handshakes_total TLS handshakes of calls out (http.*, calls between services, push, quillo install), by version and key-exchange group (HTTP/3's group is not known; a database's link is not counted).\n# TYPE quillo_tls_client_handshakes_total counter\n");
+    for (v, row) in TLS_VERSIONS.iter().zip(&TLS_CLIENT_HANDSHAKES) {
+        for (i, (g, n)) in TLS_GROUPS.iter().zip(row).enumerate() {
+            if !(*v == "1.2" && i < TLS_PQ) {
+                let _ = writeln!(s, "quillo_tls_client_handshakes_total{{version=\"{}\",group=\"{}\"}} {}", v, g, n.load(Relaxed));
+            }
+        }
+    }
     s.push_str("# HELP quillo_live_pages Pages waiting for live data.\n# TYPE quillo_live_pages gauge\n");
     let _ = writeln!(s, "quillo_live_pages {}", LIVE_PAGES.load(Relaxed));
     s.push_str("# HELP quillo_live_refused_total Pages refused a place to wait for live data.\n# TYPE quillo_live_refused_total counter\n");
@@ -230,5 +251,43 @@ impl Default for InProgress {
 impl Drop for InProgress {
     fn drop(&mut self) {
         IN_PROGRESS.fetch_sub(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The count on the line of `name` for `version` and `group`.
+    fn count(name: &str, version: &str, group: &str) -> u64 {
+        let line = format!("{}{{version=\"{}\",group=\"{}\"}} ", name, version, group);
+        render().lines().find_map(|l| l.strip_prefix(&line).map(|n| n.parse().unwrap())).unwrap_or_else(|| panic!("no line {}", line))
+    }
+
+    // FEEDBACK125 Q-2033 (branch feedback123-130): a call out's handshake is counted by what
+    // it settled on, apart from the door's own.
+    #[test]
+    fn q2033_a_call_outs_handshake_is_counted_by_version_and_group() {
+        const OUT: &str = "quillo_tls_client_handshakes_total";
+        const IN: &str = "quillo_tls_handshakes_total";
+        // Cells no other test of this process moves: TLS 1.2 on P-384, and on a group not known.
+        let before = (count(OUT, "1.2", "secp384r1"), count(OUT, "1.2", "unknown"), count(IN, "1.2", "secp384r1"), count(IN, "1.2", "unknown"));
+        tls_client_handshake("https 1.2 secp384r1 TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384");
+        tls_client_handshake("https 1.2 secp384r1 -");
+        tls_client_handshake("https 1.2 secp521r1 x");
+        tls_client_handshake("https 1.2 - -");
+        tls_client_handshake("https 1.2");
+        // What is no mark of a handshake is not counted: no version, one not known, no words.
+        for mark in ["https", "https 1.1 secp384r1 x", "https 1.4 secp384r1 x", "", "1.2 secp384r1", "https  1.2 secp384r1"] {
+            tls_client_handshake(mark);
+        }
+        assert_eq!((count(OUT, "1.2", "secp384r1"), count(OUT, "1.2", "unknown")), (before.0 + 2, before.1 + 3));
+        assert_eq!((count(IN, "1.2", "secp384r1"), count(IN, "1.2", "unknown")), (before.2, before.3), "the door's own are not moved");
+        // The lines there are: every group for 1.3, no post-quantum one for 1.2, as the door's.
+        let text = render();
+        let lines = |name: &str| text.lines().filter(|l| l.starts_with(&format!("{}{{", name))).count();
+        assert_eq!((lines(OUT), lines(IN)), (TLS_GROUPS.len() * 2 - TLS_PQ, TLS_GROUPS.len() * 2 - TLS_PQ));
+        assert!(text.contains("# TYPE quillo_tls_client_handshakes_total counter\n"));
+        assert!(text.lines().all(|l| !l.starts_with("quillo_tls_client_handshakes_total{version=\"1.2\",group=\"X25519MLKEM768\"}")));
     }
 }

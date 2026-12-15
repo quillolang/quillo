@@ -10225,12 +10225,19 @@ options)`. A method is an HTTP token (letters, digits and ``!#$%&'*+-.^_`|~``), 
 upper case; another (a space, a line break, an empty one) is an error value before anything
 is sent, `http.stream`'s `method` too (`http: not an HTTP method: "GET\r\nX: y"`)
 *(since 0.8.7: a line break in it rewrote the request)*. The
-answer is `{ status, ok, headers, trailers, cookies, body, json }`: `ok` for a 2xx,
+answer is `{ status, ok, headers, trailers, cookies, body, json, tls }`: `ok` for a 2xx,
 header names in lower case, a header sent more than once joined with `, ` (two `Link`s are
 one `</x>; rel=a, </y>; rel=b`), `set-cookie`'s lines joined by a line break, as they
 cannot be by a comma, and also given one by one in `cookies`, a list; `trailers` holds
 any HTTP/2 or HTTP/3 trailing headers (an empty map on HTTP/1.1); `body` as text
-(bytes that are not UTF-8 replaced), `json` the body parsed, or `null`. A body longer than
+(bytes that are not UTF-8 replaced), `json` the body parsed, or `null`. `tls` *(since
+0.9.4)* is what the TLS of the connection the answer came over settled on, `{ version,
+group, cipher }` as `request.tls` names them (`{ version: "1.3", group: "X25519MLKEM768",
+cipher: "TLS13_AES_256_GCM_SHA384" }`): the version alone over HTTP/3, and `null` over plain
+`http://` and where the call runs in a browser. A group with `MLKEM` in its name is
+post-quantum, so `r.tls?.version == "1.2"` or a group without it is a peer that a recording
+made today will be read from. After redirects it is the last answer's connection; an
+`http.stream` answer and one written with `save:` have it too. A body longer than
 64 MiB is an error value that says to read it with `http.stream` (or write it to a file
 with `save:`, below) *(since 0.7: it was cut
 there, and cut JSON was `null`)*. The answers being read whole, every call's at once, take
@@ -11448,6 +11455,7 @@ What it reports:
 | `quillo_request_duration_seconds` | a histogram (1 ms, 2.5, 5, 10, 25, 50, 100, 250 ms, 1 s, 5 s) |
 | `quillo_requests_in_progress`, `quillo_connections` | now |
 | `quillo_tls_handshakes_total{version,group}` | TLS handshakes `--https` completed, by version (`1.2`, `1.3`) and key-exchange group (`X25519MLKEM768`, `secp256r1MLKEM768`, `secp384r1MLKEM1024`, `MLKEM1024`, `MLKEM768`, `X25519`, `secp256r1`, `secp384r1`; HTTP/3's are counted with group `unknown`): how many clients still come without a post-quantum group, or on TLS 1.2, before `--post-quantum require` or `--tls-min 1.3` refuses them *(since 0.8.30)* |
+| `quillo_tls_client_handshakes_total{version,group}` | TLS handshakes of calls out (`http.*`, calls between services, push), by the same version and group names: which of the servers this one calls are still on TLS 1.2 or without a post-quantum group. Each handshake counts, so a call that tries HTTP/2 and falls back to HTTP/1.1 counts twice; a kept connection's later calls do not count. A database's link is not counted *(since 0.9.4)* |
 | `quillo_request_body_bytes` | bytes of request bodies held now, of `--max-bodies` *(since 0.8.26)* |
 | `quillo_prefetches_total{result}` | pages asked for ahead of a click: `answered`, `refused`, `used` |
 | `quillo_later_total{result}` | tries of calls made later: `delivered`, `again`, `failed` (given up on) |
@@ -11742,7 +11750,7 @@ exists.
 | Door | What is used | Against a quantum computer |
 |---|---|---|
 | `--https`: HTTP/1.1, HTTP/2, HTTP/3, WebTransport | TLS 1.3 (and 1.2 unless `--tls-min 1.3` or `--secure`); key exchange `X25519MLKEM768` with a client that offers it (or `secp256r1MLKEM768`, `MLKEM1024`, `MLKEM768` with one held to those), else X25519 or P-256 (P-384 and its hybrid with ML-KEM-1024 where a policy names them); AES-256-GCM, AES-128-GCM or ChaCha20-Poly1305; no CBC, no RSA key exchange, no early data | safe against recording with the hybrid key exchange, which browsers since 2024 offer; `request.tls` and `quillo_tls_handshakes_total` show what each connection got, and `--post-quantum require` refuses the rest. The certificate's signature is classical, as every public certificate is today |
-| Outbound: `http.*`, calls between services, push, `quillo install`, `quillo add` | the same TLS as a client, the hybrid offered first | safe against recording where the other side takes the hybrid |
+| Outbound: `http.*`, calls between services, push, `quillo install`, `quillo add` | the same TLS as a client, the hybrid offered first; an `http.*` answer says what it settled on (`tls`) *(since 0.9.4)* | safe against recording where the other side takes the hybrid |
 | PostgreSQL and MySQL/MariaDB on another machine | TLS, checked by default (`verify-full`; TLS required), the hybrid offered first | as the database server allows: one that knows no hybrid group gets a classical one |
 | Session cookies, calls between a system's services, cluster announcements, MCP token digests | HMAC-SHA256 under keys derived from `QUILLO_SECRET` (or `QUILLO_SERVICE_SECRET`), compared in constant time | safe with a secret of 32 random bytes, which is what the start asks for |
 | Passwords: `crypto.hash_password` | Argon2id, salted | safe |
@@ -11760,6 +11768,8 @@ What to do meanwhile, in the order it matters:
   (`request.tls` is `null` there, because Quillo does not see that handshake).
 - Watch `quillo_tls_handshakes_total` for a while, then set `--post-quantum require` if
   every client you serve has the hybrid.
+- Watch `quillo_tls_client_handshakes_total` the same way *(since 0.9.4)*: it counts what
+  the servers you call settle on, and an answer's `tls` says which call it was.
 - Held to a list of key-exchange groups? Name it in the policy *(since 0.9.4)*: `[run]
   tls_groups = ["MLKEM1024"]` takes ML-KEM-1024 alone, as CNSA 2.0 asks,
   `["secp256r1MLKEM768"]` the hybrid on a NIST curve, and `["secp384r1MLKEM1024"]` the

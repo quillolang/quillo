@@ -445,10 +445,25 @@ pub(crate) const SCHEME_MARK: &str = "x-quillo-tls";
 /// (FEEDBACK117.md, Q-1872; branch feedback117).
 pub(crate) fn tls_said(conn: &rustls::CommonState) -> &'static str {
     // rustls speaks these two versions and no other.
-    let version = if conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2) { "1.2" } else { "1.3" };
-    let group = conn.negotiated_key_exchange_group().map(|g| format!("{:?}", g.name()));
-    let cipher = conn.negotiated_cipher_suite().map(|c| format!("{:?}", c.suite()));
-    tls_mark(version, group.as_deref().unwrap_or("-"), cipher.as_deref().unwrap_or("-"))
+    let tls12 = conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2);
+    let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+    let cipher = conn.negotiated_cipher_suite().map(|c| c.suite());
+    // Found by what the handshake settled on, as it is: its words were written out anew for
+    // every handshake to find the mark by them, in and (since calls out are named too) out,
+    // some 2,000 instructions each (FEEDBACK125.md, Q-2033; branch feedback123-130).
+    type Settled = (bool, Option<rustls::NamedGroup>, Option<rustls::CipherSuite>);
+    static BY_WHAT: std::sync::Mutex<Vec<(Settled, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut by_what = BY_WHAT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, mark)) = by_what.iter().find(|(what, _)| *what == (tls12, group, cipher)) {
+        return mark;
+    }
+    let (group_said, cipher_said) = (group.map(|g| format!("{:?}", g)), cipher.map(|c| format!("{:?}", c)));
+    let mark = tls_mark(if tls12 { "1.2" } else { "1.3" }, group_said.as_deref().unwrap_or("-"), cipher_said.as_deref().unwrap_or("-"));
+    // Past what any handshake of this build can settle on, nothing more is kept.
+    if by_what.len() < 64 {
+        by_what.push(((tls12, group, cipher), mark));
+    }
+    mark
 }
 
 /// The mark of a request over HTTP/3: QUIC is TLS 1.3, and quinn does not tell the group or
@@ -478,7 +493,7 @@ fn tls_mark_in(kept: &mut Vec<&'static str>, version: &str, group: &str, cipher:
 
 /// `request.tls` of the scheme mark's value: `{ version, group, cipher }`, a word that is not
 /// known null; None for the bare `https` of a connection another process ended.
-fn tls_of(mark: &str) -> Option<Value> {
+pub(crate) fn tls_of(mark: &str) -> Option<Value> {
     let mut words = mark.split(' ').skip(1);
     let version = words.next()?;
     let word = |w: Option<&str>| match w {
