@@ -135,6 +135,33 @@ older one; refuse a catalog older than some age (30 days) so a missing file does
 it. The trade-off: a clock set far forward once would lock a machine out until the cache
 is removed.
 
+**Decided (the user, 2026-12-15, with FEEDBACK125's Q-2032): 30 days, as a warning; an
+older catalog than the newest read is refused. Built (branch `feedback123-130`, 6d4e285).**
+The vendor catalog's `issued` is held by the function that holds the plugin catalog's
+(`signed::catalog_fresh`), in the same record in the user's cache folder (`catalogs.txt`, a
+line for `vendors`):
+
+- a fetched catalog older than the newest read from the same registry is refused, as one
+  wrongly signed is, and the kept copy stays;
+- the kept copy (`.quillo/vendors-index.json`, a folder a repository can bring) older than
+  that is not used when the registry is out of reach;
+- one signed more than 30 days ago is taken, with a warning, said once by a running program.
+
+This differs from the recommendation above in one point, for the user to confirm: a catalog
+older than 30 days is **not** refused. Refusing it would stop every customer's paid packages
+on the day the root key had not signed for a month; the decision for the plugin catalog was
+a warning, and the same is built here. So what the recommendation wanted from the age (a
+record that is missing does not reset the hold) is not had: a machine with no record (a
+fresh container, no cache folder, a registry never read before) takes an old catalog with
+at most the warning. The clock is not part of the hold: the record keeps the catalogs'
+times, not the machine's, so a clock set forward locks nothing out.
+
+No `kind` is asked of the vendor catalog (the vault takes a vendor catalog alone); nothing
+changed in the vault. Tests: 2 in `src/packages.rs` (a registry whose catalog goes newer,
+the same, and older by a second, a month and to 1970; the kept copy; the records of another
+registry and of the plugin catalog; 30 days to the second). Read from tests with a stand-in
+vault and keys of the test's own: a catalog signed by the root key is still not at hand.
+
 ### Q-1952: the machine a lease is bound to is read from environment variables (MEDIUM)
 
 **Category:** silent.
