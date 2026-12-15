@@ -754,6 +754,10 @@ pub struct Interp {
     /// Bundles for sets of components, by their names: (hash, script).
     /// Shared by every handle on the program, made again when it loads.
     pub bundles: Arc<std::sync::Mutex<crate::client::Bundles>>,
+    /// What the instances of this program share of its browser code, when it runs as several
+    /// (`--instances`; FEEDBACK130.md, Q-2131 and Q-2135; branch feedback123-130). Given before
+    /// the program is loaded.
+    pub client_pool: Option<Arc<crate::client::Pool>>,
     /// Components' and views' own CSS, and the pages' sheets made of it.
     pub styles: Arc<std::sync::Mutex<crate::styles::Styles>>,
     /// A buffer lent to the renderer for building attribute values.
@@ -4200,6 +4204,7 @@ impl Interp {
             client_hash: Default::default(),
             uses_atomic: false,
             bundles: Default::default(),
+            client_pool: None,
             styles: Default::default(),
             current_request: None,
             pending_request: None,
@@ -4362,6 +4367,7 @@ impl Interp {
             client_hash: self.client_hash.clone(),
             uses_atomic: self.uses_atomic,
             bundles: self.bundles.clone(),
+            client_pool: self.client_pool.clone(),
             styles: self.styles.clone(),
             current_request: None,
             pending_request: None,
@@ -5120,6 +5126,32 @@ impl Interp {
 
     /// Compiles the program's components (and what they use) for the browser.
     pub fn build_client(&mut self) -> Result<(), QuilloError> {
+        let Some(pool) = self.client_pool.clone() else { return self.build_client_alone() };
+        // One build for the instances of a program (`client::Pool`; FEEDBACK130.md, Q-2131;
+        // branch feedback123-130): the first one's, where this instance's files are the same.
+        // Not in development, where the bundle is made when it is asked for.
+        let source = (!crate::client::DEV.load(std::sync::atomic::Ordering::Relaxed)).then(|| crate::client_cache::source_hash(self));
+        match source.as_deref().and_then(|s| pool.built(s)) {
+            Some((js, bundles)) => {
+                self.client_hash = Default::default();
+                self.client_js = js;
+                self.bundles = Arc::new(std::sync::Mutex::new(bundles));
+                self.styles = Arc::new(std::sync::Mutex::new(crate::styles::Styles::collect(self)?));
+            }
+            None => {
+                self.build_client_alone()?;
+                if let Some(source) = source {
+                    pool.keep_built(source, self.client_js.clone(), &self.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+                }
+            }
+        }
+        // And what each makes from here on, by its name, for a request that reaches another
+        // (Q-2135).
+        pool.join(Arc::as_ptr(&self.shared) as usize, &self.bundles, &self.styles);
+        Ok(())
+    }
+
+    fn build_client_alone(&mut self) -> Result<(), QuilloError> {
         // In development the whole program's bundle is made when first asked
         // for: each page compiles its own components, and a reload is a
         // third quicker without it (FEEDBACK15.md, Q-098; branch dev-maps-once).
@@ -5189,12 +5221,17 @@ impl Interp {
         Some(self.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep_with_chunks(key, made, states, chunks, &lazy_key))
     }
 
+    /// A page's bundle by its hash: this instance's, or the one another instance of the program
+    /// made (`client::Pool`; FEEDBACK130.md, Q-2135; branch feedback123-130). This instance's
+    /// lock is let go before another's is taken.
     pub fn bundle_by_hash(&self, hash: &str) -> Option<Arc<String>> {
-        self.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).by_hash(hash)
+        let own = self.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).by_hash(hash);
+        own.or_else(|| self.client_pool.as_ref()?.bundle(hash))
     }
 
     pub fn chunk_by_hash(&self, hash: &str) -> Option<Arc<String>> {
-        self.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).chunk_by_hash(hash)
+        let own = self.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).chunk_by_hash(hash);
+        own.or_else(|| self.client_pool.as_ref()?.chunk(hash))
     }
 
     /// The sheet of the styles a page shows (FEEDBACK8.md, Q-068; branch
@@ -5205,10 +5242,11 @@ impl Interp {
 
     /// A page's sheet by its hash, or, for one no longer kept, every style.
     pub fn sheet_by_hash(&self, hash: &str) -> (Arc<String>, bool) {
-        let s = self.styles.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        match s.by_hash(hash) {
+        let own = self.styles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).by_hash(hash);
+        // Another instance's, as a bundle's is (`bundle_by_hash`).
+        match own.or_else(|| self.client_pool.as_ref()?.sheet(hash)) {
             Some(css) => (css, true),
-            None => (Arc::new(s.all()), false),
+            None => (Arc::new(self.styles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).all()), false),
         }
     }
 
@@ -5466,6 +5504,9 @@ impl Interp {
                 sub.allowed = self.allowed;
                 sub.services = self.services.clone();
                 sub.base = format!("{}{}", self.base, prefix);
+                // A mounted program's instances share theirs too (FEEDBACK130.md, Q-2131 and
+                // Q-2135; branch feedback123-130).
+                sub.client_pool = self.client_pool.as_ref().map(|p| p.mounted(&sub.base));
                 // What a service mounts is part of the service.
                 sub.is_service = self.is_service;
                 sub.load_file(&full).map_err(|e| Ctrl::Error(Box::new(e.in_file(&full.display().to_string()))))?;

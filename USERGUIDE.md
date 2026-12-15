@@ -67,7 +67,7 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--drain 30s` | when a stop must not wait for ever: cut off what is still running this long after the stop is asked for (500ms, 30s, 2m). Without it, a stop waits for every request in progress, a large file being sent too, however long it takes (see [Stopping and health](#stopping-and-health)); for `run` and `mcp` |
 | `--max-tool-calls 60` | how many tool calls a minute each user of the MCP door may make (60 by default); one more is a `429` with `Retry-After` (see [Tools for AI clients](#tools-for-ai-clients)) |
 | `--workers N` | requests that can wait at once (for a database, the network), each on a thread (default 64). Give fewer where an account limits its threads (shared hosting), more for many slow calls at once |
-| `--instances N` | to use N cores on one machine: run the program N times over, one event loop each, each with its own variables (see [Concurrency](#concurrency-and-reloading)); not with `--watch`, `--register` or `--split`; more than the machine's cores is warned of |
+| `--instances N` | to use N cores on one machine: run the program N times over, one event loop each, each with its own variables (see [Concurrency](#concurrency-and-reloading)); the first loads alone, the others side by side after it, and the browser code is compiled once for all *(since 0.9.4)*; not with `--watch`, `--register` or `--split`; more than the machine's cores is warned of |
 | `--trust-proxy 10.0.0.0/8` *(since 0.7)* | when a proxy (limer, nginx, Apache) is in front: believe `X-Forwarded-For` and `X-Forwarded-Proto` from these addresses, so `request.ip`, the limits per client and the request's scheme are the visitor's (see [Live data](#live-data)). The first time an `X-Forwarded-Proto` would have counted (a write with an `Origin`, a `delete_cookie`, a push subscription) but came from an address it does not name, the log says so once, with that address (`...if that address is your proxy, --trust-proxy <it>; if not, a visitor sent it and it is ignored`) *(since 0.8.7: anyone's `X-Forwarded-Proto` decided `delete_cookie`'s `Secure` and a push subscription's origin)*. A policy's `[run] trust_proxy` *(since 0.8.11)* sets it, and the option may then only name networks inside it |
 | `--client-cert-header NAME` *(since 0.8.9)* | when that proxy ends mutual TLS: `request.client_cert` is the certificate it checked, from this header, Envoy's `x-forwarded-client-cert` form; with `--client-cert-subject`, the header holds the subject alone, as nginx's `$ssl_client_s_dn` (see [Who a proxy says the visitor is](#who-a-proxy-says-the-visitor-is)). Needs `--trust-proxy` |
 | `--user-header NAME` *(since 0.8.9)* | when that proxy signs people in (Kerberos by SPNEGO: Apache's mod_auth_gssapi, IIS): `request.remote_user` is the user it names in this header. Needs `--trust-proxy` |
@@ -10708,6 +10708,17 @@ and hands them out in turn. Like N processes, each instance has its own variable
 the database is shared, and changes to it (and `publish`) reach live pages on every
 instance. SQLite in memory (`:memory:`) is one database per instance, so use a file or
 PostgreSQL to share data between them.
+
+A start loads the first instance alone and then the others at once *(since 0.9.4; before,
+one after another)*. Each runs the program's top level for itself, so what the top level
+does once (a table made, rows written where there are none) the first has done before the
+others begin, and what it does at every load runs in the others at the same moment, as
+their handlers run afterwards. The program's browser code is compiled once for them all
+(the site's own program with four instances starts in 3.6 s where it took 8.6 s). A page's
+own bundle is still made by the instance that rendered the page, with that instance's
+values of the program's variables, and whichever instance the browser's request for it or
+its style sheet reaches answers with it *(since 0.9.4; before, an instance that had not
+made it sent the whole program's code, uncached)*.
 
 What holds up the loop is code that computes for long without waiting: a loop over a
 million rows keeps every other request on its instance waiting until it ends. Quillo does

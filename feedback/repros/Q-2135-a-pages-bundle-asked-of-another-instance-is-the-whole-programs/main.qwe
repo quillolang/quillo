@@ -1,0 +1,16 @@
+// Q-2135 With `--instances N` each instance knows only the page bundles and sheets it made itself: a page's `/_quillo/b/HASH.js` that reaches another instance is answered with the whole program's bundle and `cache-control: no-cache` (quillolang.org's program with four instances: 9 answers of 12 were 15.7 MB in place of the page's 46.8 KB). Here three instances each name their own bundle for the page, and each name is asked 30 times. Expected: whichever instance a request reaches answers with that page's bundle, kept (`immutable`)
+// mode: script
+// script: steps.sh
+// open-when: a page's bundle asked of another instance: the whole program's, uncached
+// fixed-when: a page's bundle asked of any instance: the page's, kept
+// From FEEDBACK130.md §Q-2135 (found on 0.9.3, 6bf0e95, while building Q-2131). Each connection goes to the next instance in turn, so two of three answers come from an instance that did not make the bundle.
+
+// A value each instance works out for itself: it is in the page's bundle, so each instance's bundle has its own name.
+let pick = random()
+
+component Clock() {
+    state shown = false
+    <button onclick={() => { shown = !shown }}>{shown ? `picked ${pick}` : "hidden"}</button>
+}
+
+route GET / = <html><body><Clock/></body></html>

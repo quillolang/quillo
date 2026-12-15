@@ -5587,6 +5587,11 @@ impl App {
         let mut it = Interp::with_shared(&self.base_dir, self.shared.clone());
         it.base = self.base.clone();
         it.is_service = self.is_service;
+        // One of several instances still, after its reload (`client::Pool`; FEEDBACK130.md,
+        // Q-2131 and Q-2135; branch feedback123-130).
+        if let Loaded::Ready(old) = &*self.current().1 {
+            it.client_pool = old.client_pool.clone();
+        }
         // Its settings and files as they are now, a `.env` saved anew included (its files are,
         // as they load: FEEDBACK55.md, Q-701; branch feedback55).
         crate::builtins::protect_settings(&self.base_dir, None);

@@ -1,0 +1,11 @@
+// Q-2131 `--instances N` loads the program N times, one after another on one thread, each compiling the same browser code again: quillolang.org's program starts in 2.9 s with one instance, 4.8 s with two, 8.7 s with four. Here the top level computes for a while, so four instances take about twice as long to start as two. Expected: what they share (the browser bundle) made once, and the instances after the first loaded side by side (the first alone, so that what a top level does once is done before the others begin), so four instances start about as fast as two
+// mode: script
+// script: steps.sh
+// open-when: four instances start: much slower than two
+// fixed-when: four instances start: about as fast as two
+// From FEEDBACK130.md §Q-2131 (found on 0.9.3, 6bf0e95; the profile: run_instances, 5.2 s for three more loads). A ratio, so a slower machine reads the same.
+
+// Work done as the program loads, once per instance.
+let total = reduce(range(10000000), 0, (a, x) => a + x % 7)
+
+route GET / = { total: total }

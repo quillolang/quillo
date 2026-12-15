@@ -1609,3 +1609,437 @@ mod q2130_a_socket_handed_over {
         assert!(said.ends_with(&format!("quillo: systemd hands over the socket [::1]:{} too, and FastCGI listens on one address: take it out of the socket unit\n", port)), "{}", said);
     }
 }
+
+/// FEEDBACK130.md, Q-2131 and Q-2135 (branch feedback123-130): the instances of one program
+/// (`--instances N`) compile its browser code once between them, and each answers for the page
+/// bundles, chunks and sheets any of them made.
+mod q2131_instances_share_their_browser_code {
+    use super::support;
+    use quillo::client::Pool;
+    use quillo::server::HttpRequest;
+    use quillo::Interp;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A page whose bundle holds a value each instance works out for itself, with a sheet.
+    const CLOCK: &str = r#"let pick = random()
+let look = css`.clock { color: teal }`
+component Clock() {
+    state shown = false
+    style look
+    <button class="clock" onclick={() => { shown = !shown }}>{shown ? `picked ${pick}` : "hidden"}</button>
+}
+route GET / = <html><head></head><body><Clock/></body></html>
+"#;
+
+    /// A page that leaves a heavy component to a chunk of its own.
+    fn heavy() -> String {
+        let items: String = (0..30).map(|i| format!("<li class=\"row-item-{i}\">Row entry number {i}: deferred heavy section content</li>")).collect();
+        format!(
+            r#"component Heavy() {{
+    state count = 0
+    <section id="heavy"><ul>{items}</ul><button id="hbtn" onclick={{() => {{ count += 1 }}}}>{{count}}</button></section>
+}}
+component Host() {{
+    state open = false
+    <div><button id="open" onclick={{() => {{ open = true }}}}>open</button>{{open ? <Heavy/> : null}}</div>
+}}
+route GET / = <html><body><Host/></body></html>
+"#
+        )
+    }
+
+    fn folder(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let d = support::temp_dir(&format!("f123-130-q2131-{}", name));
+        for (f, text) in files {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        d
+    }
+
+    /// The program in `dir`, loaded as one instance of `pool`'s (or alone).
+    fn instance(dir: &Path, pool: Option<&Arc<Pool>>) -> Interp {
+        let mut it = Interp::new(dir);
+        it.client_pool = pool.cloned();
+        it.load_file(&dir.join("main.qwe")).unwrap_or_else(|e| panic!("{}", e));
+        it
+    }
+
+    /// An answer's `cache-control` and its body.
+    fn get(it: &mut Interp, url: &str) -> (String, String) {
+        let r = it.handle(&HttpRequest { method: "GET".into(), url: url.into(), headers: vec![("Host".into(), "localhost".into())], body: Vec::new(), remote: "127.0.0.1".into() });
+        assert_eq!(r.status, 200, "{}", url);
+        (r.header("cache-control").unwrap_or("").to_string(), r.text())
+    }
+
+    /// The addresses under `/_quillo/<kind>/` that `text` names, each once.
+    fn named(text: &str, kind: &str) -> Vec<String> {
+        let mark = format!("/_quillo/{}/", kind);
+        let mut all: Vec<String> = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(&mark) {
+            // From the start of the address: a mounted program's begins with its path.
+            let start = rest[..at].rfind(['"', '\'', '(', ' ', '=']).map_or(0, |i| i + 1);
+            let end = at + rest[at..].find(['"', '\'', ')', ' ', '>']).expect("the address ends");
+            let name = rest[start..end].to_string();
+            if !all.contains(&name) {
+                all.push(name);
+            }
+            rest = &rest[end..];
+        }
+        all
+    }
+
+    const KEPT: &str = "public, max-age=31536000, immutable";
+
+    #[test]
+    fn the_instances_after_the_first_take_its_build() {
+        let dir = folder("one-build", &[("main.qwe", CLOCK)]);
+        let pool = Arc::new(Pool::default());
+        let (mut a, mut b, c) = (instance(&dir, Some(&pool)), instance(&dir, Some(&pool)), instance(&dir, Some(&pool)));
+        // The same text, held once: nothing was compiled for the second and the third.
+        assert!(Arc::ptr_eq(&a.client_js(), &b.client_js()) && Arc::ptr_eq(&a.client_js(), &c.client_js()));
+        assert!(a.client_js().contains("Clock"), "{}", a.client_js());
+        // The whole bundle, as each answers it: one text, with the first one's values.
+        let whole = get(&mut a, "/_quillo/quillo.js");
+        assert_eq!(get(&mut b, "/_quillo/quillo.js"), whole);
+        // Alone, each compiles its own, as before: one instance's start is what it was.
+        let (d, e) = (instance(&dir, None), instance(&dir, None));
+        assert!(!Arc::ptr_eq(&d.client_js(), &e.client_js()));
+        assert!(d.client_js().contains("Clock") && e.client_js().contains("Clock"));
+    }
+
+    #[test]
+    fn a_page_s_bundle_is_each_instance_s_own_with_its_values() {
+        let dir = folder("own-values", &[("main.qwe", CLOCK)]);
+        let pool = Arc::new(Pool::default());
+        let (mut a, mut b) = (instance(&dir, Some(&pool)), instance(&dir, Some(&pool)));
+        let (page_a, page_b) = (get(&mut a, "/").1, get(&mut b, "/").1);
+        let (of_a, of_b) = (named(&page_a, "b"), named(&page_b, "b"));
+        assert_eq!((of_a.len(), of_b.len()), (1, 1), "{}\n{}", page_a, page_b);
+        // Each one's `pick` is in its page's bundle: two bundles, two names.
+        assert_ne!(of_a, of_b);
+        let baked = |js: &str| js[js.find("G[\"pick\"]=").expect("the value")..].split(';').next().unwrap().to_string();
+        let (js_a, js_b) = (get(&mut a, &of_a[0]), get(&mut b, &of_b[0]));
+        assert_eq!((js_a.0.as_str(), js_b.0.as_str()), (KEPT, KEPT));
+        assert_ne!(baked(&js_a.1), baked(&js_b.1));
+        // And whichever instance is asked for a name gives that page's bundle, values and all.
+        assert_eq!(get(&mut b, &of_a[0]), js_a);
+        assert_eq!(get(&mut a, &of_b[0]), js_b);
+    }
+
+    #[test]
+    fn a_bundle_a_chunk_and_a_sheet_one_instance_made_are_answered_by_the_others() {
+        for (name, src) in [("names-clock", CLOCK.to_string()), ("names-heavy", heavy())] {
+            let dir = folder(name, &[("main.qwe", &src)]);
+            let pool = Arc::new(Pool::default());
+            let (mut a, mut b, mut c) = (instance(&dir, Some(&pool)), instance(&dir, Some(&pool)), instance(&dir, Some(&pool)));
+            // Only the first renders the page; the others have made nothing.
+            let page = get(&mut a, "/").1;
+            let bundles = named(&page, "b");
+            assert_eq!(bundles.len(), 1, "{}", page);
+            let mut names = bundles.clone();
+            names.extend(named(&page, "s"));
+            names.extend(named(&get(&mut a, &bundles[0]).1, "c"));
+            let kinds = |k: &str| names.iter().filter(|n| n.contains(&format!("/_quillo/{}/", k))).count();
+            if name == "names-clock" {
+                assert_eq!((kinds("b"), kinds("s"), kinds("c")), (1, 1, 0), "{:?}", names);
+            } else {
+                assert_eq!((kinds("b"), kinds("c")), (1, 1), "{:?}", names);
+            }
+            for n in &names {
+                let made = get(&mut a, n);
+                assert_eq!(made.0, KEPT, "{}", n);
+                assert_eq!(get(&mut b, n), made, "{}", n);
+                assert_eq!(get(&mut c, n), made, "{}", n);
+            }
+            // An instance of no pool knows only its own, as one instance always did: the whole
+            // program's code for a bundle, every style for a sheet, kept by no cache.
+            let mut alone = instance(&dir, None);
+            for n in names.iter().filter(|n| !n.contains("/_quillo/c/")) {
+                let (cache, body) = get(&mut alone, n);
+                assert_eq!(cache, "no-cache", "{}", n);
+                // (A program of one style: every style is that sheet's text.)
+                assert!(n.contains("/_quillo/s/") || body != get(&mut a, n).1, "{}", n);
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_no_instance_made_is_answered_as_it_was() {
+        let dir = folder("unknown", &[("main.qwe", CLOCK)]);
+        let pool = Arc::new(Pool::default());
+        let (mut a, mut b) = (instance(&dir, Some(&pool)), instance(&dir, Some(&pool)));
+        let mut alone = instance(&dir, None);
+        get(&mut a, "/");
+        // No bundle or sheet has these names: the whole bundle and every style, uncached, from
+        // an instance of a pool as from one alone; and no chunk at all.
+        for n in ["/_quillo/b/0000000000000000.js", "/_quillo/b/.js", "/_quillo/b/%2e%2e.js", "/_quillo/s/0000000000000000.css", "/_quillo/b/\u{e9}\u{4e16}.js"] {
+            let (cache, body) = get(&mut b, n);
+            assert_eq!(cache, "no-cache", "{}", n);
+            if n.ends_with(".js") {
+                assert_eq!(body, *b.client_js(), "{}", n);
+            } else {
+                assert_eq!(body, get(&mut alone, n).1, "{}", n);
+            }
+        }
+        let gone = |it: &mut Interp| it.handle(&HttpRequest { method: "GET".into(), url: "/_quillo/c/0000000000000000.js".into(), headers: vec![("Host".into(), "localhost".into())], body: Vec::new(), remote: "127.0.0.1".into() }).status;
+        assert_eq!(gone(&mut b), gone(&mut alone));
+        assert_ne!(gone(&mut b), 200);
+    }
+
+    #[test]
+    fn a_program_whose_files_differ_builds_its_own() {
+        let pool = Arc::new(Pool::default());
+        let dir = folder("differs", &[("main.qwe", CLOCK)]);
+        let a = instance(&dir, Some(&pool));
+        // The file changed between two instances' loads: the second's code is its own files'.
+        std::fs::write(dir.join("main.qwe"), CLOCK.replace("Clock", "Watch")).unwrap();
+        let mut b = instance(&dir, Some(&pool));
+        assert!(!Arc::ptr_eq(&a.client_js(), &b.client_js()));
+        assert!(b.client_js().contains("Watch") && !b.client_js().contains("Clock"), "{}", b.client_js());
+        assert!(a.client_js().contains("Clock") && !a.client_js().contains("Watch"));
+        assert!(get(&mut b, "/").1.contains("hidden"));
+        // The one kept is now the changed files' (after a reload they are the ones to come):
+        // the next instance of them takes it.
+        assert!(Arc::ptr_eq(&b.client_js(), &instance(&dir, Some(&pool)).client_js()));
+        // The first files again: compiled once more, then taken.
+        std::fs::write(dir.join("main.qwe"), CLOCK).unwrap();
+        let c = instance(&dir, Some(&pool));
+        assert!(!Arc::ptr_eq(&a.client_js(), &c.client_js()) && c.client_js().contains("Clock"));
+        assert!(Arc::ptr_eq(&c.client_js(), &instance(&dir, Some(&pool)).client_js()));
+        // The same text served under another path is another program's code (`--base`).
+        let mut based = Interp::new(&dir);
+        based.client_pool = Some(pool.clone());
+        based.base = "/shop".into();
+        based.load_file(&dir.join("main.qwe")).unwrap();
+        assert!(!Arc::ptr_eq(&a.client_js(), &based.client_js()));
+    }
+
+    #[test]
+    fn a_mounted_program_s_instances_share_theirs() {
+        let main = "mount /clock = \"clock/main.qwe\"\nmount /other = \"other/main.qwe\"\ncomponent Home() {\n    state n = 0\n    <button onclick={() => { n += 1 }}>{n}</button>\n}\nroute GET / = <html><body><Home/></body></html>\n";
+        let dir = folder("mounted", &[("main.qwe", main), ("clock/main.qwe", CLOCK), ("other/main.qwe", &CLOCK.replace("Clock", "Watch"))]);
+        let pool = Arc::new(Pool::default());
+        let (mut a, mut b) = (instance(&dir, Some(&pool)), instance(&dir, Some(&pool)));
+        let js = |it: &Interp, i: usize| it.mounts[i].1.client_js();
+        assert_eq!((a.mounts[0].0.as_str(), a.mounts[1].0.as_str()), ("/clock", "/other"));
+        // Each mounted program once for the two instances, and none of them another's.
+        assert!(Arc::ptr_eq(&js(&a, 0), &js(&b, 0)) && Arc::ptr_eq(&js(&a, 1), &js(&b, 1)));
+        assert!(js(&a, 0).contains("Clock") && js(&a, 1).contains("Watch") && a.client_js().contains("Home"));
+        assert!(!js(&a, 0).contains("Watch") && !js(&a, 0).contains("Home") && !a.client_js().contains("Clock"));
+        // Its page's bundle and sheet, made by one instance, from the other.
+        let page = get(&mut a, "/clock/").1;
+        let mut names = named(&page, "b");
+        names.extend(named(&page, "s"));
+        assert_eq!(names.len(), 2, "{}", page);
+        for n in &names {
+            assert!(n.starts_with("/clock/_quillo/"), "{}", n);
+            let made = get(&mut a, n);
+            assert_eq!(made.0, KEPT, "{}", n);
+            assert_eq!(get(&mut b, n), made, "{}", n);
+            // Under the other program's path the name is no bundle of that program's.
+            assert_eq!(get(&mut b, &n.replace("/clock/", "/other/")).0, "no-cache", "{}", n);
+        }
+    }
+
+    /// `quillo run main.qwe --instances n` in `dir`, on a port the system picks.
+    fn served(dir: &Path, n: &str, more: &[&str], keys: &Path) -> (support::Guard, u16) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_quillo"))
+            .args(["run", "main.qwe", "--port", "0", "--instances", n])
+            .args(more)
+            .current_dir(dir)
+            .env("QUILLO_SECRET", "test secret for the tests")
+            .env("XDG_CACHE_HOME", keys)
+            .env_remove("QUILLO_RUNTIME_COVERAGE")
+            .env_remove("QUILLO_POLICY")
+            .env_remove("QUILLO_POLICY_PATH")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("cannot start quillo");
+        support::stop_with_tests(&child);
+        let port = support::port_in_stderr(&mut child, "main.qwe", Instant::now() + Duration::from_secs(60));
+        (support::Guard::new(child), port)
+    }
+
+    /// Every bundle and sheet the pages of a server of several instances name is answered as
+    /// that page's, kept, the same text whichever instance a request reaches: asked from
+    /// several connections at once.
+    fn every_name_is_answered(port: u16, pages: usize) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for _ in 0..pages {
+            let page = support::send(port, "GET", "/", &[], "").body;
+            for n in named(&page, "b").into_iter().chain(named(&page, "s")) {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        assert!(!names.is_empty());
+        let asked: Vec<_> = (0..4)
+            .map(|_| {
+                let names = names.clone();
+                std::thread::spawn(move || {
+                    let mut got = Vec::new();
+                    for _ in 0..12 {
+                        for n in &names {
+                            let r = support::send(port, "GET", n, &[], "");
+                            got.push((n.clone(), r.status, r.header("cache-control").unwrap_or("").to_string(), r.body));
+                        }
+                    }
+                    got
+                })
+            })
+            .collect();
+        let mut first: std::collections::HashMap<String, String> = Default::default();
+        for t in asked {
+            for (n, status, cache, body) in t.join().unwrap() {
+                assert_eq!((status, cache.as_str()), (200, KEPT), "{}", n);
+                assert_eq!(first.entry(n.clone()).or_insert_with(|| body.clone()), &body, "{}", n);
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn a_server_of_three_instances_answers_each_name_from_every_one() {
+        let dir = folder("served", &[("main.qwe", CLOCK)]);
+        let (_run, port) = served(&dir, "3", &[], &support::temp_dir("f123-130-q2131-served-keys"));
+        let names = every_name_is_answered(port, 60);
+        // One sheet, the same for each; a bundle for each instance that answered a page.
+        assert_eq!(names.iter().filter(|n| n.contains("/_quillo/s/")).count(), 1, "{:?}", names);
+        let whole = support::send(port, "GET", "/_quillo/quillo.js", &[], "").body;
+        for _ in 0..12 {
+            assert_eq!(support::send(port, "GET", "/_quillo/quillo.js", &[], "").body, whole);
+        }
+    }
+
+    #[test]
+    fn a_reload_keeps_the_sharing_and_lets_go_of_what_the_program_was() {
+        let dir = folder("reload", &[("main.qwe", CLOCK)]);
+        let pool = Arc::new(Pool::default());
+        let (mut a, mut b) = (instance(&dir, Some(&pool)), instance(&dir, Some(&pool)));
+        let old = named(&get(&mut a, "/").1, "b");
+        assert_eq!(get(&mut b, &old[0]).0, KEPT);
+        // The program changes and each instance loads it again as `--reload` does: a new
+        // interpreter on the instance's lock, one of the same several.
+        std::fs::write(dir.join("main.qwe"), CLOCK.replace("hidden", "unseen")).unwrap();
+        let again = |it: &Interp| {
+            let mut new = Interp::with_shared(&dir, it.shared.clone());
+            new.client_pool = it.client_pool.clone();
+            new.load_file(&dir.join("main.qwe")).unwrap_or_else(|e| panic!("{}", e));
+            new
+        };
+        let (mut a2, mut b2) = (again(&a), again(&b));
+        drop((a, b));
+        // One build of the files as they are now, for the two.
+        assert!(Arc::ptr_eq(&a2.client_js(), &b2.client_js()));
+        assert!(a2.client_js().contains("unseen") && !a2.client_js().contains("hidden"), "{}", a2.client_js());
+        // The new page's bundle from either instance; the bundle of the program as it was is
+        // no instance's any more, and is answered as a name nobody has.
+        let new = named(&get(&mut a2, "/").1, "b");
+        assert_ne!(new, old);
+        assert_eq!(get(&mut b2, &new[0]), get(&mut a2, &new[0]));
+        assert_eq!(get(&mut b2, &new[0]).0, KEPT);
+        assert_eq!((get(&mut a2, &old[0]).0.as_str(), get(&mut b2, &old[0]).0.as_str()), ("no-cache", "no-cache"));
+        // An instance that has not loaded the change yet keeps its own build of the old files.
+        std::fs::write(dir.join("main.qwe"), CLOCK.replace("hidden", "veiled")).unwrap();
+        let a3 = again(&a2);
+        assert!(a3.client_js().contains("veiled") && b2.client_js().contains("unseen"));
+    }
+
+    #[test]
+    fn a_server_of_instances_that_reloads_answers_each_name_from_every_one_after_it() {
+        let dir = folder("served-reload", &[("main.qwe", CLOCK)]);
+        let (_run, port) = served(&dir, "2", &["--reload"], &support::temp_dir("f123-130-q2131-reload-keys"));
+        let before = every_name_is_answered(port, 12);
+        std::fs::write(dir.join("main.qwe"), CLOCK.replace("hidden", "unseen")).unwrap();
+        // Until both instances answer with the program as it is now: twelve pages in a row.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut new = 0;
+        while new < 12 {
+            assert!(Instant::now() < deadline, "the change was not loaded by both instances");
+            if support::send(port, "GET", "/", &[], "").body.contains("unseen") {
+                new += 1;
+            } else {
+                new = 0;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let after = every_name_is_answered(port, 12);
+        assert!(after.iter().filter(|n| n.contains("/_quillo/b/")).all(|n| !before.contains(n)), "{:?} {:?}", before, after);
+    }
+
+    /// A top level that does something once (rows written where there are none), and whose
+    /// later loads each wait for the others to arrive: they do only where they load side by
+    /// side. One that waited out its 20 s alone says so in its row.
+    const BESIDE: &str = r#"db.open("loads.db")
+db.exec("create table if not exists loads (id integer primary key, alone int not null)")
+db.exec("create table if not exists seeds (id integer primary key, name text not null)")
+if db.one("select count(*) as n from seeds").n == 0 {
+    db.exec("insert into seeds (name) values ('first')")
+}
+let before = db.one("select count(*) as n from loads").n
+let me = db.one("insert into loads (alone) values (0) returning id").id
+let waited = 0
+if before > 0 {
+    while db.one("select count(*) as n from loads").n < 4 && waited < 2000 {
+        sleep(10)
+        waited += 1
+    }
+    if waited >= 2000 {
+        db.exec("update loads set alone = 1 where id = ?", me)
+    }
+}
+route GET / = db.query("select id, alone from loads order by id")
+route GET /seeds = db.query("select name from seeds")
+"#;
+
+    #[test]
+    fn the_first_instance_loads_alone_and_the_others_side_by_side() {
+        for n in [4, 2, 3] {
+            let dir = folder(&format!("beside-{}", n), &[("main.qwe", &BESIDE.replace("< 4", &format!("< {}", n)))]);
+            let (_run, port) = served(&dir, &n.to_string(), &[], &support::temp_dir("f123-130-q2131-beside-keys"));
+            // Each load after the first saw the others arrive: none waited alone.
+            let rows: Vec<String> = (1..=n).map(|i| format!("{{\"id\":{},\"alone\":0}}", i)).collect();
+            assert_eq!(support::send(port, "GET", "/", &[], "").body, format!("[{}]", rows.join(",")), "{} instances", n);
+            // And the first had loaded before any of them began: what it wrote where there was
+            // nothing is written once.
+            assert_eq!(support::send(port, "GET", "/seeds", &[], "").body, "[{\"name\":\"first\"}]", "{} instances", n);
+        }
+    }
+
+    #[test]
+    fn a_later_instance_that_fails_to_load_ends_the_start() {
+        // Loads once; the loads after it divide by zero.
+        let src = "db.open(\"loads.db\")\ndb.exec(\"create table if not exists loads (id integer primary key)\")\nlet before = db.one(\"select count(*) as n from loads\").n\ndb.exec(\"insert into loads default values\")\nfn zero() = 0\nif before > 0 {\n    print(1 / zero())\n}\nroute GET / = \"hi\"\n";
+        let dir = folder("later-fails", &[("main.qwe", src)]);
+        let out = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "main.qwe", "--port", "0", "--instances", "3"]).current_dir(&dir).env("QUILLO_SECRET", "test secret for the tests").env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{}", said);
+        assert!(said.contains("main.qwe:7") && said.contains("division by zero"), "{}", said);
+        assert!(!said.contains("listening"), "{}", said);
+    }
+
+    #[test]
+    fn instances_started_on_what_quillo_build_kept_answer_the_same() {
+        let dir = folder("built", &[("main.qwe", CLOCK)]);
+        // The key a build signs with, in a folder the program does not reach.
+        let keys = support::temp_dir("f123-130-q2131-built-keys");
+        let built = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["build", "main.qwe"]).current_dir(&dir).env("XDG_CACHE_HOME", &keys).env_remove("QUILLO_RUNTIME_COVERAGE").env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(Stdio::null()).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        assert!(dir.join(".quillo/client/manifest.json").is_file());
+        // `--no-build`: a start that compiles nothing, so each instance's code is the kept one.
+        let (_run, port) = served(&dir, "2", &["--no-build"], &keys);
+        let names = every_name_is_answered(port, 24);
+        // The page's bundle is the one the build kept, for both: one name, the file's.
+        let kept: Vec<String> = std::fs::read_dir(dir.join(".quillo/client/b")).unwrap().map(|f| format!("/_quillo/b/{}", f.unwrap().file_name().to_string_lossy())).collect();
+        assert_eq!(names.iter().filter(|n| n.contains("/_quillo/b/")).collect::<Vec<_>>(), kept.iter().collect::<Vec<_>>(), "{:?}", names);
+    }
+}

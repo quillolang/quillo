@@ -19,6 +19,17 @@ the database is shared, and changes to it (and `publish`) reach live pages on ev
 instance. SQLite in memory (`:memory:`) is one database per instance, so use a file or
 PostgreSQL to share data between them.
 
+A start loads the first instance alone and then the others at once *(since 0.9.4; before,
+one after another)*. Each runs the program's top level for itself, so what the top level
+does once (a table made, rows written where there are none) the first has done before the
+others begin, and what it does at every load runs in the others at the same moment, as
+their handlers run afterwards. The program's browser code is compiled once for them all
+(the site's own program with four instances starts in 3.6 s where it took 8.6 s). A page's
+own bundle is still made by the instance that rendered the page, with that instance's
+values of the program's variables, and whichever instance the browser's request for it or
+its style sheet reaches answers with it *(since 0.9.4; before, an instance that had not
+made it sent the whole program's code, uncached)*.
+
 What holds up the loop is code that computes for long without waiting: a loop over a
 million rows keeps every other request on its instance waiting until it ends. Quillo does
 not break into it, since that would end the promise above (a handler runs on its own

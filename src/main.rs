@@ -1541,6 +1541,10 @@ struct RunOptions {
     service: Option<String>,
     max_body: usize,
     instances: usize,
+    /// What the instances of this start share of the program's browser code: one build, and each
+    /// page's bundle and sheet by its name (FEEDBACK130.md, Q-2131 and Q-2135; branch
+    /// feedback123-130). None for one instance.
+    client_pool: Option<std::sync::Arc<quillo::client::Pool>>,
     /// Where services run that do not run here (`--service-url name=url`).
     service_urls: Vec<(String, String)>,
     /// The path the program is served under (`--base /shop`), as a mounted one is.
@@ -1599,6 +1603,7 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
         service: None,
         max_body: quillo::server::MAX_BODY,
         instances: 1,
+        client_pool: None,
         service_urls: Vec::new(),
         base: None,
         program_root: None,
@@ -2220,6 +2225,7 @@ fn load(path: &Path, o: &RunOptions) -> Result<Option<App>, i32> {
     shared.service_urls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(o.service_urls.iter().cloned());
     interp.base = o.base.clone().unwrap_or_default();
     interp.is_service = o.as_service;
+    interp.client_pool = o.client_pool.clone();
     // Judged by `before_the_program` a moment ago, for this start, and taken whether this load
     // gets that far or not: one that failed its check under --watch left it, and the load after
     // the fix ran unjudged (found by the verdict review of 0cc8547; FEEDBACK85.md, Q-1340; branch
@@ -2280,6 +2286,18 @@ fn load(path: &Path, o: &RunOptions) -> Result<Option<App>, i32> {
     app.base = o.base.clone().unwrap_or_default();
     app.is_service = o.as_service;
     Ok(Some(app))
+}
+
+/// `n` more instances of the program, loaded at once on threads with a handler's stack, in
+/// their order. What a load says of its own failure it says itself; a load that panics ends the
+/// start as it did on this thread.
+fn load_beside(path: &Path, o: &RunOptions, n: usize) -> Vec<Result<Option<App>, i32>> {
+    std::thread::scope(|s| {
+        let loads: Vec<_> = (0..n)
+            .map(|i| std::thread::Builder::new().name(format!("quillo-load-{}", i + 1)).stack_size(quillo::server::WORKER_STACK).spawn_scoped(s, || load(path, o)).expect("a thread to load an instance on"))
+            .collect();
+        loads.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    })
 }
 
 /// `--instances N`: the program N times over, one event loop each, so a
@@ -2593,17 +2611,24 @@ fn run_instances(path: &Path, mut o: RunOptions, addr: &str) -> i32 {
         Err(code) => return code,
     };
     let n = o.instances;
+    o.client_pool = Some(Default::default());
     quillo::pg::RUNTIME_THREADS.store(n.max(2), std::sync::atomic::Ordering::Relaxed);
+    // The first alone: what a start does once is done before the others begin (the program
+    // checked, a database made and brought up to date by its top level, the browser code they
+    // all take). Then the others side by side, a thread each, where they loaded one after
+    // another: each runs the program's top level for itself, and four instances of a program
+    // whose top level takes a while started four times as slowly as one (FEEDBACK130.md, Q-2131;
+    // branch feedback123-130).
+    let first = load(path, &o);
+    // Checked once is enough.
+    o.static_check = false;
+    let rest = if matches!(first, Ok(Some(_))) { load_beside(path, &o, n - 1) } else { Vec::new() };
     let mut apps = Vec::with_capacity(n);
-    for i in 0..n {
-        match load(path, &o) {
+    for loaded in std::iter::once(first).chain(rest) {
+        match loaded {
             Ok(Some(app)) => apps.push(app),
             Ok(None) => return 0,
             Err(code) => return code,
-        }
-        // Checked once is enough.
-        if i == 0 {
-            o.static_check = false;
         }
     }
     warn_tls_alone(&o);

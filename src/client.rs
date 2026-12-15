@@ -1215,6 +1215,117 @@ pub fn hash_text(js: &str) -> String {
     format!("{:016x}", h.finish())
 }
 
+/// What the instances of one program (`--instances N`) share of its browser code
+/// (FEEDBACK130.md, Q-2131 and Q-2135; branch feedback123-130).
+///
+/// Each instance loaded the program alone and compiled the whole of its browser code again,
+/// the same code from the same files (1.5 s of the site's 2.4 s load, four times over), and
+/// each knew only the page bundles and sheets it had made itself: a page's
+/// `/_quillo/b/HASH.js` that reached another instance was answered with the whole program's
+/// bundle, uncached (measured with four instances: 9 answers of 12 were 15.7 MB in place of
+/// 46.8 KB).
+///
+/// `built` is the first instance's whole bundle, runtime file and the bundles a build kept
+/// (`.quillo/client`), for the instances after it whose files are the same. What is baked into
+/// the whole bundle of a program's top-level values is then the first instance's; a page's own
+/// bundle is still made by the instance that rendered it, with its values. `instances` is each
+/// instance's bundles and sheets, asked for a name the instance a request reached has none by:
+/// only then, so a request that was answered before is answered as before, at the cost it had.
+/// A program it mounts has a pool of its own (`mounted`), by the path it is served under.
+#[derive(Default)]
+pub struct Pool {
+    built: std::sync::Mutex<Option<Built>>,
+    instances: std::sync::Mutex<Vec<Instance>>,
+    mounted: std::sync::Mutex<HashMap<String, Arc<Pool>>>,
+}
+
+/// An instance (by its lock, which a reload keeps), and the bundles and sheets of the program
+/// as it last loaded it.
+type Instance = (usize, Arc<std::sync::Mutex<Bundles>>, Arc<std::sync::Mutex<crate::styles::Styles>>);
+
+/// One instance's build: the hash of the files it is of, the whole bundle, and what its
+/// `Bundles` held when it was made.
+struct Built {
+    source: String,
+    js: Arc<String>,
+    runtime: Option<Arc<RuntimeFile>>,
+    all_states: Option<Arc<Vec<String>>>,
+    by_roots: HashMap<String, String>,
+    by_set: HashMap<String, Made>,
+    chunks: HashMap<String, Arc<String>>,
+    tick: u64,
+}
+
+impl Pool {
+    /// The first instance's build, for a program whose files hash to `source` as its did.
+    pub(crate) fn built(&self, source: &str) -> Option<(Arc<String>, Bundles)> {
+        let built = self.built.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let b = built.as_ref().filter(|b| b.source == source)?;
+        // Counted as the instance's own, as the ones it makes are (`Drop for Bundles`).
+        crate::metrics::BUNDLES.fetch_add(b.by_set.len() as i64, std::sync::atomic::Ordering::Relaxed);
+        let bundles = Bundles {
+            runtime: b.runtime.clone(),
+            all_states: b.all_states.clone(),
+            by_roots: b.by_roots.clone(),
+            by_set: b.by_set.clone(),
+            chunks: b.chunks.clone(),
+            tick: b.tick,
+        };
+        Some((b.js.clone(), bundles))
+    }
+
+    /// Keeps a build for the instances to come: the first one's, and after a reload
+    /// (`--reload`) the first one's of the files as they are now.
+    pub(crate) fn keep_built(&self, source: String, js: Arc<String>, bundles: &Bundles) {
+        let mut built = self.built.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if built.as_ref().is_none_or(|b| b.source != source) {
+            *built = Some(Built {
+                source,
+                js,
+                runtime: bundles.runtime.clone(),
+                all_states: bundles.all_states.clone(),
+                by_roots: bundles.by_roots.clone(),
+                by_set: bundles.by_set.clone(),
+                chunks: bundles.chunks.clone(),
+                tick: bundles.tick,
+            });
+        }
+    }
+
+    /// An instance's bundles and sheets, once it has them, for the others to ask: in place of
+    /// the ones it had before a reload, which go with the program they were of.
+    pub(crate) fn join(&self, instance: usize, bundles: &Arc<std::sync::Mutex<Bundles>>, styles: &Arc<std::sync::Mutex<crate::styles::Styles>>) {
+        let mut all = self.instances.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.retain(|(of, ..)| *of != instance);
+        all.push((instance, bundles.clone(), styles.clone()));
+    }
+
+    /// The pool of the program mounted under `base`, the same one for each instance.
+    pub(crate) fn mounted(&self, base: &str) -> Arc<Pool> {
+        self.mounted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(base.to_string()).or_default().clone()
+    }
+
+    /// What the first instance that has it gives. One instance's lock at a time, and none of the
+    /// caller's held: two instances asking each other never wait on each other.
+    fn first<T>(&self, of: impl Fn(&Instance) -> Option<T>) -> Option<T> {
+        let all = self.instances.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        all.iter().find_map(of)
+    }
+
+    /// A page's bundle by its hash, from whichever instance made it.
+    pub(crate) fn bundle(&self, hash: &str) -> Option<Arc<String>> {
+        self.first(|(_, b, _)| b.lock().unwrap_or_else(std::sync::PoisonError::into_inner).by_hash(hash))
+    }
+
+    pub(crate) fn chunk(&self, hash: &str) -> Option<Arc<String>> {
+        self.first(|(_, b, _)| b.lock().unwrap_or_else(std::sync::PoisonError::into_inner).chunk_by_hash(hash))
+    }
+
+    pub(crate) fn sheet(&self, hash: &str) -> Option<Arc<String>> {
+        self.first(|(_, _, s)| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).by_hash(hash))
+    }
+}
+
 /// The bundles made for pages, by the set of components they hold, and the
 /// runtime file they share. At most `KEPT` sets are kept, the one used
 /// longest ago going first: a page that names a bundle no longer kept is
@@ -1232,6 +1343,7 @@ pub struct Bundles {
     tick: u64,
 }
 
+#[derive(Clone)]
 struct Made {
     page: PageRef,
     js: Arc<String>,

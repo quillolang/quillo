@@ -1,0 +1,19 @@
+// Q-2136 The instances of `--instances N` share one parse of the program, so every function call in every instance writes the same counts of references, from N cores: requests that compute in two instances at once each take about twice as long as one alone (27 ms alone, 54 ms each with two at once, 77 ms with four, on 0.9.3), so for such work N instances serve little more than one. Expected: a request in one instance costs the same whatever the other instances are doing
+// mode: script
+// script: steps.sh
+// open-when: two instances busy at once: each request takes much longer than alone
+// fixed-when: two instances busy at once: each request takes about as long as alone
+// From FEEDBACK130.md §Q-2136 (found on 0.9.3, 6bf0e95, profiling Q-2131's side-by-side loads). A ratio on one machine; it needs two free cores.
+
+let words = map(range(200000), i => `w${i}`)
+
+fn long(w) {
+    return len(w) > 3
+}
+
+// 200,000 calls of a function on text: interpreted, not machine code.
+fn work() {
+    return len(filter(words, w => long(w)))
+}
+
+route GET /work = { n: work() }
