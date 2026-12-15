@@ -572,6 +572,29 @@ fn has_float(types: &Types, ty: &Ty, depth: usize) -> bool {
             || ty.elem.as_deref().map_or(false, |e| has_float(types, e, depth + 1)))
 }
 
+/// A whole number given where `ty` asks for a `float` and takes no int: the float it is, as
+/// the program wrote `float(n)` (FEEDBACK128.md, Q-2091; branch feedback123-130; the user's
+/// decision of 2026-12-15: an int is widened where a float is asked for, on both sides). An
+/// argument, a prop, a parameter's default and a function's result are read by this once
+/// `fits` has refused them, so a value that fits costs nothing more. `float?`, `float | str`
+/// and a name for one (`type Ratio = float`) ask for a float; a list's or a map's own values
+/// are not gone through, as `fits` does not go through them at a call. Before, only data made
+/// into a type was widened (`make_name`; FEEDBACK18.md, Q-103), and a call within the program
+/// refused the int: `fn half(x: float)` took `js("devicePixelRatio")` on a phone that says
+/// 2.625 and stopped on one that says 3. A number past 2^53 is rounded to the nearest float,
+/// as `float(n)` rounds it.
+#[cold]
+#[inline(never)]
+pub fn widened(types: &Types, ty: &Ty, v: &Value) -> Option<Value> {
+    let Value::Int(i) = v else { return None };
+    asks_float(types, ty, 0).then(|| Value::Float(*i as f64))
+}
+
+/// Whether one of a type's names is `float`, itself or by a name of the program's for it.
+fn asks_float(types: &Types, ty: &Ty, depth: usize) -> bool {
+    depth < 8 && ty.names.iter().any(|n| n == "float" || types.get(n).is_some_and(|td| !td.is_record() && asks_float(types, &td.ty, depth + 1)))
+}
+
 /// `v` made into a value of type `ty`: records made from maps (defaults
 /// put in, other fields left out), lists of them item by item, the rest
 /// checked as it is. `lenient`: text converts to the scalar asked for, as

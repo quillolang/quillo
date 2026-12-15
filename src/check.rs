@@ -9846,7 +9846,8 @@ impl Checker {
                 if p.ty.is_none() {
                     t = T::ANY;
                 } else if let Some(ty) = &p.ty {
-                    if dt.bits != 0 && dt.bits & ty_bits(ty) == 0 {
+                    // A whole number is a float parameter's default, made one (Q-2091).
+                    if dt.bits != 0 && given_as(dt.bits, ty_bits(ty)) & ty_bits(ty) == 0 {
                         self.error(format!("the default of `{}` is {}, but it must be {}", p.name, bits_text(dt.bits), ty.text()));
                     }
                 }
@@ -9934,7 +9935,8 @@ impl Checker {
         let def = self.fns.last().and_then(|f| f.def.clone());
         let ret_text = |r: T| def.as_ref().and_then(|d| d.ret.as_ref()).map_or_else(|| bits_text(r.bits), written_text);
         if let Some(r) = ret {
-            if vals != 0 && t.bits & ERR == 0 && vals & r.bits == 0 {
+            // A whole number returned where a float is declared is that float (Q-2091).
+            if vals != 0 && t.bits & ERR == 0 && given_as(vals, r.bits) & r.bits == 0 {
                 self.error(format!("`{}` must return {}, but this returns {}", name, ret_text(r), bits_text(vals)));
             } else if self.strict_null && !t.vague() && vals & NIL != 0 && vals != NIL && r.bits & NIL == 0 {
                 self.warn(format!("`{}` must return {}, but this may be null (it is {})", name, ret_text(r), t_text(t)));
@@ -10049,6 +10051,14 @@ impl Checker {
     /// (FEEDBACK108.md, Q-1601 to Q-1607; branch feedback107-109). An item that is not written
     /// out is typed again here, where it was written; a map's fields are read from its type.
     fn written_miss(&mut self, x: Option<&Expr>, a: T, want: &Ty, wt: T, path: &str, depth: u32) -> Option<Miss> {
+        self.written_miss_of(x, a, want, wt, path, depth, depth == 0)
+    }
+
+    /// `whole`: `x` is the value given itself, not an item or a field of it, also when the type
+    /// written is another name for one (`type Ratio = float`): a whole number is taken there for a
+    /// float, as the call makes it one (FEEDBACK128.md, Q-2091; branch feedback123-130).
+    #[allow(clippy::too_many_arguments)]
+    fn written_miss_of(&mut self, x: Option<&Expr>, a: T, want: &Ty, wt: T, path: &str, depth: u32, whole: bool) -> Option<Miss> {
         if depth > 16 {
             // Past its depth the walk gives up, and the call says what the kinds tell (the old
             // `mismatch`), not nothing (found in review; FEEDBACK108.md, Q-1606; branch
@@ -10072,14 +10082,16 @@ impl Checker {
                 return Some(Miss::Is { path: path.to_string(), found: lit_shown(&Lit::Str(s.clone())), want: written_text(want) });
             }
         }
-        if a.bits != 0 && a.bits & wt.bits == 0 {
+        // The value itself, a whole number where a float is written, is taken (Q-2091).
+        let got = if whole { given_as(a.bits, wt.bits) } else { a.bits };
+        if a.bits != 0 && got & wt.bits == 0 {
             // The value itself by its kind, as the checker always said it; a part of it with its
             // value when written out (`str "three"`), or its whole type.
             let found = if depth == 0 { bits_text(a.bits) } else { found_text(x, a) };
             return Some(Miss::Is { path: path.to_string(), found, want: written_text(want) });
         }
         match holds(want)? {
-            Holds::Alias(td) => self.written_miss(x, a, &td.ty, wt, path, depth + 1),
+            Holds::Alias(td) => self.written_miss_of(x, a, &td.ty, wt, path, depth + 1, whole),
             Holds::Items(e) => {
                 let we = wt.items().unwrap_or(T::ANY);
                 match x {
@@ -10875,7 +10887,9 @@ impl Checker {
                     self.line = td.line;
                     if let Some((_, fty)) = td.ty.fields.as_deref().unwrap_or_default().iter().find(|(f, _)| f == k) {
                         let want = ty_t(fty);
-                        if t.bits & !ERR != 0 && t.bits & want.bits & !ERR == 0 {
+                        // A whole number is a float field's default: it is made with the record,
+                        // a float (FEEDBACK128.md, Q-2091; branch feedback123-130).
+                        if t.bits & !ERR != 0 && given_as(t.bits, want.bits) & want.bits & !ERR == 0 {
                             self.error(format!("the default of `{}` in `{}` is {}, which is not {}", k, td.name, t_text(t), fty.text()));
                         }
                     }
@@ -17607,7 +17621,9 @@ impl Checker {
                 Some(a) if p.annotated && a.bits != 0 && a.bits & p.ty == 0 && sig.builtin && p.ty & !NIL == FN => {
                     self.error(format!("{} must be a function, got {}: `{}`", who(i), bits_text(a.bits), shape_with(true)));
                 }
-                Some(a) if p.annotated && a.bits != 0 && a.bits & p.ty == 0 => {
+                // The program's own function takes a whole number where it asks for a float
+                // (Q-2091); a builtin says what it takes itself.
+                Some(a) if p.annotated && a.bits != 0 && (if sig.builtin { a.bits } else { given_as(a.bits, p.ty) }) & p.ty == 0 => {
                     self.error(format!("{} must be {}, got {}{}", who(i), bits_text(p.ty), bits_text(a.bits), hides_as(&sig, name, said, said_at.as_deref())));
                 }
                 Some(a) if p.annotated => {
@@ -17621,6 +17637,9 @@ impl Checker {
                         }
                         _ => false,
                     };
+                    // One of the program's types, called to make a value of it: whole numbers
+                    // become floats all the way down (see `mismatch_as`; Q-2091).
+                    let made = record(name).filter(|_| !sig.builtin && sig.def.is_none()).map(|td| Ty { names: vec![td.name.clone()], optional: false, elem: None, fields: None });
                     // `list<int>` given `[1, "a"]`: each item written out is held to the item type,
                     // as a value given alone is (FEEDBACK45.md, Q-512; branch feedback40-43). Only
                     // an item that cannot be one: inferred unions (`x * 2` is `num | dec`) pass.
@@ -17631,7 +17650,8 @@ impl Checker {
                                 self.quiet += 1;
                                 let it = self.expr(item);
                                 self.quiet -= 1;
-                                if it.bits != 0 && it.bits & we.bits == 0 {
+                                let got = if made.is_some() { given_as(it.bits, we.bits) } else { it.bits };
+                                if it.bits != 0 && got & we.bits == 0 {
                                     found = Some((k + 1, it, we));
                                     break;
                                 }
@@ -17640,7 +17660,11 @@ impl Checker {
                         }
                         _ => None,
                     };
-                    if let Some(why) = mismatch(*a, p.full).filter(|_| written_ty.is_none()) {
+                    let why = match &made {
+                        Some(ty) => mismatch_made(*a, p.full, ty, 0),
+                        None => mismatch(*a, p.full),
+                    };
+                    if let Some(why) = why.filter(|_| written_ty.is_none()) {
                         self.error(format!("{} {}{}", who(i), why, hides_as(&sig, name, said, said_at.as_deref())));
                     } else if let Some((k, it, we)) = bad_item {
                         self.error(format!("{} must be {}, but its item {} is {}, not {}{}", who(i), t_text(p.full), k, t_text(it), t_text(we), hides_as(&sig, name, said, said_at.as_deref())));
@@ -18469,7 +18493,7 @@ impl Checker {
                     };
                     if let Some((m, top)) = miss {
                         self.error(m.given(&format!("prop `{}` of <{}>", n, el.tag), &top, n));
-                    } else if p.annotated && t.bits != 0 && t.bits & p.ty == 0 {
+                    } else if p.annotated && t.bits != 0 && given_as(t.bits, p.ty) & p.ty == 0 {
                         self.error(format!("`{}` of <{}> must be {}, got {}", n, el.tag, bits_text(p.ty), bits_text(t.bits)));
                     } else if p.annotated && !p.optional && p.ty & NIL == 0 && !self.loading_states.is_empty() {
                         self.loading_read(el, n, p.ty);
@@ -19736,6 +19760,19 @@ fn root_tag(body: &Expr) -> Option<&str> {
     }
 }
 
+/// The kinds a value of kinds `got` counts as where an annotation of the program's asks for
+/// `want`: a whole number is a float where a float is asked for, as the call makes it one
+/// (`record::widened`; FEEDBACK128.md, Q-2091; branch feedback123-130; the user's decision of
+/// 2026-12-15). The value itself, at an argument, a prop, a parameter's default and a result;
+/// not an item of a list or a field of a map, which a call takes as they are.
+fn given_as(got: u16, want: u16) -> u16 {
+    if want & FLOAT != 0 && got & INT != 0 {
+        got | FLOAT
+    } else {
+        got
+    }
+}
+
 /// Why a value can never be what an annotation says, past its kind: a
 /// list of something else, a map without a field it must have.
 fn mismatch(a: T, want: T) -> Option<String> {
@@ -19764,6 +19801,56 @@ fn mismatch(a: T, want: T) -> Option<String> {
         }
     }
     None
+}
+
+/// `mismatch` for a value made into the type written `ty` (`Reading({ at: 1 })`): making it
+/// makes a whole number a float where the type asks for one, in a record's fields and a list's
+/// items (`record::make_name`; FEEDBACK18.md, Q-103), so such a value can be one. The check said
+/// it could not, and the run made it (FEEDBACK128.md, Q-2091; branch feedback123-130). A map
+/// whose fields are written in the type itself (`{ deep: float }`) is not made but taken as it
+/// is, and a type that is one of several of the program's is not followed: both are read as
+/// `mismatch` reads them.
+fn mismatch_made(a: T, want: T, ty: &Ty, depth: u32) -> Option<String> {
+    // As deep as the run makes a value of the program's (`record::PROGRAM_DEPTH`): past it, and
+    // for a name that names itself, the kinds alone are read.
+    const MADE_DEPTH: u32 = 64;
+    let own: Vec<Arc<TypeDef>> = ty.names.iter().filter_map(|n| record(n)).collect();
+    let fields = match own.as_slice() {
+        [td] if !td.is_record() && ty.fields.is_none() && depth < MADE_DEPTH => return mismatch_made(a, want, &td.ty, depth + 1),
+        [td] if td.is_record() && ty.fields.is_none() && depth < MADE_DEPTH => td.ty.fields.clone(),
+        [] if depth < MADE_DEPTH => None,
+        _ => return mismatch(a, want),
+    };
+    if let (Some(ae), Some(we), Some(e)) = (a.items(), want.items(), ty.elem.as_deref()) {
+        if ae.bits != 0 && given_as(ae.bits, we.bits) & we.bits == 0 {
+            return Some(format!("must be {}, got {}", t_text(want), t_text(a)));
+        }
+        return mismatch_made(ae, we, e, depth + 1).map(|why| format!("holds an item that {}", why));
+    }
+    if let (Some(af), Some(wf), Some(fs)) = (a.fields(), want.fields(), fields) {
+        // Each field's type as written, found by name and not one by one (as FEEDBACK75.md,
+        // Q-1053).
+        let mut written: Vec<(&str, &Ty)> = fs.iter().map(|(n, t)| (n.as_str(), t)).collect();
+        written.sort_unstable_by(|x, y| x.0.cmp(y.0));
+        for (k, wt) in wf.iter() {
+            let Ok(i) = written.binary_search_by(|(n, _)| (*n).cmp(&**k)) else { return mismatch(a, want) };
+            let fty = written[i].1;
+            match af.binary_search_by(|(n, _)| n.cmp(k)).ok().map(|i| &af[i]) {
+                None if wt.bits & NIL == 0 => return Some(format!("has no field `{}`, which {} needs", k, t_text(want))),
+                Some((_, at)) if at.bits != 0 && given_as(at.bits, wt.bits) & wt.bits == 0 => {
+                    return Some(format!("has `{}` as {}, but it must be {}", k, t_text(*at), t_text(*wt)))
+                }
+                Some((_, at)) => {
+                    if let Some(why) = mismatch_made(*at, *wt, fty, depth + 1) {
+                        return Some(format!("has `{}` that {}", k, why));
+                    }
+                }
+                None => {}
+            }
+        }
+        return None;
+    }
+    mismatch(a, want)
 }
 
 // ---- types as written (FEEDBACK108.md, Q-1601 to Q-1607; branch feedback107-109) ----------

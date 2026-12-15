@@ -9104,7 +9104,7 @@ impl Interp {
         }
         let own_param = matches!(&def.body, Expr::Call(_, a, _) if matches!(a.first(), Some(Expr::Ident(n, _)) if def.params.iter().any(|p| p.name == *n)));
         let in_place = if own_param { self.in_place_call(None, &def.body, &scope)? } else { None };
-        let r = match in_place.map(Ok).unwrap_or_else(|| self.eval(&def.body, &scope)) {
+        let mut r = match in_place.map(Ok).unwrap_or_else(|| self.eval(&def.body, &scope)) {
             Ok(v) | Err(Ctrl::Return(v)) => v,
             Err(Ctrl::Error(e)) if crate::debug::on() => {
                 crate::debug::failed(self, &e, &scope);
@@ -9116,7 +9116,12 @@ impl Interp {
         if let Some(ty) = &def.ret {
             if !matches!(r, Value::Err(..)) {
                 if let Err(why) = crate::record::fits(&self.types, ty, &r, false) {
-                    return Err(self.wrong_return(def, ty, &r, &why));
+                    // A whole number where a float is declared is that float (FEEDBACK128.md,
+                    // Q-2091; branch feedback123-130).
+                    match crate::record::widened(&self.types, ty, &r) {
+                        Some(float) => r = float,
+                        None => return Err(self.wrong_return(def, ty, &r, &why)),
+                    }
                 }
                 if SHAPES.load(std::sync::atomic::Ordering::Relaxed) {
                     self.result_shape(c, &r)?;
@@ -9228,7 +9233,7 @@ impl Interp {
         }
         let mut it = args.into_iter();
         for p in &def.params {
-            let (v, given) = match it.next().flatten() {
+            let (mut v, given) = match it.next().flatten() {
                 Some(v) => (v, true),
                 None => match &p.default {
                     Some(d) => (self.eval(d, &scope)?, false),
@@ -9237,7 +9242,12 @@ impl Interp {
             };
             if let (Some(ty), false) = (&p.ty, made && given) {
                 if let Err(why) = crate::record::fits(&self.types, ty, &v, false) {
-                    return Err(self.wrong_arg(c, def, p, ty, &v, &why, line));
+                    // A whole number where a float is asked for is that float (FEEDBACK128.md,
+                    // Q-2091; branch feedback123-130): read only once the value did not fit.
+                    match crate::record::widened(&self.types, ty, &v) {
+                        Some(float) => v = float,
+                        None => return Err(self.wrong_arg(c, def, p, ty, &v, &why, line)),
+                    }
                 }
                 if SHAPES.load(std::sync::atomic::Ordering::Relaxed) {
                     self.arg_shape(c, p.name.as_str(), ty, &v, line)?;

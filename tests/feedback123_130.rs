@@ -4242,3 +4242,184 @@ fn none() -> int {
         assert_eq!(keys(&d).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["C"]);
     }
 }
+
+// ---- FEEDBACK128, Q-2091: a whole number where a float is asked for ---------------------------
+//
+// `fn half(x: float)` took `js("devicePixelRatio")` on a phone that says 2.625 and stopped on one
+// that says 3: "argument `x` of `half` must be float, got int 3". The user's decision of
+// 2026-12-15: an int is widened where a float is asked for, on both sides.
+
+mod q2091_a_whole_number_where_a_float_is_asked_for {
+    use super::*;
+
+    const DEFS: &str = r#"type Ratio = float
+type Share = Ratio
+fn v(x) { return x }
+fn tys(x) { return if type_of(x) == "list" { x | map((y) => tys(y)) } else { type_of(x) } }
+fn ff(x: float) -> float { return x }
+fn opt(x: float?) { return x }
+fn un(x: float | str) { return x }
+fn al(x: Ratio) { return x }
+fn al2(x: Share?) { return x }
+fn both(x: int | float) { return x }
+fn nm(x: num) { return x }
+fn fi(x: int) { return x }
+fn dflt(x: float = 4) { return x }
+fn fd(x: float | dec) { return x }
+fn dc(x: dec) { return x }
+fn ret() -> float { return v(1) }
+fn ret_al() -> Share { return v(2) }
+fn ret_opt() -> float? { return v(3) }
+fn ret_none() -> float? { return v(null) }
+fn ret_bad() -> float { return v("x") }
+fn lst(xs: list<float>) { return xs }
+fn lam() {
+    let f = (x: float) => x
+    return f(v(5))
+}
+fn half(x: float) -> float { return x / 2.0 }
+"#;
+
+    /// Each expression on the interpreter (its floats written as a page writes them) and, compiled
+    /// for the browser, in Node: `[the type of each value in it, it]`, or `ERROR: ...`, the same on
+    /// both sides and what the case wants.
+    fn same_on_both(cases: &[(&str, &str)]) {
+        let node = support::node_check();
+        if !node {
+            support::require("Node 22 or later");
+        }
+        for (expr, want) in cases {
+            let src = format!("{}fn __t() {{\n  let x = ({})\n  return [tys(x), x]\n}}\n", DEFS, expr);
+            clean(&src);
+            let mut it = quillo::Interp::new(".");
+            it.load_source(&src, "case.qwe").unwrap_or_else(|e| panic!("{}\n{}", e, src));
+            let server = quillo::value::js_numbers(true, || match it.call(&quillo::value::lookup(&it.globals, "__t").unwrap(), vec![], 0) {
+                Ok(v) | Err(quillo::interp::Ctrl::Return(v)) => v.repr(),
+                Err(quillo::interp::Ctrl::Error(e)) => format!("ERROR: {}", e.msg),
+                Err(_) => "left the function".into(),
+            });
+            assert_eq!(server, *want, "server: {}", expr);
+            if node {
+                let out = support::node(&quillo::client::test_script(&it, "__t").unwrap()).unwrap();
+                assert!(out.status.success(), "node failed: {}", String::from_utf8_lossy(&out.stderr));
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), *want, "browser: {}", expr);
+            }
+        }
+    }
+
+    #[test]
+    fn an_argument_a_default_and_a_result_are_made_floats_on_both_sides() {
+        same_on_both(&[
+            // The case of the report: 3 halved is 1.5, not an error.
+            (r#"[half(v(3)), half(3), half(v(2.625))]"#, r#"[["float", "float", "float"], [1.5, 1.5, 1.3125]]"#),
+            // Zero, a negative, a float as it is, one written out.
+            (r#"[ff(v(2)), ff(v(0)), ff(v(-7)), ff(v(2.5)), ff(2), ff(v(2.0))]"#, r#"[["float", "float", "float", "float", "float", "float"], [2, 0, -7, 2.5, 2, 2]]"#),
+            // `float?`, `float | str`, a name for a float, a name for that name.
+            (r#"[opt(v(3)), un(v(3)), al(v(3)), al2(v(3))]"#, r#"[["float", "float", "float", "float"], [3, 3, 3, 3]]"#),
+            (r#"[opt(null), un("a"), al2(null)]"#, r#"[["null", "str", "null"], [null, "a", null]]"#),
+            // A default, a result, a lambda's parameter.
+            (r#"[dflt(), dflt(v(1)), ret(), ret_al(), ret_opt(), lam()]"#, r#"[["float", "float", "float", "float", "float", "float"], [4, 1, 1, 2, 3, 5]]"#),
+            (r#"ret_none()"#, r#"["null", null]"#),
+            // Beside a decimal the int is the float; a decimal stays one.
+            (r#"[fd(v(3)), fd(v(1.5)), type_of(fd(dec("1.50")))]"#, r#"[["float", "float", "str"], [3, 1.5, "dec"]]"#),
+        ]);
+    }
+
+    #[test]
+    fn what_asks_for_an_int_or_any_number_keeps_the_int() {
+        same_on_both(&[
+            (r#"[both(v(3)), nm(v(3)), fi(v(3)), both(v(3.0)), nm(v(3.5))]"#, r#"[["int", "int", "int", "float", "float"], [3, 3, 3, 3, 3.5]]"#),
+            // A list's own values are not gone through at a call: they stay what they are.
+            (r#"lst(v([1, 2.5]))"#, r#"[["int", "float"], [1, 2.5]]"#),
+        ]);
+    }
+
+    #[test]
+    fn a_number_past_2_53_is_rounded_as_float_rounds_it() {
+        same_on_both(&[
+            (r#"[ff(v(9007199254740991)), ff(v(9007199254740992)), ff(v(9007199254740993)), ff(v(-9007199254740993))]"#, r#"[["float", "float", "float", "float"], [9007199254740991, 9007199254740992, 9007199254740992, -9007199254740992]]"#),
+            (r#"[ff(v(9007199254740993)) == float(v(9007199254740993)), ff(v(9223372036854775807)) == float(v(9223372036854775807)), type_of(ff(v(9223372036854775807)))]"#, r#"[["bool", "bool", "str"], [true, true, "float"]]"#),
+        ]);
+    }
+
+    #[test]
+    fn what_is_no_number_is_refused_as_before() {
+        same_on_both(&[
+            (r#"fi(v(2.0))"#, r#"ERROR: argument `x` of `fi` must be int, got float 2"#),
+            (r#"fi(v(2.5))"#, r#"ERROR: argument `x` of `fi` must be int, got float 2.5"#),
+            (r#"ff(v("3"))"#, r#"ERROR: argument `x` of `ff` must be float, got str "3""#),
+            (r#"ff(v(true))"#, r#"ERROR: argument `x` of `ff` must be float, got bool true"#),
+            (r#"ff(v(null))"#, r#"ERROR: argument `x` of `ff` must be float, got null null"#),
+            (r#"ff(v([1]))"#, r#"ERROR: argument `x` of `ff` must be float, got list [1]"#),
+            (r#"opt(v("x"))"#, r#"ERROR: argument `x` of `opt` must be float?, got str "x""#),
+            (r#"un(v(true))"#, r#"ERROR: argument `x` of `un` must be float | str, got bool true"#),
+            (r#"al(v("x"))"#, r#"ERROR: argument `x` of `al` must be Ratio, got str "x""#),
+            (r#"ret_bad()"#, r#"ERROR: `ret_bad` must return float, but returned str "x""#),
+            // A `dec` parameter takes only a decimal, as before.
+            (r#"dc(v(3))"#, r#"ERROR: argument `x` of `dc` must be dec, got int 3"#),
+        ]);
+    }
+
+    /// `quillo check` takes what the run takes: a whole number written, or known to be one, where
+    /// the program's own annotation asks for a float.
+    #[test]
+    fn the_check_takes_a_whole_number_for_a_float() {
+        clean("fn half(x: float) -> float { return x / 2.0 }\nprint(half(3))\nlet n = len([1, 2])\nprint(half(n))\n");
+        clean("fn f(x: float?) -> str { return str(x) }\nfn g(x: float | str) -> str { return str(x) }\nprint(f(3) + g(3))\n");
+        clean("type Ratio = float\ntype Share = Ratio\nfn f(x: Ratio, y: Share?) -> Share { return 2 }\nprint(str(f(3, 4)))\n");
+        clean("fn f(x: float = 1) -> float { return 0 }\nprint(str(f()))\n");
+        clean("let f = (x: float) => x / 2.0\nprint(str(f(3)))\n");
+        clean("view Bar(w: float) = <b>{w}</b>\ncomponent Meter(w: float) {\n    return <i>{w}</i>\n}\nprint(<div><Bar w={3}/><Meter w={4}/></div>)\n");
+    }
+
+    /// A value made into a type is made of floats where the type asks for them, in its fields and
+    /// its lists: the check said `Reading({ at: 1 })` could not be one, and the run made it.
+    #[test]
+    fn the_check_takes_a_value_made_into_a_type_as_the_run_makes_it() {
+        const TYPES: &str = "type Inner = { v: float }\ntype Reading = { at: float, parts: list<float>, more: list<Inner>, one: Inner, opt: float?, u: float | str, grid: list<list<float>> }\ntype Floats = list<float>\ntype Ratio = float\n";
+        clean(&format!("{}print(str(Reading({{ at: 1, parts: [1, 2], more: [{{ v: 4 }}], one: {{ v: 6 }}, opt: 5, u: 7, grid: [[1], [2, 3]] }})))\nprint(str(Floats([1, 2])))\nprint(str(Ratio(3)))\n", TYPES));
+        let mut it = quillo::Interp::new(".");
+        it.load_source(&format!("{}fn made() {{ return [Reading({{ at: 1, parts: [1, 2], more: [{{ v: 4 }}], one: {{ v: 6 }}, opt: 5, u: 7, grid: [[1], [2, 3]] }}), Floats([1, 2]), Ratio(3)] }}\n", TYPES), "t.qwe").unwrap();
+        let made = it.call(&quillo::value::lookup(&it.globals, "made").unwrap(), vec![], 0).ok().unwrap().repr();
+        assert_eq!(made, "[{ at: 1.0, parts: [1.0, 2.0], more: [{ v: 4.0 }], one: { v: 6.0 }, opt: 5.0, u: 7.0, grid: [[1.0], [2.0, 3.0]] }, [1.0, 2.0], 3.0]");
+        // A field's default is made with the record: a whole number for a float field is one.
+        clean("type Pair = { a: float = 1, b: list<float> = [1, 2], c: float? = 3 }\nprint(str(Pair({})))\n");
+        let mut it = quillo::Interp::new(".");
+        it.load_source("type Pair = { a: float = 1, b: list<float> = [1, 2], c: float? = 3 }\nfn made() { return Pair({}) }\n", "t.qwe").unwrap();
+        assert_eq!(it.call(&quillo::value::lookup(&it.globals, "made").unwrap(), vec![], 0).ok().unwrap().repr(), "{ a: 1.0, b: [1.0, 2.0], c: 3.0 }");
+        says("type Pair = { a: float = \"1\" }\nprint(str(Pair({})))\n", &["1 the default of `a` in `Pair` is str, which is not float"]);
+        says("type Count = { n: int = 1.5 }\nprint(str(Count({})))\n", &["1 the default of `n` in `Count` is float, which is not int"]);
+        // What is no number is said as before, with where it is.
+        says(&format!("{}print(str(Reading({{ at: \"1\", parts: [], more: [], one: {{ v: 1 }}, u: 1, grid: [] }})))\n", TYPES), &["5 argument `fields` of `Reading` has `at` as str, but it must be float"]);
+        says(&format!("{}print(str(Reading({{ at: 1, parts: [\"a\"], more: [], one: {{ v: 1 }}, u: 1, grid: [] }})))\n", TYPES), &["5 argument `fields` of `Reading` has `parts` that must be list<float>, got list<str>"]);
+        says(&format!("{}print(str(Reading({{ at: 1, parts: [], more: [{{ v: \"x\" }}], one: {{ v: 1 }}, u: 1, grid: [] }})))\n", TYPES), &["5 argument `fields` of `Reading` has `more` that holds an item that has `v` as str, but it must be float"]);
+        says(&format!("{}print(str(Floats([1, \"a\"])))\n", TYPES), &["5 argument `fields` of `Floats` must be list<float> | null, but its item 2 is str, not float"]);
+        // A field left out is said as before; a record that is one of two is read by its kinds.
+        says("type Pair = { a: float, b: float }\nprint(str(Pair({ a: 1 })))\n", &["2 argument `fields` of `Pair` has no field `b`, which { a: float, b: float } | null needs"]);
+        clean("type Aa = { v: float }\ntype Bb = { w: float }\ntype Wrap = { e: Aa | Bb, f: list<Aa | Bb> }\nprint(str(Wrap({ e: { v: 1 }, f: [{ w: 2 }] })))\n");
+        // A float behind twenty names is one; a name that names itself ends.
+        let chain: String = (1..=20).map(|i| format!("type Ab{} = {}\n", (b'a' + i as u8 - 1) as char, if i == 1 { "float".to_string() } else { format!("Ab{}", (b'a' + i as u8 - 2) as char) })).collect();
+        clean(&format!("{}type Far = {{ x: Abt }}\nprint(str(Far({{ x: 1 }})))\n", chain));
+        assert!(diags("type Ab = Ab\ntype Loop = { x: Ab }\nprint(str(Loop({ x: 1 })))\n").iter().any(|d| d.contains("names itself")));
+        // A float where an int is asked for is still none.
+        says("type Count = { n: int }\nprint(str(Count({ n: 1.5 })))\n", &["2 argument `fields` of `Count` has `n` as float, but it must be int"]);
+        // A map whose fields the type writes out itself is taken as it is, not made: the run
+        // refuses the int there, and the check says so.
+        says("type Deep = { inner: { deep: float } }\nprint(str(Deep({ inner: { deep: 3 } })))\n", &["2 argument `fields` of `Deep` has `inner` that has `deep` as int, but it must be float"]);
+    }
+
+    /// Only the value itself: a list's items and a map's fields are not gone through at a call, so
+    /// the check says them as before; and a float is no int.
+    #[test]
+    fn the_check_refuses_what_the_run_refuses() {
+        says("fn f(x: int) -> str { return str(x) }\nprint(f(3.0))\n", &["2 argument `x` of `f` must be int, got float"]);
+        says("fn f(x: float) -> str { return str(x) }\nprint(f(\"3\"))\n", &["2 argument `x` of `f` must be float, got str"]);
+        says("fn f(xs: list<float>) -> str { return str(xs) }\nprint(f([1, 2]))\n", &["2 argument `xs` of `f` must be list<float>, but `xs[0]` is int 1"]);
+        says("type Pair = { a: float }\nfn f(p: Pair) -> str { return str(p) }\nprint(f({ a: 1 }))\n", &["3 argument `p` of `f` has `p.a` as int 1, but it must be float"]);
+        says("fn f() -> float { return \"x\" }\nprint(str(f()))\n", &["1 `f` must return float, but this returns str"]);
+        says("fn f(x: float = \"a\") -> float { return x }\nprint(str(f()))\n", &["1 the default of `x` is str, but it must be float"]);
+        says("view Bar(w: float) = <b>{w}</b>\nprint(<Bar w=\"x\"/>)\n", &["2 prop `w` of <Bar> must be float, got str"]);
+        // A builtin says what it takes itself.
+        says("print(repeat(\"a\", 2.0))\n", &["1 `repeat`'s `n` must be int, got float"]);
+    }
+}

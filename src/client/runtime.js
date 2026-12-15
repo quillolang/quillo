@@ -1424,8 +1424,33 @@ function arity(n, max, name, s) {
 function missing(p, name, s) { fail(`missing argument \`${p}\` in call to \`${name}\`${sigOf(name, s)}`); }
 // What a record lacks, after a mismatch: " (`email` is missing)".
 const lacks = (v, names, opt) => (ownTypes ? ownTypes.lacks(v, names, opt) : "");
+// A whole number where a float is asked for is that float, as the server makes it one
+// (`record::widened`): `float`, `float?`, `float | str` and a name of the program's for one
+// (`type Ratio = float`) ask for it, at an argument, a prop and a function's result. Read only
+// once the value did not fit, so one that fits costs nothing more. `fn half(x: float)` took
+// `js("devicePixelRatio")` on a phone that says 2.625 and stopped on one that says 3
+// (FEEDBACK128.md, Q-2091; branch feedback123-130). One past 2^53 is rounded, as `float(n)`.
+const asksFloat = (names, d = 0) => d < 8 && names.some((n) => n === "float" || (!!OWN_TYPES[n] && !!OWN_TYPES[n].a && asksFloat(OWN_TYPES[n].a.n, d + 1)));
+const widened = (v, names) => ((isInt(v) || typeof v === "bigint") && asksFloat(names) ? fl(Number(v)) : undefined);
+// The argument as the function takes it: itself, or the float a whole number is (Q-2091).
 function argty(v, names, opt, p, name) {
-  if (!tyOk(v, names, opt)) fail(`argument \`${p}\` of \`${name}\` must be ${tyText(names, opt)}, got ${typeName(v)} ${short(v)}${lacks(v, names, opt)}`);
+  if (tyOk(v, names, opt)) return v;
+  const f = widened(v, names);
+  if (f === undefined) fail(`argument \`${p}\` of \`${name}\` must be ${tyText(names, opt)}, got ${typeName(v)} ${short(v)}${lacks(v, names, opt)}`);
+  return f;
+}
+// A view's typed prop, checked as the view is made (the compiler says why not on each value).
+// Where it asks for a float, it is read as one from then on: a whole number its parent gives
+// later too (Q-2091).
+function viewty(p, k, names, opt, name) {
+  const v = p[k], out = argty(v, names, opt, k, name);
+  if (!asksFloat(names)) return;
+  const d = Object.getOwnPropertyDescriptor(p, k), get = d && d.get;
+  if (get && d.configurable && !get.$fl) {
+    const read = function () { const x = get.call(p), f = widened(x, names); return f === undefined ? x : f; };
+    read.$fl = true;
+    Object.defineProperty(p, k, { enumerable: true, configurable: true, get: read });
+  } else if (!get && out !== v) Object.defineProperty(p, k, { value: out, enumerable: true, configurable: true, writable: true });
 }
 // A typed prop of component (or view) `name`, `k` of props `p`: checked as it is made, and each
 // time a new value comes after, as the server checks it as it renders: a child made with `n: 5`
@@ -1435,15 +1460,22 @@ function argty(v, names, opt, p, name) {
 // change.
 function propty(p, k, names, opt, name, i) {
   const w = i ? i.writer : Writer;
+  // The prop as the component reads it: itself, or the float a whole number is where a float is
+  // asked for (FEEDBACK128.md, Q-2091; branch feedback123-130).
   const check = (v) => {
-    if (!tyOk(v, names, opt)) fail(`prop \`${k}\` of <${name}> must be ${tyText(names, opt)}, got ${typeName(v)} ${short(v)}${lacks(v, names, opt)}${w && w.def ? ` (given by <${w.def.$name}>)` : ""}`);
+    if (tyOk(v, names, opt)) return v;
+    const f = widened(v, names);
+    if (f === undefined) fail(`prop \`${k}\` of <${name}> must be ${tyText(names, opt)}, got ${typeName(v)} ${short(v)}${lacks(v, names, opt)}${w && w.def ? ` (given by <${w.def.$name}>)` : ""}`);
+    return f;
   };
   let last = p[k];
-  check(last);
+  let out = check(last);
   const d = Object.getOwnPropertyDescriptor(p, k), get = d && d.get;
+  // One that is no getter, made a float: kept as that.
+  if (!get && out !== last) Object.defineProperty(p, k, { value: out, enumerable: true, configurable: true, writable: true });
   // Wrapped once: the same props made again (a remade island) keep the one check.
   if (!get || get.$ty || !d.configurable) return;
-  const checked = function () { const v = get.call(p); if (v !== last) { check(v); last = v; } return v; };
+  const checked = function () { const v = get.call(p); if (v !== last) { out = check(v); last = v; } return out; };
   checked.$ty = true;
   Object.defineProperty(p, k, { enumerable: true, configurable: true, get: checked });
 }
@@ -1454,7 +1486,13 @@ function retty(v, names, opt, name, enames, eopt) {
     if (enames && !tyOk(v.error, enames, eopt)) fail(`\`${name}\` declares errors as \`! ${tyText(enames, eopt)}\`, but returned err(${v.own || ERRORS_SHOWN ? short(v.error) : "\"internal error\""})`);
     return v;
   }
-  if (names && !tyOk(v, names, opt)) fail(`\`${name}\` must return ${tyText(names, opt)}, but returned ${typeName(v)} ${short(v)}${lacks(v, names, opt)}`);
+  if (names && !tyOk(v, names, opt)) {
+    // A whole number returned where a float is declared is that float (FEEDBACK128.md, Q-2091;
+    // branch feedback123-130).
+    const f = widened(v, names);
+    if (f === undefined) fail(`\`${name}\` must return ${tyText(names, opt)}, but returned ${typeName(v)} ${short(v)}${lacks(v, names, opt)}`);
+    return f;
+  }
   return v;
 }
 
@@ -12049,6 +12087,7 @@ W.match = match;
 W.arity = arity;
 W.missing = missing;
 W.argty = argty;
+W.viewty = viewty;
 W.propty = propty;
 W.retty = retty;
 // A `list<T>` or map shape checked to the end, in the development bundle alone (`--watch`), as

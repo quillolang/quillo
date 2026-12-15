@@ -214,6 +214,18 @@ list<str>, note: str? }` a map's fields; `quillo check` holds the program to the
 call with a map missing `title`, a list of strings for `list<int>`). At run time a plain
 `quillo run` takes them as `list` and `map`; under `--watch`, `quillo test` and the
 debugger each item and field is checked too, as a record's fields are *(since 0.8.24)*.
+A whole number given where a `float` is asked for is made that float: an argument, a
+component's or a view's prop, a parameter's default and a function's result, on the server
+and in the browser, and `quillo check` takes it. `fn half(x: float)` takes `half(3)` and a
+`3` that `js(...)` gave, and works with `3.0`; `float?`, `float | str` and a name for a float
+(`type Ratio = float`) ask for one too. An `int | float` or `num` parameter keeps the int,
+an `int` parameter still refuses `3.0`, and a number past 2^53 is rounded as `float(n)`
+rounds it. Only the value itself: a list's items and a map's fields are not gone through at
+a call (`list<float>` given `[1, 2]` is said by `quillo check`), where a value made into a
+type (`Reading({ at: 1 })`, a request's) has them made floats *(since 0.9.4: a call refused
+the int, "argument `x` of `half` must be float, got int 3", and `quillo check` refused
+`Reading({ at: 1 })` and a field's default `at: float = 0`, which the run made;
+FEEDBACK128.md, Q-2091)*.
 A capitalised name in an annotation is a record's (below); one that no `type` declares
 is an error in `quillo check`, with the nearest declared name *(since 0.8.24)*.
 A function with a capital first letter (`fn Card()`) is taken for a view. A list's item

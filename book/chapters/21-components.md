@@ -657,7 +657,8 @@ route GET / = <html><body><Counter start={5}/></body></html>
   ```
 - In the browser a value is what it is on the server, or an error, never another value.
   A whole float keeps its type: `type_of(2.0)` is `float`, `2.0 / 0` is `inf`, an `int`
-  parameter, an index or `range` refuses `2.0` and a `float` parameter refuses `2`, a
+  parameter, an index or `range` refuses `2.0`, a `float` parameter or prop makes `2` the
+  float it asks for *(since 0.9.4; it refused it)*, a
   record's `float` field widens an int, and a field bound to a float state gives floats.
   Ints past 2^53 are exact (BigInts) in arithmetic, comparisons, `math`, `stats`, `vec`,
   ranges and every builtin that takes an int, and past 64 bits they are the server's

@@ -5416,3 +5416,108 @@ fn a_string_like_a_facts_reference_is_only_a_string() {
     };
     assert_eq!((&v["a"], &v["errors"]), (&serde_json::json!("{ r: zz.$f.r, w: 0"), &serde_json::json!([])), "{}", v);
 }
+
+// ---- FEEDBACK128, Q-2091: a whole number given for a float prop (branch feedback123-130) ----------
+
+/// A component's `float` prop given a whole number is that float, at first and each time its
+/// parent gives a new one; a float stays as it is; text is refused as before, said as a prop by
+/// each of the two places that read it.
+#[test]
+fn q2091_a_prop_that_follows_its_parent_is_read_as_a_float() {
+    const SRC: &str = r#"
+component Child(r: float, o: float? = 1) {
+    <span id="s">{type_of(r)} {r / 2.0} {type_of(o)}</span>
+}
+
+component Panel() {
+    state v = 3
+    <div>
+        <Child r={v}/>
+        <button id="six" onclick={() => { v = 6 }}>six</button>
+        <button id="frac" onclick={() => { v = 2.5 }}>frac</button>
+        <button id="four" onclick={() => { v = 4 }}>four</button>
+        <button id="bad" onclick={() => { v = "5" }}>bad</button>
+    </div>
+}
+
+route GET /panel = <html><body><Panel/></body></html>
+"#;
+    let Some((v, _)) = in_chrome(
+        "q2091",
+        SRC,
+        r##"
+  const [w, d] = await open("/panel");
+  const shown = () => d.getElementById("s").textContent;
+  const r = { first: shown(), after: [] };
+  for (const id of ["six", "frac", "four"]) {
+    const was = shown();
+    d.getElementById(id).click();
+    await wait(() => shown() !== was);
+    r.after.push(shown());
+  }
+  d.getElementById("bad").click();
+  await wait(() => w.__quilloErrors.length >= 2);
+  await tick(200);
+  r.bad = shown();
+  return r;
+"##,
+    ) else {
+        return;
+    };
+    // As the server rendered it, 3 halved; then 6, 2.5 and 4 halved, each a float.
+    assert_eq!(v["first"], "float 1.5 float", "{}", v);
+    assert_eq!(v["after"], serde_json::json!(["float 3 float", "float 1.25 float", "float 2 float"]), "{}", v);
+    const BAD: &str = "prop `r` of <Child> must be float, got str \"5\" (given by <Panel>)";
+    assert_eq!(v["errors"], serde_json::json!([BAD, BAD]), "{}", v);
+    assert_eq!(v["bad"], "  float", "the refused text shows nothing where it was read: {}", v);
+}
+
+/// A prop that is no getter (a component a route gives its props, made in the browser from the
+/// page's data), a view's that follows a state, one that follows a prop, and ones written out.
+#[test]
+fn q2091_a_prop_from_the_page_and_a_views_are_read_as_floats() {
+    const SRC: &str = r#"
+view Bar(w: float, label: str) = <b>{label}:{type_of(w)}:{w / 2.0}</b>
+
+component Solo(r: float) {
+    state n = 3
+    <div>
+        <span id="s">{type_of(r)} {r / 2.0} <Bar w={n} label="n"/> <Bar w={r} label="r"/> <Bar w={5} label="five"/> <Bar w={0.5} label="half"/></span>
+        <button id="up" onclick={() => { n = n + 1 }}>up</button>
+        <button id="frac" onclick={() => { n = 0.5 }}>frac</button>
+    </div>
+}
+
+route GET /solo = <html><body><Solo r={7}/></body></html>
+"#;
+    let Some((v, _)) = in_chrome(
+        "q2091v",
+        SRC,
+        r##"
+  const [w, d] = await open("/solo");
+  const shown = () => d.getElementById("s").textContent;
+  const r = { first: shown(), after: [] };
+  for (const id of ["up", "frac", "up"]) {
+    const was = shown();
+    d.getElementById(id).click();
+    await wait(() => shown() !== was);
+    r.after.push(shown());
+  }
+  return r;
+"##,
+    ) else {
+        return;
+    };
+    assert_eq!(v["first"], "float 3.5 n:float:1.5 r:float:3.5 five:float:2.5 half:float:0.25", "{}", v);
+    assert_eq!(
+        v["after"],
+        serde_json::json!([
+            "float 3.5 n:float:2 r:float:3.5 five:float:2.5 half:float:0.25",
+            "float 3.5 n:float:0.25 r:float:3.5 five:float:2.5 half:float:0.25",
+            "float 3.5 n:float:0.75 r:float:3.5 five:float:2.5 half:float:0.25",
+        ]),
+        "{}",
+        v
+    );
+    assert_eq!(v["errors"], serde_json::json!([]), "{}", v);
+}

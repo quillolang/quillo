@@ -5468,7 +5468,9 @@ impl<'a> Compiler<'a> {
             }
             if let Some(ty) = &p.ty {
                 self.need_types_in(ty)?;
-                let call = format!("W.argty({}, {}, {}, {});", js, ty_js(&Some(ty.clone())), js_str(&p.name), fname);
+                // The parameter is what `argty` gives back: the float a whole number is where a
+                // float is asked for (FEEDBACK128.md, Q-2091; branch feedback123-130).
+                let call = format!("{0} = W.argty({0}, {1}, {2}, {3});", js, ty_js(&Some(ty.clone())), js_str(&p.name), fname);
                 // The common types checked in place; `argty` says what is wrong.
                 let checks: Option<Vec<String>> = ty
                     .names
@@ -6222,7 +6224,8 @@ impl<'a> Compiler<'a> {
                 // feedback107-109). A view's as it is made, as before: its failed draws wait on its
                 // props as they load (FEEDBACK86-89), which a check on each value said again.
                 if self.ctx().view {
-                    let _ = writeln!(out, "W.argty($p.{}, {}, {}, {});", p.name, ty_js(&Some(ty.clone())), js_str(&p.name), fname);
+                    // `viewty`: `argty`, and the prop read as the float a whole number is (Q-2091).
+                    let _ = writeln!(out, "W.viewty($p, {}, {}, {});", js_str(&p.name), ty_js(&Some(ty.clone())), fname);
                 } else {
                     let _ = writeln!(out, "W.propty($p, {}, {}, {}, $i);", js_str(&p.name), ty_js(&Some(ty.clone())), fname);
                 }

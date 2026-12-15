@@ -1271,7 +1271,8 @@ fn same_on_both_after(prelude: &str, defs: &str, cases: &[(&str, &str)]) {
 // stopped with "division by zero", `match` took the int arm, `type_of` said int, an `int`
 // parameter and an index took it, and `9007199254740993 * 1.0` stayed exact. A whole float is an
 // Fl in the browser, an int a number (a BigInt past 2^53), so every case is the server's: inf
-// and NaN for a float divided by zero, int refused for a float parameter and float for an int,
+// and NaN for a float divided by zero, float refused for an int parameter (an int for a float one
+// is made a float since FEEDBACK128's Q-2091),
 // a record's float field widening an int as the server's does, and an int with no -0 (`-3 * 0`
 // is 0, and `1.5 / x` inf). The edges: -0.0, 1e300, inf and NaN as floats, ints either side of
 // 2^53, `float("0x10")` and the rest of what Rust reads as no float.
@@ -1296,7 +1297,9 @@ type Pl = { xs: list<float> }
         (r#"[ml(v(2)), ml(v(2.0)), ml(v(2.5))]"#, r#"[["str", "str", "str"], ["two", "two", "other"]]"#),
         (r#"[type_of(2.0), type_of(sqrt(4)), type_of(json.parse("1e2")), type_of(json.parse("2.0")), type_of(json.parse("2")), type_of(float(2)), type_of(int(2.0)), type_of(-0.0), type_of(1e300)]"#, r#"[["str", "str", "str", "str", "str", "str", "str", "str", "str"], ["float", "float", "float", "float", "int", "float", "int", "float", "float"]]"#),
         (r#"fi(v(2.0))"#, r#"ERROR: argument `x` of `fi` must be int, got float 2"#),
-        (r#"ff(v(2))"#, r#"ERROR: argument `x` of `ff` must be float, got int 2"#),
+        // An int given for a float is that float since FEEDBACK128's Q-2091 (the user's decision
+        // of 2026-12-15; branch feedback123-130): this case said "must be float, got int 2".
+        (r#"ff(v(2))"#, r#"["float", 2]"#),
         (r#"[ff(v(2.0)), ff(v(2.5)), fi(v(2)), fnum(v(2)), fnum(v(2.0)), fnum(v(2.5))]"#, r#"[["float", "float", "int", "int", "float", "float"], [2, 2.5, 2, 2, 2, 2.5]]"#),
         (r#"[Pt(v({ n: 2.0 })), Pt(v({ n: 2 })), Pf(v({ n: 2 })), Pf(v({ n: 2.0 })), Pu(v({ n: 2 })), Pu(v({ n: 2.0 })), Pl(v({ xs: [1, 2.5] }))]"#, r#"[["error", [["n", "int"]], [["n", "float"]], [["n", "float"]], [["n", "int"]], [["n", "float"]], [["xs", ["float", "float"]]]], [err("Pt: `n` must be int, got float 2"), { n: 2 }, { n: 2 }, { n: 2 }, { n: 2 }, { n: 2 }, { xs: [1, 2.5] }]]"#),
         (r#"[1, 2, 3][v(1.0)]"#, r#"ERROR: cannot index list with float"#),

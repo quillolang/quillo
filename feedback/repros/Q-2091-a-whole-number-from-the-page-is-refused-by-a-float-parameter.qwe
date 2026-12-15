@@ -1,0 +1,25 @@
+// mode: browser
+// page: /
+// probe: return document.querySelector("#out").textContent
+// open-when: must be float, got int
+// fixed-when: ok 1.5
+//
+// FEEDBACK128.md, Q-2091. A number from the page (js(...), an element's field, an event's)
+// is an int when it is whole and a float when it is not. Passed to a `float` parameter, a
+// whole one stops the code: `argument x of half must be float, got int 3`. So the same
+// line works where the page gives 2.625 (an Android phone's devicePixelRatio) and stops
+// where it gives 3 (an iPhone's). Found in a WebGL game whose frame loop stopped on an
+// iPhone at `minf(js("devicePixelRatio") ?? 1.0, 2.0)`. Here Math.max(1.5, 3) stands for
+// such a value.
+
+fn half(x: float) -> float = x / 2.0
+
+component Probe() {
+    state out = "waiting"
+    <p id="out" onmount={() => {
+        let whole = js("Math.max", 1.5, 3)
+        out = `ok ${half(whole)}`
+    }}>{out}</p>
+}
+
+route GET / = <html><body><Probe/></body></html>
