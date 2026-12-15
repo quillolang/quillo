@@ -1,0 +1,13 @@
+// Q-2032 The plugin catalog carries no issue time, so an old signed catalog is taken as today's: `--force` puts a plugin back to the version its fix replaced
+// mode: script
+// script: steps.sh
+// open-when: the plugin after yesterday's catalog: 1.0.0
+// fixed-when: the plugin after yesterday's catalog: 1.0.1
+// fixed-when: an old copy is being served
+// From FEEDBACK125.md §Q-2032 (found on 0.9.0, f0a37a4). The report had no repro: it needs an
+// answer in the registry's name. Here the registry is on this machine and signs with a key of
+// its own (registry.mjs), given as --registry-key, and the newest issue time read is kept in a
+// folder of the repro's (QUILLO_CATALOG_RECORD_DIR), as it is kept in the user's cache folder
+// for a registry elsewhere.
+
+route GET / = "hello"

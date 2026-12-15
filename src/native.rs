@@ -3876,7 +3876,7 @@ fn built_record(program: &Path) -> Option<PathBuf> {
 }
 
 /// Whether `p` is this user's, no link, and no one else may write it.
-fn own_alone(p: &Path) -> bool {
+pub(crate) fn own_alone(p: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

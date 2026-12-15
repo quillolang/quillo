@@ -3353,3 +3353,251 @@ mod q2030_a_command_beside_the_program_is_not_given_its_secrets {
         }
     }
 }
+
+/// FEEDBACK125.md, Q-2032 (the user's decision 11 of 2026-12-15; branch feedback123-130): a
+/// signed catalog says when it was signed (`issued`) and what it is (`kind`). `quillo install`
+/// refuses one older than the newest it has read from the same registry, and says when one is
+/// older than 30 days. Before, last month's catalog, as well signed as today's, was taken as
+/// today's, and `--force` put the plugin back to the version its fix replaced.
+mod q2032_an_old_signed_catalog_is_not_taken_for_todays {
+    use super::support;
+    use ring::signature::KeyPair;
+    use sha2::Digest;
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+
+    const DAY: u64 = 86_400;
+    type Files = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    /// A registry on this machine whose files a test changes between two installs: its address
+    /// stays, as a real registry's does.
+    fn registry() -> (String, Files) {
+        let files: Files = Arc::new(Mutex::new(Vec::new()));
+        let served = files.clone();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let found = served.lock().unwrap().iter().find(|(p, _)| *p == path).map(|(_, b)| b.clone());
+                let (status, body) = found.map(|b| ("200 OK", b)).unwrap_or(("404 Not Found", b"no".to_vec()));
+                let _ = write!(s, "HTTP/1.1 {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", status, body.len());
+                let _ = s.write_all(&body);
+            }
+        });
+        (format!("http://{}", addr), files)
+    }
+
+    /// A registry's key, made for one test.
+    struct Signer(ring::signature::Ed25519KeyPair);
+
+    impl Signer {
+        fn new() -> Signer {
+            let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+            Signer(ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap())
+        }
+
+        fn key(&self) -> String {
+            quillo::crypto::b64url(self.0.public_key().as_ref())
+        }
+    }
+
+    fn plugin(version: &str) -> Vec<u8> {
+        format!("//! Says hi.\n//! version: {}\n//!\npub fn hi() -> String {{ \"hi\".into() }}\n", version).into_bytes()
+    }
+
+    /// Puts the catalog with the plugin at `version` on the registry, signed; `says` is what the
+    /// catalog says of itself beside its format (`{"kind": ..., "issued": ...}`).
+    fn publish(files: &Files, signer: &Signer, version: &str, says: serde_json::Value) {
+        let file = plugin(version);
+        let sha: String = sha2::Sha256::digest(&file).iter().map(|b| format!("{:02x}", b)).collect();
+        let mut top = serde_json::Map::new();
+        top.insert("format".into(), 1.into());
+        top.extend(says.as_object().unwrap().clone());
+        top.insert("plugins".into(), serde_json::json!([{ "name": "hi", "title": "Hi", "version": version, "summary": "Says hi.", "group": "Text", "sha256": sha, "file": "/plugins/files/hi.qwer", "example": "/plugins/files/hi.qwe", "files": [] }]));
+        let index = serde_json::Value::Object(top).to_string().into_bytes();
+        let sig = format!("{}\n", quillo::crypto::b64url(signer.0.sign(&index).as_ref())).into_bytes();
+        *files.lock().unwrap() = vec![("/plugins/index.json".into(), index), ("/plugins/index.json.sig".into(), sig), ("/plugins/files/hi.qwer".into(), file)];
+    }
+
+    fn now() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    /// `quillo install` in `home`, which is its HOME too: the code it ended with and what it said.
+    fn install(home: &Path, registry: &str, key: Option<&str>, record: Option<&Path>, args: &[&str]) -> (Option<i32>, String) {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_quillo"));
+        c.arg("install").args(["--registry", registry]).args(args).current_dir(home).env("HOME", home).stdin(Stdio::null());
+        for k in ["XDG_CACHE_HOME", "LOCALAPPDATA", "QUILLO_REGISTRY", "QUILLO_REGISTRY_KEY", "QUILLO_CATALOG_RECORD_DIR"] {
+            c.env_remove(k);
+        }
+        if let Some(k) = key {
+            c.args(["--registry-key", k]);
+        }
+        if let Some(r) = record {
+            c.env("QUILLO_CATALOG_RECORD_DIR", r);
+        }
+        let o = c.output().expect("run quillo install");
+        (o.status.code(), String::from_utf8_lossy(&o.stderr).to_string())
+    }
+
+    fn installed(home: &Path) -> Option<String> {
+        std::fs::read_to_string(home.join("hi.qwer")).ok().and_then(|t| t.lines().nth(1).map(|l| l.trim_start_matches("//! version: ").to_string()))
+    }
+
+    fn says(issued: u64) -> serde_json::Value {
+        serde_json::json!({ "kind": "plugins", "issued": issued })
+    }
+
+    fn home(name: &str) -> (PathBuf, PathBuf) {
+        let d = support::temp_dir(&format!("q2032-{}", name));
+        (d.clone(), d.join("record"))
+    }
+
+    #[test]
+    fn a_catalog_older_than_the_newest_read_is_refused_and_installs_nothing() {
+        let (home, record) = home("older");
+        let (reg, files) = registry();
+        let signer = Signer::new();
+        let key = signer.key();
+        let t = now();
+        // Today's catalog, with the fixed plugin: installed, and its time kept.
+        publish(&files, &signer, "1.0.1", says(t));
+        let (code, said) = install(&home, &reg, Some(&key), Some(&record), &["hi"]);
+        assert_eq!((code, installed(&home).as_deref()), (Some(0), Some("1.0.1")), "{}", said);
+        assert!(!said.contains("warning") && !said.contains("note"), "{}", said);
+        assert_eq!(std::fs::read_to_string(record.join("catalogs.txt")).unwrap(), format!("plugins {} {}\n", t, reg));
+        // Yesterday's, as well signed, with the plugin before its fix: refused whatever is asked
+        // of it, and the plugin here is as it was.
+        publish(&files, &signer, "1.0.0", says(t - DAY));
+        for args in [&["hi", "--force"][..], &["hi"], &["--update"], &["--list"], &["hi@1.0.0", "--force"]] {
+            let (code, said) = install(&home, &reg, Some(&key), Some(&record), args);
+            assert_eq!(code, Some(1), "{:?}: {}", args, said);
+            assert!(said.starts_with(&format!("quillo install: {}/plugins/index.json: this catalog was signed on ", reg)), "{:?}: {}", args, said);
+            assert!(said.contains("was read from this registry before: an old copy is being served"), "{:?}: {}", args, said);
+            assert!(said.trim_end().ends_with(&format!("; if the registry did go back, remove its line from {}; nothing was installed", record.join("catalogs.txt").display())), "{:?}: {}", args, said);
+            assert_eq!(installed(&home).as_deref(), Some("1.0.1"), "{:?}", args);
+        }
+        // One second older is older; the same catalog again, and a newer one, are taken.
+        publish(&files, &signer, "1.0.0", says(t - 1));
+        assert_eq!(install(&home, &reg, Some(&key), Some(&record), &["hi", "--force"]).0, Some(1));
+        publish(&files, &signer, "1.0.1", says(t));
+        assert_eq!(install(&home, &reg, Some(&key), Some(&record), &["hi"]).0, Some(0));
+        publish(&files, &signer, "1.0.2", says(t + 1));
+        let (code, said) = install(&home, &reg, Some(&key), Some(&record), &["--update"]);
+        assert_eq!((code, installed(&home).as_deref()), (Some(0), Some("1.0.2")), "{}", said);
+        assert_eq!(std::fs::read_to_string(record.join("catalogs.txt")).unwrap(), format!("plugins {} {}\n", t + 1, reg));
+        // The line removed, as the refusal says: the registry may go back.
+        std::fs::write(record.join("catalogs.txt"), "").unwrap();
+        publish(&files, &signer, "1.0.0", says(t - DAY));
+        let (code, said) = install(&home, &reg, Some(&key), Some(&record), &["hi", "--force"]);
+        assert_eq!((code, installed(&home).as_deref()), (Some(0), Some("1.0.0")), "{}", said);
+    }
+
+    #[test]
+    fn a_catalog_older_than_30_days_is_taken_and_said() {
+        let (home, record) = home("aged");
+        let (reg, files) = registry();
+        let signer = Signer::new();
+        let key = signer.key();
+        // 29 days: nothing said. (To the second it is tested where the time is given: src/signed.rs.)
+        publish(&files, &signer, "1.0.0", says(now() - 29 * DAY));
+        let (code, said) = install(&home, &reg, Some(&key), Some(&record), &["hi"]);
+        assert_eq!(code, Some(0), "{}", said);
+        assert!(!said.contains("warning"), "{}", said);
+        // 31 days, and newer than the last read: taken, with a warning that names its age.
+        publish(&files, &signer, "1.0.1", says(now() - 29 * DAY + 5));
+        assert_eq!(install(&home, &reg, Some(&key), Some(&record), &["--update"]).0, Some(0));
+        let (aged, aged_record) = self::home("aged-31");
+        publish(&files, &signer, "1.0.0", says(now() - 31 * DAY));
+        for args in [&["hi"][..], &["--list"]] {
+            let (code, said) = install(&aged, &reg, Some(&key), Some(&aged_record), args);
+            assert_eq!(code, Some(0), "{:?}: {}", args, said);
+            assert!(said.starts_with(&format!("quillo install: warning: the catalog at {} was signed 31 days ago (", reg)), "{:?}: {}", args, said);
+            assert!(said.contains("UTC): a registry signs its catalog anew within 30 days, so this may be an old copy, without a plugin's latest fix\n"), "{:?}: {}", args, said);
+        }
+        assert_eq!(installed(&aged).as_deref(), Some("1.0.0"));
+        // A year old and older than the newest read here: refused, not warned of.
+        let (code, said) = install(&home, &reg, Some(&key), Some(&record), &["hi", "--force"]);
+        assert_eq!((code, installed(&home).as_deref()), (Some(1), Some("1.0.1")), "{}", said);
+        assert!(!said.contains("warning"), "{}", said);
+    }
+
+    #[test]
+    fn a_catalog_that_does_not_say_when_or_says_it_is_something_else() {
+        let (home, record) = home("unsaid");
+        let (reg, files) = registry();
+        let signer = Signer::new();
+        let key = signer.key();
+        // Another registry's catalog with no issue time, as each was before: taken, and said.
+        publish(&files, &signer, "1.0.0", serde_json::json!({}));
+        let (code, said) = install(&home, &reg, Some(&key), Some(&record), &["hi"]);
+        assert_eq!((code, installed(&home).as_deref()), (Some(0), Some("1.0.0")), "{}", said);
+        assert!(said.starts_with(&format!("quillo install: note: the catalog at {} carries no issue time (`issued`), so an old copy of it cannot be told from today's\n", reg)), "{}", said);
+        assert!(!record.exists(), "nothing is kept of it");
+        // Once the registry has said when: one that does not is an old copy.
+        publish(&files, &signer, "1.0.1", serde_json::json!({ "issued": now() }));
+        let (code, said) = install(&home, &reg, Some(&key), Some(&record), &["--update"]);
+        assert_eq!((code, installed(&home).as_deref()), (Some(0), Some("1.0.1")), "{}", said);
+        assert!(!said.contains("note"), "{}", said);
+        publish(&files, &signer, "1.0.0", serde_json::json!({}));
+        let (code, said) = install(&home, &reg, Some(&key), Some(&record), &["hi", "--force"]);
+        assert_eq!((code, installed(&home).as_deref()), (Some(1), Some("1.0.1")), "{}", said);
+        assert!(said.contains("the catalog carries no issue time (`issued`), and one signed on ") && said.contains("an old copy of it is being served") && said.trim_end().ends_with("; nothing was installed"), "{}", said);
+        // A time that is no time, and a file of another kind the same key signed: refused.
+        for (top, why) in [
+            (serde_json::json!({ "issued": "tomorrow" }), "the catalog's issue time (`issued`) is \"tomorrow\", not a time in seconds; nothing was installed"),
+            (serde_json::json!({ "issued": -5 }), "the catalog's issue time (`issued`) is -5, not a time in seconds; nothing was installed"),
+            (serde_json::json!({ "kind": "vendors", "issued": now() + 9 }), "signed as \"vendors\", not as a catalog of plugins: it is another file the same keys signed; nothing was installed"),
+            (serde_json::json!({ "kind": 1 }), "signed as 1, not as a catalog of plugins: it is another file the same keys signed; nothing was installed"),
+        ] {
+            publish(&files, &signer, "1.0.2", top.clone());
+            let (code, said) = install(&home, &reg, Some(&key), Some(&record), &["--update"]);
+            assert_eq!((code, installed(&home).as_deref()), (Some(1), Some("1.0.1")), "{}: {}", top, said);
+            assert_eq!(said.trim_end(), format!("quillo install: {}/plugins/index.json: {}", reg, why), "{}", top);
+        }
+        // The kind it is, said: taken.
+        publish(&files, &signer, "1.0.2", says(now() + 1));
+        assert_eq!(install(&home, &reg, Some(&key), Some(&record), &["--update"]).0, Some(0));
+        assert_eq!(installed(&home).as_deref(), Some("1.0.2"));
+    }
+
+    #[test]
+    fn a_registry_on_this_machine_keeps_no_record_and_an_unchecked_catalog_is_held_to_nothing() {
+        let (home, _) = home("local");
+        let (reg, files) = registry();
+        let signer = Signer::new();
+        let key = signer.key();
+        // Signed, on this machine, no folder named: its port is another server's tomorrow, so
+        // nothing is kept, in the user's cache or anywhere, and an older one is taken.
+        publish(&files, &signer, "1.0.1", says(now()));
+        assert_eq!(install(&home, &reg, Some(&key), None, &["hi"]).0, Some(0));
+        publish(&files, &signer, "1.0.0", says(now() - DAY));
+        let (code, said) = install(&home, &reg, Some(&key), None, &["hi", "--force"]);
+        assert_eq!((code, installed(&home).as_deref()), (Some(0), Some("1.0.0")), "{}", said);
+        let left: Vec<String> = std::fs::read_dir(&home).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left, ["hi.qwer"], "nothing else is made in HOME");
+        // Its age is said all the same: that needs no record.
+        publish(&files, &signer, "1.0.1", says(now() - 45 * DAY));
+        let (code, said) = install(&home, &reg, Some(&key), None, &["--update"]);
+        assert_eq!(code, Some(0), "{}", said);
+        assert!(said.contains("was signed 45 days ago"), "{}", said);
+        // Taken unchecked (no key on this machine, or --unsigned): what it says of itself is
+        // nobody's word, and is neither held against it nor kept.
+        let (_, record) = self::home("local-record");
+        for top in [serde_json::json!({ "kind": "vendors", "issued": 5 }), serde_json::json!({ "issued": "x" }), serde_json::json!({})] {
+            publish(&files, &signer, "1.0.2", top.clone());
+            for extra in [&[][..], &["--unsigned"]] {
+                let (code, said) = install(&home, &reg, None, Some(&record), &[&["hi", "--force"][..], extra].concat());
+                assert_eq!((code, installed(&home).as_deref()), (Some(0), Some("1.0.2")), "{}: {}", top, said);
+                assert!(!said.contains("warning") && !said.contains("note") && !said.contains("issue"), "{}: {}", top, said);
+            }
+        }
+        assert!(!record.exists());
+    }
+}

@@ -246,7 +246,30 @@ quillo install --list pdf          # what the catalog has, matching "pdf"
   Ed25519 key, 32 bytes in base64url; or that and an ML-DSA-65 key, 1952 bytes in
   base64url, with a comma between, and then both of its signatures are checked), or
   `--unsigned` to take it unchecked, which is said; a registry on this machine (`http://127.0.0.1:...`)
-  is taken as it is. Each file is
+  is taken as it is.
+- A signed catalog says when it was signed and what it is *(since 0.9.4)*: `"issued"`
+  (seconds since 1970) and `"kind": "plugins"` at its top, both under the signatures. Every
+  signature ever made holds for ever, so last month's catalog, from before a plugin's fix,
+  was as well signed as today's and was taken for it. Now:
+  - a catalog **older than the newest one read from the same registry is refused**, and
+    nothing is installed. The newest time read from each registry is kept in
+    `catalogs.txt` in your cache folder (`$XDG_CACHE_HOME/quillo`, else `~/.cache/quillo`,
+    else `%LOCALAPPDATA%\quillo`); the refusal names the file, and removing the
+    registry's line there lets it go back. A machine with no such folder (a fresh
+    container) keeps nothing, and has only the next check;
+  - a catalog **older than 30 days is taken, with a warning** that names its age: a
+    registry signs its catalog anew inside that time, plugins changed or not, so an older
+    one may be an old copy;
+  - quillolang.org's catalog, and a mirror's of it (one signed with Quillo's keys), must
+    say both. Another registry's that says neither is taken with a note, until that
+    registry has said when once: after that, one without a time is an old copy. A catalog
+    that says it is another kind of file is refused: the same keys sign other files.
+  - a catalog taken unchecked says nothing that can be held to, and a registry on this
+    machine keeps no record (its address is a port that another server has tomorrow).
+
+  A registry of your own adds the two fields when it signs:
+  `{"format": 1, "kind": "plugins", "issued": 1797324751, "plugins": [...]}`.
+- Each file is
   written to a new temporary file of its own beside it, then renamed into place; a plugin or
   example file that is a symbolic link is neither read nor written *(since 0.8.7: it wrote
   through any file a link named `<name>.qwer.part` pointed to)*. A plugin that fails

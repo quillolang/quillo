@@ -192,7 +192,14 @@ fn catalog_key(registry: &str, given: Option<&str>, unsigned: bool) -> Result<Op
     ))
 }
 
-fn catalog(agent: &ureq::Agent, registry: &str, keys: Option<&crate::signed::Keys>) -> Result<Vec<Entry>, String> {
+/// Whether a catalog signed with `keys` and read from `registry` is Quillo's own, which says
+/// what it is and when it was signed: quillolang.org's, and a mirror's of it.
+fn quillos_own(registry: &str, keys: &crate::signed::Keys) -> bool {
+    registry == REGISTRY || keys.has_quillos()
+}
+
+/// `record`: where the newest issue time read from each registry is kept (`None`: nowhere).
+fn catalog(agent: &ureq::Agent, registry: &str, keys: Option<&crate::signed::Keys>, record: Option<&Path>) -> Result<Vec<Entry>, String> {
     let url = format!("{}/plugins/index.json", registry);
     let bytes = download(agent, &url)?;
     if let Some(keys) = keys {
@@ -211,6 +218,16 @@ fn catalog(agent: &ureq::Agent, registry: &str, keys: Option<&crate::signed::Key
     let j: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| format!("{}: not a catalog ({})", url, e))?;
     if j["format"].as_u64() != Some(1) {
         return Err(format!("{}: a catalog in a format this quillo does not read; a newer quillo may", url));
+    }
+    // A signed catalog says what it is and when it was signed: an old copy of it, as well signed
+    // as today's and from before a plugin's fix, is not taken for today's (FEEDBACK125.md,
+    // Q-2032; branch feedback123-130). One taken unchecked says nothing that can be held to.
+    if let Some(keys) = keys {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        match crate::signed::catalog_fresh(&j, "plugins", &url, registry, quillos_own(registry, keys), record, now) {
+            Ok(said) => said.iter().for_each(|line| eprintln!("quillo install: {}", line)),
+            Err(e) => return Err(format!("{}; nothing was installed", e)),
+        }
     }
     let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or("").to_string();
     Ok(j["plugins"]
@@ -470,7 +487,8 @@ pub fn main(args: &[String]) -> i32 {
         }
     };
     let agent = agent();
-    let all = match catalog(&agent, &registry, key.as_ref()) {
+    let record = crate::signed::catalog_record(is_loopback_http(&registry));
+    let all = match catalog(&agent, &registry, key.as_ref(), record.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("quillo install: {}", e);
@@ -827,6 +845,43 @@ mod tests {
     }
 
     // FEEDBACK104 Q-1567: catalog sub-URLs must not downgrade an https:// registry to http://.
+    // FEEDBACK125 Q-2032 (branch feedback123-130): a signed catalog is held to what it says of
+    // itself, with the record `main` names; quillolang.org's and its mirrors' must say it.
+    #[test]
+    fn q2032_a_signed_catalog_is_held_to_its_kind_and_issue_time() {
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let keys = crate::signed::Keys::given(&crate::crypto::b64url(ring::signature::KeyPair::public_key(&pair).as_ref())).unwrap();
+        let serve = |top: serde_json::Value| {
+            let index = top.to_string().into_bytes();
+            let sig = format!("{}\n", crate::crypto::b64url(pair.sign(&index).as_ref())).into_bytes();
+            registry(vec![("/plugins/index.json", index), ("/plugins/index.json.sig", sig)])
+        };
+        let dir = std::env::temp_dir().join(format!("quillo-install-q2032-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let record = dir.join("catalogs.txt");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let reg = serve(serde_json::json!({ "format": 1, "kind": "plugins", "issued": now, "plugins": [] }));
+        assert_eq!(catalog(&agent(), &reg, Some(&keys), Some(&record)).map(|c| c.len()), Ok(0));
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), format!("plugins {} {}\n", now, reg));
+        // With no record named, nothing is kept.
+        std::fs::remove_file(&record).unwrap();
+        assert!(catalog(&agent(), &reg, Some(&keys), None).is_ok());
+        assert!(!record.exists());
+        // Another kind: refused where it is signed, taken where it is unchecked.
+        let other = serve(serde_json::json!({ "format": 1, "kind": "vendors", "issued": now, "plugins": [] }));
+        assert_eq!(catalog(&agent(), &other, Some(&keys), Some(&record)).unwrap_err(), format!("{}/plugins/index.json: signed as \"vendors\", not as a catalog of plugins: it is another file the same keys signed; nothing was installed", other));
+        assert!(catalog(&agent(), &other, None, Some(&record)).is_ok());
+        assert!(!record.exists());
+        // A format this quillo does not read is said first, as before.
+        let newer = serve(serde_json::json!({ "format": 2, "kind": "vendors" }));
+        assert!(catalog(&agent(), &newer, Some(&keys), Some(&record)).unwrap_err().contains("a newer quillo may"));
+        // Quillo's own must say both: quillolang.org's by its address, a mirror's by its key.
+        assert!(quillos_own(REGISTRY, &keys) && quillos_own("https://mirror.example", &crate::signed::Keys::quillos()));
+        assert!(!quillos_own("https://mirror.example", &keys) && !quillos_own("https://quillolang.org.example", &keys));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn q1567_catalog_sub_urls_refuse_http_downgrade() {
         assert_eq!(

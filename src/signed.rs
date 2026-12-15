@@ -129,6 +129,172 @@ pub fn manifest_hash(manifest: &[u8], version: &str, asset: &str) -> Result<Stri
     Err(format!("does not name {}", asset))
 }
 
+/// How old a signed catalog may be before `quillo install` says so: 30 days (the user's
+/// decision of 2026-12-15; FEEDBACK125.md, Q-2032; branch feedback123-130).
+pub const CATALOG_AGE_SAID: u64 = 30 * 86_400;
+/// The registries the record keeps: the last 200 read.
+const RECORD_KEPT: usize = 200;
+
+impl Keys {
+    /// Whether one of these is a key of Quillo's own: a mirror of quillolang.org's catalog is
+    /// held to what quillolang.org's is.
+    pub fn has_quillos(&self) -> bool {
+        let own = Keys::quillos();
+        self.ed25519.iter().any(|k| own.ed25519.contains(k))
+    }
+}
+
+/// A signed catalog's own word on what it is and when it was signed, held against the newest
+/// one this user has read from the same registry.
+///
+/// Both signatures of every catalog ever published hold for ever, so whoever answers in a
+/// registry's name (a mirror or a cache gone stale, a certificate wrongly issued) could serve
+/// last month's, from before a plugin's fix, and it was taken as today's. A catalog now says
+/// when it was signed (`issued`, seconds since 1970) and what it is (`kind`), both under the
+/// signature (FEEDBACK125.md, Q-2032; branch feedback123-130):
+///
+/// - a `kind` that is not `kind` is another file the same keys signed: refused;
+/// - one older than the newest read from `registry` before (`record`) is refused;
+/// - one with no `issued` is refused where the registry has had one, and where `must` (Quillo's
+///   own catalog, which has both since 0.9.4: every catalog signed before has neither);
+/// - one older than 30 days is taken, and said: a registry signs anew inside that time.
+///
+/// Ok: the lines to say. Err: why it is not taken. `url` is the catalog's address.
+pub fn catalog_fresh(j: &serde_json::Value, kind: &str, url: &str, registry: &str, must: bool, record: Option<&std::path::Path>, now: u64) -> Result<Vec<String>, String> {
+    match &j["kind"] {
+        serde_json::Value::String(k) if k == kind => {}
+        serde_json::Value::Null if !must => {}
+        serde_json::Value::Null => return Err(format!("{}: the catalog does not say what it is (`kind`), as Quillo's own has since 0.9.4: an old copy of it is being served", url)),
+        other => return Err(format!("{}: signed as {}, not as a catalog of {}: it is another file the same keys signed", url, shown(other), kind)),
+    }
+    let issued = match &j["issued"] {
+        serde_json::Value::Null => None,
+        v => Some(v.as_u64().ok_or_else(|| format!("{}: the catalog's issue time (`issued`) is {}, not a time in seconds", url, shown(v)))?),
+    };
+    let seen = record.and_then(|r| record_get(r, kind, registry));
+    let reset = |r: Option<&std::path::Path>| r.map(|r| format!("; if the registry did go back, remove its line from {}", r.display())).unwrap_or_default();
+    let Some(issued) = issued else {
+        if must {
+            return Err(format!("{}: the catalog carries no issue time (`issued`), as Quillo's own has since 0.9.4: an old copy of it is being served", url));
+        }
+        if let Some(seen) = seen {
+            return Err(format!("{}: the catalog carries no issue time (`issued`), and one signed on {} was read from this registry before: an old copy of it is being served{}", url, when(seen), reset(record)));
+        }
+        return Ok(vec![format!("note: the catalog at {} carries no issue time (`issued`), so an old copy of it cannot be told from today's", registry)]);
+    };
+    if let Some(seen) = seen.filter(|s| *s > issued) {
+        return Err(format!(
+            "{}: this catalog was signed on {}, and one signed on {} was read from this registry before: an old copy is being served (a mirror or a cache gone stale, or someone answering in the registry's name){}",
+            url,
+            when(issued),
+            when(seen),
+            reset(record)
+        ));
+    }
+    if let Some(r) = record.filter(|_| seen != Some(issued)) {
+        record_put(r, kind, registry, issued);
+    }
+    let age = now.saturating_sub(issued);
+    Ok(match age > CATALOG_AGE_SAID {
+        true => vec![format!(
+            "warning: the catalog at {} was signed {} days ago ({}): a registry signs its catalog anew within {} days, so this may be an old copy, without a plugin's latest fix",
+            registry,
+            age / 86_400,
+            when(issued),
+            CATALOG_AGE_SAID / 86_400
+        )],
+        false => Vec::new(),
+    })
+}
+
+/// A value of a catalog as a refusal shows it: its start.
+fn shown(v: &serde_json::Value) -> String {
+    let text = v.to_string();
+    match text.chars().count() > 40 {
+        true => format!("{}...", text.chars().take(40).collect::<String>()),
+        false => text,
+    }
+}
+
+/// Seconds since 1970 as a refusal says them: `2026-12-15 08:31 UTC`.
+fn when(secs: u64) -> String {
+    let (y, m, d) = crate::dates::civil((secs / 86_400) as i64);
+    format!("{:04}-{:02}-{:02} {:02}:{:02} UTC", y, m, d, secs % 86_400 / 3600, secs % 3600 / 60)
+}
+
+/// The file the newest issue time read from each registry is kept in: `catalogs.txt` in the
+/// user's own cache folder (`$XDG_CACHE_HOME/quillo`, else `~/.cache/quillo`, else
+/// `%LOCALAPPDATA%\quillo`), which a repository or an archive cannot bring. None where there
+/// is no such folder, and for a registry on this machine (`local`), whose address is a port
+/// that another server has tomorrow. `QUILLO_CATALOG_RECORD_DIR` names another folder, for a
+/// registry on this machine too (the tests'). Nothing is made here: the folder is made when
+/// the first time is written.
+pub fn catalog_record(local: bool) -> Option<std::path::PathBuf> {
+    let real = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    let dir = match real("QUILLO_CATALOG_RECORD_DIR") {
+        Some(dir) => dir,
+        None if local => return None,
+        None => user_cache(&real)?,
+    };
+    std::path::absolute(dir).ok().map(|d| d.join("catalogs.txt"))
+}
+
+/// The user's cache folder for Quillo, by what `var` says of the environment.
+fn user_cache(var: &dyn Fn(&str) -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    var("XDG_CACHE_HOME").map(|c| c.join("quillo")).or_else(|| var("HOME").map(|h| h.join(".cache").join("quillo"))).or_else(|| var("LOCALAPPDATA").map(|l| l.join("quillo")))
+}
+
+/// The newest issue time recorded for `registry`'s catalog of `kind`. Each line is `kind time
+/// registry`. A record that is a link, another user's, or that others may write is not read:
+/// then there is none.
+fn record_get(record: &std::path::Path, kind: &str, registry: &str) -> Option<u64> {
+    if !crate::native::own_alone(record) {
+        return None;
+    }
+    let text = std::fs::read_to_string(record).ok()?;
+    text.lines().rev().find_map(|l| {
+        let mut words = l.splitn(3, ' ');
+        let time = (words.next()? == kind).then(|| words.next())??.parse().ok()?;
+        (words.next()? == registry).then_some(time)
+    })
+}
+
+/// Records `issued` for `registry`'s catalog of `kind`: the file written apart and renamed into
+/// place, 0600, in a folder made 0700; the last `RECORD_KEPT` registries. Where the folder or
+/// the file is not this user's alone nothing is written, and where it cannot be written the
+/// install goes on with no record.
+fn record_put(record: &std::path::Path, kind: &str, registry: &str, issued: u64) {
+    let Some(dir) = record.parent() else { return };
+    if registry.contains(['\n', '\r']) {
+        return;
+    }
+    let mut made = std::fs::DirBuilder::new();
+    made.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+    if made.create(dir).is_err() || !crate::native::own_alone(dir) || (std::fs::symlink_metadata(record).is_ok() && !crate::native::own_alone(record)) {
+        return;
+    }
+    let old = std::fs::read_to_string(record).unwrap_or_default();
+    let ours = |l: &str| {
+        let mut words = l.splitn(3, ' ');
+        words.next() == Some(kind) && words.nth(1) == Some(registry)
+    };
+    let mut lines: Vec<&str> = old.lines().filter(|l| !ours(l)).collect();
+    let line = format!("{} {} {}", kind, issued, registry);
+    lines.push(&line);
+    let keep = &lines[lines.len().saturating_sub(RECORD_KEPT)..];
+    let tmp = record.with_extension(format!("{}-{:08x}.part", std::process::id(), fastrand::u32(..)));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let written = o.open(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{}\n", keep.join("\n")).as_bytes()));
+    if written.is_err() || std::fs::rename(&tmp, record).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +438,210 @@ mod tests {
         // Windows line ends are lines.
         let crlf = format!("# quillo 0.8.30 release\r\n{h1}  a.zip\r\n");
         assert_eq!(manifest_hash(crlf.as_bytes(), "0.8.30", "a.zip").unwrap(), h1);
+    }
+
+    /// A folder of this test's own for a record.
+    fn record_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("quillo-q2032-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    const DAY: u64 = 86_400;
+    const NOW: u64 = 1_797_323_460;
+
+    // FEEDBACK125 Q-2032 (branch feedback123-130): a signed catalog older than the newest one read
+    // from its registry is refused, and the newest is kept.
+    #[test]
+    fn q2032_a_catalog_older_than_the_newest_read_is_refused() {
+        let dir = record_dir("older");
+        let record = dir.join("deeper").join("catalogs.txt");
+        let cat = |issued: u64| serde_json::json!({ "format": 1, "kind": "plugins", "issued": issued, "plugins": [] });
+        let fresh = |issued: u64, registry: &str| catalog_fresh(&cat(issued), "plugins", "URL", registry, true, Some(&record), NOW);
+        // The first is taken and kept, in a folder made for it.
+        assert_eq!(fresh(NOW - DAY, "https://r.example"), Ok(vec![]));
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), format!("plugins {} https://r.example\n", NOW - DAY));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&record).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(record.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        // The same again: taken, and nothing written (the file is as it was, by its time too).
+        let before = std::fs::metadata(&record).unwrap().modified().unwrap();
+        assert_eq!(fresh(NOW - DAY, "https://r.example"), Ok(vec![]));
+        assert_eq!(std::fs::metadata(&record).unwrap().modified().unwrap(), before);
+        // One second older: refused, with both times and the way back; the record is as it was.
+        let e = fresh(NOW - DAY - 1, "https://r.example").unwrap_err();
+        assert!(e.starts_with("URL: this catalog was signed on 2026-12-14 08:30 UTC, and one signed on 2026-12-14 08:31 UTC was read from this registry before: an old copy is being served"), "{}", e);
+        assert!(e.ends_with(&format!("; if the registry did go back, remove its line from {}", record.display())), "{}", e);
+        assert!(fresh(0, "https://r.example").unwrap_err().contains("signed on 1970-01-01 00:00 UTC, and one"));
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), format!("plugins {} https://r.example\n", NOW - DAY));
+        // One second newer: taken, and it is the newest now.
+        assert_eq!(fresh(NOW - DAY + 1, "https://r.example"), Ok(vec![]));
+        assert_eq!(fresh(NOW - DAY, "https://r.example").unwrap_err().contains("an old copy"), true);
+        // Another registry, one whose name only starts alike or has spaces in it, and another
+        // kind from the same registry: each has its own.
+        assert_eq!(fresh(5, "https://r.example.org"), Ok(vec![format!("warning: the catalog at https://r.example.org was signed {} days ago (1970-01-01 00:00 UTC): a registry signs its catalog anew within 30 days, so this may be an old copy, without a plugin's latest fix", NOW / DAY)]));
+        assert_eq!(fresh(NOW, "https://r.example/a b  c"), Ok(vec![]));
+        assert!(fresh(NOW - 1, "https://r.example/a b  c").is_err());
+        assert_eq!(fresh(NOW - 1, "https://r.example/a b"), Ok(vec![]));
+        let vendors = serde_json::json!({ "format": 1, "kind": "vendors", "issued": 7 });
+        assert_eq!(catalog_fresh(&vendors, "vendors", "URL", "https://r.example", true, Some(&record), 7), Ok(vec![]));
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap(),
+            format!("plugins {} https://r.example\nplugins 5 https://r.example.org\nplugins {} https://r.example/a b  c\nplugins {} https://r.example/a b\nvendors 7 https://r.example\n", NOW - DAY + 1, NOW, NOW - 1)
+        );
+        // No record to keep it in: every one is taken, and nothing is written anywhere.
+        let none = |issued: u64| catalog_fresh(&cat(issued), "plugins", "URL", "https://r.example", true, None, NOW);
+        assert_eq!((none(NOW), none(NOW - DAY)), (Ok(vec![]), Ok(vec![])));
+        // A registry's name that is no line is not written.
+        assert_eq!(fresh(NOW, "https://r.example\nplugins 9 https://other"), Ok(vec![]));
+        assert_eq!(fresh(NOW, "https://r.example\r"), Ok(vec![]));
+        assert_eq!(std::fs::read_to_string(&record).unwrap().lines().count(), 5);
+        // Lines that are not the record's are passed over, and the last line for a registry counts.
+        std::fs::write(&record, "\n\nplugins\nplugins x https://q.example\nplugins 10\nvendors 99 https://q.example\nplugins 20 https://q.example\nplugins 30 https://q.example\n 40 https://q.example\n").unwrap();
+        assert!(fresh(29, "https://q.example").unwrap_err().contains("an old copy"));
+        assert!(fresh(30, "https://q.example").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // What a signed catalog must say of itself, and what is said of one that is old.
+    #[test]
+    fn q2032_a_catalog_says_what_it_is_and_when_it_was_signed() {
+        let dir = record_dir("says");
+        let record = dir.join("catalogs.txt");
+        let ask = |j: serde_json::Value, must: bool, record: Option<&std::path::Path>| catalog_fresh(&j, "plugins", "URL", "https://r.example", must, record, NOW);
+        // Its kind: the one asked for; none only where it need not say; another, or no text, never.
+        assert_eq!(ask(serde_json::json!({ "kind": "plugins", "issued": NOW }), true, None), Ok(vec![]));
+        assert_eq!(ask(serde_json::json!({ "issued": NOW }), false, None), Ok(vec![]));
+        assert_eq!(ask(serde_json::json!({ "issued": NOW }), true, None).unwrap_err(), "URL: the catalog does not say what it is (`kind`), as Quillo's own has since 0.9.4: an old copy of it is being served");
+        for must in [true, false] {
+            assert_eq!(ask(serde_json::json!({ "kind": "vendors", "issued": NOW }), must, None).unwrap_err(), "URL: signed as \"vendors\", not as a catalog of plugins: it is another file the same keys signed");
+            for (kind, shown) in [(serde_json::json!("Plugins"), "\"Plugins\""), (serde_json::json!("plugins "), "\"plugins \""), (serde_json::json!(""), "\"\""), (serde_json::json!(1), "1"), (serde_json::json!(["plugins"]), "[\"plugins\"]"), (serde_json::json!(false), "false"), (serde_json::json!("p".repeat(60)), &format!("\"{}...", "p".repeat(39)))] {
+                assert_eq!(ask(serde_json::json!({ "kind": kind, "issued": NOW }), must, None).unwrap_err(), format!("URL: signed as {}, not as a catalog of plugins: it is another file the same keys signed", shown));
+            }
+        }
+        // Its issue time: whole seconds, and nothing else.
+        for (issued, shown) in [(serde_json::json!("1797323460"), "\"1797323460\""), (serde_json::json!(-1), "-1"), (serde_json::json!(1.5), "1.5"), (serde_json::json!(true), "true"), (serde_json::json!([NOW]), "[1797323460]"), (serde_json::json!(""), "\"\"")] {
+            for must in [true, false] {
+                assert_eq!(ask(serde_json::json!({ "kind": "plugins", "issued": issued }), must, Some(&record)).unwrap_err(), format!("URL: the catalog's issue time (`issued`) is {}, not a time in seconds", shown));
+            }
+        }
+        // None: refused of Quillo's own; of another's said, until that registry has had one.
+        assert_eq!(ask(serde_json::json!({ "kind": "plugins" }), true, Some(&record)).unwrap_err(), "URL: the catalog carries no issue time (`issued`), as Quillo's own has since 0.9.4: an old copy of it is being served");
+        let note = vec!["note: the catalog at https://r.example carries no issue time (`issued`), so an old copy of it cannot be told from today's".to_string()];
+        assert_eq!(ask(serde_json::json!({ "kind": "plugins" }), false, Some(&record)), Ok(note.clone()));
+        assert_eq!(ask(serde_json::json!({ "plugins": [] }), false, None), Ok(note.clone()));
+        assert!(!dir.exists(), "nothing is kept of a catalog with no time");
+        assert_eq!(ask(serde_json::json!({ "issued": NOW }), false, Some(&record)), Ok(vec![]));
+        assert_eq!(
+            ask(serde_json::json!({ "kind": "plugins" }), false, Some(&record)).unwrap_err(),
+            format!("URL: the catalog carries no issue time (`issued`), and one signed on 2026-12-15 08:31 UTC was read from this registry before: an old copy of it is being served; if the registry did go back, remove its line from {}", record.display())
+        );
+        assert_eq!(ask(serde_json::json!({ "kind": "plugins" }), false, None), Ok(note));
+        // Its age: 30 days to the second is not said, a second more is; one from a clock ahead
+        // of this one is taken as new.
+        let aged = |age: u64| ask(serde_json::json!({ "kind": "plugins", "issued": NOW - age }), true, None).unwrap();
+        assert_eq!((aged(0), aged(29 * DAY), aged(CATALOG_AGE_SAID)), (vec![], vec![], vec![]));
+        assert_eq!(aged(CATALOG_AGE_SAID + 1), ["warning: the catalog at https://r.example was signed 30 days ago (2026-11-15 08:30 UTC): a registry signs its catalog anew within 30 days, so this may be an old copy, without a plugin's latest fix"]);
+        assert!(aged(400 * DAY)[0].contains("was signed 400 days ago (2025-11-10 08:31 UTC)"), "{:?}", aged(400 * DAY));
+        assert_eq!(ask(serde_json::json!({ "kind": "plugins", "issued": NOW + 400 * DAY }), true, None), Ok(vec![]));
+        assert_eq!(ask(serde_json::json!({ "kind": "plugins", "issued": u64::MAX }), true, None), Ok(vec![]));
+        // Old and older than the newest read: refused, which is the stronger of the two.
+        assert!(ask(serde_json::json!({ "kind": "plugins", "issued": NOW - 400 * DAY }), true, Some(&record)).unwrap_err().contains("an old copy is being served"));
+        assert_eq!((when(951_782_399), when(951_782_400)), ("2000-02-28 23:59 UTC".to_string(), "2000-02-29 00:00 UTC".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The record keeps the last 200 registries, and is neither read nor written where it is not
+    // this user's alone.
+    #[test]
+    fn q2032_the_record_is_this_users_alone_and_bounded() {
+        let dir = record_dir("record");
+        let record = dir.join("catalogs.txt");
+        for n in 0..RECORD_KEPT as u64 + 3 {
+            record_put(&record, "plugins", &format!("https://r{}.example", n), n + 1);
+        }
+        let text = std::fs::read_to_string(&record).unwrap();
+        assert_eq!(text.lines().count(), RECORD_KEPT);
+        assert_eq!((record_get(&record, "plugins", "https://r0.example"), record_get(&record, "plugins", "https://r2.example"), record_get(&record, "plugins", "https://r3.example"), record_get(&record, "plugins", "https://r202.example")), (None, None, Some(4), Some(203)));
+        // One read again moves to the end and is not counted twice.
+        record_put(&record, "plugins", "https://r3.example", 500);
+        assert_eq!(std::fs::read_to_string(&record).unwrap().lines().count(), RECORD_KEPT);
+        assert_eq!((record_get(&record, "plugins", "https://r3.example"), record_get(&record, "plugins", "https://r4.example"), record_get(&record, "vendors", "https://r4.example"), record_get(&record, "plugins", "https://r4.exampl")), (Some(500), Some(5), None, None));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no part file is left");
+        // No record: nothing read. A path with no folder above it: nothing written.
+        assert_eq!(record_get(&dir.join("none.txt"), "plugins", "https://r3.example"), None);
+        record_put(std::path::Path::new("/"), "plugins", "https://r3.example", 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The record a link to another file: not read, not written through.
+            let aside = dir.join("aside.txt");
+            std::fs::write(&aside, "plugins 900 https://r3.example\n").unwrap();
+            let linked = record_dir("linked");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let link = linked.join("catalogs.txt");
+            std::os::unix::fs::symlink(&aside, &link).unwrap();
+            assert_eq!(record_get(&link, "plugins", "https://r3.example"), None);
+            record_put(&link, "plugins", "https://r3.example", 901);
+            assert_eq!(std::fs::read_to_string(&aside).unwrap(), "plugins 900 https://r3.example\n");
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            // And so a catalog is taken as where there is no record.
+            assert_eq!(catalog_fresh(&serde_json::json!({ "kind": "plugins", "issued": 1 }), "plugins", "URL", "https://r3.example", true, Some(&link), 1), Ok(vec![]));
+            // A file others may write: not read. A folder others may write: nothing written.
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert_eq!(record_get(&record, "plugins", "https://r3.example"), None);
+            record_put(&record, "plugins", "https://r3.example", 501);
+            std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(record_get(&record, "plugins", "https://r3.example"), Some(500));
+            let open = record_dir("open");
+            std::fs::create_dir_all(&open).unwrap();
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+            record_put(&open.join("catalogs.txt"), "plugins", "https://r3.example", 1);
+            assert_eq!(std::fs::read_dir(&open).unwrap().count(), 0);
+            // A folder that cannot be made (a file is in its place): the install goes on.
+            record_put(&aside.join("under").join("catalogs.txt"), "plugins", "https://r3.example", 1);
+            // A record that cannot be renamed into place (a folder has its name): no part file left.
+            let taken = record_dir("taken");
+            std::fs::create_dir_all(taken.join("catalogs.txt").join("in")).unwrap();
+            std::fs::set_permissions(&taken, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(taken.join("catalogs.txt"), std::fs::Permissions::from_mode(0o700)).unwrap();
+            record_put(&taken.join("catalogs.txt"), "plugins", "https://r3.example", 1);
+            assert_eq!(std::fs::read_dir(&taken).unwrap().count(), 1, "no part file is left");
+            for d in [linked, open, taken] {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Where the record is: the user's cache folder, by the environment's own order; and a key
+    // of Quillo's own among those given.
+    #[test]
+    fn q2032_the_record_is_in_the_users_cache_folder() {
+        use std::path::PathBuf;
+        let env = |set: &'static [(&'static str, &'static str)]| move |k: &str| set.iter().find(|(n, _)| *n == k).map(|(_, v)| PathBuf::from(v));
+        assert_eq!(user_cache(&env(&[("XDG_CACHE_HOME", "/x"), ("HOME", "/h"), ("LOCALAPPDATA", "/l")])), Some(PathBuf::from("/x").join("quillo")));
+        assert_eq!(user_cache(&env(&[("HOME", "/h"), ("LOCALAPPDATA", "/l")])), Some(PathBuf::from("/h").join(".cache").join("quillo")));
+        assert_eq!(user_cache(&env(&[("LOCALAPPDATA", "/l")])), Some(PathBuf::from("/l").join("quillo")));
+        assert_eq!(user_cache(&env(&[("USERPROFILE", "/u")])), None);
+        // A registry on this machine keeps none, unless the tests' folder is named.
+        if std::env::var_os("QUILLO_CATALOG_RECORD_DIR").is_none() {
+            assert_eq!(catalog_record(true), None);
+            // Another registry's is in the user's cache, where this run has one.
+            let real = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+            let there = catalog_record(false);
+            assert_eq!(there.is_some(), user_cache(&real).is_some());
+            assert!(there.is_none_or(|p| p.is_absolute() && p.ends_with(std::path::Path::new("quillo").join("catalogs.txt"))));
+        }
+        let quillos = Keys::quillos();
+        assert!(quillos.has_quillos());
+        assert!(Keys { ed25519: quillos.ed25519.clone(), mldsa65: vec![] }.has_quillos());
+        assert!(Keys { ed25519: vec![vec![7; 32], quillos.ed25519[0].clone()], mldsa65: vec![] }.has_quillos());
+        assert!(!Keys { ed25519: vec![vec![7; 32]], mldsa65: quillos.mldsa65.clone() }.has_quillos());
+        assert!(!Keys { ed25519: vec![], mldsa65: vec![] }.has_quillos());
     }
 }
