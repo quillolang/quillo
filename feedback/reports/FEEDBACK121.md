@@ -22,8 +22,9 @@ with your recommendations") and their three items are done: Q-1950's two signatu
 `feedback121`, the site's files live), Q-1960's OpenSSL under Limer (live), Q-1962's HSTS
 (live). Since then, on branch `feedback123-130` (the user's decision 19 of 2026-12-15: one
 at a time, each with tests): Q-1951, Q-1954, Q-1955, then Q-1952, Q-1956, Q-1957 and Q-1959
-(the private crate's branch `feedback121`, commit `83e90f0`, and Quillo's side), each
-recorded under its finding. Open: Q-1953, Q-1958 (two pages), Q-1961, Q-1963 (Limer).
+(the private crate's branch `feedback121` and Quillo's side), then Q-1953's first step and
+Q-1958 (the website's branch `feedback121-lease-format`, not live), each recorded under
+its finding. Open: Q-1961, Q-1963 (Limer), and Q-1953's second step (not decided).
 The other findings are open. At the time of the audit nothing had been changed in
 `quillo-vault`, in Limer, on the VPS or in Quillo's source. The live vendor catalog
 (`https://quillolang.org/vendors/index.json`) lists no vendor today, so every vault finding
@@ -252,6 +253,32 @@ in the Paid packages guide, before the first vendor. Later, sign the lease's byt
 vendor sent them, so no second serializer has to agree. The trade-off of the second step:
 a new lease format number.
 
+**Fixed, its first step (2026-12-16; the website's branch `feedback121-lease-format`,
+commit `0028e17`, not live; the private crate's `feedback121`, `23f086f`):** the Paid
+packages guide has four new sections for a vendor: the license server (the four requests,
+their bodies, what each answer means to `quillo add`, to a start and to a running
+program, the vendor's `catalog.json`), the lease (fourteen fields and the signature),
+what the signature covers (the first line, one line of JSON with no spaces, the field
+order, the four limits always written, what is escaped, whole numbers, and what
+JavaScript's and Python's JSON writers need), and two test vectors under RFC 8032's
+first test key: a plain lease, and one sent in another order with an unknown field and
+text with marks. Three parties are held to the same bytes: the vault
+(`q1953_the_published_leases_are_signed_over_the_published_bytes`,
+`q1953_text_in_a_lease_is_escaped_as_the_guide_says`), the page, and an independent
+writer (the site's `tools/lease-vectors.test.mjs`: Node's own Ed25519 and JSON, no code
+of Quillo's, run by the site's new `guides` workflow). Measured: Node signs the
+published bytes to the published signatures; Python's `json.dumps` writes those bytes
+with `separators=(",", ":")` and `ensure_ascii=False`, and not with its defaults (the
+report's guess, now run); both write control characters as the vault does. Writing the
+page down found three things the pages had wrong or left out: `/vendors/` said Quillo
+sends "a hashed license check" (it posts the license key, which is why Q-1954 matters);
+both pages said the offline grace is 7 days by default (the vendor sets `grace_secs`,
+Quillo has none); and of a lease's four limits Quillo reads one (`max_components`) and
+carries three (`seats`, `tier`, `max_pages`), which the guide now says. **Not done, and
+not decided:** the second step, signing the bytes as the vendor sent them (a new lease
+format number). The guide's version ranges are the ones of Q-1956, so the page goes live
+with the release that holds them.
+
 ### Q-1954: a vendor's endpoint is not required to be https (LOW)
 
 **Category:** security.
@@ -421,6 +448,18 @@ key share (the vendor wraps the content key per lease) would stop one customer's
 opening the package for others, at the cost of a new lease format; it would not stop the
 customer who holds the lease.
 
+**Fixed (2026-12-16; the website's branch `feedback121-lease-format`, `0028e17`, not
+live):** the guide has a section "What a paid package resists" after the one on official
+builds: casual copying, and not a customer who holds a lease and wants the source, with
+the reason in one sentence (both halves of the key are on that machine once a lease has
+been; the dates follow its clock) and the consequence in another (a license made
+convenient to keep, not a safe: what must stay secret stays on the vendor's server).
+`/vendors/` said "buyers cannot bypass a license by editing Quillo's public MIT source
+or copying files between machines"; it now says what the mechanism does and has the same
+section, "What it does not hold". Checked by rendering both pages from a scratch copy of
+the site with Quillo 0.9.3. No code changed; the lease-specific key share stays a
+proposal.
+
 ### Q-1959: a release takes the vault's `main` as it is that minute, and the vault has one test (LOW)
 
 **Category:** limitation.
@@ -461,7 +500,8 @@ file's form, both checkouts held to it, and on Unix the two steps' scripts run a
 runs them on right and wrong files). Not changed: the crate builds on `ring` 0.17. **To
 know at a release:** the named commit must be reachable in the private repository (today
 it is on its branch `feedback121`, not merged into its `main`), and an update of the vault
-is now a change of that one line in Quillo.
+is now a change of that one line in Quillo. (The line has since moved to `23f086f`, the
+vault's commit with Q-1953's two tests: 19 tests.)
 
 ### Q-1960: quillolang.org refuses every post-quantum key exchange, and the cause is the VPS's OpenSSL (MEDIUM)
 
