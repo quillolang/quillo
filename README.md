@@ -408,3 +408,10 @@ and done again once the code runs. Others did this before us:
 ## License
 
 Quillo is released under the [MIT License](LICENSE).
+
+The table of the browser's interfaces that `quillo check` reads (`src/web_map_data.rs`) is made
+from the Web IDL of the web platform's specifications as collected by
+[webref](https://github.com/w3c/webref) (MIT License, Copyright (c) 2020 World Wide Web
+Consortium) and from MDN's [browser-compat-data](https://github.com/mdn/browser-compat-data)
+(CC0-1.0). The file carries the notice, and `scripts/web-map.mjs` writes it from the two
+packages, each held to its version and SHA-512.

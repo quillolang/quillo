@@ -5609,3 +5609,50 @@ route GET /theme = <html><head><title>start</title></head><body><Theme document=
     assert_eq!(v["report"], serde_json::json!(["Dark", "dark", "dark"]), "{}", v);
     assert_eq!(v["errors"], serde_json::json!([]), "{}", v);
 }
+
+/// One of the browser's own that this browser does not have, read by its bare name, is null,
+/// which is how a program tests for it; through `js("...")`, and called, it is the error it
+/// was (FEEDBACK124.md, Q-2018; branch feedback123-130).
+#[test]
+fn q2018_a_bare_name_the_browser_does_not_have_reads_as_null() {
+    const SRC: &str = r#"
+component Lacks() {
+    state out = ""
+    state start = navigator.quilloNope == null ? "none at start" : "?"
+    <div>
+        <button id="b" onclick={() => {
+            let missing = navigator.quilloNope
+            let class = window.QuilloNoSuchClass
+            let deep = navigator.quilloNope.further.still
+            let there = navigator.language
+            let by_js = js("navigator.quilloNope")
+            let called = navigator.quilloNope("x")
+            let shared = navigator.quilloNope != null ? "has it" : "has none"
+            out = `${missing == null} ${class == null} ${deep == null} ${there != null} ${is_err(by_js)} ${is_err(called)} ${shared}`
+        }}>b</button>
+        <p id="o">{out}</p>
+        <p id="s">{start}</p>
+    </div>
+}
+
+route GET /lacks = <html><head><title>start</title></head><body><Lacks/></body></html>
+"#;
+    let Some((v, _)) = in_chrome(
+        "q2018",
+        SRC,
+        r##"
+  const [w, d] = await open("/lacks");
+  const r = {};
+  await wait(() => d.getElementById("s").textContent !== "");
+  r.start = d.getElementById("s").textContent;
+  d.getElementById("b").click();
+  await wait(() => d.getElementById("o").textContent !== "");
+  r.out = d.getElementById("o").textContent;
+  return r;
+"##,
+    ) else {
+        return;
+    };
+    assert_eq!(v["start"], "none at start", "{}", v);
+    assert_eq!(v["out"], "true true true true true true has none", "{}", v);
+}

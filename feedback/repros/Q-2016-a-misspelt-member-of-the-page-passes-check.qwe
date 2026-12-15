@@ -1,0 +1,18 @@
+// Q-2016 A misspelt member of one of the page's objects, and a read-only one that is set, pass `quillo check`
+// mode: check
+// fixed-when: the browser's `Document` has no `querySelecter` (did you mean `querySelector`?)
+// fixed-when: `origin` of the browser's `Location` is read-only: it cannot be set
+// From FEEDBACK124.md (found on 0.9.0, f0a37a4), a study: the check has a value from the page
+// as anything, so both lines pass it and fail on the page, the first with "document.querySelecter
+// is not defined on this page" and the second with the browser's TypeError.
+
+component Find() {
+    state found = ""
+    <button onclick={() => {
+        let el = js("document.querySelecter", "#q")
+        found = `${el}`
+        js("location").origin = "https://example.org"
+    }}>{found}</button>
+}
+
+route GET / = <html><body><Find/></body></html>

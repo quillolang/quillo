@@ -122,6 +122,7 @@ pub mod sym;
 pub mod testing;
 pub mod udp;
 pub mod upload;
+pub mod web_map;
 pub mod thin;
 pub mod signed;
 pub mod tls;

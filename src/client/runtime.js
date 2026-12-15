@@ -3283,9 +3283,13 @@ B.js = meta((path, ...args) => {
 }, "js", null);
 // `Chart`, `Chart.defaults`: what a library's name (`client "...js" use Chart`)
 // holds on the page, its functions not called (branch js-libraries).
-B.js_value = (path) => {
+// One of the browser's own written bare (`navigator.share`, `window.Notification`) is null
+// where this browser has none, which is how a program tests for it; a library's name that is
+// not there is still an error, as its script did not load (FEEDBACK124.md, Q-2018; branch
+// feedback123-130).
+B.js_value = (path, bare) => {
   const [, v, missing] = jsPath(path, "js");
-  if (missing) return missing;
+  if (missing) return bare ? null : missing;
   return fromPage(v);
 };
 B.js_new = meta((path, ...args) => {

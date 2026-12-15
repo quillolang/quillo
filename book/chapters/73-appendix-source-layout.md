@@ -16,6 +16,8 @@ src/value.rs       values, maps, scopes
 src/error.rs       errors with a file and line
 src/record.rs      records: type User = { ... }, made, checked, in patterns
 src/check.rs       the static checker (quillo check, quillo run, the language server)
+src/web_map.rs     the browser's interfaces for the check: each one's members, and the browsers that lack one
+                   (its table, web_map_data.rs, is written by scripts/web-map.mjs from the standards' definitions)
 src/modules.rs     what each file of a program sees and takes, and `quillo fix`
 src/script.rs      run_script: code a program's users write, sandboxed
 src/native.rs      Rust in a program: .qwer files read, built, loaded and called;

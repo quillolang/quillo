@@ -2934,7 +2934,7 @@ pub const MODULES: &[&str] = &["json", "db", "http", "udp", "channel", "media", 
 /// takes them: `localStorage.setItem(k, v)`, `document.title = t` (FEEDBACK124.md, Q-2011 and
 /// Q-2012; branch feedback123-130; the user's decisions of 2026-12-15). With the classes of
 /// `BROWSER_GLOBALS` (`URL.new(href)`), they are the browser's roots: `browser_root`.
-const BROWSER_OBJECTS: &[&str] = &[
+pub(crate) const BROWSER_OBJECTS: &[&str] = &[
     "window", "document", "navigator", "location", "history", "screen", "localStorage", "sessionStorage", "console", "performance", "indexedDB", "caches", "customElements", "visualViewport",
 ];
 
@@ -3051,6 +3051,132 @@ mod browser_root_tests {
         assert!(!names(""));
         assert!(names("print(window)"));
     }
+}
+
+/// What a value from the page is, by the table of the browser's interfaces (`web_map`). It is
+/// kept beside the check's own types, which have a value from the page as anything: by the chain
+/// a value is read through (`document.body.style`) and by the `let` that holds one
+/// (FEEDBACK124.md, Q-2016; branch feedback123-130).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Page {
+    /// A value of an interface: `document`, what `document.querySelector(...)` gave.
+    Is(crate::web_map::Iface),
+    /// A class or a namespace by its own name: `URL`, `console`.
+    Named(crate::web_map::Iface),
+}
+
+/// A member by the interface it is written in and its name, or a class by its interface and "".
+type PageKey = (crate::web_map::Iface, &'static str);
+
+/// The members of that name a value of `p` may have (`Iface::may_have`), or a class's or a
+/// namespace's own.
+fn page_found(p: Page, name: &str) -> Vec<crate::web_map::Member> {
+    match p {
+        Page::Is(i) => i.may_have(name),
+        Page::Named(i) => i.member(name).into_iter().collect(),
+    }
+}
+
+/// What reading or calling `name` of `p` names that some browser lacks: its key, how a message
+/// names it, and those browsers. `found` is `page_found`'s for the two. Nothing is made where no
+/// browser lacks it, which is nearly every member a program reads.
+fn page_lack_of(p: Page, name: &str, found: &[crate::web_map::Member]) -> Option<(PageKey, String, Vec<&'static str>)> {
+    match (p, found) {
+        (_, [m]) if !m.lacks_any() => None,
+        (Page::Is(_), [m]) => Some(((m.of, m.name), format!("{}` of the browser's `{}", name, m.of.name()), m.lacks().collect())),
+        (Page::Named(c), [m]) => Some(((m.of, m.name), format!("{}.{}", c.name(), name), m.lacks().collect())),
+        // `window.Notification`: the class.
+        (Page::Is(i), []) if i == crate::web_map::window() => {
+            let (Page::Named(c) | Page::Is(c)) = page_root(name)?;
+            c.lacks_any().then(|| ((c, ""), c.name().to_string(), c.lacks().collect()))
+        }
+        _ => None,
+    }
+}
+
+/// The letters a name has, small and capital as one, as bits: two names within two changes of
+/// each other (a letter put in, left out, changed, or two swapped) differ in at most four of
+/// them, so most of an interface's names are set aside by one comparison and no distance is
+/// measured for them.
+fn page_letters(name: &str) -> u64 {
+    name.bytes().fold(0, |set, b| {
+        set | 1 << match b.to_ascii_lowercase() {
+            c @ b'a'..=b'z' => c - b'a',
+            c @ b'0'..=b'9' => 26 + c - b'0',
+            _ => 36,
+        }
+    })
+}
+
+/// What a near name for a member of one interface is looked for in: each name a value of it may
+/// have (its own, from above, and of each interface below it) with its letters, and whether it
+/// or one below has members by name that no table lists. Made once for an interface in a check:
+/// for an element that is some 4,000 names of 250 interfaces.
+struct PageNames {
+    names: Vec<(u64, &'static str)>,
+    named: bool,
+}
+
+/// How a member of a page's value is used where it is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageUse {
+    Read,
+    Call,
+}
+
+/// The longest chain `page_of` reads (`a.b().c.d`): past it nothing is said, as of a value the
+/// table does not know.
+const PAGE_CHAIN: usize = 32;
+
+/// Members every object of JavaScript's has, the three Quillo reads of any map (`nodes.len`),
+/// and the two of an error value, which any call to the page may give in place of its answer
+/// (`if is_err(stream) { note = stream.error }`): no interface lists them.
+const PAGE_ALWAYS: &[&str] = &["toString", "toLocaleString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "len", "keys", "values", "error", "message"];
+
+/// One of the browser's roots as the table has it: an object (`document`, a `Document`), a
+/// namespace (`console`) or a class (`URL`, `Image`).
+fn page_root(name: &str) -> Option<Page> {
+    match crate::web_map::object(name) {
+        Some(i) if i.is_namespace() => Some(Page::Named(i)),
+        Some(i) => Some(Page::Is(i)),
+        None => crate::web_map::class(name).map(Page::Named),
+    }
+}
+
+/// What a value from the page is where it is read: what the table says it is, the member that
+/// gave it if that may give null, and whether some browser lacks what gave it.
+type PageAt = (Page, Option<&'static str>, bool);
+
+/// What reading (`called` false) or calling a member of `now` gives, as a `PageAt`. None where
+/// the table does not say: an unknown member, a plain value, a Promise that is read and not
+/// waited for, interfaces below that do not agree.
+fn page_step(now: Page, name: &str, called: bool) -> Option<PageAt> {
+    use crate::web_map::Kind as K;
+    let found = match now {
+        Page::Named(i) if called && name == "new" => return (!i.is_namespace()).then_some((Page::Is(i), None, false)),
+        Page::Named(i) => i.member(name).filter(|m| m.is_static()).into_iter().collect(),
+        Page::Is(i) => {
+            let found = i.may_have(name);
+            // `window.URL`, `window.console`: the roots are the window's too.
+            if found.is_empty() && !called && i == crate::web_map::window() {
+                return page_root(name).map(|p| {
+                    let (Page::Named(c) | Page::Is(c)) = p;
+                    (p, None, c.lacks_any())
+                });
+            }
+            found
+        }
+    };
+    let first = found.first()?;
+    let operation = first.kind() == K::Operation;
+    if called != operation || (!called && first.promise()) {
+        return None;
+    }
+    if found.iter().any(|m| (m.kind() == K::Operation) != operation || m.gives() != first.gives() || m.promise() != first.promise() || (matches!(now, Page::Is(_)) && m.is_static())) {
+        return None;
+    }
+    let null = found.iter().find(|m| m.nullable()).map(|m| m.name);
+    Some((Page::Is(first.gives()?), null, found.len() == 1 && first.lacks_any()))
 }
 
 /// Whether a file's statements name one of the browser's roots where nothing of the file's has
@@ -4656,6 +4782,26 @@ struct Checker {
     /// binding its name has where it is sent (FEEDBACK89.md, Q-1392, found in review; branch
     /// feedback86-89).
     lit_bindings: HashMap<BKey, Expr>,
+    /// The `let`s that hold a value of one of the browser's interfaces, by where each is
+    /// declared: `let el = document.querySelector("#x")` is an `Element` where `el` is read.
+    /// Asked only in a program whose text has `js` or one of the browser's roots as a word
+    /// (`page_possible`), so another pays one test at each field and call (FEEDBACK124.md,
+    /// Q-2016; branch feedback123-130).
+    page_bindings: HashMap<BKey, Page>,
+    /// What each root's name is by the table, and what was found for each member a value does
+    /// not have (None: nothing is said of it; else the words after the message), so that a
+    /// name written a hundred times is looked up, or searched a near name for, once.
+    page_roots: std::cell::RefCell<HashMap<String, Option<Page>, crate::value::BuildFx>>,
+    page_missing: HashMap<(Page, String), Option<String>, crate::value::BuildFx>,
+    page_names: HashMap<Page, std::rc::Rc<PageNames>, crate::value::BuildFx>,
+    /// The members and classes some browser lacks that this check has seen read by themselves,
+    /// which is how a program tests for one (`if navigator.share != null`), and those it has
+    /// warned of: neither is said again (`page_lack`).
+    page_lack_tested: HashSet<PageKey>,
+    page_lack_said: HashSet<PageKey>,
+    /// The receiver of a chain from a root that was refused whole (`Element.prototype.click.call`):
+    /// its parts are not judged again one by one.
+    page_quiet: usize,
     /// Each `http.*` call as the walk read it, by where it is written: the function, when it may
     /// change another site with no key (`http_verdict`), for `idempotent_reaches_outside`.
     http_verdicts: HashMap<usize, Option<String>>,
@@ -5065,6 +5211,13 @@ impl Checker {
             alias_depth: std::cell::Cell::new(0),
             alias_work: std::cell::Cell::new(0),
             lit_bindings: HashMap::new(),
+            page_bindings: HashMap::new(),
+            page_roots: Default::default(),
+            page_missing: Default::default(),
+            page_names: Default::default(),
+            page_lack_tested: HashSet::new(),
+            page_lack_said: HashSet::new(),
+            page_quiet: 0,
             http_verdicts: HashMap::new(),
             main_key: None,
             services_pending: Vec::new(),
@@ -8646,32 +8799,346 @@ impl Checker {
     /// browser's roots, refused here too and with its words, as `js("window.eval", ...)` is
     /// (FEEDBACK28.md, Q-347). Said once, at the shortest chain that is refused
     /// (FEEDBACK124.md, Q-2014; branch feedback123-130).
-    fn browser_chain(&mut self, obj: &Expr, name: &str) {
+    /// Whether it said so.
+    fn browser_chain(&mut self, obj: &Expr, name: &str) -> bool {
         // Few names end a refused one, and none of those is 64 fields long: a chain of any
         // length costs each of its fields no more than this.
         if !crate::client::js_last_may_be_refused(name) {
-            return;
+            return false;
         }
         let (mut root, mut depth) = (obj, 0);
         while let Expr::Field(o, _, _) = root {
             root = o;
             depth += 1;
             if depth > 64 {
-                return;
+                return false;
             }
         }
-        let Expr::Ident(r, _) = root else { return };
+        let Expr::Ident(r, _) = root else { return false };
         if !browser_root(r) || self.lookup(r).is_some() || self.services.contains_key(r.as_str()) {
-            return;
+            return false;
         }
-        let Some((_, mut path)) = dotted_js_name(obj) else { return };
-        if crate::client::js_path_problem("js", &path).is_some() {
-            return;
+        let Some((_, mut path)) = dotted_js_name(obj) else { return false };
+        // (A chain is judged from its last member in, and what it is read of then says nothing
+        // more: `window.eval.call` is said here, as `window.eval`.)
+        if let Some(why) = crate::client::js_path_problem("js", &path) {
+            self.error(why);
+            return true;
         }
         path.push('.');
         path.push_str(name);
-        if let Some(why) = crate::client::js_path_problem("js", &path) {
-            self.error(why);
+        match crate::client::js_path_problem("js", &path) {
+            Some(why) => {
+                self.error(why);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What `e` is of the page's, where the table says, and the member that gave it if that may
+    /// give null: a root nothing of the program's has the name of, a `let` that holds one and
+    /// that nothing assigns again, what `js(...)` or `js_new(...)` names, and from there each
+    /// member read or called. The chain is read from its root out, in a loop (FEEDBACK124.md,
+    /// Q-2016; branch feedback123-130).
+    fn page_of(&self, e: &Expr) -> Option<PageAt> {
+        let mut steps: Vec<(&str, bool)> = Vec::new();
+        let mut at = e;
+        let mut now = loop {
+            if steps.len() > PAGE_CHAIN {
+                return None;
+            }
+            match at {
+                Expr::Field(o, n, _) => {
+                    steps.push((n.as_str(), false));
+                    at = o;
+                }
+                Expr::Call(f, args, _) => match &**f {
+                    Expr::Field(o, n, _) => {
+                        steps.push((n.as_str(), true));
+                        at = o;
+                    }
+                    Expr::Ident(f, _) if matches!(f.as_str(), "js" | "js_new") && self.binding(f).is_some_and(|v| &*v.file == "<builtin>") => {
+                        let path = match args.first()? {
+                            Expr::Lit(Lit::Str(path)) => path.to_string(),
+                            named => dotted_js_name(named)?.1,
+                        };
+                        break self.page_path(f, &path)?;
+                    }
+                    _ => return None,
+                },
+                Expr::Ident(n, _) => match self.binding(n) {
+                    // (Most programs hold none: nothing is made to ask.)
+                    Some(_) if self.page_bindings.is_empty() => return None,
+                    Some(v) if self.decl_reassigned(v.decl, n) => return None,
+                    Some(v) => break (*self.page_bindings.get(&(bid(v), n.to_string()))?, None, false),
+                    None if browser_root(n) && !self.services.contains_key(n.as_str()) => {
+                        let known = self.page_roots.borrow().get(n.as_str()).copied();
+                        let root = known.unwrap_or_else(|| {
+                            let root = page_root(n);
+                            self.page_roots.borrow_mut().insert(n.to_string(), root);
+                            root
+                        });
+                        break (root?, None, false);
+                    }
+                    None => return None,
+                },
+                _ => return None,
+            }
+        };
+        for (name, called) in steps.into_iter().rev() {
+            now = page_step(now.0, name, called)?;
+        }
+        Some(now)
+    }
+
+    /// What `js("a.b.c", ...)` gives, as `page_of`: the name's parts are read from the window,
+    /// and the last is called where it is a function. `js_new`'s names a class, and gives one.
+    fn page_path(&self, f: &str, path: &str) -> Option<PageAt> {
+        let mut now = (Page::Is(crate::web_map::window()), None, false);
+        let parts: Vec<&str> = path.split('.').collect();
+        if parts.len() > PAGE_CHAIN {
+            return None;
+        }
+        for (i, part) in parts.iter().enumerate() {
+            let last = i + 1 == parts.len();
+            now = match page_step(now.0, part, false) {
+                Some(read) => read,
+                None if last && f == "js" => page_step(now.0, part, true)?,
+                None => return None,
+            };
+        }
+        match (f, now.0) {
+            ("js_new", Page::Named(i)) => Some((Page::Is(i), None, false)),
+            ("js_new", _) => None,
+            _ => Some(now),
+        }
+    }
+
+    /// A member read or called on a value the table knows: one it does not have is said, with a
+    /// near name; one the runtime refuses of any of the page's objects is refused here, with its
+    /// words; and with `--strict-null`, a value that may be null. A member the table does not
+    /// know only warns: browsers add members faster than a table, and a page's scripts add more
+    /// (FEEDBACK124.md, Q-2016 and Q-2018; FEEDBACK76.md, Q-1133; branch feedback123-130).
+    fn page_use(&mut self, obj: &Expr, name: &str, how: PageUse) {
+        let Some((p, null, lacking)) = self.page_of(obj) else { return };
+        // Where the code runs on the server the root is refused, and that is all there is to say.
+        if self.on_the_server().is_some() {
+            return;
+        }
+        if crate::client::PAGE_DENY.contains(&name) {
+            self.error(format!("`{}` is not used from Quillo code: it runs text as code or HTML", name));
+            return;
+        }
+        // (The name is looked up once, here, for all that follows.)
+        let found = page_found(p, name);
+        if self.page_lacks(p, name, how, !found.is_empty()) {
+            return;
+        }
+        if let (true, Some(gave)) = (self.strict_null, null) {
+            self.warn(format!("`{}` may give null, and `.{}` is read of what it gave: test that for null first", gave, name));
+        }
+        // `document.title()`: text, a number or a boolean is not called.
+        if let (PageUse::Call, [m]) = (how, &found[..]) {
+            let what = match m.plain() {
+                crate::web_map::Plain::Text => "text",
+                crate::web_map::Plain::Number => "a number",
+                crate::web_map::Plain::Bool => "a boolean",
+                _ => "",
+            };
+            if m.kind() != crate::web_map::Kind::Operation && !what.is_empty() && !m.promise() {
+                self.warn(format!("`{}` of the browser's `{}` is {}, not a function: read it without `()`", name, m.of.name(), what));
+                return;
+            }
+        }
+        self.page_lack(obj, name, how, p, &found, lacking);
+    }
+
+    /// A field read or a method called, `obj.name`, before `obj` itself is read: what `js`
+    /// refuses of a chain from a root (`browser_chain`), and else what the table says of the
+    /// member (`page_use`). A chain refused whole is not judged again part by part.
+    fn page_member(&mut self, at: &Expr, obj: &Expr, name: &str, how: PageUse) {
+        let quiet = self.page_quiet != 0 && self.page_quiet == at as *const Expr as usize;
+        if quiet || self.browser_chain(obj, name) {
+            // (Held only while the chain goes on: at its root there is no part left to quiet.)
+            self.page_quiet = if matches!(obj, Expr::Field(..)) { obj as *const Expr as usize } else { 0 };
+        } else if self.page_possible {
+            self.page_use(obj, name, how);
+        }
+    }
+
+    /// A member or a class that some browser lacks (FEEDBACK124.md, Q-2018; branch
+    /// feedback123-130). Read by itself it is the test for it: null where the page has none.
+    /// Called, or read of further, with no such read before it, it is said once, at the first
+    /// of the chain that is lacking: `navigator.serviceWorker.register(...)` names
+    /// `serviceWorker`, and `register` only for a browser that has the one and not the other.
+    /// (A chain's last member is judged first, so what it is read of is seen here before that
+    /// is read by itself.)
+    /// `found` is `page_found`'s for `p` and `name`, and `lacking` whether some browser lacks
+    /// what gave `obj` (`page_of`): a program's members are nearly all in every browser, and
+    /// for those nothing more is read.
+    fn page_lack(&mut self, obj: &Expr, name: &str, how: PageUse, p: Page, found: &[crate::web_map::Member], lacking: bool) {
+        // What this is read of: a member (`navigator.serviceWorker`), or a class by its name.
+        let of = match obj {
+            Expr::Field(o, n, _) => Some((&**o, n.as_str())),
+            Expr::Call(f, ..) => match &**f {
+                Expr::Field(o, n, _) => Some((&**o, n.as_str())),
+                _ => None,
+            },
+            _ => None,
+        };
+        let above = match (of, p) {
+            (Some((o, n)), _) if lacking => self.page_of(o).and_then(|before| page_lack_of(before.0, n, &page_found(before.0, n))),
+            (None, Page::Named(c)) if c.lacks_any() => Some(((c, ""), c.name().to_string(), c.lacks().collect::<Vec<_>>())),
+            _ => None,
+        };
+        let mut said: Vec<&'static str> = Vec::new();
+        if let Some((key, what, browsers)) = above {
+            self.page_lacking(key, &what, &browsers);
+            said = browsers;
+        }
+        let Some((key, what, mut browsers)) = page_lack_of(p, name, found) else { return };
+        browsers.retain(|b| !said.contains(b));
+        if browsers.is_empty() {
+            return;
+        }
+        match how {
+            PageUse::Call => self.page_lacking(key, &what, &browsers),
+            // Read by itself: the test. (Said already, it stays said.)
+            PageUse::Read => {
+                if !self.page_lack_said.contains(&key) {
+                    self.page_lack_tested.insert(key);
+                }
+            }
+        }
+    }
+
+    /// Says once that `what` is not in `browsers`, unless the program read it by itself before.
+    fn page_lacking(&mut self, key: PageKey, what: &str, browsers: &[&'static str]) {
+        if self.page_lack_tested.contains(&key) || !self.page_lack_said.insert(key) {
+            return;
+        }
+        let names: Vec<&str> = browsers
+            .iter()
+            .map(|b| match *b {
+                "chrome" => "Chrome",
+                "firefox" => "Firefox",
+                "safari" => "Safari",
+                "webview_android" => "Android's web view",
+                _ => "iOS's web view",
+            })
+            .collect();
+        let list = match &names[..] {
+            [most @ .., last] if !most.is_empty() => format!("{} or {}", most.join(", "), last),
+            _ => names.concat(),
+        };
+        let test = if key.1.is_empty() { format!("`window.{}`", what) } else { "read, it".to_string() };
+        self.warn(format!("`{}` is not in {}: test for it before this ({} is null where the page has none)", what, list, test));
+    }
+
+    /// Says a member that `p` does not have, and whether it did. Not said: a member of every
+    /// object of JavaScript's, a Quillo function called as a method (`nodes.len()`), and, of an
+    /// interface with members by name that no table lists (a storage's keys, a form's controls,
+    /// the window's globals), a name that is near none it lists.
+    /// `found`: whether the table has a member of that name for it (`page_found`).
+    fn page_lacks(&mut self, p: Page, name: &str, how: PageUse, found: bool) -> bool {
+        let (Page::Is(i) | Page::Named(i)) = p;
+        // An instance's member read of the class is JavaScript's `undefined`, which is not said
+        // here: only a name no `URL` has at all.
+        let has = found || (matches!(p, Page::Named(_)) && matches!(name, "new" | "name" | "length"));
+        if has || PAGE_ALWAYS.contains(&name) || (how == PageUse::Call && self.binding(name).is_some()) {
+            return false;
+        }
+        if i == crate::web_map::window() && page_root(name).is_some() {
+            return false;
+        }
+        let key = (p, name.to_string());
+        let hint = match self.page_missing.get(&key) {
+            Some(hint) => hint.clone(),
+            None => {
+                let all = match self.page_names.get(&p) {
+                    Some(all) => all.clone(),
+                    None => {
+                        let (names, named): (Vec<&'static str>, bool) = match p {
+                            Page::Is(_) => (i.member_names().chain(i.below().flat_map(|b| b.own_names())).collect(), i.has_named() || i.below().any(|b| b.has_named())),
+                            Page::Named(_) => (i.member_names().collect(), false),
+                        };
+                        let all = std::rc::Rc::new(PageNames { names: names.into_iter().map(|n| (page_letters(n), n)).collect(), named });
+                        self.page_names.insert(p, all.clone());
+                        all
+                    }
+                };
+                // (A name not all ASCII is measured against each: its lower case may be another
+                // letter than its bytes say.)
+                let (letters, ascii) = (page_letters(name), name.is_ascii());
+                // The same letters in another case first (`getElementByID`), which `closest`
+                // leaves to whoever calls it; then a name within two changes.
+                let cased = all.names.iter().find(|(set, c)| *set == letters && c.eq_ignore_ascii_case(name)).map(|(_, c)| c.to_string());
+                let near = cased.or_else(|| closest(name, all.names.iter().filter(|(set, c)| !ascii || (c.len().abs_diff(name.len()) <= 2 && (set ^ letters).count_ones() <= 4)).map(|(_, c)| *c)));
+                let quiet = near.is_none() && all.named;
+                let hint = (!quiet).then(|| near.map(|n| format!(" (did you mean `{}`?)", n)).unwrap_or_default());
+                self.page_missing.insert(key, hint.clone());
+                hint
+            }
+        };
+        let Some(hint) = hint else { return false };
+        self.warn(format!("the browser's `{}` has no `{}`{}", i.name(), name, hint));
+        true
+    }
+
+    /// `location.origin = x`, `el.innerHTML = s`, `el.onclick = f` on a value the table knows:
+    /// what the runtime refuses to set is refused here with its words, and a member that is
+    /// read-only is an error (the browser's own is a TypeError). `given` is what is set.
+    fn page_set(&mut self, obj: &Expr, name: &str, given: T) {
+        let Some((p, ..)) = self.page_of(obj) else { return };
+        // (On the server the root is refused, as in `page_use`.)
+        if self.on_the_server().is_some() {
+            return;
+        }
+        // The runtime's test: any name that begins `on`, in any case.
+        let on = name.len() >= 2 && name.is_char_boundary(2) && name[..2].eq_ignore_ascii_case("on");
+        let found = page_found(p, name);
+        let fixed = found.first().filter(|_| found.iter().all(|m| m.readonly() && m.kind() != crate::web_map::Kind::Operation));
+        if crate::client::PAGE_DENY.contains(&name) {
+            self.error(format!("`{}` is not used from Quillo code: it runs text as code or HTML", name));
+        } else if matches!(name, "innerHTML" | "outerHTML" | "srcdoc") {
+            self.error(format!("`{}` is not set from Quillo code: it runs text as code or HTML", name));
+        } else if let Some(m) = fixed {
+            // (`navigator.onLine` too: that it is read-only says more than that it begins `on`.)
+            self.error(format!("`{}` of the browser's `{}` is read-only: it cannot be set", name, m.of.name()));
+        } else if on && given.bits == FN {
+            self.error(format!("`{}` is not set from Quillo code, as it would take text to run as code too: write x.addEventListener(\"{}\", f), or @{} on an element", name, &name[2..], &name[2..]));
+        } else if on {
+            self.error(format!("`{}` is not set from Quillo code: it runs text as code or HTML", name));
+        } else {
+            self.page_lacks(p, name, PageUse::Read, !found.is_empty());
+        }
+    }
+
+    /// The parts of what `js(...)` names, by the table: a member the one before does not have
+    /// is said as a bare name's is, and a class that `js` would call is told to be made
+    /// (`js(URL, "x")`: the browser refuses a class called without `new`).
+    fn js_path_members(&mut self, f: &str, path: &str) {
+        let mut now = Page::Is(crate::web_map::window());
+        let parts: Vec<&str> = path.split('.').collect();
+        // (On the server `js` itself is refused: nothing more is said of its name.)
+        if parts.len() > PAGE_CHAIN || self.on_the_server().is_some() {
+            return;
+        }
+        for (i, part) in parts.iter().enumerate() {
+            // The first part is the root, which `check_js_path` has looked at.
+            if i > 0 && self.page_lacks(now, part, PageUse::Read, !page_found(now, part).is_empty()) {
+                return;
+            }
+            now = match page_step(now, part, false) {
+                Some((next, ..)) => next,
+                None => return,
+            };
+        }
+        if let (true, Page::Named(i)) = (f == "js", now) {
+            if i.is_class() {
+                self.error(format!("`{}` is a class, and `js` would call it: `{}.new(...)` makes one, or `js_new({}, ...)`", path, path, path));
+            }
         }
     }
 
@@ -10935,6 +11402,13 @@ impl Checker {
                             self.fail_lets.insert((at.clone(), n.clone()), c);
                         }
                     }
+                    // A value of one of the browser's interfaces, for the members read of this
+                    // binding (`page_of`; FEEDBACK124.md, Q-2016; branch feedback123-130).
+                    if kind == Kind::Let && self.page_possible {
+                        if let Some((p, ..)) = self.page_of(e) {
+                            self.page_bindings.insert((at.clone(), n.clone()), p);
+                        }
+                    }
                     // Text or a small map, for what a request is sent with, by this binding
                     // (`http_verdict`; FEEDBACK89.md, Q-1392, found in review; branch feedback86-89).
                     if kind == Kind::Let && (matches!(e, Expr::Lit(Lit::Str(_) | Lit::Nil)) || matches!(e, Expr::Map(m) if m.len() <= 16)) {
@@ -10974,7 +11448,12 @@ impl Checker {
             Stmt::SetField(o, name, op, e, line) => {
                 self.line = *line;
                 let t = self.expr(o);
-                self.expr(e);
+                let given = self.expr(e);
+                // What the table of the browser's interfaces says of the member set
+                // (FEEDBACK124.md, Q-2016; branch feedback123-130).
+                if self.page_possible {
+                    self.page_set(o, name, given);
+                }
                 // `document.title = t` in a component's own body, not in a handler or @mount:
                 // the server renders the component first, where the page's are null, and the
                 // request stopped there (FEEDBACK76.md, Q-1135, for a name written bare;
@@ -13430,6 +13909,14 @@ impl Checker {
                 t
             }
             Expr::Field(obj, name, line) => {
+                // What the browser's own has by this name, before what it is read of is read:
+                // a chain is judged from its last member in (FEEDBACK124.md, Q-2014, Q-2016 and
+                // Q-2018; branch feedback123-130).
+                // (A program whose text has no such word has no such name: `page_possible`.)
+                if self.page_possible {
+                    self.line = *line;
+                    self.page_member(e, obj, name, PageUse::Read);
+                }
                 let t = self.expr(obj);
                 self.line = *line;
                 // In a component's body it reads as JavaScript's `?.` and gives the right
@@ -13440,7 +13927,6 @@ impl Checker {
                     self.warn(format!("`x?.{name}` is not optional chaining: `?` leaves on an error, and a component that can leave is remade on each change, which loses the focus of an input. A field of null is null, so write `x.{name}`"));
                 }
                 self.module_member(obj, name);
-                self.browser_chain(obj, name);
                 // Read past an error the call may give (FEEDBACK89.md, Q-1390; branch feedback86-89).
                 if t.bits & ERR != 0 && !t.vague() {
                     self.read_past_error(obj, t, name, false);
@@ -15682,6 +16168,10 @@ impl Checker {
                 if let Some(near) = closest(root, BROWSER_GLOBALS.iter().copied().chain(self.scripts.keys().map(String::as_str))) {
                     self.warn(format!("`{}`: `{}` is not a standard browser global (did you mean `{}`?)", fn_name, root, near));
                 }
+            } else if !self.scripts.contains_key(root) {
+                // One of the browser's own: its parts by the table (FEEDBACK124.md, Q-2016;
+                // branch feedback123-130).
+                self.js_path_members(fn_name, path);
             }
         }
     }
@@ -15859,7 +16349,7 @@ impl Checker {
         if let Expr::Field(obj, name, _) = callee {
             // `window.eval(text)`: refused as its read is (FEEDBACK124.md, Q-2014; branch
             // feedback123-130).
-            self.browser_chain(obj, name);
+            self.page_member(callee, obj, name, PageUse::Call);
             // `billing.later.invoice(args)`: the same call, made later; its id.
             if let Expr::Field(inner, later, _) = &**obj {
                 if let (Expr::Ident(m, _), "later") = (&**inner, later.as_str()) {

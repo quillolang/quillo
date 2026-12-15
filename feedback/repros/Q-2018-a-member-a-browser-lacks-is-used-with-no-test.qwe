@@ -1,0 +1,24 @@
+// Q-2018 A member some browser lacks is called with no test for it, and `quillo check` says nothing
+// mode: check
+// fixed-when: `share` of the browser's `Navigator` is not in Firefox or Android's web view: test for it before this
+// From FEEDBACK124.md (found on 0.9.0, f0a37a4), a study: `navigator.share` is not in Firefox, nor
+// in the web view Quillo's Android apps run in, so the first handler fails there. The second
+// tests for it first, by reading it, and is not warned of. (Written with the bare names of
+// Q-2011: on 0.9.0 the check stops at `navigator`, an unknown name there.)
+
+component Share() {
+    state said = ""
+    <div>
+        <button onclick={() => {
+            navigator.share({ title: "Quillo" })
+        }}>share</button>
+        <button onclick={() => {
+            if navigator.canShare != null {
+                navigator.canShare({ title: "Quillo" })
+                said = "can"
+            }
+        }}>{said}</button>
+    </div>
+}
+
+route GET / = <html><body><Share/></body></html>

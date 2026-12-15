@@ -1108,6 +1108,38 @@ component Theme() {
   and a route runs on the server: use it in a component's event handler or @mount ``).
   A plain `fn` that reads one may be called by a component; a route that calls it is
   told at the call.
+- `quillo check` knows what each of them has *(since 0.9.4)*, from a table of the
+  browser's interfaces built into Quillo: the web standards' own definitions, with which
+  browsers have each member. It follows a chain (`document.body.style`), what a call
+  gave (`document.querySelector("#x")`), a class made (`URL.new(href)`), a `let` that
+  holds one and is never assigned again, and what `js(...)` names:
+  - A member the object does not have is a warning with a near name: ``the browser's
+    `Document` has no `querySelecter` (did you mean `querySelector`?)``. It is a
+    warning and not an error, as browsers add members faster than a table does and a
+    page's own scripts add more. A storage's keys, a data set's, a form's controls and
+    the window's globals are names no table lists, so of those only a name near a real
+    one is said.
+  - Setting a read-only member is an error (`` `origin` of the browser's `Location` is
+    read-only: it cannot be set ``), and so is what the runtime refuses of any of the
+    page's objects: `el.innerHTML = s`, `el.insertAdjacentHTML(...)`, and
+    `el.onclick = f`, whose error names `el.addEventListener("click", f)` and `@click`.
+  - Text, a number or a boolean that is called is a warning (`document.title()`), and a
+    class handed to `js` is an error (`js(URL, href)`: `URL.new(href)` makes one).
+  - A member or a class that Chrome, Firefox, Safari, Android's web view or iOS's web
+    view does not have is a warning where it is called, or read through, with no test
+    before it: `` `share` of the browser's `Navigator` is not in Firefox or Android's
+    web view: test for it before this ``. The test is a read of it by itself, which is
+    null where the browser has none: `if navigator.share != null { ... }`,
+    `window.Notification != null`. (A `client` library's name that is not on the page
+    is still an error value: its script did not load.)
+  - With `--strict-null`, a member read of what may be null is a warning:
+    `document.querySelector("#x").focus()` is told to test what the call gave first.
+    The document's `body`, `head` and `documentElement` are there whenever a page's
+    code runs, and are not said.
+
+  A handler's parameter (`(e) => e.target.value`) and a `state` are not known to the
+  table, so nothing is said of them; nor is anything said on the server, where the
+  place is what is wrong.
 
 An ES module (`import`/`export`) gives names by exporting them, and `module` after the
 first word takes them. Nothing goes on `window`: what the module exports is kept in Quillo's runtime, where

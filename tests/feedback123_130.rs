@@ -315,6 +315,27 @@ mod q2011_the_browsers_names_written_bare {
         "window", "document", "navigator", "location", "history", "screen", "localStorage", "sessionStorage", "console", "performance", "indexedDB", "caches", "customElements", "visualViewport",
     ];
 
+    /// A member of `o` every browser has, to read, and one to call: since the table of the
+    /// browser's interfaces is read (Q-2016) a made-up member is said, so these are real ones.
+    fn real(o: &str) -> (&'static str, &'static str) {
+        match o {
+            "window" => ("innerWidth", "matchMedia(\"(min-width: 1px)\")"),
+            "document" => ("title", "hasFocus()"),
+            "navigator" => ("language", "sendBeacon(\"/seen\")"),
+            "location" => ("href", "reload()"),
+            "history" => ("length", "back()"),
+            "screen" => ("width", "toString()"),
+            "localStorage" | "sessionStorage" => ("length", "getItem(\"k\")"),
+            "console" => ("log", "log(1, \"two\")"),
+            "performance" => ("timeOrigin", "now()"),
+            "indexedDB" => ("open", "open(\"db\")"),
+            "caches" => ("open", "open(\"c\")"),
+            "customElements" => ("get", "get(\"x-a\")"),
+            "visualViewport" => ("width", "toString()"),
+            other => panic!("no member is listed for {}", other),
+        }
+    }
+
     /// `body` as a button's handler in a component a route shows.
     fn handler(body: &str) -> String {
         format!("component C() {{\n    <button onclick={{() => {{\n{}\n    }}}}>a</button>\n}}\nroute GET / = <html><body><C/></body></html>", body)
@@ -333,12 +354,27 @@ mod q2011_the_browsers_names_written_bare {
         );
         // Each object of the page: read, called, set.
         for o in OBJECTS {
-            assert_eq!(in_handler(&format!("        let a = {o}.x\n        let b = {o}.f(1, \"two\")\n        {o}.y = a ?? b\n        {o}.deep.er.z = 1")), Vec::<String>::new(), "{}", o);
+            let (read, call) = real(o);
+            assert_eq!(in_handler(&format!("        let a = {o}.{read}\n        let b = {o}.{call}")), Vec::<String>::new(), "{}", o);
+        }
+        // Set, and set through members: each of these takes a value.
+        for set in [
+            "window.name = \"w\"",
+            "document.title = \"t\"",
+            "location.href = \"/x\"",
+            "history.scrollRestoration = \"manual\"",
+            "localStorage.theme = \"dark\"",
+            "sessionStorage.theme = \"dark\"",
+            "document.body.style.color = \"red\"",
+            "document.documentElement.dataset.theme = \"dark\"",
+            "window.document.body.scrollTop = 0",
+        ] {
+            assert_eq!(in_handler(&format!("        {}", set)), Vec::<String>::new(), "{}", set);
         }
         // Classes of the Web platform: made with `.new`, their own functions called, read.
         assert_eq!(
             in_handler(
-                "        let u = URL.new(\"https://example.org/a?x=1\")\n        let q = URLSearchParams.new(\"a=1\").get(\"a\")\n        let stop = AbortController.new()\n        let bytes = Uint8Array.new(4)\n        let ws = WebSocket.new(\"wss://example.org\")\n        let blob = Blob.new([\"a\"])\n        let form = FormData.new()\n        let text = TextEncoder.new().encode(\"\u{e9}\")\n        let seen = IntersectionObserver.new((es) => null)\n        let can = CSS.supports(\"display\", \"grid\")\n        let may = Notification.permission\n        let made = URL.createObjectURL(blob)\n        let img = Image.new()"
+                "        let u = URL.new(\"https://example.org/a?x=1\")\n        let q = URLSearchParams.new(\"a=1\").get(\"a\")\n        let stop = AbortController.new()\n        let bytes = Uint8Array.new(4)\n        let ws = WebSocket.new(\"wss://example.org\")\n        let blob = Blob.new([\"a\"])\n        let form = FormData.new()\n        let text = TextEncoder.new().encode(\"\u{e9}\")\n        let seen = IntersectionObserver.new((es) => null)\n        let can = CSS.supports(\"display\", \"grid\")\n        let may = AbortSignal.timeout(5).aborted\n        let made = URL.createObjectURL(blob)\n        let img = Image.new()"
             ),
             Vec::<String>::new()
         );
@@ -385,11 +421,12 @@ mod q2011_the_browsers_names_written_bare {
         // A read is a read, as a `client` library's (`Chart.defaults`): the value as the page has
         // it, not waited for; a set goes to the object read.
         let b = bundle_of(&handler("        let w = window.innerWidth\n        document.title = `${w} ${Notification.permission}`\n        print(document)"));
-        for part in ["B.js_value(\"window.innerWidth\")", "B.js_value(\"Notification.permission\")", "B.js_value(\"document\")"] {
+        // (`,1`: one of the browser's own, null where this browser has none; Q-2018.)
+        for part in ["B.js_value(\"window.innerWidth\",1)", "B.js_value(\"Notification.permission\",1)", "B.js_value(\"document\",1)"] {
             assert!(b.contains(part), "{} is not in the bundle", part);
         }
         let b = bundle_of(&state("navigator.language"));
-        assert!(b.contains("B.js_value(\"navigator.language\")"), "the state's read is not in the bundle");
+        assert!(b.contains("B.js_value(\"navigator.language\",1)"), "the state's read is not in the bundle");
     }
 
     #[test]
@@ -402,7 +439,7 @@ mod q2011_the_browsers_names_written_bare {
         clean("let screen = 3\nfn history() {\n    return [1]\n}\nroute GET / = `${screen} ${history().len()}`");
         // In the bundle a local is the local.
         let b = bundle_of(&handler("        let location = \"here\"\n        print(location)"));
-        assert!(!b.contains("B.js_value(\"location\")"), "{}", b);
+        assert!(!b.contains("B.js_value(\"location\""), "{}", b);
         // Quillo's `crypto` is the module, everywhere; the browser's is `window.crypto`.
         clean("route GET / = crypto.sha256(\"x\")");
         assert_eq!(
@@ -667,7 +704,7 @@ mod q2011_the_browsers_names_written_bare {
         let page = |lets: &str, shown: &str| format!("component C() {{\n{}\n    <p>{}</p>\n}}\nroute GET / = <html><body><C/></body></html>", lets, shown);
         // Each object of the page, in a program that names no `js` (the quick look at its text).
         for o in OBJECTS {
-            says(&page(&format!("    let w = {o}.x"), "{w}"), &[&warned(3)]);
+            says(&page(&format!("    let w = {o}.{}", real(o).0), "{w}"), &[&warned(3)]);
         }
         says(&page("    let w = URL.new(\"https://example.org/\").pathname", "{w}"), &[&warned(3)]);
         // A state, a value that runs later, one not shown, and a name of the program's own: nothing.
@@ -712,6 +749,449 @@ mod q2011_the_browsers_names_written_bare {
                 }
                 _ => panic!("{} gave no error", f),
             }
+        }
+    }
+}
+
+// ---- FEEDBACK124, Q-2016 and Q-2018: what the table of the browser's interfaces says ------------
+// (The table itself is tested in src/web_map.rs; a bare read in a browser that has no such member,
+// in tests/feedback86_89_browser.rs.)
+
+mod q2016_the_table_of_the_browsers_interfaces {
+    use super::*;
+
+    /// `body` as a button's handler in a component a route shows.
+    fn handler(body: &str) -> String {
+        format!("component C() {{\n    state out = \"\"\n    <div><button onclick={{() => {{\n{}\n    }}}}>a</button>{{out}}</div>\n}}\nroute GET / = <html><body><C/></body></html>", body)
+    }
+
+    /// What `quillo check` says of `body` as a handler, less the unused names. Its first line is 4.
+    fn in_handler(body: &str) -> Vec<String> {
+        diags(&handler(body)).into_iter().filter(|d| !d.contains("unused variable")).collect()
+    }
+
+    fn strict(body: &str) -> Vec<String> {
+        let opts = quillo::check::Options { strict_null: true, ..Default::default() };
+        quillo::check::check_source_opts(&handler(body), "t.qwe", Path::new("."), opts).diagnostics.iter().map(shown).filter(|d| !d.contains("unused variable")).collect()
+    }
+
+    fn no(of: &str, name: &str, near: &str) -> String {
+        format!(" warning: the browser's `{}` has no `{}` (did you mean `{}`?)", of, name, near)
+    }
+
+    #[test]
+    fn a_member_an_interface_does_not_have_is_said_with_a_near_name() {
+        assert_eq!(
+            in_handler(
+                "        let a = document.querySelecter(\"#x\")\n        console.lg(\"x\")\n        let b = localStorage.getItm(\"k\")\n        document.body.style.colour = \"red\"\n        let c = window.inerWidth\n        let d = navigator.langauge\n        history.pushStat(null, \"\", \"/a\")\n        let e = URL.canParze(\"x\")\n        let f = location.hrf"
+            ),
+            [
+                format!("4{}", no("Document", "querySelecter", "querySelector")),
+                format!("5{}", no("console", "lg", "log")),
+                format!("6{}", no("Storage", "getItm", "getItem")),
+                format!("7{}", no("CSSStyleProperties", "colour", "color")),
+                format!("8{}", no("Window", "inerWidth", "innerWidth")),
+                format!("9{}", no("Navigator", "langauge", "language")),
+                format!("10{}", no("History", "pushStat", "pushState")),
+                format!("11{}", no("URL", "canParze", "canParse")),
+                format!("12{}", no("Location", "hrf", "href")),
+            ]
+        );
+        // What a call gave, a class made, and a member of a member: each is what the table says.
+        assert_eq!(
+            in_handler(
+                "        document.querySelector(\"#x\").focuss()\n        URL.new(\"https://example.org/\").hrf\n        document.documentElement.classList.ad(\"dark\")\n        navigator.clipboard.writeTxt(\"x\")\n        Image.new().scr = \"/a.png\"\n        AbortController.new().signal.aborded"
+            ),
+            [
+                format!("4{}", no("Element", "focuss", "focus")),
+                format!("5{}", no("URL", "hrf", "href")),
+                format!("6{}", no("DOMTokenList", "ad", "add")),
+                format!("7{}", no("Clipboard", "writeTxt", "writeText")),
+                format!("8{}", no("HTMLImageElement", "scr", "src")),
+                format!("9{}", no("AbortSignal", "aborded", "aborted")),
+            ]
+        );
+        // Written inside `js(...)`, bare and as text: the same.
+        assert_eq!(
+            in_handler("        let a = js(document.querySelecter, \"#x\")\n        let b = js(\"document.querySelecter\", \"#x\")\n        let c = js(\"localStorage.getItm\", \"k\")\n        let d = js_new(\"window.URL\", \"x\").hrf"),
+            [
+                format!("4{}", no("Document", "querySelecter", "querySelector")),
+                format!("5{}", no("Document", "querySelecter", "querySelector")),
+                format!("6{}", no("Storage", "getItm", "getItem")),
+                format!("7{}", no("URL", "hrf", "href")),
+            ]
+        );
+        // With nothing near it, an interface that lists all its members still says so.
+        assert_eq!(in_handler("        let a = navigator.zzzzzzzz"), ["4 warning: the browser's `Navigator` has no `zzzzzzzz`"]);
+        // Said for the first unknown part, not for what is read of it.
+        assert_eq!(in_handler("        let a = navigator.zzzzzzzz.yyyyyyyy.language"), ["4 warning: the browser's `Navigator` has no `zzzzzzzz`"]);
+    }
+
+    #[test]
+    fn what_a_value_may_have_is_not_said() {
+        // By a name no table lists: a storage's key, a data set's, a form's control, a global a
+        // page's script made. Of an interface below: what `querySelector` found is an `<input>`,
+        // a `<canvas>`, a `<video>`, a `<dialog>`. Every object's own, Quillo's reads of a map,
+        // and a Quillo function called as a method.
+        let body = [
+            "localStorage.theme = \"dark\"",
+            "let a = sessionStorage.cart",
+            "document.documentElement.dataset.theme = \"dark\"",
+            "let form = document.querySelector(\"form\")",
+            "form.email.value = \"a@b.c\"",
+            "form.reset()",
+            "window.gtag(\"event\", \"x\")",
+            "let b = window.dataLayer",
+            "let input = document.querySelector(\"input\")",
+            "input.focus()",
+            "input.select()",
+            "input.value = \"x\"",
+            "input.checked = true",
+            "let canvas = document.getElementById(\"c\")",
+            "let ctx = canvas.getContext(\"2d\")",
+            "ctx.fillStyle = \"red\"",
+            "ctx.fillRect(0, 0, 10, 10)",
+            "canvas.width = 300",
+            "document.querySelector(\"video\").play()",
+            "document.querySelector(\"video\").currentTime = 3",
+            "document.querySelector(\"dialog\").showModal()",
+            "document.querySelector(\"details\").open = true",
+            "document.querySelector(\"select\").selectedIndex = 0",
+            "document.querySelector(\"#x\").style.display = \"none\"",
+            "document.querySelector(\"#x\").style.setProperty(\"--x\", \"1\")",
+            "let nodes = document.querySelectorAll(\"p\")",
+            "out = `${nodes.len()} ${nodes.length} ${nodes.len} ${document.title.upper()} ${location.pathname.split(\"/\").len()}`",
+            "nodes.forEach((n) => { n.remove() })",
+            "let c = document.toString()",
+            "let d = URL.name",
+            "let rect = canvas.getBoundingClientRect()",
+            "out = `${rect.width} ${rect.top}`",
+            "window.addEventListener(\"resize\", () => { out = `${window.innerWidth}` })",
+            "document.addEventListener(\"keydown\", (e) => { out = e.key })",
+            "let io = IntersectionObserver.new((entries) => { out = \"seen\" })",
+            "io.observe(canvas)",
+            "let fd = FormData.new(form)",
+            "fd.append(\"a\", \"b\")",
+            "out = URLSearchParams.new(location.search).get(\"q\") ?? \"\"",
+            "let img = Image.new()",
+            "img.src = \"/a.png\"",
+            "Audio.new(\"/a.mp3\").volume = 0.5",
+            "let ws = WebSocket.new(\"wss://example.org\")",
+            "ws.send(\"x\")",
+            "document.activeElement.blur()",
+            "window.getComputedStyle(canvas).color",
+            "window.requestAnimationFrame(() => 1)",
+            "window.scrollTo(0, 0)",
+            "history.pushState(null, \"\", \"/a\")",
+            "navigator.clipboard.writeText(\"x\")",
+            "let dark = window.matchMedia(\"(prefers-color-scheme: dark)\").matches",
+            "CSS.supports(\"display\", \"grid\")",
+            "window.crypto.randomUUID()",
+            "TextEncoder.new().encode(\"x\")",
+            "URL.createObjectURL(Blob.new([\"x\"]))",
+            "document.dispatchEvent(CustomEvent.new(\"x\", { detail: 1 }))",
+            "let e = js(\"document.querySelector\", \"#x\")",
+            "let f = js(CSS.supports, \"display\", \"grid\")",
+            "let g = js_new(URL, \"https://example.org/\").href",
+            "console.log(a, b, c, d, dark, e, f, g, img, ws)",
+        ]
+        .map(|l| format!("        {}", l))
+        .join("\n");
+        assert_eq!(in_handler(&body), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_let_holds_what_it_was_given_until_something_assigns_it() {
+        assert_eq!(in_handler("        let el = document.querySelector(\"#x\")\n        el.focuss()"), [format!("5{}", no("Element", "focuss", "focus"))]);
+        // Through a second `let`, and one given by `js(...)`.
+        assert_eq!(
+            in_handler("        let doc = document\n        let el = doc.body\n        el.focuss()\n        let st = js(\"localStorage\")\n        st.getItm(\"k\")"),
+            [format!("6{}", no("HTMLElement", "focuss", "focus")), format!("8{}", no("Storage", "getItm", "getItem"))]
+        );
+        // Assigned again anywhere, it may be anything.
+        assert_eq!(in_handler("        let el = document.querySelector(\"#x\")\n        el = { focuss: () => 1 }\n        el.focuss()"), Vec::<String>::new());
+        // (Assigned after the read too: a loop or a later call of the handler reads the new one.)
+        assert_eq!(in_handler("        let el = document.querySelector(\"#x\")\n        el.focuss()\n        el = { focuss: () => 1 }"), Vec::<String>::new());
+        // A name of the program's own is the program's: a local, a parameter, a state, a map.
+        assert_eq!(in_handler("        let document = { querySelecter: (s) => s }\n        document.querySelecter(\"#x\")"), Vec::<String>::new());
+        assert_eq!(diags("fn f(navigator) {\n    return navigator.langauge\n}\nroute GET / = f({ langauge: \"en\" })"), Vec::<String>::new());
+        assert_eq!(in_handler("        let m = { titel: 1 }\n        out = `${m.titel}`"), Vec::<String>::new());
+        // A handler's parameter and a state are not known, so nothing is said of them.
+        assert_eq!(diags(&handler("        out = \"x\"").replace("onclick={() => {", "onclick={(e) => {\n        e.target.vlaue = 1")), Vec::<String>::new());
+        // What a call to the page gave may be an error value in its place: its `error` and its
+        // `message` are Quillo's reads (the fieldbook example's microphone).
+        assert_eq!(
+            in_handler("        let stream = js(\"navigator.mediaDevices.getUserMedia\", { audio: true })\n        if is_err(stream) {\n            out = `${stream.error} ${stream.message}`\n        } else {\n            out = `${stream.actve}`\n        }"),
+            [format!("8{}", no("MediaStream", "actve", "active"))]
+        );
+        // A `let` of another block with the same name is another.
+        assert_eq!(in_handler("        if out == \"\" {\n            let el = document.body\n            el.focus()\n        }\n        let el = { focuss: 1 }\n        out = `${el.focuss}`"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_read_only_member_is_not_set_and_one_that_forwards_is() {
+        assert_eq!(
+            in_handler("        location.origin = \"x\"\n        document.documentElement = null\n        navigator.onLine = true\n        URL.new(\"https://example.org/\").origin = \"x\"\n        let el = document.querySelector(\"#x\")\n        el.tagName = \"P\"\n        el.offsetWidth = 4"),
+            [
+                "4 `origin` of the browser's `Location` is read-only: it cannot be set",
+                "5 `documentElement` of the browser's `Document` is read-only: it cannot be set",
+                "6 `onLine` of the browser's `Navigator` is read-only: it cannot be set",
+                "7 `origin` of the browser's `URL` is read-only: it cannot be set",
+                "9 `tagName` of the browser's `Element` is read-only: it cannot be set",
+                "10 `offsetWidth` of the browser's `HTMLElement` is read-only: it cannot be set",
+            ]
+        );
+        // Set as the browser takes it: a plain attribute; one that forwards to another
+        // (`window.location`, an element's `style` and `classList`); one a page may replace; one
+        // only some interface below has to set; and a member no table lists.
+        assert_eq!(
+            in_handler(
+                "        location.href = \"/a\"\n        window.location = \"/b\"\n        document.location = \"/c\"\n        document.title = \"t\"\n        let el = document.querySelector(\"#x\")\n        el.style = \"color: red\"\n        el.classList = \"a b\"\n        el.id = \"y\"\n        el.value = \"v\"\n        el.scrollTop = 0\n        window.name = \"w\"\n        window.innerWidth = 3\n        localStorage.theme = \"dark\"\n        history.scrollRestoration = \"manual\""
+            ),
+            Vec::<String>::new()
+        );
+        // A member that is not there is said as a read's is, once.
+        assert_eq!(in_handler("        location.hrf = \"/a\""), [format!("4{}", no("Location", "hrf", "href"))]);
+    }
+
+    #[test]
+    fn what_the_runtime_refuses_of_a_pages_object_is_refused() {
+        const CODE: &str = "is not set from Quillo code: it runs text as code or HTML";
+        const USED: &str = "is not used from Quillo code: it runs text as code or HTML";
+        assert_eq!(
+            in_handler(
+                "        let el = document.querySelector(\"#x\")\n        el.innerHTML = \"<b>x</b>\"\n        el.outerHTML = \"<b>x</b>\"\n        document.querySelector(\"iframe\").srcdoc = \"<p>x</p>\"\n        el.onclick = () => 1\n        el.onclick = \"alert(1)\"\n        document.body.onload = out\n        el.insertAdjacentHTML(\"beforeend\", \"<b>\")\n        document.execCommand(\"copy\")\n        let c = el.constructor\n        el.setHTMLUnsafe(\"<b>\")\n        document.body.innerHTML += \"<i>\""
+            ),
+            [
+                format!("5 `innerHTML` {}", CODE),
+                format!("6 `outerHTML` {}", CODE),
+                format!("7 `srcdoc` {}", CODE),
+                "8 `onclick` is not set from Quillo code, as it would take text to run as code too: write x.addEventListener(\"click\", f), or @click on an element".to_string(),
+                format!("9 `onclick` {}", CODE),
+                format!("10 `onload` {}", CODE),
+                format!("11 `insertAdjacentHTML` {}", USED),
+                format!("12 `execCommand` {}", USED),
+                format!("13 `constructor` {}", USED),
+                format!("14 `setHTMLUnsafe` {}", USED),
+                format!("15 `innerHTML` {}", CODE),
+            ]
+        );
+        // What `js` already refuses by its name from a root is said once, with its words.
+        assert_eq!(in_handler("        document.write(\"x\")\n        window.eval(\"1\")"), ["4 `js` does not call document.write: it runs text as code", "5 `js` does not call window.eval: it runs text as code"]);
+        // Reading the HTML is not setting it, and a map of the program's own is the program's.
+        assert_eq!(in_handler("        out = document.body.innerHTML\n        out = document.body.outerHTML"), Vec::<String>::new());
+        assert_eq!(in_handler("        let m = { innerHTML: \"a\", onclick: 1 }\n        out = `${m.innerHTML} ${m.onclick}`"), Vec::<String>::new());
+    }
+
+    /// The near name is looked for among the names within two changes, by their letters first:
+    /// none that is near is lost by that, and a name asked twice is answered twice.
+    #[test]
+    fn a_near_name_is_found_whatever_the_slip_and_said_at_each_place() {
+        let on = |member: &str| in_handler(&format!("        let el = document.querySelector(\"#x\")\n        let v = el.{}", member));
+        // Two letters swapped, one left out, one put in, one changed, two changed, a capital.
+        for (slip, near) in [("foucs", "focus"), ("clasList", "classList"), ("classsList", "classList"), ("classLost", "classList"), ("clessLost", "classList"), ("classlist", "classList"), ("CLASSLIST", "classList")] {
+            assert_eq!(on(slip), [format!("5{}", no("Element", slip, near))], "{}", slip);
+        }
+        // (A capital alone is the commonest slip, and a document has members by name.)
+        assert_eq!(in_handler("        let a = document.getElementByID(\"x\")"), [format!("4{}", no("Document", "getElementByID", "getElementById"))]);
+        assert_eq!(in_handler("        let a = js(\"window.innerwidth\")"), [format!("4{}", no("Window", "innerwidth", "innerWidth"))]);
+        // Of an interface below (`value` is an `<input>`'s), and one from above (`Node`'s).
+        assert_eq!(on("vlaue"), [format!("5{}", no("Element", "vlaue", "value"))]);
+        assert_eq!(on("textContnt"), [format!("5{}", no("Element", "textContnt", "textContent"))]);
+        // Three changes away, letters no name has, a name not all ASCII, one past 64 letters,
+        // one letter: an element has members by name (a form's controls), so nothing is said.
+        let long = "x".repeat(65);
+        for far in ["clessLostt", "zqzqzq", "gr\u{f6}\u{df}e", long.as_str(), "q"] {
+            assert_eq!(on(far), Vec::<String>::new(), "{}", far);
+        }
+        // (A letter that is not ASCII is one change like another: the long s for an s.)
+        assert_eq!(on("focu\u{17f}"), [format!("5{}", no("Element", "focu\u{17f}", "focus"))]);
+        // The same on a value with no members by name: said, with no near name.
+        assert_eq!(in_handler("        let a = location.zqzqzq"), ["4 warning: the browser's `Location` has no `zqzqzq`"]);
+        assert_eq!(in_handler("        let a = location.gr\u{f6}\u{df}e"), ["4 warning: the browser's `Location` has no `gr\u{f6}\u{df}e`"]);
+        // Asked again, in the same handler and in another component: said again, the same.
+        let twice = "component A() {\n    <button onclick={() => {\n        document.titel = \"a\"\n        document.titel = \"b\"\n        location.zqzqzq = 1\n        location.zqzqzq = 2\n    }}>a</button>\n}\ncomponent B() {\n    <button onclick={() => {\n        document.titel = \"c\"\n    }}>b</button>\n}\nroute GET / = <html><body><A/><B/></body></html>";
+        assert_eq!(
+            diags(twice),
+            [
+                format!("3{}", no("Document", "titel", "title")),
+                format!("4{}", no("Document", "titel", "title")),
+                "5 warning: the browser's `Location` has no `zqzqzq`".to_string(),
+                "6 warning: the browser's `Location` has no `zqzqzq`".to_string(),
+                format!("11{}", no("Document", "titel", "title")),
+            ]
+        );
+    }
+
+    /// Where the table does not say what a value is, nothing is said of what is read of it:
+    /// interfaces below that do not agree, a name inside `js(...)` that no table lists, and a
+    /// `js_new` of what is no class.
+    #[test]
+    fn what_the_table_does_not_say_is_not_guessed() {
+        // `content` is a `<template>`'s fragment and a `<meta>`'s text.
+        assert_eq!(in_handler("        let a = document.querySelector(\"template\").content.querySelecter(\"p\")"), Vec::<String>::new());
+        // ...and where they agree, it is known: every `form` is a form.
+        assert_eq!(in_handler("        document.querySelector(\"input\").form.sumbit()"), [format!("4{}", no("HTMLFormElement", "sumbit", "submit"))]);
+        // A storage's key in the middle of what `js` names, and `js_new` of an object.
+        assert_eq!(in_handler("        let a = js(\"localStorage.theme.length\").nope\n        let b = js_new(\"window.document\").nope"), Vec::<String>::new());
+        // (`js` of the same object says it.)
+        assert_eq!(in_handler("        let b = js(\"window.document\").titel"), [format!("4{}", no("Document", "titel", "title"))]);
+    }
+
+    /// A class's own and a namespace's, set: read-only is an error, a name it has not is said,
+    /// and what the runtime refuses of any object is refused.
+    #[test]
+    fn a_member_of_a_class_or_a_namespace_that_is_set_is_judged_too() {
+        assert_eq!(
+            in_handler("        Notification.permission = \"granted\"\n        console.lg = 1\n        document.body.__proto__ = {}\n        document.body.constructor = 1"),
+            [
+                "4 `permission` of the browser's `Notification` is read-only: it cannot be set".to_string(),
+                format!("5{}", no("console", "lg", "log")),
+                "6 `__proto__` is not used from Quillo code: it runs text as code or HTML".to_string(),
+                "7 `constructor` is not used from Quillo code: it runs text as code or HTML".to_string(),
+            ]
+        );
+    }
+
+    /// A chain `js` refuses whole is said once, at the chain, and not again for each part of
+    /// it; the lines after it are judged as any other.
+    #[test]
+    fn a_chain_refused_whole_is_said_once_and_the_next_line_is_judged() {
+        assert_eq!(
+            in_handler(
+                "        window.eval.call(1)\n        document.querySelecter(\"a\")\n        Element.prototype.click.call(document.body)\n        document.titel = \"x\"\n        let f = window.eval.call.bind\n        let g = navigator.langauge"
+            ),
+            [
+                "4 `js` does not call window.eval: it runs text as code".to_string(),
+                format!("5{}", no("Document", "querySelecter", "querySelector")),
+                "6 `js` does not call Element.prototype.click.call: it steps around the checks on the page's functions".to_string(),
+                format!("7{}", no("Document", "titel", "title")),
+                "8 `js` does not call window.eval: it runs text as code".to_string(),
+                format!("9{}", no("Navigator", "langauge", "language")),
+            ]
+        );
+    }
+
+    /// Where the code runs on the server the place is what is wrong, and it is all that is said:
+    /// not the member's spelling too, a null it may give, or a browser that lacks it.
+    #[test]
+    fn on_the_server_only_the_place_is_said() {
+        says(
+            "server fn f() {\n    return js(\"document.querySelecter\", \"#x\")\n}\nroute GET /a = navigator.shar\nroute GET /b = document.querySelecter(\"a\").focuss()\nroute GET /c = navigator.share({ title: f() })\nroute GET /d {\n    location.origin = \"x\"\n    return 1\n}",
+            &[
+                "2 `js` calls the browser's JavaScript, and a `server fn` runs on the server: call it in a component's event handler or @mount",
+                "4 `navigator` is the browser's, and a route runs on the server: use it in a component's event handler or @mount",
+                "5 `document` is the browser's, and a route runs on the server: use it in a component's event handler or @mount",
+                "6 `navigator` is the browser's, and a route runs on the server: use it in a component's event handler or @mount",
+                "8 `location` is the browser's, and a route runs on the server: use it in a component's event handler or @mount",
+            ],
+        );
+        // The same lines in a handler: each is said.
+        assert_eq!(in_handler("        let a = navigator.shar\n        document.querySelecter(\"a\")").len(), 2);
+    }
+
+    #[test]
+    fn a_class_given_to_js_is_told_to_be_made() {
+        let made = |c: &str| format!("`{c}` is a class, and `js` would call it: `{c}.new(...)` makes one, or `js_new({c}, ...)`");
+        assert_eq!(
+            in_handler("        let a = js(URL, \"https://example.org/\")\n        let b = js(\"URL\", \"https://example.org/\")\n        let c = js(\"window.AbortController\")\n        let d = js(Image)"),
+            [format!("4 {}", made("URL")), format!("5 {}", made("URL")), format!("6 {}", made("window.AbortController")), format!("7 {}", made("Image"))]
+        );
+        // Made, a class's own function, a namespace's, and an interface nothing makes.
+        assert_eq!(
+            in_handler("        let a = js_new(URL, \"https://example.org/\")\n        let b = js(URL.canParse, \"x\")\n        let c = js(CSS.supports, \"display\", \"grid\")\n        let d = js(\"console.log\", 1)\n        let e = URL.new(\"https://example.org/\")\n        console.log(a, b, c, d, e)"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn strict_null_says_what_may_be_null_and_is_read_of() {
+        let body = "        document.querySelector(\"#x\").focus()\n        document.activeElement.blur()\n        let a = document.getElementById(\"c\").id\n        let b = localStorage.getItem(\"k\")\n        let c = document.documentElement.dataset\n        document.body.style.color = \"red\"\n        let p = window.parent.location\n        document.head.append(\"x\")\n        let el = document.querySelector(\"#x\")\n        el.focus()";
+        assert_eq!(
+            strict(body),
+            [
+                "4 warning: `querySelector` may give null, and `.focus` is read of what it gave: test that for null first",
+                "5 warning: `activeElement` may give null, and `.blur` is read of what it gave: test that for null first",
+                "6 warning: `getElementById` may give null, and `.id` is read of what it gave: test that for null first",
+            ]
+        );
+        // (The document's root, head and body and the window's parent are there for a page's own
+        // code, whatever the standard's text allows: lines 8 to 11.)
+        // Without `--strict-null` none is said.
+        assert_eq!(in_handler(body), Vec::<String>::new());
+    }
+
+    #[test]
+    fn text_a_number_or_a_boolean_is_not_called() {
+        assert_eq!(
+            in_handler("        document.title()\n        window.innerWidth()\n        navigator.onLine()\n        location.href(\"x\")"),
+            [
+                "4 warning: `title` of the browser's `Document` is text, not a function: read it without `()`",
+                "5 warning: `innerWidth` of the browser's `Window` is a number, not a function: read it without `()`",
+                "6 warning: `onLine` of the browser's `Navigator` is a boolean, not a function: read it without `()`",
+                "7 warning: `href` of the browser's `Location` is text, not a function: read it without `()`",
+            ]
+        );
+        // A function, a handler an attribute holds, and a Quillo function on what a read gave.
+        assert_eq!(in_handler("        document.createElement(\"p\")\n        document.body.onclick()\n        out = document.title.upper()"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_member_some_browser_lacks_is_said_once_unless_it_was_tested() {
+        const SHARE: &str = " warning: `share` of the browser's `Navigator` is not in Firefox or Android's web view: test for it before this (read, it is null where the page has none)";
+        const WORKER: &str = " warning: `serviceWorker` of the browser's `Navigator` is not in iOS's web view: test for it before this (read, it is null where the page has none)";
+        const NOTE: &str = " warning: `Notification` is not in Android's web view or iOS's web view: test for it before this (`window.Notification` is null where the page has none)";
+        // Called with no test: once, however often.
+        assert_eq!(in_handler("        navigator.share({ title: \"x\" })\n        navigator.share({ title: \"y\" })"), [format!("4{}", SHARE)]);
+        // Read by itself first, which is the test: in an `if`, in a `let`, in another handler above.
+        assert_eq!(in_handler("        if navigator.share != null {\n            navigator.share({ title: \"x\" })\n        }"), Vec::<String>::new());
+        assert_eq!(in_handler("        let can = navigator.share != null\n        if can { navigator.share({ title: \"x\" }) }"), Vec::<String>::new());
+        assert_eq!(in_handler("        let share = navigator.share\n        out = `${share}`"), Vec::<String>::new());
+        // Read of further is no test: said at the first of the chain that is lacking, and not
+        // again for what is read of it.
+        assert_eq!(in_handler("        navigator.serviceWorker.register(\"/sw.js\")\n        let c = navigator.serviceWorker.controller"), [format!("4{}", WORKER)]);
+        assert_eq!(in_handler("        let c = navigator.serviceWorker.controller\n        navigator.serviceWorker.register(\"/sw.js\")"), [format!("4{}", WORKER)]);
+        assert_eq!(in_handler("        if navigator.serviceWorker != null {\n            navigator.serviceWorker.register(\"/sw.js\")\n        }"), Vec::<String>::new());
+        // A class: by its name, and tested by the window's member of that name.
+        assert_eq!(in_handler("        Notification.requestPermission()\n        out = Notification.permission\n        let n = Notification.new(\"x\")"), [format!("4{}", NOTE)]);
+        assert_eq!(in_handler("        if window.Notification != null {\n            Notification.requestPermission()\n        }"), Vec::<String>::new());
+        assert_eq!(in_handler("        window.Notification.requestPermission()"), [format!("4{}", NOTE)]);
+        // What every one of the five has says nothing.
+        assert_eq!(in_handler("        navigator.clipboard.writeText(\"x\")\n        localStorage.setItem(\"k\", \"v\")\n        let u = URL.new(\"https://example.org/\")\n        document.querySelector(\"#x\").focus()"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_chain_past_the_longest_read_says_nothing_and_one_within_it_does() {
+        let up = |n: usize| format!("        let a = document.body{}.parentNod", ".parentNode".repeat(n));
+        assert_eq!(in_handler(&up(1)), ["4 warning: the browser's `Node` has no `parentNod` (did you mean `parentNode`?)"]);
+        // (32 members before the last are read, and no more.)
+        assert_eq!(in_handler(&up(31)).len(), 1);
+        assert_eq!(in_handler(&up(32)), Vec::<String>::new());
+        assert_eq!(in_handler(&up(200)), Vec::<String>::new());
+        // The same of a name `js` is given: 32 parts are read, and of more nothing is said.
+        let named = |n: usize| format!("        let a = js(\"window{}.document\").titel", ".self".repeat(n));
+        assert_eq!(in_handler(&named(1)), ["4 warning: the browser's `Document` has no `titel` (did you mean `title`?)"]);
+        assert_eq!(in_handler(&named(30)).len(), 1);
+        assert_eq!(in_handler(&named(31)), Vec::<String>::new());
+        assert_eq!(in_handler(&named(300)), Vec::<String>::new());
+        // Many chains in one program: each is read once from its root.
+        let many = (0..400).map(|_| "        document.body.parentNode.parentNode.parentNode.parentNode.normalize()").collect::<Vec<_>>().join("\n");
+        assert_eq!(in_handler(&many), Vec::<String>::new());
+    }
+
+    /// A read of one of the browser's own is told to give null where the browser has none
+    /// (`,1`), and a `client` library's name is not: its script did not load.
+    #[test]
+    fn a_bare_read_is_compiled_to_give_null_where_the_browser_has_none() {
+        let mut it = quillo::Interp::new(".");
+        it.load_source(
+            "client \"/chart.js\" use Chart\ncomponent C() {\n    state out = \"\"\n    <button onclick={() => {\n        let a = navigator.share\n        let b = window.Notification\n        let c = Chart.version\n        let d = document\n        let e = js(\"navigator.share\")\n        out = `${a} ${b} ${c} ${d} ${e}`\n    }}>{out}</button>\n}\nroute GET / = <html><body><C/></body></html>",
+            "case.qwe",
+        )
+        .unwrap_or_else(|e| panic!("{}", e));
+        let b = quillo::client::bundle(&it).unwrap_or_else(|e| panic!("{}", e));
+        for part in ["B.js_value(\"navigator.share\",1)", "B.js_value(\"window.Notification\",1)", "B.js_value(\"Chart.version\")", "B.js_value(\"document\",1)", "B.js(\"navigator.share\")"] {
+            assert!(b.contains(part), "{} is not in the bundle", part);
         }
     }
 }

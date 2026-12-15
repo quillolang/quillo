@@ -183,6 +183,32 @@ const TEXT_AS_CODE: &[&str] = &[
     "constructor",
     "__proto__",
 ];
+/// The members of any of the page's objects that the runtime does not read or call from Quillo
+/// code, by name: `FOREIGN_DENY` in runtime.js, which a test here holds this list to. `quillo
+/// check` says so where it knows a value is the page's (FEEDBACK124.md, Q-2016, and FEEDBACK76.md,
+/// Q-1133; branch feedback123-130).
+pub(crate) const PAGE_DENY: &[&str] = &[
+    "eval",
+    "Function",
+    "setTimeout",
+    "setInterval",
+    "execScript",
+    "execCommand",
+    "insertAdjacentHTML",
+    "setHTMLUnsafe",
+    "parseHTMLUnsafe",
+    "createContextualFragment",
+    "write",
+    "writeln",
+    "constructor",
+    "__proto__",
+    "prototype",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+];
+
 /// Functions that call or change another with no check of Quillo's between (`js_path_problem`).
 const AROUND: &[&str] = &[
     "Reflect.apply",
@@ -2701,6 +2727,24 @@ fn compact_js(js: &str, out: &mut String) {
     }
 }
 
+#[cfg(test)]
+mod page_deny_tests {
+    /// `PAGE_DENY` is the runtime's `FOREIGN_DENY`, name for name (FEEDBACK124.md, Q-2016; branch
+    /// feedback123-130).
+    #[test]
+    fn the_list_is_the_runtimes() {
+        let from = super::RUNTIME.find("const FOREIGN_DENY = [").expect("the runtime's list");
+        let list = &super::RUNTIME[from..];
+        let list = &list[list.find('[').unwrap() + 1..list.find("];").unwrap()];
+        let names: Vec<&str> = list.split(',').map(|n| n.trim().trim_matches('"')).filter(|n| !n.is_empty()).collect();
+        assert_eq!(names, super::PAGE_DENY);
+        // What `js_path_problem` refuses as text run as code is refused of any object too.
+        for n in super::TEXT_AS_CODE {
+            assert!(super::PAGE_DENY.contains(n), "{}", n);
+        }
+    }
+}
+
 /// Drops comment lines, blank lines and indentation.
 #[cfg(test)]
 fn minify_into(js: &str, out: &mut String) {
@@ -5123,7 +5167,7 @@ impl<'a> Compiler<'a> {
             // feedback123-130).
             if self.browser_root(name) {
                 self.js_name("js", Some(&Expr::Lit(Lit::Str(name.into()))))?;
-                let r = (format!("B.js_value({})", js_str(name)), false);
+                let r = (format!("B.js_value({},1)", js_str(name)), false);
                 self.globals.insert(name.to_string(), r.clone());
                 return Ok(r);
             }
@@ -7226,7 +7270,10 @@ impl<'a> Compiler<'a> {
                 // `Chart.defaults`: read from the library (branch js-libraries).
                 if let Some(path) = self.lib_path(e)? {
                     self.js_name("js", Some(&Expr::Lit(Lit::Str(path.as_str().into()))))?;
-                    return Ok(format!("B.js_value({})", js_str(&path)));
+                    // One of the browser's own: null where this browser has none (the runtime's
+                    // `js_value`; FEEDBACK124.md, Q-2018; branch feedback123-130).
+                    let bare = crate::check::dotted_js_name(e).is_some_and(|(root, _)| self.browser_root(root));
+                    return Ok(format!("B.js_value({}{})", js_str(&path), if bare { ",1" } else { "" }));
                 }
                 let o = self.expr(obj)?;
                 let (f, fb) = self.field_read(name);

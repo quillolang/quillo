@@ -91,7 +91,9 @@ Most expressions read as they would in JavaScript. The differences:
   handlers: `localStorage.setItem(k, v)`, `document.title = t`, `URL.new(href)` for
   `new URL(href)` *(since 0.9.4)*. The window's own functions take `window.`
   (`window.alert("hi")`), and `Math`, `JSON` and `Date` are Quillo's `math`, `json` and
-  `date`. See [JavaScript libraries](#javascript-libraries).
+  `date`. `quillo check` knows what each has: a misspelt member is said with a near
+  name (`document.querySelecter`), and one that a browser lacks is warned of where it is
+  used with no test. See [JavaScript libraries](#javascript-libraries).
 - A map keeps its keys in the order they were set, where a JavaScript object lists keys
   like `"1"` first: `keys({ b: 1, "1": 2 })` is `["b", "1"]`, in the browser too.
 - There are no semicolons to forget (`;` does separate statements on one line): a line
