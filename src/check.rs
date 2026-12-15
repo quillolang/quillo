@@ -3058,7 +3058,7 @@ mod browser_root_tests {
 /// a value is read through (`document.body.style`) and by the `let` that holds one
 /// (FEEDBACK124.md, Q-2016; branch feedback123-130).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Page {
+pub(crate) enum Page {
     /// A value of an interface: `document`, what `document.querySelector(...)` gave.
     Is(crate::web_map::Iface),
     /// A class or a namespace by its own name: `URL`, `console`.
@@ -3212,6 +3212,203 @@ pub(crate) fn js_gives_no_promise(path: &str) -> bool {
         Page::Named(i) => i.member(last).filter(|m| m.is_static()).into_iter().collect(),
     };
     !found.is_empty() && found.iter().all(page_gives_no_promise)
+}
+
+/// The browsers of a member's `lacks`, as a message names them: `Firefox or Android's web view`.
+fn page_browsers(browsers: &[&'static str]) -> String {
+    let names: Vec<&str> = browsers
+        .iter()
+        .map(|b| match *b {
+            "chrome" => "Chrome",
+            "firefox" => "Firefox",
+            "safari" => "Safari",
+            "webview_android" => "Android's web view",
+            _ => "iOS's web view",
+        })
+        .collect();
+    match &names[..] {
+        [most @ .., last] if !most.is_empty() => format!("{} or {}", most.join(", "), last),
+        _ => names.concat(),
+    }
+}
+
+// ---- For an editor: the members of a value from the page ------------------------------------
+// The language server completes and describes members from the table (FEEDBACK124.md, step 3
+// of its plan; branch feedback123-130). It reads a chain as text, so that a line half typed
+// (`document.`) is answered, and asks here what the chain is.
+
+/// What a member is, for an editor's list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PageMemberKind {
+    Method,
+    Property,
+    Constant,
+    /// A class or a namespace the window has by its name (`window.URL`).
+    Class,
+}
+
+/// A member as an editor offers it after `document.`: its name, what it is, and a line that
+/// says what it gives.
+pub(crate) struct PageMember {
+    pub(crate) name: &'static str,
+    pub(crate) kind: PageMemberKind,
+    pub(crate) detail: String,
+}
+
+/// What a chain written out is: `[("document", false), ("querySelector", true)]` for
+/// `document.querySelector(...)`, each part with whether it is called. `held` is what the first
+/// name holds where it is a `let` of the program's (`Local::page`); else the first name is one
+/// of the browser's roots. None where the table does not say, as `page_of`.
+pub(crate) fn page_chain(held: Option<Page>, parts: &[(&str, bool)]) -> Option<Page> {
+    let (&(first, called), rest) = parts.split_first()?;
+    if called || rest.len() >= PAGE_CHAIN {
+        return None;
+    }
+    let mut now = match held {
+        Some(p) => p,
+        None if browser_root(first) => page_root(first)?,
+        None => return None,
+    };
+    for &(name, called) in rest {
+        now = page_step(now, name, called)?.0;
+    }
+    Some(now)
+}
+
+/// What a member gives, in words: `an Element, or null`, `a Promise of text`.
+fn page_gives_said(m: &crate::web_map::Member) -> String {
+    use crate::web_map::Plain as P;
+    let what = match (m.gives(), m.plain()) {
+        (Some(i), _) => format!("`{}`", i.name()),
+        (None, P::Text) => "text".to_string(),
+        (None, P::Number) => "a number".to_string(),
+        (None, P::Bool) => "a boolean".to_string(),
+        (None, P::Nothing) => "nothing".to_string(),
+        (None, P::List) => "a list".to_string(),
+        (None, P::Any) => "any value".to_string(),
+        (None, P::Unknown) => "a value the table does not name".to_string(),
+    };
+    let what = if m.promise() { format!("a Promise of {}", what) } else { what };
+    if m.nullable() {
+        format!("{}, or null", what)
+    } else {
+        what
+    }
+}
+
+/// `method`, `read-only property`: the word for a member.
+fn page_member_word(m: &crate::web_map::Member) -> &'static str {
+    use crate::web_map::Kind as K;
+    match m.kind() {
+        K::Operation => "method",
+        K::Constant => "constant",
+        K::Attribute if m.readonly() => "read-only property",
+        K::Attribute => "property",
+    }
+}
+
+/// The members a value of `p` has, its own before those from above, each name once; of a
+/// class's or a namespace's name, its own (`URL.canParse`), its constants and `new`. Not the
+/// members of interfaces below (`value` of what `querySelector` found), which are too many to
+/// list; `page_member_doc` knows them.
+pub(crate) fn page_members(p: Page) -> Vec<PageMember> {
+    use crate::web_map::Kind as K;
+    let (i, named) = match p {
+        Page::Is(i) => (i, false),
+        Page::Named(i) => (i, true),
+    };
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    if named && i.is_class() {
+        seen.insert("new");
+        out.push(PageMember { name: "new", kind: PageMemberKind::Method, detail: format!("makes a `{}`", i.name()) });
+    }
+    for name in i.member_names() {
+        let Some(m) = i.member(name).filter(|_| seen.insert(name)) else { continue };
+        // On the name: what is its own, and constants (`Node.ELEMENT_NODE`); on a value: the rest.
+        if m.is_static() != named && m.kind() != K::Constant {
+            continue;
+        }
+        let kind = match m.kind() {
+            K::Operation => PageMemberKind::Method,
+            K::Constant => PageMemberKind::Constant,
+            K::Attribute => PageMemberKind::Property,
+        };
+        out.push(PageMember { name, kind, detail: format!("{} of `{}`: {}", page_member_word(&m), m.of.name(), page_gives_said(&m)) });
+    }
+    // `window.document`, `window.URL`: the roots are the window's too.
+    if !named && i == crate::web_map::window() {
+        for root in browser_roots().filter(|r| seen.insert(*r)) {
+            out.push(PageMember { name: root, kind: PageMemberKind::Class, detail: page_root_said(root) });
+        }
+    }
+    out
+}
+
+/// One of the browser's roots, in a line: ``the browser's `Document` `` for `document`.
+fn page_root_said(name: &str) -> String {
+    match page_root(name) {
+        Some(Page::Is(i)) => format!("the browser's `{}`", i.name()),
+        Some(Page::Named(i)) if i.is_namespace() => format!("the browser's `{}`", i.name()),
+        _ => format!("a class of the browser's: `{}.new(...)` makes one", name),
+    }
+}
+
+/// What a `let` holds, for an editor: ``the browser's `Element` ``.
+pub(crate) fn page_held_said(p: Page) -> String {
+    let (Page::Is(i) | Page::Named(i)) = p;
+    format!("the browser's `{}`", i.name())
+}
+
+/// What an editor says of one of the browser's roots written bare (`document`, `URL`), as
+/// markdown; None for any other name.
+pub(crate) fn page_root_doc(name: &str) -> Option<String> {
+    if !browser_root(name) {
+        return None;
+    }
+    let lacks = match page_root(name) {
+        Some(Page::Is(i) | Page::Named(i)) if i.lacks_any() => format!("\n\nNot in {}: test `window.{} != null` before using it.", page_browsers(&i.lacks().collect::<Vec<_>>()), name),
+        _ => String::new(),
+    };
+    Some(format!("```quillo\n{}\n```\nOne of the browser's own names, {}. It is there in the browser only: in a component's event handler, in `@mount`, in a `state`'s first value.{}", name, page_root_said(name), lacks))
+}
+
+/// What an editor says of the member `name` of a value of `p`, read or called, as markdown:
+/// what it is, the interface it is written in, what it gives, and the browsers that lack it.
+/// None where the table has no such member.
+pub(crate) fn page_member_doc(p: Page, name: &str) -> Option<String> {
+    use crate::web_map::Kind as K;
+    let (Page::Is(i) | Page::Named(i)) = p;
+    if matches!(p, Page::Named(_)) && name == "new" && i.is_class() {
+        return Some(format!("```quillo\n{0}.new(...)\n```\nMakes a `{0}`, as JavaScript's `new {0}(...)` does.", i.name()));
+    }
+    let found = page_found(p, name);
+    let Some(first) = found.first() else {
+        // `window.URL`, `window.document`.
+        return (p == Page::Is(crate::web_map::window())).then(|| page_root_doc(name)).flatten();
+    };
+    let call = if first.kind() == K::Operation { "(...)" } else { "" };
+    let mut said = format!("```quillo\n{}.{}{}\n```\nA {} of the browser's `{}`", first.of.name(), name, call, page_member_word(first), first.of.name());
+    // Written in an interface below the one the value is held as (`value` of an `Element`).
+    if matches!(p, Page::Is(_)) && !i.above().any(|a| a == first.of) {
+        let more = match found.len() - 1 {
+            0 => String::new(),
+            1 => " and of one other interface".to_string(),
+            n => format!(" and of {} other interfaces", n),
+        };
+        said.push_str(&format!("{}, which a value held as `{}` may be", more, i.name()));
+    }
+    said.push('.');
+    // What it gives, where every interface that has it says the same.
+    if found.iter().all(|m| m.gives() == first.gives() && m.plain() == first.plain() && m.promise() == first.promise() && m.nullable() == first.nullable()) {
+        said.push_str(&format!(" It gives {}.", page_gives_said(first)));
+    }
+    if let [m] = &found[..] {
+        if m.lacks_any() {
+            said.push_str(&format!("\n\nNot in {}: test for it before this (read, it is null where the page has none).", page_browsers(&m.lacks().collect::<Vec<_>>())));
+        }
+    }
+    Some(said)
 }
 
 /// Whether a file's statements name one of the browser's roots where nothing of the file's has
@@ -3676,6 +3873,10 @@ pub struct Local {
     /// Written as a statement of its block (`let`, `state`), so it lasts as
     /// long as that block; else its scope starts on `line`.
     pub statement: bool,
+    /// What the table of the browser's interfaces says it holds, for a `let` set from the page
+    /// and never assigned again (`let el = document.querySelector("#x")`): an editor offers
+    /// and describes its members by this (FEEDBACK124.md, step 3; branch feedback123-130).
+    pub(crate) page: Option<Page>,
 }
 
 #[derive(Default, Debug)]
@@ -7634,6 +7835,18 @@ impl Checker {
         self.scope_ids.push(self.scope_serial);
     }
 
+    /// What the table says a `let` holds where its scope ends, for an editor (`Local::page`):
+    /// what it was set from, if it was never assigned again. Kept out of `pop`, which every
+    /// scope of every program runs (FEEDBACK124.md, step 3; branch feedback123-130).
+    #[cold]
+    #[inline(never)]
+    fn page_held(&self, v: &Var, name: &str) -> Option<Page> {
+        if self.decl_reassigned(v.decl, name) {
+            return None;
+        }
+        self.page_bindings.get(&(bid(v), name.to_string())).copied()
+    }
+
     fn pop(&mut self) {
         let depth = self.scopes.len().saturating_sub(1);
         while self.sql_vars.last().map_or(false, |(d, _, _)| *d > depth) {
@@ -7660,7 +7873,9 @@ impl Checker {
                     let detail = var_detail(&name, &v);
                     let (file, line, end) = (v.file.to_string(), v.line, self.line.max(v.line));
                     let statement = matches!(v.kind, Kind::Let | Kind::State);
-                    self.out.locals.push(Local { name: name.clone(), file, line, end, detail, statement });
+                    // (Most programs hold no value of the page's: nothing is asked.)
+                    let page = if self.page_bindings.is_empty() { None } else { self.page_held(&v, &name) };
+                    self.out.locals.push(Local { name: name.clone(), file, line, end, detail, statement, page });
                 }
                 if v.kind == Kind::Let && !v.used && !name.starts_with('_') && self.quiet == 0 {
                     self.unused.push((v.file.clone(), v.line, name));
@@ -8820,7 +9035,17 @@ impl Checker {
     /// is an error, as `js(...)` is there and with its words (FEEDBACK108.md, Q-1650); where it
     /// may run in the browser (a component, a handler, a prop, a plain fn) nothing is said
     /// (FEEDBACK124.md, Q-2014; branch feedback123-130).
+    /// (Cold and never inlined: it is one name in thousands, and its editor's record is kept
+    /// out of the place every name of every program is read at; branch feedback123-130.)
+    #[cold]
+    #[inline(never)]
     fn browser_root_here(&mut self, name: &str) {
+        // For an editor: the name is the browser's on this line, and not a word of the page's
+        // text that happens to be one (`<p>Order history</p>`) (FEEDBACK124.md, step 3; branch
+        // feedback123-130).
+        if !self.quiet_mode() && self.references {
+            self.out.references.push(Reference { file: self.file.to_string(), line: self.line, name: name.to_string(), def: None, detail: page_root_said(name) });
+        }
         if let Some(place) = self.on_the_server() {
             let place = match place {
                 "at the top level" => "the top level",
@@ -9053,20 +9278,7 @@ impl Checker {
         if self.page_lack_tested.contains(&key) || !self.page_lack_said.insert(key) {
             return;
         }
-        let names: Vec<&str> = browsers
-            .iter()
-            .map(|b| match *b {
-                "chrome" => "Chrome",
-                "firefox" => "Firefox",
-                "safari" => "Safari",
-                "webview_android" => "Android's web view",
-                _ => "iOS's web view",
-            })
-            .collect();
-        let list = match &names[..] {
-            [most @ .., last] if !most.is_empty() => format!("{} or {}", most.join(", "), last),
-            _ => names.concat(),
-        };
+        let list = page_browsers(browsers);
         let test = if key.1.is_empty() { format!("`window.{}`", what) } else { "read, it".to_string() };
         self.warn(format!("`{}` is not in {}: test for it before this ({} is null where the page has none)", what, list, test));
     }

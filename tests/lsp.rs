@@ -1114,3 +1114,171 @@ fn a_security_warning_is_an_error_under_a_policy_that_says_secure() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// FEEDBACK124, step 3 (branch feedback123-130): the members of the browser's objects are offered
+/// after `document.` and described on hover, from the table of the browser's interfaces the check
+/// reads. A chain is followed (`document.body.style.`), a call's result (`document.querySelector(...)`),
+/// a class (`URL.`), a `let` that holds one of the page's values, and a name inside `js("...")`.
+/// A name of the program's comes first, and a word of a page's text is not the browser's.
+#[test]
+fn the_browsers_members_are_offered_and_described() {
+    let dir = std::env::temp_dir().join(format!("quillo-lsp-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let src = "component C() {\n    state out = \"\"\n    <button onclick={() => {\n        let el = document.querySelector(\"#a\")\n        let u = URL.new(\"https://example.org/\")\n        el.focus()\n        out = `${document.title} ${u.href} ${window.innerWidth} ${navigator.share != null}`\n        let history = [1]\n        out = str(history.len())\n    }}>{out}</button>\n    <p>Order history and the document.title</p>\n}\nroute GET / = <html><body><C/></body></html>\nfn screen() {\n    return { width: 1 }\n}\nclient \"/p.js\" use performance\ncomponent D() {\n    <button onclick={() => {\n        let el = document.querySelector(\"#a\")\n        el.select()\n        el.submit()\n        let w = window.URL\n    }}>x</button>\n}\n";
+    std::fs::write(dir.join("main.qwe"), src).unwrap();
+    let uri = format!("file://{}/main.qwe", dir.display());
+    let mut c = Client::start();
+    let mut notes = Vec::new();
+    c.request("initialize", json!({ "capabilities": {} }), &mut notes);
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri, "languageId": "quillo", "version": 1, "text": src } }));
+    let mut version = 1;
+    // What is offered at the end of `typed`, written in place of line `line`: each item as
+    // (label, kind, detail), in the order an editor lists them.
+    let mut offered = |line: usize, typed: &str| -> Vec<(String, u64, String)> {
+        version += 1;
+        let text = src.lines().enumerate().map(|(i, l)| if i == line { typed } else { l }).collect::<Vec<_>>().join("\n");
+        c.notify("textDocument/didChange", json!({ "textDocument": { "uri": uri, "version": version }, "contentChanges": [{ "text": text }] }));
+        let items = c.request("textDocument/completion", json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": typed.encode_utf16().count() } }), &mut notes);
+        let mut items: Vec<(String, (String, u64, String))> = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| (i["sortText"].as_str().unwrap_or("~").to_string(), (i["label"].as_str().unwrap().to_string(), i["kind"].as_u64().unwrap(), i["detail"].as_str().unwrap_or("").to_string())))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items.into_iter().map(|i| i.1).collect()
+    };
+    let has = |items: &[(String, u64, String)], label: &str| items.iter().find(|i| i.0 == label).map(|i| (i.1, i.2.clone()));
+    let place = |items: &[(String, u64, String)], label: &str| items.iter().position(|i| i.0 == label).unwrap_or_else(|| panic!("no {}", label));
+
+    // An object: its methods (2), properties (10), each with the interface it is written in and
+    // what it gives; its own before those from above; nothing of a class's own.
+    let doc = offered(5, "        document.");
+    assert_eq!(has(&doc, "querySelector"), Some((2, "method of `Document`: `Element`, or null".into())));
+    assert_eq!(has(&doc, "title"), Some((10, "property of `Document`: text".into())));
+    assert_eq!(has(&doc, "URL"), Some((10, "read-only property of `Document`: text".into())));
+    assert_eq!(has(&doc, "appendChild"), Some((2, "method of `Node`: `Node`".into())));
+    assert_eq!(has(&doc, "addEventListener"), Some((2, "method of `EventTarget`: nothing".into())));
+    assert!(place(&doc, "title") < place(&doc, "appendChild") && place(&doc, "appendChild") < place(&doc, "addEventListener"));
+    assert!(has(&doc, "ELEMENT_NODE") == Some((21, "constant of `Node`: a number".into())));
+    assert!(has(&doc, "canParse").is_none() && has(&doc, "new").is_none() && has(&doc, "print").is_none() && has(&doc, "out").is_none());
+    // Each name once, though an interface above writes it again.
+    let mut names: Vec<&str> = doc.iter().map(|i| i.0.as_str()).collect();
+    let all = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), all);
+
+    // A chain, a call's result (a `)` in its text passed over), a `let` that holds one, a class
+    // made, a Promise said, and the same inside `js("...")` and after text of any script.
+    let style = offered(5, "        document.body.style.");
+    assert_eq!(has(&style, "backgroundColor"), Some((10, "property of `CSSStyleDeclaration`: text".into())));
+    let found = offered(5, "        document.querySelector(\"a)b\").");
+    assert_eq!(has(&found, "getAttribute"), Some((2, "method of `Element`: text, or null".into())));
+    assert!(has(&found, "querySelector").is_some() && has(&found, "title").is_none());
+    assert_eq!(offered(5, "        el."), found);
+    assert_eq!(offered(5, "        document.querySelector(`a${\"(\"}`).closest(\"(\")."), found);
+    // Calls inside a call's arguments are passed over with it, however deep.
+    assert_eq!(offered(5, "        document.querySelector(str(1))."), found);
+    assert_eq!(offered(5, "        document.querySelector(a(b(1), c(\")\"))).closest(d())."), found);
+    let made = offered(5, "        u.");
+    assert_eq!(has(&made, "href"), Some((10, "property of `URL`: text".into())));
+    assert_eq!(has(&made, "origin"), Some((10, "read-only property of `URL`: text".into())));
+    assert!(has(&made, "canParse").is_none() && has(&made, "new").is_none());
+    assert_eq!(offered(5, "        URL.new(\"https://example.org/\")."), made);
+    let clip = offered(5, "        navigator.clipboard.");
+    assert_eq!(has(&clip, "writeText"), Some((2, "method of `Clipboard`: a Promise of nothing".into())));
+    assert_eq!(offered(5, "        js(\"document."), doc);
+    assert_eq!(offered(5, "        js(document."), doc);
+    assert_eq!(offered(5, "        out = \"\u{503c} \u{1f600}\" + document."), doc);
+    assert_eq!(offered(5, "        out = \"\u{503c} \u{1f600}\" + document.quer"), doc);
+
+    // A class's name: `new`, its own, and its constants; a namespace's: its functions, no `new`.
+    let class = offered(5, "        URL.");
+    assert_eq!(class.iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), ["new", "canParse", "createObjectURL", "parse", "revokeObjectURL"]);
+    assert_eq!(has(&class, "new"), Some((2, "makes a `URL`".into())));
+    assert_eq!(has(&class, "canParse"), Some((2, "method of `URL`: a boolean".into())));
+    let node = offered(5, "        Node.");
+    assert_eq!(has(&node, "ELEMENT_NODE"), Some((21, "constant of `Node`: a number".into())));
+    assert!(has(&node, "appendChild").is_none() && has(&node, "new").is_none());
+    let console = offered(5, "        console.");
+    assert_eq!(has(&console, "log"), Some((2, "method of `console`: nothing".into())));
+    assert!(has(&console, "new").is_none());
+    // The window has its members and the roots, a class as a class (7).
+    let window = offered(5, "        window.");
+    assert_eq!(has(&window, "innerWidth"), Some((10, "property of `Window`: a number".into())));
+    assert_eq!(has(&window, "fetch").map(|f| f.0), Some(2));
+    assert_eq!(has(&window, "URL"), Some((7, "a class of the browser's: `URL.new(...)` makes one".into())));
+    assert!(has(&window, "document").is_some() && has(&window, "localStorage").is_some());
+    assert_eq!(offered(5, "        window.window.self.document."), doc);
+
+    // Not the browser's: a `let` of the program's with the name, in its scope and not before
+    // it; a state; text and a method not called, whose members no table has; a name nothing
+    // has; a root that is called; a chain longer than any the check follows; a `)` never opened.
+    let own = |items: &[(String, u64, String)]| has(items, "print").is_some() && has(items, "out").is_some() && has(items, "pushState").is_none() && has(items, "querySelector").is_none();
+    assert!(own(&offered(8, "        history.")));
+    // A function of the program's and a `client` library's name, each with a root's name.
+    assert!(own(&offered(5, "        screen.")));
+    assert!(own(&offered(5, "        screen().")));
+    assert!(own(&offered(5, "        performance.")));
+    assert!(has(&offered(5, "        window.screen."), "width").is_some());
+    assert!(has(&offered(5, "        history."), "pushState").is_some());
+    for typed in ["out.", "document.title.", "document.querySelector.", "nope.", "document().", "URL.new.", "document.fonts.ready.", "x).", ").", "document.querySelector(\"a\"]."] {
+        assert!(own(&offered(5, &format!("        {}", typed))), "{}", typed);
+    }
+    assert!(own(&offered(5, &format!("        window{}.document.", ".self".repeat(80)))));
+    assert_eq!(offered(5, &format!("        window{}.document.", ".self".repeat(20))), doc);
+    // A module's functions are its own as before.
+    assert!(offered(5, "        db.").iter().any(|i| i.0 == "query" && i.1 == 3));
+    assert!(offered(5, "        math.").iter().any(|i| i.0 == "sqrt"));
+    // An empty line and the start of a file.
+    assert!(own(&offered(5, "")));
+    let first = offered(0, ".");
+    assert!(has(&first, "print").is_some() && has(&first, "querySelector").is_none());
+
+    // Hover, on the program as it was.
+    version += 1;
+    c.notify("textDocument/didChange", json!({ "textDocument": { "uri": uri, "version": version }, "contentChanges": [{ "text": src }] }));
+    let mut hover = |line: usize, word: &str| -> String {
+        let at = src.lines().nth(line).unwrap().find(word).unwrap() + 1;
+        let h = c.request("textDocument/hover", json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": at } }), &mut notes);
+        h["contents"]["value"].as_str().unwrap_or("").to_string()
+    };
+    const THERE: &str = " It is there in the browser only: in a component's event handler, in `@mount`, in a `state`'s first value.";
+    assert_eq!(hover(3, "querySelector"), "```quillo\nDocument.querySelector(...)\n```\nA method of the browser's `Document`. It gives `Element`, or null.");
+    assert_eq!(hover(3, "document"), format!("```quillo\ndocument\n```\nOne of the browser's own names, the browser's `Document`.{}", THERE));
+    assert_eq!(hover(4, "URL"), format!("```quillo\nURL\n```\nOne of the browser's own names, a class of the browser's: `URL.new(...)` makes one.{}", THERE));
+    assert_eq!(hover(4, "new"), "```quillo\nURL.new(...)\n```\nMakes a `URL`, as JavaScript's `new URL(...)` does.");
+    // A member written in interfaces below the one the value is held as.
+    assert_eq!(hover(5, "focus"), "```quillo\nHTMLElement.focus(...)\n```\nA method of the browser's `HTMLElement` and of 2 other interfaces, which a value held as `Element` may be. It gives nothing.");
+    // The `let` itself: what the check has it as, and what the table says it holds.
+    assert_eq!(hover(5, "el"), "```quillo\nlet el: any\n```\nIt holds the browser's `Element`.");
+    assert_eq!(hover(6, "title"), "```quillo\nDocument.title\n```\nA property of the browser's `Document`. It gives text.");
+    assert_eq!(hover(6, "href"), "```quillo\nURL.href\n```\nA property of the browser's `URL`. It gives text.");
+    assert_eq!(hover(6, "innerWidth"), "```quillo\nWindow.innerWidth\n```\nA property of the browser's `Window`. It gives a number.");
+    assert_eq!(
+        hover(6, "share"),
+        "```quillo\nNavigator.share(...)\n```\nA method of the browser's `Navigator`. It gives a Promise of nothing.\n\nNot in Firefox or Android's web view: test for it before this (read, it is null where the page has none)."
+    );
+    // A name of the program's is the program's, and its members are not the browser's.
+    assert_eq!(hover(8, "history"), "```quillo\nlet history: list<int>\n```");
+    assert!(hover(8, "len").starts_with("```quillo\nlen("));
+    // Words of the page's text are no names: nothing is said of them.
+    for word in ["history", "document", "title", "Order"] {
+        assert_eq!(hover(10, word), "", "{}", word);
+    }
+    // A member written in one interface below, and in two.
+    assert_eq!(hover(21, "submit"), "```quillo\nHTMLFormElement.submit(...)\n```\nA method of the browser's `HTMLFormElement`, which a value held as `Element` may be. It gives nothing.");
+    assert_eq!(hover(20, "select"), "```quillo\nHTMLInputElement.select(...)\n```\nA method of the browser's `HTMLInputElement` and of one other interface, which a value held as `Element` may be. It gives nothing.");
+    // A class the window has by its name, read as the window's.
+    assert_eq!(hover(22, "URL"), format!("```quillo\nURL\n```\nOne of the browser's own names, a class of the browser's: `URL.new(...)` makes one.{}", THERE));
+    // A style sheet's words are not the program's: nothing is said of them.
+    let sheet = format!("file://{}/a.css", dir.display());
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": sheet, "languageId": "css", "version": 1, "text": "document.title { color: red }\n" } }));
+    for at in [3, 11] {
+        let h = c.request("textDocument/hover", json!({ "textDocument": { "uri": sheet }, "position": { "line": 0, "character": at } }), &mut notes);
+        assert_eq!(h["contents"]["value"].as_str().unwrap_or(""), "", "{}", at);
+    }
+}

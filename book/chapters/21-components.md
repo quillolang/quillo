@@ -1141,6 +1141,14 @@ component Theme() {
   table, so nothing is said of them; nor is anything said on the server, where the
   place is what is wrong.
 
+  An editor reads the same table: after `document.` it offers the members, an object's
+  own before those of the interfaces above it (`title` before `appendChild`), a class's
+  `new`, functions and constants after `URL.`, and the members of what a call gave or a
+  `let` holds (`let el = document.querySelector("#x")`, then `el.`). Hover on a member
+  says what it is, which interface writes it, what it gives and which browsers lack it;
+  hover on such a `let` says what it holds. A name of yours with one of these names is
+  yours there too, and a word of a page's text is not a name.
+
 An ES module (`import`/`export`) gives names by exporting them, and `module` after the
 first word takes them. Nothing goes on `window`: what the module exports is kept in Quillo's runtime, where
 the page's scripts cannot reach or replace it, and is called as any library is:

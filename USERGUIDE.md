@@ -320,7 +320,10 @@ parameters, the current one marked, and a line about the function: a builtin's o
 function's `///` comment, or the `//` comment above your function. Completion offers the
 variables in scope at the cursor first, `mcp` after `fn `, `server fn ` and `service `, and
 `offline` after `route ` and `routes `; hover on a tag says what it does (what a tool is, what
-is kept for offline), and the outline shows tools. It runs the `quillo` it finds (its `quillo.path`
+is kept for offline), and the outline shows tools. After `document.`, `URL.`, a chain of them
+(`document.body.style.`) or a `let` that holds one of the page's values, completion offers the
+members the browser has *(since 0.9.4)*, each with the interface it is written in and what it
+gives, and hover on one says the same and names the browsers that do not have it. It runs the `quillo` it finds (its `quillo.path`
 setting, the workspace's `target/release`, then the `PATH`), so stale errors on code the
 build accepts come from an old binary: `quillo --version` names the commit, and
 `scripts/doctor.sh` points out an old one. Other editors can run `quillo lsp` (hover,
@@ -3163,6 +3166,14 @@ component Theme() {
   A handler's parameter (`(e) => e.target.value`) and a `state` are not known to the
   table, so nothing is said of them; nor is anything said on the server, where the
   place is what is wrong.
+
+  An editor reads the same table: after `document.` it offers the members, an object's
+  own before those of the interfaces above it (`title` before `appendChild`), a class's
+  `new`, functions and constants after `URL.`, and the members of what a call gave or a
+  `let` holds (`let el = document.querySelector("#x")`, then `el.`). Hover on a member
+  says what it is, which interface writes it, what it gives and which browsers lack it;
+  hover on such a `let` says what it holds. A name of yours with one of these names is
+  yours there too, and a word of a page's text is not a name.
 
 An ES module (`import`/`export`) gives names by exporting them, and `module` after the
 first word takes them. Nothing goes on `window`: what the module exports is kept in Quillo's runtime, where

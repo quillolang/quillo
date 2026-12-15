@@ -315,7 +315,10 @@ parameters, the current one marked, and a line about the function: a builtin's o
 function's `///` comment, or the `//` comment above your function. Completion offers the
 variables in scope at the cursor first, `mcp` after `fn `, `server fn ` and `service `, and
 `offline` after `route ` and `routes `; hover on a tag says what it does (what a tool is, what
-is kept for offline), and the outline shows tools. It runs the `quillo` it finds (its `quillo.path`
+is kept for offline), and the outline shows tools. After `document.`, `URL.`, a chain of them
+(`document.body.style.`) or a `let` that holds one of the page's values, completion offers the
+members the browser has *(since 0.9.4)*, each with the interface it is written in and what it
+gives, and hover on one says the same and names the browsers that do not have it. It runs the `quillo` it finds (its `quillo.path`
 setting, the workspace's `target/release`, then the `PATH`), so stale errors on code the
 build accepts come from an old binary: `quillo --version` names the commit, and
 `scripts/doctor.sh` points out an old one. Other editors can run `quillo lsp` (hover,

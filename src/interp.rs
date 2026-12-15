@@ -2209,7 +2209,10 @@ fn shown_line(e: &Expr) -> u32 {
 }
 
 /// An error value in a class list or a style map, which is left out of it (see `class_words`,
-/// `style_text`), for the log (FEEDBACK81.md, Q-1272, found in review).
+/// `style_text`), for the log (FEEDBACK81.md, Q-1272, found in review). Asked for every attribute
+/// that is rendered, and a few instructions: in line, which a build whose units had moved did
+/// not do by itself (FEEDBACK124.md, step 3, found by a processor trace; branch feedback123-130).
+#[inline]
 fn err_inside<'v>(name: &str, v: &'v Value) -> Option<&'v Value> {
     match v {
         Value::List(_) if name.eq_ignore_ascii_case("class") => first_err(v),

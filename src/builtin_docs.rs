@@ -158,8 +158,9 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("about", "question, choices, default", "In a tool, the user's pick of `choices` (key: text), asked by the AI client, else `default`."),
     ("confirm", "question", "In a tool, the user's yes or no, asked by the AI client; an error where it cannot ask. Outside a tool's call, true."),
     ("notify", "message, options", "Shows a note on the page that goes by itself; an error on the server."),
-    ("js", "name, args", "Calls a function of the page's scripts by its dotted `name` (with or without quotes); null on the server."),
-    ("js_new", "name, args", "Makes an object of a class of the page's scripts by `name` (with or without quotes); null on the server."),
+    // (The browser's own are names since FEEDBACK124.md, Q-2011: `js` is for the rest; branch feedback123-130.)
+    ("js", "name, args", "Calls a page script's function by its dotted `name`, quoted or not; null on the server. The browser's own are bare: `document.title`."),
+    ("js_new", "name, args", "Makes an object of a page script's class by `name`, quoted or not; null on the server. The browser's own: `URL.new(href)`."),
     ("defer", "x", "`x`; as the `state` initializer of a component placed in a page, the page goes first and `x` follows."),
     // Live data
     // Its arguments one by one, not a list (FEEDBACK73.md, Q-1024; branch feedback72-81).

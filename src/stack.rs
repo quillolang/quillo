@@ -21,9 +21,23 @@ pub const PER_LEVEL: usize = if cfg!(debug_assertions) { 24 << 10 } else { 8 << 
 
 /// Runs `f` with room for code nested `levels` deep: on a new piece of
 /// stack if this one has too little left.
+///
+/// Always written into its caller, and `maybe_grow`'s test of the room left written out in it:
+/// every Quillo call goes through it (`Interp::enter_call`, itself written into its callers so
+/// that a Quillo call takes one native frame, FEEDBACK109.md, Q-1701). Left to the compiler, a
+/// build whose units had moved (new code elsewhere in the crate, none of it on this path) made
+/// it a call of its own in a component's render: a second frame for each component, and 82
+/// instructions more (FEEDBACK124.md, step 3, found by a processor trace of the request bench;
+/// branch feedback123-130).
+#[inline(always)]
 pub fn for_nesting<R>(levels: u32, f: impl FnOnce() -> R) -> R {
     let need = (128 << 10).max(levels as usize * PER_LEVEL);
-    maybe_grow(need, (4 << 20).max(need + (256 << 10)), f)
+    let sp = psm::stack_pointer() as usize;
+    let end = limit();
+    if end != 0 && sp >= end + need {
+        return f();
+    }
+    grow((4 << 20).max(need + (256 << 10)), f)
 }
 
 /// Kept free above a stack's end: its guard page, and room for code that
@@ -168,5 +182,82 @@ mod tests {
     fn deep_recursion_grows_the_stack() {
         // Far deeper than a thread's own stack would allow.
         assert_eq!(depth(200_000), 200_000);
+    }
+
+    // `for_nesting` holds the test of the room left itself now (FEEDBACK124.md, step 3; branch
+    // feedback123-130): it runs its code where it is while there is room, and on a new piece of
+    // stack when there is not, as `maybe_grow` does.
+
+    /// A thread's stack for these tests: small enough that code nested deep does not fit.
+    const THREAD: usize = 2 << 20;
+    /// More room than such a thread has (the system rounds a stack up, by 11 KB on macOS), and
+    /// less than a new piece of stack, which is 4 MB at least.
+    const MORE: usize = 3 << 20;
+
+    /// `f` on a thread of its own with `THREAD` bytes of stack.
+    fn on_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> std::thread::Result<R> {
+        std::thread::Builder::new().stack_size(THREAD).spawn(f).unwrap().join()
+    }
+
+    /// The room left inside `for_nesting(levels, ..)`.
+    fn room_inside(levels: u32) -> usize {
+        super::for_nesting(levels, || super::remaining().expect("a known stack"))
+    }
+
+    #[test]
+    fn code_nested_little_runs_where_it_is() {
+        let (before, flat, one, after) = on_thread(|| (super::remaining().unwrap(), room_inside(0), room_inside(1), super::remaining().unwrap())).unwrap();
+        // On the thread's own stack: no more room than it has, and what it had is still there.
+        assert!(before < MORE && flat <= before && one <= before, "{} {} {}", before, flat, one);
+        assert!(before - flat < 64 << 10 && before - one < 64 << 10, "{} {} {}", before, flat, one);
+        assert_eq!(before, after);
+        // Its value comes back.
+        assert_eq!(on_thread(|| super::for_nesting(0, || "kept".to_string())).unwrap(), "kept");
+    }
+
+    #[test]
+    fn code_nested_deeper_than_the_room_left_gets_a_new_piece_of_stack() {
+        let levels = (THREAD / super::PER_LEVEL) as u32 * 8;
+        let need = levels as usize * super::PER_LEVEL;
+        let (before, deep, within, after) = on_thread(move || {
+            let before = super::remaining().unwrap();
+            // Inside, a second one that asks for less runs where the first is.
+            let (deep, within) = super::for_nesting(levels, || (super::remaining().unwrap(), room_inside(0)));
+            (before, deep, within, super::remaining().unwrap())
+        })
+        .unwrap();
+        assert!(before < MORE, "{}", before);
+        assert!(deep >= need, "{} of {}", deep, need);
+        assert!(within <= deep && deep - within < 64 << 10, "{} {}", deep, within);
+        // Back on the thread's own stack, with its end where it was.
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn the_room_left_decides_at_its_limit() {
+        let (room, fits, short) = on_thread(|| {
+            let room = super::remaining().unwrap();
+            // A little less than is left, and a little more.
+            let fits = ((room - (64 << 10)) / super::PER_LEVEL) as u32;
+            let short = ((room + (64 << 10)) / super::PER_LEVEL) as u32 + 1;
+            (room, room_inside(fits), room_inside(short))
+        })
+        .unwrap();
+        assert!(room < MORE && fits <= room, "in place: {} of {}", fits, room);
+        assert!(short > MORE, "a new piece: {} of {}", short, room);
+    }
+
+    #[test]
+    fn a_panic_on_a_new_piece_of_stack_comes_out_and_the_stack_is_the_threads_again() {
+        let levels = (THREAD / super::PER_LEVEL) as u32 * 8;
+        let (before, said, after) = on_thread(move || {
+            let before = super::remaining().unwrap();
+            let r = std::panic::catch_unwind(|| super::for_nesting(levels, || -> u8 { panic!("from the new piece") }));
+            let said = r.unwrap_err().downcast_ref::<&str>().map(|s| s.to_string());
+            (before, said, super::remaining().unwrap())
+        })
+        .unwrap();
+        assert_eq!(said.as_deref(), Some("from the new piece"));
+        assert_eq!(before, after);
     }
 }

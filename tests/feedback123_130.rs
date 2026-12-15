@@ -1436,6 +1436,66 @@ mod q2017_a_call_of_the_pages_costs_less {
     }
 }
 
+// ---- FEEDBACK124, step 3: the parser's question of a token compares kinds first -------------------
+// (`Parser::at`. The language server's part of step 3 moved the compiler's units so that `Tok`'s
+// `==` was a call at each of the parser's questions, 0.7% of a check; the kinds are now compared
+// in line. What it answers is the same, which these hold where the token asked of carries a
+// value: the smallest int's digits, the one such question the parser asks.)
+
+mod step3_the_parsers_question_of_a_token {
+    use super::*;
+
+    /// What `expr` gives on the server, as `repr` writes it, or the error that stopped the load
+    /// or the run.
+    fn value(expr: &str) -> String {
+        let mut it = quillo::Interp::new(".");
+        if let Err(e) = it.load_source(&format!("fn __t() {{\n    return {}\n}}\n", expr), "case.qwe") {
+            return format!("ERROR: {}", e.msg);
+        }
+        match it.call(&quillo::value::lookup(&it.globals, "__t").unwrap(), vec![], 0) {
+            Ok(v) | Err(quillo::interp::Ctrl::Return(v)) => v.repr(),
+            Err(quillo::interp::Ctrl::Error(e)) => format!("ERROR: {}", e.msg),
+            Err(_) => "left the function".into(),
+        }
+    }
+
+    #[test]
+    fn a_number_after_a_minus_is_the_smallest_int_only_by_its_own_digits() {
+        // The same kind of token with the same value: the smallest int, whole.
+        assert_eq!(value("-9223372036854775808"), "-9223372036854775808");
+        assert_eq!(value("- 9223372036854775808"), "-9223372036854775808");
+        assert_eq!(value("0 - 9223372036854775807 - 1 == -9223372036854775808"), "true");
+        // The same kind with another value: a number negated, as it was. One less, one, zero,
+        // the largest, and a float and a decimal, which are other kinds.
+        assert_eq!(value("-9223372036854775807"), "-9223372036854775807");
+        assert_eq!(value("-1"), "-1");
+        assert_eq!(value("-0"), "0");
+        assert_eq!(value("[-5, - 5, -(5), -(-5), -5.5, -2.50m]"), "[-5, -5, -5, 5, -5.5, -2.50m]");
+        assert_eq!(value("-(-9223372036854775807)"), "9223372036854775807");
+        // Its digits with no minus, in brackets after one, and past it: still past an int.
+        for past in ["9223372036854775808", "-(9223372036854775808)", "-9223372036854775809", "[-9223372036854775808, 9223372036854775808]"] {
+            assert!(value(past).contains("is past an int"), "{}: {}", past, value(past));
+        }
+        // A member read of it is told how it reads.
+        assert!(value("-9223372036854775808.abs()").contains("reads as `-(9223372036854775808.f())`"), "{}", value("-9223372036854775808.abs()"));
+    }
+
+    #[test]
+    fn a_question_of_a_token_with_no_value_is_answered_as_it_was() {
+        // A hit and a miss of the same question: `**` is told, `*` multiplies.
+        assert!(value("2 ** 3").contains("there is no `**`"), "{}", value("2 ** 3"));
+        assert_eq!(value("2 * 3"), "6");
+        assert_eq!(value("2 * -3"), "-6");
+        // Brackets, commas and braces that are there, and ones that are not.
+        assert_eq!(value("[[1, 2], [], [3,],].len()"), "3");
+        assert_eq!(value("{ a: { b: [1, { c: 2 }] } }.a.b[1].c"), "2");
+        assert!(value("[1, 2").starts_with("ERROR: "), "{}", value("[1, 2"));
+        assert!(value("(1 + 2").starts_with("ERROR: "), "{}", value("(1 + 2"));
+        // Text of any script between them.
+        assert_eq!(value("[\"\u{43a}\u{43b}\u{44e}\u{447}\", \"\u{5024} \u{1f600}\"].len()"), "2");
+    }
+}
+
 // ---- FEEDBACK125, Q-2031: `--register` and limer's admin secret --------------------------------
 // (The key exchange of the call itself is tested with the other agents', in tests/feedback117.rs.)
 

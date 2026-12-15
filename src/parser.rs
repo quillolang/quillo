@@ -1284,7 +1284,14 @@ impl Parser {
     }
 
     fn at(&mut self, t: &Tok) -> PResult<bool> {
-        Ok(self.peek_ref()?.tok == *t)
+        // The kinds first, in line: nearly every question here is of a token of another kind,
+        // and `Tok`'s `==` is a function of its own whenever the compiler's units fall that
+        // way. They did with the language server's part of FEEDBACK124's step 3, which touches
+        // no parser: 43,201 calls and 0.7% of a check of 200 functions, found by a processor
+        // trace of both builds. The answer is the same: `==` compares the kinds first too
+        // (FEEDBACK124.md, step 3; branch feedback123-130).
+        let tok = &self.peek_ref()?.tok;
+        Ok(std::mem::discriminant(tok) == std::mem::discriminant(t) && tok == t)
     }
 
     fn eat(&mut self, t: &Tok) -> PResult<bool> {

@@ -5741,7 +5741,10 @@ route GET /calls = <html><head><title>start</title></head><body><Calls/></body><
     assert_eq!(v["first"], "none", "{}", v);
     assert_eq!(v["a"], "50 one two o true true true v49", "{}", v);
     assert_eq!(v["title"], "two", "{}", v);
-    assert_eq!(v["b"][0], "float float o", "{}", v);
+    // (A clock's reading that happens to be whole is an int: either is the number it gave. The
+    // first cut asked for a float and failed once in a wide run; branch feedback123-130.)
+    let numbers = v["b"][0].as_str().unwrap_or("").split(' ').collect::<Vec<_>>();
+    assert!(matches!(numbers[..], ["int" | "float", "int" | "float", "o"]), "{}", v);
     assert_eq!(v["b"][1], "str str theirs", "{}", v);
     // The Promise is handed over as it is, not waited for (the table says a number), and the
     // call wrapped as the guide says is waited for.

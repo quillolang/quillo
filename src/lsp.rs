@@ -980,10 +980,19 @@ impl Server {
         if let Some(tag) = self.on_route_tag(params) {
             return json!({ "contents": { "kind": "markdown", "value": if tag == "writes" { WRITES_DOC } else { OFFLINE_DOC } } });
         }
-        if let Some((_, r)) = self.reference_at(params) {
+        if let Some(h) = self.page_hover(params) {
+            return h;
+        }
+        if let Some((doc, r)) = self.reference_at(params) {
             let mut text = format!("```quillo\n{}\n```", private_detail(&r.name, &r.detail));
             if let (None, Some(d)) = (&r.def, builtin_doc(&r.name)) {
                 text = format!("{}\n{}", text, d.2);
+            }
+            // A `let` set from the page: what the table says it holds (FEEDBACK124.md, step 3;
+            // branch feedback123-130).
+            let (uri, line, _) = Self::position(params);
+            if let Some(Some(p)) = Self::page_held(doc, &uri_to_path(&uri).display().to_string(), line, &r.name) {
+                text = format!("{}\nIt holds {}.", text, check::page_held_said(p));
             }
             return json!({ "contents": { "kind": "markdown", "value": text } });
         }
@@ -994,6 +1003,57 @@ impl Server {
             }
         }
         J::Null
+    }
+
+    /// What the name `root` is on `line` to the table of the browser's interfaces: `Some(Some(p))`
+    /// a `let` in scope that holds a value of the page's, `Some(None)` no name of the program's
+    /// (so one of the browser's roots, if it is one), None a name of the program's that holds
+    /// nothing the table knows (FEEDBACK124.md, step 3; branch feedback123-130).
+    fn page_held(doc: &Doc, file: &str, line: usize, root: &str) -> Option<Option<check::Page>> {
+        let (_, depths) = read_open(&doc.text);
+        // The nearest `let`, parameter or state of the name hides the others.
+        if let Some(l) = doc.analysis.locals.iter().filter(|l| l.name == root && l.file == file && in_scope(l, line, &depths)).max_by_key(|l| l.line) {
+            return l.page.map(Some);
+        }
+        let taken = doc.analysis.taken.iter().filter(|(f, _)| f == file).map(|(_, s)| s);
+        (!taken.chain(&doc.analysis.symbols).any(|s| s.name == root)).then_some(None)
+    }
+
+    /// What a chain written on `line` is, by the table: its first name a `let` that holds one
+    /// of the page's values, or one of the browser's roots where the program has no such name.
+    fn page_value(doc: &Doc, file: &str, line: usize, parts: &[(String, bool)]) -> Option<check::Page> {
+        let held = Self::page_held(doc, file, line, &parts.first()?.0)?;
+        let parts: Vec<(&str, bool)> = parts.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+        check::page_chain(held, &parts)
+    }
+
+    /// On a member of one of the page's values (`document.querySelector`, `el.focus` of a `let`
+    /// that holds an element), or on one of the browser's roots: what the table says of it
+    /// (FEEDBACK124.md, step 3; branch feedback123-130). Only where the check read the chain's
+    /// first name on this line: a word of a page's text is not it (`<p>Order history</p>`).
+    fn page_hover(&self, params: &J) -> Option<J> {
+        let (uri, line, col) = Self::position(params);
+        if !uri.ends_with(".qwe") {
+            return None;
+        }
+        let doc = self.docs.get(&uri)?;
+        let (word, a) = word_at(&doc.text, line, col)?;
+        let chars: Vec<char> = lines_of(&doc.text).nth(line)?.chars().collect();
+        let file = uri_to_path(&uri).display().to_string();
+        let read_here = |name: &str| doc.analysis.references.iter().any(|r| r.name == name && r.line as usize == line + 1 && r.file == file);
+        let text = if a > 0 && chars[a - 1] == '.' {
+            let parts = chain_before(&chars[..a - 1])?;
+            if !read_here(&parts[0].0) {
+                return None;
+            }
+            check::page_member_doc(Self::page_value(doc, &file, line, &parts)?, &word)?
+        } else {
+            if !read_here(&word) || Self::page_held(doc, &file, line, &word) != Some(None) {
+                return None;
+            }
+            check::page_root_doc(&word)?
+        };
+        Some(json!({ "contents": { "kind": "markdown", "value": text } }))
     }
 
     /// Whether the cursor is on the tag of a tool, `fn mcp total()`, and not on a name `mcp`
@@ -1663,6 +1723,29 @@ impl Server {
             }
             return json!(items);
         }
+        // After `document.`, `URL.`, a chain of them (`document.body.style.`) or a `let` that
+        // holds one of the page's values: its members, by the table of the browser's interfaces,
+        // its own before those from above (FEEDBACK124.md, step 3; branch feedback123-130).
+        if let Some(chain) = trimmed.strip_suffix('.') {
+            let chars: Vec<char> = chain.chars().collect();
+            let file = uri_to_path(&uri).display().to_string();
+            if let Some(page) = chain_before(&chars).and_then(|parts| Self::page_value(doc, &file, line, &parts)) {
+                let members = check::page_members(page);
+                return json!(members
+                    .iter()
+                    .enumerate()
+                    .map(|(n, m)| {
+                        let kind = match m.kind {
+                            check::PageMemberKind::Method => 2,
+                            check::PageMemberKind::Property => 10,
+                            check::PageMemberKind::Constant => 21,
+                            check::PageMemberKind::Class => 7,
+                        };
+                        json!({ "label": m.name, "kind": kind, "detail": m.detail, "sortText": format!("{:04}", n) })
+                    })
+                    .collect::<Vec<_>>());
+            }
+        }
         // After `db.`, `udp.` or any module's name: its functions.
         if let Some(prefix) = trimmed.strip_suffix('.') {
             let module: String = prefix.chars().rev().take_while(|c| is_word(*c)).collect::<Vec<_>>().into_iter().rev().collect();
@@ -2065,6 +2148,53 @@ fn in_scope(l: &check::Local, at: usize, depths: &[(usize, usize)]) -> bool {
         return false;
     };
     depths.get(end..at).is_some_and(|lines| lines.iter().all(|d| d.1 >= block))
+}
+
+/// The chain of names `text` ends with, first name first, each with whether it is called:
+/// `[("document", false), ("querySelector", true)]` for `x = document.querySelector("#a")`.
+/// A call's arguments are passed over whole, text in quotes too. None where the text does not
+/// end with a name or a call of one, or the chain is longer than any the check follows
+/// (FEEDBACK124.md, step 3; branch feedback123-130).
+fn chain_before(text: &[char]) -> Option<Vec<(String, bool)>> {
+    let mut parts = Vec::new();
+    let mut at = text.len();
+    loop {
+        let called = at > 0 && text[at - 1] == ')';
+        if called {
+            // Back to the `(` that opens it.
+            let mut depth = 0usize;
+            loop {
+                at = at.checked_sub(1)?;
+                match text[at] {
+                    ')' => depth += 1,
+                    '(' if depth == 1 => break,
+                    '(' => depth -= 1,
+                    // Text in quotes, a `)` in it too: back to the quote that opens it.
+                    q @ ('"' | '`') => loop {
+                        at = at.checked_sub(1)?;
+                        if text[at] == q && (at == 0 || text[at - 1] != '\\') {
+                            break;
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        let end = at;
+        while at > 0 && is_word(text[at - 1]) {
+            at -= 1;
+        }
+        if at == end || parts.len() > 64 {
+            return None;
+        }
+        parts.push((text[at..end].iter().collect(), called));
+        if at == 0 || text[at - 1] != '.' {
+            break;
+        }
+        at -= 1;
+    }
+    parts.reverse();
+    Some(parts)
 }
 
 /// The call the text ends inside: its name and the argument reached, from 0
