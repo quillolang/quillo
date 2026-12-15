@@ -1,0 +1,8 @@
+// Q-2030 A `--with` command is given every secret of the server: QUILLO_SECRET, the service secret, and what `.env` set
+// mode: script
+// script: steps.sh
+// open-when: [env] QUILLO_SECRET=
+// fixed-when: secrets the command was given: 0
+// From FEEDBACK125.md §Q-2030 (found on 0.9.0, f0a37a4).
+
+route GET / = "hello"

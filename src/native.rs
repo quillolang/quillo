@@ -1566,8 +1566,7 @@ pub fn check(qwer: &Path) -> Result<Vec<Note>, String> {
     let parsed = parse(&src);
     let abs = qwer.canonicalize().unwrap_or_else(|_| qwer.to_path_buf());
     let (_, dir) = prepare(&abs, &parsed)?;
-    let out = std::process::Command::new(cargo_program())
-        .current_dir(cargo_dir())
+    let out = cargo_unpinned()
         .args(["check", "--message-format=json", "--manifest-path"])
         .arg(dir.join("Cargo.toml"))
         .arg("--target-dir")
@@ -1853,8 +1852,7 @@ pub fn prebuild(files: &[PathBuf]) {
     }
     eprintln!("quillo: building {} together", members.iter().map(|(f, ..)| f.display().to_string()).collect::<Vec<_>>().join(", "));
     let Ok(target) = cache_sub(&cache, &["target"]) else { return };
-    let ok = std::process::Command::new(cargo_program())
-        .current_dir(cargo_dir())
+    let ok = cargo_unpinned()
         .args(["build", "--release", "--message-format=short", "--manifest-path"])
         .arg(ws.join("Cargo.toml"))
         .arg("--target-dir")
@@ -1977,8 +1975,7 @@ fn build_now(qwer: &Path, abs: &Path, parsed: &Parsed, lib: &Path) -> Result<(),
     let (crate_name, dir) = prepare(abs, parsed)?;
     let target = cache_sub(&cache_dir()?, &["target"])?;
     eprintln!("quillo: building {}", qwer.display());
-    let out = std::process::Command::new(cargo_program())
-        .current_dir(cargo_dir())
+    let out = cargo_unpinned()
         .args(["build", "--release", "--message-format=short", "--manifest-path"])
         .arg(dir.join("Cargo.toml"))
         .arg("--target-dir")
@@ -3601,6 +3598,18 @@ fn rustc_says(args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// cargo for a plugin no policy pins, in `cargo_dir`: with the environment of whoever started
+/// Quillo, but for the server's secrets and what a `.env` set, which a crate's `build.rs` and
+/// its macros read as cargo does (FEEDBACK125.md, Q-2030; branch feedback123-130). `--with-env`
+/// names one to give it all the same. A pinned build is given a short list and no more
+/// (`as_built`).
+fn cargo_unpinned() -> std::process::Command {
+    let mut cmd = std::process::Command::new(cargo_program());
+    cmd.current_dir(cargo_dir());
+    crate::dotenv::withhold(&mut cmd);
+    cmd
+}
+
 /// `program`, to run as a pinned build runs what it runs: in `cargo_dir`, with the variables of
 /// `BUILD_ENV` alone, as whoever started Quillo has them, and nothing to read on its input.
 fn as_built(program: &Path) -> std::process::Command {
@@ -4064,8 +4073,7 @@ pub(crate) fn use_unlocked_rust(
         std::fs::write(crate_dir.join("Cargo.toml"), manifest(&crate_name, &parsed.deps)).map_err(|e| e.to_string())?;
         std::fs::write(crate_dir.join("lib.rs"), glue(&src_file, &parsed.exports)).map_err(|e| e.to_string())?;
         let target = cache_sub(&cache_dir()?, &["target"])?;
-        let out = std::process::Command::new(cargo_program())
-            .current_dir(cargo_dir())
+        let out = cargo_unpinned()
             .args(["build", "--release", "--message-format=short", "--manifest-path"])
             .arg(crate_dir.join("Cargo.toml"))
             .arg("--target-dir")

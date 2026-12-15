@@ -3174,3 +3174,182 @@ route POST /post = "posted"
         assert_eq!(hsts_h3(&d, port, "/"), "200 none");
     }
 }
+
+/// FEEDBACK125.md, Q-2030: a `--with` command, the stylesheet command and a plugin's build were
+/// given the server's whole environment: the key that signs every session, the services'
+/// secret, the database's password, every line of `.env`. They are now started without
+/// Quillo's own secrets and without what a `.env` set; `--with-env NAME` gives them one all the
+/// same (the user's decision of 2026-12-15).
+mod q2030_a_command_beside_the_program_is_not_given_its_secrets {
+    use super::support;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// Quillo's own, each with a value that is looked for nowhere it should not be.
+    const OWN: [&str; 11] = ["QUILLO_SECRET", "QUILLO_SERVICE_SECRET", "QUILLO_SERVICE_SECRET_PREVIOUS", "QUILLO_SERVICE_KEY", "QUILLO_APP_KEY", "QUILLO_APP_KEY_BILLING", "QUILLO_HEALTH_TOKEN", "QUILLO_REGISTRY_KEY", "QUILLO_RELEASE_KEY", "LIMER_ADMIN_SECRET", "QUILLO_SYSTEM_DB"];
+    const SECRET: &str = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7";
+
+    /// A page that reads what `.env` set, styled through a command that writes down what it
+    /// was given.
+    const PROGRAM: &str = "style_with(\"env > style-env.txt; cat\")\ncomponent C() {\n    style css`.c { x: 1 }`\n    <p.c/>\n}\nroute GET / = <C/>\nroute GET /mine = `${env(\"DB_PASSWORD\") ?? \"none\"} ${env(\"PLAIN\") ?? \"none\"} ${env(\"ALREADY\") ?? \"none\"}`\n";
+
+    fn folder(name: &str) -> PathBuf {
+        let d = support::temp_dir(&format!("q2030-{}", name));
+        std::fs::write(d.join("main.qwe"), PROGRAM).unwrap();
+        // One the environment has too: the environment's stays, and is no file's.
+        std::fs::write(d.join(".env"), "DB_PASSWORD=hunter2\nPLAIN=from-file\nALREADY=file\n").unwrap();
+        d
+    }
+
+    /// `quillo` with an environment of this test's own: what it needs to run, Quillo's own
+    /// secrets, and three names that are nobody's secret.
+    fn quillo(d: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_quillo"));
+        c.args(args).current_dir(d).env_clear().stdin(Stdio::null());
+        for k in ["PATH", "HOME", "TMPDIR", "USER", "SYSTEMROOT", "USERPROFILE", "TEMP", "TMP", "CARGO_HOME", "RUSTUP_HOME", "LLVM_PROFILE_FILE"] {
+            if let Some(v) = std::env::var_os(k) {
+                c.env(k, v);
+            }
+        }
+        for k in OWN {
+            c.env(k, if k == "QUILLO_SYSTEM_DB" { "system.db" } else { SECRET });
+        }
+        c.env("ALREADY", "real").env("OTHER_TOKEN", "not-quillos").env("QUILLO_KEYBOARD", "us");
+        c
+    }
+
+    /// The server started with `args`, and what it and its commands said, once `said` is in it.
+    fn served(d: &Path, args: &[&str], said: &str) -> (support::Guard, u16, String) {
+        let log = std::fs::File::create(d.join("log")).unwrap();
+        let mut child = quillo(d, &["run", "--port", "0"]).args(args).arg("main.qwe").stdout(Stdio::null()).stderr(log).spawn().expect("start quillo");
+        let port = support::port_in_log(&mut child, &d.join("log"), Duration::from_secs(30));
+        let run = support::Guard::new(child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let text = std::fs::read_to_string(d.join("log")).unwrap();
+            if text.contains(said) {
+                return (run, port, text);
+            }
+            assert!(Instant::now() < deadline, "no {:?} in:\n{}", said, text);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The names a command that ran `env` was given: from the lines its tag marks.
+    fn given(log: &str) -> Vec<String> {
+        log.lines().filter_map(|l| l.strip_prefix("[env] ")).filter_map(|l| l.split_once('=')).map(|(k, _)| k.to_string()).collect()
+    }
+
+    /// The names in what the stylesheet command wrote down.
+    fn styled_with(d: &Path) -> Vec<String> {
+        std::fs::read_to_string(d.join("style-env.txt")).unwrap().lines().filter_map(|l| l.split_once('=')).map(|(k, _)| k.to_string()).collect()
+    }
+
+    #[test]
+    fn a_with_command_and_the_stylesheet_command_are_started_without_them() {
+        let d = folder("with");
+        // `ZZ_LAST` is printed after `env` ends: every line of it is in the log by then.
+        let (_run, port, log) = served(&d, &["--with", "env && echo ZZ_LAST=1"], "[env] ZZ_LAST=1");
+        // The server keeps what is its own: the file's values, and the environment's over them.
+        assert_eq!(support::send(port, "GET", "/mine", &[], "").body, "hunter2 from-file real");
+        assert!(support::send(port, "GET", "/", &[], "").body.contains("<p"), "the page is made");
+        for names in [given(&log), styled_with(&d)] {
+            for k in OWN.iter().chain(&["DB_PASSWORD", "PLAIN", "QUILLO_ENV_FROM_FILE"]) {
+                assert!(!names.iter().any(|n| n == k), "{} was given: {:?}", k, names);
+            }
+            // What is nobody's secret is given as before: the environment's own value of a name
+            // the file has too, a token that is not Quillo's, a Quillo name with no such word.
+            for k in ["PATH", "ALREADY", "OTHER_TOKEN", "QUILLO_KEYBOARD"] {
+                assert!(names.iter().any(|n| n == k), "{} was not given: {:?}", k, names);
+            }
+        }
+        assert!(log.contains("[env] ALREADY=real") && log.contains("[env] OTHER_TOKEN=not-quillos"), "{}", log);
+        // No value of a secret is anywhere in what the commands said or wrote.
+        assert!(!log.contains(SECRET) && !log.contains("hunter2"), "{}", log);
+        let wrote = std::fs::read_to_string(d.join("style-env.txt")).unwrap();
+        assert!(!wrote.contains(SECRET) && !wrote.contains("hunter2"), "{}", wrote);
+        // The start says what was kept back, by name, the first eight, and how to give one.
+        let line = log.lines().find(|l| l.starts_with("quillo: started `env && echo ZZ_LAST=1` beside the program")).unwrap_or_else(|| panic!("{}", log));
+        assert_eq!(
+            line,
+            "quillo: started `env && echo ZZ_LAST=1` beside the program, without the server's secrets and what .env set (DB_PASSWORD, LIMER_ADMIN_SECRET, PLAIN, QUILLO_APP_KEY, QUILLO_APP_KEY_BILLING, QUILLO_HEALTH_TOKEN, QUILLO_REGISTRY_KEY, QUILLO_RELEASE_KEY and 5 more; --with-env NAME gives it one)"
+        );
+    }
+
+    #[test]
+    fn with_env_gives_a_command_one_by_name() {
+        let d = folder("with-env");
+        // One of Quillo's own, one the file set, and one that is not set at all.
+        let (_run, port, log) = served(&d, &["--with-env", "QUILLO_SECRET", "--with", "env && echo ZZ_LAST=1", "--with-env", "DB_PASSWORD", "--with-env", "NOT_SET"], "[env] ZZ_LAST=1");
+        assert!(support::send(port, "GET", "/", &[], "").body.contains("<p"));
+        for names in [given(&log), styled_with(&d)] {
+            for k in ["QUILLO_SECRET", "DB_PASSWORD", "ALREADY", "PATH"] {
+                assert!(names.iter().any(|n| n == k), "{} was not given: {:?}", k, names);
+            }
+            for k in OWN[1..].iter().chain(&["PLAIN", "NOT_SET", "QUILLO_ENV_FROM_FILE"]) {
+                assert!(!names.iter().any(|n| n == k), "{} was given: {:?}", k, names);
+            }
+        }
+        assert!(log.contains(&format!("[env] QUILLO_SECRET={}", SECRET)) && log.contains("[env] DB_PASSWORD=hunter2"), "{}", log);
+        // The names given are not among those the start says it kept back.
+        let line = log.lines().find(|l| l.starts_with("quillo: started ")).unwrap();
+        assert!(line.contains("(LIMER_ADMIN_SECRET, PLAIN, QUILLO_APP_KEY, ") && !line.contains("QUILLO_SECRET") && !line.contains("DB_PASSWORD"), "{}", line);
+    }
+
+    #[test]
+    fn a_start_with_nothing_to_keep_back_says_as_before() {
+        let d = support::temp_dir("q2030-nothing");
+        std::fs::write(d.join("main.qwe"), "route GET / = \"hello\"\n").unwrap();
+        let log = std::fs::File::create(d.join("log")).unwrap();
+        let mut c = quillo(&d, &["run", "--port", "0", "--with", "env && echo ZZ_LAST=1", "main.qwe"]);
+        for k in OWN {
+            c.env_remove(k);
+        }
+        let mut child = c.stdout(Stdio::null()).stderr(log).spawn().unwrap();
+        let _port = support::port_in_log(&mut child, &d.join("log"), Duration::from_secs(30));
+        let _run = support::Guard::new(child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let said = loop {
+            let text = std::fs::read_to_string(d.join("log")).unwrap();
+            if text.contains("[env] ZZ_LAST=1") {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "{}", text);
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(said.lines().any(|l| l == "quillo: started `env && echo ZZ_LAST=1` beside the program"), "{}", said);
+        assert!(given(&said).iter().any(|n| n == "OTHER_TOKEN") && given(&said).iter().any(|n| n == "QUILLO_KEYBOARD"), "{}", said);
+    }
+
+    #[test]
+    fn what_is_no_name_is_refused() {
+        let d = folder("refused");
+        for bad in ["A=B", "", "a b", "DB-PASSWORD", "$HOME", "NAME\n"] {
+            let out = quillo(&d, &["run", "main.qwe", "--with-env", bad]).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr).to_string();
+            assert_eq!(out.status.code(), Some(2), "{:?}: {}", bad, said);
+            assert!(said.contains("quillo: --with-env is the name of a variable the commands beside the program are given all the same: --with-env DATABASE_URL"), "{:?}: {}", bad, said);
+            assert!(!said.contains("listening"), "{}", said);
+        }
+        let out = quillo(&d, &["run", "main.qwe", "--with-env"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("`--with-env` needs a value"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn a_plugins_build_is_not_given_them_either() {
+        // What the build was given is read where a `build.rs` or a macro reads it: at compile time.
+        let plugin = "//! version: 1.0.0\n//! effects: none\n/// What the build was given.\npub fn built_with() -> String {\n    format!(\"{} {} {} {}\", option_env!(\"QUILLO_SECRET\").is_some(), option_env!(\"DB_PASSWORD\").is_some(), option_env!(\"LIMER_ADMIN_SECRET\").is_some(), option_env!(\"OTHER_TOKEN\").unwrap_or(\"-\"))\n}\n";
+        for (name, more, want) in [("kept-back", &[][..], "false false false not-quillos"), ("given", &["--with-env", "QUILLO_SECRET", "--with-env", "DB_PASSWORD"][..], "true true false not-quillos")] {
+            let d = support::temp_dir(&format!("q2030-build-{}", name));
+            std::fs::write(d.join("seen.qwer"), plugin).unwrap();
+            std::fs::write(d.join("main.qwe"), "use \"seen.qwer\"\nprint(built_with())\n").unwrap();
+            std::fs::write(d.join(".env"), "DB_PASSWORD=hunter2\n").unwrap();
+            let out = quillo(&d, &["run", "main.qwe"]).args(more).env("QUILLO_NATIVE_CACHE", d.join("cache")).output().unwrap();
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(), "{}: {}", name, said);
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), want, "{}: {}", name, said);
+        }
+    }
+}

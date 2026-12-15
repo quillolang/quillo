@@ -887,7 +887,9 @@ expressions go in `{...}`, and everything is escaped unless it is already HTML:
   the styles are scoped: PostCSS with Tailwind's plugin (and its config beside the
   program) makes `@apply`, `theme()` and nesting work in a component's own CSS. All the
   styles go through it at once; what it made is kept while the CSS is the same, and a
-  command that fails stops the program loading, with what it said. `style_with(f)` takes
+  command that fails stops the program loading, with what it said. The command is not
+  given the server's secrets or what a `.env` set *(since 0.9.4)*, as a
+  [`--with`](#options-of-quillo-run) command is not; `--with-env NAME` gives it one. `style_with(f)` takes
   a function instead, Quillo's or a Rust file's (see [Rust](#rust)): it is called once
   with all the styles, each after a `/*! quillo-style <id> */` mark, and gives them back
   with the marks. One that fails, or gives something other than text, stops the program

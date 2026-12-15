@@ -75,7 +75,8 @@ too, but for a few each refuses ([below](#other-commands)). The options, and whe
 | `--plain-http` | when the site is served over plain HTTP on purpose, on a network you trust (a factory's kiosks at `http://10.0.0.5:8080`): cookies are not `Secure`, which browsers would drop there (see [Cookies and sessions](#cookies-and-sessions)) |
 | `--allow-path DIR` *(since 0.7)* | when a script used as a tool must read or write files outside its folder, or a deploy links a folder from elsewhere (`uploads -> /srv/shared/uploads`): `read_file` and `write_file` may use `DIR` too, and `files()` serves a link into it; any part of the program may then, routes too (see [Paths and links](#paths-and-links)). Under a policy's `[fs] paths` *(since 0.8.11)*, `DIR` must be inside one of them |
 | `-- a b` *(since 0.7)* | for a script: after the program, what follows is the program's, and `args()` gives `["a", "b"]`; before it, `--` ends the options (`quillo run -- a.qwe x`). A stray word elsewhere is told it goes after `--` (see [Scripts as tools](#scripts-as-tools)) |
-| `--with CMD` | when a tool must run beside the program while you work (Tailwind's watcher): run a command (through `sh -c`, in its folder), its lines marked with its name, stopped with it however it ends, a Ctrl-C or `SIGTERM` while it loads, a panic and a `SIGKILL` too (more than once for several): `--with "npx tailwindcss -i src/app.css -o public/app.css --watch"` |
+| `--with CMD` | when a tool must run beside the program while you work (Tailwind's watcher): run a command (through `sh -c`, in its folder), its lines marked with its name, stopped with it however it ends, a Ctrl-C or `SIGTERM` while it loads, a panic and a `SIGKILL` too (more than once for several): `--with "npx tailwindcss -i src/app.css -o public/app.css --watch"`. The command is started without the server's secrets *(since 0.9.4)*: Quillo's own secrets (its variables and Limer's with `SECRET`, `KEY`, `TOKEN` or `PASSWORD` among their words, such as `QUILLO_SECRET`, `QUILLO_SERVICE_SECRET`, `QUILLO_APP_KEY_BILLING` and `LIMER_ADMIN_SECRET`, and `QUILLO_DB` and `QUILLO_SYSTEM_DB`, whose address holds the database's password) and every variable a `.env` set. The line that says it started names what was kept back |
+| `--with-env NAME` *(since 0.9.4)* | when a command beside the program needs one of the variables it is not given (a migration watcher that reads `DATABASE_URL` from `.env`): the commands Quillo starts are given `NAME` all the same; more than once for several. For `--with` commands, a [`style_with`](#html-literals) command and a plugin's build |
 | `--log F` | the request log on stderr: `text` (the default), `json` (one object per line) for a log collector, or `off` when another layer logs requests (see [Logs and metrics](#logs-and-metrics)) |
 | `--metrics` | when Prometheus (or another scraper) should read the server: answer `GET /_quillo/metrics` (see [Logs and metrics](#logs-and-metrics)) |
 | `--query-stats` *(since 0.7)* | to find slow queries on a running server: time database queries for `GET /_quillo/health/queries`, the last 100, overall and per statement (on under `--watch`; see [Stopping and health](#stopping-and-health)) |
@@ -1818,7 +1819,9 @@ expressions go in `{...}`, and everything is escaped unless it is already HTML:
   the styles are scoped: PostCSS with Tailwind's plugin (and its config beside the
   program) makes `@apply`, `theme()` and nesting work in a component's own CSS. All the
   styles go through it at once; what it made is kept while the CSS is the same, and a
-  command that fails stops the program loading, with what it said. `style_with(f)` takes
+  command that fails stops the program loading, with what it said. The command is not
+  given the server's secrets or what a `.env` set *(since 0.9.4)*, as a
+  [`--with`](#options-of-quillo-run) command is not; `--with-env NAME` gives it one. `style_with(f)` takes
   a function instead, Quillo's or a Rust file's (see [Rust](#rust)): it is called once
   with all the styles, each after a `/*! quillo-style <id> */` mark, and gives them back
   with the marks. One that fails, or gives something other than text, stops the program
@@ -12701,7 +12704,7 @@ How it runs:
   DrvFs) nothing is removed, and Quillo says once that the cache is not private there. A crate's
   manifest says `build = false`, and cargo runs in `/` (your profile folder on Windows), so the
   program's own `.cargo/config.toml` and `rust-toolchain.toml` do not apply to its plugins'
-  builds *(since 0.8.7: a `.cargo/config.toml` above the cache applied)*: settings for them go in `$CARGO_HOME/config.toml` or rustup's default. On Windows no
+  builds *(since 0.8.7: a `.cargo/config.toml` above the cache applied)*: settings for them go in `$CARGO_HOME/config.toml` or rustup's default. cargo is started without the server's secrets and what a `.env` set *(since 0.9.4)*, so no crate's `build.rs` or macro reads them (`--with-env NAME` gives the build one; a build a policy pins is given a short list of variables and no more). On Windows no
   ACL is checked, and a service running as SYSTEM gets `C:\Windows\Temp\quillo-MACHINE$`,
   whose owner nothing checks. The crates' builds
   are shared there, and nothing old is removed (it grows: clear it now and then). The

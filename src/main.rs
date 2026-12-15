@@ -171,7 +171,12 @@ options for `run`:
                  turn (they share its database)
   --with CMD     run CMD beside the program, in its folder, its lines marked,
                  stopped with it (`--with \"npx tailwindcss -i src/app.css -o
-                 public/app.css --watch\"`); may be given more than once
+                 public/app.css --watch\"`); may be given more than once, and is
+                 started without the server's secrets and what .env set
+  --with-env NAME
+                 give the commands Quillo starts (--with, style_with, a
+                 plugin's build) the variable NAME all the same; may be given
+                 more than once
   --join URL     with --as-service: join the app at URL as one more copy of
                  this service, while it runs; leaves when stopped; signed with
                  $QUILLO_SERVICE_KEY when set, which proves it is this service
@@ -355,7 +360,7 @@ fn missing_program(args: &[String]) -> Option<&str> {
 const VALUE_OPTIONS: &[&str] = &[
     "--host", "--port", "--listen", "--socket-mode", "--policy", "--workers", "--register", "--service", "--service-url", "--service-name", "--base",
     "--max-body", "--max-bodies", "--max-compute", "--max-memory", "--drain", "--max-tool-calls", "--allow-path", "--trust-proxy", "--live-per-client", "--max-connections", "--connections-per-client", "--allowed-hosts", "--instances", "--wt-port", "--h3-port", "--tls-cert", "--tls-key", "--tls-min", "--post-quantum", "--log", "--open", "--env-file",
-    "--scale", "--join", "--with", "--allow-join", "--join-as", "--client-cert-header", "--user-header", "--program-root", "--max-js", "-o", "--output", "--data", "--target", "--seed", "--no-seed",
+    "--scale", "--join", "--with", "--with-env", "--allow-join", "--join-as", "--client-cert-header", "--user-header", "--program-root", "--max-js", "-o", "--output", "--data", "--target", "--seed", "--no-seed",
 ];
 
 /// Options of `run`, `app` and `check` that take no value.
@@ -1702,6 +1707,15 @@ fn run_options(flags: &[String]) -> Result<RunOptions, i32> {
             ("--program-root", Some(v)) => o.program_root = Some(PathBuf::from(v)),
             ("--env-file", Some(v)) => o.env_file = Some(v.clone()),
             ("--with", Some(v)) if !v.trim().is_empty() => o.with.push(v.clone()),
+            // A name the commands beside the program are given all the same (FEEDBACK125.md,
+            // Q-2030; branch feedback123-130).
+            ("--with-env", Some(v)) => {
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    eprintln!("quillo: --with-env is the name of a variable the commands beside the program are given all the same: --with-env DATABASE_URL, {}", got_said(v));
+                    return Err(2);
+                }
+                quillo::dotenv::pass_on(v);
+            }
             ("--scale", Some(v)) => match v.split_once('=').map(|(n, c)| (n, c.parse::<usize>())) {
                 Some((name, Ok(n))) if !name.is_empty() && (1..=64).contains(&n) => o.scale.push((name.to_string(), n)),
                 _ => {
@@ -2329,6 +2343,16 @@ mod with {
     /// The pipe to each command's watcher, and the watcher, kept open while `quillo` runs.
     static WATCHED: Mutex<Vec<(std::process::ChildStdin, std::process::Child)>> = Mutex::new(Vec::new());
 
+    /// What a command was not given, for the line that says it started: the first names, and
+    /// how to give it one.
+    fn without(kept_back: &[String]) -> String {
+        if kept_back.is_empty() {
+            return String::new();
+        }
+        let more = if kept_back.len() > 8 { format!(" and {} more", kept_back.len() - 8) } else { String::new() };
+        format!(", without the server's secrets and what .env set ({}{}; --with-env NAME gives it one)", kept_back.iter().take(8).map(String::as_str).collect::<Vec<_>>().join(", "), more)
+    }
+
     pub fn start(cmd: &str, dir: &Path) -> Result<(), String> {
         let mut c = std::process::Command::new("sh");
         c.arg("-c").arg(cmd).current_dir(dir).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -2337,6 +2361,10 @@ mod with {
         // `quillo run` would be told which of its variables a file had set (FEEDBACK82.md, Q-1281,
         // found by the review of bf40063; branch feedback82-85).
         c.env_remove(quillo::dotenv::FROM_FILE_VAR);
+        // Nor the server's secrets and what a `.env` set: the command, and each package `npx`
+        // runs for it, held the key that signs every session (FEEDBACK125.md, Q-2030; branch
+        // feedback123-130).
+        let kept_back = quillo::dotenv::withhold(&mut c);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -2361,7 +2389,7 @@ mod with {
             }
         }
         let tag = cmd.split_whitespace().find(|w| !w.contains('=') && *w != "npx" && *w != "bunx").unwrap_or("with").rsplit('/').next().unwrap_or("with").to_string();
-        eprintln!("quillo: started `{}` beside the program", cmd);
+        eprintln!("quillo: started `{}` beside the program{}", cmd, without(&kept_back));
         for out in [child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>)].into_iter().flatten() {
             let tag = tag.clone();
             std::thread::spawn(move || {

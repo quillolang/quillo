@@ -170,6 +170,54 @@ pub fn steers(name: &str) -> bool {
         .contains(&n.as_str())
 }
 
+/// The names `--with-env` gives the commands Quillo starts all the same.
+fn passed_on() -> &'static Mutex<HashSet<String>> {
+    static NAMES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    NAMES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// `--with-env NAME`: the commands started beside the program are given `NAME` though it is one
+/// of those `withhold` keeps back.
+pub fn pass_on(name: &str) {
+    passed_on().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_string());
+}
+
+/// Whether `name` holds a secret of Quillo's own: one of its variables, or Limer's, with
+/// `SECRET`, `KEY`, `TOKEN` or `PASSWORD` among its words (`QUILLO_SECRET`,
+/// `QUILLO_SERVICE_SECRET_PREVIOUS`, `QUILLO_APP_KEY_BILLING`, `QUILLO_HEALTH_TOKEN`,
+/// `QUILLO_REGISTRY_KEY`, `QUILLO_RELEASE_KEY`, `LIMER_ADMIN_SECRET`, and one of that kind
+/// added later), or a database's address, which holds its password (`QUILLO_DB`,
+/// `QUILLO_SYSTEM_DB`).
+pub fn own_secret(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    (n.starts_with("QUILLO_") || n.starts_with("LIMER_")) && (n.split('_').any(|w| matches!(w, "SECRET" | "KEY" | "TOKEN" | "PASSWORD")) || n == "QUILLO_DB" || n == "QUILLO_SYSTEM_DB")
+}
+
+/// Takes out of `cmd`'s environment what a command started beside the program is not given:
+/// Quillo's own secrets (`own_secret`) and every name a `.env` set, but for those `--with-env`
+/// names. The names kept back, in order, for the start to say. A `--with` command, the
+/// stylesheet command and a plugin's build held the key that signs every session, the
+/// services' secret and the database's password, and so did every package `npx` ran for them
+/// and every `build.rs` (the user's decision of 2026-12-15; FEEDBACK125.md, Q-2030; branch
+/// feedback123-130). A pinned build is given less still (`BUILD_ENV` in src/native.rs), and the
+/// services `--split` starts share the secrets by design.
+pub fn withhold(cmd: &mut std::process::Command) -> Vec<String> {
+    let passed = passed_on().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let files = from_file().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut kept_back: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .filter(|k| !passed.contains(k) && (own_secret(k) || (files.contains(k) && !crate::policy::get().forces_env(k))))
+        .collect();
+    kept_back.sort();
+    for k in &kept_back {
+        cmd.env_remove(k);
+    }
+    // Nor Quillo's own note of which names a file set, which is for the services it starts:
+    // the stylesheet command and a build were given it (found by this fix's tests).
+    cmd.env_remove(FROM_FILE_VAR);
+    kept_back
+}
+
 /// A file that is always there and empty, for `--env-file`: no settings.
 const NO_FILE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
@@ -338,6 +386,53 @@ pub fn parse_noting(text: &str) -> (Vec<(String, String)>, Vec<(usize, &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FEEDBACK125.md, Q-2030; branch feedback123-130.
+    #[test]
+    fn quillos_own_secrets_by_name() {
+        for name in ["QUILLO_SECRET", "QUILLO_SERVICE_SECRET", "QUILLO_SERVICE_SECRET_PREVIOUS", "QUILLO_SERVICE_KEY", "QUILLO_APP_KEY", "QUILLO_APP_KEY_BILLING", "QUILLO_HEALTH_TOKEN", "QUILLO_REGISTRY_KEY", "QUILLO_RELEASE_KEY", "LIMER_ADMIN_SECRET", "QUILLO_DB", "QUILLO_SYSTEM_DB", "quillo_secret", "Quillo_Db", "QUILLO_NEW_PASSWORD", "LIMER_TOKEN", "QUILLO_KEY"] {
+            assert!(own_secret(name), "{}", name);
+        }
+        // A word that only starts or ends alike, a name that is not Quillo's or Limer's, and
+        // Quillo's names that hold no secret.
+        for name in ["QUILLO_KEYBOARD", "QUILLO_MONKEY", "QUILLO_SECRETS_DIR", "QUILLO_TOKENS", "SECRET", "MY_SECRET", "AWS_SECRET_ACCESS_KEY", "DATABASE_URL", "QUILLO_REGISTRY", "QUILLO_JIT", "QUILLO_DB_POOL", "QUILLO_DBS", "XQUILLO_SECRET", "QUILLO", "QUILLO_", "", "LIMER", "LIMERICK_SECRET_X", "QUILLO_ENV_FROM_FILE", "QUILLOSECRET"] {
+            assert!(!own_secret(name), "{}", name);
+        }
+    }
+
+    /// What a command is started without: the names in this process's environment that are
+    /// Quillo's own secrets or that a file set, but for those `--with-env` gave.
+    #[test]
+    fn a_command_is_started_without_the_secrets_and_what_a_file_set() {
+        let envs = |c: &std::process::Command| c.get_envs().map(|(k, v)| (k.to_string_lossy().to_string(), v.is_some())).collect::<Vec<_>>();
+        // Names of this test's own, so that no other test of this process reads them.
+        std::env::set_var("QUILLO_Q2030_TOKEN", "t");
+        std::env::set_var("QUILLO_Q2030_PASSWORD", "p");
+        std::env::set_var("Q2030_FROM_FILE", "f");
+        std::env::set_var("Q2030_FILE_GIVEN", "g");
+        std::env::set_var("Q2030_PLAIN", "x");
+        from_file().lock().unwrap().extend(["Q2030_FROM_FILE", "Q2030_FILE_GIVEN", "Q2030_NOT_IN_THE_ENVIRONMENT"].map(String::from));
+        pass_on("QUILLO_Q2030_PASSWORD");
+        pass_on("Q2030_FILE_GIVEN");
+        pass_on("Q2030_NEVER_SET");
+        let mut c = std::process::Command::new("true");
+        let kept_back = withhold(&mut c);
+        let mine: Vec<&str> = kept_back.iter().map(String::as_str).filter(|k| k.contains("Q2030")).collect();
+        assert_eq!(mine, ["Q2030_FROM_FILE", "QUILLO_Q2030_TOKEN"], "in order, and no name twice");
+        for k in ["Q2030_FROM_FILE", "QUILLO_Q2030_TOKEN", FROM_FILE_VAR] {
+            assert!(envs(&c).contains(&(k.to_string(), false)), "{} is not taken out: {:?}", k, envs(&c));
+        }
+        assert!(!kept_back.iter().any(|k| k == FROM_FILE_VAR), "Quillo's own note is not among the names said");
+        for k in ["QUILLO_Q2030_PASSWORD", "Q2030_FILE_GIVEN", "Q2030_PLAIN", "Q2030_NEVER_SET", "Q2030_NOT_IN_THE_ENVIRONMENT", "PATH"] {
+            assert!(!envs(&c).iter().any(|(n, _)| n == k), "{} is touched: {:?}", k, envs(&c));
+        }
+        // Asked again, the same: nothing is kept between two commands.
+        assert_eq!(withhold(&mut std::process::Command::new("true")), kept_back);
+        for k in ["QUILLO_Q2030_TOKEN", "QUILLO_Q2030_PASSWORD", "Q2030_FROM_FILE", "Q2030_FILE_GIVEN", "Q2030_PLAIN"] {
+            std::env::remove_var(k);
+        }
+        from_file().lock().unwrap().retain(|k| !k.starts_with("Q2030_"));
+    }
 
     #[test]
     fn lines_of_a_dotenv_file() {

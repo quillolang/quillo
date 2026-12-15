@@ -252,15 +252,12 @@ fn made_with(cmd: &str, dir: &std::path::Path, styles: &mut BTreeMap<String, (St
             return Ok(out.clone());
         }
         use std::io::Write;
-        let mut child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(dir)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(cmd).current_dir(dir).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        // Without the server's secrets and what a `.env` set, as a `--with` command
+        // (FEEDBACK125.md, Q-2030; branch feedback123-130).
+        crate::dotenv::withhold(&mut command);
+        let mut child = command.spawn().map_err(|e| e.to_string())?;
         let mut stdin = child.stdin.take().ok_or("no stdin")?;
         let text = input.to_string();
         let feeder = std::thread::spawn(move || stdin.write_all(text.as_bytes()));

@@ -143,7 +143,7 @@ How it runs:
   DrvFs) nothing is removed, and Quillo says once that the cache is not private there. A crate's
   manifest says `build = false`, and cargo runs in `/` (your profile folder on Windows), so the
   program's own `.cargo/config.toml` and `rust-toolchain.toml` do not apply to its plugins'
-  builds *(since 0.8.7: a `.cargo/config.toml` above the cache applied)*: settings for them go in `$CARGO_HOME/config.toml` or rustup's default. On Windows no
+  builds *(since 0.8.7: a `.cargo/config.toml` above the cache applied)*: settings for them go in `$CARGO_HOME/config.toml` or rustup's default. cargo is started without the server's secrets and what a `.env` set *(since 0.9.4)*, so no crate's `build.rs` or macro reads them (`--with-env NAME` gives the build one; a build a policy pins is given a short list of variables and no more). On Windows no
   ACL is checked, and a service running as SYSTEM gets `C:\Windows\Temp\quillo-MACHINE$`,
   whose owner nothing checks. The crates' builds
   are shared there, and nothing old is removed (it grows: clear it now and then). The
