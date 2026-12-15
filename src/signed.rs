@@ -8,14 +8,27 @@
 //! accepted keys, not one: a release can add the next key while the last still signs, so a key
 //! is changed without stranding the binaries already installed.
 //!
+//! The catalog and the releases have keys of their own (`Keys::quillos`, `Keys::releases`):
+//! the catalog is signed after every change to a plugin, a release a few times a year, and
+//! whoever came to hold the keys in daily use could otherwise sign a runner too (the user's
+//! decision 14 of 2026-12-15, which replaces decision 2 on FEEDBACK117; branch feedback123-130).
+//!
 //! A signature is the scheme's own over the file's bytes as they are, written as base64url or
 //! base64 text: `FILE.sig` is Ed25519's, `FILE.mldsa.sig` is ML-DSA-65's.
 
-/// Ed25519 public keys Quillo's own files are signed with: 32 bytes, base64url. One key pair
-/// per scheme signs both the catalog and the releases (the user's decision 2 on FEEDBACK117).
+/// Ed25519 public keys the plugin catalog (and a vendor's catalog) is signed with: 32 bytes,
+/// base64url. Up to 0.9.3 they signed the releases too.
 const ED25519_KEYS: &[&str] = &["gzuIv_3Ps2XytMlCikqoed1Glx270fYjXQEAFB4GcgM"];
 /// ML-DSA-65 public keys of the same: 1952 bytes, base64url.
 const MLDSA65_KEYS: &[&str] = &[include_str!("keys/quillo-mldsa65.pub")];
+
+/// Ed25519 public keys a release's manifest is signed with, from 0.9.4 (FEEDBACK117.md,
+/// Q-1873 and Q-1874, the user's decision 14 of 2026-12-15; branch feedback123-130). None of
+/// them is a key of the catalog's: a binary takes a runner of its own version only, so no
+/// release signed with the old keys is asked of this one.
+const RELEASE_ED25519_KEYS: &[&str] = &["EDOQqlylX6v00eMmxIPrKJHrO892q9_gLrCUZ4oeexs"];
+/// ML-DSA-65 public keys of the same.
+const RELEASE_MLDSA65_KEYS: &[&str] = &[include_str!("keys/quillo-release-mldsa65.pub")];
 
 const ED25519_LEN: usize = 32;
 const MLDSA65_LEN: usize = 1952;
@@ -46,10 +59,15 @@ impl Unsigned {
 }
 
 impl Keys {
-    /// Quillo's own, built in: both schemes.
+    /// Quillo's own for the plugin catalog, built in: both schemes.
     pub fn quillos() -> Keys {
-        let raw = |keys: &[&str]| keys.iter().map(|k| crate::crypto::unb64url(k.trim()).expect("a built-in key is base64url")).collect();
-        Keys { ed25519: raw(ED25519_KEYS), mldsa65: raw(MLDSA65_KEYS) }
+        Keys { ed25519: built_in(ED25519_KEYS), mldsa65: built_in(MLDSA65_KEYS) }
+    }
+
+    /// Quillo's own for a release's manifest, built in: both schemes, and no key of the
+    /// catalog's (FEEDBACK117.md, Q-1873 and Q-1874, decision 14; branch feedback123-130).
+    pub fn releases() -> Keys {
+        Keys { ed25519: built_in(RELEASE_ED25519_KEYS), mldsa65: built_in(RELEASE_MLDSA65_KEYS) }
     }
 
     /// The keys of another registry or mirror, as its owner gives them: an Ed25519 key, or an
@@ -85,6 +103,11 @@ impl Keys {
         }
         Ok(())
     }
+}
+
+/// The built-in keys of a list, as bytes.
+fn built_in(keys: &[&str]) -> Vec<Vec<u8>> {
+    keys.iter().map(|k| crate::crypto::unb64url(k.trim()).expect("a built-in key is base64url")).collect()
 }
 
 /// The bytes of a `.sig` file's text: base64url as Quillo's tools write it, or base64 as
@@ -343,6 +366,53 @@ mod tests {
         assert_eq!((ed.len(), &ed[12..]), (44, &keys.ed25519[0][..]));
         let ml = der(include_str!("keys/quillo-mldsa65.pem"));
         assert_eq!((ml.len(), &ml[22..]), (1974, &keys.mldsa65[0][..]));
+    }
+
+    // The releases' own keys (decision 14 of 2026-12-15; branch feedback123-130): the files a
+    // reader checks a release with from 0.9.4 are the keys built in, one of each scheme, both
+    // asked, and none of them is a key of the catalog's.
+    #[test]
+    fn q1874_a_release_has_keys_of_its_own() {
+        let der = |pem: &str| sig_bytes(pem.lines().filter(|l| !l.starts_with("-----")).collect::<String>().as_bytes()).unwrap();
+        let (releases, catalogs) = (Keys::releases(), Keys::quillos());
+        let ed = der(include_str!("keys/quillo-release-ed25519.pem"));
+        assert_eq!((ed.len(), &ed[12..]), (44, &releases.ed25519[0][..]));
+        let ml = der(include_str!("keys/quillo-release-mldsa65.pem"));
+        assert_eq!((ml.len(), &ml[22..]), (1974, &releases.mldsa65[0][..]));
+        assert_eq!(releases.ed25519.iter().map(Vec::len).collect::<Vec<_>>(), [32]);
+        assert_eq!(releases.mldsa65.iter().map(Vec::len).collect::<Vec<_>>(), [1952]);
+        assert_eq!(releases.check(b"anything", None, None), Err(Unsigned::Ed25519));
+        assert_eq!(releases.check(b"anything", Some(b"AAAA"), Some(b"AAAA")), Err(Unsigned::Ed25519));
+        // No key of one list is in the other, of either scheme.
+        assert!(!releases.ed25519.iter().any(|k| catalogs.ed25519.contains(k)));
+        assert!(!releases.mldsa65.iter().any(|k| catalogs.mldsa65.contains(k)));
+        // So a release's keys are not "Quillo's own" where a registry's keys are asked.
+        assert!(!releases.has_quillos());
+    }
+
+    // What the catalog's keys signed is no release: the manifest of 0.9.3 as published, which
+    // the keys of then signed (both signatures hold by them), is refused by the releases' keys,
+    // by each scheme, and so is one with either signature of then beside a missing other.
+    #[test]
+    fn q1874_what_the_catalogs_keys_signed_is_not_a_release() {
+        let manifest = include_bytes!("../tests/fixtures/release-0.9.3/SHA256SUMS");
+        let ed = &include_bytes!("../tests/fixtures/release-0.9.3/SHA256SUMS.sig")[..];
+        let ml = &include_bytes!("../tests/fixtures/release-0.9.3/SHA256SUMS.mldsa.sig")[..];
+        let (releases, catalogs) = (Keys::releases(), Keys::quillos());
+        assert_eq!(catalogs.check(manifest, Some(ed), Some(ml)), Ok(()));
+        assert_eq!(manifest_hash(manifest, "0.9.3", "quillo-v0.9.3-aarch64-apple-darwin.tar.gz").map(|h| h.len()), Ok(64));
+        assert_eq!(releases.check(manifest, Some(ed), Some(ml)), Err(Unsigned::Ed25519));
+        assert_eq!(releases.check(manifest, Some(ed), None), Err(Unsigned::Ed25519));
+        assert_eq!(releases.check(manifest, None, Some(ml)), Err(Unsigned::Ed25519));
+        // Each scheme by itself refuses: with one scheme's key of then let in, the other still fails.
+        let ed_of_then = Keys { ed25519: catalogs.ed25519.clone(), mldsa65: releases.mldsa65.clone() };
+        assert_eq!(ed_of_then.check(manifest, Some(ed), Some(ml)), Err(Unsigned::MlDsa65));
+        let ml_of_then = Keys { ed25519: releases.ed25519.clone(), mldsa65: catalogs.mldsa65.clone() };
+        assert_eq!(ml_of_then.check(manifest, Some(ed), Some(ml)), Err(Unsigned::Ed25519));
+        // One byte of the manifest changed: the keys of then refuse it too.
+        let mut other = manifest.to_vec();
+        other[20] ^= 1;
+        assert_eq!(catalogs.check(&other, Some(ed), Some(ml)), Err(Unsigned::Ed25519));
     }
 
     #[test]

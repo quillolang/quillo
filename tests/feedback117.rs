@@ -1036,6 +1036,57 @@ fn q1874_which_keys_a_release_is_held_to() {
     assert!(built, "{}", said);
 }
 
+// ---- Q-1873, Q-1874: a release has keys of its own (decision 14 of 2026-12-15) --------------
+
+/// The public halves of the releases' keys as `QUILLO_RELEASE_KEY` takes them, read from the
+/// files a reader checks a release with (`src/keys/`).
+fn release_keys_published() -> String {
+    let keys = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/keys");
+    let pem = std::fs::read_to_string(keys.join("quillo-release-ed25519.pem")).unwrap();
+    let der = quillo::signed::sig_bytes(pem.lines().filter(|l| !l.starts_with("-----")).collect::<String>().as_bytes()).unwrap();
+    format!("{},{}", b64url(&der[der.len() - 32..]), std::fs::read_to_string(keys.join("quillo-release-mldsa65.pub")).unwrap().trim())
+}
+
+/// The manifest of 0.9.3 as it was published, which the keys of then signed (they are the
+/// plugin catalog's keys now), is no release to a build held to the releases' keys: refused on
+/// the first signature, with either signature alone too, and the runner is not asked for.
+/// Held to the keys of then, its signatures hold (the refusal is by key, not by a damaged
+/// file). (FEEDBACK117.md, Q-1873 and Q-1874, the user's decision 14 of 2026-12-15; branch
+/// feedback123-130.)
+#[test]
+fn q1874_what_the_catalogs_keys_signed_is_not_taken_for_a_release() {
+    let fixture = |f: &str| std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/release-0.9.3").join(f)).unwrap();
+    let (manifest, ed, ml) = (fixture("SHA256SUMS"), fixture("SHA256SUMS.sig"), fixture("SHA256SUMS.mldsa.sig"));
+    let archive = tgz(&elf(cross().2));
+    let ours = release_keys_published();
+    for (name, first, second, why) in [
+        ("both", Some(ed.clone()), Some(ml.clone()), "is not signed with the release's key (Ed25519, SHA256SUMS.sig)"),
+        ("first", Some(ed.clone()), None, "is not signed there"),
+        ("second", None, Some(ml.clone()), "is not signed there"),
+    ] {
+        let m = mirror(release(&archive, &manifest, first, second));
+        let (built, said) = cross_build(&format!("catalog-signed-{}", name), &format!("http://127.0.0.1:{}", m.port), Some(&ours));
+        assert!(!built && said.contains(why), "{}: {}", name, said);
+        assert!(!m.asked.lock().unwrap().iter().any(|p| p.ends_with(".tar.gz")), "{}: the runner was asked for", name);
+    }
+    // With the Ed25519 key alone named, that one signature is all that is asked: refused too.
+    let m = mirror(release(&archive, &manifest, Some(ed.clone()), Some(ml.clone())));
+    let (built, said) = cross_build("catalog-signed-one", &format!("http://127.0.0.1:{}", m.port), ours.split(',').next());
+    assert!(!built && said.contains("is not signed with the release's key (Ed25519, SHA256SUMS.sig)"), "{}", said);
+    // The keys of then, named as a mirror's: both signatures hold, and what stops the build is
+    // not a signature (this version's archive is not what that manifest names).
+    let then = {
+        let keys = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/keys");
+        let pem = std::fs::read_to_string(keys.join("quillo-ed25519.pem")).unwrap();
+        let der = quillo::signed::sig_bytes(pem.lines().filter(|l| !l.starts_with("-----")).collect::<String>().as_bytes()).unwrap();
+        format!("{},{}", b64url(&der[der.len() - 32..]), std::fs::read_to_string(keys.join("quillo-mldsa65.pub")).unwrap().trim())
+    };
+    assert_ne!(then, ours);
+    let m = mirror(release(&archive, &manifest, Some(ed), Some(ml)));
+    let (built, said) = cross_build("catalog-signed-then", &format!("http://127.0.0.1:{}", m.port), Some(&then));
+    assert!(!built && !said.contains("is not signed with the release's key") && !said.contains("is not signed there"), "{}", said);
+}
+
 // ---- Q-1874: the tool that signs a release ---------------------------------------------------
 
 /// `node <args>` in `dir`: whether it ended well, and what it wrote.
@@ -1106,6 +1157,9 @@ fn q1874_what_the_signing_tool_writes_is_what_quillo_takes() {
     };
     let r = fresh("r1", &[(&asset, &archive)]);
     refused(&[tool, version, "--dir", &r], &keys, "the Ed25519 key is not one Quillo checks a release with", &r);
+    // It is the releases' own keys the tool holds a signer to, and it says so (decision 14 of
+    // 2026-12-15; branch feedback123-130).
+    refused(&[tool, version, "--dir", &r], &keys, "the releases' key is not the catalog's)", &r);
     let r = fresh("r2", &[(&asset, &archive), (&format!("{}.sha256", asset), format!("{}  {}\n", "0".repeat(64), asset).as_bytes())]);
     refused(&[tool, version, "--dir", &r, "--own-keys"], &keys, "is not what its .sha256 says", &r);
     let r = fresh("r3", &[("notes.txt", b"x")]);

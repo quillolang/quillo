@@ -1509,11 +1509,17 @@ fn obtain_runner(target: TargetSpec) -> Result<Vec<u8>, String> {
 /// The keys a release at `base` must be signed with, or None where its `.sha256` is taken as
 /// it comes: a mirror's own keys when `QUILLO_RELEASE_KEY` names them (an Ed25519 key, or that
 /// and an ML-DSA-65 key after a comma, as `quillo install --registry-key` takes); Quillo's
-/// own, both schemes, for GitHub's releases and for a mirror over https, which is a copy of
-/// them; none for a mirror on this machine over plain http, a developer's own builds
-/// (FEEDBACK117.md, Q-1874; branch feedback117).
+/// own for releases, both schemes, for GitHub's releases and for a mirror over https, which is
+/// a copy of them; none for a mirror on this machine over plain http, a developer's own builds
+/// (FEEDBACK117.md, Q-1874; branch feedback117). The releases' keys are not the catalog's
+/// (decision 14 of 2026-12-15; branch feedback123-130).
 fn release_keys(base: &str, mirror: bool) -> Result<Option<crate::signed::Keys>, String> {
-    if let Some(given) = std::env::var(RELEASE_KEY_ENV).ok().filter(|k| !k.trim().is_empty()) {
+    release_keys_of(std::env::var(RELEASE_KEY_ENV).ok(), base, mirror)
+}
+
+/// `release_keys`, with what `QUILLO_RELEASE_KEY` holds given.
+fn release_keys_of(given: Option<String>, base: &str, mirror: bool) -> Result<Option<crate::signed::Keys>, String> {
+    if let Some(given) = given.filter(|k| !k.trim().is_empty()) {
         if !mirror {
             return Err(format!("`{}` names the keys of a mirror: set `{}` to the mirror's address with it", RELEASE_KEY_ENV, RELEASE_URL_ENV));
         }
@@ -1522,7 +1528,7 @@ fn release_keys(base: &str, mirror: bool) -> Result<Option<crate::signed::Keys>,
     if mirror && base.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("http:")) {
         return Ok(None);
     }
-    Ok(Some(crate::signed::Keys::quillos()))
+    Ok(Some(crate::signed::Keys::releases()))
 }
 
 /// One small file of a release, whole: at most `most` bytes.
@@ -2682,4 +2688,53 @@ fn child_marker_ok(meta: &PayloadMeta, marker: &str, args: &[String]) -> Result<
         return Err(refused());
     }
     Ok(data_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signed::Keys;
+
+    // A release is held to the releases' own keys, which are not the catalog's (FEEDBACK117.md,
+    // Q-1873 and Q-1874, the user's decision 14 of 2026-12-15; branch feedback123-130).
+    #[test]
+    fn q1874_quillos_releases_are_held_to_the_releases_keys() {
+        let github = "https://github.com/quillolang/quillo/releases/download/v0.9.4";
+        // GitHub's own, and a mirror over https, which is a copy of them.
+        for (base, mirror) in [(github, false), ("https://mirror.example/rel", true), ("HTTPS://mirror.example/rel", true), ("ftp://mirror.example/rel", true), ("", true)] {
+            assert_eq!(release_keys_of(None, base, mirror), Ok(Some(Keys::releases())), "{}", base);
+            assert_eq!(release_keys_of(Some(" \n".into()), base, mirror), Ok(Some(Keys::releases())), "{}", base);
+        }
+        assert_ne!(Keys::releases(), Keys::quillos());
+        // A mirror on plain http is a developer's own builds: no keys, in any case of letters.
+        for base in ["http://127.0.0.1:9/rel", "HTTP://127.0.0.1:9/rel", "http:"] {
+            assert_eq!(release_keys_of(None, base, true), Ok(None), "{}", base);
+        }
+        // Not a mirror: Quillo's own, whatever the address begins with.
+        assert_eq!(release_keys_of(None, "http://github.example", false), Ok(Some(Keys::releases())));
+    }
+
+    #[test]
+    fn q1874_a_mirrors_named_keys_are_its_own_and_only_a_mirrors() {
+        let ed = crate::crypto::b64url(&[7u8; 32]);
+        let ml = crate::crypto::b64url(&[9u8; 1952]);
+        let one = Keys { ed25519: vec![vec![7; 32]], mldsa65: vec![] };
+        let two = Keys { ed25519: vec![vec![7; 32]], mldsa65: vec![vec![9; 1952]] };
+        // Over http too: a mirror that names keys is held to them.
+        for base in ["https://mirror.example/rel", "http://127.0.0.1:9/rel"] {
+            assert_eq!(release_keys_of(Some(ed.clone()), base, true), Ok(Some(one.clone())));
+            assert_eq!(release_keys_of(Some(format!("{},{}", ed, ml)), base, true), Ok(Some(two.clone())));
+        }
+        // The catalog's public keys named for a mirror are that mirror's keys, as any others.
+        let catalogs = Keys::quillos();
+        let named = format!("{},{}", crate::crypto::b64url(&catalogs.ed25519[0]), crate::crypto::b64url(&catalogs.mldsa65[0]));
+        assert_eq!(release_keys_of(Some(named), "https://mirror.example/rel", true), Ok(Some(catalogs)));
+        // No mirror: keys alone are refused, and what is no key is said.
+        let said = release_keys_of(Some(ed.clone()), "https://github.com/x", false).unwrap_err();
+        assert!(said.contains("`QUILLO_RELEASE_KEY` names the keys of a mirror: set `QUILLO_RELEASE_URL`"), "{}", said);
+        for bad in ["abc", &format!("{},", ed), &format!("{},{},x", ed, ml), "\u{43a}\u{43b}\u{44e}\u{447}"] {
+            let said = release_keys_of(Some(bad.to_string()), "https://mirror.example/rel", true).unwrap_err();
+            assert!(said.starts_with("`QUILLO_RELEASE_KEY`: ") && said.contains("is not a key: an Ed25519 public key"), "{}", said);
+        }
+    }
 }

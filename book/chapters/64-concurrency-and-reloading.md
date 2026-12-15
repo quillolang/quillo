@@ -1070,7 +1070,7 @@ exists.
 | Passwords: `crypto.hash_password` | Argon2id, salted | safe |
 | `crypto.token()`, ids | 32 bytes from the operating system | safe |
 | A service's tokens: `accept_calls { jwt }` | HS256 against the rules' secret; RS256, ES256, EdDSA, ML-DSA-44/65/87 against the provider's keys; `algs` names which | HS256 and ML-DSA are safe; RS256, ES256 and EdDSA will be forgeable, so name `algs` once your identity provider signs with ML-DSA |
-| The plugin catalog, a release's manifest | SHA-256 of each file, the list signed twice: Ed25519 and ML-DSA-65, both required | safe while either signature scheme holds |
+| The plugin catalog, a release's manifest | SHA-256 of each file, the list signed twice: Ed25519 and ML-DSA-65, both required; the catalog and the releases each have a key pair of their own *(since 0.9.4)* | safe while either signature scheme holds |
 | Plugin and package pins, `quillo.lock`, `quillo.confirmed` | SHA-256 | safe |
 | Notifications (Web Push) | P-256, AES-128-GCM, ES256, as the standard fixes them | not safe against recording: put nothing secret in a notification |
 

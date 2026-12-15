@@ -24,9 +24,15 @@
 // or uploaded). With `--own-keys`, for a mirror that serves builds of its own: the keys are
 // not held to Quillo's, and the value for `QUILLO_RELEASE_KEY` is printed.
 //
-// KEY_ED25519 names the Ed25519 private key (default ~/.config/quillo/catalog-signing.pem),
-// KEY_MLDSA65 the ML-DSA-65 one (default ~/.config/quillo/signing-mldsa65.pem); both PKCS#8
+// KEY_ED25519 names the Ed25519 private key (default ~/.config/quillo/release-signing.pem),
+// KEY_MLDSA65 the ML-DSA-65 one (default ~/.config/quillo/release-mldsa65.pem); both PKCS#8
 // PEM. Needs Node 24.7 or later (ML-DSA).
+//
+// These are the releases' own keys, from 0.9.4: not the two that sign the plugin catalog
+// (tools/sign-catalog.mjs of the website), which signed the releases up to 0.9.3 as well
+// (FEEDBACK117.md, Q-1873 and Q-1874, the user's decision 14 of 2026-12-15; branch
+// feedback123-130). The catalog's keys are refused here, as any key Quillo does not check a
+// release with.
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -77,17 +83,17 @@ const keyOf = (file, kind) => {
     if (key.asymmetricKeyType !== kind) fail(`${file} is a ${key.asymmetricKeyType} key, not ${kind}`);
     return key;
 };
-const edKey = keyOf(process.env.KEY_ED25519 || path.join(os.homedir(), ".config/quillo/catalog-signing.pem"), "ed25519");
-const mlKey = keyOf(process.env.KEY_MLDSA65 || path.join(os.homedir(), ".config/quillo/signing-mldsa65.pem"), "ml-dsa-65");
+const edKey = keyOf(process.env.KEY_ED25519 || path.join(os.homedir(), ".config/quillo/release-signing.pem"), "ed25519");
+const mlKey = keyOf(process.env.KEY_MLDSA65 || path.join(os.homedir(), ".config/quillo/release-mldsa65.pem"), "ml-dsa-65");
 const raw = (key, bytes) => crypto.createPublicKey(key).export({ type: "spki", format: "der" }).subarray(-bytes).toString("base64url");
 const edPub = raw(edKey, 32);
 const mlPub = raw(mlKey, 1952);
 if (!ownKeys) {
-    const builtIn = fs.readFileSync(path.join(here, "src/signed.rs"), "utf8").match(/const ED25519_KEYS: &\[&str\] = &\[([^\]]*)\]/);
+    const builtIn = fs.readFileSync(path.join(here, "src/signed.rs"), "utf8").match(/const RELEASE_ED25519_KEYS: &\[&str\] = &\[([^\]]*)\]/);
     const edKnown = builtIn ? [...builtIn[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]) : [];
-    const mlKnown = fs.readFileSync(path.join(here, "src/keys/quillo-mldsa65.pub"), "utf8").trim();
-    if (!edKnown.includes(edPub)) fail(`the Ed25519 key is not one Quillo checks a release with (its public half is ${edPub})`);
-    if (mlPub !== mlKnown) fail("the ML-DSA-65 key is not the one Quillo checks a release with (src/keys/quillo-mldsa65.pub)");
+    const mlKnown = fs.readFileSync(path.join(here, "src/keys/quillo-release-mldsa65.pub"), "utf8").trim();
+    if (!edKnown.includes(edPub)) fail(`the Ed25519 key is not one Quillo checks a release with (its public half is ${edPub}; the releases' key is not the catalog's)`);
+    if (mlPub !== mlKnown) fail("the ML-DSA-65 key is not the one Quillo checks a release with (src/keys/quillo-release-mldsa65.pub; the releases' key is not the catalog's)");
 }
 
 // The archives.
