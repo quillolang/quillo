@@ -2140,3 +2140,441 @@ mod q2036_no_core_file {
         }
     }
 }
+
+/// FEEDBACK125.md, Q-2037: an HTTPS door took the provider's default key-exchange list, which
+/// has one post-quantum group. Under `--post-quantum require` a client held to ML-KEM-1024 or
+/// to the hybrid on P-256 was refused, without it such a client ended on a classical curve,
+/// and nothing named the groups. Now every door takes the provider's four post-quantum groups,
+/// and a policy's `[run] tls_groups` names the list.
+///
+/// The peer is rustls itself, held to the groups a test names, as in `tests/feedback117.rs`:
+/// no `openssl` that knows ML-KEM is needed.
+mod q2037_the_groups_a_door_takes {
+    use super::support;
+    use rustls::crypto::aws_lc_rs::kx_group::{MLKEM1024, MLKEM768, SECP256R1, SECP256R1MLKEM768, SECP384R1, X25519, X25519MLKEM768};
+    use rustls::crypto::SupportedKxGroup;
+    use rustls::{NamedGroup, ProtocolVersion};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    type Kx = &'static dyn SupportedKxGroup;
+    type Versions = &'static [&'static rustls::SupportedProtocolVersion];
+    const V13: Versions = &[&rustls::version::TLS13];
+    const V12: Versions = &[&rustls::version::TLS12];
+    const BOTH: Versions = &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+    /// What its connection settled on, as the program is told it; and a channel, so that
+    /// WebTransport has a listener.
+    const PAGE: &str = "channel.on(\"room\", (m, peer) => { })\nroute GET / = `group ${request.tls.group ?? \"-\"} ${request.tls.version}`\n";
+
+    fn folder(name: &str, policy: Option<&str>) -> PathBuf {
+        let d = support::temp_dir(&format!("q2037-{}", name));
+        std::fs::write(d.join("main.qwe"), PAGE).unwrap();
+        if let Some(text) = policy {
+            std::fs::write(d.join("quillo.policy"), text).unwrap();
+        }
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        std::fs::write(d.join("cert.pem"), cert.cert.pem()).unwrap();
+        std::fs::write(d.join("key.pem"), cert.signing_key.serialize_pem()).unwrap();
+        d
+    }
+
+    fn quillo(d: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_quillo"));
+        c.args(args).current_dir(d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(Stdio::null());
+        c
+    }
+
+    /// `quillo run` of the program in `d` with its certificate, `how` and `more`.
+    fn started(d: &Path, how: &[&str], more: &[&str]) -> (support::Guard, u16) {
+        let mut child = quillo(d, &["run", "--port", "0", "--tls-cert", "cert.pem", "--tls-key", "key.pem"]).args(how).args(more).arg("main.qwe").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("start quillo");
+        let port = support::port_in_stderr(&mut child, "main.qwe", Instant::now() + Duration::from_secs(20));
+        (support::Guard::new(child), port)
+    }
+
+    fn https(d: &Path, more: &[&str]) -> (support::Guard, u16) {
+        started(d, &["--https", "--no-wt"], more)
+    }
+
+    /// A command that ends by itself: its code, and what it said.
+    fn said(d: &Path, args: &[&str]) -> (Option<i32>, String) {
+        let out = quillo(d, args).output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+
+    /// A client that takes any certificate: the tests are of the key exchange.
+    #[derive(Debug)]
+    struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
+
+    impl rustls::client::danger::ServerCertVerifier for AnyCert {
+        fn verify_server_cert(&self, _: &rustls::pki_types::CertificateDer<'_>, _: &[rustls::pki_types::CertificateDer<'_>], _: &rustls::pki_types::ServerName<'_>, _: &[u8], _: rustls::pki_types::UnixTime) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(&self, _: &[u8], _: &rustls::pki_types::CertificateDer<'_>, _: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(&self, _: &[u8], _: &rustls::pki_types::CertificateDer<'_>, _: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// A client held to `groups`, in that order, and to `versions`.
+    fn client(groups: &[Kx], versions: Versions) -> rustls::ClientConfig {
+        let mut p = rustls::crypto::aws_lc_rs::default_provider();
+        p.kx_groups = groups.to_vec();
+        let p = Arc::new(p);
+        rustls::ClientConfig::builder_with_provider(p.clone()).with_protocol_versions(versions).unwrap().dangerous().with_custom_certificate_verifier(Arc::new(AnyCert(p))).with_no_client_auth()
+    }
+
+    /// `GET path` from such a client: the group and the version it settled on and the answer's
+    /// body; `None` where the handshake was refused.
+    fn asked(port: u16, path: &str, groups: &[Kx], versions: Versions) -> Option<(NamedGroup, ProtocolVersion, String)> {
+        let mut conn = rustls::ClientConnection::new(Arc::new(client(groups, versions)), "localhost".try_into().unwrap()).unwrap();
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut answer = Vec::new();
+        {
+            let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+            tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+            // The server closes after the answer; a close with no notice still leaves what was read.
+            let _ = tls.read_to_end(&mut answer);
+        }
+        let answer = String::from_utf8_lossy(&answer).to_string();
+        let (head, body) = answer.split_once("\r\n\r\n")?;
+        assert!(head.starts_with("HTTP/1.1 200"), "{}", answer);
+        Some((conn.negotiated_key_exchange_group()?.name(), conn.protocol_version()?, body.to_string()))
+    }
+
+    /// The group a client held to `groups` settled on, which the program was told the same.
+    fn served(port: u16, groups: &[Kx], versions: Versions) -> Option<NamedGroup> {
+        let (group, version, body) = asked(port, "/", groups, versions)?;
+        let v = if version == ProtocolVersion::TLSv1_3 { "1.3" } else { "1.2" };
+        assert_eq!(body, format!("group {:?} {}", group, v));
+        Some(group)
+    }
+
+    const POST_QUANTUM: [(Kx, NamedGroup); 4] = [(X25519MLKEM768, NamedGroup::X25519MLKEM768), (SECP256R1MLKEM768, NamedGroup::secp256r1MLKEM768), (MLKEM1024, NamedGroup::MLKEM1024), (MLKEM768, NamedGroup::MLKEM768)];
+    const CLASSICAL: [(Kx, NamedGroup); 3] = [(X25519, NamedGroup::X25519), (SECP256R1, NamedGroup::secp256r1), (SECP384R1, NamedGroup::secp384r1)];
+
+    /// A QUIC handshake with `groups` alone and `alpn`, to `port`: whether it connected.
+    fn quic_connects(port: u16, groups: &[Kx], alpn: &[u8]) -> bool {
+        let mut cfg = client(groups, V13);
+        cfg.alpn_protocols = vec![alpn.to_vec()];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let quic = quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(cfg).unwrap()));
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quic);
+            let ok = matches!(tokio::time::timeout(Duration::from_secs(20), endpoint.connect(format!("127.0.0.1:{port}").parse().unwrap(), "localhost").unwrap()).await, Ok(Ok(_)));
+            endpoint.close(0u32.into(), b"done");
+            ok
+        })
+    }
+
+    /// WebTransport's listener opens a moment after the HTTP port: a handshake that `groups`
+    /// should pass, tried until it does.
+    fn listens(port: u16, groups: &[Kx]) -> bool {
+        let until = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < until {
+            if quic_connects(port, groups, b"h3") {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    fn free_udp_port() -> u16 {
+        loop {
+            let port = support::free_port();
+            if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+        }
+    }
+
+    #[test]
+    fn every_post_quantum_group_is_taken_and_the_classical_ones_as_before() {
+        let d = folder("default", None);
+        let (_s, port) = https(&d, &["--metrics"]);
+        for (kx, name) in POST_QUANTUM.iter().chain(&CLASSICAL) {
+            assert_eq!(served(port, &[*kx], V13), Some(*name));
+        }
+        // The client's order decides, as before: the first of its list that the door has.
+        assert_eq!(served(port, &[MLKEM1024, X25519], V13), Some(NamedGroup::MLKEM1024));
+        assert_eq!(served(port, &[X25519, MLKEM1024], V13), Some(NamedGroup::X25519));
+        assert_eq!(served(port, &[SECP256R1MLKEM768, X25519MLKEM768, X25519], BOTH), Some(NamedGroup::secp256r1MLKEM768));
+        assert_eq!(served(port, &[X25519MLKEM768, MLKEM1024, SECP256R1MLKEM768, MLKEM768, X25519], BOTH), Some(NamedGroup::X25519MLKEM768));
+        // TLS 1.2, which has none of the post-quantum groups: served with a classical one.
+        for (kx, name) in CLASSICAL {
+            assert_eq!(served(port, &[kx], V12), Some(name));
+        }
+        assert_eq!(served(port, &[MLKEM1024, SECP384R1], V12), Some(NamedGroup::secp384r1));
+        // Each is counted by its name, where all but the first were `unknown`.
+        let (_, _, metrics) = asked(port, "/_quillo/metrics", &[X25519], V13).unwrap();
+        for line in [
+            "quillo_tls_handshakes_total{version=\"1.3\",group=\"X25519MLKEM768\"} 2",
+            "quillo_tls_handshakes_total{version=\"1.3\",group=\"secp256r1MLKEM768\"} 2",
+            "quillo_tls_handshakes_total{version=\"1.3\",group=\"MLKEM1024\"} 2",
+            "quillo_tls_handshakes_total{version=\"1.3\",group=\"MLKEM768\"} 1",
+            "quillo_tls_handshakes_total{version=\"1.3\",group=\"X25519\"} 3",
+            "quillo_tls_handshakes_total{version=\"1.3\",group=\"secp256r1\"} 1",
+            "quillo_tls_handshakes_total{version=\"1.3\",group=\"secp384r1\"} 1",
+            "quillo_tls_handshakes_total{version=\"1.3\",group=\"unknown\"} 0",
+            "quillo_tls_handshakes_total{version=\"1.2\",group=\"X25519\"} 1",
+            "quillo_tls_handshakes_total{version=\"1.2\",group=\"secp384r1\"} 2",
+            "quillo_tls_handshakes_total{version=\"1.2\",group=\"unknown\"} 0",
+        ] {
+            assert!(metrics.contains(line), "{}: {}", line, metrics);
+        }
+        // TLS 1.2 has no line for a group it cannot have.
+        for (_, name) in POST_QUANTUM {
+            assert!(!metrics.contains(&format!("version=\"1.2\",group=\"{:?}\"", name)), "{}", metrics);
+        }
+    }
+
+    #[test]
+    fn require_takes_each_post_quantum_group_and_no_classical_one() {
+        let d = folder("require", None);
+        let (_s, port) = https(&d, &["--post-quantum", "require"]);
+        for (kx, name) in POST_QUANTUM {
+            assert_eq!(served(port, &[kx], V13), Some(name));
+        }
+        for (kx, _) in CLASSICAL {
+            assert_eq!(served(port, &[kx], V13), None, "a classical group is refused");
+            assert_eq!(served(port, &[kx], V12), None);
+        }
+        assert_eq!(served(port, &[X25519, SECP256R1, SECP384R1], BOTH), None);
+        // A client that lists a classical group first is asked for the key of the first
+        // post-quantum one in its list.
+        assert_eq!(served(port, &[X25519, MLKEM1024, X25519MLKEM768], BOTH), Some(NamedGroup::MLKEM1024));
+        assert_eq!(served(port, &[SECP384R1, SECP256R1MLKEM768], V13), Some(NamedGroup::secp256r1MLKEM768));
+    }
+
+    #[test]
+    fn a_policy_names_the_groups_a_door_takes() {
+        // In any case, by OpenSSL's names too, one of them twice: ML-KEM-1024 and P-384.
+        let d = folder("named", Some("[run]\ntls_groups = [\"mlkem1024\", \"P-384\", \"MLKEM1024\"]\n"));
+        let (_s, port) = https(&d, &[]);
+        assert_eq!(served(port, &[MLKEM1024], V13), Some(NamedGroup::MLKEM1024));
+        assert_eq!(served(port, &[SECP384R1], V13), Some(NamedGroup::secp384r1));
+        assert_eq!(served(port, &[SECP384R1], V12), Some(NamedGroup::secp384r1), "a classical group is named: TLS 1.2 stays");
+        for kx in [X25519MLKEM768, SECP256R1MLKEM768, MLKEM768, X25519, SECP256R1] {
+            assert_eq!(served(port, &[kx], BOTH), None, "{:?} is not named", kx.name());
+        }
+        assert_eq!(served(port, &[X25519MLKEM768, X25519, SECP256R1], BOTH), None, "what browsers offer first is not named");
+        // A client that lists others first is asked for the key of the first one named.
+        assert_eq!(served(port, &[X25519MLKEM768, MLKEM1024, SECP384R1], V13), Some(NamedGroup::MLKEM1024));
+        assert_eq!(served(port, &[X25519, SECP384R1, MLKEM1024], V13), Some(NamedGroup::secp384r1));
+        // With `--post-quantum require`, of the ones named the post-quantum one alone.
+        let (_s, port) = https(&d, &["--post-quantum", "require"]);
+        assert_eq!(served(port, &[MLKEM1024], V13), Some(NamedGroup::MLKEM1024));
+        assert_eq!(served(port, &[SECP384R1], BOTH), None);
+        assert_eq!(served(port, &[X25519MLKEM768], V13), None);
+        // And `quillo policy` shows the list, by Quillo's names, each once.
+        let (code, out) = said(&d, &["policy", "main.qwe"]);
+        assert_eq!(code, Some(0), "{}", out);
+        assert!(out.contains("  run.tls_groups = [\"MLKEM1024\", \"secp384r1\"] (quillo.policy)"), "{}", out);
+    }
+
+    #[test]
+    fn one_group_named_is_the_only_one_and_tls_12_goes_with_the_classical_ones() {
+        // One item, the limit below which a list is refused.
+        let d = folder("one", Some("[run]\ntls_groups = [\"SecP256r1MLKEM768\"]\n"));
+        let (_s, port) = https(&d, &[]);
+        assert_eq!(served(port, &[SECP256R1MLKEM768], V13), Some(NamedGroup::secp256r1MLKEM768));
+        for (kx, _) in POST_QUANTUM.iter().chain(&CLASSICAL).filter(|(_, n)| *n != NamedGroup::secp256r1MLKEM768) {
+            assert_eq!(served(port, &[*kx], V13), None, "{:?}", kx.name());
+        }
+        // No classical group is named, and TLS 1.2 has no other: it is not offered at all.
+        for (kx, _) in CLASSICAL {
+            assert_eq!(served(port, &[kx], V12), None);
+        }
+        assert_eq!(served(port, &[X25519, SECP256R1MLKEM768], BOTH), Some(NamedGroup::secp256r1MLKEM768));
+        // All seven named is what no list at all gives.
+        let all = folder("all", Some("[run]\ntls_groups = [\"X25519MLKEM768\", \"secp256r1MLKEM768\", \"MLKEM1024\", \"MLKEM768\", \"X25519\", \"prime256v1\", \"secp384r1\"]\n"));
+        let (_s, port) = https(&all, &[]);
+        for (kx, name) in POST_QUANTUM.iter().chain(&CLASSICAL) {
+            assert_eq!(served(port, &[*kx], V13), Some(*name));
+        }
+        assert_eq!(served(port, &[SECP256R1], V12), Some(NamedGroup::secp256r1));
+    }
+
+    #[test]
+    fn a_later_layer_takes_groups_away_and_adds_none() {
+        let d = folder("layers", Some("[run]\ntls_groups = [\"X25519\", \"MLKEM1024\", \"secp256r1\"]\n"));
+        std::fs::write(d.join("host.toml"), "[run]\ntls_groups = [\"MLKEM1024\", \"X25519MLKEM768\", \"X25519\"]\n").unwrap();
+        let (_s, port) = https(&d, &["--policy", "host.toml"]);
+        assert_eq!(served(port, &[MLKEM1024], V13), Some(NamedGroup::MLKEM1024));
+        assert_eq!(served(port, &[X25519], BOTH), Some(NamedGroup::X25519));
+        assert_eq!(served(port, &[X25519MLKEM768], V13), None, "the host's alone");
+        assert_eq!(served(port, &[SECP256R1], BOTH), None, "the program's alone");
+        let (_, out) = said(&d, &["policy", "--policy", "host.toml", "main.qwe"]);
+        assert!(out.contains("  run.tls_groups = [\"MLKEM1024\", \"X25519\"] (quillo.policy)"), "{}", out);
+        // The same list twice changes nothing.
+        std::fs::write(d.join("quillo.policy"), "[run]\ntls_groups = [\"x25519\", \"x25519mlkem768\", \"mlkem1024\"]\n").unwrap();
+        let (_, out) = said(&d, &["policy", "--policy", "host.toml", "main.qwe"]);
+        assert!(out.contains("  run.tls_groups = [\"MLKEM1024\", \"X25519MLKEM768\", \"X25519\"] (quillo.policy)"), "{}", out);
+        // Two layers with no group in common: said where the second is read, naming the first.
+        std::fs::write(d.join("quillo.policy"), "[run]\ntls_groups = [\"MLKEM768\", \"P-256\"]\n").unwrap();
+        for args in [&["policy", "--policy", "host.toml", "main.qwe"][..], &["run", "--policy", "host.toml", "--port", "0", "main.qwe"], &["check", "--policy", "host.toml", "main.qwe"]] {
+            let (code, out) = said(&d, args);
+            assert_eq!(code, Some(2), "{:?}: {}", args, out);
+            assert_eq!(out.trim_end(), "quillo: quillo.policy:2: `tls_groups` leaves no key-exchange group: host.toml takes MLKEM1024, X25519MLKEM768, X25519 only", "{:?}", args);
+        }
+    }
+
+    #[test]
+    fn a_start_with_no_group_left_stops_before_any_door_opens() {
+        let none = "no key-exchange group is left for HTTPS: `tls_groups = [X25519, secp256r1]` in quillo.policy names no post-quantum group, and post-quantum is required (`--post-quantum require`)";
+        let why = format!("quillo: {none}");
+        let d = folder("none-left", Some("[run]\ntls_groups = [\"x25519\", \"prime256v1\"]\n"));
+        // With HTTPS and without: WebTransport's listener has the same groups.
+        for more in [&["--https"][..], &[], &["--no-wt"], &["--https", "--tls-min", "1.2"]] {
+            let (code, out) = said(&d, &[&["run", "--port", "0", "--tls-cert", "cert.pem", "--tls-key", "key.pem", "--post-quantum", "require"], more, &["main.qwe"]].concat());
+            assert_eq!(code, Some(2), "{:?}: {}", more, out);
+            assert!(out.lines().any(|l| l == why), "{:?}: {}", more, out);
+            assert!(!out.contains("http://") && !out.contains("https://"), "nothing listens: {}", out);
+        }
+        // Without the option the same policy starts, and takes what it names.
+        let (_s, port) = https(&d, &[]);
+        assert_eq!(served(port, &[X25519], BOTH), Some(NamedGroup::X25519));
+        assert_eq!(served(port, &[X25519MLKEM768], V13), None);
+        drop(_s);
+        // Required by a layer of the policy, where the list is another layer's: the policy
+        // itself cannot be met, and every command that reads it says so, naming the layer
+        // that made it so.
+        std::fs::write(d.join("host.toml"), "[run]\npost_quantum = \"require\"\n").unwrap();
+        for args in [&["run", "--policy", "host.toml", "--port", "0", "main.qwe"][..], &["policy", "--policy", "host.toml", "main.qwe"], &["check", "--policy", "host.toml", "main.qwe"]] {
+            let (code, out) = said(&d, args);
+            assert_eq!(code, Some(2), "{:?}: {}", args, out);
+            assert_eq!(out.trim_end(), format!("quillo: quillo.policy: {none}"), "{:?}", args);
+        }
+        // In one file, the list before the word or after it.
+        for text in ["[run]\npost_quantum = \"require\"\ntls_groups = [\"x25519\", \"prime256v1\"]\n", "[run]\ntls_groups = [\"x25519\", \"prime256v1\"]\npost_quantum = \"require\"\n"] {
+            let one = folder("none-left-one-file", Some(text));
+            let (code, out) = said(&one, &["check", "main.qwe"]);
+            assert_eq!(code, Some(2), "{}", out);
+            assert_eq!(out.trim_end(), format!("quillo: quillo.policy: {none}"));
+        }
+        // One post-quantum group among them is enough.
+        std::fs::write(d.join("quillo.policy"), "[run]\ntls_groups = [\"x25519\", \"prime256v1\", \"MLKEM768\"]\n").unwrap();
+        let (_s, port) = https(&d, &["--policy", "host.toml"]);
+        assert_eq!(served(port, &[MLKEM768], V13), Some(NamedGroup::MLKEM768));
+        assert_eq!(served(port, &[X25519], BOTH), None);
+    }
+
+    #[test]
+    fn what_is_no_list_of_groups_is_refused_and_says_what_is() {
+        let known = "X25519MLKEM768, secp256r1MLKEM768, MLKEM1024, MLKEM768, X25519, secp256r1, secp384r1";
+        for (value, why) in [
+            ("[]", format!("quillo.policy:2: `tls_groups` names at least one key-exchange group: {known}")),
+            // The P-384 hybrid, which the rustls this is built on does not have: refused by
+            // name, so no start believes it is held to it.
+            ("[\"SecP384r1MLKEM1024\"]", format!("quillo.policy:2: `SecP384r1MLKEM1024` is no key-exchange group Quillo has: `tls_groups` takes {known}")),
+            ("[\"MLKEM1024\", \"ffdhe2048\"]", format!("quillo.policy:2: `ffdhe2048` is no key-exchange group Quillo has: `tls_groups` takes {known}")),
+            ("[\"MLKEM512\"]", format!("quillo.policy:2: `MLKEM512` is no key-exchange group Quillo has: `tls_groups` takes {known}")),
+            ("[\"\"]", format!("quillo.policy:2: `` is no key-exchange group Quillo has: `tls_groups` takes {known}")),
+            ("[\" X25519\"]", format!("quillo.policy:2: ` X25519` is no key-exchange group Quillo has: `tls_groups` takes {known}")),
+            // Letters that only look the same, and a name with more after it.
+            ("[\"Ｘ25519\"]", format!("quillo.policy:2: `Ｘ25519` is no key-exchange group Quillo has: `tls_groups` takes {known}")),
+            ("[\"MLKEM10240\"]", format!("quillo.policy:2: `MLKEM10240` is no key-exchange group Quillo has: `tls_groups` takes {known}")),
+            ("\"X25519\"", "quillo.policy:2: `tls_groups` is a list: [\"...\", ...]".to_string()),
+            ("true", "quillo.policy:2: `tls_groups` is a list: [\"...\", ...]".to_string()),
+            ("1024", "quillo.policy:2: `tls_groups` is a list: [\"...\", ...]".to_string()),
+        ] {
+            let d = folder("wrong", Some(&format!("[run]\ntls_groups = {value}\n")));
+            for args in [&["check", "main.qwe"][..], &["run", "--port", "0", "main.qwe"]] {
+                let (code, out) = said(&d, args);
+                assert_eq!(code, Some(2), "{}: {}", value, out);
+                assert_eq!(out.trim_end(), format!("quillo: {why}"), "{}", value);
+            }
+        }
+        // Two names in one text: the policy's reader takes no comma inside an item of a list,
+        // so it is refused before the key is looked at, in the reader's own words.
+        let d = folder("two-in-one", Some("[run]\ntls_groups = [\"X25519,MLKEM768\"]\n"));
+        let (code, out) = said(&d, &["run", "--port", "0", "main.qwe"]);
+        assert_eq!(code, Some(2), "{}", out);
+        assert!(out.starts_with("quillo: quillo.policy: line 2: ") && !out.contains("listening"), "{}", out);
+        // The key under another table is no key the policy has.
+        let d = folder("elsewhere", Some("[limits]\ntls_groups = [\"X25519\"]\n"));
+        let (code, out) = said(&d, &["check", "main.qwe"]);
+        assert_eq!(code, Some(2), "{}", out);
+        assert!(out.contains("tls_groups"), "{}", out);
+    }
+
+    #[test]
+    fn http2_http3_and_webtransport_take_the_same_groups() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let h2 = |port: u16, groups: &[Kx]| {
+            let mut cfg = client(groups, V13);
+            cfg.alpn_protocols = vec![b"h2".to_vec()];
+            rt.block_on(async {
+                let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect("localhost".try_into().unwrap(), tcp).await.ok().and_then(|tls| tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()))
+            })
+        };
+        // No policy: each post-quantum group, on each door.
+        let d = folder("doors", None);
+        let (_s, port) = started(&d, &["--https", "--no-wt"], &[]);
+        for (kx, name) in POST_QUANTUM {
+            assert_eq!(h2(port, &[kx]), Some(name));
+            assert!(quic_connects(port, &[kx], b"h3"), "HTTP/3 with {:?}", name);
+        }
+        assert!(quic_connects(port, &[X25519], b"h3"));
+        // WebTransport's own listener, which a server without `--https` has too: with the
+        // certificate given, and with the one Quillo makes itself.
+        for how in [&[][..], &["--watch"]] {
+            let wt = free_udp_port();
+            let (_s, port) = started(&d, how, &["--wt-port", &wt.to_string()]);
+            // The listener opens when the first page asks how to connect.
+            assert_eq!(support::send(port, "POST", "/_quillo/wt-ticket", &[], "{}").status, 200);
+            assert!(listens(wt, &[X25519MLKEM768]), "{:?}", how);
+            for (kx, name) in POST_QUANTUM.iter().chain(&CLASSICAL) {
+                assert!(quic_connects(wt, &[*kx], b"h3"), "WebTransport with {:?} ({:?})", name, how);
+            }
+        }
+        // A policy's list holds at each of them.
+        let d = folder("doors-named", Some("[run]\ntls_groups = [\"MLKEM1024\", \"secp256r1\"]\n"));
+        let (_s, port) = started(&d, &["--https", "--no-wt"], &[]);
+        assert_eq!(h2(port, &[MLKEM1024]), Some(NamedGroup::MLKEM1024));
+        assert_eq!(h2(port, &[X25519MLKEM768, X25519]), None);
+        assert!(quic_connects(port, &[MLKEM1024], b"h3") && quic_connects(port, &[SECP256R1], b"h3"));
+        assert!(!quic_connects(port, &[X25519MLKEM768, X25519], b"h3"), "HTTP/3 with what is not named");
+        let wt = free_udp_port();
+        let (_s, port) = started(&d, &[], &["--wt-port", &wt.to_string()]);
+        assert_eq!(support::send(port, "POST", "/_quillo/wt-ticket", &[], "{}").status, 200);
+        assert!(listens(wt, &[MLKEM1024]));
+        assert!(quic_connects(wt, &[SECP256R1], b"h3"));
+        assert!(!quic_connects(wt, &[X25519MLKEM768, X25519, SECP384R1], b"h3"), "WebTransport with what is not named");
+    }
+
+    #[test]
+    fn a_call_out_offers_what_it_did_and_the_names_are_read_in_any_case() {
+        // What Quillo offers a server it calls is not what its own doors take: the provider's
+        // own list, the hybrid first.
+        let offered = quillo::tls::groups();
+        assert_eq!(offered, ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]);
+        // No policy in this process: every group known, and none left out by a name.
+        assert_eq!(quillo::tls::server_groups().unwrap(), quillo::tls::group_names());
+        for (said, name) in [("X25519MLKEM768", "X25519MLKEM768"), ("x25519mlkem768", "X25519MLKEM768"), ("SecP256r1MLKEM768", "secp256r1MLKEM768"), ("MLKEM1024", "MLKEM1024"), ("mlkem768", "MLKEM768"), ("x25519", "X25519"), ("P-256", "secp256r1"), ("p-256", "secp256r1"), ("PRIME256V1", "secp256r1"), ("SECP256R1", "secp256r1"), ("P-384", "secp384r1"), ("secp384r1", "secp384r1")] {
+            assert_eq!(quillo::tls::group_named(said), Some(name), "{}", said);
+        }
+        for said in ["", "X25519 ", "P256", "P-521", "secp521r1", "X448", "MLKEM512", "secp384r1MLKEM1024", "X25519MLKEM768\0", "ｘ25519"] {
+            assert_eq!(quillo::tls::group_named(said), None, "{:?}", said);
+        }
+        for (name, post_quantum) in [("X25519MLKEM768", true), ("secp256r1MLKEM768", true), ("MLKEM1024", true), ("MLKEM768", true), ("X25519", false), ("secp256r1", false), ("secp384r1", false), ("x25519mlkem768", false), ("", false)] {
+            assert_eq!(quillo::tls::is_post_quantum_name(name), post_quantum, "{}", name);
+        }
+    }
+}

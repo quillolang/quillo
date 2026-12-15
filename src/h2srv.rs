@@ -295,8 +295,9 @@ pub fn pem_problem(flag: &str, f: &Path) -> Option<String> {
 /// resumption enabled for fast repeat handshakes while keeping TLS 1.2/1.3 safe defaults.
 pub fn server_config_with_alpn(cert_key: &Arc<rustls::sign::CertifiedKey>, alpn: &[&[u8]]) -> Result<Arc<rustls::ServerConfig>, String> {
     // `--tls-min 1.3`, `--post-quantum require` and `--secure` narrow what a handshake may end
-    // on (FEEDBACK117.md, Q-1872; branch feedback117).
-    let provider = crate::tls::server_provider();
+    // on (FEEDBACK117.md, Q-1872; branch feedback117), and so does a policy's `tls_groups`
+    // (FEEDBACK125.md, Q-2037; branch feedback123-130).
+    let provider = crate::tls::server_provider()?;
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(crate::tls::server_versions())
         .map_err(|e| format!("TLS setup failed: {}", e))?

@@ -114,9 +114,17 @@ pub fn pq_required() -> bool {
 /// Whether this process's HTTPS doors refuse TLS 1.2: said by `--tls-min 1.3`, by the policy,
 /// by `--secure` (the user's decision 3 on FEEDBACK117: `--secure` requires TLS 1.3 and prefers
 /// the post-quantum key exchange, which is the default order, without requiring it), and by
-/// requiring post-quantum, whose groups TLS 1.2 does not have.
+/// requiring post-quantum, whose groups TLS 1.2 does not have, be it by the option or by a
+/// policy that names no other group.
 pub fn min13() -> bool {
-    MIN13_SAID.load(std::sync::atomic::Ordering::Relaxed) || crate::policy::get().run.tls_min13 || crate::policy::secure() || pq_required()
+    MIN13_SAID.load(std::sync::atomic::Ordering::Relaxed) || crate::policy::get().run.tls_min13 || crate::policy::secure() || pq_required() || only_post_quantum_named()
+}
+
+/// Whether the policy's `[run] tls_groups` names post-quantum groups alone: TLS 1.2 has none
+/// of them, so a door that offered it could never finish its handshake (FEEDBACK125.md,
+/// Q-2037; branch feedback123-130).
+fn only_post_quantum_named() -> bool {
+    crate::policy::get().run.tls_groups.as_ref().is_some_and(|l| l.iter().all(|n| is_post_quantum_name(n)))
 }
 
 /// The protocol versions an HTTPS door of this process takes.
@@ -129,24 +137,78 @@ pub fn server_versions() -> &'static [&'static rustls::SupportedProtocolVersion]
     }
 }
 
-/// The provider of this process's HTTPS doors: `provider()`, or with `--post-quantum require`
-/// one whose only key-exchange groups are the hybrid ones, so no handshake ends on a
-/// classical group whatever the client lists first.
-pub fn server_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    if !pq_required() {
-        return provider();
-    }
-    static P: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
-    P.get_or_init(|| {
-        let mut p = (*provider()).clone();
-        p.kx_groups.retain(|g| is_hybrid(g.name()));
-        Arc::new(p)
-    })
-    .clone()
+/// A key-exchange group, as rustls has it.
+type Kx = &'static dyn rustls::crypto::SupportedKxGroup;
+
+/// The key-exchange groups a door of this process can take (FEEDBACK125.md, Q-2037; branch
+/// feedback123-130): the name `request.tls` and the metrics give each, other names it is
+/// written by (OpenSSL's), and the group. The hybrid every browser offers, then the provider's
+/// other post-quantum groups, which its own default list leaves out, then the classical ones.
+/// Before, a door took the provider's default list: a client held to ML-KEM-1024 or to a
+/// hybrid on a NIST curve was refused under `--post-quantum require` and settled on a
+/// classical curve without it. `secp384r1MLKEM1024` is not here: the rustls this is built on
+/// (0.23.46) has no such group.
+static KNOWN: [(&str, &[&str], Kx); 7] = {
+    use rustls::crypto::aws_lc_rs::kx_group as kx;
+    [
+        ("X25519MLKEM768", &[], kx::X25519MLKEM768),
+        ("secp256r1MLKEM768", &[], kx::SECP256R1MLKEM768),
+        ("MLKEM1024", &[], kx::MLKEM1024),
+        ("MLKEM768", &[], kx::MLKEM768),
+        ("X25519", &[], kx::X25519),
+        ("secp256r1", &["P-256", "prime256v1"], kx::SECP256R1),
+        ("secp384r1", &["P-384"], kx::SECP384R1),
+    ]
+};
+
+/// The name Quillo gives the group written `said` (a policy's `[run] tls_groups`): its own
+/// names and OpenSSL's, in any case (`SecP256r1MLKEM768`, `p-256`). `None` for any other.
+pub fn group_named(said: &str) -> Option<&'static str> {
+    KNOWN.iter().find(|(name, also, _)| name.eq_ignore_ascii_case(said) || also.iter().any(|a| a.eq_ignore_ascii_case(said))).map(|k| k.0)
 }
 
-/// A group that holds against a quantum computer recording today: a hybrid with ML-KEM.
-pub fn is_hybrid(g: rustls::NamedGroup) -> bool {
+/// Every group `group_named` knows, in the order a door lists them.
+pub fn group_names() -> Vec<&'static str> {
+    KNOWN.iter().map(|k| k.0).collect()
+}
+
+/// Whether the group named `name` (one of `group_names`) is post-quantum.
+pub fn is_post_quantum_name(name: &str) -> bool {
+    KNOWN.iter().any(|(n, _, g)| *n == name && is_post_quantum(g.name()))
+}
+
+/// The groups this process's HTTPS doors take: every one known, or those the policy's `[run]
+/// tls_groups` names; and of them, with `--post-quantum require`, the post-quantum ones. Which
+/// of them a handshake ends on is the client's choice, the first in its own list that is
+/// here. With none left no door can open, and the start says why.
+pub fn server_groups() -> Result<Vec<&'static str>, String> {
+    let policy = crate::policy::get();
+    let named = policy.run.tls_groups.as_deref();
+    let required = pq_required();
+    // The one case with none left, as `policy::add_layer` says it of a policy alone.
+    if let Some(why) = policy.no_group_left().filter(|_| required) {
+        return Err(why);
+    }
+    let groups = KNOWN.iter().map(|k| k.0).filter(|n| named.is_none_or(|l| l.contains(n)) && (!required || is_post_quantum_name(n))).collect();
+    Ok(groups)
+}
+
+/// The provider of this process's HTTPS doors: `provider()` with `server_groups()` as its key
+/// exchange, so no handshake ends on a group the start did not allow, whatever the client
+/// lists first. Calls out keep `provider()`: what a door takes is no reason to offer more.
+pub fn server_provider() -> Result<Arc<rustls::crypto::CryptoProvider>, String> {
+    // Made at each call, which is once for each listener: the options are read, and a
+    // certificate tried, before the policy is, so one kept from the first call would be the
+    // start's without its policy.
+    let names = server_groups()?;
+    let mut p = (*provider()).clone();
+    p.kx_groups = KNOWN.iter().filter(|k| names.contains(&k.0)).map(|k| k.2).collect();
+    Ok(Arc::new(p))
+}
+
+/// A group that holds against a quantum computer recording today: ML-KEM, alone or in a hybrid
+/// with a classical curve.
+pub fn is_post_quantum(g: rustls::NamedGroup) -> bool {
     matches!(g, rustls::NamedGroup::X25519MLKEM768 | rustls::NamedGroup::secp256r1MLKEM768 | rustls::NamedGroup::MLKEM768 | rustls::NamedGroup::MLKEM1024)
 }
 

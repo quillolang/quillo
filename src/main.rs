@@ -207,9 +207,10 @@ options for `run`:
   --tls-min V    the least TLS version HTTPS takes: 1.2 (the default) or 1.3
                  (--secure sets 1.3)
   --post-quantum M
-                 prefer (the default): the hybrid key exchange X25519MLKEM768
-                 where the client offers it; require: no other, a client
-                 without it is refused (and TLS 1.3 at least)
+                 prefer (the default): a post-quantum key exchange (the hybrid
+                 X25519MLKEM768, as browsers offer) where the client offers
+                 one; require: no other, a client without one is refused (and
+                 TLS 1.3 at least)
   --tls-cert F, --tls-key F
                  the certificate and key (PEM) WebTransport presents; without
                  them it makes its own, which pages take by its hash
@@ -2944,6 +2945,13 @@ fn before_the_program(file: &str, o: &RunOptions) -> Result<(), i32> {
     // feedback123-130).
     if NO_CORE_DUMPS.load(std::sync::atomic::Ordering::Relaxed) || quillo::policy::secure() {
         quillo::server::no_core_dumps();
+    }
+    // A policy's `tls_groups` and `--post-quantum require` that leave HTTPS no key-exchange
+    // group: said here, where no door is open yet (FEEDBACK125.md, Q-2037; branch
+    // feedback123-130).
+    if let Err(e) = quillo::tls::server_groups() {
+        eprintln!("quillo: {}", e);
+        return Err(2);
     }
     // The program's `.env`, before anything reads the environment
     // (FEEDBACK9.md, Q-071; branch feedback9-fixes).

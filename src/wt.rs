@@ -2736,11 +2736,15 @@ mod quic {
     /// key exchange (FEEDBACK117.md, Q-1872; branch feedback117). The identity was read and
     /// paired by wtransport already, which builds its own configuration on the same footing: a
     /// failure here stops this listener, and never falls back to the wider key exchange.
-    fn pq_only_tls(id: &Identity) -> rustls::ServerConfig {
+    /// Every start's, where it was `--post-quantum require`'s alone: the groups a door takes
+    /// are the same at this one (FEEDBACK125.md, Q-2037; branch feedback123-130).
+    fn server_tls(id: &Identity) -> rustls::ServerConfig {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         let chain: Vec<CertificateDer<'static>> = id.certificate_chain().as_slice().iter().map(|c| CertificateDer::from(c.der().to_vec())).collect();
         let key = PrivateKeyDer::try_from(id.private_key().secret_der().to_vec()).expect("a key wtransport has read");
-        let mut tls = rustls::ServerConfig::builder_with_provider(crate::tls::server_provider())
+        // Checked before the program (`tls::server_groups` in `before_the_program`).
+        let provider = crate::tls::server_provider().expect("a start with a key-exchange group left");
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("the provider has TLS 1.3")
             .with_no_client_auth()
@@ -2772,20 +2776,13 @@ mod quic {
     }
 
     fn config(addr: SocketAddr, id: Identity) -> ServerConfig {
-        // `--post-quantum require` holds here as at the HTTPS port: the hybrid groups only
-        // (FEEDBACK117.md, Q-1872; branch feedback117). QUIC is TLS 1.3 by itself.
-        if crate::tls::pq_required() {
-            return ServerConfig::builder()
-                .with_bind_address(addr)
-                .with_custom_tls_and_transport(pq_only_tls(&id), transport())
-                .keep_alive_interval(Some(Duration::from_secs(5)))
-                .max_idle_timeout(Some(Duration::from_secs(20)))
-                .map(|b| b.build())
-                .unwrap_or_else(|_| unreachable!());
-        }
+        // `--post-quantum require` holds here as at the HTTPS port: the post-quantum groups only
+        // (FEEDBACK117.md, Q-1872; branch feedback117). QUIC is TLS 1.3 by itself. And with or
+        // without it, the groups taken are the HTTPS port's (FEEDBACK125.md, Q-2037; branch
+        // feedback123-130).
         ServerConfig::builder()
             .with_bind_address(addr)
-            .with_custom_transport(id, transport())
+            .with_custom_tls_and_transport(server_tls(&id), transport())
             .keep_alive_interval(Some(Duration::from_secs(5)))
             .max_idle_timeout(Some(Duration::from_secs(20)))
             .map(|b| b.build())

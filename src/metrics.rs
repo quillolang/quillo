@@ -39,8 +39,12 @@ pub fn start() {
 /// connect with no post-quantum key exchange, before an operator requires it (FEEDBACK117.md,
 /// Q-1872; branch feedback117).
 const TLS_VERSIONS: [&str; 2] = ["1.3", "1.2"];
-const TLS_GROUPS: [&str; 5] = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1", "unknown"];
-static TLS_HANDSHAKES: [[AtomicU64; 5]; 2] = [const { [const { AtomicU64::new(0) }; 5] }; 2];
+/// The post-quantum groups first (`TLS_PQ` of them), which TLS 1.2 has none of: the three a
+/// door now takes beside the first are counted by their names, not as `unknown`
+/// (FEEDBACK125.md, Q-2037; branch feedback123-130).
+const TLS_GROUPS: [&str; 8] = ["X25519MLKEM768", "secp256r1MLKEM768", "MLKEM1024", "MLKEM768", "X25519", "secp256r1", "secp384r1", "unknown"];
+const TLS_PQ: usize = 4;
+static TLS_HANDSHAKES: [[AtomicU64; 8]; 2] = [const { [const { AtomicU64::new(0) }; 8] }; 2];
 
 /// A handshake ended with `mark` (`server::tls_said`: `https`, the version, the group, the
 /// suite). QUIC's group is not told, and is counted as `unknown`.
@@ -153,9 +157,9 @@ pub fn render() -> String {
     }
     s.push_str("# HELP quillo_tls_handshakes_total TLS handshakes ended here, by version and key-exchange group (HTTP/3's group is not known).\n# TYPE quillo_tls_handshakes_total counter\n");
     for (v, row) in TLS_VERSIONS.iter().zip(&TLS_HANDSHAKES) {
-        for (g, n) in TLS_GROUPS.iter().zip(row) {
-            // TLS 1.2 has no hybrid group: that line would always be 0.
-            if !(*v == "1.2" && *g == "X25519MLKEM768") {
+        for (i, (g, n)) in TLS_GROUPS.iter().zip(row).enumerate() {
+            // TLS 1.2 has no post-quantum group: those lines would always be 0.
+            if !(*v == "1.2" && i < TLS_PQ) {
                 let _ = writeln!(s, "quillo_tls_handshakes_total{{version=\"{}\",group=\"{}\"}} {}", v, g, n.load(Relaxed));
             }
         }

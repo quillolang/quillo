@@ -55,6 +55,8 @@
 //!                                # where the kernel cannot hold it all (FEEDBACK119)
 //! tls_min = "1.3"                # forced: as `--tls-min 1.3` on every start (FEEDBACK117)
 //! post_quantum = "require"       # forced: as `--post-quantum require` (FEEDBACK117)
+//! tls_groups = ["MLKEM1024"]     # the key-exchange groups HTTPS takes: every layer's at once
+//!                                # (FEEDBACK125)
 //! instances = 2                  # ceilings: the least of the layers' and the option's
 //! max_connections = 200
 //! connections_per_client = 32
@@ -149,6 +151,10 @@ pub struct Run {
     /// require`, forced as `secure` is (FEEDBACK117.md, Q-1872; branch feedback117).
     pub tls_min13: bool,
     pub pq_required: bool,
+    /// `tls_groups`: the key-exchange groups an HTTPS door takes, by `tls::group_names`' names;
+    /// every layer's at once, so a later layer only narrows (FEEDBACK125.md, Q-2037; branch
+    /// feedback123-130).
+    pub tls_groups: Option<Vec<&'static str>>,
     /// `instances`, `max_connections`, `connections_per_client`, `live_per_client`, and `drain`
     /// in ms: the least of the layers'.
     pub ceilings: Vec<(&'static str, u64)>,
@@ -1074,6 +1080,32 @@ impl Policy {
                         self.took("run.post_quantum", file);
                     }
                 }
+                // The groups a compliance list names (CNSA 2.0's ML-KEM-1024, a hybrid on a NIST
+                // curve): a list of them all, so a later layer takes groups away and adds none
+                // (FEEDBACK125.md, Q-2037; branch feedback123-130).
+                ("run", "tls_groups", _) => {
+                    let mut given: Vec<&'static str> = Vec::new();
+                    for n in list(&v)? {
+                        match crate::tls::group_named(&n) {
+                            Some(g) if given.contains(&g) => {}
+                            Some(g) => given.push(g),
+                            None => return Err(at(line, format!("`{}` is no key-exchange group Quillo has: `tls_groups` takes {}", n, crate::tls::group_names().join(", ")))),
+                        }
+                    }
+                    if given.is_empty() {
+                        return Err(at(line, format!("`tls_groups` names at least one key-exchange group: {}", crate::tls::group_names().join(", "))));
+                    }
+                    if let Some(before) = &self.run.tls_groups {
+                        let both: Vec<&'static str> = before.iter().copied().filter(|g| given.contains(g)).collect();
+                        if both.is_empty() {
+                            let earlier = self.origin_of("run.tls_groups").map(|f| f.display().to_string()).unwrap_or_default();
+                            return Err(at(line, format!("`tls_groups` leaves no key-exchange group: {} takes {} only", earlier, before.join(", "))));
+                        }
+                        given = both;
+                    }
+                    self.run.tls_groups = Some(given);
+                    self.took("run.tls_groups", file);
+                }
                 ("run", k @ ("instances" | "max_connections" | "connections_per_client" | "live_per_client"), V::Int(n)) if *n > 0 => {
                     let k: &'static str = ["instances", "max_connections", "connections_per_client", "live_per_client"].into_iter().find(|s| *s == k).unwrap_or("instances");
                     self.ceiling(k, *n as u64, file);
@@ -1154,7 +1186,7 @@ impl Policy {
                 (s, k, _) => {
                     let known = [
                         "plugins.build", "plugins.allow", "plugins.catalog", "packages.paid", "packages.vendors", "effects.allow", "http.private", "http.hosts", "env.names", "env.set", "limits.workers", "limits.max_compute", "limits.max_body", "limits.max_tool_calls", "limits.max_memory",
-                        "run.trust_proxy", "run.with", "run.watch", "run.describe", "run.plain_http", "run.split", "run.join", "run.check", "run.secure", "run.sandbox", "run.tls_min", "run.post_quantum", "run.instances", "run.max_connections", "run.connections_per_client", "run.live_per_client",
+                        "run.trust_proxy", "run.with", "run.watch", "run.describe", "run.plain_http", "run.split", "run.join", "run.check", "run.secure", "run.sandbox", "run.tls_min", "run.post_quantum", "run.tls_groups", "run.instances", "run.max_connections", "run.connections_per_client", "run.live_per_client",
                         "run.drain", "run.socket_mode", "run.listen", "run.base", "run.log", "fs.paths",
                     ];
                     let name = format!("{}.{}", s, k);
@@ -1176,7 +1208,24 @@ impl Policy {
                 }
             }
         }
+        // With this layer the policy may ask for what no key exchange can give: post-quantum
+        // required, and a list of groups with none (FEEDBACK125.md, Q-2037; branch
+        // feedback123-130).
+        if self.run.pq_required {
+            if let Some(why) = self.no_group_left() {
+                return Err(format!("{}: {}", file.display(), why));
+            }
+        }
         Ok(())
+    }
+
+    /// Why no HTTPS door can open where post-quantum is required: `tls_groups` names classical
+    /// groups alone. `None` with no list, or one that has a post-quantum group (FEEDBACK125.md,
+    /// Q-2037; branch feedback123-130).
+    pub fn no_group_left(&self) -> Option<String> {
+        let named = self.run.tls_groups.as_ref().filter(|l| !l.iter().any(|n| crate::tls::is_post_quantum_name(n)))?;
+        let from = self.origin_of("run.tls_groups").map(|f| format!(" in {}", f.display())).unwrap_or_default();
+        Some(format!("no key-exchange group is left for HTTPS: `tls_groups = [{}]`{} names no post-quantum group, and post-quantum is required (`--post-quantum require`)", named.join(", "), from))
     }
 
     /// A layer's plugins: its `allow` and its `catalog`'s are one list, either letting a plugin in,
@@ -1414,6 +1463,9 @@ impl Policy {
         if self.run.pq_required {
             out.push("post_quantum require".into());
         }
+        if let Some(g) = &self.run.tls_groups {
+            out.push(format!("tls_groups {}", g.join(",")));
+        }
         for (k, n) in &self.run.ceilings {
             out.push(if *k == "drain" { format!("drain {}ms", n) } else { format!("{} {}", k, n) });
         }
@@ -1524,6 +1576,10 @@ impl Policy {
         }
         if self.run.pq_required {
             said.push(format!("run.post_quantum = \"require\" (--post-quantum require){}", from(self.origin_of("run.post_quantum"))));
+        }
+        if let Some(g) = &self.run.tls_groups {
+            let names: Vec<String> = g.iter().map(|n| format!("\"{}\"", n)).collect();
+            said.push(format!("run.tls_groups = [{}]{}", names.join(", "), from(self.origin_of("run.tls_groups"))));
         }
         for (k, n) in &self.run.ceilings {
             let n = if *k == "drain" { format!("{}ms", n) } else { n.to_string() };

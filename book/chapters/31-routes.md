@@ -145,7 +145,7 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   `{ version, group, cipher }`, as `{ version: "1.3", group: "X25519MLKEM768", cipher:
   "TLS13_AES_256_GCM_SHA384" }`; over HTTP/3 the version alone (`group` and `cipher` are
   `null`); and `null` over plain HTTP, also behind a proxy that ends TLS, whose handshake
-  Quillo does not see. A group named `X25519MLKEM768` is the post-quantum hybrid. The host is `request.headers.host`; the tenant and the locale
+  Quillo does not see. A group with `MLKEM` in its name is post-quantum (`X25519MLKEM768` is the hybrid browsers offer). The host is `request.headers.host`; the tenant and the locale
   are `tenant()` and `locale()`. JSON is matched strictly: the string `"7"` is not an
   int. Form fields, headers and cookies are converted like query values. `{ json: User }`
   takes the body as a [record](#records). A pattern on the host is a pattern on the
