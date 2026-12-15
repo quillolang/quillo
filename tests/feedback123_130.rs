@@ -1922,14 +1922,17 @@ route GET / = <html><body><Host/></body></html>
 
     #[test]
     fn a_reload_keeps_the_sharing_and_lets_go_of_what_the_program_was() {
-        let dir = folder("reload", &[("main.qwe", CLOCK)]);
+        // Words of the test's own: where the runtime keeps its comments (a debug build, a
+        // coverage run) they hold "hidden" and "unseen" themselves, and CI's run of this test
+        // read those (found on Linux CI, runs of 774484c and 0d51666).
+        let dir = folder("reload", &[("main.qwe", &CLOCK.replace("hidden", "first-q2131"))]);
         let pool = Arc::new(Pool::default());
         let (mut a, mut b) = (instance(&dir, Some(&pool)), instance(&dir, Some(&pool)));
         let old = named(&get(&mut a, "/").1, "b");
         assert_eq!(get(&mut b, &old[0]).0, KEPT);
         // The program changes and each instance loads it again as `--reload` does: a new
         // interpreter on the instance's lock, one of the same several.
-        std::fs::write(dir.join("main.qwe"), CLOCK.replace("hidden", "unseen")).unwrap();
+        std::fs::write(dir.join("main.qwe"), CLOCK.replace("hidden", "second-q2131")).unwrap();
         let again = |it: &Interp| {
             let mut new = Interp::with_shared(&dir, it.shared.clone());
             new.client_pool = it.client_pool.clone();
@@ -1940,7 +1943,7 @@ route GET / = <html><body><Host/></body></html>
         drop((a, b));
         // One build of the files as they are now, for the two.
         assert!(Arc::ptr_eq(&a2.client_js(), &b2.client_js()));
-        assert!(a2.client_js().contains("unseen") && !a2.client_js().contains("hidden"), "{}", a2.client_js());
+        assert!(a2.client_js().contains("second-q2131") && !a2.client_js().contains("first-q2131"));
         // The new page's bundle from either instance; the bundle of the program as it was is
         // no instance's any more, and is answered as a name nobody has.
         let new = named(&get(&mut a2, "/").1, "b");
@@ -1949,9 +1952,10 @@ route GET / = <html><body><Host/></body></html>
         assert_eq!(get(&mut b2, &new[0]).0, KEPT);
         assert_eq!((get(&mut a2, &old[0]).0.as_str(), get(&mut b2, &old[0]).0.as_str()), ("no-cache", "no-cache"));
         // An instance that has not loaded the change yet keeps its own build of the old files.
-        std::fs::write(dir.join("main.qwe"), CLOCK.replace("hidden", "veiled")).unwrap();
+        std::fs::write(dir.join("main.qwe"), CLOCK.replace("hidden", "third-q2131")).unwrap();
         let a3 = again(&a2);
-        assert!(a3.client_js().contains("veiled") && b2.client_js().contains("unseen"));
+        assert!(a3.client_js().contains("third-q2131") && !a3.client_js().contains("second-q2131"));
+        assert!(b2.client_js().contains("second-q2131") && !b2.client_js().contains("third-q2131"));
     }
 
     #[test]
