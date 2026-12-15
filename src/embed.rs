@@ -200,7 +200,16 @@ impl Program {
         // the second page linking a stylesheet. Nothing is on a network here for a 304 to save,
         // so no shell is given one (FEEDBACK122.md, Q-1970; branch feedback122).
         req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("if-none-match") && !k.eq_ignore_ascii_case("if-modified-since"));
-        let reply: Box<dyn Reply> = Box::new(Carried { to: reply, refused: false, asked: format!("{} {}", req.method, req.url.split('?').next().unwrap_or("/")) });
+        // A page's own `fetch`, sent by the shell's script (`SHELL_JS`), which follows a redirect
+        // itself: it asks with this header, which is the script's word to this side and not the
+        // program's to read (FEEDBACK123.md, Q-1992; branch feedback123-130).
+        let mut follows = false;
+        req.headers.retain(|(k, v)| {
+            let asks = k.eq_ignore_ascii_case("x-quillo-fetch");
+            follows |= asks && v == "follow";
+            !asks
+        });
+        let reply: Box<dyn Reply> = Box::new(Carried { to: reply, replaced: false, follows, asked: format!("{} {}", req.method, req.url.split('?').next().unwrap_or("/")) });
         // A form's answer, kept for the page to show (see `post`).
         if let Some(rest) = req.url.strip_prefix("/_quillo/posted/") {
             let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -628,22 +637,39 @@ fn relay(mut from: Pipe, reply: &mut dyn Reply, inner: &Inner, asked: &str) {
 /// `respond(300, ...)` is nothing a web view can be handed (Android's refuses any 3xx, and one
 /// with a `Location` is followed by the shell's page), so it is answered as an error, the reason
 /// said in the log and, in development, on the page (FEEDBACK122.md, Q-1970; branch feedback122).
+///
+/// For a page's own `fetch` (`follows`), a redirect is answered as a 200 that names it, in
+/// `x-quillo-redirect` (the status) and `x-quillo-location`, with no body: no web view gives a
+/// script a redirect to follow (Android's takes no 3xx from an app and the shell writes a page
+/// in its place, WebKit hands the 3xx over unfollowed), so the script was given the 303 itself
+/// or a page that is not the answer, where a browser gives the page the redirect led to. The
+/// shell's script reads the two headers and goes on, as `fetch` does
+/// (FEEDBACK123.md, Q-1992; the user's decision of 2026-12-15; branch feedback123-130).
 struct Carried {
     to: Box<dyn Reply>,
-    /// The error went in the answer's place: nothing more of the answer is taken.
-    refused: bool,
+    /// Something else went in the answer's place: nothing more of the answer is taken.
+    replaced: bool,
+    /// Asked by the shell's script for a page's `fetch`: a redirect is named, not sent.
+    follows: bool,
     /// The request's method and path, for the log.
     asked: String,
 }
 
 impl Reply for Carried {
     fn head(&mut self, status: u16, headers: &[(String, String)]) {
-        let moves = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("location") && !v.trim().is_empty());
-        if !(300..400).contains(&status) || moves {
+        let to = headers.iter().find(|(k, v)| k.eq_ignore_ascii_case("location") && !v.trim().is_empty()).map(|(_, v)| v.trim());
+        if let (true, Some(to), 301 | 302 | 303 | 307 | 308) = (self.follows, to, status) {
+            self.replaced = true;
+            let named = [("x-quillo-redirect".to_string(), status.to_string()), ("x-quillo-location".to_string(), to.to_string()), ("cache-control".to_string(), "no-store".to_string()), ("content-length".to_string(), "0".to_string())];
+            self.to.head(200, &named);
+            self.to.end();
+            return;
+        }
+        if !(300..400).contains(&status) || to.is_some() {
             self.to.head(status, headers);
             return;
         }
-        self.refused = true;
+        self.replaced = true;
         let why = format!("{} answered {} with no Location, which an app's page cannot be given: answer whole, or redirect with a Location", self.asked, status);
         eprintln!("quillo: {}", why);
         let shown = if crate::server::SHOW_ERRORS.load(SeqCst) { format!("{}\n", why) } else { "internal error\n".to_string() };
@@ -655,11 +681,11 @@ impl Reply for Carried {
     }
 
     fn body(&mut self, part: &[u8]) -> bool {
-        !self.refused && self.to.body(part)
+        !self.replaced && self.to.body(part)
     }
 
     fn end(&mut self) {
-        if !self.refused {
+        if !self.replaced {
             self.to.end();
         }
     }
@@ -941,24 +967,77 @@ pub const SHELL_JS: &str = r#"(() => {
     if (t && !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) headers["content-type"] = t;
     return r.arrayBuffer();
   };
-  const plain = (h) => { const o = {}; if (h instanceof Headers) h.forEach((v, k) => { o[k] = v; }); else Object.assign(o, h || {}); return o; };
+  const plain = (h) => { const o = {}; if (h instanceof Headers) h.forEach((v, k) => { o[k] = v; }); else if (Array.isArray(h)) for (const [k, v] of h) o[k] = v; else Object.assign(o, h || {}); return o; };
   const realFetch = window.fetch.bind(window);
+  // An answer with the address it came from, and whether a redirect led to it: what `fetch`
+  // says of an answer, which one made here (the bridge's, a redirect's end) would not say.
+  const from = (r, url, redirected) => {
+    if (url) Object.defineProperty(r, "url", { value: url, configurable: true });
+    Object.defineProperty(r, "redirected", { value: redirected, configurable: true });
+    return r;
+  };
+  // What a signal that has aborted ends a `fetch` with: its own reason (a `TimeoutError` for
+  // `AbortSignal.timeout`, which the runtime's `timeout:` reads), as the web view's `fetch` does.
+  const gave = (signal) => signal.reason || new DOMException("aborted", "AbortError");
+  // One request to the program: over the bridge where the scheme carries no body and there is
+  // one, else by the scheme. `x-quillo-fetch` asks for a redirect by name (`x-quillo-redirect`,
+  // see `Carried`), since no web view gives a script one to follow.
+  const once = (url, method, headers, buf, init) => {
+    headers = Object.assign({}, headers, { "x-quillo-fetch": "follow" });
+    if (buf === null || bodies === "bytes") return realFetch(url, Object.assign({}, init, { method, headers, body: buf === null ? undefined : buf }));
+    const id = next++;
+    return new Promise((ok, no) => {
+      waiting.set(id, { ok, no, url });
+      post({ op: "fetch", id, method, url, headers, body: b64(buf) });
+      if (init.signal) init.signal.addEventListener("abort", () => { waiting.delete(id); no(gave(init.signal)); });
+    });
+  };
   const wire = {
+    // `fetch` for the program's own addresses, a redirect followed as a browser follows one
+    // (the Fetch standard's rules): at most 20, a 303 as a GET with no body, and so a 301 or
+    // 302 after a POST, a 307 or 308 with the method and body kept; `redirect: "manual"` gives
+    // a browser's answer to that (`type` "opaqueredirect") and `"error"` fails. The answer says
+    // `redirected` and the `url` it ended at. A script was given the 303 itself, or on Android
+    // the page the shell writes for a redirect (FEEDBACK123.md, Q-1992; branch feedback123-130).
     async fetch(u, init) {
       init = init || {};
-      if (typeof Request !== "undefined" && u instanceof Request) return realFetch(u, init);
-      const method = (init.method || "GET").toUpperCase();
-      const has = init.body !== undefined && init.body !== null;
-      if (!ours(u) || !has) return realFetch(u, init);
+      if (typeof Request !== "undefined" && u instanceof Request) {
+        if (!ours(u.url)) return realFetch(u, init);
+        // A Request is read apart, with what `init` changes of it, so that it goes the same way.
+        const q = new Request(u, init);
+        const none = q.method === "GET" || q.method === "HEAD";
+        init = Object.assign({}, init, { method: q.method, headers: q.headers, redirect: q.redirect, signal: q.signal, body: none ? undefined : await q.arrayBuffer() });
+        u = q.url;
+      }
+      let url;
+      try { url = new URL(u, document.baseURI || location.href).href; } catch (_) { return realFetch(u, init); }
+      if (!ours(url)) return realFetch(u, init);
+      let method = (init.method || "GET").toUpperCase();
       const headers = plain(init.headers);
-      const buf = await bytes(init.body, headers);
-      if (bodies === "bytes") return realFetch(u, Object.assign({}, init, { headers, body: buf }));
-      const id = next++;
-      return new Promise((ok, no) => {
-        waiting.set(id, { ok, no });
-        post({ op: "fetch", id, method, url: new URL(u, location.href).href, headers, body: b64(buf) });
-        if (init.signal) init.signal.addEventListener("abort", () => { waiting.delete(id); no(new DOMException("aborted", "AbortError")); });
-      });
+      let buf = init.body === undefined || init.body === null ? null : await bytes(init.body, headers);
+      const mode = init.redirect || "follow";
+      for (let hops = 0; ; hops++) {
+        if (init.signal && init.signal.aborted) throw gave(init.signal);
+        const r = await once(url, method, headers, buf, init);
+        const status = +(r.headers.get("x-quillo-redirect") || 0);
+        if (!status) return hops ? from(r, r.url ? "" : url, true) : r;
+        const to = r.headers.get("x-quillo-location") || "";
+        // What a browser gives a script that asked not to follow: an answer that says only that
+        // it is a redirect (status 0, no headers), which the runtime's `redirects: 0` reads.
+        if (mode === "manual") return from(Object.defineProperty(Response.error(), "type", { value: "opaqueredirect", configurable: true }), url, false);
+        if (mode === "error") throw new TypeError("fetch: " + url + " answered with a redirect, and `redirect` is \"error\"");
+        if (hops >= 20) throw new TypeError("fetch: more than 20 redirects, the last from " + url);
+        try { url = new URL(to, url).href; } catch (_) { throw new TypeError("fetch: a redirect to " + to + ", which is no address"); }
+        if (status === 303 ? method !== "GET" && method !== "HEAD" : status < 303 && method === "POST") {
+          method = "GET";
+          buf = null;
+          for (const k of Object.keys(headers)) if (/^content-(type|length|encoding|language|location)$/i.test(k)) delete headers[k];
+        }
+        // On to another site: the web view's own `fetch` from here, which follows the rest;
+        // without what the script said of who it is, which is for the program alone.
+        if (!ours(url)) for (const k of Object.keys(headers)) if (/^authorization$/i.test(k)) delete headers[k];
+        if (!ours(url)) return from(await realFetch(url, Object.assign({}, init, { method, headers, body: buf === null ? undefined : buf })), "", true);
+      }
     },
     socket(path) {
       const id = next++;
@@ -974,7 +1053,7 @@ pub const SHELL_JS: &str = r#"(() => {
       if (typeof m === "string") m = JSON.parse(m);
       if (m.op === "answer") {
         const w = waiting.get(m.id); if (!w) return; waiting.delete(m.id);
-        w.ok(new Response(m.status === 204 || m.status === 304 ? null : unb64(m.body), { status: m.status, headers: m.headers }));
+        w.ok(from(new Response(m.status === 204 || m.status === 304 ? null : unb64(m.body), { status: m.status, headers: m.headers }), w.url, false));
       } else if (m.op === "failed") {
         const w = waiting.get(m.id); if (w) { waiting.delete(m.id); w.no(new TypeError(m.error)); }
         const s = sockets.get(m.id); if (s) { sockets.delete(m.id); s.readyState = 3; if (s.onerror) s.onerror({}); if (s.onclose) s.onclose({ code: 1006 }); }
@@ -1005,9 +1084,10 @@ pub const SHELL_JS: &str = r#"(() => {
   // answers with one.
   document.addEventListener("quillo-wire", (e) => { if (typeof e.detail === "function") e.detail(wire); });
   document.addEventListener("quillo-wire-receive", (e) => wire.receive(e.detail));
-  // Where the scheme carries no body (Android), the page's own scripts' `fetch` goes the same
-  // way, or its bodies would arrive empty: the one thing this changes on `window`.
-  if (bodies === "bridge") window.fetch = (u, init) => wire.fetch(u, init);
+  // The page's own scripts' `fetch` goes the same way: where the scheme carries no body
+  // (Android) its bodies would arrive empty, and in every app a redirect would not be followed
+  // (FEEDBACK123.md, Q-1992; branch feedback123-130). The one thing this changes on `window`.
+  window.fetch = (u, init) => wire.fetch(u, init);
   // A form the scheme cannot carry (every post on Android, one with a file on WebKit): sent
   // through the bridge, its answer kept for the page to go to, as after a post and redirect.
   document.addEventListener("submit", (e) => {

@@ -1,6 +1,7 @@
 //! FEEDBACK123 (the personal ledger as a phone app on 0.9.0), what the program's side and the
 //! shell's script decide with no page: a form's answer is kept for Back and for a web view that
-//! restores its history, and one no longer kept sends the page to the form (Q-1990).
+//! restores its history, and one no longer kept sends the page to the form (Q-1990); and a
+//! page's own `fetch` follows a redirect, as a browser's does (Q-1992).
 //! The forms a real page decides are in tests/feedback123_phone_page.rs. Branch feedback123-130.
 
 mod support;
@@ -236,4 +237,426 @@ fn q1990_the_address_the_page_writes_is_the_one_the_program_sends_it_back_to() {
     let r = get(&p, &other);
     assert_eq!((r.status, sent(&r, "location")), (303, Some("/caf%C3%A9/add?day=2026-12-13&q=%E5%B1%B1")), "{}", other);
     p.stop();
+}
+
+// ---- Q-1992: a page's own `fetch` follows a redirect -------------------------------------------
+
+const MOVES: &str = r#"
+route GET / = <html><body><p>start</p></body></html>
+route POST /go = redirect("/there")
+route GET /hop = redirect("/there")
+route GET /there = "there"
+route GET /code/n:int = respond(n, "moved", { location: "/there?from=" + str(n) })
+route POST /code/n:int = respond(n, "moved", { location: "/there?from=" + str(n) })
+route GET /spaced = respond(302, "", { location: "  /there  " })
+route GET /out = redirect("https://example.com/x")
+route GET /login {
+    set_session({ user: "ada" })
+    return redirect("/me")
+}
+route GET /me = session()?.user ?? "nobody"
+route GET /asks = (request.headers["x-quillo-fetch"] ?? "none") + " " + (request.headers["x-other"] ?? "none")
+route POST /form {
+    if (request.form.name ?? "") == "" { reply 422 "name is needed" }
+    return redirect("/there")
+}
+"#;
+
+const FOLLOW: (&str, &str) = ("x-quillo-fetch", "follow");
+
+/// What the script is told of a redirect: the status and the address, by name, in a 200.
+fn named(r: &HttpResponse) -> (u16, Option<&str>, Option<&str>, String) {
+    (r.status, sent(r, "x-quillo-redirect"), sent(r, "x-quillo-location"), text(r))
+}
+
+/// The program's side: asked by the shell's script (`x-quillo-fetch: follow`), a redirect is a
+/// 200 that names it, with no body, which every web view hands a script as it is; asked by the
+/// web view itself (a page, a link), it is the redirect as before.
+#[test]
+fn q1992_a_redirect_is_named_to_the_script_and_sent_to_the_web_view() {
+    let p = open("named", MOVES);
+    // The report's two: a POST and a GET that redirect.
+    assert_eq!(named(&ask(&p, "POST", "/go", &[FOLLOW], b"")), (200, Some("303"), Some("/there"), String::new()));
+    let hop = ask(&p, "GET", "/hop", &[FOLLOW], b"");
+    assert_eq!(named(&hop).2, Some("/there"));
+    assert!(matches!(named(&hop).1, Some("302" | "303")), "{:?}", named(&hop));
+    assert_eq!(sent(&hop, "location"), None, "nothing a web view would follow or refuse");
+    assert_eq!(sent(&hop, "cache-control"), Some("no-store"));
+    // As before without the header, or with another word in it.
+    let plain = ask(&p, "POST", "/go", &[], b"");
+    assert_eq!((plain.status, sent(&plain, "location"), sent(&plain, "x-quillo-redirect")), (303, Some("/there"), None));
+    let other = ask(&p, "POST", "/go", &[("x-quillo-fetch", "manual")], b"");
+    assert_eq!((other.status, sent(&other, "location"), sent(&other, "x-quillo-redirect")), (303, Some("/there"), None));
+    // Each status that is a redirect, the name of the header in any case; the address as said.
+    for code in [301, 302, 303, 307, 308] {
+        for method in ["GET", "POST"] {
+            let r = ask(&p, method, &format!("/code/{}", code), &[("X-Quillo-Fetch", "follow")], b"");
+            let to = format!("/there?from={}", code);
+            assert_eq!(named(&r), (200, Some(code.to_string().as_str()), Some(to.as_str()), String::new()), "{} {}", method, code);
+        }
+    }
+    assert_eq!(named(&ask(&p, "GET", "/spaced", &[FOLLOW], b"")), (200, Some("302"), Some("/there"), String::new()));
+    assert_eq!(named(&ask(&p, "GET", "/out", &[FOLLOW], b"")).2, Some("https://example.com/x"), "another site's address is the script's to go to");
+    // A 3xx that is no redirect to follow is what it was: 300 and 305 with a Location as sent.
+    for code in [300, 305, 306] {
+        let r = ask(&p, "GET", &format!("/code/{}", code), &[FOLLOW], b"");
+        assert_eq!((r.status, sent(&r, "x-quillo-redirect"), text(&r).as_str()), (code, None, "moved"), "{}", code);
+    }
+    // What is no redirect is the answer, with or without the header.
+    for path in ["/there", "/", "/code/200", "/code/404", "/none"] {
+        let (with, without) = (ask(&p, "GET", path, &[FOLLOW], b""), get(&p, path));
+        assert_eq!((with.status, text(&with), sent(&with, "x-quillo-redirect")), (without.status, text(&without), None), "{}", path);
+    }
+    // The header is the script's word to the app: the program does not read it, and reads the rest.
+    assert_eq!(text(&ask(&p, "GET", "/asks", &[FOLLOW, ("x-other", "kept")], b"")), "none kept");
+    assert_eq!(text(&ask(&p, "GET", "/asks", &[("X-QUILLO-FETCH", "anything"), ("x-quillo-fetch", "follow")], b"")), "none none");
+    // A cookie the redirect set is kept, though the script is not given the redirect.
+    assert_eq!(text(&get(&p, "/me")), "nobody");
+    assert_eq!(named(&ask(&p, "GET", "/login", &[FOLLOW], b"")).2, Some("/me"));
+    assert_eq!(text(&ask(&p, "GET", "/me", &[FOLLOW], b"")), "ada");
+    // An answer of a form that is no longer kept is a redirect like another.
+    assert_eq!(named(&ask(&p, "GET", "/_quillo/posted/0123456789abcdef?from=%2Fthere", &[FOLLOW], b"")), (200, Some("303"), Some("/there"), String::new()));
+    p.stop();
+}
+
+/// Over the bridge (Android, a `fetch` with a body) the same, by the bridge's own messages; and a
+/// form's post, which is not a `fetch`, is told its redirect as before.
+#[test]
+fn q1992_the_bridge_names_a_redirect_to_a_fetch_and_not_to_a_form() {
+    let p = open("bridged", MOVES);
+    let (tx, rx) = mpsc::channel::<String>();
+    let page: std::sync::Arc<dyn Fn(String) + Send + Sync> = std::sync::Arc::new(move |m| {
+        let _ = tx.send(m);
+    });
+    let told = |m: serde_json::Value| -> serde_json::Value {
+        bridge_message(&p, &m.to_string(), page.clone());
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap()
+    };
+    let a = told(serde_json::json!({ "op": "fetch", "id": 1, "method": "POST", "url": "https://quillo.localhost/go", "headers": { "x-quillo-fetch": "follow", "content-type": "text/plain" }, "body": "eA==" }));
+    assert_eq!((a["op"].as_str(), a["id"].as_u64(), a["status"].as_u64()), (Some("answer"), Some(1), Some(200)), "{}", a);
+    assert_eq!((a["headers"]["x-quillo-redirect"].as_str(), a["headers"]["x-quillo-location"].as_str(), a["body"].as_str()), (Some("303"), Some("/there"), Some("")), "{}", a);
+    // A script that does not ask (a page built for an older app) is given what it was given.
+    let a = told(serde_json::json!({ "op": "fetch", "id": 2, "method": "POST", "url": "https://quillo.localhost/go", "headers": {}, "body": "" }));
+    assert_eq!((a["status"].as_u64(), a["headers"]["location"].as_str()), (Some(303), Some("/there")), "{}", a);
+    // A form: its redirect is the page's to go to, its page is kept.
+    let a = told(serde_json::json!({ "op": "post", "id": 3, "method": "POST", "url": "https://quillo.localhost/form", "headers": { "content-type": "application/x-www-form-urlencoded" }, "body": "bmFtZT1BZGE=" }));
+    assert_eq!((a["op"].as_str(), a["location"].as_str(), a["page"].as_str()), (Some("posted"), Some("/there"), None), "{}", a);
+    let a = told(serde_json::json!({ "op": "post", "id": 4, "method": "POST", "url": "https://quillo.localhost/form", "headers": { "content-type": "application/x-www-form-urlencoded", "x-quillo-fetch": "follow" }, "body": "" }));
+    assert_eq!((a["op"].as_str(), a["location"].as_str()), (Some("posted"), None), "{}", a);
+    assert!(a["page"].as_str().is_some_and(|id| id.len() == 16), "{}", a);
+    p.stop();
+}
+
+/// The program's side stood in for the shell's script in Node (`in_node`): `routes(method, path,
+/// headers, body)` is the program, answered by the scheme (the web view's own `fetch`, here
+/// `__real`) or over the bridge (an `op: "fetch"` message, answered with `receive`), each naming a
+/// redirect as `Carried` does. `calls` lists each request: how it went, its method, path and body.
+const APP: &str = r#"
+const calls = [];
+let routes = (method, path) => ({ status: 404, headers: {}, body: "no " + method + " " + path });
+const named = (a, hs) => (hs["x-quillo-fetch"] === "follow" && [301, 302, 303, 307, 308].includes(a.status) && a.headers.location
+  ? { status: 200, headers: { "x-quillo-redirect": String(a.status), "x-quillo-location": a.headers.location }, body: "" } : a);
+const asked = [];
+globalThis.__real = async (u, init) => {
+  init = init || {};
+  if (init.signal && init.signal.aborted) throw new DOMException("aborted", "AbortError");
+  const url = new URL(typeof Request !== "undefined" && u instanceof Request ? u.url : u, location.href);
+  const method = init.method || (u instanceof Request ? u.method : "GET");
+  if (url.origin !== location.origin) {
+    calls.push(["outside", method, url.href, init.body ? Buffer.from(init.body).toString() : ""]);
+    const r = new Response("outside");
+    Object.defineProperty(r, "url", { value: url.href });
+    return r;
+  }
+  const hs = {};
+  new Headers(init.headers || {}).forEach((v, k) => { hs[k] = v; });
+  const body = init.body ? Buffer.from(init.body).toString() : "";
+  calls.push(["scheme", method, url.pathname + url.search, body]);
+  asked.push(hs);
+  const a = named(routes(method, url.pathname + url.search, hs, body), hs);
+  const r = new Response(a.status === 204 || method === "HEAD" ? null : a.body, { status: a.status, headers: a.headers });
+  Object.defineProperty(r, "url", { value: url.href });
+  return r;
+};
+globalThis.__post = (m) => {
+  const q = JSON.parse(m);
+  posted.push(q);
+  if (q.op !== "fetch") return;
+  setTimeout(() => {
+    const url = new URL(q.url), body = Buffer.from(q.body, "base64").toString();
+    calls.push(["bridge", q.method, url.pathname + url.search, body]);
+    // Names in lower case, as `bridge_message` reads them.
+    const hs = Object.fromEntries(Object.entries(q.headers).map(([k, v]) => [k.toLowerCase(), v]));
+    asked.push(hs);
+    const a = named(routes(q.method, url.pathname + url.search, hs, body), hs);
+    receive({ op: "answer", id: q.id, status: a.status, headers: a.headers, body: Buffer.from(a.body).toString("base64") });
+  }, 0);
+};
+const to = (status, location) => ({ status, headers: { location }, body: "moved" });
+const page = (body, headers = {}) => ({ status: 200, headers, body });
+// What a script reads of an answer.
+const read = async (r) => ({ status: r.status, ok: r.ok, redirected: r.redirected, url: r.url.replace(location.origin, ""), text: await r.text() });
+const failed = async (promise) => { try { await promise; return "no error"; } catch (e) { return e.name + ": " + e.message; } };
+"#;
+
+fn fetched(bodies: &str, body: &str) -> serde_json::Value {
+    in_node(bodies, "https://quillo.localhost/start/page?x=1", &format!("{}\n{}", APP, body))
+}
+
+/// The report's program, on both phones: `fetch(POST /go)` and `fetch(GET /hop)` resolve with the
+/// page they were sent to, `status` 200, `ok` and `redirected` true, `url` the end's; on Android
+/// the body went over the bridge and the GETs by the scheme, on iOS all by the scheme. Through
+/// the page's own `fetch` (the name on `window`) and through the runtime's (`wire.fetch`).
+#[test]
+fn q1992_a_fetch_that_meets_a_redirect_resolves_with_the_page_it_led_to() {
+    if !support::node_check() {
+        eprintln!("skipping: needs Node 22 or later");
+        return;
+    }
+    let body = r#"
+routes = (method, path) => ({
+  "POST /go": to(303, "/there"), "GET /hop": to(302, "/there"), "GET /there": page("there"),
+}[method + " " + path] || { status: 404, headers: {}, body: "none" });
+const out = {};
+out.post = await read(await window.fetch("/go", { method: "POST", body: "a=1" }));
+out.get = await read(await window.fetch("/hop"));
+out.wire = await read(await wire.fetch("/go", { method: "post", body: new URLSearchParams({ a: "é 山" }) }));
+out.plain = await read(await window.fetch("/there"));
+out.none = await read(await window.fetch("/nowhere", { method: "POST", body: "x" }));
+out.calls = calls;
+out.asked = asked.every((hs) => hs["x-quillo-fetch"] === "follow");
+return out;
+"#;
+    let there = serde_json::json!({ "status": 200, "ok": true, "redirected": true, "url": "/there", "text": "there" });
+    for (bodies, with_body) in [("bridge", "bridge"), ("bytes", "scheme")] {
+        let v = fetched(bodies, body);
+        assert_eq!(v["post"], there, "{}", bodies);
+        assert_eq!(v["get"], there, "{}", bodies);
+        assert_eq!(v["wire"], there, "{}", bodies);
+        assert_eq!(v["plain"], serde_json::json!({ "status": 200, "ok": true, "redirected": false, "url": "/there", "text": "there" }), "{}", bodies);
+        assert_eq!(v["none"], serde_json::json!({ "status": 404, "ok": false, "redirected": false, "url": "/nowhere", "text": "none" }), "{}", bodies);
+        assert_eq!(
+            v["calls"],
+            serde_json::json!([
+                [with_body, "POST", "/go", "a=1"], ["scheme", "GET", "/there", ""],
+                ["scheme", "GET", "/hop", ""], ["scheme", "GET", "/there", ""],
+                [with_body, "POST", "/go", "a=%C3%A9+%E5%B1%B1"], ["scheme", "GET", "/there", ""],
+                ["scheme", "GET", "/there", ""],
+                [with_body, "POST", "/nowhere", "x"],
+            ]),
+            "{}",
+            bodies
+        );
+        assert_eq!(v["asked"], true, "every request of the script's asks for a redirect by name");
+    }
+}
+
+/// The Fetch standard's rules for the next request: a 303 is a GET with no body (a HEAD stays a
+/// HEAD), a 301 or 302 after a POST too and after another method not, a 307 or 308 keeps the
+/// method, the body and its type; an address is read from the one that redirected.
+#[test]
+fn q1992_the_next_request_is_made_by_the_rules_of_fetch() {
+    if !support::node_check() {
+        eprintln!("skipping: needs Node 22 or later");
+        return;
+    }
+    let body = r#"
+routes = (method, path, hs, body) => {
+  const m = /^\/code\/(\d+)$/.exec(path);
+  if (m) return to(+m[1], "/echo");
+  if (path === "/echo") return page(method + " [" + body + "] " + (hs["content-type"] || "no type") + " " + (hs["x-kept"] || "no x-kept"));
+  if (path === "/a/b/first") return to(302, "next?n=1");
+  if (path === "/a/b/next?n=1") return to(302, "../up");
+  if (path === "/a/up") return to(302, "//quillo.localhost/whole#part");
+  if (path === "/whole") return page("whole");
+  return { status: 404, headers: {}, body: "none" };
+};
+const out = {};
+for (const code of [301, 302, 303, 307, 308]) for (const method of ["GET", "POST", "PUT", "DELETE", "HEAD"]) {
+  const init = { method, headers: { "Content-Type": "text/x-test", "x-kept": "kept" } };
+  if (method !== "GET" && method !== "HEAD") init.body = "the body";
+  const r = await window.fetch("/code/" + code, init);
+  out[code + " " + method] = method === "HEAD" ? "HEAD " + r.status + " " + r.redirected : await r.text();
+}
+out.head_calls = calls.filter((c) => c[1] === "HEAD").length;
+out.relative = await read(await window.fetch("/a/b/first"));
+out.headers_object = await (await window.fetch("/code/307", { method: "POST", body: "b", headers: new Headers({ "content-type": "text/x-h", "x-kept": "h" }) })).text();
+out.headers_pairs = await (await window.fetch("/code/307", { method: "POST", body: "b", headers: [["content-type", "text/x-p"], ["x-kept", "p"]] })).text();
+out.request = await read(await window.fetch(new Request(location.origin + "/code/308", { method: "POST", body: "in a request", headers: { "content-type": "text/x-r" } })));
+out.request_and_init = await (await window.fetch(new Request(location.origin + "/code/303", { method: "POST", body: "r" }), { headers: { "x-kept": "init" } })).text();
+out.request_get = await (await window.fetch(new Request(location.origin + "/code/302"))).text();
+out.empty_body = await (await window.fetch("/code/307", { method: "POST", body: "" })).text();
+return out;
+"#;
+    for bodies in ["bridge", "bytes"] {
+        let v = fetched(bodies, body);
+        let kept = |m: &str| format!("{} [the body] text/x-test kept", m);
+        let got = "GET [] no type kept";
+        for (case, want) in [
+            ("301 GET", "GET [] text/x-test kept".to_string()),
+            ("301 POST", got.to_string()),
+            ("301 PUT", kept("PUT")),
+            ("301 DELETE", kept("DELETE")),
+            ("302 GET", "GET [] text/x-test kept".to_string()),
+            ("302 POST", got.to_string()),
+            ("302 PUT", kept("PUT")),
+            ("302 DELETE", kept("DELETE")),
+            ("303 GET", "GET [] text/x-test kept".to_string()),
+            ("303 POST", got.to_string()),
+            ("303 PUT", got.to_string()),
+            ("303 DELETE", got.to_string()),
+            ("307 GET", "GET [] text/x-test kept".to_string()),
+            ("307 POST", kept("POST")),
+            ("307 PUT", kept("PUT")),
+            ("307 DELETE", kept("DELETE")),
+            ("308 GET", "GET [] text/x-test kept".to_string()),
+            ("308 POST", kept("POST")),
+            ("308 PUT", kept("PUT")),
+            ("308 DELETE", kept("DELETE")),
+            ("301 HEAD", "HEAD 200 true".to_string()),
+            ("303 HEAD", "HEAD 200 true".to_string()),
+            ("308 HEAD", "HEAD 200 true".to_string()),
+        ] {
+            assert_eq!(v[case], want, "{} {}", bodies, case);
+        }
+        assert_eq!(v["head_calls"], 10, "a HEAD stays a HEAD after each of the five: {}", bodies);
+        assert_eq!(v["relative"], serde_json::json!({ "status": 200, "ok": true, "redirected": true, "url": "/whole#part", "text": "whole" }), "{}", bodies);
+        assert_eq!(v["headers_object"], "POST [b] text/x-h h", "{}", bodies);
+        assert_eq!(v["headers_pairs"], "POST [b] text/x-p p", "{}", bodies);
+        assert_eq!(v["request"], serde_json::json!({ "status": 200, "ok": true, "redirected": true, "url": "/echo", "text": "POST [in a request] text/x-r no x-kept" }), "{}", bodies);
+        assert_eq!(v["request_and_init"], "GET [] no type init", "{}", bodies);
+        assert_eq!(v["request_get"], "GET [] no type no x-kept", "{}", bodies);
+        assert_eq!(v["empty_body"], "POST [] text/plain;charset=UTF-8 no x-kept", "{}", bodies);
+    }
+}
+
+/// The limits and the ways out: twenty redirects are followed and the twenty-first fails, as
+/// does a redirect that goes round; `redirect: "manual"` gives what a browser gives (an answer
+/// that says only that it is a redirect) and `"error"` fails; one to another site is the web view's own `fetch` from there; a signal that has
+/// aborted sends nothing; and an address of another site is not this script's at all.
+#[test]
+fn q1992_the_limits_of_following_and_what_is_not_followed() {
+    if !support::node_check() {
+        eprintln!("skipping: needs Node 22 or later");
+        return;
+    }
+    let body = r#"
+routes = (method, path) => {
+  const m = /^\/n\/(\d+)$/.exec(path);
+  if (m) return +m[1] > 0 ? to(302, "/n/" + (+m[1] - 1)) : page("end");
+  if (path === "/round") return to(307, "/round");
+  if (path === "/go") return to(303, "/there");
+  if (path === "/out") return to(302, "https://example.com/x?y=1");
+  if (path === "/out307") return to(307, "https://example.com/keep");
+  if (path === "/bad") return to(302, "http://[bad");
+  if (path === "/there") return page("there");
+  return { status: 404, headers: {}, body: "none" };
+};
+const out = {};
+out.twenty = await read(await window.fetch("/n/20"));
+out.twenty_calls = calls.length;
+out.twenty_one = await failed(window.fetch("/n/21"));
+calls.length = 0;
+out.round = await failed(window.fetch("/round", { method: "POST", body: "again" }));
+out.round_calls = calls.length;
+const manual = await window.fetch("/go", { method: "POST", body: "x", redirect: "manual" });
+out.manual = [manual.type, manual.status, manual.ok, manual.redirected, manual.url.replace(location.origin, ""), await manual.text(), [...manual.headers.keys()]];
+out.error = await failed(window.fetch("/go", { method: "POST", body: "x", redirect: "error" }));
+out.error_no_redirect = await read(await window.fetch("/there", { redirect: "error" }));
+calls.length = 0;
+const outside = await window.fetch("/out");
+out.outside = [outside.status, outside.redirected, outside.url, await outside.text()];
+await window.fetch("/out307", { method: "POST", body: "kept" });
+await window.fetch("https://example.com/direct", { method: "POST", body: "theirs", headers: { a: "b" } });
+await window.fetch(new Request("https://example.com/request"));
+out.outside_calls = calls.filter((c) => c[0] === "outside");
+out.bad = await failed(window.fetch("/bad"));
+calls.length = 0;
+const gone = new AbortController();
+gone.abort();
+out.aborted = await failed(window.fetch("/go", { method: "POST", body: "x", signal: gone.signal }));
+out.aborted_calls = calls.length;
+// Aborted between two requests: the second is not sent.
+const mid = new AbortController();
+routes = (method, path) => { if (path === "/first") { mid.abort(); return to(302, "/second"); } return page("second"); };
+out.aborted_between = await failed(window.fetch("/first", { signal: mid.signal }));
+out.aborted_between_calls = calls.map((c) => c[2]);
+// The program never answers: the signal's time limit ends the call, by its own name.
+const answer = routes;
+routes = () => { throw new Error("no answer"); };
+const real = globalThis.__real, sends = globalThis.__post;
+globalThis.__real = (u, init) => new Promise((_, no) => init.signal.addEventListener("abort", () => no(init.signal.reason)));
+globalThis.__post = (m) => posted.push(JSON.parse(m));
+// (As `AbortSignal.timeout` ends one; its own timer does not keep Node running.)
+const limit = new AbortController();
+setTimeout(() => limit.abort(new DOMException("took too long", "TimeoutError")), 30);
+out.timed_out = await failed(window.fetch("/slow", { method: "POST", body: "x", signal: limit.signal }));
+globalThis.__real = real; globalThis.__post = sends;
+const own = new AbortController();
+own.abort(new Error("my own reason"));
+out.reason = await failed(window.fetch("/go", { signal: own.signal }));
+return out;
+"#;
+    for bodies in ["bridge", "bytes"] {
+        let v = fetched(bodies, body);
+        assert_eq!(v["twenty"], serde_json::json!({ "status": 200, "ok": true, "redirected": true, "url": "/n/0", "text": "end" }), "{}", bodies);
+        assert_eq!(v["twenty_calls"], 21, "twenty redirects and the end");
+        assert_eq!(v["twenty_one"], "TypeError: fetch: more than 20 redirects, the last from https://quillo.localhost/n/1", "{}", bodies);
+        assert_eq!(v["round"], "TypeError: fetch: more than 20 redirects, the last from https://quillo.localhost/round", "{}", bodies);
+        assert_eq!(v["round_calls"], 21, "{}", bodies);
+        assert_eq!(v["manual"], serde_json::json!(["opaqueredirect", 0, false, false, "/go", "", []]), "as a browser answers `redirect: \"manual\"`: {}", bodies);
+        assert_eq!(v["error"], "TypeError: fetch: https://quillo.localhost/go answered with a redirect, and `redirect` is \"error\"", "{}", bodies);
+        assert_eq!(v["error_no_redirect"]["text"], "there", "{}", bodies);
+        assert_eq!(v["outside"], serde_json::json!([200, true, "https://example.com/x?y=1", "outside"]), "{}", bodies);
+        assert_eq!(
+            v["outside_calls"],
+            serde_json::json!([
+                ["outside", "GET", "https://example.com/x?y=1", ""],
+                ["outside", "POST", "https://example.com/keep", "kept"],
+                ["outside", "POST", "https://example.com/direct", "theirs"],
+                ["outside", "GET", "https://example.com/request", ""],
+            ]),
+            "{}",
+            bodies
+        );
+        assert_eq!(v["bad"], "TypeError: fetch: a redirect to http://[bad, which is no address", "{}", bodies);
+        assert!(v["aborted"].as_str().unwrap().starts_with("AbortError: "), "{}: {}", bodies, v["aborted"]);
+        assert_eq!(v["aborted_calls"], 0, "{}", bodies);
+        assert!(v["aborted_between"].as_str().unwrap().starts_with("AbortError: "), "{}: {}", bodies, v["aborted_between"]);
+        // A signal's own reason is the error: a time limit says it was the time, with a body
+        // (over the bridge on Android, where the answer never comes) and between two requests.
+        assert!(v["timed_out"].as_str().unwrap().starts_with("TimeoutError: "), "{}: {}", bodies, v["timed_out"]);
+        assert_eq!(v["reason"], "Error: my own reason", "{}", bodies);
+        assert_eq!(v["aborted_between_calls"], serde_json::json!(["/first"]), "{}", bodies);
+    }
+}
+
+/// What another site is sent is the page's own request, untouched: no word of the app's in its
+/// headers, on the way out or after a redirect out. A redirect out leaves behind what the script
+/// said of who it is (`Authorization`), as a browser's `fetch` does on leaving an origin.
+#[test]
+fn q1992_another_site_is_not_sent_the_apps_header() {
+    if !support::node_check() {
+        eprintln!("skipping: needs Node 22 or later");
+        return;
+    }
+    let body = r#"
+const sent = [];
+const real = globalThis.__real;
+globalThis.__real = (u, init) => { const url = new URL(u instanceof Request ? u.url : u, location.href); if (url.origin !== location.origin) sent.push(Object.keys((init && init.headers) || {}).sort()); return real(u, init); };
+const here = [];
+routes = (method, path, hs) => { here.push(hs.authorization || "none"); return path === "/out" ? to(307, "https://example.com/x") : path === "/in" ? to(307, "/end") : page("ok"); };
+await window.fetch("https://example.com/direct", { headers: { accept: "text/plain" } });
+await window.fetch("/out", { method: "POST", body: "b", headers: { "x-mine": "1", Authorization: "Bearer secret" } });
+// Within the program's own addresses it is kept, redirect or not.
+await window.fetch("/in", { method: "POST", body: "b", headers: { authorization: "Bearer secret" } });
+// Sent to another site by the script itself, it is the script's to send.
+await window.fetch("https://example.com/direct", { headers: { Authorization: "theirs" } });
+return { sent, here };
+"#;
+    for bodies in ["bridge", "bytes"] {
+        let v = fetched(bodies, body);
+        assert_eq!(v["sent"], serde_json::json!([["accept"], ["content-type", "x-mine"], ["Authorization"]]), "{}", bodies);
+        assert_eq!(v["here"], serde_json::json!(["Bearer secret", "Bearer secret", "Bearer secret"]), "{}", bodies);
+    }
 }

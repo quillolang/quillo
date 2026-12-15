@@ -71,8 +71,14 @@ refuses cleartext everywhere). Each request goes this way:
 The shell's script (`quillo_shell_js`), run before every page, puts nothing on `window`: the
 runtime asks for its way out (`fetch` and its sockets) with a `quillo-wire` event, and the
 native side hands the page each message with a `quillo-wire-receive` event (`deliver_js`).
-On Android, where every body goes through the bridge, it also takes over the page's own
-`fetch`, so a script's own request with a body goes the same way: the one global it changes. A form
+It also takes over the page's own `fetch` for the program's own addresses, the one global it
+changes: on Android, where every body goes through the bridge, a script's own request with a
+body goes the same way, and on both phones a redirect is followed as a browser follows one
+(FEEDBACK123, Q-1992). No web view gives a script a redirect to follow (Android's takes no
+3xx from an app, WebKit hands the 3xx over unfollowed), so the script asks with
+`x-quillo-fetch: follow`, which the program never sees; a redirect is then answered as a 200
+that names it (`x-quillo-redirect`, `x-quillo-location`), and the script makes the next
+request by the Fetch standard's rules, at most 20 times. A form
 the scheme cannot carry is sent through the bridge, its answer is kept, and the page goes
 to `/_quillo/posted/<id>?from=<the form's page>`, or to its redirect: back and reload behave as
 after an ordinary post and redirect. The program keeps the last 16 such answers, each for an

@@ -391,11 +391,18 @@ with a body (its interceptor is given none), on WebKit a body that is a file, a 
 `FormData` (it hands the scheme none of those, so the page turns them into bytes first), and
 everywhere the connections live data and channels keep open. The shell's script, run before
 every page, hands the runtime its way out when the runtime asks for it with an event, so
-nothing is put on `window`. On Android, where every body goes through the bridge, it also
-takes over the page's own `fetch`, so a script's own request with a body goes the same way:
-the one global it changes. A form the scheme cannot carry (every post on
-Android, a form with a file on WebKit) is sent through the bridge, and the page goes to its
-answer, as after a post and a redirect. What the program sees is what a server sees, but:
+nothing is put on `window`. It also takes over the page's own `fetch` for the program's own
+addresses, the one global it changes: on Android a script's own request with a body goes
+through the bridge too, and in every app a redirect is followed as a browser follows one
+*(since 0.9.4)*: `fetch` of a route that answers `redirect("/there")` resolves with
+`/there`'s answer, `redirected` true and `url` the address it ended at (at most 20 redirects;
+a 303, and a 301 or 302 after a POST, as a GET with no body; a 307 or 308 with the method and
+body kept; `redirect: "manual"` and `"error"` as in a browser). Before, a script was handed
+the 303 itself, or on Android a small page that goes on to the address. A form the scheme
+cannot carry (every post on Android, a form with a file on WebKit) is sent through the
+bridge, and the page goes to its answer, as after a post and a redirect; the app keeps the
+last 16 such answers for an hour each, so Back shows the page again *(since 0.9.4)*. What
+the program sees is what a server sees, but:
 
 - The cookie jar is the app's. The web view keeps no cookies for a custom scheme, so the
   program's are kept in `.quillo/cookies.json` in the app's data, with a session key
