@@ -354,7 +354,9 @@ function gives(t, depth = 0) {
   }
   if (t.name === "or") {
     const parts = t.of.map((p) => gives(p, depth + 1));
-    const same = parts.every((p) => p.iface === parts[0].iface && p.prim === parts[0].prim);
+    // (A Promise or the thing itself is neither surely: where what a member gives is sure, a
+    // call of it is not waited for; FEEDBACK124.md, Q-2017; branch feedback123-130.)
+    const same = parts.every((p) => p.iface === parts[0].iface && p.prim === parts[0].prim && p.promise === parts[0].promise);
     return {
       iface: same ? parts[0].iface : null,
       prim: same ? parts[0].prim : PRIM.none,
@@ -469,7 +471,7 @@ for (const d of all) {
       const had = byName.get(m.name);
       if (!had) byName.set(m.name, one);
       else {
-        if (had.iface !== one.iface || had.prim !== one.prim) {
+        if (had.iface !== one.iface || had.prim !== one.prim || had.promise !== one.promise) {
           had.iface = null;
           had.prim = PRIM.none;
         }

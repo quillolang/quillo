@@ -1196,6 +1196,246 @@ mod q2016_the_table_of_the_browsers_interfaces {
     }
 }
 
+// ---- FEEDBACK124, Q-2017: what a call of the page's costs ----------------------------------------
+// (Timed in Chrome, old binary against new: the numbers are in the commit and the report.)
+
+mod q2017_a_call_of_the_pages_costs_less {
+    use super::*;
+
+    fn bundle_of(src: &str) -> String {
+        let mut it = quillo::Interp::new(".");
+        it.load_source(src, "case.qwe").unwrap_or_else(|e| panic!("{}\n{}", e, src));
+        quillo::client::bundle(&it).unwrap_or_else(|e| panic!("{}\n{}", e, src))
+    }
+
+    /// `first`, then `let v = <call>` and `out = str(v)`, as a button's handler in a component.
+    fn handler(first: &str, call: &str) -> String {
+        format!("{}\ncomponent C() {{\n    state out = \"\"\n    <div><button onclick={{() => {{\n        let v = {}\n        out = str(v)\n    }}}}>a</button>{{out}}</div>\n}}\nroute GET / = <html><body><C/></body></html>", first, call)
+    }
+
+    /// The program's own part of a bundle: its components, after the runtime.
+    fn own(b: &str) -> &str {
+        let from = b.find("G[\"C\"]=W.component(").unwrap_or_else(|| panic!("no component in the bundle"));
+        &b[from..from + b[from..].find("useHtml()").expect("the end of the components")]
+    }
+
+    /// Whether the call in `src`'s component is waited for (`W.waits(... = B.js(...)) ? await ...`).
+    #[track_caller]
+    fn waited(src: &str) -> bool {
+        let b = bundle_of(src);
+        let own = own(&b);
+        assert!(own.contains("B.js(\""), "no call of the page's in\n{}", own);
+        // One or the other, whole: a wait has its test, its `await` and an async function around it.
+        let (test, wait, around) = (own.contains("W.waits("), own.contains("await "), own.contains("async"));
+        assert!(test == wait && wait == around, "half a wait in\n{}", own);
+        test
+    }
+
+    #[test]
+    fn what_the_table_says_gives_no_promise_is_called_plainly() {
+        for call in [
+            // The report's case, each way it is written.
+            "localStorage.getItem(\"k\")",
+            "js(\"localStorage.getItem\", \"k\")",
+            "js(localStorage.getItem, \"k\")",
+            "window.localStorage.getItem(\"k\")",
+            // A number, a boolean, text, nothing, a list.
+            "performance.now()",
+            "navigator.sendBeacon(\"/x\")",
+            "document.body.getAttribute(\"x\")",
+            "history.pushState(null, \"\", \"/a\")",
+            "window.alert(\"x\")",
+            "js(\"alert\", \"x\")",
+            "navigator.getGamepads()",
+            // One of the browser's interfaces, which may be null: an element, a list of them, a window.
+            "document.querySelector(\"#a\")",
+            "document.querySelectorAll(\"a\")",
+            "document.body.getBoundingClientRect()",
+            "window.getComputedStyle(document.body)",
+            "window.matchMedia(\"(min-width: 1px)\")",
+            "window.open(\"/\")",
+            // An object that holds a Promise is not one (`Animation.finished`).
+            "document.body.animate([], 5)",
+            // A class's and a namespace's own.
+            "URL.canParse(\"x\")",
+            "js(\"URL.canParse\", \"x\")",
+            "AbortSignal.timeout(5)",
+            "CSS.escape(\"a b\")",
+            // An attribute read by `js`, and a member of an interface below the one the table gives
+            // (`document.body` is an HTMLElement; `click` is its own).
+            "js(\"document.title\")",
+            "js(\"document\")",
+            "document.body.click()",
+            "window.crypto.randomUUID()",
+        ] {
+            assert!(!waited(&handler("", call)), "{} is waited for", call);
+        }
+    }
+
+    #[test]
+    fn what_gives_a_promise_or_may_is_waited_for_as_before() {
+        for call in [
+            // A Promise, the table says.
+            "window.fetch(\"/x\")",
+            "js(\"fetch\", \"/x\")",
+            "js(\"window.fetch\", \"/x\")",
+            "navigator.clipboard.writeText(\"x\")",
+            "caches.has(\"k\")",
+            "Notification.requestPermission()",
+            "document.body.requestFullscreen()",
+            "navigator.storage.estimate()",
+            "js(\"document.fonts.load\", \"12px a\")",
+            "window.crypto.subtle.digest(\"SHA-256\", 1)",
+            // Not said: anything (`any`), one of several, a function the page was given.
+            "window.structuredClone(1)",
+            "customElements.get(\"x-a\")",
+            "js(\"window.onload\")",
+            // Not in the table: a member it has not, a name the window has not, a name of the
+            // page's scripts, and a `then` of the page's own.
+            "document.quilloNope()",
+            "js(\"myLib.go\", 1)",
+            "js(\"myLib\")",
+            "js(\"then\")",
+            "js(\"document.then\")",
+            "js(\"document.quilloNope.title\")",
+            // A member of an instance asked of the class, and a class's own asked of an instance.
+            "js(\"URL.toJSON\")",
+            "js(\"location.canParse\", \"x\")",
+        ] {
+            assert!(waited(&handler("", call)), "{} is not waited for", call);
+        }
+    }
+
+    #[test]
+    fn a_librarys_name_is_its_own_whatever_the_browser_has_by_it() {
+        // A script's `performance` or `URL` is that script's: nothing is known of what it gives.
+        assert!(waited(&handler("client \"/p.js\" use performance", "performance.now()")));
+        assert!(waited(&handler("client \"/p.js\" use URL", "URL.canParse(\"x\")")));
+        assert!(waited(&handler("client \"/p.js\" use Chart", "Chart.now()")));
+        // Under another name in the program, and by its name on the page written out.
+        assert!(waited(&handler("client \"/p.js\" use performance as perf", "perf.now()")));
+        assert!(waited(&handler("client \"/p.js\" use performance as perf", "js(\"performance.now\")")));
+        assert!(waited(&handler("client \"/p.js\" use performance as perf", "js(\"performance.timeOrigin\")")));
+        // A module's export goes by the program's name for it, not on the page: the browser's
+        // own of the export's name is still the browser's.
+        assert!(waited(&handler("use now as performance with module from /m.js", "performance.now()")));
+        assert!(!waited(&handler("use performance as perf with module from /m.js", "window.performance.now()")));
+        // Beside a library the browser's own are as they were.
+        assert!(!waited(&handler("client \"/p.js\" use Chart", "performance.now()")));
+        assert!(!waited(&handler("client \"/p.js\" use Chart", "js(\"performance.now\")")));
+    }
+
+    #[test]
+    fn a_name_is_followed_no_further_than_the_check_follows_one() {
+        // `window.self.self...performance.now`: 32 parts before the last are read, no more.
+        let long = |selfs: usize| handler("", &format!("js(\"window{}.performance.now\")", ".self".repeat(selfs)));
+        assert!(!waited(&long(0)));
+        assert!(!waited(&long(1)));
+        assert!(!waited(&long(30)), "32 parts before the last");
+        assert!(waited(&long(31)), "33 parts before the last");
+        assert!(waited(&long(400)));
+    }
+
+    #[test]
+    fn a_state_s_first_value_and_a_loop_s_body_wait_only_where_the_call_may() {
+        let state = |v: &str| format!("component C() {{\n    state s = {}\n    <p>{{s}}</p>\n}}\nroute GET / = <html><body><C/></body></html>", v);
+        assert!(!waited(&state("localStorage.getItem(\"k\")")));
+        assert!(waited(&state("caches.has(\"k\")")));
+        // Each turn of a loop was a function that waits; with a sure call it is a plain one.
+        let looped = |call: &str| handler("", "0").replace("let v = 0", &format!("let v = 0\n        for i in 0..3 {{ {} }}", call));
+        assert!(!waited(&looped("localStorage.getItem(`k${i}`)")));
+        assert!(!waited(&looped("js(\"localStorage.getItem\", `k${i}`)")));
+        assert!(waited(&looped("caches.has(`k${i}`)")));
+        // One call that may wait keeps the wait of the whole handler; the sure one beside it has none.
+        let b = bundle_of(&handler("", "[localStorage.getItem(\"a\"), caches.has(\"b\")]"));
+        let own = own(&b);
+        assert!(own.contains("[B.js(\"localStorage.getItem\",\"a\"),(W.waits($t0=B.js(\"caches.has\",\"b\"))?"), "{}", own);
+    }
+
+    /// What Node prints for `body` as a function's, compiled for the browser, with `LIB` as the
+    /// page's script; None without Node (said, and a failure under `QUILLO_REQUIRE_TOOLS`).
+    fn in_node(body: &str) -> Option<String> {
+        const LIB: &str = "globalThis.window = globalThis; globalThis.lib = { n: 0, go() { return ++this.n; }, swap() { globalThis.lib.go = () => \"swapped\"; return 1; }, gone() { delete globalThis.lib.go; return 1; }, echo: (s) => s, K: class {}, f: function () { return 1; }, toK() { globalThis.lib.f = class {}; return 1; }, deep: { er: { v: 7, get() { return this.v; } } } };";
+        if !support::node_check() {
+            support::require("Node 22 or later");
+            return None;
+        }
+        let src = format!("fn __t() {{\n{}\n}}\n", body);
+        let mut it = quillo::Interp::new(".");
+        it.load_source(&src, "case.qwe").unwrap_or_else(|e| panic!("{}\n{}", e, src));
+        let out = support::node(&format!("{}\n{}", LIB, quillo::client::test_script(&it, "__t").unwrap())).unwrap();
+        assert!(out.status.success(), "node failed: {}", String::from_utf8_lossy(&out.stderr));
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    #[test]
+    fn a_name_kept_is_still_read_from_the_page_at_every_call() {
+        // The same name seven times: its function is called on its own object each time (`this.n`),
+        // one put in its place by the page is the one called next, and one taken away is the error
+        // value a missing name has always been.
+        let Some(said) = in_node(
+            "    let out = []\n    for i in range(3) {\n        out = push(out, js(\"lib.go\"))\n    }\n    out = push(out, js(\"lib.swap\"))\n    out = push(out, js(\"lib.go\"))\n    out = push(out, js(\"lib.gone\"))\n    out = push(out, js(\"lib.go\"))\n    out = push(out, js(\"lib.go\"))\n    return out",
+        ) else {
+            return;
+        };
+        assert_eq!(said, "[1, 2, 3, 1, \"swapped\", 1, err(\"js: lib.go is not defined on this page\"), err(\"js: lib.go is not defined on this page\")]");
+        // One part, three parts, a read, and a name that was never there (asked twice).
+        assert_eq!(in_node("    return [js(\"lib.deep.er.get\"), js(\"lib.deep.er.get\"), js(\"lib.deep.er.v\"), js(\"lib.deep.er.v\"), type_of(js(\"lib\")), type_of(js(\"lib\"))]").unwrap(), "[7, 7, 7, 7, \"map\", \"map\"]");
+        assert_eq!(
+            in_node("    return [1, 2] | map((i) => js(\"lib.deep.nope.get\"))").unwrap(),
+            "[err(\"js: lib.deep.nope.get is not defined on this page\"), err(\"js: lib.deep.nope.get is not defined on this page\")]"
+        );
+    }
+
+    #[test]
+    fn a_class_is_told_at_every_call_and_a_function_put_in_its_place_is_asked_again() {
+        let Some(said) = in_node("    return [1, 2, 3] | map((i) => js(\"lib.K\") ?? \"stopped\")") else { return };
+        assert_eq!(said, "[\"stopped\", \"stopped\", \"stopped\"]");
+        assert_eq!(in_node("    return js(\"lib.K\")").unwrap(), "ERROR: lib.K is a class: make one with lib.K.new(...) (or js_new(\"lib.K\", ...))");
+        // What was asked of the function `lib.f` is not what is said of the class the page puts there.
+        assert_eq!(in_node("    return [js(\"lib.f\"), js(\"lib.f\"), js(\"lib.toK\"), js(\"lib.f\") ?? \"stopped\", js(\"lib.f\") ?? \"stopped\"]").unwrap(), "[1, 1, 1, \"stopped\", \"stopped\"]");
+    }
+
+    #[test]
+    fn a_script_url_is_refused_however_it_begins() {
+        // Refused: any case, spaces and control characters before it, tabs and line ends inside it.
+        for (text, scheme) in [
+            ("javascript:x", "javascript:"),
+            ("JAVASCRIPT:x", "javascript:"),
+            ("Javascript:x", "javascript:"),
+            ("jAVASCRIPT:x", "javascript:"),
+            (" javascript:x", "javascript:"),
+            ("\\u{1}javascript:x", "javascript:"),
+            ("\\u{0} \\tjavascript:x", "javascript:"),
+            ("\\tJaVa\\nScript:x", "javascript:"),
+            ("j\\tavascript:x", "javascript:"),
+            ("J\\r\\navascript\\t:x", "javascript:"),
+            ("javascript:", "javascript:"),
+            ("vbscript:x", "vbscript:"),
+            ("VBScript:x", "vbscript:"),
+            ("Vbscript:x", "vbscript:"),
+            ("v\\tbscript:x", "vbscript:"),
+            (" \\nvbscript:x", "vbscript:"),
+        ] {
+            let Some(said) = in_node(&format!("    return js(\"lib.echo\", \"{}\")", text)) else { return };
+            assert_eq!(said, format!("ERROR: `js`: lib.echo is not given a {} URL", scheme), "{}", text);
+            // In a list too, as text.
+            assert_eq!(in_node(&format!("    return js(\"lib.echo\", [\"ok\", \"{}\"])", text)).unwrap(), format!("ERROR: `js`: lib.echo is not given a {} URL", scheme), "{}", text);
+        }
+        // Not one: handed over as written. One letter, the word without its colon, the word
+        // after other text, letters that only look like its first, and text of any script.
+        let plain = [
+            "", "j", "J", "v", "V", " ", "\\t", "java", "javascript", "vbscript", "javascript :x", "x javascript:x", "xjavascript:x", "https://example.org/?javascript:x", "/javascript:x", "#javascript:x",
+            "\\u{a0}javascript:x", "\\u{7f}javascript:x", "\\u{135}avascript:x", "\\u{458}avascript:x", "\\u{56a}bscript:x", "java\\u{17f}cript:x", "\\u{43a}\\u{43b}\\u{44e}\\u{447} \\u{5024} \\u{1f600}", "jar:x", "view-source:x", "0", "-1",
+        ];
+        let list = plain.iter().map(|t| format!("\"{}\"", t)).collect::<Vec<_>>().join(", ");
+        let Some(said) = in_node(&format!("    let xs = [{}]\n    return (xs | map((t) => js(\"lib.echo\", t))) == xs", list)) else { return };
+        assert_eq!(said, "true");
+        // Not text: a number, a boolean, null.
+        assert_eq!(in_node("    return [js(\"lib.echo\", 5), js(\"lib.echo\", true), js(\"lib.echo\", null)]").unwrap(), "[5, true, null]");
+    }
+}
+
 // ---- FEEDBACK125, Q-2031: `--register` and limer's admin secret --------------------------------
 // (The key exchange of the call itself is tested with the other agents', in tests/feedback117.rs.)
 

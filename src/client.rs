@@ -7890,11 +7890,14 @@ impl<'a> Compiler<'a> {
                 return self.finish_call(&name, is_async, format!("W.divCall({}, {}, {})", f, x, y));
             }
         }
+        // What `js` is given, kept for the question below of whether it may give a Promise.
+        let mut js_path = None;
         if f == "B.js" || f == "B.js_new" {
             if !argv.is_empty() && args.is_empty() {
                 return self.err(format!("`{}` needs the name of what it calls written out, like {}(\"Chart\", ...)", &f[2..], &f[2..]));
             }
             let path = self.resolve_js_target(&f[2..], args.first())?;
+            js_path = Some(path.clone());
             let mut reordered = Vec::with_capacity(1 + argv.len() + args.len().saturating_sub(1));
             reordered.push(js_str(&path));
             reordered.extend(argv);
@@ -7948,7 +7951,9 @@ impl<'a> Compiler<'a> {
         // What `js_new` makes is kept as it is, a Promise too, to be waited for where it is
         // used (FEEDBACK28.md, Q-336; branch feedback29-fixes).
         if (f == "B.js" || f == "B.page_updated") && !self.keep_promise && (self.ctx().waits_js || self.ctx().state_init) {
-            return self.finish_wait(&name, call);
+            if !js_path.as_deref().is_some_and(|p| self.js_gives_no_promise(p)) {
+                return self.finish_wait(&name, call);
+            }
         }
         // A function given as a prop may wait, or not: its Promise is waited for as a
         // `server fn`'s is (FEEDBACK28.md, Q-335; branch feedback29-fixes).
@@ -8018,10 +8023,22 @@ impl<'a> Compiler<'a> {
         let call = format!("B.{}({})", f, argv.join(", "));
         // Its Promise is waited for where code can wait, as `js(...)`'s is; what `new`
         // makes is kept.
-        if f == "js" && !self.keep_promise && (self.ctx().waits_js || self.ctx().state_init) {
+        if f == "js" && !self.keep_promise && (self.ctx().waits_js || self.ctx().state_init) && !self.js_gives_no_promise(path) {
             return self.finish_wait(path, call);
         }
         self.finish_call(path, false, call)
+    }
+
+    /// Whether `js(path, ...)` surely gives no Promise: one of the browser's own that the table
+    /// says gives text, a number, nothing or one of its interfaces (`localStorage.getItem(k)`).
+    /// Such a call is not asked whether it gave one: the test and its `await` made each call
+    /// in a loop a function of its own, waited for (FEEDBACK124.md, Q-2017; branch
+    /// feedback123-130). A library's name and a module's are the program's, which the table
+    /// does not know: by the program's name for it and by the name its script has on the page
+    /// (`use performance as perf`).
+    fn js_gives_no_promise(&self, path: &str) -> bool {
+        let root = path.split('.').next().unwrap_or(path);
+        !self.it.js_libs.iter().any(|(name, lib)| name == root || lib.global == root) && crate::check::js_gives_no_promise(path)
     }
 
     /// `http.get(...)` and the rest, which the browser makes once the page

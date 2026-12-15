@@ -1264,6 +1264,19 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   A state started from a module's function is set at once, in a component made later
   too. A component's own function named like a method of the page's objects is not
   waited for outside waiting code, so a Promise's executor that throws rejects it.
+- A call of the browser's own that gives no Promise is not waited for either *(since
+  0.9.4)*: `localStorage.getItem(k)`, `performance.now()`, `document.querySelector("#x")`.
+  Quillo's table of the browser's interfaces says what each member gives, and where
+  that is text, a number, a boolean, nothing, a list or one of the browser's objects
+  the call is made and its value used at once, with no test for a Promise. A handler
+  or a loop of such calls does not pause, and a call costs about half of what it did
+  (FEEDBACK124.md, Q-2017; branch feedback123-130). A call the table says gives a
+  Promise (`window.fetch`, `navigator.clipboard.writeText`), one it does not say of
+  (anything, one of several, a member it has not), a `client` library's and a method of
+  a value the page gave are tested and waited for as before. Should a page's own
+  script put a function that gives a Promise in the place of a standard one that gives
+  none, the Promise is handed over as it is (`type_of` says `promise`); wrap the call
+  to wait for it: `js("Promise.resolve", performance.now())`.
 - A `let` set from the page (`let w = js("window.innerWidth")`, `js_new(...)`) is null
   while the server renders, so a component that shows it in its markup is made again in
   the browser; `quillo check` warns of it: write `state w = js(...)`, which runs again

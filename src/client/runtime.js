@@ -417,8 +417,11 @@ function flArith(a, b, op, verb) {
 const FOREIGN_DENY = ["eval", "Function", "setTimeout", "setInterval", "execScript", "execCommand", "insertAdjacentHTML",
   "setHTMLUnsafe", "parseHTMLUnsafe", "createContextualFragment", "write", "writeln", "constructor", "__proto__", "prototype",
   "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"];
+// (As a set: the list was read name by name at every call of the page's; FEEDBACK124.md, Q-2017;
+// branch feedback123-130.)
+const FOREIGN_DENIED = new Set(FOREIGN_DENY);
 function foreignName(name) {
-  if (FOREIGN_DENY.includes(name)) fail(`\`${name}\` is not used from Quillo code: it runs text as code or HTML`);
+  if (FOREIGN_DENIED.has(name)) fail(`\`${name}\` is not used from Quillo code: it runs text as code or HTML`);
 }
 // Calls a method of the page's object `o`, unless it would run text as code.
 function foreignCall(o, name, args) {
@@ -3239,18 +3242,31 @@ const MODS = new Map();
 // A name the page does not have is an error value, which code can check and
 // say on the page (a library's <script> left out), not an error that stops it
 // (FEEDBACK5.md, Q-054; branch feedback6-fixes).
+// A name's parts are kept once they are read and none of them is refused, so a call in a loop
+// does not split its name and ask of each part again: 88 of a call's 300 ns went there. What
+// the page has by each part is still read at every call, as a page's script may change it
+// (FEEDBACK124.md, Q-2017; branch feedback123-130). The names are the program's own, each
+// written out in its source (the compiler takes no other), so there are no more of them than that.
+const JS_PATHS = new Map();
 function jsPath(path, f) {
-  S(path, f);
-  let owner = globalThis, v = globalThis;
-  const parts = path.split(".");
+  let parts = JS_PATHS.get(path);
+  const known = parts !== undefined;
+  if (!known) {
+    S(path, f);
+    parts = path.split(".");
+    if (!parts.some((p) => FOREIGN_DENIED.has(p))) JS_PATHS.set(path, parts);
+  }
+  let owner = globalThis, v = globalThis, i = 0;
   // A name a module gave the program is that, whatever the page has by the name.
   if (MODS.has(parts[0])) {
-    v = MODS.get(parts.shift());
+    v = MODS.get(parts[0]);
+    i = 1;
     if (v instanceof Err) return [null, null, v];
     owner = undefined;
   }
-  for (const p of parts) {
-    foreignName(p);
+  for (; i < parts.length; i++) {
+    const p = parts[i];
+    if (!known) foreignName(p);
     if (v === null || v === undefined || !(p in Object(v))) return [null, null, new Err(`${f}: ${path} is not defined on this page${jsNear(v, p)}`, true)];
     owner = v;
     v = v[p];
@@ -3268,7 +3284,17 @@ function jsNear(v, p) {
   return "";
 }
 // A class, which only `new` makes one of: `Chart.new(...)`, `js_new(...)`.
-const isClass = (v) => { try { return /^class[\s{]/.test(Function.prototype.toString.call(v)); } catch (_) { return false; } };
+// Asked once of a function: its text does not change, and reading it at every call was 50 of a
+// call's 300 ns (FEEDBACK124.md, Q-2017; branch feedback123-130).
+const CLASSES = new WeakMap();
+const isClass = (v) => {
+  let is = CLASSES.get(v);
+  if (is === undefined) {
+    try { is = /^class[\s{]/.test(Function.prototype.toString.call(v)); } catch (_) { is = false; }
+    CLASSES.set(v, is);
+  }
+  return is;
+};
 B.js = meta((path, ...args) => {
   // Not by a probe, which only reads: it ends there (see `foreignCall`).
   if (Probe !== null) probeStop();
@@ -9356,7 +9382,14 @@ function unsafeRefresh(el, k, s) {
 // Which of the two it is, for a refusal to name the one given, as on the server (FEEDBACK55.md;
 // branch feedback55).
 function scriptScheme(u) {
-  const s = String(u).replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, "").slice(0, 11).toLowerCase();
+  const t = String(u);
+  // Text that begins with a letter other than j or v is neither, whatever follows: what is
+  // dropped below is a start of spaces and control characters, and tabs and line ends anywhere,
+  // none of which is that first letter. Nearly every text handed to the page ends here
+  // (FEEDBACK124.md, Q-2017; branch feedback123-130).
+  const c = t.charCodeAt(0);
+  if (c > 32 && c !== 106 && c !== 74 && c !== 118 && c !== 86) return "";
+  const s = t.replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, "").slice(0, 11).toLowerCase();
   return s.startsWith("javascript:") ? "javascript:" : s.startsWith("vbscript:") ? "vbscript:" : "";
 }
 

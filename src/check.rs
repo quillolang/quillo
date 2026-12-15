@@ -3179,6 +3179,41 @@ fn page_step(now: Page, name: &str, called: bool) -> Option<PageAt> {
     Some((Page::Is(first.gives()?), null, found.len() == 1 && first.lacks_any()))
 }
 
+/// Whether a member surely gives no Promise where it is read or called: the table says what it
+/// gives, and that is text, a number, a boolean, nothing, a list or one of the interfaces (none
+/// of which has a `then`, which a unit test of the table holds). A union, a callback, `any` and
+/// a Promise itself are not sure.
+fn page_gives_no_promise(m: &crate::web_map::Member) -> bool {
+    use crate::web_map::Plain as P;
+    !m.promise() && (m.gives().is_some() || matches!(m.plain(), P::Text | P::Number | P::Bool | P::Nothing | P::List))
+}
+
+/// Whether what `js("a.b.c", ...)` gives is surely no Promise, by the table: each part but the
+/// last is read from the window on, and the last is a member that `page_gives_no_promise`. The
+/// compiler then leaves out the test for a Promise and the wait that goes with it, which made
+/// every such call in a loop a function of its own that was waited for (FEEDBACK124.md, Q-2017;
+/// branch feedback123-130). False for all the table does not know: a page script's global, a
+/// member of an interface it has not, a chain past `PAGE_CHAIN`.
+pub(crate) fn js_gives_no_promise(path: &str) -> bool {
+    let mut parts = path.split('.');
+    let Some(last) = parts.next_back() else { return false };
+    let mut now = Page::Is(crate::web_map::window());
+    for (n, part) in parts.enumerate() {
+        if n >= PAGE_CHAIN {
+            return false;
+        }
+        now = match page_step(now, part, false) {
+            Some((next, ..)) => next,
+            None => return false,
+        };
+    }
+    let found = match now {
+        Page::Is(i) => i.may_have(last),
+        Page::Named(i) => i.member(last).filter(|m| m.is_static()).into_iter().collect(),
+    };
+    !found.is_empty() && found.iter().all(page_gives_no_promise)
+}
+
 /// Whether a file's statements name one of the browser's roots where nothing of the file's has
 /// the name: no declaration at its top level, no import by name, and no parameter, `let`,
 /// `state`, `for` or `match` name in reach of where it is written (`Resolve`, the scopes as the

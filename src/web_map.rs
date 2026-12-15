@@ -270,6 +270,17 @@ mod tests {
         iface(of).unwrap_or_else(|| panic!("no {}", of)).member(name).unwrap_or_else(|| panic!("{} has no {}", of, name))
     }
 
+    /// No interface or namespace has a member `then`: what one of them gives is no Promise and
+    /// nothing a wait would take for one, which is what lets a call that gives one go unwaited
+    /// (`check::js_gives_no_promise`; FEEDBACK124.md, Q-2017; branch feedback123-130).
+    #[test]
+    fn nothing_in_the_table_has_a_then() {
+        assert!(named("then").is_empty());
+        assert!((0..IFACES.len()).all(|i| Iface(i as u16).member("then").is_none() && Iface(i as u16).may_have("then").is_empty()));
+        // (The look-up finds what is there: a name beside it in the letters' order.)
+        assert!(!named("text").is_empty() && !named("timeout").is_empty());
+    }
+
     /// What the look-ups rest on: names in order, and every row naming rows that are there.
     #[test]
     fn the_table_is_in_order_and_whole() {

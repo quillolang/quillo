@@ -5656,3 +5656,95 @@ route GET /lacks = <html><head><title>start</title></head><body><Lacks/></body><
     assert_eq!(v["start"], "none at start", "{}", v);
     assert_eq!(v["out"], "true true true true true true has none", "{}", v);
 }
+
+/// FEEDBACK124, Q-2017: a call of the page's that the table says gives no Promise is not waited
+/// for, and its name's parts are kept from the first call on. On a real page each such call
+/// still gives what the page has at that moment, a call that gives a Promise is waited for as
+/// before, and a function a page's script put in a standard one's place is the one called
+/// (FEEDBACK124.md, Q-2017; branch feedback123-130).
+#[test]
+fn q2017_calls_of_the_pages_that_are_not_waited_for_give_what_the_page_has() {
+    const SRC: &str = r##"
+component Calls() {
+    state out = ""
+    state first = localStorage.getItem("q2017-none") == null ? "none" : "?"
+    <div>
+        <button id="a" onclick={() => {
+            let n = 0
+            for i in 0..50 {
+                localStorage.setItem(`q2017-${i}`, `v${i}`)
+                if localStorage.getItem(`q2017-${i}`) == `v${i}` {
+                    n = n + 1
+                }
+            }
+            document.title = "one"
+            let t1 = js("document.title")
+            document.title = "two"
+            let t2 = js("document.title")
+            let el = document.querySelector("#o")
+            let r = window.fetch("/q2017-data")
+            out = `${n} ${t1} ${t2} ${el.id} ${performance.now() > 0} ${r.ok} ${URL.canParse("https://example.org/")} ${localStorage.getItem("q2017-49")}`
+        }}>a</button>
+        <button id="b" onclick={() => {
+            let v = performance.now()
+            let w = js("performance.now")
+            out = `${type_of(v)} ${type_of(w)} ${document.querySelector("#o").id}`
+        }}>b</button>
+        <button id="c" onclick={() => {
+            let v = performance.now()
+            let waited = js("Promise.resolve", performance.now())
+            out = `${type_of(v)} ${waited}`
+        }}>c</button>
+        <p id="o">{out}</p>
+        <p id="s">{first}</p>
+    </div>
+}
+
+route GET /q2017-data = "data"
+route GET /calls = <html><head><title>start</title></head><body><Calls/></body></html>
+"##;
+    let Some((v, _)) = in_chrome(
+        "q2017",
+        SRC,
+        r##"
+  const [w, d] = await open("/calls");
+  const r = {};
+  await wait(() => d.getElementById("s").textContent !== "");
+  r.first = d.getElementById("s").textContent;
+  d.getElementById("a").click();
+  await wait(() => d.getElementById("o").textContent !== "");
+  r.a = d.getElementById("o").textContent;
+  r.title = d.title;
+  r.b = [];
+  // The same handler again: the names kept by the first run read the page as it is now.
+  d.getElementById("b").click();
+  await wait(() => d.getElementById("o").textContent !== r.a);
+  r.b.push(d.getElementById("o").textContent);
+  // A page's script puts its own function in a standard one's place, and takes one away.
+  w.performance.now = () => "mine";
+  const was = w.document.querySelector;
+  w.document.querySelector = () => ({ id: "theirs" });
+  d.getElementById("b").click();
+  await wait(() => d.getElementById("o").textContent !== r.b[0]);
+  r.b.push(d.getElementById("o").textContent);
+  w.document.querySelector = was;
+  // And one that gives a Promise where the standard one gives a number.
+  w.performance.now = () => w.Promise.resolve(5);
+  d.getElementById("c").click();
+  await wait(() => d.getElementById("o").textContent !== r.b[1]);
+  r.c = d.getElementById("o").textContent;
+  return r;
+"##,
+    ) else {
+        return;
+    };
+    assert_eq!(v["first"], "none", "{}", v);
+    assert_eq!(v["a"], "50 one two o true true true v49", "{}", v);
+    assert_eq!(v["title"], "two", "{}", v);
+    assert_eq!(v["b"][0], "float float o", "{}", v);
+    assert_eq!(v["b"][1], "str str theirs", "{}", v);
+    // The Promise is handed over as it is, not waited for (the table says a number), and the
+    // call wrapped as the guide says is waited for.
+    assert_eq!(v["c"], "promise 5", "{}", v);
+    assert!(v["errors"].as_array().is_none_or(|e| e.is_empty()), "{}", v);
+}
