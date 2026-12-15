@@ -654,7 +654,11 @@ fn reloaded(d: &Path, log: &Path, src: &str, n: usize) -> String {
     let end = Instant::now() + Duration::from_secs(20);
     loop {
         let text = std::fs::read_to_string(log).unwrap_or_default();
-        if let Some(l) = text.lines().filter(|l| l.starts_with("quillo: reloaded ")).nth(n - 1) {
+        // Whole lines only: the server writes a line in pieces (stderr is not buffered), and a read
+        // between two of them took `quillo: reloaded ` with nothing after it for the line (CI run
+        // 49608085685 of 619671a, a_save_keeps_the_servers_data_and_says_so).
+        let whole = text.rsplit_once('\n').map_or("", |(whole, _)| whole);
+        if let Some(l) = whole.lines().filter(|l| l.starts_with("quillo: reloaded ")).nth(n - 1) {
             return l.to_string();
         }
         assert!(Instant::now() < end, "no reload {}: {}", n, text);
@@ -960,7 +964,9 @@ fn r_and_enter_starts_the_servers_data_again() {
     let end = Instant::now() + Duration::from_secs(20);
     let line = loop {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
-        if let Some(l) = text.lines().find(|l| l.starts_with("quillo: reloaded ")) {
+        // Whole lines only, as in `reloaded`.
+        let whole = text.rsplit_once('\n').map_or("", |(whole, _)| whole);
+        if let Some(l) = whole.lines().find(|l| l.starts_with("quillo: reloaded ")) {
             break l.to_string();
         }
         assert!(Instant::now() < end, "no reload: {}", text);
