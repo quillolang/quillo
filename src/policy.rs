@@ -692,11 +692,24 @@ fn value(v: &str) -> Option<V> {
         return (!s.contains('"')).then(|| V::Str(s.to_string()));
     }
     if let Some(items) = v.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        // Read text by text, as `table` reads its own: a `,` inside the quotes is the text's.
+        // The list was split at every comma, so `["/srv/reports, 2026"]` was "no list of
+        // text" and a folder with a comma in its name could not be named (FEEDBACK125.md,
+        // Q-2040; branch feedback123-130). A comma with nothing before it is passed over, as
+        // it was (`["a",]`).
         let mut out = Vec::new();
-        for item in items.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            match value(item)? {
-                V::Str(s) => out.push(s),
-                _ => return None,
+        let mut rest = items.trim_start();
+        while !rest.is_empty() {
+            if let Some(more) = rest.strip_prefix(',') {
+                rest = more.trim_start();
+                continue;
+            }
+            let after = rest.strip_prefix('"')?;
+            let end = after.find('"')?;
+            out.push(after[..end].to_string());
+            rest = after[end + 1..].trim_start();
+            if !(rest.is_empty() || rest.starts_with(',')) {
+                return None;
             }
         }
         return Some(V::List(out));

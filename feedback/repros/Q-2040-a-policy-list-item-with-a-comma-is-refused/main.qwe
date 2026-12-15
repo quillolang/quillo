@@ -1,0 +1,8 @@
+// Q-2040 A text with a comma in it cannot be an item of a list in a policy: `[fs] paths = ["/srv/a,b"]` is refused as "not ... a list of text", so a folder with a comma in its name cannot be named. Expected: the comma inside the quotes is part of the text
+// mode: script
+// script: steps.sh
+// open-when: is not true, false, a number
+// fixed-when: [/srv/reports, 2026, /srv/other]
+// From FEEDBACK125.md §Q-2040 (found on 0.9.3 while testing Q-2037's `tls_groups`).
+
+route GET / = "served"

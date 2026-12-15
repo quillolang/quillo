@@ -2504,12 +2504,12 @@ mod q2037_the_groups_a_door_takes {
                 assert_eq!(out.trim_end(), format!("quillo: {why}"), "{}", value);
             }
         }
-        // Two names in one text: the policy's reader takes no comma inside an item of a list,
-        // so it is refused before the key is looked at, in the reader's own words.
+        // Two names in one text are one name, which is none Quillo has (the reader refused a
+        // comma inside an item before Q-2040, in words of its own).
         let d = folder("two-in-one", Some("[run]\ntls_groups = [\"X25519,MLKEM768\"]\n"));
         let (code, out) = said(&d, &["run", "--port", "0", "main.qwe"]);
         assert_eq!(code, Some(2), "{}", out);
-        assert!(out.starts_with("quillo: quillo.policy: line 2: ") && !out.contains("listening"), "{}", out);
+        assert_eq!(out.trim_end(), format!("quillo: quillo.policy:2: `X25519,MLKEM768` is no key-exchange group Quillo has: `tls_groups` takes {known}"));
         // The key under another table is no key the policy has.
         let d = folder("elsewhere", Some("[limits]\ntls_groups = [\"X25519\"]\n"));
         let (code, out) = said(&d, &["check", "main.qwe"]);
@@ -2580,5 +2580,109 @@ mod q2037_the_groups_a_door_takes {
         for (name, post_quantum) in [("X25519MLKEM768", true), ("secp256r1MLKEM768", true), ("MLKEM1024", true), ("MLKEM768", true), ("X25519", false), ("secp256r1", false), ("secp384r1", false), ("x25519mlkem768", false), ("", false)] {
             assert_eq!(quillo::tls::is_post_quantum_name(name), post_quantum, "{}", name);
         }
+    }
+}
+
+/// FEEDBACK125.md, Q-2040: a list in a policy was split at every comma, inside quotes too, so
+/// a text with a comma in it could not be an item: `[fs] paths = ["/srv/reports, 2026"]` was
+/// refused as "not ... a list of text".
+mod q2040_a_comma_in_an_item_of_a_policys_list {
+    use super::support;
+    use std::process::{Command, Stdio};
+
+    /// What `quillo policy` says of a program whose policy is `text`, and its code.
+    fn policy(text: &str) -> (Option<i32>, String) {
+        // A folder for each call: the tests run side by side.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let d = support::temp_dir(&format!("q2040-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        std::fs::write(d.join("main.qwe"), "route GET / = \"served\"\n").unwrap();
+        std::fs::write(d.join("quillo.policy"), text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["policy", "main.qwe"]).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(Stdio::null()).output().unwrap();
+        (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+
+    /// The paths a policy whose `[fs] paths` is `list` allows, as `quillo policy` shows them.
+    fn paths(list: &str) -> String {
+        let (code, out) = policy(&format!("[fs]\npaths = {list}\n"));
+        assert_eq!(code, Some(0), "{}: {}", list, out);
+        let line = out.lines().find(|l| l.contains("fs.paths")).unwrap_or_else(|| panic!("{}: {}", list, out));
+        line.trim().trim_start_matches("fs.paths: in every one of ").trim_end_matches(" (quillo.policy)").to_string()
+    }
+
+    #[test]
+    fn a_comma_inside_the_quotes_is_the_texts() {
+        for (list, shown) in [
+            ("[\"/srv/reports, 2026\", \"/srv/other\"]", "[/srv/reports, 2026, /srv/other]"),
+            ("[\"/srv/a,b\"]", "[/srv/a,b]"),
+            // At either end of the text, alone, and many.
+            ("[\"/,srv/a\", \"/srv/b,\"]", "[/,srv/a, /srv/b,]"),
+            ("[\"/,\"]", "[/,]"),
+            ("[\"/srv/a,,,b\",\"/srv/c\"]", "[/srv/a,,,b, /srv/c]"),
+            // With what else a text may hold: a bracket, a `#`, an `=`, letters of any script.
+            ("[\"/srv/[a],b\", \"/srv/c # d, e\"] # the folders", "[/srv/[a],b, /srv/c # d, e]"),
+            ("[\"/srv/a=b, c\"]", "[/srv/a=b, c]"),
+            ("[\"/srv/gr\u{f6}\u{df}e, \u{65e5}\u{672c}\"]", "[/srv/gr\u{f6}\u{df}e, \u{65e5}\u{672c}]"),
+            // A list over several lines.
+            ("[\n  \"/srv/a, b\",\n  \"/srv/c\",\n]", "[/srv/a, b, /srv/c]"),
+        ] {
+            assert_eq!(paths(list), shown, "{}", list);
+        }
+    }
+
+    #[test]
+    fn the_lists_that_were_read_are_read_the_same() {
+        for (list, shown) in [
+            ("[\"/srv/a\"]", "[/srv/a]"),
+            ("[\"/srv/a\",\"/srv/b\"]", "[/srv/a, /srv/b]"),
+            ("[  \"/srv/a\"  ,  \"/srv/b\"  ]", "[/srv/a, /srv/b]"),
+            // A comma after the last item, before the first, and two in a row, as before.
+            ("[\"/srv/a\", \"/srv/b\",]", "[/srv/a, /srv/b]"),
+            ("[,\"/srv/a\"]", "[/srv/a]"),
+            ("[\"/srv/a\",,\"/srv/b\"]", "[/srv/a, /srv/b]"),
+        ] {
+            assert_eq!(paths(list), shown, "{}", list);
+        }
+    }
+
+    #[test]
+    fn what_is_no_list_of_text_is_still_refused() {
+        for list in [
+            // Two texts with no comma between them, and what follows a text that is no comma.
+            "[\"/srv/a\" \"/srv/b\"]",
+            "[\"/srv/a\"x]",
+            "[\"/srv/a\"; \"/srv/b\"]",
+            // Quotes that do not pair: the comma is then no place to end the text.
+            "[\"/srv/a, /srv/b]",
+            "[\"/srv/a\", \"/srv/b]",
+            "[/srv/a\", \"/srv/b\"]",
+            // What is no text at all.
+            "[/srv/a]",
+            "[/srv/a, /srv/b]",
+            "[1, 2]",
+            "[true]",
+            "[\"/srv/a\", 2]",
+            "[[\"/srv/a\"]]",
+        ] {
+            let (code, out) = policy(&format!("[fs]\npaths = {list}\n"));
+            assert_eq!(code, Some(2), "{}: {}", list, out);
+            assert_eq!(out.trim_end(), format!("quillo: quillo.policy: line 2: `{list}` is not true, false, a number, \"text\" or a list of \"text\""), "{}", list);
+        }
+    }
+
+    #[test]
+    fn the_item_is_one_text_to_the_key_that_reads_it() {
+        // A folder is named by its whole path: the text that begins with the comma is one
+        // item, and is told so as one.
+        let (code, out) = policy("[fs]\npaths = [\",/srv/a\", \"/srv/b\"]\n");
+        assert_eq!(code, Some(2), "{}", out);
+        assert_eq!(out.trim_end(), "quillo: quillo.policy:2: `paths` names folders by their whole path, not \",/srv/a\"");
+    }
+
+    #[test]
+    fn every_list_of_the_policy_takes_such_an_item() {
+        // One reader for them all: a host pattern and a name each stay one item.
+        let (code, out) = policy("[http]\nhosts = [\"api.example.com\", \"a,b.example.com\"]\n[env]\nnames = [\"A,B\", \"C\"]\n");
+        assert_eq!(code, Some(0), "{}", out);
+        assert!(out.contains("a,b.example.com") && out.contains("A,B"), "{}", out);
     }
 }

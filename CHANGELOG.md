@@ -50,6 +50,8 @@
 
 ### Fixed
 
+- A text with a comma in it can be an item of a list in a policy (`FEEDBACK125`, `Q-2040`). `[fs] paths = ["/srv/reports, 2026"]` was refused as "not ... a list of text": the list was split at every comma, inside the quotes too, so a folder, a host pattern or a name with a comma could not be written. The comma inside the quotes is now the text's. Lists that were read are read the same, a comma after the last item included, and what is no list of text is refused in the same words.
+
 - `--instances N` starts in about the time of two instances, not N (`FEEDBACK130`, `Q-2131`; the user's decision of 2026-12-15). Each instance loaded the program in turn on one thread and compiled the whole of its browser code again, the same code from the same files. The browser code is now compiled once, by the first instance, and the others take it; and after the first has loaded, the others load side by side, a thread each. quillolang.org's program with four instances: ready in **3.6 s where it took 8.6 s** on the same Mac (two: 3.2 s from 4.8 s; one: 2.9 s, unchanged), peak memory 670 MB from 974 MB.
   - **The first instance still loads alone**: what a top level does once (a table made, rows written where there are none) is done before the others begin. What it does at every load now runs in the other instances at the same moment, as their handlers do afterwards, where it ran in turn.
   - The whole program's bundle (`/_quillo/quillo.js`) carries the first instance's values of the program's top-level variables, for every instance; before, each instance's own. A page's own bundle is made by the instance that rendered it, with its values, as before.
