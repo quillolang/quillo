@@ -398,7 +398,10 @@ through the bridge too, and in every app a redirect is followed as a browser fol
 `/there`'s answer, `redirected` true and `url` the address it ended at (at most 20 redirects;
 a 303, and a 301 or 302 after a POST, as a GET with no body; a 307 or 308 with the method and
 body kept; `redirect: "manual"` and `"error"` as in a browser). Before, a script was handed
-the 303 itself, or on Android a small page that goes on to the address. A form the scheme
+the 303 itself, or on Android a small page that goes on to the address. A page asked for
+(a link, an address gone to, a form) and answered by a redirect gets that small page in every
+app *(since 0.9.4)*: no web view follows a redirect its app's own address answers with, and
+on iOS a form answered by `redirect(...)` was saved while the old page stayed on screen. A form the scheme
 cannot carry (every post on Android, a form with a file on WebKit) is sent through the
 bridge, and the page goes to its answer, as after a post and a redirect; the app keeps the
 last 16 such answers for an hour each, so Back shows the page again *(since 0.9.4)*. What

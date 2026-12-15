@@ -85,8 +85,17 @@ after an ordinary post and redirect. The program keeps the last 16 such answers,
 hour, and shows one as it was whenever it is asked for (Back, a reload, a web view restoring
 its history), without running the route again; one it no longer keeps (the app was ended and
 started again) answers with a redirect to the form's page, the `from` of its address
-(FEEDBACK123, Q-1990). On Android an intercepted answer cannot be a redirect,
-so a redirect is a small page that goes on to its address.
+(FEEDBACK123, Q-1990). No web view follows a redirect that its app's own address answers
+with: on Android an intercepted answer cannot be a 3xx at all, and WebKit shows a scheme's
+3xx as the page it is (an empty one after `redirect(...)`, so a saved form left the old page
+on screen). A page asked for (the request's `Accept` starts with `text/html`: a link, an
+address gone to, a form, a frame) and answered by a 301, 302, 303, 307 or 308 is therefore
+answered by the program with a small page that goes on to the address, by
+`location.replace` and by a refresh where no script runs, under the redirect's own status
+and `Location`; Android's shell writes the same page from those two. The page goes on with
+a GET, also after a 307 or 308, and not at all to an address that would run as script
+(`javascript:`, `data:`). An image or a style sheet answered by a redirect is not followed
+(FEEDBACK126, Q-2052).
 
 What else differs from a server:
 

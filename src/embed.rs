@@ -209,7 +209,12 @@ impl Program {
             follows |= asks && v == "follow";
             !asks
         });
-        let reply: Box<dyn Reply> = Box::new(Carried { to: reply, replaced: false, follows, asked: format!("{} {}", req.method, req.url.split('?').next().unwrap_or("/")) });
+        // A page asked for, as a web view asks for one (a link, a form, an address gone to): its
+        // `Accept` starts with `text/html`, which a script's `fetch`, an image or a style sheet
+        // does not say (measured in WebKit on the iOS simulator, which sends no
+        // `Sec-Fetch-Dest` to an app's own scheme).
+        let page = req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && page_first(v));
+        let reply: Box<dyn Reply> = Box::new(Carried { to: reply, replaced: false, follows, page, asked: format!("{} {}", req.method, req.url.split('?').next().unwrap_or("/")) });
         // A form's answer, kept for the page to show (see `post`).
         if let Some(rest) = req.url.strip_prefix("/_quillo/posted/") {
             let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -645,12 +650,22 @@ fn relay(mut from: Pipe, reply: &mut dyn Reply, inner: &Inner, asked: &str) {
 /// or a page that is not the answer, where a browser gives the page the redirect led to. The
 /// shell's script reads the two headers and goes on, as `fetch` does
 /// (FEEDBACK123.md, Q-1992; the user's decision of 2026-12-15; branch feedback123-130).
+///
+/// For a page asked for (`page`), a redirect is answered with a small page that goes on to its
+/// address, under the redirect's own status and `Location`: WebKit does not follow a redirect
+/// that an app's scheme answers with, so on iOS a form answered by `redirect(...)` was saved
+/// and the old page stayed on screen, as if the tap had done nothing. Android's shell writes
+/// such a page itself (and still does, from the status and the `Location`); written here, every
+/// shell has it. It goes on with a GET, also after a 307 or a 308
+/// (FEEDBACK126.md, Q-2052; branch feedback123-130).
 struct Carried {
     to: Box<dyn Reply>,
     /// Something else went in the answer's place: nothing more of the answer is taken.
     replaced: bool,
     /// Asked by the shell's script for a page's `fetch`: a redirect is named, not sent.
     follows: bool,
+    /// A page was asked for: a redirect is a page that goes on.
+    page: bool,
     /// The request's method and path, for the log.
     asked: String,
 }
@@ -664,6 +679,20 @@ impl Reply for Carried {
             self.to.head(200, &named);
             self.to.end();
             return;
+        }
+        if let (true, Some(to), 301 | 302 | 303 | 307 | 308) = (self.page, to, status) {
+            // Not to an address that would run as script in the page that goes on.
+            if !crate::builtins::runs_or_carries(to) {
+                self.replaced = true;
+                let body = goes_on(to);
+                let mut shown: Vec<(String, String)> = headers.iter().filter(|(k, _)| !["content-type", "content-length", "transfer-encoding", "content-encoding"].iter().any(|n| k.eq_ignore_ascii_case(n))).cloned().collect();
+                shown.push(("content-type".to_string(), "text/html; charset=utf-8".to_string()));
+                shown.push(("content-length".to_string(), body.len().to_string()));
+                self.to.head(status, &shown);
+                self.to.body(body.as_bytes());
+                self.to.end();
+                return;
+            }
         }
         if !(300..400).contains(&status) || to.is_some() {
             self.to.head(status, headers);
@@ -689,6 +718,23 @@ impl Reply for Carried {
             self.to.end();
         }
     }
+}
+
+/// Whether an `Accept` header names a page first: `text/html`, then the end, a comma, a
+/// parameter or a space (`text/html5` is no page's type).
+fn page_first(accept: &str) -> bool {
+    let v = accept.trim_start();
+    v.get(..9).is_some_and(|t| t.eq_ignore_ascii_case("text/html")) && v[9..].chars().next().is_none_or(|c| matches!(c, ',' | ';' | ' ' | '\t'))
+}
+
+/// The page that goes on to `to`, a redirect's address, in a web view that follows none: by
+/// script, which leaves no entry for itself in the history (Back goes to the page before the
+/// form, as after a redirect), and by a refresh where no script runs. The address is written
+/// as text in both places, whatever it holds.
+fn goes_on(to: &str) -> String {
+    let attr = to.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+    let text = serde_json::Value::from(to).to_string().replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026");
+    format!("<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={}\"><script>location.replace({})</script>", attr, text)
 }
 
 /// A whole answer, for `request_whole` and jobs.

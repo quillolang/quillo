@@ -1,7 +1,9 @@
 //! FEEDBACK123 (the personal ledger as a phone app on 0.9.0), what the program's side and the
 //! shell's script decide with no page: a form's answer is kept for Back and for a web view that
 //! restores its history, and one no longer kept sends the page to the form (Q-1990); and a
-//! page's own `fetch` follows a redirect, as a browser's does (Q-1992).
+//! page's own `fetch` follows a redirect, as a browser's does (Q-1992). With them, FEEDBACK126's
+//! Q-2052: a page asked for and answered by a redirect is a page that goes on, since WebKit
+//! follows no redirect an app's scheme answers with.
 //! The forms a real page decides are in tests/feedback123_phone_page.rs. Branch feedback123-130.
 
 mod support;
@@ -659,4 +661,99 @@ return { sent, here };
         assert_eq!(v["sent"], serde_json::json!([["accept"], ["content-type", "x-mine"], ["Authorization"]]), "{}", bodies);
         assert_eq!(v["here"], serde_json::json!(["Bearer secret", "Bearer secret", "Bearer secret"]), "{}", bodies);
     }
+}
+
+// ---- FEEDBACK126, Q-2052: a page answered by a redirect goes on ---------------------------------
+
+/// What a web view sends when it asks for a page (measured in WebKit on the iOS 27 simulator,
+/// for a link, an address gone to and a form's post alike).
+const PAGE: (&str, &str) = ("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+
+fn goes_to(to: &str) -> String {
+    format!(r#"<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={to}"><script>location.replace("{to}")</script>"#)
+}
+
+/// The report's case: on iOS a form answered by `redirect(...)` was saved and the old page
+/// stayed, because WebKit follows no redirect that an app's scheme answers with. A page asked
+/// for is now answered with a page that goes on, under the redirect's status and `Location`
+/// (which Android's shell reads, to write its own).
+#[test]
+fn q2052_a_page_answered_by_a_redirect_is_a_page_that_goes_on() {
+    let p = open("goes-on", MOVES);
+    // A form's post, and a link or an address gone to.
+    for (method, path) in [("POST", "/go"), ("GET", "/hop")] {
+        let r = ask(&p, method, path, &[PAGE], b"");
+        assert!(matches!(r.status, 302 | 303), "{} {}: {}", method, path, r.status);
+        assert_eq!(sent(&r, "location"), Some("/there"), "{} {}", method, path);
+        assert_eq!(sent(&r, "content-type"), Some("text/html; charset=utf-8"), "{} {}", method, path);
+        assert_eq!(text(&r), goes_to("/there"), "{} {}", method, path);
+        assert_eq!(sent(&r, "content-length"), Some(goes_to("/there").len().to_string().as_str()));
+    }
+    // Each status that is a redirect; the program's own body of one gives way to the page.
+    for code in [301, 302, 303, 307, 308] {
+        for method in ["GET", "POST"] {
+            let r = ask(&p, method, &format!("/code/{}", code), &[PAGE], b"");
+            let to = format!("/there?from={}", code);
+            assert_eq!((r.status, sent(&r, "location"), text(&r)), (code, Some(to.as_str()), goes_to(&to)), "{} {}", method, code);
+            assert_eq!(r.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type")).count(), 1, "one type: {:?}", r.headers);
+            assert_eq!(r.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).count(), 1, "one length: {:?}", r.headers);
+        }
+    }
+    // The header's name and value in any case, with space before it.
+    for accept in [("Accept", "text/html"), ("ACCEPT", "  TEXT/HTML, */*"), ("accept", "text/html;q=0.9"), ("accept", "text/html , */*"), ("accept", "\ttext/html\t;q=1")] {
+        assert_eq!(text(&ask(&p, "GET", "/hop", &[accept], b"")), goes_to("/there"), "{:?}", accept);
+    }
+    // Not a page asked for (a script of an older app, an image, a style sheet): the redirect as it was.
+    for accept in ["*/*", "image/webp,image/avif,*/*;q=0.5", "application/json", "text/plain, text/html", "text/htm", "text/html5", "text/html+xml", "text/htmlé", "", "text/css,*/*;q=0.1"] {
+        let r = ask(&p, "GET", "/hop", &[("accept", accept)], b"");
+        assert_eq!((sent(&r, "location"), text(&r).as_str()), (Some("/there"), ""), "{:?}", accept);
+        assert_ne!(sent(&r, "content-type"), Some("text/html; charset=utf-8"), "{:?}", accept);
+    }
+    assert_eq!(text(&get(&p, "/hop")), "", "no Accept at all");
+    // The shell's script asks first: a `fetch` that names a page's type is still a `fetch`.
+    assert_eq!(named(&ask(&p, "POST", "/go", &[FOLLOW, PAGE], b"")), (200, Some("303"), Some("/there"), String::new()));
+    // A 3xx that is no redirect to follow, and what is no redirect, are as they were.
+    for code in [300, 305] {
+        let r = ask(&p, "GET", &format!("/code/{}", code), &[PAGE], b"");
+        assert_eq!((r.status, text(&r).as_str()), (code, "moved"), "{}", code);
+    }
+    assert_eq!(text(&ask(&p, "GET", "/there", &[PAGE], b"")), "there");
+    // A form's answer that is no longer kept sends the page on the same way.
+    let gone = ask(&p, "GET", "/_quillo/posted/0123456789abcdef?from=%2Fthere%3Fa%3D1", &[PAGE], b"");
+    assert_eq!((gone.status, sent(&gone, "location"), text(&gone)), (303, Some("/there?a=1"), goes_to("/there?a=1")));
+    // A cookie the redirect set is kept.
+    assert_eq!(text(&ask(&p, "GET", "/login", &[PAGE], b"")), goes_to("/me"));
+    assert_eq!(text(&get(&p, "/me")), "ada");
+    p.stop();
+}
+
+/// The address is written as text in the page, whatever it holds: nothing in it ends the
+/// attribute or the script, and one that would run as script is not gone to at all.
+#[test]
+fn q2052_the_address_is_written_as_text_whatever_it_holds() {
+    let p = open("goes-on-text", "route GET /to = respond(302, \"\", { location: request.query.u ?? \"/\" })\n");
+    for (u, attr, js) in [
+        ("/a%22%3E%3Cscript%3Ealert(1)%3C/script%3E", "/a&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;", r#""/a\"><script>alert(1)</script>""#),
+        ("/a%3C/script%3E%3Cscript%3Ealert(1)//", "/a&lt;/script&gt;&lt;script&gt;alert(1)//", r#""/a</script><script>alert(1)//""#),
+        ("/a?b=1%26c=%27d%27%5Ce", "/a?b=1&amp;c='d'\\e", r#""/a?b=1&c='d'\\e""#),
+        ("/caf%25C3%25A9?q=%25E5%25B1%25B1", "/caf%C3%A9?q=%E5%B1%B1", r#""/caf%C3%A9?q=%E5%B1%B1""#),
+        ("https://example.com/x?y=1", "https://example.com/x?y=1", r#""https://example.com/x?y=1""#),
+    ] {
+        let r = ask(&p, "GET", &format!("/to?u={}", u), &[PAGE], b"");
+        // In the script the three characters are written as JavaScript's escapes (a backslash,
+        // `u` and four digits), spelled out here so that this file holds no such escape itself.
+        let esc = |c: &str| format!("{}u00{}", '\\', c);
+        let js = js.replace('<', &esc("3c")).replace('>', &esc("3e")).replace('&', &esc("26"));
+        assert!(!js.contains('<') && !js.contains('>') && !js.contains('&'), "{}", js);
+        let want = format!(r#"<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={}"><script>location.replace({})</script>"#, attr, js);
+        assert_eq!((r.status, text(&r)), (302, want), "{}", u);
+        assert_eq!(text(&r).matches("<script>").count(), 1, "{}", u);
+        assert_eq!(text(&r).matches("</script>").count(), 1, "{}", u);
+    }
+    // An address that would run in the page that goes on is not written into one.
+    for u in ["javascript:alert(1)", "%20JaVaScRiPt:alert(1)", "data:text/html,%3Cscript%3Ealert(1)%3C/script%3E", "vbscript:x"] {
+        let r = ask(&p, "GET", &format!("/to?u={}", u), &[PAGE], b"");
+        assert!(!text(&r).contains("location.replace") && !text(&r).contains("http-equiv"), "{}: {}", u, text(&r));
+    }
+    p.stop();
 }
