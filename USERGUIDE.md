@@ -8175,7 +8175,12 @@ What is not in the standard library, and what to do instead:
   is not such a hash), `crypto.equal(a, b)` (in constant time, for comparing secrets).
   Password hashing takes tens of milliseconds and 19 MiB on purpose, runs off the event
   loop, and at most one per core at a time (others wait their turn), so a flood of
-  logins slows logins down rather than taking the server's memory.
+  logins slows logins down rather than taking the server's memory. The cost is fixed (19
+  MiB, 2 passes, OWASP's floor), and `crypto.verify_password` takes an Argon2 hash of any
+  cost without saying what it was. For a higher cost, and to learn at a sign-in that a
+  stored hash was made with less, use the catalog's Argon2 passwords plugin
+  (`argon2_hash(pw, memory_kib, passes, lanes)`, `argon2_needs_rehash`, `argon2_tune`):
+  its hashes and the builtin's verify with either (FEEDBACK125.md, Q-2039).
 - **Effects:** `sleep(ms)`, `random()`, `random_int(lo, hi)`, `uuid()`, `read_file(path)`,
   `write_file(path, text)` (paths stay inside the program's folder, links followed: see
   [Paths and links](#paths-and-links)). `uuid()` takes its
