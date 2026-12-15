@@ -211,8 +211,8 @@ impl Program {
         });
         // A page asked for, as a web view asks for one (a link, a form, an address gone to): its
         // `Accept` starts with `text/html`, which a script's `fetch`, an image or a style sheet
-        // does not say (measured in WebKit on the iOS simulator, which sends no
-        // `Sec-Fetch-Dest` to an app's own scheme).
+        // does not say (measured in WebKit on the iOS simulator and in Android's WebView on
+        // the emulator: neither sends `Sec-Fetch-Dest` to an app's own address).
         let page = req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && page_first(v));
         let reply: Box<dyn Reply> = Box::new(Carried { to: reply, replaced: false, follows, page, asked: format!("{} {}", req.method, req.url.split('?').next().unwrap_or("/")) });
         // A form's answer, kept for the page to show (see `post`).
@@ -1440,5 +1440,72 @@ mod tests {
         }
         assert!(own_page("/~a!$&'()*+,;=:@-._%7E"), "what a path may hold");
         assert!(!own_page(""));
+    }
+    /// What a redirect handed to `Carried` becomes, read whole.
+    fn carried(page: bool, follows: bool, status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let whole = Whole { status: 0, headers: Vec::new(), body: Vec::new(), done: Some(tx) };
+        let mut c = Carried { to: Box::new(whole), replaced: false, follows, page, asked: "GET /x".into() };
+        let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        c.head(status, &headers);
+        c.body(body.as_bytes());
+        c.end();
+        rx.recv().unwrap()
+    }
+
+    /// FEEDBACK126.md, Q-2052: the page that goes on is not written for an address that would
+    /// run as script in it. `redirect`, `respond` and `site_headers` refuse such a `location`
+    /// themselves (FEEDBACK55.md, Q-719), so no program's answer says one: this is the answer
+    /// of anything else that reaches here, held to the same rule.
+    #[test]
+    fn q2052_no_page_goes_on_to_an_address_that_runs_as_script() {
+        for to in ["javascript:alert(1)", " JaVaScRiPt:alert(1)", "java\tscript:alert(1)", "data:text/html,<script>alert(1)</script>", "vbscript:x"] {
+            let r = carried(true, false, 302, &[("location", to), ("content-type", "text/plain")], "moved");
+            assert_eq!((r.status, String::from_utf8(r.body).unwrap().as_str()), (302, "moved"), "{:?}", to);
+            assert_eq!(r.headers, vec![("location".to_string(), to.to_string()), ("content-type".to_string(), "text/plain".to_string())], "{:?}", to);
+        }
+        // One that does not is gone on to, in any case of the header's name.
+        let r = carried(true, false, 302, &[("Location", "/javascript:x"), ("Content-Type", "text/plain"), ("Content-Length", "5"), ("x-kept", "1")], "moved");
+        assert_eq!(String::from_utf8(r.body.clone()).unwrap(), goes_on("/javascript:x"));
+        assert_eq!(r.headers, vec![
+            ("Location".to_string(), "/javascript:x".to_string()),
+            ("x-kept".to_string(), "1".to_string()),
+            ("content-type".to_string(), "text/html; charset=utf-8".to_string()),
+            ("content-length".to_string(), r.body.len().to_string()),
+        ]);
+        // Not asked for as a page: as it was. Asked by the shell's script: named, not a page.
+        let r = carried(false, false, 302, &[("location", "/there")], "moved");
+        assert_eq!((r.status, String::from_utf8(r.body).unwrap().as_str()), (302, "moved"));
+        let r = carried(true, true, 302, &[("location", "/there")], "moved");
+        assert_eq!((r.status, r.body.len()), (200, 0));
+    }
+
+    /// The page itself: the address as an attribute's text and as a script's text.
+    #[test]
+    fn q2052_the_page_that_goes_on_holds_the_address_as_text() {
+        let esc = |c: &str| format!("{}u00{}", '\\', c);
+        assert_eq!(goes_on("/"), "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/\"><script>location.replace(\"/\")</script>");
+        let page = goes_on("/a?b=\"1\"&c=<d>&e='f'");
+        assert!(page.contains("content=\"0;url=/a?b=&quot;1&quot;&amp;c=&lt;d&gt;&amp;e='f'\">"), "{}", page);
+        assert!(page.contains(&format!("location.replace(\"/a?b={b}\"1{b}\"{amp}c={lt}d{gt}{amp}e='f'\")", b = '\\', amp = esc("26"), lt = esc("3c"), gt = esc("3e"))), "{}", page);
+        // What would end a line or a string in a script: JSON's escapes.
+        let page = goes_on("/a\nb\u{2028}c\\d");
+        let script = page.split("<script>").nth(1).unwrap();
+        assert!(!script.contains('\n') && script.contains("/a\\nb"), "{}", page);
+        assert!(page.contains("c\\\\d"), "{}", page);
+        assert_eq!(goes_on("").matches("location.replace(\"\")").count(), 1, "an empty address is an empty text");
+        // Unicode stays as it is.
+        assert!(goes_on("/caf\u{e9}/\u{5c71}").contains("location.replace(\"/caf\u{e9}/\u{5c71}\")"));
+    }
+
+    /// What says a page is asked for: `text/html` first in `Accept`.
+    #[test]
+    fn q2052_a_page_is_asked_for_when_accept_names_one_first() {
+        for yes in ["text/html", "TEXT/HTML", " text/html", "text/html,application/xhtml+xml,*/*;q=0.8", "text/html;q=0.9", "text/html ", "text/html\t, */*"] {
+            assert!(page_first(yes), "{:?}", yes);
+        }
+        for no in ["", " ", "text/htm", "text/html5", "text/html+xml", "text/html/", "text/html\u{e9}", "*/*", "*/*, text/html", "application/xhtml+xml", "image/png", "text", "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", "text/htm\u{e9}"] {
+            assert!(!page_first(no), "{:?}", no);
+        }
     }
 }

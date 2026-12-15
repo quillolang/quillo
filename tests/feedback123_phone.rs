@@ -750,10 +750,72 @@ fn q2052_the_address_is_written_as_text_whatever_it_holds() {
         assert_eq!(text(&r).matches("<script>").count(), 1, "{}", u);
         assert_eq!(text(&r).matches("</script>").count(), 1, "{}", u);
     }
-    // An address that would run in the page that goes on is not written into one.
+    // An address that would run in the page that goes on never gets there: `respond` and
+    // `redirect` refuse such a `location` (FEEDBACK55, Q-719), which is the route's failure,
+    // and no page is written for it. (`Carried`'s own refusal is tested in src/embed.rs.)
     for u in ["javascript:alert(1)", "%20JaVaScRiPt:alert(1)", "data:text/html,%3Cscript%3Ealert(1)%3C/script%3E", "vbscript:x"] {
         let r = ask(&p, "GET", &format!("/to?u={}", u), &[PAGE], b"");
-        assert!(!text(&r).contains("location.replace") && !text(&r).contains("http-equiv"), "{}: {}", u, text(&r));
+        assert_eq!(r.status, 500, "{}", u);
+        assert!(!text(&r).contains("location.replace") && !text(&r).contains("http-equiv") && sent(&r, "location").is_none(), "{}: {}", u, text(&r));
     }
     p.stop();
+}
+
+// ---- Q-1991: a download goes to the share sheet -------------------------------------------------
+
+fn mobile(file: &str) -> String {
+    std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("mobile").join(file)).unwrap()
+}
+
+/// The hand-over is each shell's own code, run on the iOS simulator and the Android emulator
+/// (FEEDBACK123.md has the runs); what can be held here is that each shell still has its
+/// parts, and that Android's reads a shared file through a provider that is not exported.
+#[test]
+fn q1991_both_shells_hand_a_download_to_the_share_sheet() {
+    let kt = mobile("android/app/src/main/java/org/quillolang/app/MainActivity.kt");
+    for part in [
+        // A page's address answered with an attachment: shared, and the page stays.
+        "if (page && a.attached) {",
+        "204, \"No Content\"",
+        // A link with `download`, a file the WebView cannot show: the listener, and the answer kept for it.
+        "web.setDownloadListener {",
+        "val kept = held?.takeIf { it.first == url }?.second",
+        // Only the program's own addresses.
+        "if (own(url)) {",
+        // The share sheet, with leave to read that one file.
+        "Intent(Intent.ACTION_SEND)",
+        "Intent.FLAG_GRANT_READ_URI_PERMISSION",
+        "FileProvider.getUriForFile(this, \"$packageName.files\", file)",
+        // No folder of the name's own.
+        ".replace('/', '_')",
+    ] {
+        assert!(kt.contains(part), "MainActivity.kt no longer has {:?}", part);
+    }
+    assert!(mobile("android/app/src/main/res/xml/files.xml").contains("<cache-path name=\"downloads\" path=\"downloads/\" />"));
+    let manifest = mobile("android/app/src/main/AndroidManifest.xml");
+    let provider = &manifest[manifest.find("<provider").expect("the manifest has the provider")..];
+    let provider = &provider[..provider.find("</provider>").unwrap()];
+    assert!(provider.contains("android:authorities=\"${applicationId}.files\"") && provider.contains("android:exported=\"false\"") && provider.contains("android:grantUriPermissions=\"true\""), "{}", provider);
+
+    let swift = mobile("ios/Quillo/App.swift");
+    for part in [
+        "task.request.mainDocumentURL == u, isAttachment(fields), let file = keptDownload(resp, data)",
+        "task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))",
+        "if action.shouldPerformDownload, !origin.isEmpty, url.absoluteString.hasPrefix(origin + \"/\") {",
+        "guard response.isForMainFrame, !response.canShowMIMEType, let url = response.response.url,",
+        "UIActivityViewController(activityItems: [file], applicationActivities: nil)",
+        ".replacingOccurrences(of: \"/\", with: \"_\")",
+    ] {
+        assert!(swift.contains(part), "App.swift no longer has {:?}", part);
+    }
+}
+
+/// FEEDBACK126, Q-2052: the page that goes on is written in one place, the runtime. Android's
+/// shell sends it and writes none of its own.
+#[test]
+fn q2052_androids_shell_writes_no_page_of_its_own_for_a_redirect() {
+    let kt = mobile("android/app/src/main/java/org/quillolang/app/MainActivity.kt");
+    assert!(!kt.contains("location.replace(") && !kt.contains("http-equiv"), "MainActivity.kt writes a page that goes on");
+    assert!(kt.contains("if (status in 300..399 && location != null) {"));
+    assert!(kt.contains("return WebResourceResponse(shown, charset ?: \"utf-8\", 200, \"OK\", HashMap(), java.io.ByteArrayInputStream(body))"));
 }

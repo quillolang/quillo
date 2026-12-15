@@ -102,7 +102,9 @@ class MainActivity : Activity() {
             override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? {
                 val url = req.url.toString()
                 if (!own(url)) return null
-                return answer(req.method, url, JSONObject(req.requestHeaders as Map<*, *>).toString())
+                // A link with `download` is asked for with no `Accept` (measured in WebView 124).
+                val download = req.requestHeaders.keys.none { it.equals("accept", true) }
+                return answer(req.method, url, JSONObject(req.requestHeaders as Map<*, *>).toString(), req.isForMainFrame, download)
             }
 
             // The program's own pages stay here; a link to another site opens in the browser.
@@ -182,6 +184,22 @@ class MainActivity : Activity() {
                 return true
             }
         }
+        // A link with `download`, or a file the WebView cannot show: it reads the answer and
+        // then reports a download, and with nobody listening the tap did nothing. The file
+        // goes to the share sheet, from which the person saves or sends it: the answer the
+        // WebView was just given ([held]), so the program is not asked twice for one tap,
+        // or, when that is not it, the program's answer to the address
+        // (FEEDBACK123.md, Q-1991; branch feedback123-130).
+        web.setDownloadListener { url, _, _, _, _ ->
+            if (own(url)) {
+                val kept = held?.takeIf { it.first == url }?.second
+                held = null
+                Thread {
+                    val a = kept ?: asked("GET", url, "{}")
+                    if (a.status in 200..299) share(url, a) else Log.i("quillo", "download: $url answered ${a.status}")
+                }.start()
+            }
+        }
         // Back goes back in the program's pages first. From Android 13 the system asks
         // for a callback (predictive back, the only way from Android 16); before, the
         // key comes to onBackPressed.
@@ -206,25 +224,76 @@ class MainActivity : Activity() {
 
     private fun own(url: String) = origin.isNotEmpty() && (url == origin || url == "$origin/" || url.startsWith("$origin/"))
 
-    /** The program's answer to a request, as the WebView takes it. A redirect is a page that
-     *  goes on, since an intercepted answer cannot be one. */
-    private fun answer(method: String, url: String, headers: String): WebResourceResponse {
+    /** The last answer the WebView may report as a download and not show (see the download
+     *  listener): its address and the answer. */
+    @Volatile private var held: Pair<String, Answered>? = null
+
+    /** The program's whole answer to a request: its status, its headers and its body. */
+    private class Answered(val status: Int, val fields: HashMap<String, String>, val body: ByteArray) {
+        fun field(name: String) = fields.entries.firstOrNull { it.key.equals(name, true) }?.value
+        val type get() = field("content-type") ?: "application/octet-stream"
+        val mime get() = type.substringBefore(';').trim()
+        /** Whether the program sent it to be saved, not shown: `content-disposition: attachment`. */
+        val attached get() = status in 200..299 && (field("content-disposition") ?: "").trim().startsWith("attachment", true)
+    }
+
+    private fun asked(method: String, url: String, headers: String): Answered {
         val raw = Quillo.request(method, url, headers, null)
         val b = java.nio.ByteBuffer.wrap(raw)
         val status = b.int
         val hlen = b.int
         val hs = JSONObject(String(raw, 8, hlen, Charsets.UTF_8))
-        val body = raw.copyOfRange(8 + hlen, raw.size)
         val fields = HashMap<String, String>()
         for (k in hs.keys()) fields[k] = hs.optString(k)
-        val type = fields.entries.firstOrNull { it.key.equals("content-type", true) }?.value ?: "application/octet-stream"
-        val mime = type.substringBefore(';').trim()
+        return Answered(status, fields, raw.copyOfRange(8 + hlen, raw.size))
+    }
+
+    /** A file of the program's, handed to the system's share sheet: written in the app's cache
+     *  (the one before it removed), under the name the answer gives it or its address does,
+     *  and read by the app the person picks through the app's FileProvider, for that one file
+     *  (FEEDBACK123.md, Q-1991; branch feedback123-130). */
+    private fun share(url: String, a: Answered) {
+        val dir = File(cacheDir, "downloads").apply { deleteRecursively(); mkdirs() }
+        val name = android.webkit.URLUtil.guessFileName(url, a.field("content-disposition"), a.mime).replace('/', '_')
+        val file = File(dir, name)
+        file.writeBytes(a.body)
+        val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
+        val send = Intent(Intent.ACTION_SEND).setType(a.mime).putExtra(Intent.EXTRA_STREAM, uri)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        send.clipData = android.content.ClipData.newRawUri(name, uri)
+        runOnUiThread { runCatching { startActivity(Intent.createChooser(send, null)) }.onFailure { Log.i("quillo", "download: no share sheet: $it") } }
+    }
+
+    /** The program's answer to a request, as the WebView takes it. An intercepted answer
+     *  cannot be a 3xx: a redirect is sent as a 200 with the answer's own body, which for a
+     *  page asked for is the page that goes on to the address, written by the runtime
+     *  (`goes_on` in src/embed.rs), the one place that writes an address into a page. The
+     *  shell wrote such a page itself before, for every request and every address, also one
+     *  that runs as script (`javascript:`), which the runtime does not write
+     *  (FEEDBACK126.md, Q-2052; branch feedback123-130). A page's address ([page]) that the
+     *  program answers with a file to save goes to the share sheet, and the page stays: the
+     *  WebView is told there is nothing to show (FEEDBACK123.md, Q-1991; branch
+     *  feedback123-130). */
+    private fun answer(method: String, url: String, headers: String, page: Boolean, download: Boolean): WebResourceResponse {
+        val a = asked(method, url, headers)
+        val (status, fields, body) = Triple(a.status, a.fields, a.body)
+        if (page && a.attached) {
+            share(url, a)
+            return WebResourceResponse("text/plain", "utf-8", 204, "No Content", HashMap(), java.io.ByteArrayInputStream(ByteArray(0)))
+        }
+        // What the WebView may report as a download, kept for the listener: one answer, the
+        // last such. Every report follows the WebView's own request for that address, so an
+        // older one is never taken for it.
+        if (method == "GET" && status in 200..299 && (download || (page && a.mime != "text/html"))) held = url to a
+        val type = a.type
+        val mime = a.mime
         val charset = Regex("charset=([^;]+)", RegexOption.IGNORE_CASE).find(type)?.groupValues?.get(1)?.trim()
         val location = fields.entries.firstOrNull { it.key.equals("location", true) }?.value
         if (status in 300..399 && location != null) {
-            val to = JSONObject.quote(location)
-            val page = "<!doctype html><meta http-equiv=refresh content=\"0;url=${location.replace("\"", "&quot;")}\"><script>location.replace($to)</script>"
-            return WebResourceResponse("text/html", "utf-8", 200, "OK", HashMap(), java.io.ByteArrayInputStream(page.toByteArray()))
+            // One with no type of its own is text: a type the WebView cannot show would be
+            // reported to it as a download.
+            val shown = if (a.field("content-type") == null) "text/plain" else mime
+            return WebResourceResponse(shown, charset ?: "utf-8", 200, "OK", HashMap(), java.io.ByteArrayInputStream(body))
         }
         val reason = if (status in 200..299) "OK" else "Answer"
         return WebResourceResponse(mime, charset, status, reason, fields, java.io.ByteArrayInputStream(body))

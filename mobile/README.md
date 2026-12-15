@@ -92,10 +92,12 @@ on screen). A page asked for (the request's `Accept` starts with `text/html`: a 
 address gone to, a form, a frame) and answered by a 301, 302, 303, 307 or 308 is therefore
 answered by the program with a small page that goes on to the address, by
 `location.replace` and by a refresh where no script runs, under the redirect's own status
-and `Location`; Android's shell writes the same page from those two. The page goes on with
-a GET, also after a 307 or 308, and not at all to an address that would run as script
-(`javascript:`, `data:`). An image or a style sheet answered by a redirect is not followed
-(FEEDBACK126, Q-2052).
+and `Location`; Android's shell sends it as a 200 (it wrote a page of its own before).
+The page goes on with a GET, also after a 307 or 308. It is the one place that writes an
+address into a page, and writes none that would run as script (`javascript:`, `data:`),
+which `redirect` and `respond` refuse already. An image or a style sheet answered by a
+redirect is not followed (FEEDBACK126, Q-2052; a navigation's `Accept` measured in WebKit
+on the iOS 27 simulator and in WebView 124 on the Android 15 emulator).
 
 What else differs from a server:
 
@@ -105,6 +107,21 @@ What else differs from a server:
   Answers reach the web view without `Set-Cookie`, and `document.cookie` is empty to the
   page's scripts.
 - **`request.ip` is `"app"`.** `platform().runtime` is still `"mobile"`.
+- **A download goes to the share sheet**, and the page stays (FEEDBACK123, Q-1991): the
+  person saves the file (Save to Files, Drive) or sends it. That is a page's address
+  answered with `content-disposition: attachment` (`file(..., { download: ... })`, a CSV
+  export), a link with `download`, and a file the web view cannot show (a zip, plain
+  bytes). The file is written under the name the answer gives it, or its address does, in
+  the app's own temporary files (iOS `tmp/downloads/`, Android `cache/downloads/`, read by
+  the receiving app through the app's FileProvider, for that one file), and the one before
+  it is removed. iOS: the scheme handler ends the page's request as cancelled and presents
+  a `UIActivityViewController`; a `download` link is caught in the navigation's policy
+  (`shouldPerformDownload`), an answer WebKit cannot show in the answer's
+  (`canShowMIMEType`). Android: the interceptor answers a page's attachment with a 204 and
+  starts an `ACTION_SEND` chooser; a `download` link and a file the WebView cannot show
+  reach its `DownloadListener`, which hands over the answer the WebView was just given, so
+  the route runs once. Not handed over: a `blob:` or `data:` link a page's script makes,
+  and a download link to another site, which opens in the browser as before.
 - **Jobs, ticks and calls made later** reach the program with no connection to itself
   (Q-468).
 - **A `stream` route's answer arrives whole**, when it ends: `quillo_request` answers whole.

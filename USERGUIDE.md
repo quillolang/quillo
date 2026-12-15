@@ -416,6 +416,12 @@ the program sees is what a server sees, but:
 - The app goes only to `http(s)` addresses and its own pages: a `location` of another
   scheme is not followed.
 - `request.ip` is `"app"`.
+- A download goes to the system's share sheet in a phone app, and the page stays
+  *(since 0.9.4)*: an answer with `content-disposition: attachment` (as
+  [`file`](#static-files) sends with `download`, or a CSV export does), a link with
+  `download`, and a file the web view cannot show (a zip). The person saves it (Save to
+  Files, Drive) or sends it from there. Before, such a link did nothing on Android and
+  replaced the app's page on iOS, with no way back.
 - Jobs, ticks (`every` on the server) and calls made `later` reach the program with no
   connection to itself.
 - A `stream` route's answer arrives whole, when it ends: the shells hand an answer over in

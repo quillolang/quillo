@@ -208,6 +208,18 @@ final class SchemeHandler: NSObject, WKURLSchemeHandler {
             DispatchQueue.main.async {
                 if self.stopped.remove(id) != nil { return }
                 guard let u = task.request.url, let resp = HTTPURLResponse(url: u, statusCode: status, httpVersion: "HTTP/1.1", headerFields: fields) else { return }
+                // A page's address that the program answers with a file to save
+                // (`content-disposition: attachment`) goes to the share sheet, and the page
+                // stays: WebKit showed the file in the page's place, with no way back
+                // (FEEDBACK123.md, Q-1991; branch feedback123-130).
+                if (200..<300).contains(status), task.request.mainDocumentURL == u, isAttachment(fields), let file = keptDownload(resp, data) {
+                    task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+                    shareDownload(file)
+                    return
+                }
+                // What WebKit may not be able to show, kept for the answer's policy
+                // (`decidePolicyFor response`), which hands it over: one answer, the last such.
+                if method == "GET", (200..<300).contains(status), task.request.mainDocumentURL == u, resp.mimeType != "text/html" { heldAnswer = (u, resp, data) }
                 task.didReceive(resp)
                 task.didReceive(data)
                 task.didFinish()
@@ -217,6 +229,56 @@ final class SchemeHandler: NSObject, WKURLSchemeHandler {
 
     // The web view gave the request up: its answer, when it comes, is dropped.
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { stopped.insert(ObjectIdentifier(task)) }
+}
+
+/// The last answer to a page's address that WebKit may not be able to show: read and written
+/// on the main thread only.
+var heldAnswer: (URL, HTTPURLResponse, Data)?
+
+/// Whether the program sent an answer to be saved, not shown.
+func isAttachment(_ fields: [String: String]) -> Bool {
+    let said = fields.first { $0.key.caseInsensitiveCompare("content-disposition") == .orderedSame }?.value ?? ""
+    return said.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("attachment")
+}
+
+/// A file of the program's, written where the share sheet can read it: in the app's temporary
+/// folder (the one before it removed), under the name the answer gives it or its address does.
+func keptDownload(_ resp: HTTPURLResponse, _ data: Data) -> URL? {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("downloads", isDirectory: true)
+    try? FileManager.default.removeItem(at: dir)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let name = (resp.suggestedFilename ?? "").replacingOccurrences(of: "/", with: "_")
+    let file = dir.appendingPathComponent(name.isEmpty ? "download" : name)
+    do { try data.write(to: file, options: .atomic) } catch { return nil }
+    return file
+}
+
+/// The share sheet for a file, over whatever the app shows: the person saves it to Files or
+/// sends it (FEEDBACK123.md, Q-1991; branch feedback123-130).
+func shareDownload(_ file: URL) {
+    let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap { $0.windows }
+    guard var top = (windows.first { $0.isKeyWindow } ?? windows.first)?.rootViewController else { return }
+    while let over = top.presentedViewController { top = over }
+    let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+    sheet.popoverPresentationController?.sourceView = top.view
+    sheet.popoverPresentationController?.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 0, height: 0)
+    top.present(sheet, animated: true)
+}
+
+/// A link with `download`: the program is asked for the file here, and it goes to the share
+/// sheet whatever the answer says of itself.
+func downloadFromProgram(_ url: URL) {
+    DispatchQueue.global(qos: .userInitiated).async {
+        guard let a = quillo_request("GET", url.absoluteString, "{}", nil, 0) else { return }
+        let status = Int(a.pointee.status)
+        let hs = a.pointee.headers.map { String(cString: $0) } ?? "{}"
+        let data = a.pointee.body.map { Data(bytes: $0, count: a.pointee.len) } ?? Data()
+        quillo_free_answer(a)
+        let fields = (try? JSONSerialization.jsonObject(with: Data(hs.utf8))) as? [String: String] ?? [:]
+        guard (200..<300).contains(status), let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: fields),
+              let file = keptDownload(resp, data) else { return print("quillo-ios: download: \(url) answered \(status)") }
+        DispatchQueue.main.async { shareDownload(file) }
+    }
 }
 
 /// The page's messages for the program (the shell's script posts them), and the program's for the page,
@@ -346,6 +408,12 @@ final class ProgramViewController: UIViewController, WKNavigationDelegate, WKUID
     // The program's own pages stay here; a link to another site opens in Safari.
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url, let scheme = url.scheme else { return decisionHandler(.allow) }
+        // A link with `download` to the program's own address is a file to hand over, not a
+        // page to go to (FEEDBACK123.md, Q-1991; branch feedback123-130).
+        if action.shouldPerformDownload, !origin.isEmpty, url.absoluteString.hasPrefix(origin + "/") {
+            downloadFromProgram(url)
+            return decisionHandler(.cancel)
+        }
         // A frame loads where it is, as in a browser: an embedded map or video is the page's,
         // not a link followed. A frame of another origin gets no bridge, which checks the
         // frame's origin (FEEDBACK33.md, Q-409; branch feedback27-35-fixes).
@@ -356,6 +424,20 @@ final class ProgramViewController: UIViewController, WKNavigationDelegate, WKUID
         // What the system handles: a link to dial or to mail does what it does in a browser
         // (FEEDBACK28.md, Q-346; branch feedback29-fixes).
         if ["http", "https", "tel", "sms", "mailto", "facetime", "maps", "itms-apps"].contains(scheme) { UIApplication.shared.open(url) }
+        decisionHandler(.cancel)
+    }
+
+    // A page's address answered by a file WebKit cannot show (a zip, plain bytes) that is not
+    // said to be an attachment: it goes to the share sheet too, and the page stays. It is
+    // the answer the scheme was just given, so the program is not asked twice, or, when
+    // that is not it, the program's answer to the address
+    // (FEEDBACK123.md, Q-1991; branch feedback123-130).
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
+        guard response.isForMainFrame, !response.canShowMIMEType, let url = response.response.url,
+              !origin.isEmpty, url.absoluteString.hasPrefix(origin + "/") else { return decisionHandler(.allow) }
+        let kept = heldAnswer.flatMap { $0.0 == url ? $0 : nil }
+        heldAnswer = nil
+        if let kept, let file = keptDownload(kept.1, kept.2) { shareDownload(file) } else { downloadFromProgram(url) }
         decisionHandler(.cancel)
     }
 

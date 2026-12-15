@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Where the camera writes a photo for <input type="file" capture>. -->
+<!-- Where the camera writes a photo for <input type="file" capture>, and where a file the
+     program sends as a download is kept for the share sheet (FEEDBACK123, Q-1991). -->
 <paths>
     <cache-path name="captures" path="captures/" />
+    <cache-path name="downloads" path="downloads/" />
 </paths>
