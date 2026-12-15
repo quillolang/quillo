@@ -787,6 +787,113 @@ fn public_env_now(names: impl Iterator<Item = String>) -> BTreeMap<String, Optio
 /// and enforces `--max-js` if specified.
 /// Written in a new folder beside it and put in place whole, signed with this user's key
 /// (FEEDBACK107.md, Q-1578, Q-1583; branch feedback107-109).
+/// What `quillo build` made of a GET route it asked for its page (`render_pages`).
+#[derive(Debug, PartialEq)]
+pub enum Rendered {
+    /// A page: the bundle of what it rendered is kept.
+    Page,
+    /// An answer that is no page (JSON, text, a file), or a page with no browser code.
+    NoPage,
+    /// Another status than 200: a redirect to a sign-in, a 404 the route made, an error.
+    Status(u16),
+}
+
+/// The path of a route `quillo build` asks for its page: a GET with no parameter in its path,
+/// not declared `writes`. None for every other route.
+fn page_path(r: &crate::ast::RouteDef) -> Option<String> {
+    if r.method != "GET" || r.writes {
+        return None;
+    }
+    let mut path = String::new();
+    for seg in &r.path {
+        match seg {
+            crate::ast::Seg::Lit(l) => {
+                path.push('/');
+                path.push_str(l);
+            }
+            _ => return None,
+        }
+    }
+    Some(if path.is_empty() { "/".to_string() } else { path })
+}
+
+/// Asks the program for each page `quillo build` can ask for with nothing known of a visitor,
+/// so that the bundles those pages need are made, and then kept by `build_and_write` under
+/// what each page rendered, which is what a running server looks a bundle up by. Before, the
+/// cache held a bundle for the components a route's body names, a page asks for the bundle of
+/// the components it rendered, and the two are the same key only for a page of one component
+/// with none inside it: every other page's bundle was compiled again on its first visit after
+/// each start, in each instance (FEEDBACK130.md, Q-2132; branch feedback123-130; the user's
+/// decision of 2026-12-15: `quillo build` keeps the bundle of each page it can render, the GET
+/// routes with no parameter).
+///
+/// A route is asked as a visitor with no cookie would ask, from this machine, once. Not
+/// asked: a route with a parameter (no value is known), a route of another method, a GET
+/// declared `writes`, a path a mounted program or another service answers, and anything when
+/// the program's pages share one bundle (`moves_in_place`). Each route asked, as written, and
+/// what came of it.
+pub fn render_pages(it: &mut Interp) -> Vec<(String, Rendered)> {
+    if it.site.in_place {
+        return Vec::new();
+    }
+    let under = |path: &str, prefix: &str| path == prefix || path.starts_with(&format!("{}/", prefix));
+    let asked: Vec<(String, String)> = it
+        .routes
+        .iter()
+        .filter_map(|r| page_path(r).map(|path| (format!("{} {}", r.method, format_route_path(&r.path)), path)))
+        .filter(|(_, path)| !it.mounts.iter().any(|(p, _)| under(path, p)) && !it.remote_mounts.iter().any(|(p, _)| under(path, p)))
+        .collect();
+    let mut made = Vec::with_capacity(asked.len());
+    let mut seen = std::collections::HashSet::new();
+    for (label, path) in asked {
+        // Two routes of one path (a guarded group's and an open one) are one request.
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let req = crate::server::HttpRequest {
+            method: "GET".into(),
+            url: path,
+            headers: vec![("host".into(), "localhost".into()), ("accept".into(), "text/html".into())],
+            body: Vec::new(),
+            remote: "127.0.0.1".into(),
+        };
+        let before = it.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).kept().0.len();
+        let resp = it.handle(&req);
+        let after = it.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).kept().0.len();
+        let page = resp.sent("content-type").is_some_and(|t| t.starts_with("text/html")) && (after > before || String::from_utf8_lossy(&resp.body).contains("/_quillo/b/"));
+        made.push((
+            label,
+            match resp.status {
+                200 if page => Rendered::Page,
+                200 => Rendered::NoPage,
+                status => Rendered::Status(status),
+            },
+        ));
+    }
+    made
+}
+
+/// What `quillo build` says of the pages it asked for: how many have their bundles kept, and
+/// each route that answered with an error of the server's, which a build with no database or
+/// no secret gives. A redirect, a refusal and what is no page are a route's ordinary answers
+/// to a visitor nothing is known of, and are not said.
+pub fn rendered_said(made: &[(String, Rendered)]) -> Vec<String> {
+    let pages = made.iter().filter(|(_, r)| *r == Rendered::Page).count();
+    let mut said = Vec::new();
+    if pages > 0 {
+        said.push(match pages {
+            1 => "  1 page rendered: its bundle is kept, so its first visit after a start compiles nothing".to_string(),
+            n => format!("  {} pages rendered: their bundles are kept, so their first visits after a start compile nothing", n),
+        });
+    }
+    for (label, r) in made {
+        if let Rendered::Status(status @ 500..=599) = r {
+            said.push(format!("  {} answered {} here, so its bundle is not kept: its first visit after each start compiles it", label, status));
+        }
+    }
+    said
+}
+
 pub fn build_and_write(it: &Interp, max_js: Option<usize>) -> Result<(), String> {
     build_and_write_as(it, max_js, is_root().then_some((Path::new(RECORDS_DIR), 0)))
 }
@@ -935,6 +1042,42 @@ fn build_and_write_as(it: &Interp, max_js: Option<usize>, root: Option<(&Path, u
             detail: if split { format!("b/{hash}.js (+runtime)") } else { format!("b/{hash}.js") },
             raw,
             gzip: gz,
+        });
+    }
+
+    // The bundles of the pages rendered before this (`render_pages`), each under the components
+    // its page rendered: the key a running server asks by (FEEDBACK130.md, Q-2132; branch
+    // feedback123-130). A bundle the routes' own roots gave above is the same file.
+    let (pages, lazy) = it.bundles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).kept();
+    for (ch_hash, ch_js) in lazy {
+        if !chunks_map.contains_key(&ch_hash) {
+            let ch_rel = format!("c/{}.js", ch_hash);
+            out.put(&ch_rel, ch_js.as_bytes())?;
+            chunks_map.insert(ch_hash, ch_rel);
+        }
+    }
+    for (roots_key, set_key, page, js) in pages {
+        if seen_roots.contains_key(&roots_key) {
+            continue;
+        }
+        let b_rel = format!("b/{}.js", page.hash);
+        if !out.files.contains_key(&b_rel) {
+            out.put(&b_rel, js.as_bytes())?;
+        }
+        let set = set_key.split(";lazy=").next().unwrap_or("").split(',').map(str::to_string).collect();
+        bundles_out.push(CachedBundle {
+            roots_key,
+            set_key,
+            set,
+            hash: page.hash,
+            file: b_rel,
+            split: page.split,
+            rt_parts: page.rt_parts,
+            styles: page.styles,
+            libs: page.libs,
+            hints: page.hints,
+            t_keys: page.t_keys.map(|v| (*v).clone()),
+            states: (*page.states).clone(),
         });
     }
 
@@ -1408,6 +1551,163 @@ mod tests {
     fn mode(p: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    // FEEDBACK130.md, Q-2132 (branch feedback123-130): the pages `quillo build` asks for, and
+    // the bundles kept for them.
+    const PAGES: &str = r#"component Inner() {
+    state n = 0
+    return <button onclick={() => { n += 1 }}>{str(n)}</button>
+}
+component Outer() {
+    return <section><Inner/></section>
+}
+component Left() {
+    state a = 0
+    return <b onclick={() => { a += 1 }}>{str(a)}</b>
+}
+component Right() {
+    state b = 0
+    return <i onclick={() => { b += 1 }}>{str(b)}</i>
+}
+let side = "left"
+route GET / = <html><body><Outer/></body></html>
+route GET /either = <html><body>{side == "left" ? <Left/> : <Right/>}</body></html>
+route GET /deep/in/the/site = <html><body><Right/></body></html>
+route GET /data = { ok: true }
+route GET /plain = <html><body><p>no code</p></body></html>
+route GET /away = redirect("/")
+route GET /boom = 1 / 0
+route GET /user/id:int = <html><body><Outer/></body></html>
+route GET /files/rest:path = <html><body><Right/></body></html>
+route writes GET /bump = write_file("bumped.txt", "x")
+route POST /post = write_file("posted.txt", "x")
+route GET /slow.csv = stream((send) => {
+    send("a,b\n")
+})
+"#;
+
+    #[test]
+    fn q2132_the_routes_asked_for_their_pages_are_gets_with_no_parameter() {
+        let d = std::env::temp_dir().join(format!("quillo-cc-q2132-asked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("app")).unwrap();
+        std::fs::write(d.join("app").join("app.qwe"), PAGES).unwrap();
+        let mut it = program(&d, "app");
+        let paths: Vec<Option<String>> = it.routes.iter().map(|r| page_path(r)).collect();
+        let some = |p: &str| Some(p.to_string());
+        assert_eq!(paths, [some("/"), some("/either"), some("/deep/in/the/site"), some("/data"), some("/plain"), some("/away"), some("/boom"), None, None, None, None, some("/slow.csv")]);
+        let made = render_pages(&mut it);
+        let want = [
+            ("GET /", Rendered::Page),
+            ("GET /either", Rendered::Page),
+            ("GET /deep/in/the/site", Rendered::Page),
+            ("GET /data", Rendered::NoPage),
+            ("GET /plain", Rendered::NoPage),
+            ("GET /away", Rendered::Status(303)),
+            ("GET /boom", Rendered::Status(500)),
+            ("GET /slow.csv", Rendered::NoPage),
+        ];
+        assert_eq!(made.iter().map(|(l, r)| (l.as_str(), r)).collect::<Vec<_>>(), want.iter().map(|(l, r)| (*l, r)).collect::<Vec<_>>());
+        // Neither the GET that says it writes nor the POST was run.
+        assert!(!d.join("app").join("bumped.txt").exists() && !d.join("app").join("posted.txt").exists());
+        // What is kept: one bundle for each set of components a page rendered, under those
+        // components; the branch not taken (`Right` beside `Left`) is in none of them.
+        let (pages, _) = it.bundles.lock().unwrap().kept();
+        assert_eq!(pages.iter().map(|(roots, set, _, _)| (roots.as_str(), set.as_str())).collect::<Vec<_>>(), [("Inner,Outer", "Inner,Outer"), ("Left", "Left"), ("Right", "Right")]);
+        // What the build says: the count, and the route the server failed on; nothing of a
+        // redirect or of what is no page.
+        assert_eq!(
+            rendered_said(&made),
+            ["  3 pages rendered: their bundles are kept, so their first visits after a start compile nothing", "  GET /boom answered 500 here, so its bundle is not kept: its first visit after each start compiles it"]
+        );
+        assert_eq!(rendered_said(&made[..1]), ["  1 page rendered: its bundle is kept, so its first visit after a start compiles nothing"]);
+        assert_eq!(rendered_said(&made[3..6]), Vec::<String>::new());
+        assert_eq!(rendered_said(&[]), Vec::<String>::new());
+        assert_eq!(rendered_said(&[("GET /x".to_string(), Rendered::Status(499)), ("GET /y".to_string(), Rendered::Status(599)), ("GET /z".to_string(), Rendered::Status(404))]).len(), 1);
+        // A program whose pages share one bundle: none is asked.
+        std::fs::create_dir_all(d.join("one")).unwrap();
+        std::fs::write(d.join("one").join("app.qwe"), format!("moves_in_place()\n{}", PAGES)).unwrap();
+        let mut one = program(&d, "one");
+        assert_eq!(render_pages(&mut one), Vec::new());
+        // No route at all, and a program with the root alone.
+        std::fs::create_dir_all(d.join("none")).unwrap();
+        std::fs::write(d.join("none").join("app.qwe"), "let x = 1\n").unwrap();
+        assert_eq!(render_pages(&mut program(&d, "none")), Vec::new());
+        assert_eq!(render_pages(&mut program(&d, "counter")), [("GET /".to_string(), Rendered::Page)]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // The cache a build wrote after asking for the pages answers a page's first request by
+    // what the page rendered, with nothing compiled; one written without asking does not.
+    #[cfg(unix)]
+    #[test]
+    fn q2132_a_rendered_pages_bundle_is_found_by_what_the_page_rendered() {
+        use std::os::unix::fs::MetadataExt;
+        let d = std::env::temp_dir().join(format!("quillo-cc-q2132-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("app")).unwrap();
+        std::fs::write(d.join("app").join("app.qwe"), PAGES).unwrap();
+        let records = d.join("lib/quillo/caches");
+        let me = std::fs::metadata(&d).unwrap().uid();
+        let keys = |it: &Interp| -> Vec<(String, String)> {
+            let dir = cache_dir(it);
+            let m: ClientManifest = serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+            // Each bundle named is a file of the cache, once.
+            for b in &m.bundles {
+                assert!(dir.join(&b.file).is_file() && m.files.contains_key(&b.file), "{}", b.file);
+            }
+            m.bundles.iter().map(|b| (b.roots_key.clone(), b.hash.clone())).collect()
+        };
+        let loaded = |d: &Path| -> Interp {
+            let mut it = program(d, "app");
+            let dir = cache_dir(&it);
+            let real = cache_place(&dir).unwrap();
+            assert!(try_load_as(&mut it, &dir, &real, Some(me), &records).unwrap());
+            it
+        };
+        let found = |it: &Interp, roots: &str| it.bundles.lock().unwrap().hash_for_roots(roots).map(|p| p.hash);
+
+        // Without the pages asked for: the routes' own roots alone, as before.
+        let it = program(&d, "app");
+        build_and_write_as(&it, None, Some((&records, me))).unwrap();
+        let before = keys(&it);
+        assert_eq!(before.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["Outer", "Left,Right", "Right"]);
+        let it = loaded(&d);
+        assert_eq!(found(&it, "Inner,Outer"), None, "what `/` renders is not a key of that cache");
+
+        // With them: the same, then each page's own key. `/`'s is the file its route's roots
+        // gave (one file, two keys); `/either`'s is a bundle of its own, without `Right`.
+        let mut it = program(&d, "app");
+        render_pages(&mut it);
+        build_and_write_as(&it, None, Some((&records, me))).unwrap();
+        let after = keys(&it);
+        assert_eq!(after[..3], before[..]);
+        assert_eq!(after[3..].iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["Inner,Outer", "Left"]);
+        let hash = |all: &[(String, String)], k: &str| all.iter().find(|(key, _)| key == k).unwrap().1.clone();
+        assert_eq!(hash(&after, "Inner,Outer"), hash(&after, "Outer"));
+        assert_ne!(hash(&after, "Left"), hash(&after, "Left,Right"));
+        let it = loaded(&d);
+        for (roots, key) in [("Inner,Outer", "Inner,Outer"), ("Left", "Left"), ("Right", "Right"), ("Outer", "Outer")] {
+            assert_eq!(found(&it, roots), Some(hash(&after, key)), "{}", roots);
+        }
+        // And it is the bundle a server with no cache makes for that page, to the byte.
+        let mut fresh = program(&d, "app");
+        let page = |it: &mut Interp, url: &str| it.handle(&crate::server::HttpRequest { method: "GET".into(), url: url.into(), headers: vec![("host".into(), "localhost".into())], body: Vec::new(), remote: "127.0.0.1".into() }).text();
+        let mut cached = loaded(&d);
+        for url in ["/", "/either", "/deep/in/the/site", "/user/7", "/files/a/b"] {
+            let (a, b) = (page(&mut fresh, url), page(&mut cached, url));
+            let src = |html: &str| html.split("/_quillo/b/").nth(1).map(|r| r.split(".js").next().unwrap().to_string()).expect("a bundle");
+            assert_eq!(src(&a), src(&b), "{}", url);
+            assert_eq!(fresh.bundle_by_hash(&src(&a)), cached.bundle_by_hash(&src(&b)), "{}", url);
+        }
+        // A page rendered twice, and two routes of one page, are one entry each.
+        let mut it = program(&d, "app");
+        render_pages(&mut it);
+        render_pages(&mut it);
+        build_and_write_as(&it, None, Some((&records, me))).unwrap();
+        assert_eq!(keys(&it), after);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     // Root's build (the function production calls, its records' folder and owner given: tests

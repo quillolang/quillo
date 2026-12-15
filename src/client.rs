@@ -1426,6 +1426,18 @@ impl Bundles {
         self.chunks.insert(hash, js);
     }
 
+    /// Every bundle kept, by what a page rendered: the page's components (its key in
+    /// `by_roots`), its set's key, what a page says of it, and its code; in the keys' order.
+    /// And every lazy chunk, by its hash. For `quillo build`, which keeps the bundles of the
+    /// pages it rendered (FEEDBACK130.md, Q-2132; branch feedback123-130).
+    pub(crate) fn kept(&self) -> (Vec<(String, String, PageRef, Arc<String>)>, Vec<(String, Arc<String>)>) {
+        let mut pages: Vec<_> = self.by_roots.iter().filter_map(|(roots, set)| self.by_set.get(set).map(|m| (roots.clone(), set.clone(), m.page.clone(), m.js.clone()))).collect();
+        pages.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut chunks: Vec<_> = self.chunks.iter().map(|(h, js)| (h.clone(), js.clone())).collect();
+        chunks.sort_by(|a, b| a.0.cmp(&b.0));
+        (pages, chunks)
+    }
+
     pub(crate) fn restore_cached(&mut self, set_key: String, roots_key: String, page: PageRef, js: Arc<String>) {
         self.tick += 1;
         self.by_roots.insert(roots_key, set_key.clone());

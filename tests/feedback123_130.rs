@@ -4139,3 +4139,106 @@ mod q2033_a_database_link_is_held_to_its_floor {
         assert!(said.contains(NO_13) && said.contains("quillo.policy (run.secure = true) takes nothing older; `tls_min=1.2` in the database's URL lets this server in"), "{}", said);
     }
 }
+
+// FEEDBACK130.md, Q-2132 (branch feedback123-130; the user's decision of 2026-12-15): `quillo
+// build` asks each GET route with no parameter for its page and keeps the bundle of what the
+// page rendered, so the first visit after a start compiles nothing.
+mod q2132_build_keeps_the_bundle_of_each_page_it_can_render {
+    use super::support;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    const PROGRAM: &str = r#"component Inner() {
+    state n = 0
+    return <button onclick={() => { n += 1 }}>{str(n)}</button>
+}
+component Outer() {
+    return <section><Inner/></section>
+}
+route GET / = <html><body><Outer/></body></html>
+route GET /user/id:int = <html><body><Outer/></body></html>
+route GET /data = { ok: true }
+route GET /boom = 1 / none()
+route writes GET /bump = write_file("bumped.txt", "x")
+route POST /post = write_file("posted.txt", "x")
+fn none() -> int {
+    return len([])
+}
+"#;
+
+    fn folder(name: &str) -> PathBuf {
+        let d = support::temp_dir(&format!("q2132-{}", name));
+        std::fs::write(d.join("main.qwe"), PROGRAM).unwrap();
+        d
+    }
+
+    /// `quillo build main.qwe` with `how` in `d`: whether it succeeded, and what it printed.
+    fn build(d: &Path, how: &[&str]) -> (bool, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_quillo")).arg("build").arg("main.qwe").args(how).current_dir(d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(Stdio::null()).output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+
+    /// The cache's bundles: what each is found by, and its hash.
+    fn keys(d: &Path) -> Vec<(String, String)> {
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join(".quillo/client/manifest.json")).unwrap()).unwrap();
+        m["bundles"].as_array().unwrap().iter().map(|b| (b["roots_key"].as_str().unwrap().to_string(), b["hash"].as_str().unwrap().to_string())).collect()
+    }
+
+    const RENDERED: &str = "  1 page rendered: its bundle is kept, so its first visit after a start compiles nothing\n";
+
+    #[test]
+    fn a_build_asks_for_the_pages_and_keeps_what_they_rendered() {
+        let d = folder("asks");
+        let (ok, said) = build(&d, &[]);
+        assert!(ok, "{}", said);
+        // The page is counted, the route the server failed on is named, and its error is
+        // on the build's output as a server's log has it.
+        assert!(said.contains(RENDERED), "{}", said);
+        assert!(said.contains("  GET /boom answered 500 here, so its bundle is not kept: its first visit after each start compiles it\n"), "{}", said);
+        assert!(said.contains("division by zero"), "{}", said);
+        // A GET that says it writes and a POST are not run by a build.
+        assert!(!d.join("bumped.txt").exists() && !d.join("posted.txt").exists());
+        // The cache holds the page's bundle under what the page rendered, the same file as
+        // under its route's own root.
+        let kept = keys(&d);
+        assert_eq!(kept.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["Outer", "Inner,Outer"]);
+        assert_eq!(kept[0].1, kept[1].1);
+        // And a server started on it sends that bundle, for the page and for the route with
+        // a parameter that renders the same.
+        let s = support::serve(&d.join("main.qwe"), &[]);
+        for path in ["/", "/user/7"] {
+            let page = support::send(s.port, "GET", path, &[], "").body;
+            assert!(page.contains(&format!("/_quillo/b/{}.js", kept[1].1)), "{}: {}", path, page);
+        }
+        let js = support::send(s.port, "GET", &format!("/_quillo/b/{}.js", kept[1].1), &[], "");
+        assert_eq!(js.status, 200);
+        assert!(js.body.contains("Inner") && js.body.contains("Outer"));
+    }
+
+    #[test]
+    fn no_pages_asks_none() {
+        let d = folder("none");
+        let (ok, said) = build(&d, &["--no-pages"]);
+        assert!(ok, "{}", said);
+        assert!(!said.contains("rendered") && !said.contains("answered 500") && !said.contains("division by zero"), "{}", said);
+        assert_eq!(keys(&d).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["Outer"]);
+        // The page is still the page: its bundle is compiled at its first visit, as before.
+        let s = support::serve(&d.join("main.qwe"), &[]);
+        let page = support::send(s.port, "GET", "/", &[], "").body;
+        assert!(page.contains(&format!("/_quillo/b/{}.js", keys(&d)[0].1)), "{}", page);
+        // Before the program or after it; and a near miss is said with the name meant.
+        let (ok, said) = build(&d, &[]);
+        assert!(ok && said.contains(RENDERED), "{}", said);
+        let (ok, said) = build(&d, &["--no-page"]);
+        assert!(!ok && said.contains("unknown option `--no-page` for `build`") && said.contains("--no-pages"), "{}", said);
+    }
+
+    #[test]
+    fn a_program_with_no_page_to_ask_for_builds_as_before() {
+        let d = support::temp_dir("q2132-nopage");
+        std::fs::write(d.join("main.qwe"), "component C() {\n    state n = 0\n    return <b onclick={() => { n += 1 }}>{str(n)}</b>\n}\nroute GET /item/id:int = <html><body><C/></body></html>\nroute GET /data = { ok: true }\n").unwrap();
+        let (ok, said) = build(&d, &[]);
+        assert!(ok && !said.contains("rendered"), "{}", said);
+        assert_eq!(keys(&d).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["C"]);
+    }
+}

@@ -58,7 +58,10 @@ usage:
                [--target TRIPLE]    (default output `<name>`; unpacks to `<name>.data`)
                [--seed PATH]        --seed ships a file the program writes (a
                [--no-seed PATH]     database) as its starting copy; --no-seed
-                                    starts without the copy that is here
+               [--no-pages]         starts without the copy that is here. Each
+                                    GET route with no parameter is asked for
+                                    its page, so that page's bundle is kept;
+                                    --no-pages asks none
   quillo install <plugin>...        download Rust plugins (.qwer) from
                                     quillolang.org/plugins into this folder,
                                     their version and hash checked; --example,
@@ -763,7 +766,7 @@ fn real_main(args: Vec<String>) -> i32 {
 }
 
 /// The options of `quillo build`.
-const BUILD_OPTIONS: &[&str] = &["--max-js", "--binary", "-o", "--output", "--data", "--target", "--seed", "--no-seed"];
+const BUILD_OPTIONS: &[&str] = &["--max-js", "--binary", "-o", "--output", "--data", "--target", "--seed", "--no-seed", "--no-pages"];
 
 fn build_cmd(args: &[String]) -> i32 {
     if args[2..].iter().any(|a| a == "-h" || a == "--help") {
@@ -779,10 +782,16 @@ fn build_cmd(args: &[String]) -> i32 {
         let mut seeds: Vec<String> = Vec::new();
         let mut no_seeds: Vec<String> = Vec::new();
         let mut extra_run_opts: Vec<String> = Vec::new();
+        let mut pages = true;
         let mut i = 0;
         while i < flags.len() {
             let a = flags[i].as_str();
             match (a, flags.get(i + 1)) {
+                // No route is asked for its page (FEEDBACK130.md, Q-2132; branch feedback123-130).
+                ("--no-pages", _) => {
+                    pages = false;
+                    i += 1;
+                }
                 ("--max-js", Some(v)) => {
                     match quillo::client_cache::parse_byte_budget(v) {
                         Ok(n) => max_js = Some(n),
@@ -985,9 +994,16 @@ fn build_cmd(args: &[String]) -> i32 {
                 eprintln!("quillo: {}", e);
                 return 1;
             }
+            // Each page that can be asked for with nothing known of a visitor, so that its
+            // bundle is kept under what it rendered (FEEDBACK130.md, Q-2132; branch
+            // feedback123-130).
+            let rendered = if pages { quillo::client_cache::render_pages(&mut interp) } else { Vec::new() };
             if let Err(e) = quillo::client_cache::build_and_write(&interp, max_js) {
                 eprintln!("quillo: {}", e);
                 return 1;
+            }
+            for line in quillo::client_cache::rendered_said(&rendered) {
+                println!("{}", line);
             }
         }
         if binary {

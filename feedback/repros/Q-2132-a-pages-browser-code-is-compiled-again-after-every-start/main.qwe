@@ -1,0 +1,8 @@
+// Q-2132 The program's browser code is compiled at every start (1.49 s of quillolang.org's 2.9 s start), and each page's bundle again on its first visit after every start, in each instance (334 ms of /docs/'s first 510 ms): a page of 2,000 small components takes 85 ms on its first visit after each start, 4 ms after. Expected: compiled bundles kept between starts (keyed by the program's sources and Quillo's version), so the first visit after a restart is as fast as the second. Decided 2026-12-15: the cache `quillo build` writes is the one, and it keeps the bundle of each page it can render; steps.sh builds before the restart, as a deploy does
+// mode: script
+// script: steps.sh
+// open-when: first visit after a restart: slow again
+// fixed-when: first visit after a restart: as fast as warm
+// From FEEDBACK130.md §Q-2132 (found on 0.9.3, 6bf0e95). steps.sh writes the page (gen.qwe) before running it.
+
+route GET / = "see steps.sh: it writes gen.qwe, a page of 2,000 components"
