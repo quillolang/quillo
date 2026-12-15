@@ -58,6 +58,100 @@ pub fn addrs(url: &str) -> Result<Vec<(String, u16)>, String> {
 }
 
 fn opts_of(url: &str) -> Result<Opts, String> {
+    link_of(url).map(|(opts, _)| opts)
+}
+
+/// A link held to TLS 1.3 (FEEDBACK125.md, Q-2033; branch feedback123-130; the user's decision
+/// of 2026-12-15: `--secure` sets TLS 1.3 outbound, and a word in the database's URL holds
+/// one link). The MySQL driver makes its own handshake, from settings it builds itself with
+/// no place for a version (mysql_async 0.37.1, `build_tls_connector`), so the floor cannot be
+/// in the handshake as PostgreSQL's and `http.*`'s are: the server is asked what the link is
+/// on (`Ssl_version`) when a connection is first used, before any statement of the
+/// program's, and a connection on anything older is closed. Asked again a minute later, as
+/// connections are told apart by the server's number for them, which a server started anew
+/// gives out again.
+pub(crate) struct Held {
+    /// What set the floor, and the way under it, for the refusal's words.
+    from: String,
+    way_in: &'static str,
+    /// The connections found on TLS 1.3, by the server's number for each, and when.
+    found: Mutex<HashMap<u32, std::time::Instant>>,
+}
+
+/// How long a connection found on TLS 1.3 is taken to be the same connection.
+const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Held {
+    fn new(from: String, way_in: &'static str) -> Arc<Held> {
+        Arc::new(Held { from, way_in, found: Mutex::new(HashMap::new()) })
+    }
+
+    /// Whether the connection numbered `id` was found on TLS 1.3 less than `HELD_FOR` before
+    /// `now`.
+    fn known(&self, id: u32, now: std::time::Instant) -> bool {
+        self.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id).is_some_and(|at| now.saturating_duration_since(*at) < HELD_FOR)
+    }
+
+    /// The connection numbered `id` is on TLS 1.3, found at `now`. No more than 1,024 are
+    /// remembered: past that all are forgotten, and asked again.
+    fn found(&self, id: u32, now: std::time::Instant) {
+        let mut found = self.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if found.len() >= 1024 {
+            found.clear();
+        }
+        found.insert(id, now);
+    }
+
+    /// What is said of a link on `version` (as the server names it; none: no TLS at all).
+    fn refusal(&self, opts: &Opts, version: &str) -> String {
+        let on = if version.is_empty() { "no TLS".to_string() } else { version.replace("TLSv", "TLS ") };
+        format!("{}{}: {} (this link was on {})", crate::db::CANNOT_CONNECT, place(opts), crate::tls::no_tls13(&self.from, self.way_in), on)
+    }
+
+    /// What the server's answer makes of the connection numbered `id`: `said` is the TLS
+    /// version it named (none: the link has no TLS), or why it named none. Only "TLSv1.3"
+    /// is remembered and let through.
+    fn settle(&self, id: u32, now: std::time::Instant, said: Result<Option<String>, String>, opts: &Opts) -> Result<(), String> {
+        match said {
+            Ok(Some(version)) if version == "TLSv1.3" => {
+                self.found(id, now);
+                Ok(())
+            }
+            Ok(version) => Err(self.refusal(opts, &version.unwrap_or_default())),
+            Err(why) => Err(format!("{}{}: the server did not say what TLS the link is on ({})", crate::db::CANNOT_CONNECT, place(opts), why)),
+        }
+    }
+
+    /// `c`, once the server has said it is on TLS 1.3; a connection on anything else is
+    /// closed, and the error says what held it.
+    async fn hold(&self, mut c: mysql_async::Conn, opts: &Opts) -> Result<mysql_async::Conn, String> {
+        let now = std::time::Instant::now();
+        if self.known(c.id(), now) {
+            return Ok(c);
+        }
+        let row: Result<Option<(String, String)>, _> = c.query_first("show session status like 'Ssl_version'").await;
+        let said = row.map(|r| r.map(|(_, version)| version).filter(|v| !v.is_empty())).map_err(|e| my_err(&e));
+        match self.settle(c.id(), now, said, opts) {
+            Ok(()) => Ok(c),
+            Err(e) => {
+                let _ = c.disconnect().await;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// `c` as `held` leaves it (`Held::hold`); with no floor, `c`.
+async fn held_to(held: &Option<Arc<Held>>, c: mysql_async::Conn, opts: &Opts) -> Result<mysql_async::Conn, String> {
+    match held {
+        None => Ok(c),
+        Some(h) => h.hold(c, opts).await,
+    }
+}
+
+/// `opts_of`, with what the link is held to: `tls_min=1.3` in the URL, or `--secure` (a URL
+/// that says `tls_min=1.2` is let in under it). None for a link with no floor, or no TLS.
+fn link_of(url: &str) -> Result<(Opts, Option<Arc<Held>>), String> {
     // `mariadb://` is the same protocol.
     let url = match url.strip_prefix("mariadb://") {
         Some(rest) => format!("mysql://{}", rest),
@@ -66,6 +160,7 @@ fn opts_of(url: &str) -> Result<Opts, String> {
     let (base, query) = url.split_once('?').unwrap_or((&url, ""));
     let (mut require, mut verify_ca, mut verify_identity, mut built_in) = (None, true, true, None);
     let (mut ca, mut cert, mut key, mut name) = (None, None, None, None);
+    let (mut min13, mut pq) = (None, false);
     let mut rest = Vec::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -84,9 +179,36 @@ fn opts_of(url: &str) -> Result<Opts, String> {
             "ssl_ca" => ca = Some(path()),
             "ssl_cert" => cert = Some(path()),
             "ssl_key" => key = Some(path()),
+            // What the link's TLS may settle on, in the words PostgreSQL's URL and an
+            // `http.*` call have (FEEDBACK125.md, Q-2033; branch feedback123-130).
+            "tls_min" => {
+                min13 = Some(match v {
+                    "1.2" => false,
+                    "1.3" => true,
+                    _ => return Err(format!("bad tls_min: {:?} (1.2 or 1.3)", v)),
+                })
+            }
+            "post_quantum" => {
+                pq = match v {
+                    "prefer" => false,
+                    "require" => true,
+                    _ => return Err(format!("bad post_quantum: {:?} (prefer or require)", v)),
+                }
+            }
             _ => rest.push(pair),
         }
     }
+    if pq && min13 == Some(false) {
+        return Err("post_quantum=require with tls_min=1.2: TLS 1.2 has no post-quantum key exchange, so the link is on TLS 1.3 or it is not made; say one of the two".into());
+    }
+    // Said, not taken and left unheld: the driver's handshake offers the hybrid first and
+    // takes a classical curve from a server without it, and no server says which key
+    // exchange a link settled on (MySQL and MariaDB have a status for the version and the
+    // cipher alone).
+    if pq {
+        return Err("post_quantum=require cannot be held on a MySQL or MariaDB link: the driver makes its own handshake, and the server does not say which key exchange a link settled on (tls_min=1.3 is held; the hybrid X25519MLKEM768 is offered first either way)".into());
+    }
+    let strict = min13 == Some(true);
     let found_rows = !rest.iter().any(|p| p.starts_with("client_found_rows="));
     let url = if rest.is_empty() { base.to_string() } else { format!("{}?{}", base, rest.join("&")) };
     let opts = Opts::from_url(&url).map_err(|e| url_refused(&url, e))?;
@@ -110,8 +232,16 @@ fn opts_of(url: &str) -> Result<Opts, String> {
     }
     let opts: Opts = b.into();
     let remote = opts.socket().is_none() && !crate::pg::local_host(opts.ip_or_hostname());
-    if !require.unwrap_or(remote || ca.is_some()) {
-        return Ok(opts);
+    // A link with no TLS cannot be held to one; `tls_min=1.3` asks for TLS, on this machine
+    // too (FEEDBACK125.md, Q-2033; branch feedback123-130).
+    if strict && opts.socket().is_some() {
+        return Err("tls_min=1.3: a link over a Unix socket has no TLS to hold; leave it out".into());
+    }
+    if strict && require == Some(false) {
+        return Err("tls_min=1.3 with require_ssl=false: the link has no TLS to hold".into());
+    }
+    if !require.unwrap_or(remote || ca.is_some() || strict) {
+        return Ok((opts, None));
     }
     // The driver's check of the name alone fails with the rustls it is
     // built with (it looks for the error's old wording), so the name is
@@ -137,7 +267,27 @@ fn opts_of(url: &str) -> Result<Opts, String> {
         .with_root_certs(ca.into_iter().map(Into::into).collect())
         .with_client_identity(identity)
         .with_danger_tls_hostname_override(name);
-    Ok(OptsBuilder::from_opts(opts).ssl_opts(ssl).into())
+    // Over a socket the driver makes no TLS, whatever is asked: nothing to hold.
+    let floor = crate::tls::Floor::said(min13, false);
+    let held = (floor.min13 && opts.socket().is_none()).then(|| match strict {
+        true => Held::new("the URL (`tls_min=1.3`)".to_string(), ""),
+        false => Held::new(crate::policy::secure_from(), crate::tls::WAY_IN_URL),
+    });
+    Ok((OptsBuilder::from_opts(opts).ssl_opts(ssl).into(), held))
+}
+
+/// Where `opts` connects, as a failure says it: "MySQL at localhost:3306 (database app)".
+fn place(opts: &Opts) -> String {
+    let at = match opts.socket() {
+        Some(s) => format!("the socket {}", s),
+        // An IPv6 address in brackets, as a URL writes it (found in review).
+        None if opts.ip_or_hostname().contains(':') => format!("[{}]:{}", opts.ip_or_hostname(), opts.tcp_port()),
+        None => format!("{}:{}", opts.ip_or_hostname(), opts.tcp_port()),
+    };
+    match opts.db_name() {
+        Some(d) => format!("MySQL at {} (database {})", at, d),
+        None => format!("MySQL at {}", at),
+    }
 }
 
 /// What part of a MySQL URL the driver refused, in words: an option it does not take (PostgreSQL's
@@ -199,12 +349,6 @@ pub(crate) fn my_err(e: &mysql_async::Error) -> String {
 #[cold]
 #[inline(never)]
 fn connect_failed(opts: &Opts, e: &mysql_async::Error) -> String {
-    let at = match opts.socket() {
-        Some(s) => format!("the socket {}", s),
-        // An IPv6 address in brackets, as a URL writes it (found in review).
-        None if opts.ip_or_hostname().contains(':') => format!("[{}]:{}", opts.ip_or_hostname(), opts.tcp_port()),
-        None => format!("{}:{}", opts.ip_or_hostname(), opts.tcp_port()),
-    };
     let said = my_err(e);
     let why = match e {
         mysql_async::Error::Server(_) => said,
@@ -215,10 +359,7 @@ fn connect_failed(opts: &Opts, e: &mysql_async::Error) -> String {
             _ => said,
         },
     };
-    match opts.db_name() {
-        Some(d) => format!("{}MySQL at {} (database {}): {}", crate::db::CANNOT_CONNECT, at, d, why),
-        None => format!("{}MySQL at {}: {}", crate::db::CANNOT_CONNECT, at, why),
-    }
+    format!("{}{}: {}", crate::db::CANNOT_CONNECT, place(opts), why)
 }
 
 /// SQL of several statements where one runs (a query, or `db.exec` given values), which MySQL
@@ -241,14 +382,19 @@ fn run<T>(f: impl std::future::Future<Output = T>) -> T {
 /// not there, after the login, counts as in (FEEDBACK79.md, Q-1254, found in review; branch
 /// feedback72-81).
 pub fn logs_in(url: &str) -> bool {
-    let Ok(opts) = opts_of(url) else { return false };
-    let server = OptsBuilder::from_opts(opts).db_name(None::<String>);
+    let Ok((opts, held)) = link_of(url) else { return false };
+    let server = OptsBuilder::from_opts(opts.clone()).db_name(None::<String>);
     run(async {
         match mysql_async::Conn::new(server).await {
-            Ok(c) => {
-                let _ = c.disconnect().await;
-                true
-            }
+            // In, where the link is one the program's own would be (FEEDBACK125.md, Q-2033;
+            // branch feedback123-130): a server held to TLS 1.3 that has none is not ready.
+            Ok(c) => match held_to(&held, c, &opts).await {
+                Ok(c) => {
+                    let _ = c.disconnect().await;
+                    true
+                }
+                Err(_) => false,
+            },
             Err(e) => e.to_string().contains("Unknown database"),
         }
     })
@@ -262,6 +408,9 @@ pub struct Pool {
     /// Where it connects, for what a failure to connect says (FEEDBACK108.md, Q-1660; branch
     /// feedback107-109).
     opts: Opts,
+    /// What its links are held to (FEEDBACK125.md, Q-2033; branch feedback123-130): None for
+    /// no floor, which is every pool not under `--secure` and without `tls_min=1.3`.
+    held: Option<Arc<Held>>,
 }
 
 /// What a pool's connections asked the server, kept for all of them.
@@ -306,12 +455,13 @@ impl Pool {
     /// Connects (to check that it can); with `make`, makes the database
     /// first if the server does not have it (a tenant's, for one).
     pub fn open_as(url: &str, make: bool) -> Result<Pool, String> {
-        let opts = opts_of(url)?;
+        let (opts, held) = link_of(url)?;
         if make {
             if let Some(name) = opts.db_name().map(str::to_string) {
                 let server = OptsBuilder::from_opts(opts.clone()).db_name(None::<String>);
                 run(async {
-                    let mut c = mysql_async::Conn::new(server).await.map_err(|e| connect_failed(&opts, &e))?;
+                    let c = mysql_async::Conn::new(server).await.map_err(|e| connect_failed(&opts, &e))?;
+                    let mut c = held_to(&held, c, &opts).await?;
                     c.query_drop(format!("create database if not exists `{}`", name.replace('`', "``"))).await.map_err(|e| my_err(&e))?;
                     c.disconnect().await.map_err(|e| my_err(&e))
                 })?;
@@ -320,18 +470,23 @@ impl Pool {
         let pool = mysql_async::Pool::new(opts.clone());
         let asked = Arc::new(Asked::default());
         let c = run(pool.get_conn()).map_err(|e| connect_failed(&opts, &e))?;
+        let c = match &held {
+            None => c,
+            Some(h) => run(h.hold(c, &opts))?,
+        };
         drop(Conn(Some(c), None, false, asked.clone(), false));
-        Ok(Pool { pool: Some(pool), asked, opts })
+        Ok(Pool { pool: Some(pool), asked, opts, held })
     }
 
     /// Makes the database a URL names, or says false when it is there. Of two at once, the
     /// server lets one make it (FEEDBACK20.md, Q-165; branch feedback20-fixes).
     pub fn claim(url: &str) -> Result<bool, String> {
-        let opts = opts_of(url)?;
+        let (opts, held) = link_of(url)?;
         let name = opts.db_name().unwrap_or("").replace('`', "``");
         let server = OptsBuilder::from_opts(opts.clone()).db_name(None::<String>);
         run(async {
-            let mut c = mysql_async::Conn::new(server).await.map_err(|e| connect_failed(&opts, &e))?;
+            let c = mysql_async::Conn::new(server).await.map_err(|e| connect_failed(&opts, &e))?;
+            let mut c = held_to(&held, c, &opts).await?;
             let made = match c.query_drop(format!("create database `{}`", name)).await {
                 Ok(()) => Ok(true),
                 Err(e) if e.to_string().contains("database exists") => Ok(false),
@@ -344,7 +499,14 @@ impl Pool {
 
     pub fn checkout(&self) -> Result<Conn, String> {
         let pool = self.pool.as_ref().expect("open");
-        run(pool.get_conn()).map(|c| Conn(Some(c), None, false, self.asked.clone(), false)).map_err(|e| connect_failed(&self.opts, &e))
+        let c = run(pool.get_conn()).map_err(|e| connect_failed(&self.opts, &e))?;
+        // A connection the pool has just made, or one not asked for a minute, says what TLS
+        // it is on first (`Held`); with no floor nothing is asked.
+        let c = match &self.held {
+            None => c,
+            Some(h) => run(h.hold(c, &self.opts))?,
+        };
+        Ok(Conn(Some(c), None, false, self.asked.clone(), false))
     }
 
     /// `checkout`, as a future a request waits on without a thread, for at most
@@ -356,9 +518,10 @@ impl Pool {
         let pool = self.pool.clone().expect("open");
         let asked = self.asked.clone();
         let opts = self.opts.clone();
+        let held = self.held.clone();
         async move {
             match tokio::time::timeout(crate::pg::CHECKOUT_WAIT, pool.get_conn()).await {
-                Ok(Ok(c)) => Ok(Conn(Some(c), None, false, asked, false)),
+                Ok(Ok(c)) => held_to(&held, c, &opts).await.map(|c| Conn(Some(c), None, false, asked, false)),
                 Ok(Err(e)) => Err(connect_failed(&opts, &e)),
                 Err(_) => Err(format!(
                     "no MySQL connection free after {} s: all the pool's are in use (`?pool_max=N` in the URL allows more)",
@@ -822,6 +985,104 @@ mod tests {
         assert!(ssl("mysql://u@db.example.com/app?ssl_cert=/c.pem&ssl_key=/k.pem").client_identity().is_some());
         assert!(opts_of("mysql://u@db.example.com/app?ssl_cert=/c.pem").is_err());
         assert!(opts_of("mysql://u@db.example.com/app?verify_ca=no").is_err());
+    }
+
+    // FEEDBACK125.md, Q-2033 (branch feedback123-130): the URL's `tls_min` and `post_quantum`.
+    #[test]
+    fn q2033_the_url_says_what_the_links_tls_may_settle_on() {
+        let link = |query: &str| link_of(&format!("mysql://u@db.example.com/app?{}", query));
+        let held = |url: &str| link_of(url).unwrap().1;
+        // No word, no `--secure` (this process's tests run under none): no floor, as before;
+        // `tls_min=1.2` and `post_quantum=prefer` say what a link does anyway.
+        for nothing in ["pool_min=1", "tls_min=1.2", "post_quantum=prefer", "tls_min=1.2&post_quantum=prefer"] {
+            let (opts, held) = link(nothing).unwrap();
+            assert!(held.is_none() && opts.ssl_opts().is_some(), "{}", nothing);
+        }
+        // Read here, and not handed on to the driver, which would refuse the name.
+        let (opts, h) = link("tls_min=1.3&pool_max=107").unwrap();
+        assert_eq!(opts.pool_opts().constraints().max(), 107);
+        let h = h.expect("held");
+        assert_eq!((h.from.as_str(), h.way_in), ("the URL (`tls_min=1.3`)", ""));
+        // It asks for TLS, on this machine too, where nothing said is no TLS.
+        assert!(link_of("mysql://u@localhost/app").unwrap().0.ssl_opts().is_none());
+        let (opts, h) = link_of("mysql://u@localhost/app?tls_min=1.3").unwrap();
+        assert!(opts.ssl_opts().is_some() && h.is_some());
+        assert!(held("mariadb://u@127.0.0.1:3306/app?tls_min=1.3&verify_ca=false").is_some());
+        // Each is one of its two words.
+        for wrong in ["tls_min=1.1", "tls_min=1.4", "tls_min=", "tls_min=TLSv1.3", "tls_min"] {
+            assert!(link(wrong).err().unwrap().starts_with("bad tls_min: "), "{}", wrong);
+        }
+        assert_eq!(link("tls_min=1.0").err().unwrap(), "bad tls_min: \"1.0\" (1.2 or 1.3)");
+        for wrong in ["post_quantum=required", "post_quantum=true", "post_quantum="] {
+            assert!(link(wrong).err().unwrap().starts_with("bad post_quantum: "), "{}", wrong);
+        }
+        // The two that cannot both hold; and the one this driver cannot hold, said so and
+        // never taken as held.
+        assert!(link("tls_min=1.2&post_quantum=require").err().unwrap().starts_with("post_quantum=require with tls_min=1.2: TLS 1.2 has no post-quantum key exchange"));
+        for word in ["post_quantum=require", "tls_min=1.3&post_quantum=require"] {
+            assert!(link(word).err().unwrap().starts_with("post_quantum=require cannot be held on a MySQL or MariaDB link"), "{}", word);
+        }
+        // A link with no TLS cannot be held.
+        assert_eq!(link("tls_min=1.3&require_ssl=false").err().unwrap(), "tls_min=1.3 with require_ssl=false: the link has no TLS to hold");
+        assert_eq!(link_of("mysql://u@localhost/app?socket=%2Ftmp%2Fmy.sock&tls_min=1.3").err().unwrap(), "tls_min=1.3: a link over a Unix socket has no TLS to hold; leave it out");
+        assert!(link("tls_min=1.2&require_ssl=false").unwrap().1.is_none());
+        assert!(link_of("mysql://u@localhost/app?socket=%2Ftmp%2Fmy.sock&tls_min=1.2").unwrap().1.is_none());
+    }
+
+    #[test]
+    fn q2033_a_connection_found_on_tls_13_is_asked_again_after_a_minute() {
+        let h = Held::new("--secure".to_string(), crate::tls::WAY_IN_URL);
+        let t0 = std::time::Instant::now();
+        // Not known before it is found; known from then, by its number, for less than a minute.
+        assert!(!h.known(7, t0));
+        h.found(7, t0);
+        assert!(h.known(7, t0) && !h.known(8, t0));
+        assert!(h.known(7, t0 + HELD_FOR - std::time::Duration::from_millis(1)));
+        assert!(!h.known(7, t0 + HELD_FOR), "at the minute it is asked again");
+        assert!(!h.known(7, t0 + HELD_FOR + std::time::Duration::from_secs(3600)));
+        // Found again: known again, from the new time. A time before it was found is no
+        // crash (two threads may see the clock in either order).
+        h.found(7, t0 + HELD_FOR);
+        assert!(h.known(7, t0 + HELD_FOR + std::time::Duration::from_secs(59)));
+        assert!(h.known(7, t0));
+        // No more than 1,024 are remembered: the next one forgets them all, and they are
+        // asked again.
+        for id in 100..100 + 1023 {
+            h.found(id, t0);
+        }
+        assert_eq!(h.found.lock().unwrap().len(), 1024);
+        assert!(h.known(100, t0) && h.known(1122, t0));
+        h.found(5000, t0);
+        assert_eq!(h.found.lock().unwrap().len(), 1);
+        assert!(h.known(5000, t0) && !h.known(100, t0) && !h.known(7, t0 + HELD_FOR));
+    }
+
+    #[test]
+    fn q2033_a_refused_link_says_where_what_held_it_and_what_it_was_on() {
+        let opts = opts_of("mysql://root@127.0.0.1:3307/shop?require_ssl=true").unwrap();
+        let secure = Held::new("--secure".to_string(), crate::tls::WAY_IN_URL);
+        assert_eq!(secure.refusal(&opts, "TLSv1.2"), "cannot connect to MySQL at 127.0.0.1:3307 (database shop): the server has no TLS 1.3, and --secure takes nothing older; `tls_min=1.2` in the database's URL lets this server in (this link was on TLS 1.2)");
+        let url = Held::new("the URL (`tls_min=1.3`)".to_string(), "");
+        assert_eq!(url.refusal(&opts, "TLSv1.1"), "cannot connect to MySQL at 127.0.0.1:3307 (database shop): the server has no TLS 1.3, and the URL (`tls_min=1.3`) takes nothing older (this link was on TLS 1.1)");
+        assert!(url.refusal(&opts, "").ends_with("(this link was on no TLS)"));
+        // The server's answer: TLS 1.3 alone is let through and remembered; an older one,
+        // none, and no answer are each refused, and not remembered.
+        let now = std::time::Instant::now();
+        assert_eq!(url.settle(4, now, Ok(Some("TLSv1.3".to_string())), &opts), Ok(()));
+        assert!(url.known(4, now));
+        for (id, older) in [(5, "TLSv1.2"), (6, "TLSv1.1"), (7, "TLSv1"), (8, "SSLv3"), (9, "tlsv1.3"), (10, "TLSv1.3 "), (11, "TLSv1.30")] {
+            let e = url.settle(id, now, Ok(Some(older.to_string())), &opts).unwrap_err();
+            assert!(e.contains("the server has no TLS 1.3, and the URL (`tls_min=1.3`) takes nothing older") && !url.known(id, now), "{}: {}", older, e);
+        }
+        assert_eq!(url.settle(12, now, Ok(None), &opts).unwrap_err(), url.refusal(&opts, ""));
+        assert_eq!(url.settle(13, now, Err("the connection was lost".to_string()), &opts).unwrap_err(), "cannot connect to MySQL at 127.0.0.1:3307 (database shop): the server did not say what TLS the link is on (the connection was lost)");
+        assert!(!url.known(12, now) && !url.known(13, now));
+        // A connection let through before is not forgotten by another's refusal.
+        assert!(url.known(4, now));
+        // Where: an IPv6 address in its brackets, a socket by its path, no database named.
+        assert_eq!(place(&opts_of("mysql://root@[::1]:3306/app").unwrap()), "MySQL at [::1]:3306 (database app)");
+        assert_eq!(place(&opts_of("mysql://root@localhost/").unwrap()), "MySQL at localhost:3306");
+        assert!(place(&opts_of("mysql://root@localhost/app?socket=%2Ftmp%2Fmy.sock").unwrap()).starts_with("MySQL at the socket /tmp/my.sock"));
     }
 
     // Idle connections stay a minute unless the URL says otherwise, so a busy pool keeps them

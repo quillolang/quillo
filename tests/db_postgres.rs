@@ -769,6 +769,24 @@ fn an_older_tls_is_checked_too() {
     restart(&pg, "tls12");
     let mut it = program("tls12", &format!("{}?sslmode=require", pg.url), "");
     assert_eq!(eval(&mut it, "db.one(\"select version from pg_stat_ssl where pid = pg_backend_pid()\").version"), "\"TLSv1.2\"");
+    // FEEDBACK125.md, Q-2033 (branch feedback123-130): a URL can hold the link to TLS 1.3,
+    // which this server has not; said with what held it, and no link is made. On this
+    // machine the word alone asks for TLS (the default, `prefer`, would not).
+    for word in ["sslmode=require&tls_min=1.3", "tls_min=1.3", "sslmode=require&tls_min=1.3&post_quantum=prefer"] {
+        let said = eval(&mut it, &format!("db.open(\"{}?{}\")", pg.url, word));
+        says(said.clone(), "cannot connect to PostgreSQL at 127.0.0.1:");
+        says(said, "the server has no TLS 1.3, and the URL (`tls_min=1.3`) takes nothing older");
+    }
+    // Post-quantum key exchange is TLS 1.3's: the same server, said as the version it is.
+    says(eval(&mut it, &format!("db.open(\"{}?post_quantum=require\")", pg.url)), "the server has no TLS 1.3, and the URL (`post_quantum=require`) takes nothing older");
+    // `tls_min=1.2` says what a link does anyway, and the link is made.
+    let mut it = program("tls12-said", &format!("{}?sslmode=require&tls_min=1.2", pg.url), "");
+    assert_eq!(eval(&mut it, "db.one(\"select version from pg_stat_ssl where pid = pg_backend_pid()\").version"), "\"TLSv1.2\"");
+    // With TLS 1.3 back, a link held to it is on it.
+    psql(&pg, &pg.url, &["alter system reset ssl_max_protocol_version"]);
+    restart(&pg, "tls12");
+    let mut it = program("tls13-held", &format!("{}?tls_min=1.3", pg.url), "");
+    assert_eq!(eval(&mut it, "db.one(\"select version from pg_stat_ssl where pid = pg_backend_pid()\").version"), "\"TLSv1.3\"");
 }
 
 // FEEDBACK49.md, Q-601: after a restart, the first transaction on each idle pooled connection

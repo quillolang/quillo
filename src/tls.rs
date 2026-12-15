@@ -93,7 +93,7 @@ impl Floor {
     /// in (`WAY_IN_CALL`, `WAY_IN_URL`), else nothing.
     pub fn refusal(self, e: &str, from: &str, way_in: &str) -> Option<String> {
         if self.min13 && (e.contains("ProtocolVersion") || e.contains("protocol version")) {
-            return Some(format!("the server has no TLS 1.3, and {} takes nothing older{}", from, way_in));
+            return Some(no_tls13(from, way_in));
         }
         if self.pq && (e.contains("HandshakeFailure") || e.contains("handshake failure") || e.contains("no kx group overlap") || e.contains("NoKxGroupsInCommon")) {
             return Some(format!("the server ended the handshake, and {} offers post-quantum key exchange alone: the server has none of ML-KEM's groups, or none of what else was offered", from));
@@ -103,6 +103,12 @@ impl Floor {
 }
 
 static ONLY13: [&rustls::SupportedProtocolVersion; 1] = [&rustls::version::TLS13];
+
+/// What is said of a server with TLS 1.2 alone that a floor refused (`Floor::refusal`, and
+/// the MySQL driver's check after its own handshake).
+pub fn no_tls13(from: &str, way_in: &str) -> String {
+    format!("the server has no TLS 1.3, and {} takes nothing older{}", from, way_in)
+}
 
 /// The way under `--secure`'s floor for one server, as an `http.*` call and as a database's
 /// URL say it.

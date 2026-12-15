@@ -4002,3 +4002,140 @@ mod q2033_a_call_out_is_held_to_its_floor {
         assert_eq!(secure, format!("quillo: cannot register with limer at https://localhost:{}: the server has no TLS 1.3, and --secure takes nothing older (trying again)", old));
     }
 }
+
+// ---- FEEDBACK125, Q-2033, databases: a PostgreSQL link is held in its handshake ---------------
+
+mod q2033_a_database_link_is_held_to_its_floor {
+    use super::q2033_a_call_out_says_what_its_tls_settled_on::{folder, Kx, Versions, V12, V13};
+    use super::q2037_the_groups_a_door_takes::quillo;
+    use rustls::crypto::aws_lc_rs::kx_group::{MLKEM1024, X25519, X25519MLKEM768};
+    use std::io::{Read, Write};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    static CLASSICAL: [Kx; 1] = [X25519];
+    static HYBRID: [Kx; 1] = [X25519MLKEM768];
+    static BIG: [Kx; 1] = [MLKEM1024];
+
+    /// A stand-in for a PostgreSQL server's TLS: it answers the driver's request for TLS
+    /// with `S`, makes the handshake with `versions` and `groups`, counts each that
+    /// completes, and closes. So a link whose handshake passes fails later, with other
+    /// words, and one the floor ended never completes one.
+    fn postgres(d: &Path, versions: Versions, groups: &'static [Kx]) -> (u16, Arc<AtomicUsize>) {
+        use rustls::pki_types::pem::PemObject;
+        let chain: Vec<_> = rustls::pki_types::CertificateDer::pem_file_iter(d.join("cert.pem")).unwrap().map(|c| c.unwrap()).collect();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_file(d.join("key.pem")).unwrap();
+        let mut p = rustls::crypto::aws_lc_rs::default_provider();
+        p.kx_groups = groups.to_vec();
+        let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(p)).with_protocol_versions(versions).unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(AtomicUsize::new(0));
+        let counted = done.clone();
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                let (cfg, done) = (cfg.clone(), done.clone());
+                std::thread::spawn(move || {
+                    sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+                    // The SSLRequest: a length of 8 and the code 80877103.
+                    let mut ask = [0u8; 8];
+                    if sock.read_exact(&mut ask).is_err() || ask != [0, 0, 0, 8, 4, 210, 22, 47] {
+                        return;
+                    }
+                    let _ = sock.write_all(b"S");
+                    let mut conn = rustls::ServerConnection::new(cfg).unwrap();
+                    while conn.is_handshaking() {
+                        if conn.complete_io(&mut sock).is_err() {
+                            return;
+                        }
+                    }
+                    done.fetch_add(1, Ordering::SeqCst);
+                    conn.send_close_notify();
+                    let _ = conn.complete_io(&mut sock);
+                });
+            }
+        });
+        (port, counted)
+    }
+
+    /// What `quillo run` of a program that opens `postgres://u@localhost:<port>/app?<words>`
+    /// prints, with `how`.
+    fn opened(d: &Path, port: u16, words: &str, how: &[&str]) -> String {
+        std::fs::write(d.join("open.qwe"), format!("print(db.open(\"postgres://u@localhost:{}/app?{}\"))\n", port, words)).unwrap();
+        let out = quillo(d, &["run", "open.qwe"]).args(how).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    }
+
+    const NO_13: &str = "the server has no TLS 1.3, and ";
+    const NO_PQ: &str = "the server ended the handshake, and the URL (`post_quantum=require`) offers post-quantum key exchange alone";
+
+    #[test]
+    fn a_postgres_url_holds_its_links_tls() {
+        let d = folder("pg-url");
+        let (old, old_done) = postgres(&d, V12, &CLASSICAL);
+        let (classical, classical_done) = postgres(&d, V13, &CLASSICAL);
+        let (hybrid, hybrid_done) = postgres(&d, V13, &HYBRID);
+        let (big, big_done) = postgres(&d, V13, &BIG);
+        // No word: any TLS is taken, as before, and what fails is what comes after it.
+        let said = opened(&d, old, "sslmode=require", &[]);
+        assert!(said.contains(&format!("cannot connect to PostgreSQL at localhost:{} (database app): ", old)) && !said.contains(NO_13), "{}", said);
+        assert_eq!(old_done.load(Ordering::SeqCst), 1);
+        // `tls_min=1.3`: the handshake with a server on TLS 1.2 is not made, with or without
+        // `sslmode` (the word asks for TLS on this machine too); `tls_min=1.2` is no floor.
+        for words in ["sslmode=require&tls_min=1.3", "tls_min=1.3"] {
+            let said = opened(&d, old, words, &[]);
+            assert!(said.contains(&format!("{}the URL (`tls_min=1.3`) takes nothing older", NO_13)) && !said.contains("lets this server in"), "{}: {}", words, said);
+        }
+        assert_eq!(old_done.load(Ordering::SeqCst), 1, "no handshake was completed under the floor");
+        assert!(!opened(&d, old, "sslmode=require&tls_min=1.2", &[]).contains(NO_13));
+        assert_eq!(old_done.load(Ordering::SeqCst), 2);
+        assert!(!opened(&d, classical, "tls_min=1.3", &[]).contains(NO_13));
+        assert_eq!(classical_done.load(Ordering::SeqCst), 1);
+        // `post_quantum=require`: no classical curve is offered, and every post-quantum group
+        // is, the two a link without the word cannot reach too.
+        let said = opened(&d, classical, "post_quantum=require", &[]);
+        assert!(said.contains(NO_PQ), "{}", said);
+        assert_eq!(classical_done.load(Ordering::SeqCst), 1);
+        let said = opened(&d, old, "post_quantum=require", &[]);
+        assert!(said.contains(&format!("{}the URL (`post_quantum=require`) takes nothing older", NO_13)), "{}", said);
+        for (port, done) in [(hybrid, &hybrid_done), (big, &big_done)] {
+            let said = opened(&d, port, "post_quantum=require", &[]);
+            assert!(!said.contains(NO_PQ) && !said.contains(NO_13), "{}", said);
+            assert_eq!(done.load(Ordering::SeqCst), 1);
+        }
+        // What cannot hold is said before any connection.
+        let said = opened(&d, hybrid, "tls_min=1.2&post_quantum=require", &[]);
+        assert!(said.contains("post_quantum=require with tls_min=1.2: TLS 1.2 has no post-quantum key exchange"), "{}", said);
+        let said = opened(&d, hybrid, "sslmode=disable&tls_min=1.3", &[]);
+        assert!(said.contains("tls_min=1.3 with sslmode=disable: the link has no TLS to hold"), "{}", said);
+        // (Printed as a value: its own quotes are escaped.)
+        let said = opened(&d, hybrid, "tls_min=1.1", &[]).replace("\\\"", "\"");
+        assert!(said.contains("bad tls_min: \"1.1\" (1.2 or 1.3)"), "{}", said);
+        assert_eq!(hybrid_done.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn under_secure_a_postgres_link_is_on_tls_13_unless_its_url_names_12() {
+        let d = folder("pg-secure");
+        let (old, old_done) = postgres(&d, V12, &CLASSICAL);
+        let (classical, classical_done) = postgres(&d, V13, &CLASSICAL);
+        // Held, with the way in.
+        let said = opened(&d, old, "sslmode=require", &["--secure"]);
+        assert!(said.contains(&format!("cannot connect to PostgreSQL at localhost:{} (database app): ", old)), "{}", said);
+        assert!(said.contains(&format!("{}--secure takes nothing older; `tls_min=1.2` in the database's URL lets this server in", NO_13)), "{}", said);
+        assert_eq!(old_done.load(Ordering::SeqCst), 0);
+        // The way in, for this URL's links.
+        assert!(!opened(&d, old, "sslmode=require&tls_min=1.2", &["--secure"]).contains(NO_13));
+        assert_eq!(old_done.load(Ordering::SeqCst), 1);
+        // TLS 1.3 on a classical curve is taken: post-quantum is preferred, not required.
+        let said = opened(&d, classical, "sslmode=require", &["--secure"]);
+        assert!(!said.contains(NO_13) && !said.contains("post-quantum"), "{}", said);
+        assert_eq!(classical_done.load(Ordering::SeqCst), 1);
+        // By the policy, named so.
+        std::fs::write(d.join("quillo.policy"), "[run]\nsecure = true\n").unwrap();
+        let said = opened(&d, old, "sslmode=require", &[]);
+        assert!(said.contains(NO_13) && said.contains("quillo.policy (run.secure = true) takes nothing older; `tls_min=1.2` in the database's URL lets this server in"), "{}", said);
+    }
+}

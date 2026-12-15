@@ -1758,6 +1758,42 @@ MySQL and MariaDB take the MySQL driver's options:
   (`REQUIRE X509`).
 - `require_ssl=true` asks for TLS on this machine; `require_ssl=false` turns it off.
 
+**The link's TLS version** *(since 0.9.4)*. Two words in the URL, the same for both
+databases, say what the link's TLS may settle on:
+
+- `tls_min=1.3`: the link is on TLS 1.3 or it is not made (``cannot connect to
+  PostgreSQL at db.example.com:5432 (database app): the server has no TLS 1.3, and the
+  URL (`tls_min=1.3`) takes nothing older``). The word asks for TLS by itself, on this
+  machine too, so beside `sslmode=disable`, `sslmode=prefer`, `require_ssl=false` or a
+  Unix socket it is an error at `db.open`. `tls_min=1.2` is what a link does without it.
+- `post_quantum=require`: PostgreSQL's link offers post-quantum key exchange alone (the
+  hybrid `X25519MLKEM768` first), so a server that knows none ends the handshake and the
+  link is not made; a PostgreSQL built on OpenSSL 3.5 or later has the hybrid. TLS 1.3
+  comes with it, and `tls_min=1.2` beside it is an error. On MySQL and MariaDB the word
+  is refused at `db.open`, with the reason: no server says which key exchange a link
+  settled on, so Quillo could not hold it. `post_quantum=prefer` is what a link does
+  without it.
+
+```quillo
+db.open("postgres://app@db.example.com/app?tls_min=1.3&post_quantum=require")
+db.open("mysql://app@db.example.com/app?tls_min=1.3")
+db.open("mysql://app@old.example.com/app?tls_min=1.2")   // under --secure: this server alone
+```
+
+Under [`--secure`](#held-to-its-security-checks---secure) every database link that has
+TLS is held to TLS 1.3 without the word, and the refusal names the way in: `tls_min=1.2`
+in the URL of the one old server that must still be reached. Post-quantum key exchange
+stays preferred there, as for calls out.
+
+How the link is held is the driver's matter, and a program writes the same word for both.
+PostgreSQL's handshake offers TLS 1.3 alone, so nothing is exchanged with an older server.
+The MySQL driver makes its handshake from settings of its own, so Quillo asks the server
+what the link is on (`Ssl_version`) as each connection is first used, before any statement
+of the program's goes over it, and closes one on anything older; a connection is asked
+again a minute later. Through a proxy that passes that question on to the server behind it
+(as ProxySQL and MaxScale may), the answer is about the proxy's own link to the server:
+where that link is not on TLS 1.3, say `tls_min=1.2` and nothing is asked.
+
 ## Tables {#standard-library-tables}
 
 `table` says that a table of the database holds one record, and gives it six calls, the

@@ -9706,6 +9706,42 @@ MySQL and MariaDB take the MySQL driver's options:
   (`REQUIRE X509`).
 - `require_ssl=true` asks for TLS on this machine; `require_ssl=false` turns it off.
 
+**The link's TLS version** *(since 0.9.4)*. Two words in the URL, the same for both
+databases, say what the link's TLS may settle on:
+
+- `tls_min=1.3`: the link is on TLS 1.3 or it is not made (``cannot connect to
+  PostgreSQL at db.example.com:5432 (database app): the server has no TLS 1.3, and the
+  URL (`tls_min=1.3`) takes nothing older``). The word asks for TLS by itself, on this
+  machine too, so beside `sslmode=disable`, `sslmode=prefer`, `require_ssl=false` or a
+  Unix socket it is an error at `db.open`. `tls_min=1.2` is what a link does without it.
+- `post_quantum=require`: PostgreSQL's link offers post-quantum key exchange alone (the
+  hybrid `X25519MLKEM768` first), so a server that knows none ends the handshake and the
+  link is not made; a PostgreSQL built on OpenSSL 3.5 or later has the hybrid. TLS 1.3
+  comes with it, and `tls_min=1.2` beside it is an error. On MySQL and MariaDB the word
+  is refused at `db.open`, with the reason: no server says which key exchange a link
+  settled on, so Quillo could not hold it. `post_quantum=prefer` is what a link does
+  without it.
+
+```quillo
+db.open("postgres://app@db.example.com/app?tls_min=1.3&post_quantum=require")
+db.open("mysql://app@db.example.com/app?tls_min=1.3")
+db.open("mysql://app@old.example.com/app?tls_min=1.2")   // under --secure: this server alone
+```
+
+Under [`--secure`](#held-to-its-security-checks---secure) every database link that has
+TLS is held to TLS 1.3 without the word, and the refusal names the way in: `tls_min=1.2`
+in the URL of the one old server that must still be reached. Post-quantum key exchange
+stays preferred there, as for calls out.
+
+How the link is held is the driver's matter, and a program writes the same word for both.
+PostgreSQL's handshake offers TLS 1.3 alone, so nothing is exchanged with an older server.
+The MySQL driver makes its handshake from settings of its own, so Quillo asks the server
+what the link is on (`Ssl_version`) as each connection is first used, before any statement
+of the program's goes over it, and closes one on anything older; a connection is asked
+again a minute later. Through a proxy that passes that question on to the server behind it
+(as ProxySQL and MaxScale may), the answer is about the proxy's own link to the server:
+where that link is not on TLS 1.3, say `tls_min=1.2` and nothing is asked.
+
 ### Tables
 
 `table` says that a table of the database holds one record, and gives it six calls, the
@@ -11609,6 +11645,11 @@ is preferred and not required, as at the doors: a call says `post_quantum: "requ
 itself (see [HTTP client](#http-client)). Before 0.9.4 `--secure`
 held the doors alone: a call out settled on TLS 1.2 and nothing said so.
 
+A database link that has TLS is held the same way: PostgreSQL, MySQL and MariaDB on
+TLS 1.3, or `db.open` gives the error, and the way in for one old server is
+`tls_min=1.2` in its URL (see [TLS to the database](#tls-to-the-database)). A link with
+no TLS (this machine's own server, a Unix socket) has nothing to hold.
+
 A start on `127.0.0.1` with no proxy is your own machine: `--watch`, a key made at start
 and no `quillo.confirmed` stay allowed there, so a program held to `--secure` is worked on
 as any other. Without `--secure`, a start beyond loopback over plain HTTP, or with no
@@ -11788,7 +11829,7 @@ exists.
 |---|---|---|
 | `--https`: HTTP/1.1, HTTP/2, HTTP/3, WebTransport | TLS 1.3 (and 1.2 unless `--tls-min 1.3` or `--secure`); key exchange `X25519MLKEM768` with a client that offers it (or `secp256r1MLKEM768`, `MLKEM1024`, `MLKEM768` with one held to those), else X25519 or P-256 (P-384 and its hybrid with ML-KEM-1024 where a policy names them); AES-256-GCM, AES-128-GCM or ChaCha20-Poly1305; no CBC, no RSA key exchange, no early data | safe against recording with the hybrid key exchange, which browsers since 2024 offer; `request.tls` and `quillo_tls_handshakes_total` show what each connection got, and `--post-quantum require` refuses the rest. The certificate's signature is classical, as every public certificate is today |
 | Outbound: `http.*`, calls between services, push, `quillo install`, `quillo add` | the same TLS as a client, the hybrid offered first; TLS 1.3 alone under `--secure` or where an `http.*` call says `tls_min: "1.3"`, post-quantum key exchange alone where it says `post_quantum: "require"`; an `http.*` answer says what it settled on (`tls`) *(all since 0.9.4)* | safe against recording where the other side takes the hybrid; `post_quantum: "require"` refuses a server that does not |
-| PostgreSQL and MySQL/MariaDB on another machine | TLS, checked by default (`verify-full`; TLS required), the hybrid offered first | as the database server allows: one that knows no hybrid group gets a classical one |
+| PostgreSQL and MySQL/MariaDB on another machine | TLS, checked by default (`verify-full`; TLS required), the hybrid offered first; TLS 1.3 alone under `--secure` or where the URL says `tls_min=1.3`, and for PostgreSQL post-quantum key exchange alone where it says `post_quantum=require` *(since 0.9.4)* | as the database server allows: one that knows no hybrid group gets a classical one, and a PostgreSQL URL with `post_quantum=require` refuses it |
 | Session cookies, calls between a system's services, cluster announcements, MCP token digests | HMAC-SHA256 under keys derived from `QUILLO_SECRET` (or `QUILLO_SERVICE_SECRET`), compared in constant time | safe with a secret of 32 random bytes, which is what the start asks for |
 | Passwords: `crypto.hash_password` | Argon2id, salted | safe |
 | `crypto.token()`, ids | 32 bytes from the operating system | safe |

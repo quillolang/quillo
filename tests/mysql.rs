@@ -157,6 +157,125 @@ fn mysql_over_tls() {
     assert_eq!(try_run(at("127.0.0.1", String::new())).unwrap(), "");
 }
 
+/// FEEDBACK125.md, Q-2033 (branch feedback123-130): a link is held to TLS 1.3 by
+/// `tls_min=1.3` in its URL, or by `--secure`. The driver makes its own handshake, so the
+/// server is asked what the link is on before a statement of the program's goes over it.
+#[test]
+fn q2033_a_link_is_held_to_tls_13() {
+    let tls = |name: &str, more: &'static [&'static str]| {
+        server_with(name, |dir| {
+            certificates(dir);
+            let f = |n: &str| dir.join(n).display().to_string();
+            let mut args = vec![format!("--ssl-ca={}", f("ca.pem")), format!("--ssl-cert={}", f("server.crt")), format!("--ssl-key={}", f("server.key"))];
+            args.extend(more.iter().map(|a| a.to_string()));
+            args
+        })
+    };
+    let Some(old) = tls("myold", &["--tls-version=TLSv1.2"]) else {
+        eprintln!("skipping: no MariaDB server (mariadbd, mariadb-install-db) was found");
+        return;
+    };
+    let new = tls("mynew", &[]).unwrap();
+    let version = "db.one(\"show session status like 'Ssl_version'\")";
+    // The TLS version in use, or the error connecting.
+    let try_run = |url: String| -> Result<String, String> {
+        let src = format!("let o = db.open(\"{}\")\nlet r = is_err(o) ? o : {}\nis_err(r) ? \"error: \" + str(r.error) : r.Value", url, version);
+        let out = Interp::new(".").load_source(&src, "my.qwe").map(|v| v.display().to_string()).map_err(|e| e.to_string())?;
+        out.strip_prefix("error: ").map_or(Ok(out.clone()), |e| Err(e.to_string()))
+    };
+    let at = |s: &Server, q: &str| format!("mysql://root@127.0.0.1:{}/mysql?{}", s.port, q);
+    let no_13 = |s: &Server, from: &str| format!("cannot connect to MySQL at 127.0.0.1:{} (database mysql): the server has no TLS 1.3, and {} takes nothing older", s.port, from);
+
+    // No word: a server on TLS 1.2 is taken, as before; and `tls_min=1.2` says the same.
+    assert_eq!(try_run(at(&old, "require_ssl=true&verify_ca=false")).unwrap(), "TLSv1.2");
+    assert_eq!(try_run(at(&old, "require_ssl=true&verify_ca=false&tls_min=1.2")).unwrap(), "TLSv1.2");
+    assert_eq!(try_run(at(&old, "require_ssl=true&verify_ca=false&post_quantum=prefer")).unwrap(), "TLSv1.2");
+    assert_eq!(try_run(at(&old, "post_quantum=prefer&tls_min=1.2")).unwrap(), "", "neither word asks for TLS");
+    // `tls_min=1.3`: refused, with what held it and what the link was on; the word asks
+    // for TLS by itself on this machine, where nothing said is none.
+    for words in ["require_ssl=true&verify_ca=false&tls_min=1.3", "verify_ca=false&tls_min=1.3"] {
+        let e = try_run(at(&old, words)).expect_err(words);
+        assert_eq!(e, format!("db: {} (this link was on TLS 1.2)", no_13(&old, "the URL (`tls_min=1.3`)")), "{}", words);
+    }
+    // What this driver cannot hold is said before anything is connected to.
+    let e = try_run(at(&old, "verify_ca=false&post_quantum=require")).expect_err("post_quantum");
+    assert!(e.starts_with("db: post_quantum=require cannot be held on a MySQL or MariaDB link"), "{}", e);
+    // A server with TLS 1.3 is on it, with the word or without.
+    assert_eq!(try_run(at(&new, "verify_ca=false&tls_min=1.3")).unwrap(), "TLSv1.3");
+    assert_eq!(try_run(at(&new, "require_ssl=true&verify_ca=false")).unwrap(), "TLSv1.3");
+    assert_eq!(try_run(at(&new, "")).unwrap(), "", "nothing said on this machine: no TLS, as before");
+
+    // Not one statement of the program's reaches a server the link is refused on: the
+    // table is not made, by `db.exec` straight after `db.open` or by a migration's lock.
+    let refused = Interp::new(".").load_source(&format!("db.open(\"{}\")\ndb.exec(\"create table mysql.q2033 (n int)\")\n", at(&old, "verify_ca=false&tls_min=1.3")), "w.qwe");
+    let said = refused.map(|v| v.display().to_string()).unwrap_or_else(|e| e.to_string());
+    assert!(said.contains("the server has no TLS 1.3"), "{}", said);
+    let tables = format!("db.open(\"{}\")\ndb.one(\"select count(*) as n from information_schema.tables where table_name = 'q2033'\").n", at(&old, ""));
+    assert_eq!(Interp::new(".").load_source(&tables, "t.qwe").unwrap().display().to_string(), "0");
+
+    // A held link asks once for a connection, not once a statement: 60 statements cost
+    // the server a handful of asks (one a connection of the pool), far from 60.
+    let asks = |s: &Server| -> i64 {
+        let src = format!("db.open(\"{}\")\nint(db.one(\"show global status like 'Com_show_status'\").Value)", at(s, ""));
+        Interp::new(".").load_source(&src, "n.qwe").unwrap().display().to_string().parse().unwrap()
+    };
+    let before = asks(&new);
+    let many = format!("db.open(\"{}\")\nlet ones = for i in 0..60 {{ db.one(\"select 1 as one\").one }}\nlen(ones | filter((x) => x == 1))", at(&new, "verify_ca=false&tls_min=1.3"));
+    assert_eq!(Interp::new(".").load_source(&many, "many.qwe").unwrap().display().to_string(), "60");
+    let asked = asks(&new) - before - 1;
+    assert!((1..=10).contains(&asked), "{} asks for 60 statements", asked);
+    // In a transaction too: the connection it takes is held before its first statement.
+    let tx = format!("db.open(\"{}\")\ndb.transaction(() => db.one(\"show session status like 'Ssl_version'\").Value)", at(&new, "verify_ca=false&tls_min=1.3"));
+    assert_eq!(Interp::new(".").load_source(&tx, "tx.qwe").unwrap().display().to_string(), "TLSv1.3");
+    let tx = format!("db.open(\"{}\")\n", at(&old, "require_ssl=true&verify_ca=false"));
+    assert!(Interp::new(".").load_source(&tx, "tx.qwe").is_ok());
+
+    // The same hold on each way a connection is taken: the database made first (a
+    // tenant's), a database claimed, the wait a request's transaction makes, and what
+    // `/_quillo/ready` asks of a tenant's server.
+    let held = "verify_ca=false&tls_min=1.3";
+    let named = |s: &Server, db: &str, q: &str| format!("mysql://root@127.0.0.1:{}/{}?{}", s.port, db, q);
+    let pool = quillo::my::Pool::open_as(&named(&new, "q2033_made", held), true).unwrap_or_else(|e| panic!("{}", e));
+    let c = quillo::pg::runtime().block_on(pool.checkout_later()).unwrap_or_else(|e| panic!("{}", e));
+    drop(c);
+    drop(pool.checkout().unwrap_or_else(|e| panic!("{}", e)));
+    assert_eq!(quillo::my::Pool::claim(&named(&new, "q2033_claimed", held)), Ok(true));
+    assert_eq!(quillo::my::Pool::claim(&named(&new, "q2033_claimed", held)), Ok(false));
+    assert!(quillo::my::logs_in(&named(&new, "q2033_none", held)));
+    for (db, how) in [("q2033_old_made", true), ("mysql", false)] {
+        let e = quillo::my::Pool::open_as(&named(&old, db, held), how).err().expect("refused");
+        assert!(e.contains("the server has no TLS 1.3"), "{}", e);
+    }
+    assert!(quillo::my::Pool::claim(&named(&old, "q2033_old_claimed", held)).unwrap_err().contains("the server has no TLS 1.3"));
+    assert!(!quillo::my::logs_in(&named(&old, "mysql", held)), "a server the link is refused on is not ready");
+    assert!(quillo::my::logs_in(&named(&old, "mysql", "require_ssl=true&verify_ca=false")));
+    // Refused before the statement: neither database was made on the old server.
+    let made = format!("db.open(\"{}\")\ndb.one(\"select count(*) as n from information_schema.schemata where schema_name like 'q2033%'\").n", at(&old, ""));
+    assert_eq!(Interp::new(".").load_source(&made, "made.qwe").unwrap().display().to_string(), "0");
+    let made = format!("db.open(\"{}\")\ndb.one(\"select count(*) as n from information_schema.schemata where schema_name like 'q2033%'\").n", at(&new, ""));
+    assert_eq!(Interp::new(".").load_source(&made, "made.qwe").unwrap().display().to_string(), "2");
+
+    // `--secure` holds every link that has TLS, and its refusal names the way in:
+    // `tls_min=1.2` in the URL, for this one server.
+    let d = old.dir.join("run");
+    std::fs::create_dir_all(&d).unwrap();
+    let run = |s: &Server, words: &str, how: &[&str]| -> String {
+        std::fs::write(d.join("open.qwe"), format!("let o = db.open(\"{}\")\nprint(is_err(o) ? o : {}.Value)\n", at(s, words), version)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "open.qwe"]).args(how).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(Stdio::null()).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)).replace("\\\"", "\"")
+    };
+    assert_eq!(run(&old, "require_ssl=true&verify_ca=false", &[]).trim(), "TLSv1.2");
+    let said = run(&old, "require_ssl=true&verify_ca=false", &["--secure"]);
+    assert!(said.contains(&format!("{}; `tls_min=1.2` in the database's URL lets this server in (this link was on TLS 1.2)", no_13(&old, "--secure"))), "{}", said);
+    assert_eq!(run(&old, "require_ssl=true&verify_ca=false&tls_min=1.2", &["--secure"]).trim(), "TLSv1.2");
+    assert_eq!(run(&new, "require_ssl=true&verify_ca=false", &["--secure"]).trim(), "TLSv1.3");
+    // The URL's own word is the one named when both hold it.
+    let said = run(&old, "verify_ca=false&tls_min=1.3", &["--secure"]);
+    assert!(said.contains(&no_13(&old, "the URL (`tls_min=1.3`)")) && !said.contains("lets this server in"), "{}", said);
+    // A link with no TLS is not `--secure`'s to hold (this machine's own server).
+    assert_eq!(run(&new, "", &["--secure"]).trim(), "");
+}
+
 /// One server for every scenario.
 #[test]
 fn mysql() {

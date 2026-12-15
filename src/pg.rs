@@ -807,11 +807,30 @@ fn take_options(url: &str) -> Result<Options, String> {
                     _ => return Err(format!("bad sslmode: {:?} (disable, prefer, require, verify-ca or verify-full)", v)),
                 })
             }
+            // What the link's TLS may settle on, as an `http.*` call says it (FEEDBACK125.md,
+            // Q-2033; branch feedback123-130; the user's decision of 2026-12-15).
+            Some(("tls_min", v)) => {
+                o.tls.min13 = Some(match v {
+                    "1.2" => false,
+                    "1.3" => true,
+                    _ => return Err(format!("bad tls_min: {:?} (1.2 or 1.3)", v)),
+                })
+            }
+            Some(("post_quantum", v)) => {
+                o.tls.pq = match v {
+                    "prefer" => false,
+                    "require" => true,
+                    _ => return Err(format!("bad post_quantum: {:?} (prefer or require)", v)),
+                }
+            }
             Some(("sslrootcert", _)) => o.tls.root = Some(value()),
             Some(("sslcert", _)) => o.tls.cert = Some(value()),
             Some(("sslkey", _)) => o.tls.key = Some(value()),
             _ => rest.push(pair),
         }
+    }
+    if o.tls.pq && o.tls.min13 == Some(false) {
+        return Err("post_quantum=require with tls_min=1.2: TLS 1.2 has no post-quantum key exchange, so the link is on TLS 1.3 or it is not made; say one of the two".into());
     }
     o.url = if rest.is_empty() { base.to_string() } else { format!("{}?{}", base, rest.join("&")) };
     Ok(o)
@@ -825,7 +844,16 @@ fn take_options(url: &str) -> Result<Options, String> {
 /// (found by FEEDBACK49.md, Q-602, which made the failed `db.open` stop the program; branch
 /// main).
 #[derive(Clone)]
-pub struct Connector(tokio_postgres_rustls::MakeRustlsConnect);
+pub struct Connector(tokio_postgres_rustls::MakeRustlsConnect, Option<Arc<Held>>);
+
+/// A link's floor, and who set it: what a handshake it ended is said with (FEEDBACK125.md,
+/// Q-2033; branch feedback123-130). The server's alert alone ("received fatal alert:
+/// ProtocolVersion") names neither the floor nor the way past it.
+pub struct Held {
+    floor: crate::tls::Floor,
+    from: String,
+    way_in: &'static str,
+}
 
 impl<S> tokio_postgres::tls::MakeTlsConnect<S> for Connector
 where
@@ -837,12 +865,12 @@ where
     type Error = std::convert::Infallible;
 
     fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
-        Ok(Named(self.0.make_tls_connect(domain).ok()))
+        Ok(Named(self.0.make_tls_connect(domain).ok(), self.1.clone()))
     }
 }
 
 /// A connector for a host, or none for a name TLS cannot check.
-pub struct Named<T>(Option<T>);
+pub struct Named<T>(Option<T>, Option<Arc<Held>>);
 
 impl<S, T> tokio_postgres::tls::TlsConnect<S> for Named<T>
 where
@@ -857,7 +885,16 @@ where
         match self.0 {
             Some(t) => {
                 let f = t.connect(stream);
-                Box::pin(async move { f.await.map_err(Into::into) })
+                let held = self.1;
+                Box::pin(async move {
+                    f.await.map_err(|e| {
+                        let e: Self::Error = e.into();
+                        match held.and_then(|h| h.floor.refusal(&e.to_string(), &h.from, h.way_in)) {
+                            Some(words) => words.into(),
+                            None => e,
+                        }
+                    })
+                })
             }
             None => Box::pin(async { Err("TLS cannot check this host's name (a Unix socket has none): connect without TLS, sslmode=disable".into()) }),
         }
@@ -894,6 +931,12 @@ struct Tls {
     root: Option<String>,
     cert: Option<String>,
     key: Option<String>,
+    /// `tls_min` as the URL said it (`Some(true)`: 1.3) and whether it said
+    /// `post_quantum=require`: what the link's handshake may settle on, as an `http.*` call
+    /// says it; with neither, TLS 1.3 under `--secure` (FEEDBACK125.md, Q-2033; branch
+    /// feedback123-130).
+    min13: Option<bool>,
+    pq: bool,
 }
 
 /// How a server's certificate is checked.
@@ -927,7 +970,31 @@ impl Tls {
             Some(m) => m,
             None if socket => SslMode::Disable,
             None if remote || self.root.as_deref() == Some("system") => SslMode::VerifyFull,
+            // A URL that holds the link's TLS asks for TLS: `prefer` would take a server
+            // on this machine that has none, in the clear (FEEDBACK125.md, Q-2033; branch
+            // feedback123-130).
+            None if self.strict() => SslMode::Require,
             None => SslMode::Prefer,
+        }
+    }
+
+    /// Whether the URL holds the link to more than TLS 1.2: `tls_min=1.3` or
+    /// `post_quantum=require`.
+    fn strict(&self) -> bool {
+        self.pq || self.min13 == Some(true)
+    }
+
+    /// The floor of the link's handshake: the URL's, else the run's (`--secure`).
+    fn floor(&self) -> crate::tls::Floor {
+        crate::tls::Floor::said(self.min13, self.pq)
+    }
+
+    /// What set the floor, for a refusal's words.
+    fn floor_from(&self) -> String {
+        match (self.pq, self.min13) {
+            (true, _) => "the URL (`post_quantum=require`)".to_string(),
+            (false, Some(true)) => "the URL (`tls_min=1.3`)".to_string(),
+            _ => crate::policy::secure_from(),
         }
     }
 
@@ -946,18 +1013,34 @@ impl Tls {
     fn settle(&self, config: &mut tokio_postgres::Config) -> Result<Connector, String> {
         use tokio_postgres::config::SslMode as Driver;
         let mode = self.mode_for(config);
+        // A link with no TLS, or one that may end without it, cannot be held to one
+        // (FEEDBACK125.md, Q-2033; branch feedback123-130).
+        if self.strict() && matches!(mode, SslMode::Disable | SslMode::Prefer) {
+            let word = if self.pq { "post_quantum=require" } else { "tls_min=1.3" };
+            return Err(match self.mode {
+                Some(SslMode::Prefer) => format!("{} with sslmode=prefer: a server with no TLS would be taken in the clear; say sslmode=require or more", word),
+                Some(_) => format!("{} with sslmode=disable: the link has no TLS to hold", word),
+                None => format!("{}: a link over a Unix socket has no TLS to hold; leave it out", word),
+            });
+        }
         config.ssl_mode(match mode {
             SslMode::Disable => Driver::Disable,
             SslMode::Prefer => Driver::Prefer,
             _ => Driver::Require,
         });
-        self.client_config(mode).map(|c| Connector(tokio_postgres_rustls::MakeRustlsConnect::new(c)))
+        let floor = self.floor();
+        // The words of a handshake the floor ended, made where there is a floor.
+        let held = (floor != crate::tls::Floor::default()).then(|| Arc::new(Held { floor, from: self.floor_from(), way_in: if self.strict() { "" } else { crate::tls::WAY_IN_URL } }));
+        self.client_config(mode).map(|c| Connector(tokio_postgres_rustls::MakeRustlsConnect::new(c), held))
     }
 
     fn client_config(&self, mode: SslMode) -> Result<rustls::ClientConfig, String> {
-        let provider = crate::tls::provider();
+        // The versions and the key exchanges the link's floor leaves (FEEDBACK125.md, Q-2033;
+        // branch feedback123-130): the provider's own, and both versions, without one.
+        let floor = self.floor();
+        let provider = floor.provider();
         let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(floor.versions())
             .map_err(|e| e.to_string())?
             .dangerous()
             .with_custom_certificate_verifier(self.verifier(mode, provider)?);
@@ -1165,7 +1248,7 @@ pub(crate) fn connect_failed(hosts: &[tokio_postgres::config::Host], ports: &[u1
 
 /// The options a PostgreSQL URL takes: the driver's, and Quillo's own (`take_options`).
 const URL_OPTIONS: &[&str] = &[
-    "sslmode", "schema", "pool_size", "options", "sslrootcert", "sslcert", "sslkey", "open_tenants", "user", "password", "dbname",
+    "sslmode", "schema", "pool_size", "options", "sslrootcert", "sslcert", "sslkey", "tls_min", "post_quantum", "open_tenants", "user", "password", "dbname",
     "application_name", "sslnegotiation", "host", "hostaddr", "port", "connect_timeout", "tcp_user_timeout", "keepalives",
     "keepalives_idle", "keepalives_interval", "keepalives_retries", "target_session_attrs", "channel_binding", "load_balance_hosts",
 ];
@@ -3308,7 +3391,7 @@ mod tests {
     fn tls_options_leave_the_url_and_say_what_is_checked() {
         let o = take_options("postgres://u@h/db?sslmode=verify-ca&sslrootcert=%2Fetc%2Fdb%20ca.pem&connect_timeout=5&sslcert=/c.pem&sslkey=/k.pem").unwrap();
         assert_eq!(o.url, "postgres://u@h/db?connect_timeout=5");
-        assert_eq!(o.tls, Tls { mode: Some(SslMode::VerifyCa), root: Some("/etc/db ca.pem".into()), cert: Some("/c.pem".into()), key: Some("/k.pem".into()) });
+        assert_eq!(o.tls, Tls { mode: Some(SslMode::VerifyCa), root: Some("/etc/db ca.pem".into()), cert: Some("/c.pem".into()), key: Some("/k.pem".into()), min13: None, pq: false });
         let t = |root: Option<&str>| Tls { root: root.map(str::to_string), ..Tls::default() };
         assert_eq!(t(None).check(SslMode::VerifyFull), Check::ChainAndName);
         assert_eq!(t(None).check(SslMode::Require), Check::Nothing);
@@ -3324,6 +3407,83 @@ mod tests {
         assert!(err(Tls { cert: Some("/c.pem".into()), ..Tls::default() }, SslMode::Require).contains("go together"));
         assert!(t(None).client_config(SslMode::VerifyFull).is_ok());
         assert!(t(None).client_config(SslMode::Require).is_ok());
+    }
+
+    // FEEDBACK125.md, Q-2033 (branch feedback123-130): the URL's `tls_min` and `post_quantum`.
+    #[test]
+    fn q2033_the_url_says_what_the_links_tls_may_settle_on() {
+        let tls = |query: &str| take_options(&format!("postgres://u@db.example.com/app?{}", query)).map(|o| (o.tls, o.url));
+        // Read, and not handed on to the driver, which has no such options.
+        let (t, url) = tls("tls_min=1.3&connect_timeout=5&post_quantum=require").unwrap();
+        assert_eq!((t.min13, t.pq, url.as_str()), (Some(true), true, "postgres://u@db.example.com/app?connect_timeout=5"));
+        assert_eq!(tls("tls_min=1.2").unwrap().0.min13, Some(false));
+        assert_eq!(tls("post_quantum=prefer").unwrap().0, Tls::default());
+        assert_eq!(tls("sslmode=require").unwrap().0.min13, None);
+        // Each is one of its two words.
+        for wrong in ["tls_min=1.1", "tls_min=1.4", "tls_min=", "tls_min=TLSv1.3", "tls_min=13"] {
+            assert!(tls(wrong).unwrap_err().starts_with("bad tls_min: "), "{}", wrong);
+        }
+        assert_eq!(tls("tls_min=1.0").unwrap_err(), "bad tls_min: \"1.0\" (1.2 or 1.3)");
+        for wrong in ["post_quantum=required", "post_quantum=true", "post_quantum=", "post_quantum=Require"] {
+            assert!(tls(wrong).unwrap_err().starts_with("bad post_quantum: "), "{}", wrong);
+        }
+        assert_eq!(tls("post_quantum=yes").unwrap_err(), "bad post_quantum: \"yes\" (prefer or require)");
+        // The two that cannot both hold, in either order.
+        for both in ["tls_min=1.2&post_quantum=require", "post_quantum=require&tls_min=1.2"] {
+            assert!(tls(both).unwrap_err().starts_with("post_quantum=require with tls_min=1.2: TLS 1.2 has no post-quantum key exchange"), "{}", both);
+        }
+        assert!(tls("tls_min=1.2&post_quantum=prefer").is_ok() && tls("tls_min=1.3&post_quantum=require").is_ok());
+        // `quillo`'s list of the URL's options has both: a misspelt one is still named.
+        assert!(URL_OPTIONS.contains(&"tls_min") && URL_OPTIONS.contains(&"post_quantum"));
+        assert_eq!(url_refused("postgres://h/db?tls_minimum=1.3", "invalid connection string"), "the PostgreSQL URL has no option `tls_minimum` (it takes sslmode, schema, pool_size, options, …)");
+    }
+
+    #[test]
+    fn q2033_a_floor_in_the_url_is_the_handshakes_and_asks_for_tls() {
+        let of = |url: &str| {
+            let o = take_options(url).unwrap();
+            let c: tokio_postgres::Config = o.url.parse().unwrap();
+            (o.tls.clone(), o.tls.mode_for(&c), c)
+        };
+        // No word, no `--secure` (this process's tests run under none): no floor, as before.
+        let (t, mode, _) = of("postgres://u@localhost/app");
+        assert_eq!((t.floor(), t.strict(), mode), (crate::tls::Floor::default(), false, SslMode::Prefer));
+        let (t, _, _) = of("postgres://u@localhost/app?tls_min=1.2&post_quantum=prefer");
+        assert_eq!((t.floor(), t.strict()), (crate::tls::Floor::default(), false));
+        // On this machine `prefer` is the default, which takes a server with no TLS: a URL
+        // that holds the TLS asks for it. On another machine it is checked in full, as before.
+        for word in ["tls_min=1.3", "post_quantum=require", "tls_min=1.3&post_quantum=require"] {
+            let (t, mode, _) = of(&format!("postgres://u@localhost/app?{}", word));
+            assert_eq!((t.strict(), mode), (true, SslMode::Require), "{}", word);
+            assert_eq!(of(&format!("postgres://u@db.example.com/app?{}", word)).1, SslMode::VerifyFull, "{}", word);
+            assert_eq!(of(&format!("postgres://u@localhost/app?sslmode=verify-ca&sslrootcert=/ca.pem&{}", word)).1, SslMode::VerifyCa, "{}", word);
+        }
+        let (t, _, _) = of("postgres://u@localhost/app?tls_min=1.3");
+        assert_eq!((t.floor(), t.floor_from()), (crate::tls::Floor { min13: true, pq: false }, "the URL (`tls_min=1.3`)".to_string()));
+        let (t, _, _) = of("postgres://u@localhost/app?post_quantum=require");
+        assert_eq!((t.floor(), t.floor_from()), (crate::tls::Floor { min13: true, pq: true }, "the URL (`post_quantum=require`)".to_string()));
+        assert_eq!(of("postgres://u@localhost/app").0.floor_from(), "--secure");
+        // The handshake's settings are the floor's: one version, and with `post_quantum=require`
+        // no classical group.
+        let config = |word: &str| of(&format!("postgres://u@localhost/app?sslmode=require&{}", word)).0.client_config(SslMode::Require).unwrap();
+        let groups = |c: &rustls::ClientConfig| -> Vec<String> { c.crypto_provider().kx_groups.iter().map(|g| format!("{:?}", g.name())).collect() };
+        assert_eq!(groups(&config("connect_timeout=5")), crate::tls::groups());
+        assert_eq!(groups(&config("tls_min=1.3")), crate::tls::groups());
+        assert_eq!(groups(&config("post_quantum=require")), ["X25519MLKEM768", "secp256r1MLKEM768", "secp384r1MLKEM1024", "MLKEM1024", "MLKEM768"]);
+        // A link that has no TLS, or may end without it, cannot be held: said before connecting.
+        let refused = |url: &str| {
+            let (t, _, mut c) = of(url);
+            t.settle(&mut c).err().unwrap_or_default()
+        };
+        assert_eq!(refused("postgres://u@localhost/app?sslmode=disable&tls_min=1.3"), "tls_min=1.3 with sslmode=disable: the link has no TLS to hold");
+        assert_eq!(refused("postgres://u@db.example.com/app?sslmode=disable&post_quantum=require"), "post_quantum=require with sslmode=disable: the link has no TLS to hold");
+        assert_eq!(refused("postgres://u@localhost/app?sslmode=prefer&tls_min=1.3"), "tls_min=1.3 with sslmode=prefer: a server with no TLS would be taken in the clear; say sslmode=require or more");
+        #[cfg(unix)]
+        assert_eq!(refused("postgres://u@%2Ftmp%2Fpg:5432/app?post_quantum=require"), "post_quantum=require: a link over a Unix socket has no TLS to hold; leave it out");
+        // What holds nothing is no refusal: `tls_min=1.2`, with any mode, and a floor with TLS.
+        for fine in ["sslmode=disable&tls_min=1.2", "sslmode=prefer&tls_min=1.2&post_quantum=prefer", "tls_min=1.3", "sslmode=require&post_quantum=require"] {
+            assert_eq!(refused(&format!("postgres://u@localhost/app?{}", fine)), "", "{}", fine);
+        }
     }
 
     /// The certificates a server could present, checked as each mode does
