@@ -69,7 +69,10 @@ postgres = { version = "0.19", features = ["with-serde_json-1"] }
 tokio-postgres-rustls = "0.13"
 # aws-lc-rs for the hybrid post-quantum key exchange, X25519MLKEM768, offered first
 # (FEEDBACK117.md, Q-1870 and Q-1871; branch feedback117): src/tls.rs.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+# 0.23.49 at least: `kx::SECP384R1MLKEM1024` is read by name (FEEDBACK125.md, Q-2037). Said here
+# so that a lock file of its own that lags (mobile/quillo-mobile's did, and the phone apps did
+# not build) is moved by cargo and not left to fail in src/tls.rs.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 h2 = "0.4"
 http = "1"
