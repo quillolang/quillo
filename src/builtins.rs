@@ -6783,26 +6783,25 @@ fn js_new(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 fn js_on_server(it: &mut Interp, f: &str, args: Vec<Value>, line: u32) -> R {
     match args.first() {
         Some(Value::Str(_) | Value::Css(_)) if it.in_component => Ok(Value::Nil),
-        Some(Value::Str(_) | Value::Css(_)) => {
-            // Where it is, as the request or the start says (Q-1650).
-            let rpc = match (&it.current_request, &it.pending_request) {
-                (Some(Value::Map(m)), _) => match m.get("path") {
-                    Some(Value::Str(p)) => Some(p.starts_with("/_quillo/rpc/")),
-                    _ => Some(false),
-                },
-                (_, Some(p)) => Some(p.path().starts_with("/_quillo/rpc/")),
-                (Some(_), None) => Some(false),
-                (None, None) => None,
-            };
-            let place = match rpc {
-                Some(true) => "a `server fn`",
-                Some(false) => "a route",
-                None if crate::value::loading() => "the top level",
-                None => "this code",
-            };
-            fail(line, js_on_the_server(f, place))
-        }
+        Some(Value::Str(_) | Value::Css(_)) => fail(line, js_on_the_server(f, server_place(it))),
         _ => fail(line, "`js` takes the name of what it calls first: js(\"Chart\", ...)"),
+    }
+}
+
+/// Where code that is not a component's runs, as the request or the start says (Q-1650): "a
+/// route", "a `server fn`", "the top level".
+pub(crate) fn server_place(it: &Interp) -> &'static str {
+    let rpc = match (&it.current_request, &it.pending_request) {
+        (Some(Value::Map(m)), _) => Some(matches!(m.get("path"), Some(Value::Str(p)) if p.starts_with("/_quillo/rpc/"))),
+        (_, Some(p)) => Some(p.path().starts_with("/_quillo/rpc/")),
+        // No request at all is the start; one that is no map names no path.
+        (now, None) => now.as_ref().map(|_| false),
+    };
+    match rpc {
+        Some(true) => "a `server fn`",
+        Some(false) => "a route",
+        None if crate::value::loading() => "the top level",
+        None => "this code",
     }
 }
 

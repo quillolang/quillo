@@ -167,42 +167,52 @@ fn compiled_with<'a>(it: &'a Interp, roots: Option<&[String]>, lazy_chunks: &Has
 }
 
 /// The components a compile made: the roots and every one they show.
+/// Names that run text as code or HTML, whatever they are reached through (`js_path_problem`).
+const TEXT_AS_CODE: &[&str] = &[
+    "eval",
+    "Function",
+    "setTimeout",
+    "setInterval",
+    "execScript",
+    "insertAdjacentHTML",
+    "setHTMLUnsafe",
+    "parseHTMLUnsafe",
+    "createContextualFragment",
+    "write",
+    "writeln",
+    "constructor",
+    "__proto__",
+];
+/// Functions that call or change another with no check of Quillo's between (`js_path_problem`).
+const AROUND: &[&str] = &[
+    "Reflect.apply",
+    "Reflect.construct",
+    "Reflect.get",
+    "Reflect.set",
+    "Reflect.defineProperty",
+    "Reflect.setPrototypeOf",
+    "Reflect.getOwnPropertyDescriptor",
+    "Object.assign",
+    "Object.defineProperty",
+    "Object.defineProperties",
+    "Object.setPrototypeOf",
+    "Object.getOwnPropertyDescriptor",
+    "Object.getOwnPropertyDescriptors",
+    "DOMParser",
+];
+
+/// Whether a dotted name that ends in `last` may be one `js_path_problem` refuses: the quick look
+/// the check takes before it writes a chain's whole name out (FEEDBACK124.md, Q-2014; branch
+/// feedback123-130). True for more than are refused, never false for one.
+pub(crate) fn js_last_may_be_refused(last: &str) -> bool {
+    TEXT_AS_CODE.contains(&last) || matches!(last, "call" | "apply" | "bind") || AROUND.iter().any(|a| a.rsplit('.').next() == Some(last))
+}
+
 /// Why `js(path)` or `js_new(path)` is refused, if it is: what runs text as code, and the
 /// ways around the checks the runtime makes on the page's functions (setting any property,
 /// calling with any `this`, parsing markup). `quillo check` asks the same, so it says what
 /// `quillo run` would (FEEDBACK28.md, Q-347; branch feedback29-fixes).
 pub(crate) fn js_path_problem(f: &str, path: &str) -> Option<String> {
-    const TEXT_AS_CODE: &[&str] = &[
-        "eval",
-        "Function",
-        "setTimeout",
-        "setInterval",
-        "execScript",
-        "insertAdjacentHTML",
-        "setHTMLUnsafe",
-        "parseHTMLUnsafe",
-        "createContextualFragment",
-        "write",
-        "writeln",
-        "constructor",
-        "__proto__",
-    ];
-    const AROUND: &[&str] = &[
-        "Reflect.apply",
-        "Reflect.construct",
-        "Reflect.get",
-        "Reflect.set",
-        "Reflect.defineProperty",
-        "Reflect.setPrototypeOf",
-        "Reflect.getOwnPropertyDescriptor",
-        "Object.assign",
-        "Object.defineProperty",
-        "Object.defineProperties",
-        "Object.setPrototypeOf",
-        "Object.getOwnPropertyDescriptor",
-        "Object.getOwnPropertyDescriptors",
-        "DOMParser",
-    ];
     let last = path.rsplit('.').next().unwrap_or("");
     if TEXT_AS_CODE.contains(&last) {
         let instead = match last {
@@ -5108,7 +5118,17 @@ impl<'a> Compiler<'a> {
             return self.err("`request` is only available on the server; pass what you need as a prop");
         }
         let Some(v) = lookup(&self.it.globals, name) else {
-            return self.err(format!("unknown name `{}`{}", name, crate::error::removed_note(name)));
+            // The browser's own, read by itself (`let d = document`): what the page has under
+            // that name, as `js("document")` reads it (FEEDBACK124.md, Q-2011; branch
+            // feedback123-130).
+            if self.browser_root(name) {
+                self.js_name("js", Some(&Expr::Lit(Lit::Str(name.into()))))?;
+                let r = (format!("B.js_value({})", js_str(name)), false);
+                self.globals.insert(name.to_string(), r.clone());
+                return Ok(r);
+            }
+            let hint = crate::check::browser_name_hint(name).unwrap_or_default();
+            return self.err(format!("unknown name `{}`{}{}", name, crate::error::removed_note(name), hint));
         };
         let js = format!("G[{}]", js_str(name));
         // A library's name: what its script defined on the page (branch js-libraries).
@@ -7910,6 +7930,12 @@ impl<'a> Compiler<'a> {
     fn lib_path(&mut self, e: &Expr) -> Result<Option<String>, QuilloError> {
         match e {
             Expr::Ident(n, _) => {
+                // One of the browser's own (`document`, `URL`), where nothing of the program's
+                // or of Quillo's has the name: its own name is its path on the page
+                // (FEEDBACK124.md, Q-2011 and Q-2013; branch feedback123-130).
+                if self.browser_root(n) {
+                    return Ok(Some(n.to_string()));
+                }
                 if !self.it.js_libs.contains_key(n.as_str()) {
                     return Ok(None);
                 }
@@ -7931,6 +7957,11 @@ impl<'a> Compiler<'a> {
             Some(p) => ("js_new", p),
             None => ("js", path),
         };
+        // `Event("x")`: one of the browser's classes, made with `.new`, as the check says
+        // (FEEDBACK124.md, Q-2011; branch feedback123-130).
+        if f == "js" && path.starts_with(|c: char| c.is_ascii_uppercase()) && !path.contains('.') && crate::check::browser_root(path) && !self.it.js_libs.contains_key(path) {
+            return self.err(crate::check::browser_class_called(path));
+        }
         self.js_name(f, Some(&Expr::Lit(Lit::Str(path.into()))))?;
         let mut argv = vec![js_str(path)];
         argv.extend(pre);
@@ -8060,6 +8091,17 @@ impl<'a> Compiler<'a> {
 
     fn is_local(&self, name: &str) -> bool {
         self.ctxs.iter().any(|c| c.scopes.iter().any(|s| s.contains_key(name)))
+    }
+
+    /// Whether `name` here is one of the browser's roots (`check::browser_root`): no local, no
+    /// name of the program's or of Quillo's, no service and no page state has it (the order of
+    /// FEEDBACK124.md, Q-2013; branch feedback123-130).
+    fn browser_root(&self, name: &str) -> bool {
+        crate::check::browser_root(name)
+            && !self.is_local(name)
+            && lookup(&self.it.globals, name).is_none()
+            && !self.it.declared_services.iter().any(|s| s == name)
+            && !crate::value::page_state_named(&self.it.globals, name)
     }
 
     fn is_async_name(&mut self, name: &str) -> bool {

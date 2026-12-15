@@ -1,0 +1,17 @@
+// Q-2011 The browser's own names (`localStorage`, `document`, `navigator`) are unknown without `js(...)`
+// mode: check
+// open-when: unknown name `localStorage`
+// fixed-when: ok (1 route
+// From FEEDBACK124.md (found on 0.9.0, f0a37a4), a study: the same handler written with
+// `js(localStorage.setItem, ...)` and `js(document.documentElement)` passes `quillo check` today.
+
+component Theme() {
+    state dark = false
+    <button onclick={() => {
+        dark = !dark
+        localStorage.setItem("theme", dark ? "dark" : "light")
+        document.documentElement.dataset.theme = dark ? "dark" : "light"
+    }}>{dark ? "Dark" : "Light"}</button>
+}
+
+route GET / = <html><body><Theme/></body></html>

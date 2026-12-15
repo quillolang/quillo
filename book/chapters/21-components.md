@@ -1050,6 +1050,65 @@ route GET / = <html><body><Sales points={load_points()}/></body></html>
   build: `.umd.js`, `.min.js`, `.browser.js`). An ES module is below; an npm package
   needs a CDN that serves it as one.
 
+The browser's own objects and classes need no line at all *(since 0.9.4)*: `localStorage`,
+`document`, `navigator`, `URL` and the rest are written as JavaScript writes them, in the
+places a library's names are:
+
+```quillo
+component Theme() {
+    state dark = false
+    state wide = window.innerWidth              // set once the component is on the page
+    <button onclick={() => {
+        dark = !dark
+        localStorage.setItem("theme", dark ? "dark" : "light")
+        document.documentElement.dataset.theme = dark ? "dark" : "light"
+        let here = URL.new(location.href)       // new URL(location.href)
+        console.log(here.pathname, wide)
+    }}>{dark ? "Dark" : "Light"}</button>
+}
+```
+
+- The names are the page's objects (`window`, `document`, `navigator`, `location`,
+  `history`, `screen`, `localStorage`, `sessionStorage`, `console`, `performance`,
+  `indexedDB`, `caches`, `customElements`, `visualViewport`) and the classes of the Web
+  platform (`URL`, `URLSearchParams`, `AbortController`, `WebSocket`, `Blob`, `FormData`,
+  `Image`, `Notification`, the observers, the typed arrays and the like), which are made
+  with `.new`: `URL.new(href)`, `Uint8Array.new(4)`. `Image()` without it is an error
+  that says so.
+- A call is the call `js` makes, `localStorage.setItem(k, v)` as
+  `js("localStorage.setItem", k, v)` and `URL.new(href)` as `js_new("URL", href)`, with
+  the same checks and the same waiting for a Promise, so all that is said of `js` below
+  holds; `eval`, `document.write` and the like are refused here as there. A read gives
+  the value as the page has it (`window.innerWidth`, `Notification.permission`), as a
+  library's `Chart.version` does; one that is a Promise (`document.fonts.ready`) is
+  waited for by `js(document.fonts.ready)`.
+- A name of yours comes first, then Quillo's own, then the browser's: a parameter, a
+  `let`, a `state`, a function, a type, a builtin, a module or a `client` library's name
+  is what the word means wherever it reaches, and only a word nothing has is the
+  browser's. So `crypto` is Quillo's module (the browser's is `window.crypto`), a state
+  named `history` is the state, and a misspelt name is still an unknown name
+  (``unknown name `documnet` (did you mean `document`?)``).
+- The window's own functions and values are written with `window.`:
+  `window.alert("hi")`, `window.innerWidth`, `window.matchMedia(q)`, `window.fetch(url)`.
+  Bare, `alert` is an unknown name, and the error says how it is written.
+- JavaScript's language objects are not names: `Math`, `JSON`, `Date`, `Array`,
+  `Object`, `Promise`, `Number`, `String` and the like. Quillo has its own for each
+  (`math`, `json`, `date`, lists and maps, `int(x)`), which give the same answer on the
+  server and in the browser, and the error names the one to use. `js("Math.random")`
+  still reaches the page's.
+- They are the browser's: while the server renders a component each is null, and so is
+  what is read or called through it (`localStorage.getItem("k")`,
+  `location.pathname.split("/")`), as a library's names are. Read them in an event
+  handler, in `@mount` or in a `state`'s first value. `quillo check` warns of a `let`
+  from the page that the markup shows, as it does for `js`, and setting one in the
+  component's own body (`document.title = "x"`) is an error: set it in `@mount` or a
+  handler.
+- Where code runs on the server alone, one is an error, in `quillo check` and when it
+  runs: in a route, a `server fn` and at the top level (`` `document` is the browser's,
+  and a route runs on the server: use it in a component's event handler or @mount ``).
+  A plain `fn` that reads one may be called by a component; a route that calls it is
+  told at the call.
+
 An ES module (`import`/`export`) gives names by exporting them, and `module` after the
 first word takes them. Nothing goes on `window`: what the module exports is kept in Quillo's runtime, where
 the page's scripts cannot reach or replace it, and is called as any library is:
@@ -1119,8 +1178,10 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   a standard browser global (did you mean `AudioContext`?) ```); the typed arrays
   (`Float32Array`, `Uint16Array`), the graphics and audio classes and the window's own
   values are known to it *(since 0.9.4, FEEDBACK128: `js_new("Float32Array", xs)` was asked
-  whether it meant `Float64Array`)*. A library's
-  name from `use` is the same call written as JavaScript reads, with the same checks.
+  whether it meant `Float64Array`)*. The name may be written without its quotes,
+  `js(navigator.clipboard.writeText, text)`. A library's name from `use`, and one of
+  the browser's own written bare (`localStorage.setItem(k, v)`, above), is the same call
+  written as JavaScript reads, with the same checks.
   The name is written in the code: one from data could reach anything on the page, so a variable is
   an error when the program loads, as are `eval`, `Function` and the like.
 - A map reaches the page's JavaScript as the object it is, but one holding a key that is

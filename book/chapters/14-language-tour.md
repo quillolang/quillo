@@ -87,6 +87,11 @@ Most expressions read as they would in JavaScript. The differences:
   (`split(s, ",", 2)`). A default is worked out at each call, in order,
   and may use the parameters before it (`fn page(n, size = n * 10)`).
 - `==` compares values deeply (`[1, 2] == [1, 2]`); there is no `===`.
+- The browser's objects and classes are written as in JavaScript, in a component's
+  handlers: `localStorage.setItem(k, v)`, `document.title = t`, `URL.new(href)` for
+  `new URL(href)` *(since 0.9.4)*. The window's own functions take `window.`
+  (`window.alert("hi")`), and `Math`, `JSON` and `Date` are Quillo's `math`, `json` and
+  `date`. See [JavaScript libraries](#javascript-libraries).
 - A map keeps its keys in the order they were set, where a JavaScript object lists keys
   like `"1"` first: `keys({ b: 1, "1": 2 })` is `["b", "1"]`, in the browser too.
 - There are no semicolons to forget (`;` does separate statements on one line): a line

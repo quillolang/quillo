@@ -716,6 +716,12 @@ pub struct Interp {
     /// Browser libraries, by the name the program calls each: `client
     /// "https://.../chart.umd.min.js" use Chart` (branch js-libraries).
     pub(crate) js_libs: Arc<std::collections::BTreeMap<String, crate::client::JsLib>>,
+    /// Whether a method's receiver may be the page's: the program has a `client` library, or a
+    /// file of it names one of the browser's roots bare (`localStorage`, `URL`;
+    /// `check::names_browser_root`). Set as each file is loaded, before it runs; where it is not
+    /// set, a method call asks nothing more than it did (FEEDBACK124.md, Q-2014; branch
+    /// feedback123-130).
+    pub(crate) page_names: bool,
     /// Whether the response being made has a component island, and so
     /// needs the browser bundle.
     pub rendered_island: bool,
@@ -4306,6 +4312,7 @@ impl Interp {
             style_with_fn: None,
             types: Arc::new(Default::default()),
             js_libs: Arc::new(Default::default()),
+            page_names: false,
             stream_out: None,
             pending_stream: None,
             streams_direct: false,
@@ -4470,6 +4477,7 @@ impl Interp {
             style_with_fn: self.style_with_fn.clone(),
             types: self.types.clone(),
             js_libs: self.js_libs.clone(),
+            page_names: self.page_names,
             stream_out: None,
             pending_stream: None,
             streams_direct: false,
@@ -5093,6 +5101,7 @@ impl Interp {
             }
             self.links = Arc::new(links);
         }
+        self.page_names = self.page_names || crate::check::names_browser_root(&stmts);
         Arc::make_mut(&mut self.program).push(stmts.clone());
         if let Some(f) = &abs {
             Arc::make_mut(&mut self.program_files).insert(Arc::as_ptr(&stmts) as usize, f.clone());
@@ -5621,6 +5630,7 @@ impl Interp {
             if let Some(l) = self.js_libs.get(name).filter(|l| l.src != *path || l.global != page_name || l.export != export) {
                 return fail(*line, format!("`{}` is taken from {} already, and here from {}: a page has one `{}`, so take one of them under another name (`use {} as ...`)", name, l.src, path, name, global));
             }
+            self.page_names = true;
             let libs = Arc::make_mut(&mut self.js_libs);
             let order = libs.get(name).map_or(libs.len(), |l| l.order);
             libs.insert(name.clone(), crate::client::JsLib { global: page_name, src: path.to_string(), order, hint: options.hint, export, refused, integrity: integrity.clone() });
@@ -5697,6 +5707,7 @@ impl Interp {
         self.uses_atomic |= src.contains(".atomic");
         let links = self.links.clone();
         let stmts = parse_cached(self.parse_owner(), &src, abs.clone(), &fname, links.renames(&key), links.tables(&key))?;
+        self.page_names = self.page_names || crate::check::names_browser_root(&stmts);
         Arc::make_mut(&mut self.program).push(stmts.clone());
         if let Some(f) = &abs {
             Arc::make_mut(&mut self.program_files).insert(Arc::as_ptr(&stmts) as usize, f.clone());
@@ -5897,7 +5908,7 @@ impl Interp {
                     // call by its name does not come here (`eval_called`).
                     Some(ref v) if carries_any(v) => self.named_ident(v, n, *line),
                     Some(v) if !crate::value::is_page_state(&v) => Ok(v),
-                    found => Err(name_missing(n, *line, found.is_some())),
+                    found => self.missing_name(n, *line, found.is_some()),
                 }
             }
             // As in JavaScript: the operand that decided the result.
@@ -7712,8 +7723,12 @@ impl Interp {
         }
         let f = if let Expr::Field(obj, name, _) = callee {
             // `Chart.new(...)`, `L.control.zoom(...)`: the browser's, null here
-            // (branch js-libraries).
-            if !self.js_libs.is_empty() && lib_root(obj, env) {
+            // (branch js-libraries). `localStorage.getItem(k)`, `location.pathname.split("/")`
+            // too, while a component renders, as `js(localStorage.getItem, k)` is: asked where
+            // the program has a library or names one of the browser's roots (`page_names`), so
+            // that every other program's call passes in the one test it passed in
+            // (FEEDBACK124.md, Q-2014; branch feedback123-130).
+            if self.page_names && matches!(&**obj, Expr::Ident(..) | Expr::Field(..)) && self.page_root(obj, env) {
                 return Ok(Value::Nil);
             }
             // A name by `eval_receiver`; anything else is a value already.
@@ -7771,6 +7786,12 @@ impl Interp {
                 None => match lookup(env, name).filter(|f| matches!(f, Value::Func(_) | Value::Builtin(..))) {
                     // `str.upper("a")`, `int.parse("5")`: the builtin of a type's name, used as a
                     // module (FEEDBACK108.md, Q-1626; branch feedback107-109).
+                    // `localStorage.getItem(k)`, `location.pathname.split("/")`: a function of one of
+                    // the browser's roots, or of what it holds, is null while a component renders,
+                    // as `js(localStorage.getItem, k)` is, and not the builtin `split` given null
+                    // (FEEDBACK124.md, Q-2014; branch feedback123-130). Asked of a receiver that is
+                    // a builtin or null only, which `type_named`'s is too: a text's or a list's
+                    // method passes in the compare it passed in.
                     found if type_named(obj, &recv) => {
                         let Expr::Ident(m, _) = &**obj else { return fail(line, String::new()) };
                         let builtin = matches!(found, Some(Value::Builtin(..)));
@@ -8341,6 +8362,50 @@ impl Interp {
         self.called_value(e, env)
     }
 
+    /// Whether `Chart`, `L.control` or the like starts at a browser library's name (branch
+    /// js-libraries), or, while a component renders, at one of the browser's roots that nothing
+    /// here names (`location.pathname`; FEEDBACK124.md, Q-2014; branch feedback123-130). A
+    /// program with no library looks up only a name the browser has.
+    /// In two parts: a receiver that is no name, or a name no page has, leaves in a few
+    /// instructions; the look-up is the other's.
+    #[inline(never)]
+    fn page_root(&self, e: &Expr, env: &Env) -> bool {
+        let mut root = e;
+        while let Expr::Field(o, _, _) = root {
+            root = o;
+        }
+        match root {
+            Expr::Ident(n, _) if !self.js_libs.is_empty() || (self.in_component && crate::check::browser_root(n)) => self.page_root_named(n, env),
+            _ => false,
+        }
+    }
+
+    #[inline(never)]
+    fn page_root_named(&self, n: &Sym, env: &Env) -> bool {
+        match lookup(env, *n) {
+            Some(Value::Builtin(&("__jslib", _))) => true,
+            None => self.in_component && crate::check::browser_root(n) && !self.declared_services.iter().any(|s| s == n.as_str()),
+            _ => false,
+        }
+    }
+
+    /// A name that is nothing here: one of the browser's roots (`document`, `URL`) where nothing
+    /// of the program's or of Quillo's has it is the page's, null while the server renders a
+    /// component, as a `client` library's name is, and an error where the code runs on the server
+    /// alone, as `js(...)` is there; any other is unknown, as before (FEEDBACK124.md, Q-2011 and
+    /// Q-2014; branch feedback123-130). Out of `eval`'s way: only a failed look-up comes here.
+    #[cold]
+    #[inline(never)]
+    fn missing_name(&self, name: &str, line: u32, page_state: bool) -> Result<Value, Ctrl> {
+        if page_state || !crate::check::browser_root(name) || self.declared_services.iter().any(|s| s == name) {
+            return Err(name_missing(name, line, page_state));
+        }
+        if self.in_component {
+            return Ok(Value::Builtin(&("__jslib", crate::builtins::js_lib)));
+        }
+        fail(line, crate::check::browser_on_the_server(name, crate::builtins::server_place(self)))
+    }
+
     #[inline(always)]
     fn called_value(&mut self, e: &Expr, env: &Env) -> Result<Value, Ctrl> {
         let Expr::Ident(n, line) = e else { return self.eval(e, env) };
@@ -8349,7 +8414,7 @@ impl Interp {
         }
         match lookup(env, *n) {
             Some(v) if !crate::value::is_page_state(&v) => Ok(v),
-            found => Err(name_missing(n, *line, found.is_some())),
+            found => self.missing_name(n, *line, found.is_some()),
         }
     }
 
@@ -11744,16 +11809,6 @@ fn defer_call(e: &Expr, env: &Env) -> bool {
         && matches!(&**f, Expr::Ident(n, _) if n == "defer" && matches!(lookup(env, "defer"), Some(Value::Builtin(&("defer", _))))))
 }
 
-/// Whether `Chart`, `L.control` or the like starts at a browser library's name
-/// (branch js-libraries).
-fn lib_root(e: &Expr, env: &Env) -> bool {
-    match e {
-        Expr::Ident(n, _) => matches!(lookup(env, n), Some(Value::Builtin(&("__jslib", _)))),
-        Expr::Field(o, _, _) => lib_root(o, env),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod named_tests {
     /// An entry of `NAMES_SEEN` is believed only for a name whose address and length fit its key,
@@ -11913,6 +11968,92 @@ mod parsed_tests {
         // And one that does not parse is an error for each, kept by none.
         assert!(parse_cached(1, "let = ", Some(Arc::from("/q2136/bad.qwe")), "/q2136/bad.qwe", None, None).is_err());
         assert_eq!(kept("/q2136/bad.qwe"), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod page_names_tests {
+    /// Whether loading `src` sets `Interp::page_names`: only then does a method call ask whether
+    /// its receiver is the page's (FEEDBACK124.md, Q-2014; branch feedback123-130).
+    fn named(src: &str) -> bool {
+        let mut it = super::Interp::new(".");
+        it.test_mode = true;
+        it.load_source(src, "page-names.qwe").unwrap_or_else(|e| panic!("{}\n{}", e, src));
+        it.page_names
+    }
+
+    #[test]
+    fn a_program_that_names_none_of_the_browsers_roots_asks_nothing_more() {
+        assert!(!named("fn f(xs) {\n    return xs.len()\n}\nroute GET / = `${f([1])}`"));
+        // Text, a comment, markup and a field that spell one are no names.
+        assert!(!named("// document.title\nlet m = { location: \"here\", history: [1] }\nroute GET / = <p class=\"window\">document {m.location} {m.history.len()}</p>"));
+        // A name near one, and JavaScript's own objects, which are no roots.
+        assert!(!named("let documents = [1]\nlet locations = 2\nroute GET / = `${documents.len()} ${locations}`"));
+    }
+
+    #[test]
+    fn a_name_of_the_programs_own_with_a_roots_spelling_asks_nothing_more() {
+        // Top-level names: a value, a function, a type; an import by name is one too.
+        assert!(!named("let history = [1]\nfn console() {\n    return 1\n}\ntype Event = { at: int }\nroute GET / = `${history.len()} ${console()} ${Event({ at: 1 }).at}`"));
+        // A parameter, a lambda's, a `let`, a `state`, a `for`'s and a `match` arm's name, each
+        // read in its reach.
+        assert!(!named("fn f(location) {\n    return location.len()\n}\nroute GET / = `${f(\"x\")}`"));
+        assert!(!named("let g = (document) => document.len()\nroute GET / = `${g(\"x\")}`"));
+        assert!(!named("fn f() {\n    let screen = \"x\"\n    return screen.len()\n}\nroute GET / = `${f()}`"));
+        assert!(!named("component C() {\n    state history = [1]\n    <p>{history.len()}</p>\n}\nroute GET / = <html><body><C/></body></html>"));
+        assert!(!named("fn f(xs) {\n    return for window in xs { window.len() }\n}\nroute GET / = `${f([\"a\"])}`"));
+        assert!(!named("fn f(x) {\n    return match x {\n        { navigator } => navigator.len()\n        _ => 0\n    }\n}\nroute GET / = `${f({ navigator: \"n\" })}`"));
+        assert!(!named("route GET /at/location:str = location.len()"));
+    }
+
+    #[test]
+    fn what_js_names_is_no_name_read() {
+        let page = |body: &str| format!("component C() {{\n    <button onclick={{() => {{ {} }}}}>a</button>\n}}\nroute GET / = <html><body><C/></body></html>", body);
+        // `js(localStorage.setItem, ...)` and `js_new(URL, ...)`, as programs wrote them before
+        // bare names: nothing more is asked of their method calls.
+        assert!(!named(&page("js(localStorage.setItem, \"k\", \"v\")")));
+        assert!(!named(&page("let u = js_new(URL, \"https://example.org/\")")));
+        assert!(!named(&page("let w = js(window.innerWidth)")));
+        assert!(!named(&page("js(\"localStorage.setItem\", \"k\", \"v\")")));
+        // What comes after the name is read: an argument that is one of the browser's.
+        assert!(named(&page("js(console.log, document.title)")));
+        // A `js` of the program's own takes a value there.
+        assert!(named("fn js(x) {\n    return 1\n}\ncomponent C() {\n    <p>{js(location.href)}</p>\n}\nroute GET / = <html><body><C/></body></html>"));
+    }
+
+    #[test]
+    fn one_read_where_nothing_has_the_name_is_asked_about() {
+        let page = |body: &str| format!("component C() {{\n{}\n}}\nroute GET / = <html><body><C/></body></html>", body);
+        assert!(named(&page("    <button onclick={() => localStorage.setItem(\"k\", \"v\")}>a</button>")));
+        assert!(named(&page("    let parts = location.pathname.split(\"/\")\n    <p>{parts}</p>")));
+        assert!(named(&page("    <button onclick={() => { let u = URL.new(\"https://example.org/\") }}>a</button>")));
+        // Out of its declaration's reach: a block that ended, a function's own parameter read
+        // in another function, a handler's `let` read in the body.
+        assert!(named(&page("    if true { let location = 1 }\n    <p>{location.pathname.split(\"/\")}</p>")));
+        assert!(named("fn f(history) {\n    return 1\n}\ncomponent C() {\n    <p>{history.length}</p>\n}\nroute GET / = <html><body><C/>{f(1)}</body></html>"));
+        assert!(named(&page("    <div><button onclick={() => { let location = \"mine\" }}>a</button><p>{location.pathname.split(\"/\")}</p></div>")));
+        // A type's default, read whole.
+        assert!(named("type At = { href: str? = location.href }\nroute GET / = \"x\""));
+        // A `client` library sets it as before.
+        assert!(named("client \"/chart.js\" use Chart\nroute GET / = \"x\""));
+    }
+
+    /// What is nothing at all is unknown as it was, at the start and in a component, and a name
+    /// near a root is no root (`Interp::missing_name`).
+    #[test]
+    fn a_name_that_is_nothing_is_unknown_as_before() {
+        for (src, name) in [
+            ("let a = nope\n", "nope"),
+            ("let a = documents\n", "documents"),
+            ("let a = [nope2()]\n", "nope2"),
+            ("component C() {\n    <p>{windows}</p>\n}\nlet a = `${<C/>}`\n", "windows"),
+        ] {
+            let mut it = super::Interp::new(".");
+            it.test_mode = true;
+            let e = it.load_source(src, "page-names.qwe").err().unwrap_or_else(|| panic!("no error: {}", src));
+            assert!(e.msg.contains(&format!("unknown name `{}`", name)), "{}: {}", src, e.msg);
+            assert!(!e.msg.contains("the browser's"), "{}: {}", src, e.msg);
+        }
     }
 }
 

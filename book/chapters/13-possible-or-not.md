@@ -31,7 +31,7 @@ does not do it today; the way around it follows.
 | use React-style context, portals, refs, lifecycle hooks? | No context or portals; `@mount` is the one hook (its returned function is the cleanup) and gives the element. See [Composition](#composition) |
 | split the bundle by route or load a component lazily? | No: a page's bundle has every component it can show; it loads when someone reaches for it |
 | use `setTimeout`, debounce or throttle? | No `setTimeout`: `run_after(ms, f)` for once, and `every(ms, f)` under a state flag for a debounce. See [Components](#components) |
-| use `localStorage`, the clipboard, `window`? | Through the page: `js("localStorage.getItem", k)`. Nothing is built in for them |
+| use `localStorage`, the clipboard, `window`? | Yes, by their own names in a component's handlers: `localStorage.getItem(k)`, `navigator.clipboard.writeText(t)`, `window.innerWidth`. On the server they are null. See [JavaScript libraries](#javascript-libraries) |
 | use event modifiers like `@click.prevent`? | No: `e.preventDefault()` in the handler |
 | scope CSS to a component, or use Tailwind? | Yes: `style` in a component is scoped, a file's `style` styles its components, [`--with`](#options-of-quillo-run) and `style_with` run Tailwind and PostCSS, and `style_with(f)` and `build` run an engine of the program's own, fed by `classes()`. See [HTML literals](#html-literals) |
 | paste plain HTML into a page? | Mostly: comments, quotes of either kind, unquoted values and the doctype are taken; unclosed `<p>` and `<li>`, `<style>` and `<script>` braces need changing. See [From HTML](#from-html) |

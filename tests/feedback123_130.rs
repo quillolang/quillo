@@ -304,6 +304,418 @@ fn q2010_lambdas_inside_lambdas_are_read_at_any_depth() {
     }
 }
 
+// ---- FEEDBACK124, Q-2011 to Q-2014: the browser's own names written bare ----------------------
+
+mod q2011_the_browsers_names_written_bare {
+    use super::*;
+
+    const ON_SERVER: &str = "runs on the server: use it in a component's event handler or @mount";
+    /// The page's objects that are names (`check::BROWSER_OBJECTS`).
+    const OBJECTS: &[&str] = &[
+        "window", "document", "navigator", "location", "history", "screen", "localStorage", "sessionStorage", "console", "performance", "indexedDB", "caches", "customElements", "visualViewport",
+    ];
+
+    /// `body` as a button's handler in a component a route shows.
+    fn handler(body: &str) -> String {
+        format!("component C() {{\n    <button onclick={{() => {{\n{}\n    }}}}>a</button>\n}}\nroute GET / = <html><body><C/></body></html>", body)
+    }
+
+    /// What `quillo check` says of `body` as a handler, less the unused names.
+    fn in_handler(body: &str) -> Vec<String> {
+        diags(&handler(body)).into_iter().filter(|d| !d.contains("unused variable")).collect()
+    }
+
+    #[test]
+    fn the_reports_handler_and_every_root_check_clean() {
+        // The report's component, as it is written there.
+        clean(
+            "component Theme() {\n    state dark = false\n    <button onclick={() => {\n        dark = !dark\n        localStorage.setItem(\"theme\", dark ? \"dark\" : \"light\")\n        document.documentElement.dataset.theme = dark ? \"dark\" : \"light\"\n    }}>{dark ? \"Dark\" : \"Light\"}</button>\n}\n\nroute GET / = <html><body><Theme/></body></html>",
+        );
+        // Each object of the page: read, called, set.
+        for o in OBJECTS {
+            assert_eq!(in_handler(&format!("        let a = {o}.x\n        let b = {o}.f(1, \"two\")\n        {o}.y = a ?? b\n        {o}.deep.er.z = 1")), Vec::<String>::new(), "{}", o);
+        }
+        // Classes of the Web platform: made with `.new`, their own functions called, read.
+        assert_eq!(
+            in_handler(
+                "        let u = URL.new(\"https://example.org/a?x=1\")\n        let q = URLSearchParams.new(\"a=1\").get(\"a\")\n        let stop = AbortController.new()\n        let bytes = Uint8Array.new(4)\n        let ws = WebSocket.new(\"wss://example.org\")\n        let blob = Blob.new([\"a\"])\n        let form = FormData.new()\n        let text = TextEncoder.new().encode(\"\u{e9}\")\n        let seen = IntersectionObserver.new((es) => null)\n        let can = CSS.supports(\"display\", \"grid\")\n        let may = Notification.permission\n        let made = URL.createObjectURL(blob)\n        let img = Image.new()"
+            ),
+            Vec::<String>::new()
+        );
+        // Text of any script, and a name with other letters beside one of the browser's.
+        assert_eq!(in_handler("        let \u{43a}\u{43b}\u{44e}\u{447} = \"\u{5024} \u{1f600}\"\n        localStorage.setItem(\"\u{43a}\u{43b}\u{44e}\u{447}\", \u{43a}\u{43b}\u{44e}\u{447})"), Vec::<String>::new());
+        assert_eq!(in_handler("        let x = docum\u{e9}nt.title"), ["3 unknown name `docum\u{e9}nt` (did you mean `document`?)"]);
+    }
+
+    /// The bundle of `src`, the whole program's.
+    fn bundle_of(src: &str) -> String {
+        let mut it = quillo::Interp::new(".");
+        it.load_source(src, "case.qwe").unwrap_or_else(|e| panic!("{}\n{}", e, src));
+        quillo::client::bundle(&it).unwrap_or_else(|e| panic!("{}\n{}", e, src))
+    }
+
+    /// The two bundles are the same text; where they are not, the place is shown, not both whole.
+    #[track_caller]
+    fn same_bundle(bare: &str, js: &str) {
+        let (a, b) = (bundle_of(bare), bundle_of(js));
+        if a != b {
+            let at = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+            let part = |t: &str| t.chars().skip(a[..at].chars().count().saturating_sub(80)).take(240).collect::<String>();
+            panic!("the bundles differ at {}:\n{}\n---\n{}\n--- source ---\n{}", at, part(&a), part(&b), bare);
+        }
+    }
+
+    #[test]
+    fn a_bare_call_compiles_to_what_js_written_out_does() {
+        // The same bytes: the bridge, its checks and what it waits for are `js(...)`'s own.
+        for (bare, js) in [
+            ("localStorage.setItem(\"k\", \"v\")", "js(localStorage.setItem, \"k\", \"v\")"),
+            ("localStorage.setItem(\"k\", \"v\")", "js(\"localStorage.setItem\", \"k\", \"v\")"),
+            ("let u = URL.new(\"https://example.org/\")\n        print(u)", "let u = js_new(URL, \"https://example.org/\")\n        print(u)"),
+            ("let u = URL.new(\"https://example.org/\")\n        print(u)", "let u = js_new(\"URL\", \"https://example.org/\")\n        print(u)"),
+            ("let n = location.pathname.split(\"/\").len()\n        print(n)", "let n = js(location.pathname.split, \"/\").len()\n        print(n)"),
+            ("let e = navigator.storage.estimate()\n        print(e)", "let e = js(navigator.storage.estimate)\n        print(e)"),
+            ("print(window.matchMedia(\"(min-width: 1px)\").matches)", "print(js(window.matchMedia, \"(min-width: 1px)\").matches)"),
+        ] {
+            same_bundle(&handler(&format!("        {}", bare)), &handler(&format!("        {}", js)));
+        }
+        // In a state's first value, where the page is waited for.
+        let state = |v: &str| format!("component C() {{\n    state s = {}\n    <p>{{s}}</p>\n}}\nroute GET / = <html><body><C/></body></html>", v);
+        same_bundle(&state("caches.has(\"x\")"), &state("js(caches.has, \"x\")"));
+        // A read is a read, as a `client` library's (`Chart.defaults`): the value as the page has
+        // it, not waited for; a set goes to the object read.
+        let b = bundle_of(&handler("        let w = window.innerWidth\n        document.title = `${w} ${Notification.permission}`\n        print(document)"));
+        for part in ["B.js_value(\"window.innerWidth\")", "B.js_value(\"Notification.permission\")", "B.js_value(\"document\")"] {
+            assert!(b.contains(part), "{} is not in the bundle", part);
+        }
+        let b = bundle_of(&state("navigator.language"));
+        assert!(b.contains("B.js_value(\"navigator.language\")"), "the state's read is not in the bundle");
+    }
+
+    #[test]
+    fn the_programs_names_and_quillos_come_first() {
+        // A type, a top-level value, a function, props, a state and a local with the browser's names.
+        clean(
+            "type Screen = { href: str }\nlet screen = 3\nfn console() {\n    return \"mine\"\n}\ncomponent C(document: str, history: list<int>) {\n    state navigator = \"n\"\n    <button onclick={() => {\n        let location = Screen({ href: \"h\" })\n        navigator = `${location.href} ${screen} ${console()} ${document} ${history.len()}`\n    }}>{navigator}</button>\n}\nroute GET / = <html><body><C document=\"d\" history={[1]}/>{screen}{console()}</body></html>",
+        );
+        // They are the program's on the server too: no error there.
+        clean("let screen = 3\nfn history() {\n    return [1]\n}\nroute GET / = `${screen} ${history().len()}`");
+        // In the bundle a local is the local.
+        let b = bundle_of(&handler("        let location = \"here\"\n        print(location)"));
+        assert!(!b.contains("B.js_value(\"location\")"), "{}", b);
+        // Quillo's `crypto` is the module, everywhere; the browser's is `window.crypto`.
+        clean("route GET / = crypto.sha256(\"x\")");
+        assert_eq!(
+            in_handler("        let a = crypto.randomUUID()\n        let b = crypto.subtle\n        let c = window.crypto.randomUUID()"),
+            [
+                "3 `crypto` has no function `randomUUID`: `crypto` here is Quillo's module, and the browser's is written `window.crypto.randomUUID`",
+                "4 `crypto` has no `subtle`: `crypto` here is Quillo's module, and the browser's is written `window.crypto.subtle`",
+            ]
+        );
+        // A module of Quillo's that the browser has no object for says what it said.
+        assert_eq!(in_handler("        let a = json.prase(\"1\")"), ["3 `json` has no function `prase` (did you mean `json.parse`?)"]);
+        // A state misspelt is an unknown name, not the window's `open`.
+        says(
+            "component C() {\n    state open = false\n    <button onclick={() => { open = !opne }}>{open}</button>\n}\nroute GET / = <html><body><C/></body></html>",
+            &["3 unknown name `opne` (did you mean `open`?)"],
+        );
+    }
+
+    #[test]
+    fn on_the_server_each_place_is_named() {
+        says("route GET / = document.title", &[&format!("1 `document` is the browser's, and a route {}", ON_SERVER)]);
+        says("route GET / = URL.new(\"https://example.org/\").pathname", &[&format!("1 `URL` is the browser's, and a route {}", ON_SERVER)]);
+        says("route GET / {\n    localStorage.setItem(\"k\", \"v\")\n    return \"x\"\n}", &[&format!("2 `localStorage` is the browser's, and a route {}", ON_SERVER)]);
+        says(
+            "server fn title() {\n    return document.title\n}\ncomponent C() {\n    state t = \"\"\n    <button onclick={() => { t = title() }}>{t}</button>\n}\nroute GET / = <html><body><C/></body></html>",
+            &[&format!("2 `document` is the browser's, and a `server fn` {}", ON_SERVER)],
+        );
+        says("let lang = navigator.language\nroute GET / = lang", &[&format!("1 `navigator` is the browser's, and the top level {}", ON_SERVER)]);
+        // Every object, and each use on its own line.
+        for o in OBJECTS {
+            // `console.log(x)` on the server is still asked whether `print` was meant (Q-517).
+            let own = if *o == "console" { " (did you mean `print`?)" } else { "" };
+            says(
+                &format!("route GET /a = {o}.x\nroute GET /b = {o}.f()"),
+                &[&format!("1 `{o}` is the browser's, and a route {}{}", ON_SERVER, own), &format!("2 `{o}` is the browser's, and a route {}{}", ON_SERVER, own)],
+            );
+        }
+        // In a handler it is the page's console, and nothing is said.
+        assert_eq!(in_handler("        console.log(1)"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_function_that_reaches_one_is_told_where_the_server_calls_it() {
+        // FEEDBACK124's Q-2010 rule, with the name that is read where `js` was.
+        let lang = "fn lang() {\n    return navigator.language\n}\n";
+        says(&format!("{}route GET / = `lang: ${{lang()}}`", lang), &[&format!("4 `lang` calls the browser's JavaScript (`navigator` at t.qwe:2), and a route {}", JS_TAIL)]);
+        says(
+            &format!("{}fn mid() {{\n    return lang()\n}}\nfn outer() {{\n    return mid()\n}}\nroute GET / = outer()", lang),
+            &[&format!("10 `outer` calls the browser's JavaScript through `mid` and `lang` (`navigator` at t.qwe:2), and a route {}", JS_TAIL)],
+        );
+        says(&format!("{}server fn s() {{\n    return lang()\n}}", lang), &[&format!("5 `lang` calls the browser's JavaScript (`navigator` at t.qwe:2), and a `server fn` {}", JS_TAIL)]);
+        says(&format!("{}let top = lang()\nprint(top)", lang), &[&format!("4 `lang` calls the browser's JavaScript (`navigator` at t.qwe:2), and the top level {}", JS_TAIL)]);
+        // A class made, a function called, a field set.
+        says("fn made() {\n    return URL.new(\"https://example.org/\")\n}\nroute GET / = `${made()}`", &[&format!("4 `made` calls the browser's JavaScript (`URL` at t.qwe:2), and a route {}", JS_TAIL)]);
+        says(
+            "fn keep(v) {\n    let a = 1\n    localStorage.setItem(\"k\", v)\n    return a\n}\nroute GET / = `${keep(\"v\")}`",
+            &[&format!("6 `keep` calls the browser's JavaScript (`localStorage` at t.qwe:3), and a route {}", JS_TAIL)],
+        );
+        says("fn name(t) {\n    document.title = t\n    return t\n}\nroute GET / = name(\"x\")", &[&format!("5 `name` calls the browser's JavaScript (`document` at t.qwe:2), and a route {}", JS_TAIL)]);
+        // Functions that call each other end, and the one that reads it is found.
+        says(
+            "fn a(n) {\n    return n > 0 ? b(n - 1) : 0\n}\nfn b(n) {\n    return n > 0 ? a(n - 1) : screen.width\n}\nroute GET / = `${a(3)}`",
+            &[&format!("7 `a` calls the browser's JavaScript through `b` (`screen` at t.qwe:5), and a route {}", JS_TAIL)],
+        );
+        // In another file, which is named.
+        let app = App::new(
+            "q2011-files",
+            &[("main.qwe", "import page use lang\nroute GET / = lang()\n"), ("page.qwe", "fn lang() {\n    return navigator.language\n}\n")],
+        );
+        assert_eq!(app.check(), [format!("main.qwe:2 `lang` calls the browser's JavaScript (`navigator` at page.qwe:2), and a route {}", JS_TAIL)]);
+        // A name of the function's own is no reach: a parameter, a local.
+        clean("fn width(screen) {\n    return screen.width\n}\nroute GET / = `${width({ width: 3 })}`");
+        clean("fn path() {\n    let location = { pathname: \"/\" }\n    return location.pathname\n}\nroute GET / = path()");
+    }
+
+    #[test]
+    fn where_the_page_may_run_it_nothing_is_said() {
+        // A handler, an @mount, a lambda kept for later, a plain function only the page calls, a
+        // view, and a component's own body, where the server has null for it.
+        clean(
+            "fn lang() {\n    return navigator.language\n}\nfn keep(f) {\n    return 1\n}\nview Lang() = <i>{navigator.language}</i>\ncomponent C() {\n    state l = \"\"\n    let later = () => window.innerWidth\n    let parts = location.pathname.split(\"/\")\n    console.log(\"made\")\n    <div>\n        <button @mount={(el) => { l = lang() }} onclick={() => { l = `${lang()} ${later()} ${parts}` }}>{l}</button>\n        <Lang/>\n    </div>\n}\nroute GET / = <html><body><C/>{keep(lang)}</body></html>",
+        );
+        // A function nothing on the server calls.
+        clean("fn lang() {\n    return navigator.language\n}\nroute GET / = \"x\"");
+    }
+
+    #[test]
+    fn a_field_set_in_a_components_own_body_is_an_error() {
+        let page = |body: &str| format!("component C() {{\n{}\n    <p>hi</p>\n}}\nroute GET / = <html><body><C/></body></html>", body);
+        says(&page("    document.title = \"x\""), &["2 `document.title = ...` sets the page's, and the server renders <C> first, where it has none: set it in @mount or an event handler"]);
+        says(
+            &page("    document.documentElement.dataset.theme = \"dark\""),
+            &["2 `document.documentElement.dataset.theme = ...` sets the page's, and the server renders <C> first, where it has none: set it in @mount or an event handler"],
+        );
+        // In a handler, an @mount and a lambda of the body it is set on the page.
+        clean(&page("    let set = () => { document.title = \"x\" }\n    set()"));
+        clean("component C() {\n    <button @mount={(el) => { document.title = \"m\" }} onclick={() => { document.title = \"c\" }}>hi</button>\n}\nroute GET / = <html><body><C/></body></html>");
+        // A local of that name is the program's own, and is told what a map of the program's is.
+        says(
+            "component C() {\n    let location = { at: 1 }\n    location.at = 2\n    <p>{location.at}</p>\n}\nroute GET / = <html><body><C/></body></html>",
+            &["3 a map does not change in place: `location = { ...location, at: 2 }` or `location = set(location, \"at\", 2)`"],
+        );
+    }
+
+    #[test]
+    fn javascripts_own_objects_and_the_windows_members_say_what_quillo_writes() {
+        // JavaScript's language objects: each is an unknown name, with Quillo's own.
+        for name in [
+            "Math", "JSON", "Date", "Intl", "Array", "Object", "Map", "Set", "WeakMap", "WeakSet", "Promise", "Number", "String", "Boolean", "Symbol", "BigInt", "RegExp", "Error", "TypeError", "RangeError",
+        ] {
+            let said = in_handler(&format!("        let a = {}.x", name));
+            assert_eq!(said.len(), 1, "{}: {:?}", name, said);
+            assert!(said[0].starts_with(&format!("3 unknown name `{0}`: JavaScript's `{0}` is not used in Quillo; ", name)), "{:?}", said);
+        }
+        assert_eq!(
+            in_handler("        let a = Math.floor(1.5)\n        let b = JSON.stringify(a)"),
+            [
+                "3 unknown name `Math`: JavaScript's `Math` is not used in Quillo; Quillo's own is `math` (`math.sqrt(x)`), with `min`, `max`, `abs`, `round`, `floor` and `ceil` as builtins",
+                "4 unknown name `JSON`: JavaScript's `JSON` is not used in Quillo; Quillo's own is `json`: `json.parse(text)`, `json.stringify(value)`",
+            ]
+        );
+        // The window's own members are written with `window.`: bare they are unknown names.
+        for name in ["alert", "fetch", "innerWidth", "matchMedia", "requestAnimationFrame", "atob", "structuredClone", "devicePixelRatio", "getComputedStyle"] {
+            assert_eq!(in_handler(&format!("        let a = {}", name)), [format!("3 unknown name `{0}`: the browser's is written `window.{0}`", name)]);
+            assert_eq!(in_handler(&format!("        let a = window.{}", name)), Vec::<String>::new(), "{}", name);
+        }
+        // One Quillo has its own for is asked about that, as before (FEEDBACK45, Q-517).
+        assert_eq!(in_handler("        let a = parseInt(\"1\")"), ["3 unknown name `parseInt` (did you mean `int`?)"]);
+        assert_eq!(in_handler("        let a = parseFloat(\"1\")"), ["3 unknown name `parseFloat` (did you mean `int`?)"]);
+        for name in ["globalThis", "self"] {
+            assert_eq!(in_handler(&format!("        let a = {}.x", name)), [format!("3 unknown name `{}`: the browser's is written `window`", name)]);
+        }
+    }
+
+    #[test]
+    fn what_js_refuses_by_name_is_refused_bare() {
+        assert_eq!(
+            in_handler(
+                "        window.eval(\"1\")\n        document.write(\"x\")\n        window.setTimeout(\"alert(1)\", 5)\n        let a = window.Object.assign\n        let b = window.Function.new(\"return 1\")\n        let c = document.defaultView.eval\n        Element.prototype.click.call(1)\n        window.DOMParser.new()\n        let d = DOMParser.new()\n        window.setInterval(() => null, 5)"
+            ),
+            [
+                "3 `js` does not call window.eval: it runs text as code",
+                "4 `js` does not call document.write: it runs text as code",
+                "5 `js` does not call window.setTimeout: it runs text as code: `run_after(ms, f)` runs a function once, later",
+                "6 `js` does not call window.Object.assign: it steps around the checks on the page's functions",
+                "7 `js` does not call window.Function: it runs text as code",
+                "8 `js` does not call document.defaultView.eval: it runs text as code",
+                "9 `js` does not call Element.prototype.click.call: it steps around the checks on the page's functions",
+                "10 `js` does not call window.DOMParser: it steps around the checks on the page's functions",
+                "11 unknown name `DOMParser`: `js_new` does not call DOMParser: it steps around the checks on the page's functions",
+                "12 `js` does not call window.setInterval: it runs text as code: `every(ms, f)` runs a function again and again",
+            ]
+        );
+        // The compiler refuses each too (`quillo run --no-check`), by the same rule.
+        for (body, why) in [
+            ("window.eval(\"1\")", "`js` does not call window.eval: it runs text as code"),
+            ("print(document.write)", "`js` does not call document.write: it runs text as code"),
+            ("print(window.Function.new(\"return 1\"))", "`js_new` does not call window.Function: it runs text as code"),
+        ] {
+            let e = quillo::Interp::new(".").load_source(&handler(&format!("        {}", body)), "case.qwe").err().expect(body);
+            assert!(e.msg.ends_with(why), "{}: {}", body, e.msg);
+        }
+        // Said once, at the shortest chain refused: what is called or read on it says no more.
+        assert_eq!(
+            in_handler("        window.eval.call(1)\n        let a = math.nope\n        let b = window.eval.apply"),
+            ["3 `js` does not call window.eval: it runs text as code", "4 `math` has no `nope`", "5 `js` does not call window.eval: it runs text as code"]
+        );
+        // The compiler's unknown name has the hint the check's has (`quillo run --no-check`).
+        for (body, why) in [
+            ("alert(\"x\")", "unknown name `alert`: the browser's is written `window.alert`"),
+            ("print(globalThis)", "unknown name `globalThis`: the browser's is written `window`"),
+            ("print(nothing_at_all)", "unknown name `nothing_at_all`"),
+        ] {
+            let e = quillo::Interp::new(".").load_source(&handler(&format!("        {}", body)), "case.qwe").err().expect(body);
+            assert!(e.msg.ends_with(why), "{}: {}", body, e.msg);
+        }
+        // A map of the program's own with such a field is the program's.
+        assert_eq!(in_handler("        let window = { eval: (t) => t }\n        print(window.eval(\"1\"))"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_chain_of_any_length_is_read_once() {
+        // Up to 64 fields before it, a refused name is found; a longer chain, which no page has,
+        // is not written out again at each of its fields (the parser lets a chain be 256 long).
+        let chain = |n: usize| format!("        window{}.eval(\"1\")", ".a".repeat(n));
+        assert_eq!(in_handler(&chain(0)), ["3 `js` does not call window.eval: it runs text as code"]);
+        assert_eq!(in_handler(&chain(64)), [format!("3 `js` does not call window{}.eval: it runs text as code", ".a".repeat(64))]);
+        assert_eq!(in_handler(&chain(65)), Vec::<String>::new());
+        assert_eq!(in_handler(&format!("        window{}(1)", ".call".repeat(200))), Vec::<String>::new());
+        // On the server, while a component renders: null, whatever its length.
+        let mut it = quillo::Interp::new(".");
+        it.load_source(&format!("component C() {{\n    let v = window{}.f(1)\n    <p>[{{v}}]</p>\n}}\nfn page() {{\n    return <C/>\n}}\n", ".a".repeat(200)), "case.qwe").unwrap();
+        match it.call(&quillo::value::lookup(&it.globals, "page").unwrap(), vec![], 0) {
+            Ok(v) | Err(quillo::interp::Ctrl::Return(v)) => assert!(v.repr().contains("<p>[]</p>"), "{}", v.repr()),
+            _ => panic!("the page gave an error"),
+        }
+    }
+
+    /// What `page()` of `src` renders on the server.
+    fn rendered(src: &str) -> String {
+        let mut it = quillo::Interp::new(".");
+        it.load_source(src, "case.qwe").unwrap_or_else(|e| panic!("{}\n{}", e, src));
+        match it.call(&quillo::value::lookup(&it.globals, "page").unwrap(), vec![], 0) {
+            Ok(v) | Err(quillo::interp::Ctrl::Return(v)) => v.repr(),
+            Err(quillo::interp::Ctrl::Error(e)) => format!("ERROR: {}", e.msg),
+            Err(_) => "left the function".into(),
+        }
+    }
+
+    #[test]
+    fn a_method_of_the_pages_is_null_on_the_server_and_one_of_the_programs_own_is_called() {
+        let page = |body: &str| format!("fn tidy(x) {{\n    return `tidy ${{x}}`\n}}\ncomponent C({}) {{\n{}\n}}\nfn page() {{\n    return <C/>\n}}\n", "", body);
+        // The builtin `split`, the program's `tidy` and a name nothing has: none is called with
+        // the null the server has, as none is called in the browser, where the page's own is.
+        let out = rendered(&page("    let a = location.pathname.split(\"/\")\n    let b = location.pathname.tidy()\n    let c = localStorage.getItem(\"k\")\n    let d = localStorage.tidy()\n    <p>[{a}] [{b}] [{c}] [{d}]</p>"));
+        assert!(out.contains("<p>[] [] [] []</p>"), "{}", out);
+        // A name the component has is its own, a text here: its methods are Quillo's.
+        let out = rendered("component C() {\n    state history = \"a,b\"\n    let location = \"x/y\"\n    <p>[{history.split(\",\").len()}] [{location.upper()}]</p>\n}\nfn page() {\n    return <C/>\n}\n");
+        assert!(out.contains("<p>[2] [X/Y]</p>"), "{}", out);
+        // One declared in a handler is the handler's; in the body, out of its reach, the name is
+        // the page's still.
+        let out = rendered(&page("    <div><button onclick={() => { let location = \"mine\" }}>a</button><p>[{location.pathname.split(\"/\")}]</p></div>"));
+        assert!(out.contains("<p>[]</p>"), "{}", out);
+        // And a null of the program's own is given to the builtin, which says so as before.
+        let out = rendered("component C() {\n    let none = null\n    <p>[{none.split(\"/\")}] [{location.href}]</p>\n}\nfn page() {\n    return <C/>\n}\n");
+        assert!(out.starts_with("ERROR: ") && out.contains("split"), "{}", out);
+        // A `client` library's name beside a root: each is the page's, and a list of the
+        // component's own is Quillo's, as before bare names.
+        let out = rendered("client \"/chart.js\" use Chart\ncomponent C() {\n    let xs = [1, 2]\n    let c = Chart.make(1)\n    let d = Chart.version.split(\".\")\n    <p>[{c}] [{d}] [{xs.len()}] [{location.pathname.split(\"/\")}]</p>\n}\nfn page() {\n    return <C/>\n}\n");
+        assert!(out.contains("<p>[] [] [2] []</p>"), "{}", out);
+    }
+
+    #[test]
+    fn a_name_near_one_of_the_browsers_is_asked_about() {
+        assert_eq!(
+            in_handler("        let a = documnet.title\n        let b = Url.new(\"x\")\n        let c = Websocket.new(\"wss://x\")\n        let d = LocalStorage.getItem(\"k\")\n        let e = navigtor.language"),
+            [
+                "3 unknown name `documnet` (did you mean `document`?)",
+                "4 unknown name `Url` (did you mean `URL`?)",
+                "5 unknown name `Websocket` (did you mean `WebSocket`?)",
+                "6 unknown name `LocalStorage` (did you mean `localStorage`?)",
+                "7 unknown name `navigtor` (did you mean `navigator`?)",
+            ]
+        );
+        // A name of the program's that is near comes first; a small-letter name is not told of a class.
+        assert_eq!(in_handler("        let documents = [1]\n        let a = documnts.len()"), ["4 unknown name `documnts` (did you mean `documents`?)"]);
+        assert_eq!(in_handler("        let a = blob.size"), ["3 unknown name `blob`"]);
+        // A class is made with `.new`: called as it stands it is said, in the check and by the compiler.
+        let called = "`Event(...)`: `Event` here is the browser's class, which is made with `Event.new(...)`; a type or a view of the program's with that name is one this file has to import";
+        assert_eq!(in_handler("        let a = Event(\"x\")\n        let b = Event.new(\"x\")"), [format!("3 {}", called)]);
+        let e = quillo::Interp::new(".").load_source(&handler("        print(Event(\"x\"))"), "case.qwe").err().expect("a class called");
+        assert!(e.msg.ends_with(called), "{}", e.msg);
+        // The program's own type of that name is called as a type is.
+        clean("type Event = { at: int }\nroute GET / = `${Event({ at: 1 }).at}`");
+        // On the server the name is what is said, once.
+        says("route GET / = Event(\"x\")", &[&format!("1 `Event` is the browser's, and a route {}", ON_SERVER)]);
+    }
+
+    #[test]
+    fn a_value_from_the_page_shown_in_markup_is_warned_as_js_is() {
+        let warned = |n: u32| format!("{} warning: `w` is a value from the page shown in markup: the server has null for it, so the browser makes <C> again on each load. Write `state w = ...`, which is set once the component is on the page", n);
+        let page = |lets: &str, shown: &str| format!("component C() {{\n{}\n    <p>{}</p>\n}}\nroute GET / = <html><body><C/></body></html>", lets, shown);
+        // Each object of the page, in a program that names no `js` (the quick look at its text).
+        for o in OBJECTS {
+            says(&page(&format!("    let w = {o}.x"), "{w}"), &[&warned(3)]);
+        }
+        says(&page("    let w = URL.new(\"https://example.org/\").pathname", "{w}"), &[&warned(3)]);
+        // A state, a value that runs later, one not shown, and a name of the program's own: nothing.
+        clean(&page("    state w = window.innerWidth", "{w}"));
+        clean(&page("    let w = () => window.innerWidth", "{type_of(w)}"));
+        clean(&page("    let w = window.innerWidth\n    let f = () => w", "{type_of(f)}"));
+        clean(&format!("let screen = {{ x: 1 }}\n{}", page("    let w = screen.x", "{w}")));
+    }
+
+    #[test]
+    fn the_server_has_null_while_a_component_renders_and_an_error_elsewhere() {
+        let app = App::new(
+            "q2011-serve",
+            &[(
+                "main.qwe",
+                "fn places() {\n    return location.pathname.split(\"/\")\n}\nserver fn title() {\n    return document.title\n}\ncomponent C() {\n    let w = window.innerWidth\n    let parts = location.pathname.split(\"/\")\n    let u = URL.new(\"https://example.org/a\")\n    console.log(\"made\")\n    let deep = navigator.storage.estimate().quota\n    <p id=\"s\">[{w}] [{parts}] [{u}] [{u.pathname}] [{deep}] [{places()}] [{history.length ?? \"none\"}]</p>\n}\nroute GET /page = <html><body><C/></body></html>\nroute GET /route = document.title\nroute GET /new = URL.new(\"https://example.org/\").pathname\nroute GET /call = localStorage.getItem(\"k\")\nroute GET /fn = `${places()}`\nroute GET /sfn = title()\nroute GET /ok = \"fine\"\n",
+            )],
+        );
+        let s = support::serve_unchecked(&app.0.join("main.qwe"));
+        let get = |p: &str| {
+            let a = support::send(s.port, "GET", p, &[], "");
+            (a.status, a.body)
+        };
+        let (status, page) = get("/page");
+        assert_eq!(status, 200, "{}", page);
+        assert!(page.contains("<p id=\"s\">[] [] [] [] [] [] [none]</p>"), "{}", page);
+        // A visitor is told nothing of it (the server's log has the words).
+        for p in ["/route", "/new", "/call", "/fn", "/sfn"] {
+            let (status, body) = get(p);
+            assert_eq!((status, body.trim()), (500, "internal error"), "{}", p);
+        }
+        // The server goes on.
+        assert_eq!(get("/ok"), (200, "fine".to_string()));
+        // The words, which are the check's: a function the program calls at its start.
+        let mut it = quillo::Interp::new(".");
+        it.load_source("fn t() {\n    return document.title\n}\nfn made() {\n    return URL.new(\"https://example.org/\")\n}\n", "case.qwe").unwrap();
+        for (f, name, line) in [("t", "document", 2), ("made", "URL", 5)] {
+            match it.call(&quillo::value::lookup(&it.globals, f).unwrap(), vec![], 0) {
+                Err(quillo::interp::Ctrl::Error(e)) => {
+                    assert!(e.msg.starts_with(&format!("`{}` is the browser's, and ", name)) && e.msg.ends_with(ON_SERVER), "{}", e.msg);
+                    assert_eq!(e.line, line, "{}", e.msg);
+                }
+                _ => panic!("{} gave no error", f),
+            }
+        }
+    }
+}
+
 // ---- FEEDBACK125, Q-2031: `--register` and limer's admin secret --------------------------------
 // (The key exchange of the call itself is tested with the other agents', in tests/feedback117.rs.)
 

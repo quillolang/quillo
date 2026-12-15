@@ -5521,3 +5521,91 @@ route GET /solo = <html><body><Solo r={7}/></body></html>
     );
     assert_eq!(v["errors"], serde_json::json!([]), "{}", v);
 }
+
+// ---- FEEDBACK124, Q-2011 to Q-2014: the browser's own names written bare ---------------------
+
+/// The report's handler as it is written without `js(...)`, a class made with `.new`, a state set
+/// from the page, a member whose answer is a Promise, an `@mount`, and names of the program's own
+/// that the browser has too (a prop `document`, a local `location`), which stay the program's.
+#[test]
+fn q2011_the_browsers_names_written_bare_work_on_the_page() {
+    const SRC: &str = r#"
+fn places() {
+    return location.pathname.split("/").len()
+}
+
+component Theme(document: str) {
+    state dark = false
+    state out = ""
+    state lang = navigator.language
+    state wide = window.innerWidth
+    state kept = caches.has("nothing-of-that-name")
+    state est = navigator.storage.estimate()
+    <div>
+        <button id="t" onclick={() => {
+            dark = !dark
+            localStorage.setItem("theme", dark ? "dark" : "light")
+            window.document.documentElement.dataset.mode = dark ? "dark" : "light"
+            window.document.title = `dark ${dark}`
+        }}>{dark ? "Dark" : "Light"}</button>
+        <button id="u" onclick={() => {
+            let u = URL.new("https://example.org/a/b?x=1")
+            let location = "mine"
+            let est = navigator.storage.estimate()
+            out = `${u.pathname} ${u.searchParams.get("x")} ${places()} ${location} ${type_of(est.quota)} ${localStorage.getItem("theme")}`
+        }}>u</button>
+        <p id="o">{out}</p>
+        <p id="s">{lang == null ? "none" : "lang"} {type_of(wide)} {kept == false ? "none kept" : "?"} {type_of(est)} {document}</p>
+        <p id="m" @mount={(el) => { el.dataset.at = history.length > 0 ? "mounted" : "no" }}>m</p>
+    </div>
+}
+
+// The report's component, as FEEDBACK124 writes it.
+component Report() {
+    state dark = false
+    <button id="r" onclick={() => {
+        dark = !dark
+        localStorage.setItem("report", dark ? "dark" : "light")
+        document.documentElement.dataset.theme = dark ? "dark" : "light"
+    }}>{dark ? "Dark" : "Light"}</button>
+}
+
+route GET /theme = <html><head><title>start</title></head><body><Theme document="a prop"/><Report/></body></html>
+"#;
+    let Some((v, _)) = in_chrome(
+        "q2011",
+        SRC,
+        r##"
+  const [w, d] = await open("/theme");
+  const r = {};
+  await wait(() => d.getElementById("s").textContent.includes("none kept map"));
+  r.states = d.getElementById("s").textContent;
+  await wait(() => d.getElementById("m").dataset.at);
+  r.mounted = d.getElementById("m").dataset.at;
+  d.getElementById("t").click();
+  await wait(() => d.title === "dark true");
+  r.first = [d.getElementById("t").textContent, w.localStorage.getItem("theme"), d.documentElement.dataset.mode, d.title];
+  d.getElementById("u").click();
+  await wait(() => d.getElementById("o").textContent !== "");
+  r.out = d.getElementById("o").textContent;
+  d.getElementById("t").click();
+  await wait(() => d.title === "dark false");
+  r.second = [d.getElementById("t").textContent, w.localStorage.getItem("theme"), d.documentElement.dataset.mode, d.title];
+  d.getElementById("r").click();
+  await wait(() => d.documentElement.dataset.theme === "dark");
+  r.report = [d.getElementById("r").textContent, w.localStorage.getItem("report"), d.documentElement.dataset.theme];
+  w.localStorage.removeItem("theme");
+  w.localStorage.removeItem("report");
+  return r;
+"##,
+    ) else {
+        return;
+    };
+    assert_eq!(v["states"], "lang int none kept map a prop", "{}", v);
+    assert_eq!(v["mounted"], "mounted", "{}", v);
+    assert_eq!(v["first"], serde_json::json!(["Dark", "dark", "dark", "dark true"]), "{}", v);
+    assert_eq!(v["out"], "/a/b 1 2 mine int dark", "{}", v);
+    assert_eq!(v["second"], serde_json::json!(["Light", "light", "light", "dark false"]), "{}", v);
+    assert_eq!(v["report"], serde_json::json!(["Dark", "dark", "dark"]), "{}", v);
+    assert_eq!(v["errors"], serde_json::json!([]), "{}", v);
+}

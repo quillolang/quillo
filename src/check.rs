@@ -2086,6 +2086,34 @@ fn may_call_js(text: &str) -> bool {
     false
 }
 
+/// Whether a program's text may read a value from the page: a `js(...)` call (`may_call_js`), or
+/// one of the browser's own names written bare (`window.innerWidth`, `URL.new(...)`), which is
+/// such a call (FEEDBACK124.md, Q-2014; branch feedback123-130). One pass over its words, true
+/// for more than it need be as `may_call_js` is.
+fn may_read_page(text: &str) -> bool {
+    if may_call_js(text) {
+        return true;
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !word(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while i < bytes.len() && word(bytes[i]) {
+            i += 1;
+        }
+        // The first letters of `BROWSER_OBJECTS`, and a class's capital.
+        if matches!(bytes[from], b'A'..=b'Z' | b'w' | b'd' | b'n' | b'l' | b'h' | b's' | b'c' | b'p' | b'i' | b'v') && browser_root(&text[from..i]) {
+            return true;
+        }
+    }
+    false
+}
+
 /// A hasher for addresses (a declaration's, a node's) and names: Fx's product, its middle bits
 /// taken for the table's index, since an address's low bits are all zero and Fx's low bits are
 /// made of its input's low bits only (FEEDBACK35.md, Q-431, found in review of FEEDBACK86-89;
@@ -2901,6 +2929,230 @@ pub const BROWSER_GLOBALS: &[&str] = &[
 ];
 
 pub const MODULES: &[&str] = &["json", "db", "http", "udp", "channel", "media", "crypto", "image", "later", "math", "bit", "stats", "vec", "date", "money", "re", "notification"];
+
+/// The page's own objects a program names bare, with no `js(...)` round them and no line that
+/// takes them: `localStorage.setItem(k, v)`, `document.title = t` (FEEDBACK124.md, Q-2011 and
+/// Q-2012; branch feedback123-130; the user's decisions of 2026-12-15). With the classes of
+/// `BROWSER_GLOBALS` (`URL.new(href)`), they are the browser's roots: `browser_root`.
+const BROWSER_OBJECTS: &[&str] = &[
+    "window", "document", "navigator", "location", "history", "screen", "localStorage", "sessionStorage", "console", "performance", "indexedDB", "caches", "customElements", "visualViewport",
+];
+
+/// JavaScript's own language objects, which are no bare names: Quillo's own do the same on the
+/// server and in the browser, with Quillo's ints and decimals, and each is named here for the
+/// hint (FEEDBACK124.md, Q-2012; the user's decision of 2026-12-15: leave them out, with a hint).
+const LANGUAGE_OBJECTS: &[(&str, &str)] = &[
+    ("Math", "Quillo's own is `math` (`math.sqrt(x)`), with `min`, `max`, `abs`, `round`, `floor` and `ceil` as builtins"),
+    ("JSON", "Quillo's own is `json`: `json.parse(text)`, `json.stringify(value)`"),
+    ("Date", "Quillo's own is `date` (`date.now()`, `date.format(d, ...)`), and `now()` for the time"),
+    ("Intl", "Quillo's own are `date.format`, `money.format` and `t(...)`"),
+    ("Array", "a list is written `[1, 2]`, with `len`, `map`, `filter`, `sort` and the rest as builtins"),
+    ("Object", "a map is written `{ a: 1 }`, with `keys`, `values`, `merge` and `set` as builtins"),
+    ("Map", "a map is written `{ a: 1 }`, with `keys`, `values`, `merge` and `set` as builtins"),
+    ("Set", "`unique(list)` gives a list's values once each"),
+    ("WeakMap", "a map is written `{ a: 1 }`"),
+    ("WeakSet", "`unique(list)` gives a list's values once each"),
+    ("Promise", "a call that waits is waited for where it is written; `parallel(f, g)` runs several at once"),
+    ("Number", "`int(x)` and `float(x)` make numbers"),
+    ("String", "`str(x)` makes text"),
+    ("Boolean", "`true` and `false` are values, and `!x` or `x != null` gives one"),
+    ("Symbol", "Quillo has no symbols: a map's keys are text"),
+    ("BigInt", "an int is exact to 64 bits, in the browser too"),
+    ("RegExp", "Quillo's own is `re`: `re.find(text, pattern)`"),
+    ("Error", "an error is a value: `err(\"why\")`"),
+    ("TypeError", "an error is a value: `err(\"why\")`"),
+    ("RangeError", "an error is a value: `err(\"why\")`"),
+    ("EvalError", "an error is a value: `err(\"why\")`"),
+    ("SyntaxError", "an error is a value: `err(\"why\")`"),
+    ("ReferenceError", "an error is a value: `err(\"why\")`"),
+    ("URIError", "an error is a value: `err(\"why\")`"),
+    ("AggregateError", "an error is a value: `err(\"why\")`"),
+    ("WeakRef", "Quillo keeps a value while something holds it"),
+    ("FinalizationRegistry", "Quillo keeps a value while something holds it"),
+    ("Iterator", "`for x in xs` goes through a list, a map or text"),
+    ("Atomics", "Quillo's code shares no memory between threads"),
+    ("Infinity", "Quillo's own is `math.inf`"),
+    ("NaN", "Quillo's own is `math.nan`"),
+];
+
+/// Whether `name` is one of the browser's roots: an object of the page (`document`,
+/// `localStorage`) or a class of the Web platform (`URL`, `AbortController`, `Float32Array`),
+/// which a program writes bare where no name of its own or of Quillo's has that name (the order
+/// of FEEDBACK124.md, Q-2013: locals, the program's names, Quillo's builtins and modules, a
+/// `client` library's names, then these). Not the window's own members (`open`, `close`, `name`,
+/// `alert`, `innerWidth`: `window.open(url)`), so that a state misspelt is still an unknown
+/// name; not JavaScript's language objects (`Math`, `JSON`, `Date`); not `crypto`, which is
+/// Quillo's (`window.crypto`); not `DOMParser`, which `js` refuses.
+pub fn browser_root(name: &str) -> bool {
+    // By its first letter first, and the objects by a `match` (a few compares, where the list
+    // took one for each of its names): the server asks this of a method's receiver while a
+    // component renders (`Interp::page_root`). `BROWSER_OBJECTS` is the same names, to list.
+    match name.as_bytes().first() {
+        Some(b'A'..=b'Z') => name != "DOMParser" && !LANGUAGE_OBJECTS.iter().any(|(n, _)| *n == name) && BROWSER_GLOBALS.contains(&name),
+        Some(b'w' | b'd' | b'n' | b'l' | b'h' | b's' | b'c' | b'p' | b'i' | b'v') => matches!(
+            name,
+            "window" | "document" | "navigator" | "location" | "history" | "screen" | "localStorage" | "sessionStorage" | "console" | "performance" | "indexedDB" | "caches" | "customElements" | "visualViewport"
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod browser_root_tests {
+    use super::*;
+
+    /// `browser_root`'s `match` and `BROWSER_OBJECTS` are one list; a class is one from
+    /// `BROWSER_GLOBALS` that is no language object (FEEDBACK124.md, Q-2012 and Q-2013; branch
+    /// feedback123-130).
+    #[test]
+    fn the_objects_listed_are_the_objects_matched() {
+        for o in BROWSER_OBJECTS {
+            assert!(browser_root(o), "{}", o);
+        }
+        // Every small-letter name of the browser's that is a root is in the list.
+        let small: Vec<&str> = BROWSER_GLOBALS.iter().copied().filter(|n| !n.starts_with(|c: char| c.is_ascii_uppercase()) && browser_root(n)).collect();
+        assert_eq!(small.len(), BROWSER_OBJECTS.len(), "{:?}", small);
+        assert!(small.iter().all(|n| BROWSER_OBJECTS.contains(n)));
+        for (n, _) in LANGUAGE_OBJECTS {
+            assert!(!browser_root(n), "{}", n);
+        }
+        for n in ["crypto", "DOMParser", "alert", "open", "fetch", "innerWidth", "globalThis", "self", "", "Window2", "windows", "docum\u{e9}nt"] {
+            assert!(!browser_root(n), "{}", n);
+        }
+        for n in ["URL", "AbortController", "Uint8Array", "Image", "Event", "CSS", "Notification"] {
+            assert!(browser_root(n), "{}", n);
+        }
+    }
+
+    /// `names_browser_root` on a file's statements: a page `state`, an import by name, a
+    /// function and a value at the top are the file's own names; a service's options and a
+    /// type's default, which `Resolve` does not read, are read whole (FEEDBACK124.md, Q-2014;
+    /// branch feedback123-130).
+    #[test]
+    fn a_files_own_top_names_are_no_roots_and_the_rest_is_read_whole() {
+        let names = |src: &str| names_browser_root(&Parser::new(src).parse_program().ok().expect(src));
+        let page = "component C() {\n    <p>{document.len()} {history.len()}</p>\n}\nroute GET / = <html><body><C/></body></html>\n";
+        // Neither name is the file's: the page's.
+        assert!(names(page));
+        // A page `state` and a `let`; an import of both by name; one of each.
+        assert!(!names(&format!("state document = [1]\nlet history = [2]\n{}", page)));
+        assert!(!names(&format!("import lib.qwe use document, history\n{}", page)));
+        assert!(!names(&format!("import lib.qwe use document\nfn history() {{\n    return 1\n}}\n{}", page)));
+        // An import that names another, and one name of the two declared.
+        assert!(names(&format!("import lib.qwe use documents, History\n{}", page)));
+        assert!(names(&format!("state document = [1]\n{}", page)));
+        // A service's options: with no root in them nothing is asked, with one it is.
+        let own = "let history = [1]\nroute GET / = `${history.len()}`\n";
+        assert!(!names(own));
+        assert!(!names(&format!("service billing = \"billing.qwe\" {{ timeout: \"2s\", retries: 2 }}\n{}", own)));
+        assert!(names(&format!("service billing = \"billing.qwe\" {{ timeout: location.href }}\n{}", own)));
+        // A service with no options, an empty file and one statement.
+        assert!(!names(&format!("service billing = \"billing.qwe\"\n{}", own)));
+        assert!(!names(""));
+        assert!(names("print(window)"));
+    }
+}
+
+/// Whether a file's statements name one of the browser's roots where nothing of the file's has
+/// the name: no declaration at its top level, no import by name, and no parameter, `let`,
+/// `state`, `for` or `match` name in reach of where it is written (`Resolve`, the scopes as the
+/// program runs them). The server then asks, of a method's receiver, whether it is the page's
+/// (`Interp::page_names`). Read from the statements alone, before the file runs: true for more
+/// than it need be (a name another file declares, one a later `let` of its block has), never
+/// false for one (FEEDBACK124.md, Q-2014; branch feedback123-130).
+pub(crate) fn names_browser_root(stmts: &[Stmt]) -> bool {
+    // Most programs name none, and are done in one pass over their expressions.
+    let mut any = false;
+    walk_stmts(stmts, &mut |e| any = any || matches!(e, Expr::Ident(n, _) if browser_root(n)));
+    if !any {
+        return false;
+    }
+    let mut tops: HashSet<&str, crate::value::BuildFx> = HashSet::default();
+    let mut own: Vec<&str> = Vec::new();
+    for s in stmts {
+        match s {
+            Stmt::Let(p, ..) => pattern_strs(p, &mut own),
+            Stmt::State(n, ..) => own.push(n.as_str()),
+            Stmt::Fn(d) => own.push(d.name.as_str()),
+            Stmt::Type(td) => own.push(td.name.as_str()),
+            Stmt::Use(_, Some(names), ..) => own.extend(names.iter().map(|(_, n)| n.as_str())),
+            _ => {}
+        }
+    }
+    tops.extend(own);
+    let mut r = Resolve::with_tops(tops);
+    r.roots = true;
+    for s in stmts {
+        match s {
+            // What `Resolve` does not read, read whole: a name in it counts wherever it is.
+            Stmt::Type(td) => td.defaults.iter().for_each(|(_, e)| walk_expr(e, &mut |x| r.root_free = r.root_free || matches!(x, Expr::Ident(n, _) if browser_root(n)))),
+            Stmt::Service(_, _, _, Some(e), _, _) => walk_expr(e, &mut |x| r.root_free = r.root_free || matches!(x, Expr::Ident(n, _) if browser_root(n))),
+            s => r.item(s),
+        }
+        if r.root_free {
+            return true;
+        }
+    }
+    false
+}
+
+/// What a browser root read on the server says, there and in `quillo check`: `place` as
+/// `builtins::js_on_the_server` takes it (FEEDBACK124.md, Q-2014; branch feedback123-130).
+pub(crate) fn browser_on_the_server(name: &str, place: &str) -> String {
+    // `console.log(x)` on the server is most often meant as `print(x)`, which the unknown name
+    // was asked about (FEEDBACK45.md, Q-517): still asked.
+    let own = other_language(name).map_or(String::new(), |q| format!(" (did you mean `{}`?)", q));
+    format!("`{}` is the browser's, and {} runs on the server: use it in a component's event handler or @mount{}", name, place, own)
+}
+
+/// One of the browser's classes called as a function, said here and by the compiler
+/// (FEEDBACK124.md, Q-2011; branch feedback123-130).
+pub(crate) fn browser_class_called(name: &str) -> String {
+    format!("`{0}(...)`: `{0}` here is the browser's class, which is made with `{0}.new(...)`; a type or a view of the program's with that name is one this file has to import", name)
+}
+
+/// After "unknown name": what a name of JavaScript's that is no bare name in Quillo is written
+/// as (FEEDBACK124.md, Q-2012 and Q-2013; branch feedback123-130).
+pub(crate) fn browser_name_hint(name: &str) -> Option<String> {
+    if let Some((_, own)) = LANGUAGE_OBJECTS.iter().find(|(n, _)| *n == name) {
+        return Some(format!(": JavaScript's `{}` is not used in Quillo; {}", name, own));
+    }
+    // What `js_new("DOMParser")` is refused for, said of the bare name too.
+    if name == "DOMParser" {
+        return crate::client::js_path_problem("js_new", name).map(|why| format!(": {}", why));
+    }
+    // The window's other names for itself.
+    if matches!(name, "globalThis" | "self") {
+        return Some(": the browser's is written `window`".to_string());
+    }
+    // The window's own members, and its other names: said with `window.` before them. Not one
+    // Quillo has its own for, which is what is asked about (`parseInt`: did you mean `int`?;
+    // FEEDBACK45.md, Q-517).
+    (name != "crypto" && name != "DOMParser" && !browser_root(name) && other_language(name).is_none() && BROWSER_GLOBALS.contains(&name)).then(|| format!(": the browser's is written `window.{}`", name))
+}
+
+/// The browser's roots, for a name near one (`browser_root_near`).
+fn browser_roots() -> impl Iterator<Item = &'static str> {
+    BROWSER_OBJECTS.iter().copied().chain(BROWSER_GLOBALS.iter().copied().filter(|n| browser_root(n)))
+}
+
+/// `Url`, `LocalStorage`, `Websocket`: a capital-first name that is one of the browser's roots but
+/// for its letters' case, which no variable of the program's is meant by (a small-letter `event`
+/// or `file` may be) (FEEDBACK124.md, Q-2013; branch feedback123-130).
+fn browser_root_cased(name: &str) -> Option<&'static str> {
+    if !name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return None;
+    }
+    browser_roots().find(|r| r.eq_ignore_ascii_case(name))
+}
+
+/// `documnet`: the browser's root a misspelt name is near, looked for where no name of the
+/// program's or of Quillo's is near it, among the roots that start in its case (FEEDBACK124.md,
+/// Q-2013; branch feedback123-130).
+fn browser_root_near(name: &str) -> Option<String> {
+    let upper = name.starts_with(|c: char| c.is_ascii_uppercase());
+    closest(name, browser_roots().filter(|r| r.starts_with(|c: char| c.is_ascii_uppercase()) == upper))
+}
 
 /// `notification.send` and the rest, called on a variable of that name: always the module's, never
 /// a map of the program's own (FEEDBACK67.md, B.3; branch pwa).
@@ -3871,7 +4123,7 @@ fn check_source_in(src: &str, file: &str, base_dir: &Path, overrides: HashMap<Pa
     c.root = base_dir.to_path_buf();
     c.overrides = overrides;
     let main: Arc<str> = Arc::from(file);
-    c.page_possible |= may_call_js(src);
+    c.page_possible |= may_read_page(src);
     let mut parser = Parser::new(src);
     // And the comments right after a value (FEEDBACK72.md, Q-1016; branch feedback72-81).
     let (parsed, noted) = crate::lexer::noting_value_comments(|| parser.parse_program());
@@ -5053,7 +5305,7 @@ impl Checker {
                 return None;
             }
             let text = overrides.get(full).cloned().map_or_else(|| crate::error::read_source(full), Ok).ok()?;
-            js_seen |= may_call_js(&text);
+            js_seen |= may_read_page(&text);
             let mut p = Parser::new(&text);
             let (parsed, noted) = crate::lexer::noting_value_comments(|| p.parse_program().ok().map(Arc::new));
             let shown = full.display().to_string();
@@ -5442,7 +5694,7 @@ impl Checker {
                 }
                 let text = self.overrides.get(&full).cloned().map_or_else(|| crate::error::read_source(&full), Ok);
                 if let Ok(t) = &text {
-                    self.page_possible |= may_call_js(t);
+                    self.page_possible |= may_read_page(t);
                 }
                 // Rust: its functions' signatures, read without building it.
                 if crate::native::is_rust(&path) {
@@ -8303,6 +8555,10 @@ impl Checker {
             None => {
                 if name == "request" {
                     self.error("`request` only exists in routes and `server fn`s; pass what you need as an argument");
+                } else if browser_root(name) && !self.services.contains_key(name) && !self.unparsed_names.contains(name) {
+                    // One of the browser's own, where nothing of the program's or of Quillo's
+                    // has the name (FEEDBACK124.md, Q-2011 and Q-2013; branch feedback123-130).
+                    self.browser_root_here(name);
                 } else if !self.unparsed_names.contains(name) && !self.failed_import(name) {
                     let removed = crate::error::removed_note(name);
                     // Another file's `private` name (branch public-private).
@@ -8342,7 +8598,20 @@ impl Checker {
                             // `route GET /users/id = id`: a piece with no type is text, and binds
                             // no name (FEEDBACK127.md, Q-2073; branch feedback123-130).
                             let piece = self.path_texts.iter().any(|p| p == name).then(|| format!(": the path's piece `{0}` is text; a parameter is written `{0}:int` or `{0}:str`", name));
-                            let hint = if let Some(piece) = piece { piece } else if let Some(set) = set { set } else if !removed.is_empty() { removed } else { self.lookalike(name).unwrap_or_else(|| self.suggest(name)) };
+                            // JavaScript's `Math`, the window's `alert`: what Quillo writes for it
+                            // (FEEDBACK124.md, Q-2012 and Q-2013; branch feedback123-130).
+                            let page = browser_name_hint(name);
+                            let hint = if let Some(piece) = piece { piece } else if let Some(set) = set { set } else if !removed.is_empty() { removed } else if let Some(page) = page {
+                                page
+                            } else if let Some(root) = browser_root_cased(name) {
+                                format!(" (did you mean `{}`?)", root)
+                            } else {
+                                let near = self.lookalike(name).unwrap_or_else(|| self.suggest(name));
+                                match browser_root_near(name).filter(|_| near.is_empty()) {
+                                    Some(root) => format!(" (did you mean `{}`?)", root),
+                                    None => near,
+                                }
+                            };
                             let msg = format!("unknown name `{}`{}", name, hint);
                             if self.fns.is_empty() || self.quiet > 0 {
                                 self.error(msg);
@@ -8356,6 +8625,53 @@ impl Checker {
                 }
                 (T::ANY, None)
             }
+        }
+    }
+
+    /// A browser root read here (`document`, `URL`): where the code surely runs on the server it
+    /// is an error, as `js(...)` is there and with its words (FEEDBACK108.md, Q-1650); where it
+    /// may run in the browser (a component, a handler, a prop, a plain fn) nothing is said
+    /// (FEEDBACK124.md, Q-2014; branch feedback123-130).
+    fn browser_root_here(&mut self, name: &str) {
+        if let Some(place) = self.on_the_server() {
+            let place = match place {
+                "at the top level" => "the top level",
+                p => p.strip_prefix("in ").unwrap_or(p),
+            };
+            self.error(browser_on_the_server(name, place));
+        }
+    }
+
+    /// `window.eval`, `document.write`: what the compiler refuses of a chain from one of the
+    /// browser's roots, refused here too and with its words, as `js("window.eval", ...)` is
+    /// (FEEDBACK28.md, Q-347). Said once, at the shortest chain that is refused
+    /// (FEEDBACK124.md, Q-2014; branch feedback123-130).
+    fn browser_chain(&mut self, obj: &Expr, name: &str) {
+        // Few names end a refused one, and none of those is 64 fields long: a chain of any
+        // length costs each of its fields no more than this.
+        if !crate::client::js_last_may_be_refused(name) {
+            return;
+        }
+        let (mut root, mut depth) = (obj, 0);
+        while let Expr::Field(o, _, _) = root {
+            root = o;
+            depth += 1;
+            if depth > 64 {
+                return;
+            }
+        }
+        let Expr::Ident(r, _) = root else { return };
+        if !browser_root(r) || self.lookup(r).is_some() || self.services.contains_key(r.as_str()) {
+            return;
+        }
+        let Some((_, mut path)) = dotted_js_name(obj) else { return };
+        if crate::client::js_path_problem("js", &path).is_some() {
+            return;
+        }
+        path.push('.');
+        path.push_str(name);
+        if let Some(why) = crate::client::js_path_problem("js", &path) {
+            self.error(why);
         }
     }
 
@@ -10443,13 +10759,27 @@ impl Checker {
         // also one the value binds itself, nor the program's own `fn js`, nor a module's taken
         // under another name (found in review of FEEDBACK86-89 rounds 10b and 11; from 0.8.11).
         let named = |x: &Expr| matches!(x, Expr::Call(f, _, _) if matches!(&**f, Expr::Ident(n, _) if n == "js" || n == "js_new"));
+        // One of the browser's own names read bare, `window.innerWidth`, is a page value as
+        // `js("window.innerWidth")` is: where nothing of the program's or of Quillo's has the
+        // name (this `let`'s own is not bound yet) (FEEDBACK124.md, Q-2014; branch feedback123-130).
+        let mut roots: Vec<(&str, *const Expr)> = Vec::new();
         let mut any = false;
-        walk_expr(e, &mut |x| any |= named(x));
-        if !any {
+        walk_expr(e, &mut |x| {
+            any |= named(x);
+            if let Expr::Ident(r, _) = x {
+                if browser_root(r) {
+                    roots.push((r.as_str(), x as *const Expr));
+                }
+            }
+        });
+        if !any && roots.is_empty() {
             return;
         }
-        let mut from_page = false;
         let later = runs_later(e);
+        let mut from_page = false;
+        for (r, at) in roots {
+            from_page = from_page || (!later.contains(&at) && self.lookup(r).is_none() && !self.services.contains_key(r));
+        }
         walk_expr(e, &mut |x| {
             from_page = from_page || (named(x) && !later.contains(&(x as *const Expr)) && matches!(x, Expr::Call(f, _, _) if self.js_calls.contains(&(&**f as *const Expr))));
         });
@@ -10645,6 +10975,17 @@ impl Checker {
                 self.line = *line;
                 let t = self.expr(o);
                 self.expr(e);
+                // `document.title = t` in a component's own body, not in a handler or @mount:
+                // the server renders the component first, where the page's are null, and the
+                // request stopped there (FEEDBACK76.md, Q-1135, for a name written bare;
+                // FEEDBACK124.md, Q-2014; branch feedback123-130).
+                let page = dotted_js_name(o).filter(|(root, _)| browser_root(root) && self.lookup(root).is_none() && !self.services.contains_key(*root));
+                if let (Some((_, path)), Some(f)) = (&page, self.fns.last().filter(|f| !f.nested && !f.state_init)) {
+                    if let Some(c) = &f.component {
+                        self.error(format!("`{}.{} = ...` sets the page's, and the server renders <{}> first, where it has none: set it in @mount or an event handler", path, name, c));
+                        return T::of(NIL);
+                    }
+                }
                 // A function's parameter of no known type may be a page object a
                 // component hands it (`paint(ctx)` setting `ctx.fillStyle`): the
                 // browser sets it, and the server says so if it is ever run there
@@ -11143,6 +11484,14 @@ impl Checker {
             'all: while i < order.len() {
                 let f = order[i].0.clone();
                 for (n, line) in calls_now(&f) {
+                    // One of the browser's own read by its name (`navigator.language`), as
+                    // `js(navigator.language)` (FEEDBACK124.md, Q-2014; branch feedback123-130).
+                    if !self.globals.contains_key(n.as_str()) && !self.services.contains_key(n.as_str()) && browser_root(&n) {
+                        // A root is a name of the list's (`browser_root_tests`), so it is found.
+                        let root = BROWSER_GLOBALS.iter().copied().find(|g| *g == n).unwrap_or("window");
+                        found = Some((i, JsStep::Here(root, line, order[i].2.clone())));
+                        break 'all;
+                    }
                     let Some((sig, home)) = self.globals.get(n.as_str()).and_then(|g| Some((g.sig.clone()?, g.file.clone()))) else { continue };
                     if sig.builtin {
                         if let Some(js) = ["js", "js_new"].into_iter().find(|j| *j == n) {
@@ -13091,6 +13440,7 @@ impl Checker {
                     self.warn(format!("`x?.{name}` is not optional chaining: `?` leaves on an error, and a component that can leave is remade on each change, which loses the focus of an input. A field of null is null, so write `x.{name}`"));
                 }
                 self.module_member(obj, name);
+                self.browser_chain(obj, name);
                 // Read past an error the call may give (FEEDBACK89.md, Q-1390; branch feedback86-89).
                 if t.bits & ERR != 0 && !t.vague() {
                     self.read_past_error(obj, t, name, false);
@@ -15495,8 +15845,21 @@ impl Checker {
                 self.about_written(args);
             }
         }
+        // `Event("x")`: one of the browser's classes is made with `.new`; called as it stands the
+        // page stops there ("Class constructor cannot be invoked without 'new'"). A record or a
+        // view of that name which this file did not take reads so too, and is told how. On the
+        // server the name itself is said (`browser_root_here`) (FEEDBACK124.md, Q-2011; branch
+        // feedback123-130).
+        if let Expr::Ident(n, _) = callee {
+            if n.starts_with(|c: char| c.is_ascii_uppercase()) && browser_root(n) && self.lookup(n).is_none() && !self.services.contains_key(n.as_str()) && !self.unparsed_names.contains(n.as_str()) && self.on_the_server().is_none() {
+                self.error(browser_class_called(n));
+            }
+        }
         // `x.f(args)`: a function stored in map x, or `f(x, args)`.
         if let Expr::Field(obj, name, _) = callee {
+            // `window.eval(text)`: refused as its read is (FEEDBACK124.md, Q-2014; branch
+            // feedback123-130).
+            self.browser_chain(obj, name);
             // `billing.later.invoice(args)`: the same call, made later; its id.
             if let Expr::Field(inner, later, _) = &**obj {
                 if let (Expr::Ident(m, _), "later") = (&**inner, later.as_str()) {
@@ -16125,7 +16488,14 @@ impl Checker {
             return;
         }
         let hint = if self.is_local(name) { format!(" (`{}` alone is the name here: a shape binds its fields)", name) } else { crate::error::removed_note(&full) };
-        self.error(format!("`{}` has no `{}`{}", m, name, hint));
+        // `crypto.subtle`: Quillo's module, where the browser's object is `window.crypto`
+        // (FEEDBACK124.md, Q-2013; branch feedback123-130).
+        let page = if BROWSER_GLOBALS.contains(&m.as_str()) {
+            format!(": `{}` here is Quillo's module, and the browser's is written `window.{}.{}`", m, m, name)
+        } else {
+            String::new()
+        };
+        self.error(format!("`{}` has no `{}`{}{}", m, name, hint, page));
     }
 
     /// `json.parse(s)`, `db.query(...)`, `http.get(...)`.
@@ -16195,7 +16565,14 @@ impl Checker {
             let prefix = format!("{}.", m);
             let near = closest(f, BUILTINS.iter().filter_map(|(n, _, _)| n.strip_prefix(prefix.as_str())))
                 .map_or(String::new(), |n| format!(" (did you mean `{}.{}`?)", m, n));
-            self.error(format!("`{}` has no function `{}`{}{}", m, f, near, crate::error::removed_note(&full)));
+            // `crypto.randomUUID()`: the module is Quillo's, and the browser's object of that
+            // name is reached through `window` (FEEDBACK124.md, Q-2013; branch feedback123-130).
+            let page = if BROWSER_GLOBALS.contains(&m) {
+                format!(": `{}` here is Quillo's module, and the browser's is written `window.{}.{}`", m, m, f)
+            } else {
+                String::new()
+            };
+            self.error(format!("`{}` has no function `{}`{}{}{}", m, f, near, crate::error::removed_note(&full), page));
             return T::ANY;
         };
         if !self.quiet_mode() && self.references {
@@ -22586,6 +22963,10 @@ fn calls_now_in(e: &Expr, bound: &mut crate::client::Bound, now: &mut CallsNow, 
                     }
                 }
             }),
+            // One of the browser's roots the body does not bind, read as the body runs
+            // (FEEDBACK124.md, Q-2014; branch feedback123-130): `reaches_js` asks whether the
+            // program names it.
+            Expr::Ident(n, line) if browser_root(n) && !b.has(n.as_str()) => now.out.push((n.to_string(), *line)),
             Expr::Lambda(l) if now.given.contains(&(x as *const Expr)) => {
                 let mut inner = b.and(l.params.iter().map(|p| p.name.to_string()));
                 if depth % 8 == 7 {
@@ -23583,6 +23964,10 @@ struct Resolve<'a> {
     /// The names already put in `names` and `top` as `=name`, so it is made once.
     set_names: HashSet<&'a str, crate::value::BuildFx>,
     top_set: HashSet<&'a str, crate::value::BuildFx>,
+    /// For `names_browser_root`: whether names read are looked at (`roots`), and whether one of
+    /// the browser's roots was read where no declaration in reach and no top-level name has it.
+    roots: bool,
+    root_free: bool,
 }
 
 struct Frame<'a> {
@@ -23611,7 +23996,27 @@ impl<'a> Resolve<'a> {
                 _ => {}
             }
         }
-        Resolve { tops, reach: HashMap::default(), frames: Vec::new(), declared: Vec::new(), here: Vec::new(), funcs: Vec::new(), binds: HashMap::default(), loose: HashSet::new(), names: HashSet::new(), top: HashSet::new(), set_names: HashSet::default(), top_set: HashSet::default() }
+        Resolve::with_tops(tops)
+    }
+
+    /// With the program's top-level names given.
+    fn with_tops(tops: HashSet<&'a str, crate::value::BuildFx>) -> Self {
+        Resolve {
+            tops,
+            reach: HashMap::default(),
+            frames: Vec::new(),
+            declared: Vec::new(),
+            here: Vec::new(),
+            funcs: Vec::new(),
+            binds: HashMap::default(),
+            loose: HashSet::new(),
+            names: HashSet::new(),
+            top: HashSet::new(),
+            set_names: HashSet::default(),
+            top_set: HashSet::default(),
+            roots: false,
+            root_free: false,
+        }
     }
 
     fn push(&mut self, func: bool) {
@@ -23800,7 +24205,13 @@ impl<'a> Resolve<'a> {
 
     fn expr(&mut self, e: &'a Expr) {
         match e {
-            Expr::Lit(_) | Expr::Ident(..) => {}
+            Expr::Lit(_) => {}
+            // For `names_browser_root`: one of the browser's roots no declaration in reach has.
+            Expr::Ident(n, _) => {
+                if self.roots && browser_root(n) && !self.tops.contains(n.as_str()) && !self.reach.get(n.as_str()).is_some_and(|ds| !ds.is_empty()) {
+                    self.root_free = true;
+                }
+            }
             Expr::Template(parts) => {
                 for p in parts {
                     if let TPart::Expr(x) = p {
@@ -23817,7 +24228,13 @@ impl<'a> Resolve<'a> {
             }
             Expr::Call(c, args, _) => {
                 self.expr(c);
-                args.iter().for_each(|x| self.expr(x));
+                // For `names_browser_root`: `js(localStorage.setItem, k, v)` names what it calls,
+                // and reads no name (FEEDBACK101.md); a `js` of the program's own reads its
+                // argument as any call does.
+                let named = self.roots
+                    && matches!(&**c, Expr::Ident(f, _) if matches!(f.as_str(), "js" | "js_new") && !self.tops.contains(f.as_str()) && !self.reach.get(f.as_str()).is_some_and(|ds| !ds.is_empty()))
+                    && args.first().is_some_and(|a| dotted_js_name(a).is_some());
+                args.iter().skip(named as usize).for_each(|x| self.expr(x));
             }
             Expr::If(c, a, b) => {
                 self.expr(c);
