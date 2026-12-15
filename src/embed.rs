@@ -950,17 +950,27 @@ pub const SHELL_JS: &str = r#"(() => {
   // through the bridge, its answer kept for the page to go to, as after a post and redirect.
   document.addEventListener("submit", (e) => {
     const f = e.target;
-    if (e.defaultPrevented || !(f instanceof HTMLFormElement) || (f.method || "get").toLowerCase() !== "post") return;
-    const action = f.action || location.href;
+    if (e.defaultPrevented || !(f instanceof HTMLFormElement)) return;
+    // Where it goes, how and in what form are read by attribute, the submit button's own first
+    // (`formaction`, `formmethod`, `formenctype`), as a browser sends a form and as the runtime
+    // reads one: `f.action` is the field of a form that has one named `action`, and so are
+    // `f.method` and `f.enctype`, so such a form was posted to `/[object HTMLInputElement]` or
+    // with no fields, and a button's `formaction` was never read
+    // (FEEDBACK123.md, Q-1993; branch feedback123-130).
+    const by = e.submitter || null;
+    const said = (own, forms) => (by && by.hasAttribute(own) ? by.getAttribute(own) : f.getAttribute(forms)) || "";
+    if (said("formmethod", "method").toLowerCase() !== "post") return;
+    let action;
+    try { action = new URL(said("formaction", "action") || location.href, document.baseURI || location.href).href; } catch (_) { return; }
     if (!ours(action)) return;
     const file = !!f.querySelector("input[type=file]");
     if (bodies === "bytes" && !file) return;
     e.preventDefault();
-    const fd = new FormData(f, e.submitter || undefined);
-    const plainForm = (f.enctype || "").toLowerCase() !== "multipart/form-data";
+    const fd = new FormData(f, by || undefined);
+    const plainForm = said("formenctype", "enctype").toLowerCase() !== "multipart/form-data";
     const body = plainForm ? new URLSearchParams(fd) : fd;
     const headers = {};
-    bytes(body, headers).then((buf) => post({ op: "post", id: next++, method: "POST", url: new URL(action, location.href).href, headers, body: b64(buf) }));
+    bytes(body, headers).then((buf) => post({ op: "post", id: next++, method: "POST", url: action, headers, body: b64(buf) }));
   }, true);
 })();"#;
 
