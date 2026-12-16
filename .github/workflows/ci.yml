@@ -77,10 +77,24 @@ jobs:
           QUILLO_REQUIRE_MCP_SDK: "1"
           QUILLO_REQUIRE_TOOLS: "1"
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # One test at a time: these files compare times (a function with a large frame against
+      # one with a small one, each `quillo run` the least of five), and with a file's tests side
+      # by side the comparison failed on the code as it was: this step in 6 of the 12 runs from
+      # 31142a9 to 20263c1, on commits that changed no code too, each time one of
+      # tests/feedback52_jit.rs's comparisons at 1.5 to 2 times where 1.5 is the bound. Measured
+      # on the runners, 2026-12-16 (branch bench-jit-x86, deleted since): main (d831f51), def914a
+      # and 125a477 built on one runner take the same time for those programs (the larger frame
+      # 1.05 times the smaller on an Intel Xeon 6975P-C, 1.22 on an AMD EPYC 9V74, 1.31 on an
+      # EPYC 7763, the least of 25), so no build was slower; and feedback52_jit run 8 times on
+      # each of 6 runners failed twice of 48 side by side (both on an EPYC 9V74) and never of 48
+      # one at a time, where it takes 72 s for 37. What else runs on the runner at this point is
+      # printed first, for the next failure (no report; branch feedback123-130).
       - name: Release-mode strict checks (Q-1552, Q-1701)
         run: |
+          lscpu | grep 'Model name' || true
+          ps -eo pcpu,etime,args --sort=-pcpu | head -12 | cut -c1-160 || true
           QUILLO_TEST_BIN="$PWD/target/release/quillo" \
-            cargo test --release --test feedback52_jit --test feedback75c --test cover089_re --test feedback109
+            cargo test --release --test feedback52_jit --test feedback75c --test cover089_re --test feedback109 -- --test-threads=1
         env:
           QUILLO_REQUIRE_TOOLS: "1"
       - name: Check the sample app and the test programs
