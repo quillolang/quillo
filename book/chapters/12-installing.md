@@ -26,15 +26,15 @@ started from one, it took 0.7 s longer each time on a company laptop. `quillo` s
 about 10 ms on Windows itself; on a managed machine, security software that looks at each
 program as it starts can add a second or more, which your IT can lift for its folder.
 
-Unpack it and put `quillo` on your `PATH`. The Linux builds of 0.9.3 are linked against
+Unpack it and put `quillo` on your `PATH`. The Linux builds of 0.9.4 are linked against
 glibc 2.17, and start on CentOS 7, CloudLinux 7 and 8, AlmaLinux 8 and anything newer (see
 [Shared hosting](#shared-hosting)); 0.6.0's needed glibc 2.35 or later. They are built without `quillo app`
 (desktop windows): build from source with `--features app` for that. Beside each
 archive is a `.sha256` that checks the download:
 
 ```sh
-shasum -a 256 -c quillo-v0.9.3-aarch64-apple-darwin.tar.gz.sha256    # macOS
-sha256sum -c quillo-v0.9.3-x86_64-unknown-linux-gnu.tar.gz.sha256     # Linux
+shasum -a 256 -c quillo-v0.9.4-aarch64-apple-darwin.tar.gz.sha256    # macOS
+sha256sum -c quillo-v0.9.4-x86_64-unknown-linux-gnu.tar.gz.sha256     # Linux
 ```
 
 That says the download is whole. Who made it is said by the release's signed list
@@ -42,22 +42,29 @@ That says the download is whole. Who made it is said by the release's signed lis
 twice with keys kept off every server, by Ed25519 (`SHA256SUMS.sig`) and by ML-DSA-65
 (`SHA256SUMS.mldsa.sig`), a signature a quantum computer does not forge. The public
 keys are in Quillo's source (`src/keys/`) and here:
-[quillo-ed25519.pem](/keys/quillo-ed25519.pem), [quillo-mldsa65.pem](/keys/quillo-mldsa65.pem).
+[quillo-release-ed25519.pem](/keys/quillo-release-ed25519.pem),
+[quillo-release-mldsa65.pem](/keys/quillo-release-mldsa65.pem).
 To check by hand, with the three files beside the archive (OpenSSL 3.5 or later for
 ML-DSA):
 
 ```sh
 base64 -d < SHA256SUMS.sig > ed.bin
 base64 -d < SHA256SUMS.mldsa.sig > ml.bin
-openssl pkeyutl -verify -pubin -inkey quillo-ed25519.pem -rawin -in SHA256SUMS -sigfile ed.bin
-openssl pkeyutl -verify -pubin -inkey quillo-mldsa65.pem -rawin -in SHA256SUMS -sigfile ml.bin
+openssl pkeyutl -verify -pubin -inkey quillo-release-ed25519.pem -rawin -in SHA256SUMS -sigfile ed.bin
+openssl pkeyutl -verify -pubin -inkey quillo-release-mldsa65.pem -rawin -in SHA256SUMS -sigfile ml.bin
 grep aarch64-apple-darwin SHA256SUMS | shasum -a 256 -c     # sha256sum -c on Linux
 ```
 
 Each `openssl` line answers `Signature Verified Successfully`, and the last one `OK`.
 `quillo build --binary --target` makes the same check itself before it takes another
-platform's Quillo, and `quillo install` checks the plugin catalog against the same two
-keys.
+platform's Quillo.
+
+Releases have these two keys of their own *(since 0.9.4)*. A release of 0.8.30 to 0.9.3
+is checked the same way with the two keys of then,
+[quillo-ed25519.pem](/keys/quillo-ed25519.pem) and
+[quillo-mldsa65.pem](/keys/quillo-mldsa65.pem), which sign the plugin catalog that
+`quillo install` checks, and since 0.9.4 nothing else: a file signed with the catalog's
+keys is not taken for a release.
 
 The rest of this chapter is for building it yourself.
 
