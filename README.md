@@ -361,7 +361,7 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 **Rust: 95.42% of lines** run under the tests (137,405 lines, 6,299 not run), **94.71% of
 regions** (328,369, 17,381 not run).
 **Browser runtime (`src/client/runtime.js`): 99.69% of lines** (8,161 lines, 25 not run).
-Both were measured together on 2026-12-16 on 0.9.4's code (5731401) on macOS, from 6,653
+Both were measured together on 2026-12-16 on 0.9.4's code (5731401) on macOS, from 6,662
 tests with Chrome, PostgreSQL and MariaDB included; nine failed under the run's load (four
 timed checks of `quillo check`, one of the SQL reader, a call made later, a page fetched
 ahead, a compiled call given up for the stack, and a burst of live data) and passed run
