@@ -5615,3 +5615,66 @@ fn half(x: float) -> float { return x / 2.0 }
         says("print(repeat(\"a\", 2.0))\n", &["1 `repeat`'s `n` must be int, got float"]);
     }
 }
+
+// ---- the release's coverage run (0.9.4): changed lines no test ran (branch feedback123-130) -----
+
+/// What a test's own `?` followed, said for each shape a value before `?` has: the release's
+/// coverage run found the arms for a method of what is no name, a call of what a call gave, a
+/// pipe into a call, into a method and into a lambda, and any other value, run by no test
+/// (FEEDBACK126.md, Q-2051; branch feedback123-130).
+#[test]
+fn q2051_every_shape_before_the_question_mark_is_named() {
+    let lib = "fn rule_from(f: map) -> map ! str {\n    if f.freq != \"month\" {\n        return err(\"Choose how often it comes\")\n    }\n    return f\n}\n\nfn rule_with(f: map, n: int) -> map ! str {\n    return rule_from(f)\n}\n\nfn pick() {\n    return rule_from\n}\n";
+    let tests = "import ../lib.qwe use rule_from, rule_with, pick\n\n\
+        test fn a_method_of_what_is_no_name() {\n    let libs = [{ rule: rule_from }]\n    let v = libs[0].rule({ freq: \"x\" })?\n    assert_eq(v, 1)\n}\n\n\
+        test fn a_call_of_what_a_call_gave() {\n    let v = pick()({ freq: \"x\" })?\n    assert_eq(v, 1)\n}\n\n\
+        test fn a_pipe_into_a_call() {\n    let v = ({ freq: \"x\" } | rule_with(1))?\n    assert_eq(v, 1)\n}\n\n\
+        test fn a_pipe_into_a_method() {\n    let lib = { rule: rule_with }\n    let v = ({ freq: \"x\" } | lib.rule(1))?\n    assert_eq(v, 1)\n}\n\n\
+        test fn a_pipe_into_a_lambda() {\n    let v = ({ freq: \"x\" } | ((f) => rule_from(f)))?\n    assert_eq(v, 1)\n}\n\n\
+        test fn a_value_that_is_neither() {\n    let v = [rule_from({ freq: \"x\" })][0]?\n    assert_eq(v, 1)\n}\n\n\
+        test fn each_of_them_passing() {\n    let libs = [{ rule: rule_from }]\n    let a = libs[0].rule({ freq: \"month\" })?\n    let b = pick()({ freq: \"month\" })?\n    let c = ({ freq: \"month\" } | rule_with(1))?\n    let d = [rule_from({ freq: \"month\" })][0]?\n    assert_eq(a.freq + b.freq + c.freq + d.freq, \"monthmonthmonthmonth\")\n}\n";
+    let said = tests_said("q2051-shapes", &[("main.qwe", "import lib.qwe use rule_from, rule_with, pick\n\nroute GET / = \"x\"\n"), ("lib.qwe", lib), ("tests/a.qwe", tests)]);
+    let made = "gave an error, made at lib.qwe:3: Choose how often it comes";
+    for (test, line, what) in [
+        ("a_method_of_what_is_no_name", 5, "`.rule(...)`"),
+        ("a_call_of_what_a_call_gave", 10, "the call before `?`"),
+        ("a_pipe_into_a_call", 15, "`| rule_with(...)`"),
+        ("a_pipe_into_a_method", 21, "the pipe before `?`"),
+        ("a_pipe_into_a_lambda", 26, "the pipe before `?`"),
+        ("a_value_that_is_neither", 31, "the value before `?`"),
+    ] {
+        assert_eq!(failure_of(&said, test), format!("tests/a.qwe:{}: {} {}", line, what, made), "{}", said);
+    }
+    // The same shapes with nothing wrong are no failure.
+    assert!(said.contains("ok   tests/a.qwe :: each_of_them_passing\n") && said.contains("test result: FAILED. 1 passed; 6 failed"), "{}", said);
+}
+
+/// `quillo build` asks a path once, though two routes have it (one with a query pattern, one
+/// without): the release's coverage run found that no test built such a program (FEEDBACK130.md,
+/// Q-2132; branch feedback123-130).
+#[test]
+fn q2132_a_path_two_routes_have_is_asked_once_by_a_build() {
+    let program = "component C() {\n    state n = 0\n    return <button onclick={() => { n += 1 }}>{str(n)}</button>\n}\nfn seen(which: str) {\n    write_file(\"seen.txt\", (read_file(\"seen.txt\") ?? \"\") + which + \"\\n\")\n    return which\n}\nroute GET /twice ? { q: str } = <html><body><p>{seen(\"with q\")}</p><C/></body></html>\nroute GET /twice = <html><body><p>{seen(\"plain\")}</p><C/></body></html>\nroute GET /once = <html><body><p>{seen(\"once\")}</p><C/></body></html>\n";
+    let build = |name: &str, program: &str| {
+        let d = support::temp_dir(name);
+        std::fs::write(d.join("main.qwe"), program).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(["build", "main.qwe"]).current_dir(&d).env_remove("QUILLO_POLICY").env_remove("QUILLO_POLICY_PATH").stdin(std::process::Stdio::null()).output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), said, std::fs::read_to_string(d.join("seen.txt")).unwrap_or_default())
+    };
+    // A request with no query is the plain route's: asked once, and the other page once.
+    let (ok, said, seen) = build("q2132-twice", program);
+    assert!(ok, "{}", said);
+    assert_eq!(seen, "plain\nonce\n", "{}", said);
+    assert!(said.contains("2 pages rendered"), "{}", said);
+    // One route a path, as before: each asked once.
+    let (ok, said, seen) = build("q2132-each-once", &program.replace("route GET /twice ? { q: str } = <html><body><p>{seen(\"with q\")}</p><C/></body></html>\n", ""));
+    assert!(ok, "{}", said);
+    assert_eq!(seen, "plain\nonce\n", "{}", said);
+    assert!(said.contains("2 pages rendered"), "{}", said);
+    // Three routes of one path, and no other page: one request.
+    let three = program.replace("route GET /once = <html><body><p>{seen(\"once\")}</p><C/></body></html>\n", "route GET /twice ? { r: int } = <html><body><p>{seen(\"with r\")}</p><C/></body></html>\n");
+    let (ok, said, seen) = build("q2132-thrice", &three);
+    assert!(ok, "{}", said);
+    assert_eq!(seen, "plain\n", "{}", said);
+}
