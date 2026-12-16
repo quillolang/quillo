@@ -25,8 +25,8 @@ at a time, each with tests): Q-1951, Q-1954, Q-1955, then Q-1952, Q-1956, Q-1957
 (the private crate's branch `feedback121` and Quillo's side), then Q-1953's first step and
 Q-1958 (the website's branch `feedback121-lease-format`, not live), each recorded under
 its finding, then Limer's Q-1963 and Q-1961, with Q-1964 found beside it (Limer's branch
-`feedback121`, `8fb876d`, not merged, not deployed). Open: Q-1953's second step (not
-decided), and one question under Q-1964.
+`feedback121`, `8fb876d`: on Limer's `main` since 2026-12-16, by the user's answer under
+Q-1964; not deployed). Open: Q-1953's second step (not decided).
 The other findings are open. At the time of the audit nothing had been changed in
 `quillo-vault`, in Limer, on the VPS or in Quillo's source. The live vendor catalog
 (`https://quillolang.org/vendors/index.json`) lists no vendor today, so every vault finding
@@ -578,8 +578,7 @@ Q-1872); behind Limer they have no effect, since Limer ends TLS.
 Limerfile, as Caddy spells it, passed to OpenSSL. The trade-off: a wrong list locks
 clients out, so `limer validate` must check it against the linked OpenSSL.
 
-**Fixed in Limer (2026-12-16, its branch `feedback121`, `8fb876d`, pushed; not merged, not
-deployed):** a site's `tls` block takes `protocols <least> [<highest>]` (`tls1.2`,
+**Fixed in Limer (2026-12-16, `8fb876d`, on its `main` since that day; not deployed):** a site's `tls` block takes `protocols <least> [<highest>]` (`tls1.2`,
 `tls1.3`), `curves <group>...` and `ciphers <suite>...`. What was built, and what turned
 out to matter:
 
@@ -680,8 +679,7 @@ the code.
 **Recommendation:** create it with `open(..., 0600)` as the other keys are. No trade-off
 found.
 
-**Fixed in Limer (2026-12-16, its branch `feedback121`, `7c598de`, pushed; not merged, not
-deployed):** the account key goes through `write_file_atomic(..., 0600)` as the certificate
+**Fixed in Limer (2026-12-16, `7c598de`, on its `main` since that day; not deployed):** the account key goes through `write_file_atomic(..., 0600)` as the certificate
 keys do, and `write_file_tmp` itself now removes a left-over temporary file and creates
 its own with `O_CREAT|O_EXCL|O_NOFOLLOW` (before, a `.tmp` file left from an earlier run
 kept the mode it had, and a symlink at that name was followed). `acme_account_key()` is
@@ -724,8 +722,7 @@ all sites.
 | **Requests** | After the fix a request for such a site on a connection made for another gets 421, and a browser connects again by itself; sites with no client certificates and no TLS limits answer as before. Measured: no cost (see Q-1961's numbers) |
 | **Security** | Authentication bypass: no certificate needed. quillolang.org's live Limerfile has no `client_auth` and no `http3` (counted on the VPS, read only, 2026-12-16), so the live sites were not exposed. Any other Limer with `client_auth` beside a second site is |
 
-**Fixed in Limer (2026-12-16, branch `feedback121`, `8fb876d`, pushed; not merged, not
-deployed):** a site's *terms* are its client certificates and its TLS limits (Q-1961). A
+**Fixed in Limer (2026-12-16, `8fb876d`, on its `main` since that day; not deployed):** a site's *terms* are its client certificates and its TLS limits (Q-1961). A
 digest names them, alike for sites whose terms are alike (the same mode and trusted CA
 files, the same versions, groups and suites). The ClientHello puts the terms of the site
 it names on the connection: the session id context (so a session is resumed only under
@@ -751,8 +748,12 @@ relied on naming one site in the handshake and another in `Host` (a health check
 or TLS limits, and must name the site (`curl --resolve`); for sites without either,
 nothing changes.
 
-**Question:** may I merge Limer's branch `feedback121` into its `main` (three commits:
-Q-1963, Q-1961 with Q-1964), without deploying it?
+**Question:** may I merge Limer's branch `feedback121` into its `main` (two commits:
+Q-1963, then Q-1961 with Q-1964), without deploying it?
+
+**Answered (the user, 2026-12-16): yes.** Limer's `main` went from `df66bde` to `8fb876d`
+that day, a fast-forward, and is pushed; the live Limer on the VPS is the build it was. A
+deploy of this Limer is a question of its own, not asked yet.
 
 ## Three decisions (all decided 2026-12-12 as recommended)
 
