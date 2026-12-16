@@ -6,7 +6,7 @@
 | Quillo | `quillo 0.8.30 (098900e, 2026-12-12)`, the released macOS arm64 binary, which links the private vault (its text holds the vault's messages, not the stub's); source read at `3e1d1a6` |
 | Model | Claude (Fable 5.2, `claude-fable-5-2`) |
 | Tested with | A probe program built against the private crate (machine ids under four environments, version ranges, the bytes a lease is signed over, a header length of 2^32 - 1); OpenSSL 4.1.0 `s_client` against `quillolang.org:443` (eight groups, four TLS versions, the certificate, the answer's headers); Limer `df66bde` built from `git archive` against OpenSSL 3.6.4 and run on `localhost:18931` with `tls internal`, seven group offers; on the VPS, read only: `openssl version`, `ldd /usr/local/bin/limer`, `limer version`, and the lines of `/etc/limer/Limerfile` that name TLS, headers or the admin API |
-| Q-range | Q-1950 to Q-1969 is this report's block, after FEEDBACK120's Q-1930 to Q-1949. It uses Q-1950 to Q-1963 |
+| Q-range | Q-1950 to Q-1969 is this report's block, after FEEDBACK120's Q-1930 to Q-1949. It uses Q-1950 to Q-1964 (Q-1964 added 2026-12-16, found while fixing Q-1961) |
 
 What is already right. The vault's secret-key parts need nothing for a quantum computer:
 ChaCha20-Poly1305 with 256-bit keys, SHA-256 for the two key derivations, 96-bit random
@@ -24,7 +24,9 @@ with your recommendations") and their three items are done: Q-1950's two signatu
 at a time, each with tests): Q-1951, Q-1954, Q-1955, then Q-1952, Q-1956, Q-1957 and Q-1959
 (the private crate's branch `feedback121` and Quillo's side), then Q-1953's first step and
 Q-1958 (the website's branch `feedback121-lease-format`, not live), each recorded under
-its finding. Open: Q-1961, Q-1963 (Limer), and Q-1953's second step (not decided).
+its finding, then Limer's Q-1963 and Q-1961, with Q-1964 found beside it (Limer's branch
+`feedback121`, `8fb876d`, not merged, not deployed). Open: Q-1953's second step (not
+decided), and one question under Q-1964.
 The other findings are open. At the time of the audit nothing had been changed in
 `quillo-vault`, in Limer, on the VPS or in Quillo's source. The live vendor catalog
 (`https://quillolang.org/vendors/index.json`) lists no vendor today, so every vault finding
@@ -576,6 +578,58 @@ Q-1872); behind Limer they have no effect, since Limer ends TLS.
 Limerfile, as Caddy spells it, passed to OpenSSL. The trade-off: a wrong list locks
 clients out, so `limer validate` must check it against the linked OpenSSL.
 
+**Fixed in Limer (2026-12-16, its branch `feedback121`, `8fb876d`, pushed; not merged, not
+deployed):** a site's `tls` block takes `protocols <least> [<highest>]` (`tls1.2`,
+`tls1.3`), `curves <group>...` and `ciphers <suite>...`. What was built, and what turned
+out to matter:
+
+- **The limits are a site's, not a port's.** Sites share a listener and so the OpenSSL
+  context a connection starts in. Set there, a neighbour without limits would inherit
+  them. They are kept beside the site's context and put on each connection at its
+  ClientHello, once the name it asks for says which site it is, before the version, the
+  group or the suite is chosen. A connection that names no site gets the port's default
+  site's. Measured with Python's `ssl` module as the client (OpenSSL 4.1.0, not the 3.6.4
+  Limer links): a `protocols tls1.3` site refuses TLS 1.2 by the version alert while its
+  neighbour on the same port takes it; a `curves x25519mlkem768` site settles on
+  X25519MLKEM768 and refuses a client with X25519 alone, which its neighbour takes.
+- **`limer validate` checks the lists against the linked library**, as the report asked:
+  a group or a suite the library does not know is named in the error, OpenSSL's list
+  syntax (`:`, `?`, `!`, `DEFAULT`, `ALL`) is no name, and only suites among the library's
+  defaults can be named (measured: `SSL_CTX_set1_groups_list` takes `?x`, `*x`, `-x` and
+  `DEFAULT`, and `SSL_CTX_set_ciphersuites` returns 1 for a TLS 1.2 name, so neither call
+  could be the check).
+- **Then it makes a handshake with itself over each version the site allows**, since lists
+  of known names can still let nobody in. A version that is allowed and that no client
+  could use is an error where it is written: `curves x25519mlkem768` alone leaves TLS 1.2
+  no key exchange, and the message says to add `protocols tls1.3` or a classic group. A
+  site whose certificate Limer makes or orders is checked with a P-256 certificate, a site
+  with certificate files with its own (ciphers for an RSA certificate on a P-256 site are
+  refused).
+- **With `curves`, TLS 1.2's exchange with the certificate's RSA key is left out.** It
+  uses no group at all, so a site with an RSA certificate that named the hybrid group
+  would have gone on serving TLS 1.2 clients with no group and no forward secrecy
+  (measured before the change: `AES256-GCM-SHA384` accepted on such a site).
+- **The limits would have been walked around through a neighbour**, which is Q-1964 below,
+  found by these tests and fixed in the same commit.
+
+Additions of mine to confirm: the three directive names and `tls1.2`/`tls1.3` as Caddy
+spells them; ciphers only from the library's defaults; `curves` leaving out the RSA
+exchange; a version allowed and unusable is an error, not a warning; the tls-alpn-01
+validation handshake is answered whatever the limits; a site with limits is not served
+over HTTP/3 (Q-1964).
+
+Tests in Limer: `tests/unit.c` `test_tls_limits` (2672 checks in all, 0 failures; 1991
+before the branch) and the new `tests/tls_test.py` (`make tls`, in `make check` and its CI:
+122 passed, 0 failed, 0 skipped), both clean under `SAN=1`; integration 99, features 248,
+security 101, status 10, reload 21, admin 18, accesslog 32, roll 33 and rollback 13 pass
+unchanged. Speed, `main` against the branch, alternated, three rounds: 10,000 new
+connections with one request each cost 1.56 to 1.59 s of CPU on `main` and 1.57 to 1.58 s
+on the branch; 200,000 keep-alive requests over TLS, 0.45 to 0.47 s user on both. Not run:
+HTTP/3 (this machine has no ngtcp2 GnuTLS backend and Limer's CI builds none; the HTTP/3
+build of `proxy.c` passes a syntax check). Limer's guide has the section "TLS versions,
+curves and ciphers". Quillo's `--tls-min` and `--post-quantum` still mean nothing behind
+Limer by themselves: the Limerfile has to say it, and now can.
+
 ### Q-1962: quillolang.org sends no Strict-Transport-Security (MEDIUM)
 
 **Category:** security.
@@ -625,6 +679,80 @@ the code.
 
 **Recommendation:** create it with `open(..., 0600)` as the other keys are. No trade-off
 found.
+
+**Fixed in Limer (2026-12-16, its branch `feedback121`, `7c598de`, pushed; not merged, not
+deployed):** the account key goes through `write_file_atomic(..., 0600)` as the certificate
+keys do, and `write_file_tmp` itself now removes a left-over temporary file and creates
+its own with `O_CREAT|O_EXCL|O_NOFOLLOW` (before, a `.tmp` file left from an earlier run
+kept the mode it had, and a symlink at that name was followed). `acme_account_key()` is
+the function, tested in
+`tests/unit.c` `test_acme_account_key`: the mode of a new key and of one written over a
+file with mode 0644, a kept key read back, a symlink at the temporary name not followed,
+and a watcher thread that never sees the file with another mode. On the old code the test
+fails 6 checks and the watcher saw the wide mode in 5 runs of 5.
+
+### Q-1964: on Limer, a site's client certificates are walked around through a neighbour on the same port (HIGH)
+
+**Category:** security. Found on 2026-12-16 while testing Q-1961's fix; older than it
+(Limer `main`, `df66bde`).
+
+Limer's guide says of `tls { client_auth { ... } }`: "The settings are per site, so sites
+sharing a listener each enforce their own." Measured on `main` with two sites on one port,
+`plain.test` (`tls internal`) and `mtls.test` (`client_auth { mode require }`), and a
+client with no certificate:
+
+| What the client does | `main` | Branch `feedback121` |
+|---|---|---|
+| Connects for `mtls.test` | refused: "certificate required" | the same |
+| Connects for `plain.test`, sends `Host: mtls.test` | `200`, the page of `mtls.test` | `421 Misdirected Request` |
+| Connects naming no site, sends `Host: mtls.test` | `200`, the page of `mtls.test` | `421` |
+| Resumes a TLS 1.2 session from `plain.test` at `mtls.test` | resumed, `200`, the page | refused |
+| Resumes a TLS 1.3 session from `plain.test` at `mtls.test` | resumed, `200`, the page | refused: "certificate required" |
+
+Two causes. A request is for the site its `Host` names (`proxy.c` chooses the site again
+for every request), whatever site the connection's handshake was for, and nothing compared
+the two. And a session belongs to the listener's first context, with no session id
+context, so one begun at any site was resumed at any other, where no certificate is asked
+for on a resumption. Over HTTP/3 the guide already said client certificates are not asked
+for ("sites that require them should leave `http3` off"), and `http3` is one setting for
+all sites.
+
+| | |
+|---|---|
+| **Functionality** | `client_auth` in every mode did not hold beside another site on the same port: the site answered whoever could reach a neighbour |
+| **User** | An operator who put an admin or partner site behind client certificates, next to a public site, had it open to anyone, with nothing in the log saying so (the request is logged as an ordinary 200) |
+| **Requests** | After the fix a request for such a site on a connection made for another gets 421, and a browser connects again by itself; sites with no client certificates and no TLS limits answer as before. Measured: no cost (see Q-1961's numbers) |
+| **Security** | Authentication bypass: no certificate needed. quillolang.org's live Limerfile has no `client_auth` and no `http3` (counted on the VPS, read only, 2026-12-16), so the live sites were not exposed. Any other Limer with `client_auth` beside a second site is |
+
+**Fixed in Limer (2026-12-16, branch `feedback121`, `8fb876d`, pushed; not merged, not
+deployed):** a site's *terms* are its client certificates and its TLS limits (Q-1961). A
+digest names them, alike for sites whose terms are alike (the same mode and trusted CA
+files, the same versions, groups and suites). The ClientHello puts the terms of the site
+it names on the connection: the session id context (so a session is resumed only under
+the terms it began under), the client certificate request, the limits; the certificate
+shown is that site's. Before a request is answered, Limer asks whether the connection was
+made under the terms of the site the `Host` names, and answers 421 if not, for HTTP/1.1,
+HTTP/2 and HTTP/3 alike (one code path). HTTP/3 ends its TLS with another library under no
+site's terms, so a site with terms is not served over HTTP/3 and no longer advertises it.
+Sites without terms answer on each other's connections and resume each other's sessions
+as before.
+
+Tests: `tests/tls_test.py` sections "a request names its site" and "sessions" (the Host
+cases over HTTP/1.1 and, with curl, HTTP/2; a 421 leaving the connection usable; sites
+with the same terms; other trusted CA files; a required but unverified certificate against
+a verified one; a first site that requires certificates; sessions over TLS 1.2 and 1.3),
+and `tests/unit.c` (which sites have terms, which connections hold them, 12 sites against
+12). On `main` the five rows above are as its column says.
+
+**Recommendation:** merge Limer's branch and, when a Limer with these changes is wanted
+live, deploy it as a new Limer (it needs the user's "deploy"). The trade-off: a client that
+relied on naming one site in the handshake and another in `Host` (a health check with
+`curl -k https://127.0.0.1/ -H 'Host: site'`) gets 421 for a site with client certificates
+or TLS limits, and must name the site (`curl --resolve`); for sites without either,
+nothing changes.
+
+**Question:** may I merge Limer's branch `feedback121` into its `main` (three commits:
+Q-1963, Q-1961 with Q-1964), without deploying it?
 
 ## Three decisions (all decided 2026-12-12 as recommended)
 
