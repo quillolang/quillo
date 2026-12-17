@@ -3989,6 +3989,46 @@ before the wait, not after it: in `let r = search(q); wipe(); shown = r`, an old
 `wipe()` can blank what the newest answer showed. Write the set in the function that waited:
 an answer handed to a helper as an argument counts as plain there.
 
+**Two functions, one state.** The rule counts calls, not what each is for. A loop of polls
+and a new run that takes over set the same states, and their calls cross:
+
+```quillo
+fn poll(g) {
+    let r = log(session, next)
+    if g != gen { return null }
+    next = r.next
+    if r.gone { session = "" }
+    run_after(700, () => poll(g))
+}
+fn run() {
+    let r = start()
+    gen += 1
+    session = r.session
+    next = r.next
+}
+```
+
+Each poll's call claims `next` and `session`, so a poll begun while `start()` is on its way
+takes them from `run`: `gen` moves on (a fold) and `session` stays the old run's, the page on
+a run that has ended. The poll's own guard does not help, the claim was made before it. And a
+claim counts whether or not its set is made in the end. Where the program itself says which
+answer counts, as `gen` does here, hand each answer to a helper, whose sets are plain ones:
+
+```quillo
+fn took(r) {
+    gen += 1
+    session = r.session
+    next = r.next
+}
+fn run() {
+    took(start())
+}
+```
+
+The same for the loop (`fn heard(g, r)` with the guard and the sets, `poll` calling
+`heard(g, log(session, next))`): then no call takes a state from another, and the guards
+decide (FEEDBACK132.md, Q-2171; branch feedback132).
+
 In a function that waits, a hole of markup may wait too: `let el = <b>{load()}</b>`. It is
 worked out first, before the markup is made and before the holes around it, once, and does
 not follow what it read.

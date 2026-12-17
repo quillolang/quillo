@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Docs
+
+- **The guide shows two functions that share a state, and how to write them** (`FEEDBACK132`, `Q-2171`). "The latest call wins" counts calls, not what each is for: where a loop of polls and a new run that takes over set the same states, a poll begun while the new run's call was on its way took those states, and the run's sets with its answer were not made, with nothing said. The site's playground stayed on the first run after a second Run for that reason (`Q-2170`, fixed in the website's `play.qwe`). The section now has the case and the way to write it: hand each answer to a helper, whose sets are plain ones and always made. Book chapters 21 and 23 and the website's Async guide follow. No behaviour changes.
+
 ## 0.9.4 (2026-12-16)
 
 **Upgrading:** a route's path writes a parameter as `id:int`, and every program written for 0.9.3 or before stops with an error that names the rewrite until `quillo fix main.qwe` has rewritten its paths (see Changed). Under `--secure`, a call out to a server that has nothing newer than TLS 1.2 is an error value until the call says `tls_min: "1.2"`, and a database link to such a server is refused until its URL says `tls_min=1.2` (see Changed). A registry of your own keeps working, and `quillo install` takes its catalog with a note until it says `"kind": "plugins"` and `"issued"` (see Changed). A paid package's lease taken by 0.9.3 or before is refused once and fetched again with the license key at the next start (official builds). A download checked by hand is checked with the releases' own two key files from this release on (the install guide names them).

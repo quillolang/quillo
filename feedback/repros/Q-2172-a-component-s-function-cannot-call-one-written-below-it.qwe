@@ -1,0 +1,25 @@
+// Q-2172 In a component a function cannot call one written below it, and the error is "unknown name", with no word that the name is there
+// mode: check
+// open-when: error: unknown name `second`
+// fixed-when: /: ok \(|`second` is defined below/
+//
+// FEEDBACK132.md, Q-2172 (found on 862ecfb). At the top level `first` may call a
+// `second` written below it. In a component it may not, and `quillo check` says what it
+// says for a name that does not exist. Two functions of a component cannot call each
+// other at all. Fixed when the message says where `second` is, or when the order no
+// longer matters.
+
+component A() {
+    state n = 0
+    fn first() {
+        second()
+    }
+    fn second() {
+        n += 1
+    }
+    <button onclick={first}>{n}</button>
+}
+
+route GET / {
+    <A/>
+}

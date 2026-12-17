@@ -1,0 +1,76 @@
+// Q-2171 A call begun later takes a state from another function's call, whose sets are then not made, and nothing says so
+// mode: browser
+// page: /
+// probe: const q = (s) => document.querySelector(s).textContent, nap = (ms) => new Promise((r) => setTimeout(r, ms)), polls = () => q("#polled").split(" ").filter(Boolean).length; document.querySelector("#run").click(); for (let i = 0; i < 400 && polls() < 2; i++) await nap(25); const had = polls(); for (let i = 0; i < 2000 && polls() === had; i++) await nap(5); document.querySelector("#run").click(); await nap(2500); return `after the second Run: session ${q("#session")}, run ${q("#gen")}`
+// open-when: session s1, run 2
+// fixed-when: session s2, run 2
+//
+// FEEDBACK132.md, Q-2171 (found on 862ecfb, in quillolang.org's playground). A run's loop
+// of polls and a new run that takes over set the same states. Each poll's call claims
+// `session` and `next` (it sets them with its answer, or under an `if` on it), so a poll
+// begun while `start()` is on its way takes them from `run`: `gen += 1` is made (a fold),
+// `session = r.session` is not, and the loop goes on for the run that ended. The poll's
+// own guard on `gen` cannot help: the claim was made at its call, before the guard.
+// The probe presses Run, lets the loop answer twice, and presses Run again as a poll
+// answers, so the next poll's call begins 50 ms into the new run's 300 ms wait.
+//
+// This is the documented rule ("The latest call wins"), which counts calls and not what
+// each is for. The guide ("Two functions, one state") has the way to write it: hand each
+// answer to a helper (`fn took(r)`), whose sets are plain ones and always made.
+
+server fn start(n: int) {
+    sleep(300)
+    { session: `s${n}`, next: 0, running: true }
+}
+
+server fn log(session: str, after: int) {
+    sleep(100)
+    { next: after + 1, running: true, gone: false }
+}
+
+component Runner() {
+    state gen = 0
+    state session = ""
+    state next = 0
+    state running = false
+    state count = 0
+    state polled = []
+
+    fn poll(g: int) {
+        if g != gen || session == "" { return null }
+        let s = session
+        let r = log(s, next)
+        if g != gen || s != session { return null }
+        polled = polled + [s]
+        next = r.next
+        running = r.running
+        if r.gone == true {
+            running = false
+            session = ""
+        }
+        if running { run_after(50, () => poll(g)) }
+        null
+    }
+
+    fn run() {
+        count += 1
+        let r = start(count)
+        gen += 1
+        let g = gen
+        session = r.session
+        next = r.next
+        running = r.running
+        if running { run_after(50, () => poll(g)) }
+        null
+    }
+
+    <main>
+        <button id="run" onclick={run}>Run</button>
+        <p>session <b id="session">{session}</b>, run <b id="gen">{gen}</b></p>
+        <p id="polled">{join(polled, " ")}</p>
+    </main>
+}
+
+route GET / {
+    <Runner/>
+}

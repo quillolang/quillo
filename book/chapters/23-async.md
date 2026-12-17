@@ -136,6 +136,15 @@ always made, on what the state holds then: three quick clicks on a button whose 
 calls `save()` and then does `likes += 1` count three, and two uploads at once that each
 do `busy += 1`, wait for the upload, and `busy -= 1` end at 0.
 
+The rule counts calls, not what each is for. Two functions that set the same states with
+answers take those states from each other: where a loop of polls sets `session` when the
+server says the run has gone, and a new run's `session = r.session` takes over, a poll
+begun while the new run's call is on its way claims `session`, and the run's set gives way:
+the page stays on the old run. Where the program itself says which answer counts (a run
+counter the loop checks), hand each answer to a helper, as in `took(start())` with the sets
+in `fn took(r)`: an answer handed to a helper as an argument is a plain value there, and
+its sets are always made.
+
 ## Errors are values
 
 A call that cannot be made (the connection drops, the server is down, the server fails)
