@@ -12,6 +12,13 @@ fn dir(name: &str, src: &str) -> PathBuf {
     d
 }
 
+/// One test at a time drives Chrome or times a compile: on CI's machine several Chromes beside a
+/// long compile left a page no time to start in its 30 seconds (a different one in each run).
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn in_chrome(chrome: &Path, url: &str, script: &str) -> serde_json::Value {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
     let d = support::temp_dir("f132-chrome");
@@ -102,6 +109,7 @@ route GET / = <html><body><p id="server">{all_of()}</p><Same/></body></html>
 // The same answers from the server, and from the same functions in the browser.
 #[test]
 fn q2172_functions_in_any_order_answer_alike_on_both_sides() {
+    let _turn = turn();
     let want = "second,own odd even 60 outer/inner";
     let d = dir("plain", PLAIN);
     let s = support::serve(&d.join("main.qwe"), &[]);
@@ -164,6 +172,7 @@ fn waiting() -> String {
 
 #[test]
 fn q2172_a_function_that_waits_may_be_written_below_its_callers() {
+    let _turn = turn();
     let d = dir("waiting", &waiting());
     let s = support::serve(&d.join("main.qwe"), &[]);
     // What each twin is sent: as many templates and waits, whatever the order.
@@ -252,6 +261,7 @@ route GET / = <html><body><Two/></body></html>
 // without `--watch` is sent none of it. What the page shows is the latest call's, as before.
 #[test]
 fn q2171_a_set_that_gives_way_to_another_functions_call_says_so_under_watch() {
+    let _turn = turn();
     let d = dir("crossing", CROSSING);
     let plain = support::serve(&d.join("main.qwe"), &[]);
     let js = bundle(plain.port);
@@ -307,6 +317,7 @@ fn q2171_a_set_that_gives_way_to_another_functions_call_says_so_under_watch() {
 // (Functions with no name: one with a name says its line to a call with the wrong arguments.)
 #[test]
 fn q2171_a_line_added_above_leaves_the_code_as_it_was() {
+    let _turn = turn();
     let button = |x: &str| format!("        <button onclick={{() => {{\n            let r = late(\"{x}\", 1)\n            v = r\n        }}}}>{x}</button>\n");
     let src = format!("server fn late(x, ms) {{\n    sleep(ms)\n    return x\n}}\n\ncomponent Two() {{\n    state v = \"-\"\n    <div>\n{}{}        <p>{{v}}</p>\n    </div>\n}}\n\nroute GET / = <html><body><Two/></body></html>\n", button("a"), button("b"));
     let d = dir("above", &src);
@@ -328,6 +339,7 @@ fn q2171_a_line_added_above_leaves_the_code_as_it_was() {
 // the first's place from its line on, as it did.
 #[test]
 fn q2172_two_fns_of_one_name_still_compile() {
+    let _turn = turn();
     let src = "component A() {\n    fn b() {\n        return 1\n    }\n    fn b() {\n        return c()\n    }\n    fn c() {\n        return 2\n    }\n    <p>{b()}</p>\n}\nroute GET / = <html><body><A/></body></html>\n";
     assert!(quillo::check::check_source(src, "t.qwe", Path::new(".")).diagnostics.iter().any(|d| d.message.contains("`b` is defined twice here")));
     let s = support::serve_unchecked(&dir("two", src).join("main.qwe"));
@@ -340,6 +352,7 @@ fn q2172_two_fns_of_one_name_still_compile() {
 // functions in the old order, on the same machine.
 #[test]
 fn q2172_a_long_chain_that_waits_is_not_compiled_once_for_each_function() {
+    let _turn = turn();
     let n = 300;
     let src = |down: bool| {
         let mut fns: Vec<String> = (0..n - 1).map(|i| format!("    fn f{}() {{\n        f{}()\n    }}\n", i, i + 1)).collect();
