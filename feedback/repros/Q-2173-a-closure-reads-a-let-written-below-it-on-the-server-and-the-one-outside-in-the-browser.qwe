@@ -1,0 +1,41 @@
+// Q-2173 A closure that reads a name written below it reads that one on the server and the one outside in the browser
+// mode: browser
+// page: /
+// probe: const q = (s) => document.querySelector(s).textContent, nap = (ms) => new Promise((r) => setTimeout(r, ms)); document.querySelector("#go").click(); for (let i = 0; i < 200 && q("#browser") === "-"; i++) await nap(25); return `server ${q("#server")}, browser ${q("#browser")}`
+// open-when: server 2, browser 1
+// fixed-when: /server (\d), browser \1/
+//
+// FEEDBACK132.md, Q-2173 (found on 862ecfb). `pick` holds a closure that reads `base`,
+// and a `let base` further down the same function. On the server the closure reads the
+// function's own `base` when it is called (2). The browser's code is given the name that
+// was there when the closure was written, the outer one (1). `quillo check` reads it as
+// the browser does and says the inner `base` is unused; nothing says the two sides differ.
+// Fixed when both sides give the same number.
+
+fn outer() {
+    let base = 1
+    fn pick() {
+        let f = () => base
+        let base = 2
+        return f()
+    }
+    return pick()
+}
+
+component Both() {
+    state n = "-"
+    fn go() {
+        n = str(outer())
+    }
+    <div>
+        <button id="go" onclick={go}>go</button>
+        <span id="browser">{n}</span>
+    </div>
+}
+
+route GET / {
+    <main>
+        <span id="server">{outer()}</span>
+        <Both/>
+    </main>
+}

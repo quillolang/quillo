@@ -5,8 +5,8 @@
 | App | The playground's page on quillolang.org (`play.qwe` in the website's repo, 673 lines; the component `Playground`, about 440 of them), live at `/play/`. A run starts a sandbox on the server (`play_run`), then a loop asks for its output every 700 ms (`play_log`) |
 | Quillo | `quillo 0.9.4 (862ecfb, 2026-12-16)`, the released macOS arm64 binary; the site runs the same release on Linux |
 | Model | Claude (Fable 5.2, `claude-fable-5-2`) |
-| Tested with | The public page in headless Chrome 159 (five quick re-runs); a 70-line program of the page's shape, in three forms, four cases each, in headless Chrome; the page itself against a stand-in runner whose answers take as long as a test says (`play/test/page.test.mjs` in the website's repo, eight tests); `quillo check`; the compiled bundle and `src/client/runtime.js` read for the cause |
-| Q-range | Q-2170 to Q-2189 is this report's block, after FEEDBACK131's Q-2150 to Q-2169. It uses Q-2170 to Q-2172 |
+| Tested with | The public page in headless Chrome 159 (five quick re-runs); a 70-line program of the page's shape, in three forms, four cases each, in headless Chrome; the page itself against a stand-in runner whose answers take as long as a test says (`play/test/page.test.mjs` in the website's repo, eight tests); `quillo check`; the compiled bundle and `src/client/runtime.js` read for the cause; for Q-2173, fifteen small programs through the check, a start and a request, one of them in headless Chrome, and a probe build of the check over 4,917 programs |
+| Q-range | Q-2170 to Q-2189 is this report's block, after FEEDBACK131's Q-2150 to Q-2169. It uses Q-2170 to Q-2173 |
 
 What worked well. The rule that caused this is written down, precisely, in the guide ("The
 latest call wins"), and so is the way out: the fix to the page is the guide's own sentence,
@@ -18,7 +18,7 @@ which is how the cause was read and not guessed. The stand-in runner for the pag
 **State (2026-12-17):** Q-2170 is fixed in the website's repo (`f73edcc`), not
 deployed. Q-2171's guide and book text is written (this branch); its question is open.
 Q-2172's message is built (this branch); its question, whether the order is lifted, is
-open.
+open. Q-2173 is measured and has a repro; nothing is built, its question is open.
 
 ## Seen again
 
@@ -258,8 +258,8 @@ main.qwe:44: error: `took` is defined below (line 50): a `fn` inside a component
 ```
 
 It is `Checker::read_before` in `src/check.rs`, which already said "used before it is
-defined" for a `let`; a closure that reads a later `let` stays fine, since it runs after
-it. Tests: `tests/feedback132.rs` (a component, a function, a closure, several calls, two
+defined" for a `let`; a closure that reads a later `let` is passed as before (what
+that then does on each side is Q-2173). Tests: `tests/feedback132.rs` (a component, a function, a closure, several calls, two
 functions that call each other, names in other letters and 300 letters long, and the
 orders and names that must read as before). The browser compiler's own message, seen only
 with `--no-check`, is as it was. A `state` written below a function that sets it still
@@ -274,15 +274,90 @@ programs (the website's `main.qwe` +0.01%, inside the noise), and less on two fi
 to hurt (3,000 unknown names above 3,000 local functions, -0.65%; 3,000 calls each above
 its function, -3.84%). The numbers are in the commit.
 
-**Recommendation:** then let a component's functions see each other whatever their order,
-as top-level functions do, with the rule Q-514 has for a top-level `let`: a function that
-reads a state or a `let` written below it is an error at the call that comes too early.
-The trade-off: the check, the browser compiler and the server's render all read a
-component's body in order today (`--no-check` shows the compiler refusing it too), so all
-three change.
+**Recommendation:** then let the functions of a component, and of a function, see each
+other whatever their order, as top-level functions do. Only functions: a `let` or a
+`state` is still written above the functions that read it (Q-2173), so the rule stays one
+a reader can check by eye. The trade-off: the check, the browser compiler and the server's
+render all read a body in order today (`--no-check` shows the compiler refusing it too),
+so all three change.
 
 **Question:** should a component's functions be able to call each other whatever their
 order, as top-level functions do?
+
+### Q-2173. A closure may read a `let` written below it on the server; the browser does not start, or silently reads the name outside
+
+| Kind | Detected by | Attempts |
+|---|---|---|
+| silent | probes of Q-2172's neighbours (the check, a start, a request), then a browser | 1 |
+
+Found after Q-2172, while probing its neighbours (a `let` or a `state` written below a
+function that uses it). Inside a function, a
+closure (a lambda or a local `fn`) that reads a name written below it is read in two ways:
+the server looks the name up when the closure runs, in the function as it then stands; the
+browser's compiler, and the check, give the name its place when the closure is written.
+The check passes all of it. Measured on 0.9.4 and on this branch, the same:
+
+| Program | `quillo check` | The server | The browser |
+|---|---|---|---|
+| `let total = () => base + 1`, then `let base = 10`, then `total()`, in a function only the server runs | ok | 11 | — |
+| The same function, called by a component's handler | ok | — | no start: ``` `outer` (compiled for the browser, where it runs for <H>, called at h.qwe:10): unknown name `base` ``` |
+| The same lines in a component's body, as a lambda or as a `fn` | ok | — | no start: ``<B> (compiled for the browser): unknown name `base` `` |
+| A `base` outside as well: `let base = 1`, and inside a local function `let f = () => base`, `let base = 2`, `f()` | ok, and "unused variable `base`" for the inner one | 2 | 1 |
+| On the server, a local `fn` that reads `base`, called before and after the inner `let base = 2` | ok, the same warning | "1 then 2" | — |
+
+The fourth row is the silent one, and the repro
+([Q-2173](../repros/Q-2173-a-closure-reads-a-let-written-below-it-on-the-server-and-the-one-outside-in-the-browser.qwe)):
+the page as the server renders it says 2, and the same function called by a button says 1.
+The compiled code shows why: `$f_5=function(){…return $base_1;};$base_6=2;`. The check's
+warning is the browser's reading (the inner `base` is the one nobody reads there), and
+nothing says the server reads the other.
+
+```quillo
+fn outer() {
+    let base = 1
+    fn pick() {
+        let f = () => base
+        let base = 2
+        return f()          // the server: 2; the browser: 1
+    }
+    return pick()
+}
+```
+
+How often: a probe build of the check, which prints each closure's read of a `let`
+written below it, found none in 4,917 programs (the website with its plugins' examples,
+the components repo, Quillo's own examples, tests and repros, the examples and starter
+repos). The fourth row's form is not what the probe counts; it needs one name both outside
+and below, and it draws the "unused variable" warning. That the check passes such a read
+is pinned by two lines of `tests/feedback45.rs` ("it runs after it, so fine", from Q-524's
+review): right for the server, and never tried in a browser then.
+
+Quillo already says the stricter thing for a closure and its own `let`
+(`let again = () => … again() …`): ``` `again` does not exist until its `let` ends: a
+function that calls itself is a `fn` ```.
+
+| Impact | |
+|---|---|
+| **Functionality** | Today one function can answer 2 on the server and 1 in the browser, and a program the check calls ok can fail to start. With the recommended check both are errors before anything runs; neither side's running code changes |
+| **User** | A developer sees `ok` from `quillo check` (and no mark in the editor), then a start that fails on the host; or a number that changes after the first click, with no error anywhere. A visitor sees the server's value first and the browser's after |
+| **Requests** | No change |
+| **Security** | No change: what the server decides, it decides on its own reading; the browser's other value is what is shown |
+
+**Recommendation:** hold one rule in the check, the one it states for a `let`'s own closure
+and (since Q-2172) for a local `fn`: inside a function or a component a name exists from
+its `let` down. (1) A closure's read of a `let` written below it becomes "used before it is
+defined", as a plain read is. (2) A `let` that defines again a name a closure above it, in
+the same function, already reads is an error naming both lines. The server and the browser
+stay as they are and can no longer differ on a program the check passes. The trade-off: a
+server-only program that does this (none of the 4,917) moves a `let` up; the two pinned
+lines of `tests/feedback45.rs` change, by this decision; under `--no-check` the two
+readings remain. The other way, the browser reading names when a closure runs as the
+server does, needs every such read looked up at run time in the browser, and keeps "1 then
+2" as a thing a function can say.
+
+**Question:** should `quillo check` refuse a closure that reads a `let` written below it,
+and a `let` that defines again a name a closure above it already reads, so the server and
+the browser cannot differ?
 
 ## Where the AI struggled
 
@@ -292,6 +367,7 @@ order, as top-level functions do?
 | A repro whose `run` set `session = \`s${g}\`` | Shorter | It passed: a set with no answer in it is always made. Only `session = r.session` gives way | One run in Chrome |
 | `fn took(r)` below `run` | It reads in the order things happen | `unknown name` (Q-2172) | One `quillo check` |
 | `heard` starting the next `poll` | As the page's `poll` did | The two would call each other (Q-2172); `heard` gives back the wait | One rewrite |
+| A probe that named a variable `later`, and a function `count` | Ordinary words | `later` is a builtin module and `count` a builtin: the check said other things than the one probed | Two runs |
 | `lsof -i :PORT` before each server | The usual port check | It hung for minutes: another program's 1,000 stuck processes on this machine. `netstat -an` answered | Two stalled commands |
 
 ## Limitations
@@ -313,3 +389,10 @@ order, as top-level functions do?
 - A program that ends by itself ends its loop: no poll after the one that said so.
 - A session the runner no longer has ends the run on the page, with no poll after.
 - A poll the runner fails to answer is tried again after 2 s, and no line is lost.
+- A closure made outside a block does not see a `let` of the same name inside that block:
+  1 on the server, which is also how the check reads it.
+- A closure that calls the `let` it is the value of is refused by the check, with the way
+  to write it (`fn`).
+- At the top level a function reads a `let` written below it: 11 on the server, and the
+  browser's code reads it by name when called (`G["base"]`, read from the bundle). A call
+  that comes too early is the check's error (Q-514).
