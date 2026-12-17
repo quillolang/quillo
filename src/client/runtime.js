@@ -12045,6 +12045,24 @@ W.put = (s, v) => {
 };
 // A set with an answer: its claim's, or a plain one on a way that did not wait for it.
 W.to = (s, v, n) => (n === undefined ? W.put(s, v) : W.latest(s, n, v));
+// Under `--watch` alone: a set with an answer that another function's call has taken the state from
+// says so in the console, once for each two functions. The rule counts calls, not what each is for:
+// in the playground a loop's poll took the session from the Run that had just begun, and nothing
+// said why the new session never came (FEEDBACK132.md, Q-2171, decided 2026-12-17; branch
+// feedback132). One function called again is what the rule is for, and a plain set since is no
+// call: neither is said. `W.claims`: `s` is claimed as `n` by a call of `who`, a function's name, or
+// a number for one with none, which is told by where it calls. The lines are the stack's (`placed`).
+const Gave = new Set(); // dev
+const placeNow = () => placed(new Error("")).split(": ")[0]; // dev
+W.claims = (s, n, who) => { if (s.n === n) s.by = { n, who, at: typeof who === "number" ? placeNow() : "" }; }; // dev
+W.gave = (s, v, n, who, name) => { // dev
+  const by = s.by; // dev
+  if (n !== undefined && s.n !== n && by && by.n === s.n && by.who !== who && !Gave.has(`${who} ${by.who} ${by.at}`)) { // dev
+    Gave.add(`${who} ${by.who} ${by.at}`); // dev
+    console.info(`quillo: \`${name} = …\`${typeof who === "number" ? "" : ` in \`${who}\``} (${placeNow()}) was not made: ${by.at ? `the function at ${by.at}` : `\`${by.who}\``} made a call since, and the latest call wins. To make it whatever other functions do, hand the answer to a helper that sets it ("Two functions, one state" in the guide)`); // dev
+  } // dev
+  return W.to(s, v, n); // dev
+}; // dev
 W.Dec = Dec;
 W.Fl = Fl;
 W.Ret = Ret;

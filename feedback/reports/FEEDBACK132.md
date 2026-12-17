@@ -18,8 +18,8 @@ which is how the cause was read and not guessed. The stand-in runner for the pag
 **State (2026-12-17, evening):** the four questions were answered that day. Q-2170 is
 fixed in the website's repo (`f73edcc`) and live since 12:37 UTC (five of five second
 presses of Run on the public page were followed by the new run's polls). Q-2171: decided,
-one console line for each pair of functions, in `--watch` pages only; its guide and book
-text is written, the line is not built yet. Q-2172: decided, the
+one console line for each pair of functions, in `--watch` pages only; built on this branch
+(2026-12-18), with its guide and book text. Q-2172: decided, the
 order is lifted for functions only (a `let` or a `state` is still written above the
 functions that read it); built on this branch (2026-12-18). Q-2173: decided, the check
 refuses both forms; built on this branch.
@@ -30,6 +30,7 @@ refuses both forms; built on this branch.
 |---|---|---|
 | Q-800 | The rule Q-800 brought in (the latest call wins) is what dropped the page's sets: see Q-2171 | 1 |
 | Q-524 | "used before it is defined" is said for a top-level name, not for a component's function: see Q-2172 | 1 |
+| Q-688 (FEEDBACK54) | Under `--watch` a line added above a component changes its code when it has a named function, so hot reload puts it in the page again: the message for wrong arguments carries the function's line (`"slow(), main.qwe:8"`, since FEEDBACK108). Met in Q-2171's test; not changed here | 1 |
 
 ## New issues
 
@@ -209,6 +210,31 @@ handler load the same state, most of which are fine.
 
 **Question:** should a `--watch` page say in the console when one function's set gave way
 to another function's call?
+
+**Decided 2026-12-17: yes, one line for each pair of functions, under `--watch` only. Built
+2026-12-18 (branch `feedback132`).** On this issue's repro, the second press of Run says:
+
+```
+quillo: `session = …` in `run` (main.qwe:60) was not made: `poll` made a call since, and the latest call wins. To make it whatever other functions do, hand the answer to a helper that sets it ("Two functions, one state" in the guide)
+```
+
+| In one page, a slow answer on its way, then | The console |
+|---|---|
+| another function's call for the same state | one line, the first time |
+| the same two functions again | nothing |
+| the same function again | nothing |
+| a plain set (`v = "cleared"`) | nothing: no call took the state |
+| a handler with no name, `onclick={() => { … }}` | one line, "the function at main.qwe:21" |
+
+How: a `--watch` page's own code names the function at each claim (`W.claims`), and the
+function and the state at each set with an answer (`W.gave`), which the runtime
+compares (`src/client/runtime.js`, lines that only development bundles carry;
+`FnCtx::who` and `claimed` in `src/client.rs`). The lines are read from the stack, as an
+error's are (`placed`): written into the code, as a first version had them, a line added
+above a component changed its code, and hot reload put it in the page again. Without
+`--watch` a page is sent what it was sent, the runtime to the byte. Tests:
+`tests/feedback132_page.rs`, the table above in Chrome, and the code before and after a
+line added above.
 
 ### Q-2172. In a component, a function cannot call one written below it, and the error does not say that is why
 

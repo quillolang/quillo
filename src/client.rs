@@ -2068,10 +2068,11 @@ fn claimed(ctx: &FnCtx, code: String) -> String {
             .iter()
             .map(|&(at, first)| {
                 let (state, c) = &ctx.claims[at];
-                if first {
-                    format!("{c} = W.claim({state}), ")
-                } else {
-                    format!("{c} = W.again({state}, {c}), ")
+                let claim = if first { format!("{c} = W.claim({state}), ") } else { format!("{c} = W.again({state}, {c}), ") };
+                // Whose call it is, for the line a `--watch` page says (`W.gave`).
+                match &ctx.who {
+                    Some(who) => format!("{claim}W.claims({state}, {c}, {who}), "),
+                    None => claim,
                 }
             })
             .collect();
@@ -2934,6 +2935,11 @@ struct FnCtx {
     /// of this code it names, by their JS names, so that one found to give an answer makes
     /// those that name it give it too (`later_gives`).
     refs: Vec<(String, String)>,
+    /// In development, the function this code is, as JavaScript: its name, or a number for one
+    /// with none. Whose call has claimed a state, and whose set gives way to it (`claimed`,
+    /// `W.gave`; FEEDBACK132.md, Q-2171, decided 2026-12-17; branch feedback132). No line: one
+    /// added above would change this code, and `--watch` put it in the page again.
+    who: Option<String>,
 }
 
 /// What a function that waits knows of the answers it waited for (see `answer_in`; FEEDBACK55.md,
@@ -3116,6 +3122,8 @@ struct Compiler<'a> {
     globals: HashMap<String, (String, bool)>,
     ctxs: Vec<FnCtx>,
     counter: usize,
+    /// In development, the functions with no name met so far in this definition (`FnCtx::who`).
+    unnamed: u32,
     line: u32,
     /// The component or function being compiled, for error messages.
     what: String,
@@ -4755,6 +4763,7 @@ impl<'a> Compiler<'a> {
             sync_calls: Vec::new(),
             ctxs: Vec::new(),
             counter: 0,
+            unnamed: 0,
             line: 0,
             what: String::new(),
             file: None,
@@ -5480,6 +5489,7 @@ impl<'a> Compiler<'a> {
                     // variable added to one renumbered every later one's (FEEDBACK54.md, Q-688;
                     // branch hmr).
                     let saved_counter = std::mem::replace(&mut self.counter, 0);
+                    let saved_unnamed = std::mem::replace(&mut self.unnamed, 0);
                     // Who brought it here, and where (FEEDBACK108.md, Q-1690; branch feedback107-109).
                     self.via.push((saved_what.clone(), saved_file.clone(), line));
                     let saved_made = std::mem::replace(&mut self.made, false);
@@ -5495,6 +5505,7 @@ impl<'a> Compiler<'a> {
                     self.via.pop();
                     self.made = saved_made;
                     self.counter = saved_counter;
+                    self.unnamed = saved_unnamed;
                     self.ctxs = saved_ctxs;
                     self.what = saved_what;
                     self.line = saved_line;
@@ -5694,7 +5705,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn new_ctx(&mut self, component: Option<String>, is_async: bool) {
-        self.ctxs.push(FnCtx { scopes: vec![HashMap::new()], temps: 0, is_async, needs_async: false, component, view: false, hoisted: false, state_init: false, waits_js: false, claims: Vec::new(), marks: Vec::new(), answers: Answers::default(), named: false, redo: false, refs: Vec::new() });
+        self.ctxs.push(FnCtx { scopes: vec![HashMap::new()], temps: 0, is_async, needs_async: false, component, view: false, hoisted: false, state_init: false, waits_js: false, claims: Vec::new(), marks: Vec::new(), answers: Answers::default(), named: false, redo: false, refs: Vec::new(), who: None });
     }
 
     fn temps_decl(n: usize) -> String {
@@ -5814,6 +5825,11 @@ impl<'a> Compiler<'a> {
             self.new_ctx(None, is_async);
             if self.handler == Some(def as *const FnDef) || self.waiting.contains(&(def as *const FnDef)) {
                 self.ctx().waits_js = true;
+            }
+            if self.dev {
+                let unnamed = def.name.starts_with('<');
+                self.unnamed += unnamed as u32;
+                self.ctx().who = Some(if unnamed { self.unnamed.to_string() } else { js_str(&crate::privacy::demangle(&def.name)) });
             }
             self.ctx().named = self.local_fns.last().is_some_and(|f| f.2 == def as *const FnDef);
             let mut pre = String::new();
@@ -6892,7 +6908,12 @@ impl<'a> Compiler<'a> {
                             let c = self.ctx().claims[at].1.clone();
                             // Before any wait it is a set as any other; after one, its claim's.
                             // The claim is read after the value, which may take it.
-                            let _ = writeln!(body, "W.to({js}, {v}, {c});");
+                            // In development it says when it gives way to another function's call
+                            // (FEEDBACK132.md, Q-2171, decided 2026-12-17; branch feedback132).
+                            let _ = match self.ctx().who.clone() {
+                                Some(who) => writeln!(body, "W.gave({js}, {v}, {c}, {who}, {});", js_str(&crate::privacy::demangle(name))),
+                                None => writeln!(body, "W.to({js}, {v}, {c});"),
+                            };
                         }
                         (Resolved::State(js), None) => {
                             let _ = writeln!(body, "W.put({}, {});", js, v);
@@ -7007,7 +7028,7 @@ impl<'a> Compiler<'a> {
                     let mut init_ctx = self.ctxs.pop().unwrap();
                     let mut init = self.init_made(first, &init_ctx)?;
                     if init_ctx.needs_async {
-                        self.ctxs.push(FnCtx { scopes: outer.clone(), temps: 0, is_async: true, needs_async: false, component: None, view: false, hoisted: false, state_init: true, waits_js: false, claims: Vec::new(), marks: Vec::new(), answers: Answers::default(), named: false, redo: false, refs: Vec::new() });
+                        self.ctxs.push(FnCtx { scopes: outer.clone(), temps: 0, is_async: true, needs_async: false, component: None, view: false, hoisted: false, state_init: true, waits_js: false, claims: Vec::new(), marks: Vec::new(), answers: Answers::default(), named: false, redo: false, refs: Vec::new(), who: None });
                         self.ctxs.last_mut().unwrap().scopes.push(HashMap::new());
                         let again = self.expr(e);
                         init_ctx = self.ctxs.pop().unwrap();

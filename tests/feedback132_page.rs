@@ -216,6 +216,114 @@ fn q2172_the_compilers_own_error_in_a_local_fn_is_as_it_was() {
     }
 }
 
+const CROSSING: &str = r#"server fn late(x, ms) {
+    sleep(ms)
+    return x
+}
+
+component Two() {
+    state v = "-"
+    fn slow() {
+        let r = late("slow", 400)
+        v = r
+    }
+    fn quick() {
+        let r = late("quick", 1)
+        v = r
+    }
+    <div>
+        <button id="slow" onclick={slow}>slow</button>
+        <button id="quick" onclick={quick}>quick</button>
+        <button id="clear" onclick={() => { v = "cleared" }}>clear</button>
+        <button id="own" onclick={() => {
+            let r = late("own", 1)
+            v = r
+        }}>own</button>
+        <p id="v">{v}</p>
+    </div>
+}
+
+route GET / = <html><body><Two/></body></html>
+"#;
+
+// Q-2171 (decided 2026-12-17): under `--watch`, a set with an answer that gives way to another
+// function's call says so in the console, once for each two functions. Not where the same
+// function was called again, which the rule is for, nor where a plain set came since; and a page
+// without `--watch` is sent none of it. What the page shows is the latest call's, as before.
+#[test]
+fn q2171_a_set_that_gives_way_to_another_functions_call_says_so_under_watch() {
+    let d = dir("crossing", CROSSING);
+    let plain = support::serve(&d.join("main.qwe"), &[]);
+    let js = bundle(plain.port);
+    // (Its own code; the runtime around it goes out as written while its coverage is measured.)
+    let own = &js[js.find("W.component(\"Two\"").expect("the component")..];
+    assert!(own.contains("W.to(") && !own.contains("W.gave") && !own.contains("W.claims"), "{}", own);
+    if std::env::var_os("QUILLO_RUNTIME_COVERAGE").is_none() {
+        assert!(!js.contains("made a call since") && !js.contains("Gave"), "{}", js);
+    }
+    let s = support::serve_with(&d.join("main.qwe"), &["--watch"]);
+    let Some(chrome) = support::chrome() else {
+        eprintln!("skipping the browser half: no Chrome");
+        return;
+    };
+    let script = r##"(async () => {
+  const tick = (ms) => new Promise((r) => setTimeout(r, ms)), said = [], info = console.info;
+  console.info = (...a) => { said.push(a.join(" ")); info.apply(console, a); };
+  for (let i = 0; i < 300 && !(window[Symbol.for("quillo")] || {}).booted; i++) await tick(30);
+  const v = () => document.getElementById("v").textContent, out = [];
+  // Each pair pressed one after the other, and the slow one's answer let come.
+  for (const [a, b] of [["slow", "quick"], ["slow", "quick"], ["slow", "slow"], ["slow", "clear"], ["slow", "own"], ["quick"]]) {
+    const had = said.length;
+    document.getElementById(a).click();
+    await tick(120);
+    if (b) document.getElementById(b).click();
+    await tick(900);
+    out.push([a, b || "", v(), said.slice(had).filter((x) => x.includes("the latest call wins"))]);
+  }
+  document.body.dataset.result = JSON.stringify({ out, errors: window.__quilloErrors });
+})();"##;
+    let r = in_chrome(&chrome, &format!("http://127.0.0.1:{}/", s.port), script);
+    let line = |by: &str| {
+        format!("quillo: `v = …` in `slow` (FILE:10) was not made: {} made a call since, and the latest call wins. To make it whatever other functions do, hand the answer to a helper that sets it (\"Two functions, one state\" in the guide)", by)
+    };
+    // (The file as the server's log names it, whose folder is the test's.)
+    let file = d.join("main.qwe").display().to_string();
+    let file = std::fs::canonicalize(&file).map_or(file, |p| p.display().to_string());
+    let got: serde_json::Value = serde_json::from_str(&r["out"].to_string().replace(serde_json::json!(file).as_str().unwrap(), "FILE")).unwrap();
+    let want = serde_json::json!([
+        ["slow", "quick", "quick", [line("`quick`")]],
+        ["slow", "quick", "quick", []],
+        ["slow", "slow", "slow", []],
+        ["slow", "clear", "cleared", []],
+        ["slow", "own", "own", [line("the function at FILE:21")]],
+        ["quick", "", "quick", []],
+    ]);
+    assert_eq!(got, want);
+    assert_eq!(r["errors"], serde_json::json!([]));
+}
+
+// What names the two functions is in a `--watch` page's code, with no line: one added above the
+// component changes none of it, so hot reload leaves the component as it is (FEEDBACK54.md, Q-688).
+// (Functions with no name: one with a name says its line to a call with the wrong arguments.)
+#[test]
+fn q2171_a_line_added_above_leaves_the_code_as_it_was() {
+    let button = |x: &str| format!("        <button onclick={{() => {{\n            let r = late(\"{x}\", 1)\n            v = r\n        }}}}>{x}</button>\n");
+    let src = format!("server fn late(x, ms) {{\n    sleep(ms)\n    return x\n}}\n\ncomponent Two() {{\n    state v = \"-\"\n    <div>\n{}{}        <p>{{v}}</p>\n    </div>\n}}\n\nroute GET / = <html><body><Two/></body></html>\n", button("a"), button("b"));
+    let d = dir("above", &src);
+    let ids = || {
+        let s = support::serve_with(&d.join("main.qwe"), &["--watch"]);
+        let js = bundle(s.port);
+        let at = js.find(".ids = ").unwrap_or_else(|| panic!("no ids: {}", js)) + ".ids = ".len();
+        serde_json::from_str::<serde_json::Value>(js[at..].split(";\n").next().unwrap()).unwrap()
+    };
+    let before = ids();
+    assert!(before.to_string().contains("Two"), "{}", before);
+    std::fs::write(d.join("main.qwe"), format!("// A line more.\n\n{}", src)).unwrap();
+    assert_eq!(ids(), before);
+    std::fs::write(d.join("main.qwe"), src.replace("\"b\", 1", "\"b\", 2")).unwrap();
+    assert_ne!(ids(), before);
+}
+
 // Two `fn`s of one name in a body, which `quillo check` refuses, still compile: the second takes
 // the first's place from its line on, as it did.
 #[test]

@@ -1983,6 +1983,11 @@ fn run() {
 }
 ```
 
+Under `--watch` the browser's console says it where it happens, once for each two functions
+(*since 0.9.5*): `` quillo: `session = …` in `run` (main.qwe:12) was not made: `poll` made a
+call since, and the latest call wins ``. The same function called again, what the rule is for,
+says nothing, and neither does a plain set made since.
+
 The same for the loop (`fn heard(g, r)` with the guard and the sets, `poll` calling
 `heard(g, log(session, next))`): then no call takes a state from another, and the guards
 decide (FEEDBACK132.md, Q-2171; branch feedback132).
