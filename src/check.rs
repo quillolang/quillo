@@ -5146,6 +5146,11 @@ struct Checker {
     /// Unknown names inside a function, said when it ends unless a `let` further down it
     /// defines them, which makes them names used before they are defined (FEEDBACK45.md, Q-524).
     early: Vec<Early>,
+    /// The names waiting in `early`, and some that have left it since (it is emptied with the
+    /// list): a `let` or a local `fn` of another name asks nothing of the list. Asked of the list
+    /// itself, 3,000 names nothing defines above 3,000 local functions cost the check 5% more
+    /// (FEEDBACK132.md, Q-2172; branch feedback132).
+    early_names: HashSet<String>,
     /// Elements around this one with `@input` or `@change` (Checker::shown_only).
     input_above: usize,
     /// Elements around this one that take keys or focus themselves: a key handler, `tabindex`, or
@@ -5501,6 +5506,7 @@ impl Checker {
             everywhere: HashSet::new(),
             told: HashSet::new(),
             early: Vec::new(),
+            early_names: HashSet::new(),
             input_above: 0,
             keys_above: 0,
             unreachable: Vec::new(),
@@ -7887,20 +7893,38 @@ impl Checker {
     /// `print(tmp)`, then `let tmp = 1`, in one function: said as the top level says it, and
     /// `tmp` is not unused (FEEDBACK45.md, Q-524; branch feedback40-43). The `let` is at the
     /// read's level or around it.
-    fn read_before(&mut self, name: &str) -> bool {
-        if self.quiet > 0 || self.early.is_empty() {
+    ///
+    /// `a_fn`: the name is a `fn` written here, inside a component or a function, below what
+    /// calls it. That is said too, and for a closure's call as well: a local `fn` is made where
+    /// it is written, the browser's code and the server's take a body in order, and the call was
+    /// "unknown name" for a name six lines down (FEEDBACK132.md, Q-2172; branch feedback132).
+    fn read_before(&mut self, name: &str, a_fn: bool) -> bool {
+        if self.quiet > 0 || self.early.is_empty() || !self.early_names.contains(name) {
             return false;
         }
         let (fns, file) = (self.fns.len(), self.file.clone());
         let Some(scope) = self.scope_ids.get(self.scopes.len().wrapping_sub(1)).copied().filter(|i| *i != 0 && self.scope_ids.len() == self.scopes.len()) else {
             return false;
         };
-        let (found, rest): (Vec<Early>, Vec<Early>) =
-            std::mem::take(&mut self.early).into_iter().partition(|e| e.name == name && e.file == file && e.fns == fns && e.chain.contains(&scope));
-        self.early = rest;
+        // Taken out where they stand: a name none of them waits for moves nothing. Each `let`
+        // and each local `fn` asks, and as two new lists each time, 3,000 names nothing defines
+        // above 3,000 local functions cost the check a fifth more (measured for Q-2172).
+        let mut found: Vec<(u32, bool)> = Vec::new();
+        self.early.retain(|e| {
+            let waits = e.name == name && e.file == file && e.fns == fns && e.chain.contains(&scope);
+            if waits {
+                found.push((e.line, e.nested));
+            }
+            !waits
+        });
         // A closure's read is fine if it runs after the `let`, as it most often does.
-        for e in found.iter().filter(|e| !e.nested) {
-            self.diag_at(e.file.clone(), e.line, Severity::Error, format!("`{}` is used before it is defined (line {})", name, self.line));
+        for &(line, _) in found.iter().filter(|(_, nested)| a_fn || !nested) {
+            let msg = if a_fn {
+                format!("`{}` is defined below (line {}): a `fn` inside a component or a function is written above what calls it", name, self.line)
+            } else {
+                format!("`{}` is used before it is defined (line {})", name, self.line)
+            };
+            self.diag_at(file.clone(), line, Severity::Error, msg);
         }
         !found.is_empty()
     }
@@ -8074,6 +8098,9 @@ impl Checker {
                 self.early.push(e);
             }
         }
+        if self.early.is_empty() {
+            self.early_names.clear();
+        }
         self.gone.retain(|g| g.fns <= n);
     }
 
@@ -8082,6 +8109,7 @@ impl Checker {
         for e in std::mem::take(&mut self.early) {
             self.diag_at(e.file.clone(), e.line, Severity::Error, e.msg);
         }
+        self.early_names.clear();
         for (file, line, name) in std::mem::take(&mut self.unused) {
             self.diag_at(file, line, Severity::Warning, format!("unused variable `{}` (name it `_{}` if that is intended)", name, name));
         }
@@ -8130,7 +8158,7 @@ impl Checker {
         let v = Var { t, sig, file: self.file.clone(), line: self.line, kind, used: false, ready: true, decl };
         self.upper_locals |= !self.scopes.is_empty() && name.starts_with(|c: char| c.is_uppercase());
         self.js_locals |= !self.scopes.is_empty() && (name == "js" || name == "js_new");
-        let read_before = kind == Kind::Let && self.read_before(name);
+        let read_before = matches!(kind, Kind::Let | Kind::Fn) && self.read_before(name, kind == Kind::Fn);
         match self.scopes.last_mut() {
             Some(s) => {
                 // `let x` twice in one scope reuses the variable.
@@ -9021,6 +9049,7 @@ impl Checker {
                             } else {
                                 let (file, line, fns) = (self.file.clone(), self.line, self.fns.len());
                                 let chain = self.scope_ids.iter().copied().take(self.scopes.len()).filter(|i| *i != 0).collect();
+                                self.early_names.insert(name.to_string());
                                 self.early.push(Early { name: name.to_string(), file, line, msg, fns, chain, nested: false });
                             }
                         }

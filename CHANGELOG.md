@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A `fn` called above where it is written, inside a component or a function, is named with its line** (`FEEDBACK132`, `Q-2172`). `quillo check` said ``unknown name `took` `` for a function that was there, six lines down: the message for a name nothing defines. It now says `` `took` is defined below (line 50): a `fn` inside a component or a function is written above what calls it ``, at each call above it, a closure's too (a closure that reads a later `let` is still fine: it runs after it). The order itself is as it was: at the top level functions may be written in any order, inside a body they may not.
+
 ### Docs
 
 - **The guide shows two functions that share a state, and how to write them** (`FEEDBACK132`, `Q-2171`). "The latest call wins" counts calls, not what each is for: where a loop of polls and a new run that takes over set the same states, a poll begun while the new run's call was on its way took those states, and the run's sets with its answer were not made, with nothing said. The site's playground stayed on the first run after a second Run for that reason (`Q-2170`, fixed in the website's `play.qwe`). The section now has the case and the way to write it: hand each answer to a helper, whose sets are plain ones and always made. Book chapters 21 and 23 and the website's Async guide follow. No behaviour changes.

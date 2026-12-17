@@ -10645,7 +10645,9 @@ is `any`, so only definite mistakes are reported, and annotations make the check
 stricter. Its types are sets of twelve kinds (`null bool int float dec str list map fn
 html response error`), lists with what they hold and maps with their fields. It reports
 unknown names (with suggestions), names used before they are
-defined, names defined twice, names a file did not take, wrong argument counts and types (for builtins too), operators that can never
+defined (a `fn` inside a component or a function is written above what calls it, and the
+message gives the line it is on, *since 0.9.5*; FEEDBACK132.md, Q-2172; branch
+feedback132), names defined twice, names a file did not take, wrong argument counts and types (for builtins too), operators that can never
 work, division by a written zero, return and error types, effects, view and component props,
 component code that cannot run in a browser, route mistakes, and calls like `last(xs)`
 where a variable of yours named `last`, known not to be a function, hides the builtin.
