@@ -3122,6 +3122,9 @@ struct Compiler<'a> {
     globals: HashMap<String, (String, bool)>,
     ctxs: Vec<FnCtx>,
     counter: usize,
+    /// The component or the program's function being compiled, whose names `plain` reads
+    /// (FEEDBACK132.md, Q-2174; branch feedback132).
+    root: Option<Arc<FnDef>>,
     /// In development, the functions with no name met so far in this definition (`FnCtx::who`).
     unnamed: u32,
     line: u32,
@@ -3346,7 +3349,7 @@ pub(crate) fn each_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
 }
 
 /// The same; with `fns` false, not inside the functions in it.
-fn each_expr_in(e: &Expr, f: &mut dyn FnMut(&Expr), fns: bool) {
+pub(crate) fn each_expr_in(e: &Expr, f: &mut dyn FnMut(&Expr), fns: bool) {
     f(e);
     let stmts = |ss: &[Stmt], f: &mut dyn FnMut(&Expr)| {
         for st in ss {
@@ -4763,6 +4766,7 @@ impl<'a> Compiler<'a> {
             sync_calls: Vec::new(),
             ctxs: Vec::new(),
             counter: 0,
+            root: None,
             unnamed: 0,
             line: 0,
             what: String::new(),
@@ -5490,6 +5494,7 @@ impl<'a> Compiler<'a> {
                     // branch hmr).
                     let saved_counter = std::mem::replace(&mut self.counter, 0);
                     let saved_unnamed = std::mem::replace(&mut self.unnamed, 0);
+                    let saved_root = self.root.replace(def.clone());
                     // Who brought it here, and where (FEEDBACK108.md, Q-1690; branch feedback107-109).
                     self.via.push((saved_what.clone(), saved_file.clone(), line));
                     let saved_made = std::mem::replace(&mut self.made, false);
@@ -5506,6 +5511,7 @@ impl<'a> Compiler<'a> {
                     self.made = saved_made;
                     self.counter = saved_counter;
                     self.unnamed = saved_unnamed;
+                    self.root = saved_root;
                     self.ctxs = saved_ctxs;
                     self.what = saved_what;
                     self.line = saved_line;
@@ -8131,8 +8137,12 @@ impl<'a> Compiler<'a> {
             let waits_here = self.ctx().waits_js || self.ctx().state_init;
             // The component's own function of that name is only what a value without the method
             // falls back to: outside code that waits it is not waited for, so a function given to
-            // the page, a Promise's executor, stays one that can throw (Q-420).
-            let is_async = !module && (waits_here || self.ctx().component.is_some()) && self.is_async_name(name);
+            // the page, a Promise's executor, stays one that can throw (Q-420). But for a value
+            // that surely has none, where `5.load()` is `load(5)` and no other: it was not waited
+            // for, so the state it set never came (FEEDBACK132.md, Q-2174, decided 2026-12-18;
+            // branch feedback132).
+            let own = !module && (waits_here || self.ctx().component.is_some() || (!fb.starts_with("B.") && fb != "null" && self.plain(obj)));
+            let is_async = own && self.is_async_name(name);
             let call = match &div_parts {
                 Some((x, y)) => format!("W.mcallDiv({}, {}, {}, {}, {})", recv, js_str(name), fb, x, y),
                 None => format!("W.mcall({}, {}, {}, [{}])", recv, js_str(name), fb, argv.join(", ")),
@@ -8483,6 +8493,12 @@ impl<'a> Compiler<'a> {
             && lookup(&self.it.globals, name).is_none()
             && !self.it.declared_services.iter().any(|s| s == name)
             && !crate::value::page_state_named(&self.it.globals, name)
+    }
+
+    /// Whether `e` surely has no method of its own (`crate::plain`).
+    fn plain(&self, e: &Expr) -> bool {
+        let Some(root) = self.root.as_ref() else { return false };
+        crate::plain::plain(e, root, &|n| matches!(lookup(&self.it.globals, n), Some(Value::Builtin(..))))
     }
 
     fn is_async_name(&mut self, name: &str) -> bool {

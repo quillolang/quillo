@@ -624,3 +624,55 @@ fn q2173_a_function_in_a_lets_own_value_that_differs_is_said() {
     says(c, &[&format!("2 {}", before("s", 2))]);
     says("fn f() {\n    let [a, b] = [{ self: () => a }, 2]\n    return b\n}\nprint(f())\n", &["2 unknown name `a`"]);
 }
+
+// ---- Q-2174 ----
+
+/// A component whose `fn go` has `body`, beside `save`, which waits on the server, and `plain`,
+/// which does not.
+fn goes(body: &str) -> Vec<String> {
+    let src = format!("server fn store(x) {{\n    return x\n}}\ncomponent A(rows: list, name: str, row) {{\n    state n = 0\n    state doc = null\n    fn save(x) {{\n        return store(x)\n    }}\n    fn twice(x) {{\n        return save(x)\n    }}\n    fn plain(x) {{\n        return x\n    }}\n    fn via(x) {{\n        let f = [plain][0](x)\n        return 1.save()\n    }}\n    fn news(x) {{\n        return http.get(\"https://example.com/\")\n    }}\n    fn go(k: int) {{\n{}    }}\n    <button onclick={{() => {{ go(1) }}}}>{{n}}{{rows}}{{name}}{{row}}{{doc}}{{plain(1)}}{{twice}}{{via}}{{news}}</button>\n}}\nroute GET / = <html><body><A rows={{[1]}} name=\"a\" row={{{{ id: 1 }}}}/></body></html>\n", body);
+    diags(&src).into_iter().filter(|m| m.contains("does not wait")).collect()
+}
+
+fn unwaited(line: u32, f: &str, of: &str, arg: &str) -> String {
+    format!("{0} warning: this does not wait for `{1}`, which waits on the server, as {2} may have a `{1}` of its own: if you mean yours, write `{1}({3})`, which waits", line, f, of, arg)
+}
+
+// `x.save()` in a component's function is `save(x)`, but was not waited for: the state it set
+// never came, and the check said ok. It is waited for now where the value surely has no method of
+// its own (tests/feedback132_page.rs), and said where it may have one.
+#[test]
+fn q2174_a_call_on_a_value_that_is_not_waited_for_is_said() {
+    assert_eq!(goes("        n = row.save()\n"), [unwaited(24, "save", "`row`", "row")]);
+    assert_eq!(goes("        n = rows[0].save()\n"), [unwaited(24, "save", "the value", "…")]);
+    // What a pattern binds, a function itself, and a chain of names past what is followed.
+    assert_eq!(goes("        match row {\n            v => { n = v.save() }\n        }\n"), [unwaited(25, "save", "`v`", "v")]);
+    assert_eq!(goes("        n = plain.save()\n"), [unwaited(24, "save", "`plain`", "plain")]);
+    let chain: String = (1..40).map(|i| format!("        let v{} = v{}\n", i, i - 1)).collect();
+    assert_eq!(goes(&format!("        let v0 = k\n{}        n = v39.save()\n", chain)), [unwaited(64, "save", "`v39`", "v39")]);
+    assert_eq!(goes(&format!("        let v0 = k\n{}        n = v9.save()\n", chain)).len(), 0);
+    // Through one that calls it on a value, and one that waits on `http`.
+    assert_eq!(goes("        n = row.via()\n"), [unwaited(24, "via", "`row`", "row")]);
+    assert_eq!(goes("        n = row.news()\n"), [unwaited(24, "news", "`row`", "row")]);
+    // Through a function that calls it, in a block, and for a variable given such a value once.
+    assert_eq!(goes("        if k > 1 {\n            n = row.twice()\n        }\n"), [unwaited(25, "twice", "`row`", "row")]);
+    assert_eq!(goes("        let v = 1\n        v = row\n        n = v.save()\n"), [unwaited(26, "save", "`v`", "v")]);
+    assert_eq!(goes("        for v in rows {\n            n = v.save()\n        }\n"), [unwaited(25, "save", "`v`", "v")]);
+}
+
+// Nothing where it is waited for, nor where nothing waits, nor where the value's own is the one
+// called.
+#[test]
+fn q2174_calls_that_wait_or_need_not_say_nothing() {
+    let none: [String; 0] = [];
+    for body in [
+        "n = 5.save()", "n = \"a\".save()", "n = `a${k}`.save()", "n = [1].save()", "n = (k + 1).save()", "n = k.save()", "n = name.save()", "n = rows.save()",
+        "n = str(row).save()", "n = (-k).save()", "n = (k > 1).save()", "n = save(row)", "n = row.plain()", "n = { save: (x) => x }.save(1)",
+    ] {
+        assert_eq!(goes(&format!("        {}\n", body)), none, "{}", body);
+    }
+    assert_eq!(goes("        let a = k * 2\n        let b = a\n        b += 1\n        n = b.save()\n"), none);
+    // In an event handler's own code it is waited for, whatever the value.
+    let c = "server fn store(x) {\n    return x\n}\ncomponent A(row) {\n    state n = 0\n    fn save(x) {\n        return store(x)\n    }\n    <button onclick={() => { n = row.save() }}>{n}</button>\n}\nroute GET / = <html><body><A row={{ id: 1 }}/></body></html>\n";
+    assert!(diags(c).iter().all(|m| !m.contains("does not wait")), "{:?}", diags(c));
+}

@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- **In a component's function, a function that waits is waited for when it is called on a value** (`FEEDBACK132`, `Q-2174`, decided 2026-12-18). With `fn dbl(x) { return twice(x) }` and `twice` a `server fn`, `n = dbl(5)` in another `fn` of the component set `n`, and `n = 5.dbl()` left it as it was, with no error on the page and an `ok` from `quillo check`. It waits now where the value surely has no method of its own: a number, text, a list, a comparison, a parameter typed so, or a variable only ever given such values. A map or one of the page's objects may have a `dbl` of its own, so there the call is as it was, and `quillo check` says so: ``this does not wait for `dbl`, which waits on the server, as `row` may have a `dbl` of its own: if you mean yours, write `dbl(row)`, which waits``. In an event handler's own code it always waited.
 - **A `fn` written below the line that calls it, inside a component or a function, is named with its line** (`FEEDBACK132`, `Q-2172`). `quillo check` said ``unknown name `took` `` for a function that was there, six lines down: the message for a name nothing defines. Where the call still may not be made (see Changed), it now says `` `took` is defined below (line 50): only another `fn` may use a `fn` written below it, so write `took` above this line ``.
 
 ### Docs

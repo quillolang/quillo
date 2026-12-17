@@ -8820,6 +8820,64 @@ impl Checker {
         Some(v)
     }
 
+    /// `row.load()` in a component's own `fn`, where `load` waits on the server and `row` may have
+    /// a `load` of its own: the page's code does not wait for it there, and the state it sets never
+    /// comes, where `load(row)` is waited for. The same question as the compiler's
+    /// (`crate::plain`), so each such call is said and no other (FEEDBACK132.md, Q-2174, decided
+    /// 2026-12-18; branch feedback132). Not in a lambda: an event handler's waits.
+    #[inline(never)]
+    fn not_waited(&mut self, obj: &Expr, name: &str, recv: T, sig: Option<Arc<Sig>>) {
+        if self.quiet > 0 || self.in_component().is_none() || !self.fns.last().is_some_and(|f| f.nested && !f.name.starts_with('<')) {
+            return;
+        }
+        // A map known to have it, or one of the page's objects: its own is the one meant.
+        if recv.fields().is_some_and(|fs| fs.iter().any(|(k, _)| **k == *name)) || (self.page_possible && self.page_of(obj).is_some()) {
+            return;
+        }
+        if !sig.is_some_and(|s| self.waits(&s, &mut HashSet::new())) {
+            return;
+        }
+        let Some(root) = self.fns.first().and_then(|f| self.bodies.get(&f.name)).cloned() else { return };
+        if crate::plain::plain(obj, &root, &|n| self.globals.get(n).is_some_and(|g| &*g.file == "<builtin>")) {
+            return;
+        }
+        let what = match obj {
+            Expr::Ident(n, _) => format!("`{}`", n),
+            _ => "the value".to_string(),
+        };
+        self.warn(format!(
+            "this does not wait for `{0}`, which waits on the server, as {1} may have a `{0}` of its own: if you mean yours, write `{0}({2})`, which waits",
+            name,
+            what,
+            if let Expr::Ident(n, _) = obj { n.to_string() } else { "…".to_string() }
+        ));
+    }
+
+    /// Whether a function waits on the server: a `server fn`, or one whose own code calls one, or
+    /// `http`.
+    fn waits(&mut self, sig: &Sig, seen: &mut HashSet<usize>) -> bool {
+        if sig.server {
+            return true;
+        }
+        let Some(d) = sig.def.clone().filter(|d| seen.insert(Arc::as_ptr(d) as usize)) else { return false };
+        if self.fn_effects(sig) & crate::ast::effect_bit("http") != 0 {
+            return true;
+        }
+        let mut calls: Vec<String> = Vec::new();
+        crate::client::each_expr_in(&d.body, &mut |e| if let Expr::Call(c, ..) = e {
+            match &**c {
+                Expr::Ident(n, _) => calls.push(n.to_string()),
+                Expr::Field(_, n, _) => calls.push(n.clone()),
+                _ => {}
+            }
+        }, false);
+        calls.iter().any(|n| {
+            let found = self.scopes.iter().rev().find_map(|s| s.get(n)).or_else(|| self.globals.get(n)).and_then(|v| v.sig.clone());
+            let found = found.or_else(|| self.fwd.later.iter().rev().find(|l| l.def.name == *n).map(|l| Arc::new(Sig::of_def(&l.def))));
+            found.is_some_and(|s| !s.builtin && self.waits(&s, seen))
+        })
+    }
+
     /// What `x.name` finds when `x` does not have it: a function, called on `x`,
     /// which makes it a use of a local of that name (FEEDBACK16.md, Q-137; branch
     /// feedback20-fixes).
@@ -17251,6 +17309,10 @@ impl Checker {
             }
             // `error` is a builtin too, but `x.error` on what cannot fail is a mistake.
         let found = if name == "error" { None } else { self.method(name) };
+            if let Some(v) = found.as_ref().filter(|v| &*v.file != "<builtin>" && v.t.bits & FN != 0) {
+                let sig = v.sig.clone();
+                self.not_waited(obj, name, recv, sig);
+            }
             if self.fn_base != 0 && recv.bits & MAP == 0 && found.as_ref().is_some_and(|v| v.t.bits & FN != 0) {
                 self.closure_uses(name);
             }
