@@ -4696,6 +4696,41 @@ fn cap_bit(name: &str) -> (usize, u64) {
     ((h >> 6) & 3, 1u64 << (h & 63))
 }
 
+/// A function numbered `by`, written inside a block, is about to mark a binding of `name`
+/// (`at`: its scope's place, 0 for the program's; `cap`: its mark until now). Where that
+/// function is in the value of a `let` of `name` being checked, and the binding is from before
+/// that `let`, `OwnLet::cap` keeps what the `let` is to be judged by: the mark from before for
+/// a function run at once, this function's for one the value keeps. Asked where a name is
+/// first marked for a function, not at each read.
+#[inline]
+fn own_kept(lets: &mut [OwnLet], by: u32, name: &str, at: usize, cap: u32) {
+    for l in lets.iter_mut() {
+        if u64::from(by) > l.from && at < l.depth && l.name.as_str() == name {
+            if !l.at_once.contains(&by) {
+                l.cap = by;
+            } else if l.cap == u32::MAX {
+                l.cap = cap;
+            }
+        }
+    }
+}
+
+/// Whether `arg`, the argument after `before` others, is a function that the builtin `sig`
+/// calls on each item before it gives its answer: `map(xs, (x) => ...)`, `xs.map(...)`, `xs |
+/// map(...)`, and `filter`, `find`, `any`, `all`, `sort_by`, `count`, `group_by` and `reduce`,
+/// as `lambda_hint` has them (FEEDBACK132.md, Q-2173, found by CI; branch feedback132).
+fn runs_at_once(sig: Option<&Sig>, before: usize, arg: &Expr) -> bool {
+    matches!(arg, Expr::Lambda(_))
+        && sig.is_some_and(|s| {
+            s.builtin
+                && match s.name.as_str() {
+                    "map" | "filter" | "find" | "any" | "all" | "sort_by" | "count" | "group_by" => before == 1,
+                    "reduce" => before == 2,
+                    _ => false,
+                }
+        })
+}
+
 fn bid(v: &Var) -> Bid {
     if v.decl != 0 {
         Bid::Local(v.decl)
@@ -4714,6 +4749,26 @@ struct Early {
     fns: usize,
     /// The scopes around it, by number: a `let` in one of them defines it.
     chain: Vec<u64>,
+    /// The function it is in, if that one is written inside a block (`Checker::fn_base_id`):
+    /// a `let` whose own value holds that function passes it (`Checker::own_lets`).
+    by: u32,
+}
+
+/// A `let name = value` whose value is being checked (`Checker::own_lets`).
+struct OwnLet {
+    name: Sym,
+    /// The number of the last scope opened before the value: a function written inside the
+    /// value has a later one.
+    from: u64,
+    /// How many scopes there were: a binding in one of them is from before the `let`.
+    depth: usize,
+    /// The functions written in the value that run while it is worked out (`at_once`), by
+    /// their scope's number.
+    at_once: Vec<u32>,
+    /// What a binding of the name from before the `let` is marked with (`Var::cap`) once
+    /// functions in the value have used it: the mark from before them where all of those run
+    /// at once, the last other one's where not. `u32::MAX` while none has.
+    cap: u32,
 }
 
 /// A `let` of a block that has ended.
@@ -5178,6 +5233,23 @@ struct Checker {
     /// Each function written inside a block, in the outermost function being checked: its own
     /// scope's number and its line, in order, for the message.
     closures: Vec<(u32, u32)>,
+    /// Each `let name = value` whose value is being checked, in a function. A function written
+    /// in that value is not one written above the `let`. With no `name` before it, the function
+    /// has the `let`'s own on both sides: `let room = channel.open(..., (m) => room.send(m))`.
+    /// With one, a function `map` calls while the value is worked out has the one before on
+    /// both, `let k = map(xs, (x) => x + k)`; a function the value keeps has the `let`'s on the
+    /// server, when it runs, and the one before in the browser (measured: "the new one" and
+    /// "the one before"), which is still said. Q-2173's two rules took each of them for a
+    /// function above the `let`, and two programs of FEEDBACK66's tests (Q-950) no longer
+    /// passed. Its use of a name from before is still marked, for every other `let`
+    /// (FEEDBACK132.md, Q-2173, found by CI; branch feedback132).
+    own_lets: Vec<OwnLet>,
+    /// The argument being checked is a function that a builtin calls on each item, there and
+    /// then (`runs_at_once`): its body asks `own_lets`.
+    at_once: bool,
+    /// The `let` being defined, its value checked: what `read_before` and
+    /// `defined_under_a_reader` ask of `own_lets`.
+    own_def: Option<OwnLet>,
     /// Elements around this one with `@input` or `@change` (Checker::shown_only).
     input_above: usize,
     /// Elements around this one that take keys or focus themselves: a key handler, `tabindex`, or
@@ -5539,6 +5611,9 @@ impl Checker {
             cap_names: [0; 4],
             cap_any: false,
             closures: Vec::new(),
+            own_lets: Vec::new(),
+            at_once: false,
+            own_def: None,
             input_above: 0,
             keys_above: 0,
             unreachable: Vec::new(),
@@ -7950,9 +8025,18 @@ impl Checker {
         // and each local `fn` asks, and as two new lists each time, 3,000 names nothing defines
         // above 3,000 local functions cost the check a fifth more (measured for Q-2172).
         let mut found: Vec<u32> = Vec::new();
+        // A function the `let`'s own value keeps: when it runs it has the name the `let` gives,
+        // as the browser's code has (`named_in_own_fns` there; FEEDBACK66.md, Q-950), so
+        // nothing is said, and the name is not unused. Not one `map` runs there and then, before
+        // the name is given: the server finds no such name, the browser's code reads it before
+        // its `let` (`own_lets`).
+        let own = if a_fn { None } else { self.own_def.as_ref() };
+        let mut passed = false;
         self.early.retain(|e| {
             let waits = e.name == name && e.file == file && e.fns == fns && e.chain.contains(&scope);
-            if waits {
+            if waits && own.is_some_and(|l| u64::from(e.by) > l.from && !l.at_once.contains(&e.by)) {
+                passed = true;
+            } else if waits {
                 found.push(e.line);
             }
             !waits
@@ -7965,7 +8049,7 @@ impl Checker {
             };
             self.diag_at(file.clone(), line, Severity::Error, msg);
         }
-        !found.is_empty()
+        passed || !found.is_empty()
     }
 
     /// A `let` only `+=` and `-=` change keeps its first value's type for them (Q-525).
@@ -8400,6 +8484,7 @@ impl Checker {
             if let Some(v) = self.scopes[i].get_mut(name) {
                 v.used = true;
                 if i < self.fn_base && v.cap < self.fn_base_id {
+                    own_kept(&mut self.own_lets, self.fn_base_id, name, i, v.cap);
                     // (Its name's bit is there from its first mark: a local's marks are all of
                     // the outermost function being checked.)
                     if v.cap == 0 {
@@ -8417,6 +8502,7 @@ impl Checker {
         let v = match self.globals.get_mut(name) {
             Some(v) => {
                 if self.fn_base != 0 && v.cap < self.fn_base_id {
+                    own_kept(&mut self.own_lets, self.fn_base_id, name, 0, v.cap);
                     v.cap = self.fn_base_id;
                     let bit = cap_bit(name);
                     self.cap_names[bit.0] |= bit.1;
@@ -8435,12 +8521,14 @@ impl Checker {
     fn closure_uses(&mut self, name: &str) {
         // (Asked only in such a function: `fn_base` is not 0.)
         let (base, mark) = (self.fn_base, self.fn_base_id);
-        let found = match self.scopes.iter().rposition(|s| s.contains_key(name)) {
+        let at = self.scopes.iter().rposition(|s| s.contains_key(name));
+        let found = match at {
             Some(i) if i < base => self.scopes[i].get_mut(name),
             Some(_) => None,
             None => self.globals.get_mut(name),
         };
         if let Some(v) = found.filter(|v| v.cap < mark) {
+            own_kept(&mut self.own_lets, mark, name, at.unwrap_or(0), v.cap);
             v.cap = mark;
             let bit = cap_bit(name);
             self.cap_names[bit.0] |= bit.1;
@@ -8465,10 +8553,15 @@ impl Checker {
             return false;
         }
         let Some(v) = around.iter().rev().find_map(|s| s.get(name)).or_else(|| self.globals.get(name)) else { return false };
-        if u64::from(v.cap) <= scope {
+        // A function inside this `let`'s own value is not one above it: the mark from before
+        // them (`own_lets`).
+        let (own_from, own_cap) = self.own_def.as_ref().map_or((u64::MAX, u32::MAX), |l| (l.from, l.cap));
+        let cap = if own_cap == u32::MAX { v.cap } else { own_cap };
+        if u64::from(cap) <= scope {
             return false;
         }
-        let (by, file, line) = (v.cap, v.file.clone(), v.line);
+        let (by, file, line) = (cap, v.file.clone(), v.line);
+        let in_value = own_from != u64::MAX && u64::from(cap) > own_from;
         let by = self.closures.binary_search_by_key(&by, |c| c.0).map_or(0, |i| self.closures[i].1);
         let other = if &*file == "<builtin>" {
             "the builtin".to_string()
@@ -8478,10 +8571,17 @@ impl Checker {
             let key = self.key_of(&file);
             format!("the one from {}:{}", self.links.written(&key), line)
         };
-        self.error(format!(
-            "`{0}` is defined here, below a function that uses `{0}` (line {1}): that function would find this one on the server and {2} in the browser, so rename one, or write this line above the function",
-            name, by, other
-        ));
+        if in_value {
+            self.error(format!(
+                "`{0}` is defined here, and its value holds a function that uses `{0}` (line {1}): run after this line, that function finds this `{0}` on the server and {2} in the browser, so rename one",
+                name, by, other
+            ));
+        } else {
+            self.error(format!(
+                "`{0}` is defined here, below a function that uses `{0}` (line {1}): that function would find this one on the server and {2} in the browser, so rename one, or write this line above the function",
+                name, by, other
+            ));
+        }
         true
     }
 
@@ -9171,7 +9271,7 @@ impl Checker {
                                 let (file, line, fns) = (self.file.clone(), self.line, self.fns.len());
                                 let chain = self.scope_ids.iter().copied().take(self.scopes.len()).filter(|i| *i != 0).collect();
                                 self.early_names.insert(name.to_string());
-                                self.early.push(Early { name: name.to_string(), file, line, msg, fns, chain });
+                                self.early.push(Early { name: name.to_string(), file, line, msg, fns, chain, by: self.fn_base_id });
                             }
                         }
                     }
@@ -11729,7 +11829,15 @@ impl Checker {
                 let gathering = matches!(p, Pattern::Bind(_)) && self.prop.cur.is_some() && self.quiet == 0 && self.fns.last().is_some_and(|f| !f.nested);
                 let collect_was = if gathering { Some(self.prop.collect.replace(Vec::new())) } else { None };
                 self.prop.apart += (gathering && making) as u32;
+                // A function inside this value is not one written above the `let` (`own_lets`;
+                // FEEDBACK132.md, Q-2173, found by CI; branch feedback132). One name only: a
+                // pattern's names are not the browser's to give first.
+                let own = matches!(p, Pattern::Bind(_)) && !self.scopes.is_empty() && self.quiet == 0;
+                if let (true, Pattern::Bind(n)) = (own, p) {
+                    self.own_lets.push(OwnLet { name: *n, from: self.scope_serial, depth: self.scopes.len(), at_once: Vec::new(), cap: u32::MAX });
+                }
                 let t = self.expr(e);
+                let mut own_def = if own { self.own_lets.pop() } else { None };
                 self.map_with_eq.truncate(eq_from);
                 self.prop.apart -= (gathering && making) as u32;
                 if let Some(was) = collect_was {
@@ -11834,7 +11942,11 @@ impl Checker {
                         self.note_alias(&n, e, given, at, how != 0 || bound);
                     }
                     self.next_decl = decl;
+                    if matches!(p, Pattern::Bind(b) if b.as_str() == n) {
+                        self.own_def = own_def.take();
+                    }
                     self.define(&n, t, sig, kind);
+                    self.own_def = None;
                 }
                 self.next_sql = SqlVar::Other;
                 self.next_url = false;
@@ -11918,7 +12030,7 @@ impl Checker {
                             let (file, line, fns) = (self.file.clone(), self.line, self.fns.len());
                             let chain = self.scope_ids.iter().copied().take(self.scopes.len()).filter(|i| *i != 0).collect();
                             self.early_names.insert(name.to_string());
-                            self.early.push(Early { name: name.to_string(), file, line, msg, fns, chain });
+                            self.early.push(Early { name: name.to_string(), file, line, msg, fns, chain, by: self.fn_base_id });
                         }
                     }
                     Some(v) => {
@@ -11998,6 +12110,7 @@ impl Checker {
                                 if let Some(x) = self.scopes[i].get_mut(name.as_str()) {
                                     x.used = true;
                                     if i < base && x.cap < mark {
+                                        own_kept(&mut self.own_lets, mark, name, i, x.cap);
                                         x.cap = mark;
                                         let bit = cap_bit(name);
                                         self.cap_names[bit.0] |= bit.1;
@@ -12291,6 +12404,16 @@ impl Checker {
         self.fn_base_id = if self.fn_base == 0 { 0 } else { u32::try_from(self.scope_serial).unwrap_or(0) };
         if self.fn_base_id != 0 {
             self.closures.push((self.fn_base_id, d.line));
+        }
+        // Called by `map` and the like there and then, in a `let`'s value, or in a function so
+        // called (`OwnLet::at_once`).
+        if std::mem::take(&mut self.at_once) && self.fn_base_id != 0 {
+            let (around, id) = (saved_base.1, self.fn_base_id);
+            for l in self.own_lets.iter_mut() {
+                if u64::from(around) <= l.from || l.at_once.contains(&around) {
+                    l.at_once.push(id);
+                }
+            }
         }
         self.params_hinted(d, hint);
         let tails = self.mark_tail_blocks(d);
@@ -16881,8 +17004,10 @@ impl Checker {
             all.extend(pre);
             for a in args {
                 self.hint = lambda_hint(sig.as_deref(), &all, a);
+                self.at_once = !self.own_lets.is_empty() && runs_at_once(sig.as_deref(), all.len(), a);
                 all.push(self.expr(a));
                 self.hint = None;
+                self.at_once = false;
             }
             self.line = line;
             if recv.bits & MAP != 0 {
@@ -16949,11 +17074,13 @@ impl Checker {
                 continue;
             }
             self.hint = lambda_hint(sig.as_deref(), &argts, a);
+            self.at_once = !self.own_lets.is_empty() && runs_at_once(sig.as_deref(), argts.len(), a);
             let later = later_call && matches!(a, Expr::Lambda(_));
             self.prop.later += later as u32;
             argts.push(self.expr(a));
             self.prop.later -= later as u32;
             self.hint = None;
+            self.at_once = false;
             if idx == 0 && js_pipe_reordered {
                 argts.extend(pre);
             }

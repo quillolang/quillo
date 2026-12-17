@@ -10651,7 +10651,8 @@ feedback132; and inside a function or a component a name exists from its line do
 closure too: a lambda or a local `fn` that reads or sets a `let` or a `state` written
 below it is refused, and so is a `let`, written below such a function, of a name the
 function already uses from outside, which the server would read as the new one and the
-browser as the old one, *since 0.9.5*; FEEDBACK132.md, Q-2173; branch feedback132), names defined twice, names a file did not take, wrong argument counts and types (for builtins too), operators that can never
+browser as the old one (a function in that `let`'s own value too, unless `map` and the like
+run it there and then), *since 0.9.5*; FEEDBACK132.md, Q-2173; branch feedback132), names defined twice, names a file did not take, wrong argument counts and types (for builtins too), operators that can never
 work, division by a written zero, return and error types, effects, view and component props,
 component code that cannot run in a browser, route mistakes, and calls like `last(xs)`
 where a variable of yours named `last`, known not to be a function, hides the builtin.

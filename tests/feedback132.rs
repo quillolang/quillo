@@ -398,3 +398,94 @@ fn q2173_names_and_numbers() {
     src.push_str("])\n}\nprint(f())\n");
     clean(&src);
 }
+
+/// What it says of a `let` whose own value holds a function that uses the name from before it.
+fn held(name: &str, by: u32, other: &str) -> String {
+    format!(
+        "`{0}` is defined here, and its value holds a function that uses `{0}` (line {1}): run after this line, that function finds this `{0}` on the server and {2} in the browser, so rename one",
+        name, by, other
+    )
+}
+
+// Found by CI on Q-2173's first commit: a function in a `let`'s own value is not a function
+// written above the `let`, and two of FEEDBACK66's programs (Q-950) no longer passed. With no
+// such name before the `let`, a function the value keeps has the `let`'s own on both sides; with
+// one, a function `map` and the like run there and then has the one before on both.
+#[test]
+fn q2173_a_function_in_a_lets_own_value_is_not_above_it() {
+    // The `let`'s own name, kept by its value: in a function, two functions deep, in a
+    // component's body and in its handler.
+    clean("fn f() {\n    let me = { name: \"me\", self: () => me.name }\n    return me.self()\n}\nprint(f())\n");
+    clean("fn f() {\n    let me = { self: () => () => me.name, name: \"me\" }\n    return me.self()()\n}\nprint(f())\n");
+    let c = "component A() {\n    state n = 0\n    let me = { name: \"me\", self: () => me.name }\n    <button onclick={() => {\n        let it = { name: \"it\", self: () => it.name }\n        n = len(it.self())\n    }}>{me.self()}{n}</button>\n}\nroute GET / {\n    <A/>\n}\n";
+    clean(c);
+    // A name from before, read by a function each builtin calls there and then: an outer local,
+    // a parameter, the program's, in each form of the call.
+    clean("fn f(p) {\n    let k = 3\n    if true {\n        let k = map([1], (x) => x + k)\n        let p = map([1], (x) => x + p)\n        return k[0] + p[0]\n    }\n    return 0\n}\nprint(f(5))\n");
+    clean("let g = 10\nfn f() {\n    let g = map([1], (x) => x + g)\n    return g[0]\n}\nprint(f())\n");
+    for call in [
+        "[1, 2].map((x) => x * n)",
+        "[1, 2] | filter((x) => x > n)",
+        "find([1, 2], (x) => x == n)",
+        "any([1, 2], (x) => x == n)",
+        "all([1, 2], (x) => x == n)",
+        "sort_by([2, 1], (x) => x + n)",
+        "count([1, 2], (x) => x == n)",
+        "group_by([1, 2], (x) => x + n)",
+        "reduce([1, 2], 0, (t, x) => t + x + n)",
+        "map([[1]], (r) => map(r, (x) => x + n))",
+    ] {
+        clean(&format!("fn f() {{\n    let n = 2\n    if true {{\n        let n = {}\n        return n\n    }}\n    return n\n}}\nprint(f())\n", call));
+    }
+}
+
+// What still differs, or fails on both sides, is still said.
+#[test]
+fn q2173_a_function_in_a_lets_own_value_that_differs_is_said() {
+    // Kept by the value, with a name from before: the server's finds the `let`'s, the
+    // browser's the one before (measured: "the new one" and "the one before").
+    let kept = "fn f() {\n    let k = 1\n    if true {\n        let k = { v: 2, get: () => k }\n        return k.get()\n    }\n    return k\n}\nprint(f())\n";
+    says(kept, &[&format!("4 {}", held("k", 4, "the one from line 2"))]);
+    // The value is the function, the program's name, a callback run later, a function `map`
+    // gives back, a function given to a function of the program's.
+    says("let n = 1\nfn f() {\n    let n = () => n\n    return n()\n}\nprint(f())\n", &[&format!("3 {}", held("n", 3, "the one from line 1"))]);
+    says(
+        "fn f() {\n    let t = 1\n    if true {\n        let t = run_after(10, () => print(t))\n    }\n    return t\n}\nprint(f())\n",
+        &[&format!("4 {}", held("t", 4, "the one from line 2"))],
+    );
+    says(
+        "fn f() {\n    let k = 1\n    if true {\n        let k = map([1], (x) => () => x + k)\n        return k[0]()\n    }\n    return k\n}\nprint(f())\n",
+        &[&format!("4 {}", held("k", 4, "the one from line 2"))],
+    );
+    says(
+        "fn apply(g) {\n    return g()\n}\nfn f() {\n    let k = 1\n    if true {\n        let k = apply(() => k + 1)\n        return k\n    }\n    return k\n}\nprint(f())\n",
+        &[&format!("7 {}", held("k", 7, "the one from line 5"))],
+    );
+    // One kept and others run at once, in each order.
+    for value in [
+        "{ a: map([1], (x) => x + k), b: () => k }",
+        "{ b: () => k, a: map([1], (x) => x + k) }",
+        "{ a: map([1], (x) => x + k), b: () => k, c: map([2], (x) => x + k) }",
+    ] {
+        let src = format!("fn f() {{\n    let k = 1\n    if true {{\n        let k = {}\n        return k.b()\n    }}\n    return k\n}}\nprint(f())\n", value);
+        says(&src, &[&format!("4 {}", held("k", 4, "the one from line 2"))]);
+    }
+    // A function written above the `let` reads the name too: said of it, as before.
+    says(
+        "fn f() {\n    let k = 1\n    if true {\n        let g = () => k\n        let k = map([1], (x) => x + k)\n        return g()\n    }\n    return 0\n}\nprint(f())\n",
+        &[&format!("5 {}", under("k", 4, "the one from line 2"))],
+    );
+    // A function run at once in one `let`'s value still reads its names above another `let`.
+    says(
+        "fn f() {\n    let b = 1\n    if true {\n        let k = map([1], (x) => x + b)\n        let b = 2\n        return k[0] + b\n    }\n    return 0\n}\nprint(f())\n",
+        &[&format!("5 {}", under("b", 4, "the one from line 2"))],
+    );
+    // No such name before, and `map` runs the function at once: there is none yet on either side.
+    says("fn f() {\n    let k = map([1], (x) => x + k)\n    return k\n}\nprint(f())\n", &[&format!("2 {}", before("k", 2))]);
+    // The value reads the name itself, outside its functions.
+    says("fn f() {\n    let k = k + 1\n    return k\n}\nprint(f())\n", &[&format!("2 {}", before("k", 2))]);
+    // A `state`, and a pattern's names: not the browser's to give first.
+    let c = "component A() {\n    state s = { name: \"s\", self: () => s.name }\n    <p>{s.self()}</p>\n}\nroute GET / {\n    <A/>\n}\n";
+    says(c, &[&format!("2 {}", before("s", 2))]);
+    says("fn f() {\n    let [a, b] = [{ self: () => a }, 2]\n    return b\n}\nprint(f())\n", &["2 unknown name `a`"]);
+}

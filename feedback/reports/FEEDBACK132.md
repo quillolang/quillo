@@ -5,7 +5,7 @@
 | App | The playground's page on quillolang.org (`play.qwe` in the website's repo, 673 lines; the component `Playground`, about 440 of them), live at `/play/`. A run starts a sandbox on the server (`play_run`), then a loop asks for its output every 700 ms (`play_log`) |
 | Quillo | `quillo 0.9.4 (862ecfb, 2026-12-16)`, the released macOS arm64 binary; the site runs the same release on Linux |
 | Model | Claude (Fable 5.2, `claude-fable-5-2`) |
-| Tested with | The public page in headless Chrome 159 (five quick re-runs); a 70-line program of the page's shape, in three forms, four cases each, in headless Chrome; the page itself against a stand-in runner whose answers take as long as a test says (`play/test/page.test.mjs` in the website's repo, eight tests); `quillo check`; the compiled bundle and `src/client/runtime.js` read for the cause; for Q-2173, fifteen small programs through the check, a start and a request, one of them in headless Chrome, and a probe build of the check over 4,917 programs |
+| Tested with | The public page in headless Chrome 159 (five quick re-runs); a 70-line program of the page's shape, in three forms, four cases each, in headless Chrome; the page itself against a stand-in runner whose answers take as long as a test says (`play/test/page.test.mjs` in the website's repo, eight tests); `quillo check`; the compiled bundle and `src/client/runtime.js` read for the cause; for Q-2173, fifteen small programs through the check, a start and a request, one of them in headless Chrome, and a probe build of the check over 4,917 programs; after CI, nine more programs on the server, six of them in headless Chrome too, and the 8,803 programs written in the test files through three builds of the check |
 | Q-range | Q-2170 to Q-2189 is this report's block, after FEEDBACK131's Q-2150 to Q-2169. It uses Q-2170 to Q-2173 |
 
 What worked well. The rule that caused this is written down, precisely, in the guide ("The
@@ -432,6 +432,52 @@ first version, with a mark of eight bytes, cost 0.1% on every file; a try at pay
 by keeping one copy of each `let`'s name where the check keeps two made the website's
 program 0.05% faster and scopes of 3,000 names 0.3% to 0.6% slower, and was taken out.
 
+**Found by CI on that commit (7735a00a), fixed in the next.** Two programs of
+`tests/feedback66.rs` no longer passed: a function in a `let`'s own value is not a
+function written above the `let`, and both rules took it for one (the first commit had
+taken out the pass a closure's read used to have). Measured, the same lines on the server
+and in headless Chrome:
+
+| A function in the `let`'s own value | The server | The browser | The check now |
+|---|---|---|---|
+| Kept by the value, no such name before: `let me = { name: "me", self: () => me.name }` (FEEDBACK66's Q-950), and two functions deep | me | me | passed (the first commit refused it) |
+| Run by `map` there and then, with a `k`, a parameter `p` or a global `g` before: `let k = map([1], (x) => x + k)` (FEEDBACK66's test) | 4 6 11 | 4 6 11 | passed (the first commit refused it) |
+| The same with `filter`: `let rows = filter(rows, (r) => r.id != rows[0].id)` | 2 | 2 | passed |
+| Kept by the value, with a `k` before: `let k = { v: 2, get: () => k }` | "the new one" | "the one before" | refused |
+| The value is the function, with an `n` before: `let n = () => n` | fn | int | refused |
+| A function `map` gives back, with a `k` before: `let k = map([1], (x) => () => type_of(k))` | list | int | refused |
+| Run by `map` there and then, no such name before | the request fails: ``unknown name `k` `` | read before its `let` (from the compiled code's rule, Q-950) | refused: "used before it is defined" |
+
+So a function written in the value counts as one above the `let` unless one of the list
+builtins (`map`, `filter`, `find`, `any`, `all`, `sort_by`, `count`, `group_by`, `reduce`)
+calls it there and then, as their argument written in place, or inside such a function. A
+function given to the program's own function counts, whether that one calls it at once or
+keeps it: the check cannot tell, and the words say when it differs:
+
+```
+main.qwe:4: error: `k` is defined here, and its value holds a function that uses `k` (line 4): run after this line, that function finds this `k` on the server and the one from line 2 in the browser, so rename one
+```
+
+How: `src/check.rs`, a stack of the `let`s whose value is being checked (`OwnLet`: the
+name, the scope's number before the value, and the functions run at once there, which the
+two call sites of a builtin's lambda mark, `runs_at_once`). Where a function in the value
+marks a binding of the `let`'s name from before (`own_kept`), the `let` keeps the mark
+from before it for a function run at once, and that function's own for one the value
+keeps; `read_before` passes a kept function's read. `state` and a pattern's names are not
+given first in the browser and stay as they were. Tests: two more in
+`tests/feedback132.rs`. And before pushing this time, each of the 8,803 programs written in
+`tests/*.rs` went through the check of 926ed442, of the first commit and of this one: this
+one differs from 926ed442 only in the programs of this report's tests and of the three
+assertions the decision changed, and in one the interpreter loads with no check
+(`tests/feedback65.rs`, two lambdas that call each other, now "used before it is defined"
+by the decided rule); the first commit differed in the two of `tests/feedback66.rs` as
+well. The 4,917 programs: no line differs from 926ed442.
+Check time on a busy machine: the website's `main.qwe` inside the noise (-0.04% least,
++0.02% median against 926ed442); files made to hurt up to 0.1% more than the first commit
+(3,000 `let`s holding functions +0.16% against 926ed442), where a second run with two copies
+of one build differed by 0.35%. Counted from the code it is about 50 instructions for each
+`let` in a function, under 0.01% of those files; to be measured again on a quiet machine.
+
 ## Where the AI struggled
 
 | What I wrote first | Why | What happened | Cost |
@@ -442,6 +488,8 @@ program 0.05% faster and scopes of 3,000 names 0.3% to 0.6% slower, and was take
 | `heard` starting the next `poll` | As the page's `poll` did | The two would call each other (Q-2172); `heard` gives back the wait | One rewrite |
 | A probe that named a variable `later`, and a function `count` | Ordinary words | `later` is a builtin module and `count` a builtin: the check said other things than the one probed | Two runs |
 | `lsof -i :PORT` before each server | The usual port check | It hung for minutes: another program's 1,000 stuck processes on this machine. `netstat -an` answered | Two stalled commands |
+| Q-2173's first commit, tested with the report's own test files and two others | They were the files that checked the changed rule | CI: two of `tests/feedback66.rs`'s programs (a function in a `let`'s own value) no longer passed; `main` was not moved | One CI run, and a second commit |
+| An exemption for every function in a `let`'s own value | Simpler | A probe in Chrome: a function the value keeps, with the name there before, reads "the new one" on the server and "the one before" in the browser | One build |
 
 ## Limitations
 
