@@ -108,6 +108,21 @@ fn minimal_elf64(machine: u16) -> Vec<u8> {
     buf
 }
 
+/// Starts a program copied a moment ago. On Linux another test's process, started while the copy was
+/// being written, holds it open for an instant, and starting it is "Text file busy" (CI, 2026-12-17).
+fn not_busy<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match start() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 200 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            r => return r,
+        }
+    }
+}
+
 #[test]
 fn cli_binary_unpacks_runs_passes_args_and_excludes_env() {
     let dir = setup(
@@ -140,10 +155,7 @@ fn cli_binary_unpacks_runs_passes_args_and_excludes_env() {
         fs::set_permissions(&isolated_bin, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let run = Command::new(&isolated_bin)
-        .args(["--", "world", "42"])
-        .current_dir(&run_dir)
-        .output()
+    let run = not_busy(|| Command::new(&isolated_bin).args(["--", "world", "42"]).current_dir(&run_dir).output())
         .unwrap();
     assert!(run.status.success(), "stderr={}", err_str(&run));
     assert_eq!(out_str(&run).trim(), "hi world,42");
@@ -216,11 +228,7 @@ fn web_binary_packs_client_cache_and_baked_options() {
         fs::set_permissions(&isolated, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let mut child = Command::new(&isolated)
-        .current_dir(&run_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut child = not_busy(|| Command::new(&isolated).current_dir(&run_dir).stdout(Stdio::null()).stderr(Stdio::piped()).spawn())
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !support::listening(port) && Instant::now() < deadline {
@@ -540,14 +548,14 @@ fn qwer_binary_runs_offline_without_cargo_and_ignores_bogus_child_env() {
     // Even with a wrong QUILLO_BINARY_CHILD value, empty PATH (no cargo), and fresh HOME,
     // the binary unpacks .quillo/native + .quillo/plugins.lock and runs via --no-build.
     let empty_home = support::temp_dir("bin-qwer-home");
-    let res = Command::new(&isolated)
+    let res = not_busy(|| Command::new(&isolated)
         .env("QUILLO_BINARY_CHILD", "not-the-right-sha256")
         .env("HOME", &empty_home)
         .env("XDG_CACHE_HOME", empty_home.join("xdg"))
         .env("QUILLO_BUILT_RECORD_DIR", empty_home.join("built"))
         .env("PATH", "")
         .current_dir(&run_dir)
-        .output()
+        .output())
         .unwrap();
     assert!(res.status.success(), "stdout={}\nstderr={}", out_str(&res), err_str(&res));
     assert_eq!(out_str(&res).trim(), "21");

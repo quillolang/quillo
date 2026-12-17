@@ -335,6 +335,78 @@ fn q2171_a_line_added_above_leaves_the_code_as_it_was() {
     assert_ne!(ids(), before);
 }
 
+const ON_VALUES: &str = r#"server fn twice(x) {
+    return x * 2
+}
+
+component On(k: int, row) {
+    state a = 0
+    state b = 0
+    state c = 0
+    state d = ""
+    state e = "idle"
+    fn dbl(x) {
+        return twice(x)
+    }
+    fn resume(x) {
+        return twice(2)
+    }
+    fn go() {
+        a = 5.dbl() + 1
+        let v = k * 10
+        b = v.dbl() + a.dbl()
+        c = [1, 2].len() + (k + 1).dbl()
+        // A map's own `dbl` is the one called, as before.
+        d = { dbl: (x) => "own" }.dbl(1)
+    }
+    let start = () => {
+        let r = js("Promise.resolve", js_new("Promise", (done) => {
+            let ctx = js_new("AudioContext")
+            ctx.resume()
+            done(true)
+        }))
+        e = is_err(r) ? "err" : "ok"
+    }
+    <div>
+        <button id="go" onclick={go}>go</button>
+        <button id="start" onclick={start}>start</button>
+        <p id="out">{a} {b} {c} {d} {e}</p>
+    </div>
+}
+
+route GET / = <html><body><On k={2} row={{ id: 1 }}/></body></html>
+"#;
+
+// Q-2174: `5.dbl()` in a component's function is waited for as `dbl(5)` is, where the value surely
+// has no method of its own; a map's own method, and a page object's, are called as before.
+#[test]
+fn q2174_a_function_that_waits_called_on_a_plain_value_is_waited_for() {
+    let _turn = turn();
+    let d = dir("on-values", ON_VALUES);
+    let s = support::serve(&d.join("main.qwe"), &[]);
+    let js = bundle(s.port);
+    let of = |f: &str| js[js.find(&format!("\"{}\",[", f)).unwrap_or_else(|| panic!("{}", js)).saturating_sub(1200)..].split(&format!("\"{}\",[", f)).next().unwrap().matches("await ").count();
+    assert!(of("go") >= 4, "{}", js);
+    // FEEDBACK28.md, Q-420: the page's object may have a `resume` of its own, so the function given
+    // to the Promise waits for nothing, and what it throws still rejects the Promise.
+    let given = &js[..js.find("\"AudioContext\"").unwrap_or_else(|| panic!("{}", js))];
+    let given = &given[given.rfind("\"Promise\"").unwrap()..];
+    assert!(given.contains("function") && !given.contains("async"), "{}", given);
+    let Some(chrome) = support::chrome() else {
+        eprintln!("skipping the browser half: no Chrome");
+        return;
+    };
+    let script = r##"(async () => {
+  const tick = (ms) => new Promise((r) => setTimeout(r, ms)), out = () => document.getElementById("out").textContent;
+  for (let i = 0; i < 300 && !(window[Symbol.for("quillo")] || {}).booted; i++) await tick(30);
+  document.getElementById("go").click();
+  for (let i = 0; i < 300 && !out().includes("own"); i++) await tick(30);
+  document.body.dataset.result = JSON.stringify({ out: out(), errors: window.__quilloErrors });
+})();"##;
+    let r = in_chrome(&chrome, &format!("http://127.0.0.1:{}/", s.port), script);
+    assert_eq!(r, serde_json::json!({ "out": "11 62 8 own idle", "errors": [] }));
+}
+
 // Two `fn`s of one name in a body, which `quillo check` refuses, still compile: the second takes
 // the first's place from its line on, as it did.
 #[test]

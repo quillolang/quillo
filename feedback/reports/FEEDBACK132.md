@@ -606,6 +606,25 @@ compiler, against the check alone, which is simpler and asks the developer to re
 **Question:** should `5.dbl()` wait as `dbl(5)` does where the value is known, with the
 check naming the rest?
 
+**Decided 2026-12-18: yes. Built the same day (branch `feedback132`).** "Known" is read off the
+code, by one function that the compiler and the check both ask (`src/plain.rs`), so each call
+the page does not wait for is said and no other: a number, text, a template, a list, an
+arithmetic result or a comparison, `null`, what `str`, `len`, `split` and the like give, a
+parameter typed as one of these, and a variable of the component given nothing else in any of
+its functions. Elsewhere:
+
+```
+main.qwe:17: warning: this does not wait for `save`, which waits on the server, as `row` may have a `save` of its own: if you mean yours, write `save(row)`, which waits
+```
+
+In Chrome: `5.dbl() + 1` gives 11, a variable's 62, a sum's 8; a map's own `dbl` is the one
+called; and Q-420's function, given to a Promise and calling `ctx.resume()`, still waits for
+nothing. The check says nothing new of 7,016 programs and of the 8,827 in `tests/*.rs`, and
+the browser's code of 713 is what it was. Not covered: `5.dbl` with no brackets, and a call in a
+top-level function, which the compiler waits for where the value is known and the check does not
+speak of, as it may run on the server. Tests: `tests/feedback132.rs` and
+`tests/feedback132_page.rs`.
+
 ## Where the AI struggled
 
 | What I wrote first | Why | What happened | Cost |

@@ -22,6 +22,7 @@ pub mod builtins;
 pub mod check;
 pub mod client;
 pub mod client_cache;
+mod plain;
 pub mod cluster;
 pub mod crypto;
 pub mod dates;
