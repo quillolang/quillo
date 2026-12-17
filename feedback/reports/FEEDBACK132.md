@@ -15,10 +15,14 @@ without changing one. The compiled bundle is readable: the claims are there as `
 which is how the cause was read and not guessed. The stand-in runner for the page's test is
 70 lines of Node, since the page talks to its runner through three plain `server fn`s.
 
-**State (2026-12-17):** Q-2170 is fixed in the website's repo (`f73edcc`), not
-deployed. Q-2171's guide and book text is written (this branch); its question is open.
-Q-2172's message is built (this branch); its question, whether the order is lifted, is
-open. Q-2173 is measured and has a repro; nothing is built, its question is open.
+**State (2026-12-17, evening):** the four questions were answered that day. Q-2170 is
+fixed in the website's repo (`f73edcc`) and live since 12:37 UTC (five of five second
+presses of Run on the public page were followed by the new run's polls). Q-2171: decided,
+one console line for each pair of functions, in `--watch` pages only; its guide and book
+text is written, the line is not built yet. Q-2172: its message is built; decided, the
+order is lifted for functions only (a `let` or a `state` is still written above the
+functions that read it); not built yet. Q-2173: decided, the check refuses both forms;
+built on this branch.
 
 ## Seen again
 
@@ -358,6 +362,75 @@ server does, needs every such read looked up at run time in the browser, and kee
 **Question:** should `quillo check` refuse a closure that reads a `let` written below it,
 and a `let` that defines again a name a closure above it already reads, so the server and
 the browser cannot differ?
+
+**Decided 2026-12-17: yes, the check refuses both forms. Fixed (branch `feedback132`).**
+Before building it, the second form was measured in one page with ten variants, the same
+function called as the server renders and by a button:
+
+| Variant | The server | The browser | The check now |
+|---|---|---|---|
+| The repro: the name outside is the function's around | 2 | 1 | refused |
+| The name outside is the program's (`let rate = 1` at the top) | 2 | 1 | refused |
+| The name outside is a parameter | 2 | 1 | refused |
+| The closure and the `let` are in an `if` block of the function | 2 | 1 | refused |
+| A local `fn` reads it in place of a lambda | 2 | 1 | refused |
+| The closure sets the name (`b = 5`), then both are read | 5 and 1 | 2 and 5 | refused |
+| A local `fn` below, of the name of a function of the program's that the closure calls | 2 | 1 | refused |
+| The closure is called before the `let` and after it | 1 then 2 | 1 then 1 | refused |
+| A second `let` of the name in the same scope as the first | 2 | 2 | passed: one variable on both sides |
+| The `let` is in a later block, which the closure is not in | 21 | 21 | passed |
+
+So the rule the check holds is narrower than "any `let` of that name below": a `let`, a
+`state` or a local `fn` is refused when a function written above it, in its block or in a
+block inside it, uses that name from outside the block.
+
+```
+main.qwe:5: error: `base` is defined here, below a function that uses `base` (line 4): that function would find this one on the server and the one from line 2 in the browser, so rename one, or write this line above the function
+```
+
+It names the line of the last such function, and what the name is outside: a line, another
+file's line (`lib/m.qwe:1`), or "the builtin" (`let len = 3` below `() => len(xs)`). The
+"unused variable" warning no longer comes with it. The first form is said in the words a
+read in the function's own lines already had, at the closure's line:
+
+```
+main.qwe:2: error: `base` is used before it is defined (line 3)
+```
+
+A set is a use as a read is, and a `state` is held as a `let` is: a `state` written below
+the functions of a component that read it or set it now says this at each of them, where
+the read was ``unknown name `n` `` and the set ``cannot assign to `n`: it was never
+declared (use `let n = …`)``. At the top level nothing changes: a function may read a `let`
+written below it (Q-514 holds the call that comes too early). What a function the closure
+calls reads is not the closure's read, and `r.total` on a record is no use of a function
+named `total`.
+
+How: `src/check.rs`. Each name a function written inside a block finds outside itself is
+marked on its binding with the number of that function's own scope (`Var::cap`, four bytes
+in room the struct had; `lookup`, the assignment, `closure_uses`). A `let` asks the
+bindings of its name around it for a mark newer than its own scope
+(`defined_under_a_reader`): a scope that was there when the function was written, and is
+still there, is a scope around that function. The first form is `read_before`, which no
+longer passes a closure's read. A quiet check of another function's body, and a handler's
+last lines, mark nothing. Tests: `tests/feedback132.rs` (nine more: both forms, a
+component's `state`, the ten variants, a function two closures deep, a called function's
+own reads, another file's name, names in other letters and 300 letters long, 300
+functions with one error each, 2,000 closures with none). Three existing assertions
+changed, by this decision: the two lines of `tests/feedback45.rs` named above and one of
+`tests/cover_check.rs` (a lambda's read of a `let` below it, there even called above it),
+which pinned such a read as passed.
+
+Measured: the old check and the new one say the same 34,974 lines over the 4,917 programs:
+none has either form. The check's time in instructions, the branch's tip and this build,
+built the same way and run in turn (medians of 21 to 81 runs; the same binary under two
+names differs by up to 0.01% on a quiet machine, 0.06% on a busy one): the website's
+`main.qwe` -0.01% to -0.06%, inside that; and files made to hurt, 3,000 handlers of one
+component that read and set 40 states +0.05% to +0.11%, 3,000 lambdas in one function
++0.01% to +0.04%, 1,500 components of three local functions each +0.06% to +0.16% (about
+100 instructions for each local function), the two files of Q-2172 +0.00% to +0.03%. A
+first version, with a mark of eight bytes, cost 0.1% on every file; a try at paying for it
+by keeping one copy of each `let`'s name where the check keeps two made the website's
+program 0.05% faster and scopes of 3,000 names 0.3% to 0.6% slower, and was taken out.
 
 ## Where the AI struggled
 

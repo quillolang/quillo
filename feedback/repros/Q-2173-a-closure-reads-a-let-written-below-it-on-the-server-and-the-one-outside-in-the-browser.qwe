@@ -1,16 +1,15 @@
 // Q-2173 A closure that reads a name written below it reads that one on the server and the one outside in the browser
-// mode: browser
-// page: /
-// probe: const q = (s) => document.querySelector(s).textContent, nap = (ms) => new Promise((r) => setTimeout(r, ms)); document.querySelector("#go").click(); for (let i = 0; i < 200 && q("#browser") === "-"; i++) await nap(25); return `server ${q("#server")}, browser ${q("#browser")}`
-// open-when: server 2, browser 1
-// fixed-when: /server (\d), browser \1/
+// mode: check
+// open-when: : ok (1 route, 1 function, 1 component)
+// fixed-when: /:18: error: `base` is defined here, below a function that uses `base` \(line 17\)/
 //
 // FEEDBACK132.md, Q-2173 (found on 862ecfb). `pick` holds a closure that reads `base`,
 // and a `let base` further down the same function. On the server the closure reads the
 // function's own `base` when it is called (2). The browser's code is given the name that
-// was there when the closure was written, the outer one (1). `quillo check` reads it as
-// the browser does and says the inner `base` is unused; nothing says the two sides differ.
-// Fixed when both sides give the same number.
+// was there when the closure was written, the outer one (1): measured in a browser, the
+// page said "server 2, browser 1". `quillo check` read it as the browser does, said the
+// inner `base` was unused, and passed it. Decided 2026-12-17: the check refuses it, so
+// the two sides cannot differ on a program it passes. Fixed when it does.
 
 fn outer() {
     let base = 1

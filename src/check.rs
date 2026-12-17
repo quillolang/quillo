@@ -4666,6 +4666,14 @@ struct Var {
     /// program's: what its tables are kept by (`Bid`), never its name alone (FEEDBACK89.md, Q-1390,
     /// and FEEDBACK88.md, Q-1380, found in review; branch feedback86-89).
     decl: usize,
+    /// Read or set by a function written inside the block that holds it, or a block inside
+    /// that one: the number of that function's own scope (the greatest of them, 0 for none;
+    /// `Checker::closures` has its line). A `let` of the same name written after such a
+    /// function, in a scope older than the number, is one the function reads on the server and
+    /// does not read in the browser (`Checker::defined_under_a_reader`; FEEDBACK132.md, Q-2173;
+    /// branch feedback132). Four bytes, in the room the struct had: with eight it grew, and a
+    /// check ran 0.1% more instructions (measured).
+    cap: u32,
 }
 
 /// A binding, for the tables kept of one (`fail_lets`, `loading_states`, `aliases`, `lit_bindings`,
@@ -4679,6 +4687,14 @@ enum Bid {
 }
 
 type BKey = (Bid, String);
+
+/// A name's place among `Checker::cap_names`'s 256 bits: its length and its two ends.
+#[inline]
+fn cap_bit(name: &str) -> (usize, u64) {
+    let b = name.as_bytes();
+    let h = b.len().wrapping_mul(31) ^ usize::from(b.first().copied().unwrap_or(0)).wrapping_mul(7) ^ usize::from(b.last().copied().unwrap_or(0)).wrapping_mul(13);
+    ((h >> 6) & 3, 1u64 << (h & 63))
+}
 
 fn bid(v: &Var) -> Bid {
     if v.decl != 0 {
@@ -4698,9 +4714,6 @@ struct Early {
     fns: usize,
     /// The scopes around it, by number: a `let` in one of them defines it.
     chain: Vec<u64>,
-    /// Read in a function inside the one with the `let`: a closure, which may well run after
-    /// the `let` (found in review).
-    nested: bool,
 }
 
 /// A `let` of a block that has ended.
@@ -5151,6 +5164,20 @@ struct Checker {
     /// itself, 3,000 names nothing defines above 3,000 local functions cost the check 5% more
     /// (FEEDBACK132.md, Q-2172; branch feedback132).
     early_names: HashSet<String>,
+    /// Where the function being checked begins among the scopes, and the number of its own
+    /// scope, if it is written inside a block (a lambda, a local `fn`): a name it finds below
+    /// that place is another function's or the program's, and is marked (`Var::cap`). 0 for a
+    /// function of the top level, and in a quiet check (FEEDBACK132.md, Q-2173; branch
+    /// feedback132).
+    fn_base: usize,
+    fn_base_id: u32,
+    /// Which names have such a mark, as 256 bits from a name's length and its ends: a `let`
+    /// asks the scopes around it only for a name that may have one. `cap_any`: some name has.
+    cap_names: [u64; 4],
+    cap_any: bool,
+    /// Each function written inside a block, in the outermost function being checked: its own
+    /// scope's number and its line, in order, for the message.
+    closures: Vec<(u32, u32)>,
     /// Elements around this one with `@input` or `@change` (Checker::shown_only).
     input_above: usize,
     /// Elements around this one that take keys or focus themselves: a key handler, `tabindex`, or
@@ -5383,13 +5410,13 @@ impl Checker {
             let sig = Arc::new(Sig::builtin(name, params, ret));
             globals.insert(
                 name.to_string(),
-                Var { t: T::of(FN), sig: Some(sig), file: builtin_file.clone(), line: 0, kind: Kind::Global, used: true, ready: true, decl: 0 },
+                Var { t: T::of(FN), sig: Some(sig), file: builtin_file.clone(), line: 0, kind: Kind::Global, used: true, ready: true, decl: 0, cap: 0 },
             );
         }
         for m in MODULES {
             globals.insert(
                 m.to_string(),
-                Var { t: T::of(MAP), sig: None, file: builtin_file.clone(), line: 0, kind: Kind::Global, used: true, ready: true, decl: 0 },
+                Var { t: T::of(MAP), sig: None, file: builtin_file.clone(), line: 0, kind: Kind::Global, used: true, ready: true, decl: 0, cap: 0 },
             );
         }
         Checker {
@@ -5507,6 +5534,11 @@ impl Checker {
             told: HashSet::new(),
             early: Vec::new(),
             early_names: HashSet::new(),
+            fn_base: 0,
+            fn_base_id: 0,
+            cap_names: [0; 4],
+            cap_any: false,
+            closures: Vec::new(),
             input_above: 0,
             keys_above: 0,
             unreachable: Vec::new(),
@@ -6595,12 +6627,12 @@ impl Checker {
                 detail = format!("{}\n\n{}", detail, e.doc);
             }
             self.out.symbols.push(Symbol { name: e.name.clone(), kind: SymbolKind::Function, file: file.to_string(), line: e.line, detail });
-            self.globals.insert(e.name.clone(), Var { t: T::of(FN), sig: Some(Arc::new(sig)), file, line: e.line, kind: Kind::Global, used: true, ready: true, decl: 0 });
+            self.globals.insert(e.name.clone(), Var { t: T::of(FN), sig: Some(Arc::new(sig)), file, line: e.line, kind: Kind::Global, used: true, ready: true, decl: 0, cap: 0 });
         }
         for (name, src, file, line) in std::mem::take(&mut self.js_libs) {
             let detail = format!("{}  (JavaScript, in the browser: {})", name, src);
             self.out.symbols.push(Symbol { name: name.clone(), kind: SymbolKind::Variable, file: file.to_string(), line, detail });
-            self.globals.insert(name, Var { t: T::of(ANY), sig: None, file, line, kind: Kind::Global, used: true, ready: true, decl: 0 });
+            self.globals.insert(name, Var { t: T::of(ANY), sig: None, file, line, kind: Kind::Global, used: true, ready: true, decl: 0, cap: 0 });
         }
         // After the names Rust files and scripts give are known: one may be `sql_name`.
         self.callers_choose_tables(&order);
@@ -6659,13 +6691,13 @@ impl Checker {
                     let sig = Arc::new(Sig::of_def(d));
                     self.globals.insert(
                         d.name.clone(),
-                        Var { t: T::of(FN), sig: Some(sig), file: it.file.clone(), line: d.line, kind: Kind::Global, used: false, ready: false, decl: 0 },
+                        Var { t: T::of(FN), sig: Some(sig), file: it.file.clone(), line: d.line, kind: Kind::Global, used: false, ready: false, decl: 0, cap: 0 },
                     );
                 }
                 Stmt::Service(name, _, _, _, line, _) => {
                     self.globals.insert(
                         name.clone(),
-                        Var { t: T::of(MAP), sig: None, file: it.file.clone(), line: *line, kind: Kind::Global, used: true, ready: false, decl: 0 },
+                        Var { t: T::of(MAP), sig: None, file: it.file.clone(), line: *line, kind: Kind::Global, used: true, ready: false, decl: 0, cap: 0 },
                     );
                 }
                 Stmt::Type(td) => {
@@ -6692,6 +6724,7 @@ impl Checker {
                             used: true,
                             ready: true,
                             decl: 0,
+                            cap: 0,
                         },
                     );
                 }
@@ -6699,7 +6732,7 @@ impl Checker {
                     self.defines(n, &it.file, *line, false);
                     self.globals.insert(
                         n.clone(),
-                        Var { t: T::ANY, sig: None, file: it.file.clone(), line: *line, kind: Kind::PageState, used: false, ready: false, decl: 0 },
+                        Var { t: T::ANY, sig: None, file: it.file.clone(), line: *line, kind: Kind::PageState, used: false, ready: false, decl: 0, cap: 0 },
                     );
                 }
                 Stmt::Let(p, _, line) => {
@@ -6712,7 +6745,7 @@ impl Checker {
                         }
                         self.globals.insert(
                             n,
-                            Var { t: T::ANY, sig: None, file: it.file.clone(), line: *line, kind: Kind::Global, used: false, ready: false, decl: 0 },
+                            Var { t: T::ANY, sig: None, file: it.file.clone(), line: *line, kind: Kind::Global, used: false, ready: false, decl: 0, cap: 0 },
                         );
                     }
                 }
@@ -7894,6 +7927,13 @@ impl Checker {
     /// `tmp` is not unused (FEEDBACK45.md, Q-524; branch feedback40-43). The `let` is at the
     /// read's level or around it.
     ///
+    /// A closure's read as well, and a `state` as a `let`: inside a function or a component a
+    /// name exists from its line down. The server reads a closure's names when it runs, so
+    /// such a read gave 11 there; the browser gives a name its place when the closure is
+    /// written, and the same program did not start (FEEDBACK132.md, Q-2173, decided
+    /// 2026-12-17; branch feedback132). Until then a closure's read was passed ("it runs after
+    /// it, so fine", from Q-524's review).
+    ///
     /// `a_fn`: the name is a `fn` written here, inside a component or a function, below what
     /// calls it. That is said too, and for a closure's call as well: a local `fn` is made where
     /// it is written, the browser's code and the server's take a body in order, and the call was
@@ -7909,16 +7949,15 @@ impl Checker {
         // Taken out where they stand: a name none of them waits for moves nothing. Each `let`
         // and each local `fn` asks, and as two new lists each time, 3,000 names nothing defines
         // above 3,000 local functions cost the check a fifth more (measured for Q-2172).
-        let mut found: Vec<(u32, bool)> = Vec::new();
+        let mut found: Vec<u32> = Vec::new();
         self.early.retain(|e| {
             let waits = e.name == name && e.file == file && e.fns == fns && e.chain.contains(&scope);
             if waits {
-                found.push((e.line, e.nested));
+                found.push(e.line);
             }
             !waits
         });
-        // A closure's read is fine if it runs after the `let`, as it most often does.
-        for &(line, _) in found.iter().filter(|(_, nested)| a_fn || !nested) {
+        for &line in &found {
             let msg = if a_fn {
                 format!("`{}` is defined below (line {}): a `fn` inside a component or a function is written above what calls it", name, self.line)
             } else {
@@ -8094,12 +8133,18 @@ impl Checker {
                 self.diag_at(e.file.clone(), e.line, Severity::Error, e.msg);
             } else {
                 e.fns = n;
-                e.nested = true;
                 self.early.push(e);
             }
         }
         if self.early.is_empty() {
             self.early_names.clear();
+        }
+        if n == 0 && self.cap_any {
+            self.cap_names = [0; 4];
+            self.cap_any = false;
+        }
+        if n == 0 {
+            self.closures.clear();
         }
         self.gone.retain(|g| g.fns <= n);
     }
@@ -8155,10 +8200,11 @@ impl Checker {
             }
             d => d,
         };
-        let v = Var { t, sig, file: self.file.clone(), line: self.line, kind, used: false, ready: true, decl };
+        let v = Var { t, sig, file: self.file.clone(), line: self.line, kind, used: false, ready: true, decl, cap: 0 };
         self.upper_locals |= !self.scopes.is_empty() && name.starts_with(|c: char| c.is_uppercase());
         self.js_locals |= !self.scopes.is_empty() && (name == "js" || name == "js_new");
-        let read_before = matches!(kind, Kind::Let | Kind::Fn) && self.read_before(name, kind == Kind::Fn);
+        // Said of it already: not "unused" as well.
+        let read_before = matches!(kind, Kind::Let | Kind::Fn | Kind::State) && (self.read_before(name, kind == Kind::Fn) | (self.cap_any && self.defined_under_a_reader(name)));
         match self.scopes.last_mut() {
             Some(s) => {
                 // `let x` twice in one scope reuses the variable.
@@ -8348,20 +8394,95 @@ impl Checker {
 
     /// Looks a name up, marks it used and records the reference.
     fn lookup(&mut self, name: &str) -> Option<Var> {
+        // A function written inside a block reads a name of the block's, or of the program's:
+        // marked on the binding (`Var::cap`; FEEDBACK132.md, Q-2173; branch feedback132).
         for i in (0..self.scopes.len()).rev() {
             if let Some(v) = self.scopes[i].get_mut(name) {
                 v.used = true;
+                if i < self.fn_base && v.cap < self.fn_base_id {
+                    // (Its name's bit is there from its first mark: a local's marks are all of
+                    // the outermost function being checked.)
+                    if v.cap == 0 {
+                        let bit = cap_bit(name);
+                        self.cap_names[bit.0] |= bit.1;
+                        self.cap_any = true;
+                    }
+                    v.cap = self.fn_base_id;
+                }
                 let v = v.clone();
                 self.record(name, &v);
                 return Some(v);
             }
         }
-        let v = match self.globals.get(name) {
-            Some(v) => v.clone(),
+        let v = match self.globals.get_mut(name) {
+            Some(v) => {
+                if self.fn_base != 0 && v.cap < self.fn_base_id {
+                    v.cap = self.fn_base_id;
+                    let bit = cap_bit(name);
+                    self.cap_names[bit.0] |= bit.1;
+                    self.cap_any = true;
+                }
+                v.clone()
+            }
             None => self.old_name(name)?,
         };
         self.record(name, &v);
         Some(v)
+    }
+
+    /// A name of the program's set, or a function called on a value that is surely no record
+    /// (`x.f()`, `x.f`), in a function written inside a block: marked as a read is (`lookup`).
+    fn closure_uses(&mut self, name: &str) {
+        // (Asked only in such a function: `fn_base` is not 0.)
+        let (base, mark) = (self.fn_base, self.fn_base_id);
+        let found = match self.scopes.iter().rposition(|s| s.contains_key(name)) {
+            Some(i) if i < base => self.scopes[i].get_mut(name),
+            Some(_) => None,
+            None => self.globals.get_mut(name),
+        };
+        if let Some(v) = found.filter(|v| v.cap < mark) {
+            v.cap = mark;
+            let bit = cap_bit(name);
+            self.cap_names[bit.0] |= bit.1;
+            self.cap_any = true;
+        }
+    }
+
+    /// A `let`, a `state` or a local `fn` of a name that a function written above it, in this
+    /// block or one inside it, already reads from outside the block: on the server that
+    /// function finds this one when it runs, in the browser it keeps the one it was written
+    /// with (measured: 2 and 1 from one function; FEEDBACK132.md, Q-2173; branch feedback132).
+    /// A second `let` of a name in its own scope is one variable on both sides, and is not
+    /// asked.
+    fn defined_under_a_reader(&mut self, name: &str) -> bool {
+        let bit = cap_bit(name);
+        if self.cap_names[bit.0] & bit.1 == 0 || self.quiet > 0 || self.scope_ids.len() != self.scopes.len() {
+            return false;
+        }
+        let Some((here, around)) = self.scopes.split_last() else { return false };
+        let scope = self.scope_ids[around.len()];
+        if scope == 0 || here.contains_key(name) {
+            return false;
+        }
+        let Some(v) = around.iter().rev().find_map(|s| s.get(name)).or_else(|| self.globals.get(name)) else { return false };
+        if u64::from(v.cap) <= scope {
+            return false;
+        }
+        let (by, file, line) = (v.cap, v.file.clone(), v.line);
+        let by = self.closures.binary_search_by_key(&by, |c| c.0).map_or(0, |i| self.closures[i].1);
+        let other = if &*file == "<builtin>" {
+            "the builtin".to_string()
+        } else if file == self.file {
+            format!("the one from line {}", line)
+        } else {
+            let key = self.key_of(&file);
+            format!("the one from {}:{}", self.links.written(&key), line)
+        };
+        self.error(format!(
+            "`{0}` is defined here, below a function that uses `{0}` (line {1}): that function would find this one on the server and {2} in the browser, so rename one, or write this line above the function",
+            name, by, other
+        ));
+        true
     }
 
     /// `price` where this file took it `as p`: still the other file's, so the program runs,
@@ -9050,7 +9171,7 @@ impl Checker {
                                 let (file, line, fns) = (self.file.clone(), self.line, self.fns.len());
                                 let chain = self.scope_ids.iter().copied().take(self.scopes.len()).filter(|i| *i != 0).collect();
                                 self.early_names.insert(name.to_string());
-                                self.early.push(Early { name: name.to_string(), file, line, msg, fns, chain, nested: false });
+                                self.early.push(Early { name: name.to_string(), file, line, msg, fns, chain });
                             }
                         }
                     }
@@ -11786,7 +11907,20 @@ impl Checker {
                 let found = self.scopes.iter().rev().find_map(|s| s.get(name.as_str()).cloned()).or_else(|| self.globals.get(name.as_str()).cloned());
                 match found {
                     None if self.map_with_eq.contains(name) => {}
-                    None => self.error(format!("cannot assign to `{}`: it was never declared (use `let {} = …`)", name, name)),
+                    // In a function, as a read of a name nothing defines yet: a `let` or a
+                    // `state` written below says so in its own words (`read_before`;
+                    // FEEDBACK132.md, Q-2173; branch feedback132).
+                    None => {
+                        let msg = format!("cannot assign to `{}`: it was never declared (use `let {} = …`)", name, name);
+                        if self.fns.is_empty() || self.quiet > 0 {
+                            self.error(msg);
+                        } else {
+                            let (file, line, fns) = (self.file.clone(), self.line, self.fns.len());
+                            let chain = self.scope_ids.iter().copied().take(self.scopes.len()).filter(|i| *i != 0).collect();
+                            self.early_names.insert(name.to_string());
+                            self.early.push(Early { name: name.to_string(), file, line, msg, fns, chain });
+                        }
+                    }
                     Some(v) => {
                         if v.kind == Kind::Global && &*v.file == "<builtin>" {
                             self.error(format!("cannot assign to `{}`: it is a builtin", name));
@@ -11855,13 +11989,25 @@ impl Checker {
                                 ));
                             }
                         }
+                        // A set made in a function written inside a block is marked on the
+                        // binding as a read is (`Var::cap`; FEEDBACK132.md, Q-2173; branch
+                        // feedback132).
+                        let (base, mark) = (self.fn_base, self.fn_base_id);
                         if v.kind != Kind::Global {
                             for i in (0..self.scopes.len()).rev() {
                                 if let Some(x) = self.scopes[i].get_mut(name.as_str()) {
                                     x.used = true;
+                                    if i < base && x.cap < mark {
+                                        x.cap = mark;
+                                        let bit = cap_bit(name);
+                                        self.cap_names[bit.0] |= bit.1;
+                                        self.cap_any = true;
+                                    }
                                     break;
                                 }
                             }
+                        } else if base != 0 {
+                            self.closure_uses(name);
                         }
                     }
                 }
@@ -12079,7 +12225,7 @@ impl Checker {
                 if self.quiet == 0 {
                     self.state_types.insert((self.file.clone(), *line, name.clone()), (t, Vec::new()));
                     // Its declaration hovers too.
-                    let v = Var { t, sig: None, file: self.file.clone(), line: *line, kind: Kind::State, used: false, ready: true, decl: 0 };
+                    let v = Var { t, sig: None, file: self.file.clone(), line: *line, kind: Kind::State, used: false, ready: true, decl: 0, cap: 0 };
                     self.record(name, &v);
                 }
                 T::of(NIL)
@@ -12136,13 +12282,23 @@ impl Checker {
         });
         let saved_seq = self.sequential;
         self.sequential = false;
+        // Where this function begins among the scopes: what it reads from below that place is
+        // marked (`Var::cap`; FEEDBACK132.md, Q-2173; branch feedback132). Not in a quiet check,
+        // which may be of another function's body.
+        let saved_base = (self.fn_base, self.fn_base_id);
+        self.fn_base = if self.quiet == 0 { self.scopes.len() } else { 0 };
         self.push();
+        self.fn_base_id = if self.fn_base == 0 { 0 } else { u32::try_from(self.scope_serial).unwrap_or(0) };
+        if self.fn_base_id != 0 {
+            self.closures.push((self.fn_base_id, d.line));
+        }
         self.params_hinted(d, hint);
         let tails = self.mark_tail_blocks(d);
         let t = self.expr(&d.body);
         self.unmark_tail_blocks(tails);
         self.check_return_expr(&d.body, t);
         self.pop();
+        (self.fn_base, self.fn_base_id) = saved_base;
         self.sequential = saved_seq;
         let t = t.union(self.fns.pop().map_or(T::NEVER, |f| f.exits));
         self.fn_ended();
@@ -12171,6 +12327,7 @@ impl Checker {
         self.in_progress.insert(key);
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_ids = std::mem::take(&mut self.scope_ids);
+        let saved_base = std::mem::replace(&mut self.fn_base, 0);
         let saved_fns = std::mem::take(&mut self.fns);
         let saved_line = self.line;
         let saved_seq = self.sequential;
@@ -12203,6 +12360,7 @@ impl Checker {
         self.fns = saved_fns;
         self.scopes = saved_scopes;
         self.scope_ids = saved_ids;
+        self.fn_base = saved_base;
         self.line = saved_line;
         self.sequential = saved_seq;
         self.in_progress.remove(&key);
@@ -14914,8 +15072,12 @@ impl Checker {
         };
         let line = self.line;
         let saved = global.map(|file| (std::mem::replace(&mut self.file, file), std::mem::take(&mut self.scopes), std::mem::take(&mut self.scope_ids)));
+        // Another function's lines: what they read is not read by the function this is in
+        // (`Var::cap`).
+        let saved_base = std::mem::replace(&mut self.fn_base, 0);
         let bound = fn_bound(&d);
         self.named_tail(last, &bound, 0);
+        self.fn_base = saved_base;
         if let Some((file, scopes, ids)) = saved {
             self.file = file;
             self.scopes = scopes;
@@ -16711,6 +16873,9 @@ impl Checker {
             }
             // `error` is a builtin too, but `x.error` on what cannot fail is a mistake.
         let found = if name == "error" { None } else { self.method(name) };
+            if self.fn_base != 0 && recv.bits & MAP == 0 && found.as_ref().is_some_and(|v| v.t.bits & FN != 0) {
+                self.closure_uses(name);
+            }
             let sig = found.as_ref().and_then(|v| v.sig.clone()).filter(|_| recv.bits & MAP == 0);
             let mut all = vec![recv];
             all.extend(pre);
@@ -19149,6 +19314,9 @@ impl Checker {
         let found = if name == "error" { None } else { self.method(name) };
         match found {
             Some(v) if v.t.bits & FN != 0 => {
+                if self.fn_base != 0 && t.bits & MAP == 0 {
+                    self.closure_uses(name);
+                }
                 self.record(name, &v);
                 self.apply(v.t, v.sig.clone(), vec![t], &[], name)
             }

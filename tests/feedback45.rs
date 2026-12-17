@@ -456,9 +456,11 @@ fn import_mistakes_are_said_at_the_import_line() {
 #[test]
 fn names_out_of_their_scope_say_where_they_are() {
     assert_eq!(diags("fn f() {\n    print(tmp)\n    let tmp = 1\n}\nf()\n"), ["2 `tmp` is used before it is defined (line 3)"]);
-    // From a lambda in the function, before the `let`: it runs after it, so fine, and `soon`
-    // is not unused (found in review).
-    assert!(diags("fn f() {\n    let g = () => soon\n    let soon = 1\n    print(g())\n}\nf()\n").is_empty());
+    // From a lambda in the function, before the `let`: said as well, and `soon` is not unused.
+    // (It was passed, "it runs after it, so fine", from this issue's review: true on the server,
+    // and the browser's code did not start. FEEDBACK132.md, Q-2173, decided 2026-12-17; branch
+    // feedback132.)
+    assert_eq!(diags("fn f() {\n    let g = () => soon\n    let soon = 1\n    print(g())\n}\nf()\n"), ["2 `soon` is used before it is defined (line 3)"]);
     assert_eq!(
         diags("if true {\n    let x = 1\n} else {\n    let z = 2\n}\nprint(x, z)\n"),
         [
@@ -543,10 +545,11 @@ fn the_reviews_cases_for_imports_and_scopes() {
     let sub = d("import lib/m.qwe use pricee\nimport lib/sub.qwe use helper\nprint(helper())\n");
     assert!(sub.iter().any(|w| w.contains("unknown name `pricee`")), "{:?}", sub);
     let _ = std::fs::remove_dir_all(&dir);
-    // A `let` in a sibling block does not define what the other read; a closure may read a
-    // `let` below it.
+    // A `let` in a sibling block does not define what the other read; a closure's read of a
+    // `let` below it is said as a read in the function's own lines is (it was passed until
+    // FEEDBACK132.md, Q-2173, decided 2026-12-17; branch feedback132).
     assert_eq!(diags("fn a() {\n    if true { print(x) }\n    if false {\n        let x = 1\n        print(x)\n    }\n}\na()\n"), ["2 unknown name `x`"]);
-    assert!(diags("fn c() {\n    let g = () => z\n    let z = 1\n    return g()\n}\nprint(c())\n").is_empty());
+    assert_eq!(diags("fn c() {\n    let g = () => z\n    let z = 1\n    return g()\n}\nprint(c())\n"), ["2 `z` is used before it is defined (line 3)"]);
     // A name of the program's is not a slipped keyword; `len` takes more than lists.
     assert_eq!(diags("fn f(x) = x\nf 2\n"), ["2 expected end of statement, found `2`"]);
     assert_eq!(diags("print(len(\"a\", \"b\"))\n"), ["1 `len` takes 1 argument, got 2: len(x)"]);

@@ -236,8 +236,10 @@ fn a_name_read_before_its_let_in_an_inner_function_says_where_it_is() {
     // A `let` of that name in a block, or in another function, is not the one read.
     says("fn f() {\n  print(tmp)\n  if true {\n    let tmp = 1\n    print(tmp)\n  }\n}\nf()\n", &["2 unknown name `tmp` (did you mean `t`?)"]);
     says("fn f() {\n  print(tmp)\n}\nf()\nfn g() {\n  let tmp = 1\n  print(tmp)\n}\ng()\n", &["2 unknown name `tmp` (did you mean `t`?)"]);
-    // A lambda's read, run after the `let`.
-    says("fn f() {\n  let h = () => {\n    print(w)\n  }\n  h()\n  let w = 1\n}\nf()\n", &[]);
+    // A lambda's read is said as well: a name exists from its line down, for a closure too. (It
+    // was passed as "run after the `let`", though this one is called above it. FEEDBACK132.md,
+    // Q-2173, decided 2026-12-17; branch feedback132.)
+    says("fn f() {\n  let h = () => {\n    print(w)\n  }\n  h()\n  let w = 1\n}\nf()\n", &["3 `w` is used before it is defined (line 6)"]);
 }
 
 #[test]
