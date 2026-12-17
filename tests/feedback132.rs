@@ -24,9 +24,19 @@ fn clean(src: &str) {
     says(src, &[]);
 }
 
-/// What the check says of a `fn` written below its call.
+/// What the check says where a block's own lines, or a lambda written there, use a `fn` written
+/// below them (FEEDBACK132.md, Q-2172, decided 2026-12-17: only another `fn` may).
 fn below(name: &str, line: u32) -> String {
-    format!("`{}` is defined below (line {}): a `fn` inside a component or a function is written above what calls it", name, line)
+    format!("`{0}` is defined below (line {1}): only another `fn` may use a `fn` written below it, so write `{0}` above this line", name, line)
+}
+
+/// What it says where a function that uses one written below, itself or through another, is
+/// used before that one is made.
+fn reaches(name: &str, other: &str, line: u32) -> String {
+    format!(
+        "`{0}` uses `{1}`, itself or through a function it calls, and `{1}` is defined below (line {2}): write `{1}` above this line, or this line below it",
+        name, other, line
+    )
 }
 
 /// A component whose body is `body`, shown by a route.
@@ -35,15 +45,17 @@ fn component(body: &str) -> String {
 }
 
 // Q-2172: in a component a function called one written below it, and the check said "unknown
-// name" for a name that was there, six lines down.
+// name" for a name that was there, six lines down. Decided 2026-12-17: a block's `fn`s may use
+// each other whatever their order, as the top level's do.
 #[test]
-fn q2172_a_component_fn_written_below_its_call_is_named_with_its_line() {
-    let src = component("    fn first() {\n        second()\n    }\n    fn second() {\n        n += 1\n    }\n");
-    says(&src, &[&format!("4 {}", below("second", 6))]);
+fn q2172_a_component_fn_may_call_one_written_below_it() {
+    clean(&component("    fn first() {\n        second()\n    }\n    fn second() {\n        n += 1\n    }\n"));
+    // In a function too.
+    clean("fn outer() {\n    fn first() {\n        return second() + 1\n    }\n    fn second() {\n        return 1\n    }\n    return first()\n}\nprint(outer())\n");
 }
 
-// The same inside a function: a call made in the body itself, and one a closure makes: a local
-// `fn` is not there for the browser's code or the server's until its line, so both are said.
+// A call made in a function's own lines, or by a lambda written there, runs before the `fn`
+// below is made, on the server and in the browser: still said, in words that say what may.
 #[test]
 fn q2172_a_local_fn_below_its_call_in_a_function_is_named_too() {
     says("fn outer() {\n    helper()\n    fn helper() {\n        return 1\n    }\n}\nouter()\n", &[&format!("2 {}", below("helper", 3))]);
@@ -51,28 +63,29 @@ fn q2172_a_local_fn_below_its_call_in_a_function_is_named_too() {
         "fn outer() {\n    let f = () => helper()\n    fn helper() {\n        return 1\n    }\n    return f()\n}\nprint(outer())\n",
         &[&format!("2 {}", below("helper", 3))],
     );
+    // In a component's own lines.
+    let c = "component A() {\n    let shown = label()\n    fn label() {\n        return \"a\"\n    }\n    <p>{shown}</p>\n}\nroute GET / {\n    <A/>\n}\n";
+    says(c, &[&format!("2 {}", below("label", 3))]);
 }
 
-// Every call above it is said, each at its own line, and a call below it is not.
+// Functions above and below, and one written after, all call the one in the middle: nothing.
 #[test]
-fn q2172_each_call_above_is_said_and_none_below() {
+fn q2172_calls_from_functions_above_and_below_say_nothing() {
     let src = component(
         "    fn first() {\n        second()\n        second()\n    }\n    fn other() {\n        second()\n    }\n    fn second() {\n        n += 1\n    }\n    fn last() {\n        second()\n        other()\n    }\n",
     );
-    says(&src, &[&format!("4 {}", below("second", 10)), &format!("5 {}", below("second", 10)), &format!("8 {}", below("second", 10))]);
+    clean(&src);
 }
 
-// Two functions that call each other: the one written first cannot reach the other, and that
-// call alone is said.
+// Two functions that call each other, in either order.
 #[test]
-fn q2172_two_fns_that_call_each_other_say_the_first_ones_call() {
-    let src = component("    fn first() {\n        second()\n    }\n    fn second() {\n        first()\n    }\n");
-    says(&src, &[&format!("4 {}", below("second", 6))]);
+fn q2172_two_fns_that_call_each_other_pass() {
+    clean(&component("    fn first() {\n        second()\n    }\n    fn second() {\n        first()\n    }\n"));
+    clean("fn outer(n) {\n    fn even(k) {\n        return k == 0 ? true : odd(k - 1)\n    }\n    fn odd(k) {\n        return k == 0 ? false : even(k - 1)\n    }\n    return even(n)\n}\nprint(outer(4))\n");
 }
 
-// The forms that must keep working, with nothing said: the order that is asked for, a function
-// that calls itself, a closure that reads a later `let` (Q-524), a later `let` that holds a
-// function, and the top level, where the order of functions has never mattered.
+// The forms that must keep working, with nothing said: the order that was asked for, a function
+// that calls itself, and the top level, where the order of functions has never mattered.
 #[test]
 fn q2172_valid_orders_say_nothing() {
     clean(&component("    fn second() {\n        n += 1\n    }\n    fn first() {\n        second()\n    }\n"));
@@ -81,7 +94,7 @@ fn q2172_valid_orders_say_nothing() {
 }
 
 // A name that nothing defines is still an unknown name, and so is one a `fn` of another
-// component, or of a block that has ended, defines: neither is "below".
+// component, or of a block that has not begun, defines: neither is "below".
 #[test]
 fn q2172_a_name_not_there_is_still_unknown() {
     let d = diags(&component("    fn first() {\n        secnod()\n    }\n    fn second() {\n        n += 1\n    }\n"));
@@ -95,16 +108,24 @@ fn q2172_a_name_not_there_is_still_unknown() {
     let d = diags(block);
     assert_eq!(d.len(), 1, "{:?}", d);
     assert!(d[0].starts_with("2 unknown name `helper`"), "{:?}", d);
+    // From inside a function of the block, a `fn` of a block inside another function is not
+    // there either.
+    let other = "fn outer() {\n    fn first() {\n        return inmost()\n    }\n    fn second() {\n        fn inmost() {\n            return 1\n        }\n        return inmost()\n    }\n    return first() + second()\n}\nprint(outer())\n";
+    let d = diags(other);
+    assert_eq!(d.len(), 1, "{:?}", d);
+    assert!(d[0].starts_with("3 unknown name `inmost`"), "{:?}", d);
 }
 
 // A name in letters that are not ASCII, and a long one, are said whole.
 #[test]
 fn q2172_names_of_any_letters_and_length_are_said_whole() {
-    let src = component("    fn first() {\n        última()\n    }\n    fn última() {\n        n += 1\n    }\n");
-    says(&src, &[&format!("4 {}", below("última", 6))]);
+    says("fn outer() {\n    let x = última()\n    fn última() {\n        return 1\n    }\n    return x\n}\nprint(outer())\n", &[&format!("2 {}", below("última", 3))]);
     let long = "z".repeat(300);
-    let src = component(&format!("    fn first() {{\n        {long}()\n    }}\n    fn {long}() {{\n        n += 1\n    }}\n"));
-    says(&src, &[&format!("4 {}", below(&long, 6))]);
+    let src = format!("fn outer() {{\n    let x = {long}()\n    fn {long}() {{\n        return 1\n    }}\n    return x\n}}\nprint(outer())\n");
+    says(&src, &[&format!("2 {}", below(&long, 3))]);
+    // And called from another `fn`: nothing.
+    clean(&component("    fn first() {\n        última()\n    }\n    fn última() {\n        n += 1\n    }\n"));
+    clean(&component(&format!("    fn first() {{\n        {long}()\n    }}\n    fn {long}() {{\n        n += 1\n    }}\n")));
 }
 
 // A `let` read before it is written in a function is said as it was (Q-524): the `fn` case took
@@ -114,7 +135,7 @@ fn q2172_a_let_read_before_it_is_written_is_said_as_before() {
     says("fn f() {\n    print(tmp)\n    let tmp = 1\n}\nf()\n", &["2 `tmp` is used before it is defined (line 3)"]);
 }
 
-// A call two closures deep is said too, at its own line.
+// A call two lambdas deep in the function's own lines is said too, at its own line.
 #[test]
 fn q2172_a_call_two_closures_deep_is_said() {
     let src = "fn outer() {\n    let f = () => {\n        let g = () => helper()\n        return g()\n    }\n    fn helper() {\n        return 1\n    }\n    return f()\n}\nprint(outer())\n";
@@ -185,6 +206,120 @@ fn q2172_none_and_one() {
     clean("fn outer() {\n    fn helper() {\n        return 1\n    }\n    return helper()\n}\nprint(outer())\n");
     clean("fn outer() {\n    fn helper() {\n        return 1\n    }\n}\nouter()\n");
     says("fn outer() {\n    helper()\n    fn helper() {\n        return 1\n    }\n    return helper()\n}\nprint(outer())\n", &[&format!("2 {}", below("helper", 3))]);
+}
+
+// Each way a `fn` may reach one written below it: through another, two deep, from a lambda in
+// it, from a `fn` inside it, as `x.f()`, and three written in the reverse of their calls.
+#[test]
+fn q2172_functions_reach_each_other_whatever_their_order() {
+    clean("fn outer() {\n    fn a() {\n        return b() + 1\n    }\n    fn b() {\n        return c() + 1\n    }\n    fn c() {\n        return 1\n    }\n    return a()\n}\nprint(outer())\n");
+    clean("fn outer() {\n    fn a() {\n        let g = () => b()\n        return g()\n    }\n    fn b() {\n        return 1\n    }\n    return a()\n}\nprint(outer())\n");
+    clean("fn outer() {\n    fn a() {\n        fn inner() {\n            return b()\n        }\n        return inner()\n    }\n    fn b() {\n        return 1\n    }\n    return a()\n}\nprint(outer())\n");
+    clean("fn outer(x: int) {\n    fn a() {\n        return x.double()\n    }\n    fn double(v: int) {\n        return v * 2\n    }\n    return a()\n}\nprint(outer(3))\n");
+    // A `fn` of the program's of the same name: the block's own is the one meant from its other
+    // functions, on both sides, and nothing is said.
+    clean("fn helper() {\n    return 1\n}\nfn outer() {\n    fn a() {\n        return helper()\n    }\n    fn helper() {\n        return 2\n    }\n    return a()\n}\nprint(outer(), helper())\n");
+    // One that calls itself too, and one called on a value once both are made, from a `fn` and
+    // from the body.
+    clean("fn outer() {\n    fn a(n) {\n        return b() + (n > 0 ? a(n - 1) : 0)\n    }\n    fn b() {\n        return 1\n    }\n    return a(2)\n}\nprint(outer())\n");
+    clean("fn outer() {\n    fn a(n) {\n        return b(n)\n    }\n    fn c() {\n        return 3.a()\n    }\n    fn b(n) {\n        return n\n    }\n    return 4.a() + c()\n}\nprint(outer())\n");
+    // In a block inside the function, as in its body.
+    clean("fn outer(c: bool) {\n    if c {\n        fn a() {\n            return b()\n        }\n        fn b() {\n            return 1\n        }\n        return a()\n    }\n    return 0\n}\nprint(outer(true))\n");
+}
+
+// A `fn` that reaches one written below, itself or through others, is not used before that one
+// is made: in the block's own lines, or in a lambda written there.
+#[test]
+fn q2172_a_fn_that_reaches_one_below_is_used_once_that_one_is_made() {
+    says(
+        "fn outer() {\n    fn first() {\n        return second()\n    }\n    let x = first()\n    fn second() {\n        return 1\n    }\n    return x\n}\nprint(outer())\n",
+        &[&format!("5 {}", reaches("first", "second", 6))],
+    );
+    // Two deep.
+    says(
+        "fn outer() {\n    fn first() {\n        return mid()\n    }\n    fn mid() {\n        return second()\n    }\n    let x = first()\n    fn second() {\n        return 1\n    }\n    return x\n}\nprint(outer())\n",
+        &[&format!("8 {}", reaches("first", "second", 9))],
+    );
+    // From a lambda written in the block's lines.
+    says(
+        "fn outer() {\n    fn first() {\n        return second()\n    }\n    let g = () => first()\n    fn second() {\n        return 1\n    }\n    return g()\n}\nprint(outer())\n",
+        &[&format!("5 {}", reaches("first", "second", 6))],
+    );
+    // Called on a value.
+    says(
+        "fn outer() {\n    fn first(n) {\n        return second(n)\n    }\n    let x = 3.first()\n    fn second(n) {\n        return n\n    }\n    return x\n}\nprint(outer())\n",
+        &[&format!("5 {}", reaches("first", "second", 6))],
+    );
+    // Used after both are made: nothing.
+    clean("fn outer() {\n    fn first() {\n        return mid()\n    }\n    fn mid() {\n        return second()\n    }\n    fn second() {\n        return 1\n    }\n    return first()\n}\nprint(outer())\n");
+}
+
+// An inner block's `fn` not made yet, called in that block's own lines inside a `fn` of the
+// outer block: the outer block's `fn` of that name, written below, is the one both sides call.
+#[test]
+fn q2172_an_inner_blocks_fn_not_made_yet_leaves_the_outer_ones() {
+    let c = "component E() {\n    state out = \"-\"\n    fn f() {\n        let r = if true {\n            let got = helper()\n            fn helper() {\n                return \"inner\"\n            }\n            got + \"/\" + helper()\n        } else { \"\" }\n        out = r\n    }\n    fn helper() {\n        return \"outer\"\n    }\n    <button onclick={f}>{out}</button>\n}\nroute GET / {\n    <E/>\n}\n";
+    clean(c);
+}
+
+// With Q-2173: a closure names the outer `fn` written below, and a `let` or a `fn` of that name
+// follows in the closure's own function. The server's closure finds the inner one, the browser's
+// the outer one (measured: "inner" and "outer"), as where the outer `fn` is above. Found by
+// writing neighbouring functions of the programs here in the reverse order.
+#[test]
+fn q2172_a_let_below_a_closure_that_names_an_outer_fn_below() {
+    let src = |inner: &str| format!("fn outer() {{\n    fn inner() {{\n{}    }}\n    fn helper() {{\n        return 1\n    }}\n    return inner()\n}}\nprint(outer())\n", inner);
+    says(&src("        let g = () => helper()\n        let helper = () => 2\n        return g()\n"), &[&format!("4 {}", under("helper", 3, "the one from line 7"))]);
+    says(&src("        let g = () => helper()\n        fn helper() {\n            return 2\n        }\n        return g()\n"), &[&format!("4 {}", under("helper", 3, "the one from line 9"))]);
+    // Called on a value, and kept by the `let`'s own value.
+    says(&src("        let v = 3\n        let g = () => v.helper()\n        let helper = 5\n        return str(g()) + str(helper)\n").replace("fn helper()", "fn helper(x)").replace("return 1", "return x"), &[&format!("5 {}", under("helper", 4, "the one from line 8"))]);
+    says(&src("        let helper = { get: () => helper() }\n        return helper.get()\n"), &[&format!("3 {}", held("helper", 3, "the one from line 6"))]);
+    // Read in the function's own lines, then the `let`: in order, the same on both sides. And a
+    // function `map` runs there and then has the outer one on both.
+    clean(&src("        let was = helper()\n        let helper = 2\n        return was + helper\n"));
+    clean(&src("        let helper = map([1], (x) => x + helper())\n        return helper[0]\n"));
+}
+
+// A `fn` called before its line is held to what it takes, as one above is.
+#[test]
+fn q2172_a_call_to_a_fn_below_is_checked_against_what_it_takes() {
+    let d = diags("fn outer() {\n    fn a() {\n        return b(1, 2, 3)\n    }\n    fn b(x: int) {\n        return x\n    }\n    return a()\n}\nprint(outer())\n");
+    assert_eq!(d.len(), 1, "{:?}", d);
+    assert!(d[0].starts_with("3 `b` takes 1 argument, got 3"), "{:?}", d);
+}
+
+// 3,000 local functions, each calling the next, written in that order: nothing, and quickly.
+#[test]
+fn q2172_three_thousand_fns_each_calling_the_next() {
+    let n = 3000;
+    let mut src = String::from("fn outer() {\n");
+    for i in 0..n - 1 {
+        src.push_str(&format!("    fn f{}() {{\n        return f{}() + 1\n    }}\n", i, i + 1));
+    }
+    src.push_str(&format!("    fn f{}() {{\n        return 1\n    }}\n    return f0()\n}}\nprint(outer())\n", n - 1));
+    clean(&src);
+}
+
+// The check keeps which variables hold an address written in the program, for the warning that a
+// visitor may choose where a request goes: a name is kept only once one does (it is not copied
+// before that, to win back what knowing the `fn`s below costs). One given such an address later
+// on, one that hides it, one that loses it and one set by a lambda are told apart as before.
+#[test]
+fn q2172_an_address_given_to_a_variable_later_is_known_and_hidden_as_before() {
+    let http = |body: &str| {
+        let src = format!("fn f(q) {{\n{}}}\nprint(f(env(\"X\")))\n", body);
+        let d = diags(&src);
+        assert!(d.iter().all(|m| m.contains("the host `http.get` goes to comes from a value")), "{:?}", d);
+        d.iter().map(|m| m.split(' ').next().unwrap().parse().unwrap()).collect::<Vec<u32>>()
+    };
+    let at = "\"https://api.example.com/x\"";
+    assert_eq!(http("    return http.get(q)\n"), [2]);
+    assert_eq!(http(&format!("    let u = q\n    u = {at}\n    return http.get(u)\n")), [0u32; 0]);
+    assert_eq!(http(&format!("    let u = {at}\n    if q != \"\" {{\n        let u = q\n        return http.get(u)\n    }}\n    return http.get(u)\n")), [5]);
+    assert_eq!(http(&format!("    let u = {at}\n    u = q\n    return http.get(u)\n")), [4]);
+    assert_eq!(http(&format!("    let u = q\n    let g = () => {{\n        u = {at}\n        return http.get(u)\n    }}\n    return g()\n")), [0u32; 0]);
+    // Given in an inner block, hidden there, and read after it.
+    assert_eq!(http(&format!("    let u = q\n    if q != \"\" {{\n        let w = q\n        u = {at}\n        let u = w\n        return http.get(u)\n    }}\n    return http.get(u)\n")), [7]);
 }
 
 // ---- Q-2173 ----

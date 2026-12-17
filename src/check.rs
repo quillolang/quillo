@@ -4771,6 +4771,50 @@ struct OwnLet {
     cap: u32,
 }
 
+/// A local `fn` of a block being checked that is written further down it: the functions of a
+/// component, and of a function, may name each other whatever their order, as the top level's
+/// do (FEEDBACK132.md, Q-2172, decided 2026-12-17; branch feedback132).
+struct Later {
+    /// The index of its block's scope among `Checker::scopes`.
+    scope: usize,
+    /// Where it is written (the `Var::decl` its definition gets).
+    decl: usize,
+    def: Arc<FnDef>,
+    /// Made when a function above first names it, and kept at its line.
+    sig: Option<Arc<Sig>>,
+    /// The last function that named it, as `Var::cap` has it for one that is made: a `let` of
+    /// the name below that function is refused as it is there (Q-2173).
+    cap: u32,
+}
+
+/// The local `fn`s written below where the check is, and what names them (`Later`). Only
+/// another local `fn` of the block, or one inside it, finds such a function: the block's own
+/// lines, and a lambda's there, run before it is made, on the server and in the browser. One
+/// thing set aside with the scopes, where the check leaves a function for another's body.
+#[derive(Default)]
+struct Fwd {
+    /// The innermost block's last, and each block's in the reverse of how they are written: the
+    /// next one made is the last one here, and the first of two of one name is met first.
+    /// Empty in most functions, and nothing more is asked.
+    later: Vec<Later>,
+    /// Their names as 256 bits (`cap_bit`): a name with no bit is not asked of `later`.
+    bits: [u64; 4],
+    /// The local `fn`s whose bodies are being checked, the outermost first: where each is
+    /// written, and the index of the scope it is declared in.
+    inside: Vec<(usize, usize)>,
+    /// What each local `fn` names that was below it, or that names such a one itself: by where
+    /// each is written. Empty unless a function named one below it.
+    names: HashMap<usize, Vec<usize>>,
+    /// Those named from above that are still below, each with its name and line.
+    below: HashMap<usize, (String, u32)>,
+}
+
+impl Fwd {
+    fn idle(&self) -> bool {
+        self.later.is_empty() && self.names.is_empty() && self.inside.is_empty()
+    }
+}
+
 /// A `let` of a block that has ended.
 struct Gone {
     name: String,
@@ -5250,6 +5294,9 @@ struct Checker {
     /// The `let` being defined, its value checked: what `read_before` and
     /// `defined_under_a_reader` ask of `own_lets`.
     own_def: Option<OwnLet>,
+    /// The local `fn`s written below where the check is (FEEDBACK132.md, Q-2172; branch
+    /// feedback132).
+    fwd: Fwd,
     /// Elements around this one with `@input` or `@change` (Checker::shown_only).
     input_above: usize,
     /// Elements around this one that take keys or focus themselves: a key handler, `tabindex`, or
@@ -5614,6 +5661,7 @@ impl Checker {
             own_lets: Vec::new(),
             at_once: false,
             own_def: None,
+            fwd: Fwd::default(),
             input_above: 0,
             keys_above: 0,
             unreachable: Vec::new(),
@@ -6907,7 +6955,9 @@ impl Checker {
                                 self.sql_built_vars.insert(n.to_string());
                             }
                             let u = self.url_fixed(e);
-                            self.url_vars.push((0, n.to_string(), u));
+                            if u || !self.url_vars.is_empty() {
+                                self.url_vars.push((0, n.to_string(), u));
+                            }
                             if let Some(names) = self.env_only(e).filter(|names| !names.is_empty()) {
                                 self.url_env.insert(n.to_string(), names);
                             }
@@ -8010,9 +8060,10 @@ impl Checker {
     /// it, so fine", from Q-524's review).
     ///
     /// `a_fn`: the name is a `fn` written here, inside a component or a function, below what
-    /// calls it. That is said too, and for a closure's call as well: a local `fn` is made where
-    /// it is written, the browser's code and the server's take a body in order, and the call was
-    /// "unknown name" for a name six lines down (FEEDBACK132.md, Q-2172; branch feedback132).
+    /// uses it. Another `fn` of the block finds it all the same, and is not among these
+    /// (`later_named`; decided 2026-12-17). The block's own lines and a lambda's there do not: a
+    /// local `fn` is made where it is written, those lines run before it, and it was "unknown
+    /// name" for a name six lines down (FEEDBACK132.md, Q-2172; branch feedback132).
     fn read_before(&mut self, name: &str, a_fn: bool) -> bool {
         if self.quiet > 0 || self.early.is_empty() || !self.early_names.contains(name) {
             return false;
@@ -8043,7 +8094,7 @@ impl Checker {
         });
         for &line in &found {
             let msg = if a_fn {
-                format!("`{}` is defined below (line {}): a `fn` inside a component or a function is written above what calls it", name, self.line)
+                format!("`{0}` is defined below (line {1}): only another `fn` may use a `fn` written below it, so write `{0}` above this line", name, self.line)
             } else {
                 format!("`{}` is used before it is defined (line {})", name, self.line)
             };
@@ -8230,6 +8281,11 @@ impl Checker {
         if n == 0 {
             self.closures.clear();
         }
+        // What a top-level function's own named of each other ends with it (`Fwd`).
+        if n == 0 && !self.fwd.names.is_empty() {
+            self.fwd.names.clear();
+            self.fwd.below.clear();
+        }
         self.gone.retain(|g| g.fns <= n);
     }
 
@@ -8272,7 +8328,11 @@ impl Checker {
             self.sql_built_vars.insert(name.to_string());
         }
         let url = std::mem::replace(&mut self.next_url, false);
-        self.url_vars.push((self.scopes.len(), name.to_string(), url));
+        // (A name with no such value is kept only to hide one that has one: in most programs
+        // none has, and no name is copied; FEEDBACK132.md, Q-2172; branch feedback132.)
+        if url || !self.url_vars.is_empty() {
+            self.url_vars.push((self.scopes.len(), name.to_string(), url));
+        }
         // A local binding by where it is declared (`Resolve`), or a number of its own where that is
         // not known; the program's by name (FEEDBACK89.md, Q-1390, found in review; branch
         // feedback86-89).
@@ -8478,6 +8538,14 @@ impl Checker {
 
     /// Looks a name up, marks it used and records the reference.
     fn lookup(&mut self, name: &str) -> Option<Var> {
+        // A local `fn` written below, named from inside another (FEEDBACK132.md, Q-2172; branch
+        // feedback132). Nothing is asked where no local `fn` waits.
+        if !self.fwd.later.is_empty() {
+            if let Some(v) = self.later_named(name) {
+                self.record(name, &v);
+                return Some(v);
+            }
+        }
         // A function written inside a block reads a name of the block's, or of the program's:
         // marked on the binding (`Var::cap`; FEEDBACK132.md, Q-2173; branch feedback132).
         for i in (0..self.scopes.len()).rev() {
@@ -8495,6 +8563,10 @@ impl Checker {
                     v.cap = self.fn_base_id;
                 }
                 let v = v.clone();
+                // A local `fn` that names one written below it (Q-2172).
+                if v.kind == Kind::Fn && !self.fwd.names.is_empty() {
+                    self.later_reached(i, name, &v);
+                }
                 self.record(name, &v);
                 return Some(v);
             }
@@ -8552,17 +8624,22 @@ impl Checker {
         if scope == 0 || here.contains_key(name) {
             return false;
         }
-        let Some(v) = around.iter().rev().find_map(|s| s.get(name)).or_else(|| self.globals.get(name)) else { return false };
+        // What the name is outside: a binding, or a local `fn` still below that a function here
+        // has named (`Later::cap`; Q-2172).
+        let found = around.iter().enumerate().rev().find_map(|(i, s)| {
+            let made = s.get(name).map(|v| (v.cap, v.file.clone(), v.line));
+            made.or_else(|| self.fwd.later.iter().find(|l| l.scope == i && l.cap != 0 && l.def.name == name).map(|l| (l.cap, self.file.clone(), l.def.line)))
+        });
+        let Some((marked, file, line)) = found.or_else(|| self.globals.get(name).map(|v| (v.cap, v.file.clone(), v.line))) else { return false };
         // A function inside this `let`'s own value is not one above it: the mark from before
         // them (`own_lets`).
         let (own_from, own_cap) = self.own_def.as_ref().map_or((u64::MAX, u32::MAX), |l| (l.from, l.cap));
-        let cap = if own_cap == u32::MAX { v.cap } else { own_cap };
+        let cap = if own_cap == u32::MAX { marked } else { own_cap };
         if u64::from(cap) <= scope {
             return false;
         }
-        let (by, file, line) = (cap, v.file.clone(), v.line);
         let in_value = own_from != u64::MAX && u64::from(cap) > own_from;
-        let by = self.closures.binary_search_by_key(&by, |c| c.0).map_or(0, |i| self.closures[i].1);
+        let by = self.closures.binary_search_by_key(&cap, |c| c.0).map_or(0, |i| self.closures[i].1);
         let other = if &*file == "<builtin>" {
             "the builtin".to_string()
         } else if file == self.file {
@@ -8585,6 +8662,149 @@ impl Checker {
         true
     }
 
+    /// The waiting `fn`s set aside, where the check leaves a function for another's body: nothing
+    /// to move where none waits and none was named, as in most programs.
+    fn fwd_aside(&mut self) -> Option<Fwd> {
+        (!self.fwd.idle()).then(|| std::mem::take(&mut self.fwd))
+    }
+
+    fn fwd_back(&mut self, was: Option<Fwd>) {
+        if was.is_some() || !self.fwd.idle() {
+            self.fwd = was.unwrap_or_default();
+        }
+    }
+
+    /// A block's own `fn`s, each waiting in `Fwd::later` until its line: the functions written
+    /// in the block name each other whatever their order (FEEDBACK132.md, Q-2172, decided
+    /// 2026-12-17; branch feedback132).
+    #[inline]
+    fn later_fns(&mut self, stmts: &[Stmt]) {
+        for s in stmts.iter().rev() {
+            if let Stmt::Fn(d) = s {
+                // (What only the top level holds is said at its line.)
+                if d.server || d.component || d.mcp || d.test {
+                    continue;
+                }
+                let bit = cap_bit(&d.name);
+                self.fwd.bits[bit.0] |= bit.1;
+                self.fwd.later.push(Later { scope: self.scopes.len().saturating_sub(1), decl: s as *const Stmt as usize, def: d.clone(), sig: None, cap: 0 });
+            }
+        }
+    }
+
+    /// The local `fn` written at `s` is made from this line on: it waits no more, and keeps
+    /// the signature it was known by, if a function above has named it.
+    fn later_made(&mut self, s: &Stmt) -> Option<Arc<Sig>> {
+        let decl = s as *const Stmt as usize;
+        // (The last one, but where a block was left before its end.)
+        let at = self.fwd.later.iter().rposition(|l| l.decl == decl)?;
+        let l = self.fwd.later.remove(at);
+        if self.fwd.later.is_empty() {
+            self.fwd.bits = [0; 4];
+        }
+        if !self.fwd.below.is_empty() {
+            self.fwd.below.remove(&decl);
+        }
+        l.sig
+    }
+
+    /// The local `fn` `name` written below, where the code being checked is inside another
+    /// local `fn` of its block, or of a block inside that one: such a function runs once the
+    /// block has made both, and finds it then, on the server and in the browser. The block's
+    /// own lines do not find it, nor a lambda written in them, which may run at once: for
+    /// those the name means what it means above (`lookup` goes on), or waits for
+    /// `read_before` to say it is defined below. The function it is named in is kept
+    /// (`Fwd::names`), for where that one is used (`later_reached`). A waiting `fn` of an inner
+    /// block that this code is no `fn` of is passed for one of an outer block, as both sides
+    /// find that one when the code runs.
+    #[inline(never)]
+    fn later_named(&mut self, name: &str) -> Option<Var> {
+        let bit = cap_bit(name);
+        if self.fwd.bits[bit.0] & bit.1 == 0 {
+            return None;
+        }
+        let mut pick = None;
+        for l in self.fwd.later.iter_mut().rev().filter(|l| l.def.name == name) {
+            // A binding of the name in this one's scope, or nearer, is the one meant.
+            if self.scopes.get(l.scope..).map_or(true, |ss| ss.iter().any(|s| s.contains_key(name))) {
+                return None;
+            }
+            if let Some(owner) = self.fwd.inside.iter().find(|k| k.1 >= l.scope).map(|k| k.0) {
+                // (The code is in a function inside the block: never 0 but in a quiet check.)
+                if l.cap < self.fn_base_id && self.fn_base != 0 {
+                    own_kept(&mut self.own_lets, self.fn_base_id, name, l.scope, l.cap);
+                    l.cap = self.fn_base_id;
+                    self.cap_names[bit.0] |= bit.1;
+                    self.cap_any = true;
+                }
+                let sig = l.sig.get_or_insert_with(|| Arc::new(Sig::of_def(&l.def))).clone();
+                pick = Some((owner, l.decl, l.def.line, sig));
+                break;
+            }
+        }
+        let (owner, decl, line, sig) = pick?;
+        let names = self.fwd.names.entry(owner).or_default();
+        if names.last() != Some(&decl) {
+            names.push(decl);
+        }
+        if !self.fwd.below.contains_key(&decl) {
+            self.fwd.below.insert(decl, (name.to_string(), line));
+        }
+        Some(Var { t: T::of(FN), sig: Some(sig), file: self.file.clone(), line, kind: Kind::Fn, used: true, ready: true, decl, cap: 0 })
+    }
+
+    /// A local `fn` that names one written below it (`Fwd::names`) is used here, found in the
+    /// scope at `i`. Inside another local `fn` of its block, that one names what this one
+    /// names. In the block's own lines, or a lambda's there, every function it reaches must be
+    /// made by now: `first()` above `fn second` would call the program's `second` on the
+    /// server, if it has one, and what is no function yet in the browser.
+    #[cold]
+    #[inline(never)]
+    fn later_reached(&mut self, i: usize, name: &str, v: &Var) {
+        if !self.fwd.names.contains_key(&v.decl) {
+            return;
+        }
+        if let Some(k) = self.fwd.inside.iter().find(|k| k.1 >= i).map(|k| k.0) {
+            if k != v.decl {
+                let names = self.fwd.names.entry(k).or_default();
+                if names.last() != Some(&v.decl) {
+                    names.push(v.decl);
+                }
+            }
+            return;
+        }
+        if self.quiet > 0 {
+            return;
+        }
+        let mut todo = vec![v.decl];
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut found = None;
+        while let Some(d) = todo.pop() {
+            if !seen.insert(d) {
+                continue;
+            }
+            if let Some((below, line)) = self.fwd.below.get(&d) {
+                found = Some((below.clone(), *line));
+                break;
+            }
+            if let Some(next) = self.fwd.names.get(&d) {
+                todo.extend(next.iter().copied());
+            }
+        }
+        match found {
+            Some((below, line)) => self.error(format!(
+                "`{0}` uses `{1}`, itself or through a function it calls, and `{1}` is defined below (line {2}): write `{1}` above this line, or this line below it",
+                name, below, line
+            )),
+            // All it reaches is made, and stays so: none is asked again.
+            None => {
+                for d in seen {
+                    self.fwd.names.remove(&d);
+                }
+            }
+        }
+    }
+
     /// `price` where this file took it `as p`: still the other file's, so the program runs,
     /// but not a name this file took (FEEDBACK45.md, Q-523).
     fn old_name(&mut self, name: &str) -> Option<Var> {
@@ -8604,10 +8824,22 @@ impl Checker {
     /// which makes it a use of a local of that name (FEEDBACK16.md, Q-137; branch
     /// feedback20-fixes).
     fn method(&mut self, name: &str) -> Option<Var> {
-        match self.scopes.iter_mut().rev().find_map(|s| s.get_mut(name)) {
-            Some(v) => {
+        // A local `fn` written below, called on a value from inside another (`Fwd`;
+        // FEEDBACK132.md, Q-2172; branch feedback132).
+        if !self.fwd.later.is_empty() {
+            if let Some(v) = self.later_named(name) {
+                return Some(v);
+            }
+        }
+        match self.scopes.iter_mut().enumerate().rev().find_map(|(i, s)| s.get_mut(name).map(|v| (i, v))) {
+            Some((i, v)) => {
                 v.used = true;
-                Some(v.clone())
+                let v = v.clone();
+                // As `lookup` has it (Q-2172).
+                if v.kind == Kind::Fn && !self.fwd.names.is_empty() {
+                    self.later_reached(i, name, &v);
+                }
+                Some(v)
             }
             None => self.globals.get(name).cloned().or_else(|| self.old_name(name)),
         }
@@ -12015,6 +12247,12 @@ impl Checker {
                 let url = matches!(op, AssignOp::Set) && self.url_fixed(e);
                 if let Some(v) = self.url_vars.iter_mut().rev().find(|(_, n, _)| n == name) {
                     v.2 = url;
+                } else if url {
+                    // A local not kept until now (`define`): among those of its own scope.
+                    if let Some(i) = self.scopes.iter().rposition(|s| s.contains_key(name.as_str())) {
+                        let at = self.url_vars.iter().rposition(|(d, _, _)| *d <= i + 1).map_or(0, |at| at + 1);
+                        self.url_vars.insert(at, (i + 1, name.to_string(), true));
+                    }
                 }
                 let found = self.scopes.iter().rev().find_map(|s| s.get(name.as_str()).cloned()).or_else(|| self.globals.get(name.as_str()).cloned());
                 match found {
@@ -12138,7 +12376,10 @@ impl Checker {
                         self.error("`test fn` must be declared at the top level");
                     }
                     self.twice(&d.name, Kind::Fn);
-                    let sig = Arc::new(Sig::of_def(d));
+                    // Made from this line on; the functions above it in its block knew it
+                    // already (`Fwd`; FEEDBACK132.md, Q-2172; branch feedback132).
+                    let known = if self.fwd.later.is_empty() { None } else { self.later_made(s) };
+                    let sig = known.unwrap_or_else(|| Arc::new(Sig::of_def(d)));
                     self.next_decl = s as *const Stmt as usize;
                     self.define(&d.name, T::of(FN), Some(sig), Kind::Fn);
                     // A local `fn` of the component's: apart, and it stands for what it reads and
@@ -12146,7 +12387,10 @@ impl Checker {
                     let gathering = self.prop.cur.is_some() && self.quiet == 0 && self.fns.last().is_some_and(|f| !f.nested);
                     let collect_was = if gathering { Some(self.prop.collect.replace(Vec::new())) } else { None };
                     self.prop.apart += gathering as u32;
+                    // What it names that is written below it is kept by where it is written.
+                    self.fwd.inside.push((s as *const Stmt as usize, self.scopes.len() - 1));
                     self.lambda_body(d);
+                    self.fwd.inside.pop();
                     self.prop.apart -= gathering as u32;
                     if let Some(was) = collect_was {
                         let mut got = std::mem::replace(&mut self.prop.collect, was).unwrap_or_default();
@@ -12451,6 +12695,8 @@ impl Checker {
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_ids = std::mem::take(&mut self.scope_ids);
         let saved_base = std::mem::replace(&mut self.fn_base, 0);
+        // The local `fn`s waiting where this call is are not this function's (`Fwd`).
+        let saved_fwd = self.fwd_aside();
         let saved_fns = std::mem::take(&mut self.fns);
         let saved_line = self.line;
         let saved_seq = self.sequential;
@@ -12484,6 +12730,7 @@ impl Checker {
         self.scopes = saved_scopes;
         self.scope_ids = saved_ids;
         self.fn_base = saved_base;
+        self.fwd_back(saved_fwd);
         self.line = saved_line;
         self.sequential = saved_seq;
         self.in_progress.remove(&key);
@@ -14742,6 +14989,10 @@ impl Checker {
                 // FEEDBACK80.md, Q-1267; branch feedback72-81).
                 let dropped = if self.quiet == 0 && !self.drop_marks.is_empty() { self.drop_marks.remove(&(e as *const Expr)) } else { None };
                 self.push();
+                // Its own `fn`s, known to each other from its first line (`Fwd`; FEEDBACK132.md,
+                // Q-2172; branch feedback132).
+                let waited = self.fwd.later.len();
+                self.later_fns(stmts);
                 let tested = self.matching.len();
                 let mut t = T::of(NIL);
                 let mut never = false;
@@ -14815,6 +15066,8 @@ impl Checker {
                         self.gone.push(Gone { name, file: self.file.clone(), line, kind, fns: self.fns.len() });
                     }
                 }
+                // (Some are left where the check stopped in the block, past its budget.)
+                self.fwd.later.truncate(waited);
                 self.pop();
                 if never && t.bits == 0 {
                     T::NEVER
@@ -15198,9 +15451,11 @@ impl Checker {
         // Another function's lines: what they read is not read by the function this is in
         // (`Var::cap`).
         let saved_base = std::mem::replace(&mut self.fn_base, 0);
+        let saved_fwd = self.fwd_aside();
         let bound = fn_bound(&d);
         self.named_tail(last, &bound, 0);
         self.fn_base = saved_base;
+        self.fwd_back(saved_fwd);
         if let Some((file, scopes, ids)) = saved {
             self.file = file;
             self.scopes = scopes;

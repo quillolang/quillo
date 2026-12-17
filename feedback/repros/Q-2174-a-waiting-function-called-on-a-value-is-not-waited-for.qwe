@@ -1,0 +1,29 @@
+// Q-2174 In a component's function, a function that waits on the server is not waited for when it is called on a value
+// mode: browser
+// page: /
+// probe: const b = document.querySelector("#go"); b.click(); await new Promise((r) => setTimeout(r, 800)); return `after the click: ${b.textContent}`
+// open-when: after the click: 0
+// fixed-when: after the click: 11
+//
+// FEEDBACK132.md, Q-2174 (found on 862ecfb). `5.dbl()` is `dbl(5)`, and in `go` the second
+// waits for the server's answer and the first does not: `n` stays 0, the check says ok and
+// the page shows nothing. Written in the handler itself, `onclick={() => { n = 5.dbl() + 1 }}`,
+// it waits. A value's method of that name comes first, so outside code that is waited for
+// the compiler leaves the call as it is (FEEDBACK28.md, Q-420).
+
+server fn twice(x) {
+    return x * 2
+}
+
+component M() {
+    state n = 0
+    fn dbl(x) {
+        return twice(x)
+    }
+    fn go() {
+        n = 5.dbl() + 1
+    }
+    <button id="go" onclick={go}>{n}</button>
+}
+
+route GET / = <html><body><M/></body></html>

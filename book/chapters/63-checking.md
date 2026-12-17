@@ -6,9 +6,10 @@ is `any`, so only definite mistakes are reported, and annotations make the check
 stricter. Its types are sets of twelve kinds (`null bool int float dec str list map fn
 html response error`), lists with what they hold and maps with their fields. It reports
 unknown names (with suggestions), names used before they are
-defined (a `fn` inside a component or a function is written above what calls it, and the
-message gives the line it is on, *since 0.9.5*; FEEDBACK132.md, Q-2172; branch
-feedback132; and inside a function or a component a name exists from its line down for a
+defined (the `fn`s of a component, or of a function, may use each other whatever their
+order, as the top level's do, but the body's own lines, and a lambda written in them, use a
+`fn` only below it: a call above says which line the `fn` is on, *since 0.9.5*;
+FEEDBACK132.md, Q-2172; branch feedback132; and inside a function or a component a name exists from its line down for a
 closure too: a lambda or a local `fn` that reads or sets a `let` or a `state` written
 below it is refused, and so is a `let`, written below such a function, of a name the
 function already uses from outside, which the server would read as the new one and the

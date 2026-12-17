@@ -1107,7 +1107,8 @@ Most expressions read as they would in JavaScript. The differences:
   arrow's whole body, as in JavaScript: `() => count += 1` is `() => { count += 1 }`, and
   gives null. A handler is a function, so `@click={count += 1}` is an error that says so. A block that declares a
   name makes a scope: `let x` inside `{ }` hides the outer `x` until the block ends.
-  `fn` inside a function is a local closure. There is no tail-call optimisation: 10,000
+  `fn` inside a function is a local closure. The `fn`s of one body may call each other
+  whatever their order (*since 0.9.5*); the body's own lines use one only below it. There is no tail-call optimisation: 10,000
   calls deep is the limit, in a tail position or not.
 - There are no classes, interfaces, enums (a `"a" | "b"` type, checked when the program
   runs, is the nearest), generics (beyond `list<T>` and map shapes), decorators (tests use
@@ -10645,9 +10646,10 @@ is `any`, so only definite mistakes are reported, and annotations make the check
 stricter. Its types are sets of twelve kinds (`null bool int float dec str list map fn
 html response error`), lists with what they hold and maps with their fields. It reports
 unknown names (with suggestions), names used before they are
-defined (a `fn` inside a component or a function is written above what calls it, and the
-message gives the line it is on, *since 0.9.5*; FEEDBACK132.md, Q-2172; branch
-feedback132; and inside a function or a component a name exists from its line down for a
+defined (the `fn`s of a component, or of a function, may use each other whatever their
+order, as the top level's do, but the body's own lines, and a lambda written in them, use a
+`fn` only below it: a call above says which line the `fn` is on, *since 0.9.5*;
+FEEDBACK132.md, Q-2172; branch feedback132; and inside a function or a component a name exists from its line down for a
 closure too: a lambda or a local `fn` that reads or sets a `let` or a `state` written
 below it is refused, and so is a `let`, written below such a function, of a name the
 function already uses from outside, which the server would read as the new one and the

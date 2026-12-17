@@ -6,7 +6,7 @@
 | Quillo | `quillo 0.9.4 (862ecfb, 2026-12-16)`, the released macOS arm64 binary; the site runs the same release on Linux |
 | Model | Claude (Fable 5.2, `claude-fable-5-2`) |
 | Tested with | The public page in headless Chrome 159 (five quick re-runs); a 70-line program of the page's shape, in three forms, four cases each, in headless Chrome; the page itself against a stand-in runner whose answers take as long as a test says (`play/test/page.test.mjs` in the website's repo, eight tests); `quillo check`; the compiled bundle and `src/client/runtime.js` read for the cause; for Q-2173, fifteen small programs through the check, a start and a request, one of them in headless Chrome, and a probe build of the check over 4,917 programs; after CI, nine more programs on the server, six of them in headless Chrome too, and the 8,803 programs written in the test files through three builds of the check |
-| Q-range | Q-2170 to Q-2189 is this report's block, after FEEDBACK131's Q-2150 to Q-2169. It uses Q-2170 to Q-2173 |
+| Q-range | Q-2170 to Q-2189 is this report's block, after FEEDBACK131's Q-2150 to Q-2169. It uses Q-2170 to Q-2174 |
 
 What worked well. The rule that caused this is written down, precisely, in the guide ("The
 latest call wins"), and so is the way out: the fix to the page is the guide's own sentence,
@@ -19,10 +19,10 @@ which is how the cause was read and not guessed. The stand-in runner for the pag
 fixed in the website's repo (`f73edcc`) and live since 12:37 UTC (five of five second
 presses of Run on the public page were followed by the new run's polls). Q-2171: decided,
 one console line for each pair of functions, in `--watch` pages only; its guide and book
-text is written, the line is not built yet. Q-2172: its message is built; decided, the
+text is written, the line is not built yet. Q-2172: decided, the
 order is lifted for functions only (a `let` or a `state` is still written above the
-functions that read it); not built yet. Q-2173: decided, the check refuses both forms;
-built on this branch.
+functions that read it); built on this branch (2026-12-18). Q-2173: decided, the check
+refuses both forms; built on this branch.
 
 ## Seen again
 
@@ -288,6 +288,72 @@ so all three change.
 **Question:** should a component's functions be able to call each other whatever their
 order, as top-level functions do?
 
+**Decided 2026-12-17: yes, for functions only. Built 2026-12-18 (branch `feedback132`).**
+The `fn`s of a component, of a function, and of a block in one, use each other whatever
+their order. What runs while the body is still being made does not:
+
+| In a body | Now |
+|---|---|
+| A `fn` calls one written below it, itself, from a lambda in it, from a `fn` in it, or as `x.f()`; two call each other | passed |
+| The body's own line, or a lambda written in one, calls a `fn` written below | refused: `` `helper` is defined below (line 3): only another `fn` may use a `fn` written below it, so write `helper` above this line `` |
+| The body's own line calls a `fn` above it which uses one still below, itself or through others | refused: `` `first` uses `second`, itself or through a function it calls, and `second` is defined below (line 6): write `second` above this line, or this line below it `` |
+| A `let` or a `state` below a function that reads it | refused, as before (Q-2173) |
+
+The server needed nothing: a local `fn` looks names up when it runs, so a forward call
+always worked there under `--no-check` (11, from `second() + 1`). The check and the
+browser's compiler now keep the `fn`s of a body from its first line, and find them only
+from another local `fn`'s code. Measured, on the server and in headless Chrome:
+
+| Program | The server | The browser |
+|---|---|---|
+| `first` calls `second` below it; two that call each other; a lambda and a `fn` inside a `fn`; `3.b()` | the same | the same |
+| `go` calls `load` below it, and `load` waits on a `server fn` | | `n` 2, then "done": `go` waits for it, as in the old order |
+| Twelve functions in no order, each calling another, the last one waiting | | 21, as in the old order |
+| A state set from an answer through two functions, the later call answering first (Q-800) | | the later call's, as in the old order |
+| A component's or a function's `fn helper`, above which another calls `helper`, and a `fn helper` at the top level | own | own (0.9.4: top, with no word from the check) |
+| An inner block's `fn helper`, called in that block above its line, inside a `fn` of a body with a `helper` of its own below | outer, then inner | outer, then inner |
+
+A function that waits makes its callers wait, and a caller above it is compiled first. So
+the compiler takes it as one that does not wait, and where its line shows otherwise,
+compiles that body again with it, and all that call it, known. The result has the size of
+the old order's, to the byte, in the two programs compared. A first version learned one
+function in each pass: 400 in a chain took 6.1 seconds to start, and take 0.09 now (0.05 in the old
+order, 0.32 in a shuffled one).
+
+Found on the way, by writing the neighbouring local functions of 31 programs in the
+reverse order and comparing what the check says (it says the same of all 31 now): a closure's use of an outer `fn` still
+below was not marked as one of a `fn` above is, so a `let` of that name under the closure
+passed, and read "inner" on the server and "outer" in the browser. It is refused as Q-2173
+has it. And the list of lines no test ran showed a
+worse one before it was pushed: a `state` whose first value is a block with such a pair of
+functions passed the check and did not start (`` `b` waits, and is compiled again ``, the
+compiler's word to itself). Local functions are rare in what is written: about 200 in the programs looked at,
+nearly all of them in Quillo's own tests.
+
+How: `src/check.rs` (`Later`, `Fwd`, `later_named`, `later_reached`), `src/client.rs`
+(`Local::Later`, `later_use`, `later_called`, `later_waits`, `later_gives`,
+`FnCtx::redo`). Tests: `tests/feedback132.rs` (seven more) and
+`tests/feedback132_page.rs` (five, on the server and in Chrome, each waiting shape
+beside its old-order twin; with the two parts that
+carry an answer and a wait to the callers above taken out, two of them fail). Nine tests
+of the message built first say the new words, or pass where they were refused, by this
+decision; the commit names them. The browser's code of 711 programs with components is byte for
+byte what it was. Over 7,016 programs (the website with its plugins, the
+components, the apps and examples on this machine, Quillo's own) and the 8,827 written in
+`tests/*.rs`, the check says what it said, but for this report's own tests.
+
+Check time, instructions, against 926ed442 (before Q-2173), on a quiet machine, a copy of
+one binary within 0.03% of it on most files: the website's `main.qwe` +0.03%, inside the
+noise; 3,000 `let`s holding functions -3.0%; 3,000 lambdas in one function -0.08%; 1,500
+components of three local functions +0.16%. Q-2173 and its fix had cost the second and the
+third 0.16% and 0.34% (its text said under 0.01%, counted by hand: wrong). They are won
+back by not copying each name into the list of variables that hold a fixed address, which
+in most programs is empty.
+
+Left as it is: in production the browser's code carries one unused template for each local
+function with markup in it, from the pass that finds out whether it waits. That was so
+before (a component with one such function: three templates, one of them unused).
+
 ### Q-2173. A closure may read a `let` written below it on the server; the browser does not start, or silently reads the name outside
 
 | Kind | Detected by | Attempts |
@@ -475,8 +541,44 @@ well. The 4,917 programs: no line differs from 926ed442.
 Check time on a busy machine: the website's `main.qwe` inside the noise (-0.04% least,
 +0.02% median against 926ed442); files made to hurt up to 0.1% more than the first commit
 (3,000 `let`s holding functions +0.16% against 926ed442), where a second run with two copies
-of one build differed by 0.35%. Counted from the code it is about 50 instructions for each
-`let` in a function, under 0.01% of those files; to be measured again on a quiet machine.
+of one build differed by 0.35%. Measured again on a quiet machine: the website's none,
+3,000 `let`s holding functions +0.16%, 3,000 lambdas +0.34%; won back with Q-2172.
+
+### Q-2174. A function that waits, called on a value in a component's function, is not waited for
+
+| Kind | Detected by | Attempts |
+|---|---|---|
+| silent | a test of Q-2172, then a browser | 1 |
+
+`x.f()` is `f(x)` for a function of the program's. In a component's own function the two
+differ when `f` waits on a `server fn`. Measured on 0.9.4's code (862ecfb) and on this
+branch, the same:
+
+| In a component, `fn dbl(x) { return twice(x) }`, `twice` a `server fn` | `quillo check` | After a click |
+|---|---|---|
+| `fn go() { n = dbl(5) + 1 }` | ok | 11 |
+| `fn go() { n = 5.dbl() + 1 }` | ok | 0, and nothing on the page says why |
+| `onclick={() => { n = 5.dbl() + 1 }}` | ok | 11 |
+
+Read from the code: a value's own method of that name comes first, so outside a handler
+the compiler does not wait for the component's function (Q-420, for functions handed to
+the page that must be able to throw at once).
+Repro: [Q-2174](../repros/Q-2174-a-waiting-function-called-on-a-value-is-not-waited-for.qwe).
+
+| Impact | |
+|---|---|
+| **Functionality** | A state is not set, in one spelling of a call that works in the other |
+| **User** | A developer sees `ok` and a button that does nothing; a visitor, a button that does nothing |
+| **Requests** | No change: the `server fn` is called, its answer is lost |
+| **Security** | No change |
+
+**Recommendation:** wait for it there too when the value surely has no method of its own
+(a number, text, a list, a record the check knows), and let `quillo check` say "write
+`dbl(x)`" where it cannot know. The trade-off: a second rule about receivers in the
+compiler, against the check alone, which is simpler and asks the developer to respell it.
+
+**Question:** should `5.dbl()` wait as `dbl(5)` does where the value is known, with the
+check naming the rest?
 
 ## Where the AI struggled
 
@@ -489,6 +591,7 @@ of one build differed by 0.35%. Counted from the code it is about 50 instruction
 | A probe that named a variable `later`, and a function `count` | Ordinary words | `later` is a builtin module and `count` a builtin: the check said other things than the one probed | Two runs |
 | `lsof -i :PORT` before each server | The usual port check | It hung for minutes: another program's 1,000 stuck processes on this machine. `netstat -an` answered | Two stalled commands |
 | Q-2173's first commit, tested with the report's own test files and two others | They were the files that checked the changed rule | CI: two of `tests/feedback66.rs`'s programs (a function in a `let`'s own value) no longer passed; `main` was not moved | One CI run, and a second commit |
+| "Under 0.01%", for what Q-2173's fix costs the check, in a commit message | Counted by hand, as the machine was too busy to measure | 0.16% and 0.34% on two files made to hurt, once measured | A correction, and an hour to win it back |
 | An exemption for every function in a `let`'s own value | Simpler | A probe in Chrome: a function the value keeps, with the name there before, reads "the new one" on the server and "the one before" in the browser | One build |
 
 ## Limitations

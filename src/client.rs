@@ -2890,6 +2890,16 @@ enum Local {
     Reactive(String),
     /// A component's or view's parameter, read from its props: `$p.name`.
     Prop(String),
+    /// A local `fn` written further down its block, kept under its name after a NUL
+    /// (`later_key`), so that no read by name meets it: only the code of another local `fn`
+    /// finds it (`Compiler::later_use`). Its JS name is made at its first use, or at its line
+    /// (FEEDBACK132.md, Q-2172, decided 2026-12-17; branch feedback132).
+    Later(Option<String>, *const FnDef),
+}
+
+/// The key a local `fn` written below is kept under in its block's scope (`Local::Later`).
+fn later_key(name: &str) -> String {
+    format!("\0{}", name)
 }
 
 struct FnCtx {
@@ -2914,6 +2924,16 @@ struct FnCtx {
     claims: Vec<(String, String)>,
     marks: Vec<Mark>,
     answers: Answers,
+    /// A local `fn`'s own code (`Stmt::Fn`), not a lambda's: inside it, the `fn`s written below
+    /// in the blocks around it are found (`Local::Later`).
+    named: bool,
+    /// A `fn` of this code that another used above its line turned out to wait: the code is
+    /// compiled again, with that known (`Compiler::later_async`).
+    redo: bool,
+    /// While a local `fn` of this code is still below: each local `fn` here with the functions
+    /// of this code it names, by their JS names, so that one found to give an answer makes
+    /// those that name it give it too (`later_gives`).
+    refs: Vec<(String, String)>,
 }
 
 /// What a function that waits knows of the answers it waited for (see `answer_in`; FEEDBACK55.md,
@@ -3041,6 +3061,22 @@ struct Compiler<'a> {
     /// wait) and those written inside a handler (FEEDBACK18.md, Q-102;
     /// branch feedback18-fixes).
     waiting: HashSet<*const FnDef>,
+    /// How many local `fn`s wait for their line in the code being compiled (`Local::Later`): 0
+    /// in most code, and no name is asked twice (FEEDBACK132.md, Q-2172; branch feedback132).
+    later: usize,
+    /// Those found to wait on the server after a function above them had used them as one that
+    /// does not: known from then on, wherever the code is compiled again.
+    later_async: HashSet<*const FnDef>,
+    /// Those a function above them used as one that does not wait, until their line says.
+    later_assumed: HashSet<*const FnDef>,
+    /// While one waits for its line: each local `fn` whose own code calls another of them as one
+    /// that does not wait, as the called one's JS name, its own and itself. One that turns out
+    /// to wait makes all of these wait, and those that call them: known at once, or a chain of
+    /// 400 was compiled 400 times, 6 seconds (`later_waits`).
+    later_calls: Vec<(String, String, *const FnDef)>,
+    /// The local `fn`s being compiled, the outermost first: each with how many functions deep
+    /// its block is (its place among `ctxs`) and its JS name.
+    local_fns: Vec<(usize, String, *const FnDef)>,
     /// For each component being compiled, the names its code calls where it
     /// cannot wait: in markup, outside any function.
     sync_calls: Vec<HashSet<String>>,
@@ -3426,6 +3462,13 @@ pub(crate) struct Bound {
     /// How deep `each_free` is, through its helpers too (FEEDBACK113.md, Q-1793; branch
     /// feedback113).
     depth: u32,
+    /// The `fn`s of the blocks being walked, each with how many local `fn`s deep its block is:
+    /// bound inside a local `fn` of its block, written above it or not, as the functions of a
+    /// block name each other whatever their order (FEEDBACK132.md, Q-2172; branch
+    /// feedback132). Not in the block's own lines above it, nor a lambda's there.
+    below: Vec<(String, u32)>,
+    /// How many local `fn`s deep the walk is.
+    in_fn: u32,
 }
 
 /// How many names `Bound` looks through one by one before it keeps them by their hashes.
@@ -3459,6 +3502,9 @@ impl Bound {
 
     /// Whether `n` is bound.
     pub(crate) fn has(&self, n: &str) -> bool {
+        if !self.below.is_empty() && self.below.iter().any(|(b, d)| *d < self.in_fn && b == n) {
+            return true;
+        }
         let Some(last) = &self.last else { return self.names.iter().any(|b| b == n) };
         let mut i = last.get(&name_hash(n)).copied().unwrap_or(NONE);
         while i != NONE {
@@ -3617,6 +3663,20 @@ pub(crate) fn free_fn<'a>(d: &'a FnDef, bound: &mut Bound, f: &mut dyn FnMut(Met
 }
 
 fn free_stmts<'a>(ss: &'a [Stmt], fns: bool, bound: &mut Bound, f: &mut dyn FnMut(Met<'a>, &Bound)) {
+    // The block's own `fn`s: bound in each other's code whatever their order (`Bound::below`).
+    let below = bound.below.len();
+    if fns {
+        for st in ss {
+            if let Stmt::Fn(d) = st {
+                bound.below.push((d.name.clone(), bound.in_fn));
+            }
+        }
+    }
+    free_stmts_in(ss, fns, bound, f);
+    bound.below.truncate(below);
+}
+
+fn free_stmts_in<'a>(ss: &'a [Stmt], fns: bool, bound: &mut Bound, f: &mut dyn FnMut(Met<'a>, &Bound)) {
     for st in ss {
         match st {
             Stmt::Let(p, x, _) => {
@@ -3642,7 +3702,9 @@ fn free_stmts<'a>(ss: &'a [Stmt], fns: bool, bound: &mut Bound, f: &mut dyn FnMu
             Stmt::Fn(d) => {
                 bound.push(d.name.clone());
                 if fns {
-                    free_fn(d, bound, f)
+                    bound.in_fn += 1;
+                    free_fn(d, bound, f);
+                    bound.in_fn -= 1;
                 }
             }
             Stmt::Route(r) => each_free(&r.body, fns, bound, f),
@@ -4685,6 +4747,11 @@ impl<'a> Compiler<'a> {
             keep_promise: false,
             hoisted: HashMap::new(),
             waiting: HashSet::new(),
+            later: 0,
+            later_async: HashSet::new(),
+            later_assumed: HashSet::new(),
+            later_calls: Vec::new(),
+            local_fns: Vec::new(),
             sync_calls: Vec::new(),
             ctxs: Vec::new(),
             counter: 0,
@@ -5003,6 +5070,127 @@ impl<'a> Compiler<'a> {
         js
     }
 
+    /// A block's own `fn`s, each kept until its line as one written below (`Local::Later`): the
+    /// functions written in a block name each other whatever their order, as the top level's
+    /// do (FEEDBACK132.md, Q-2172, decided 2026-12-17; branch feedback132).
+    fn later_fns(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            let Stmt::Fn(d) = s else { continue };
+            let key = later_key(&d.name);
+            let scope = self.ctx().scopes.last_mut().expect("a scope");
+            // (A second `fn` of the name in one block: the first is the one kept.)
+            if !scope.contains_key(&key) {
+                scope.insert(key, Local::Later(None, &**d as *const FnDef));
+                self.later += 1;
+            }
+        }
+    }
+
+    /// The local `fn` `name` written below, where the code being compiled is inside another
+    /// local `fn` of its block, or of a block inside that one: how many functions deep its
+    /// block is, its JS name, and whether it waits, as far as is known. Such a function runs
+    /// once the block has made both, and finds it then, as the server's does. The block's own
+    /// lines do not find it, nor a lambda written in them, which may run at once: for those
+    /// the name is what it is above (`quillo check` says "is defined below" where it is
+    /// nothing). One taken here as not waiting is held to that at its line (`later_assumed`).
+    fn later_use(&mut self, name: &str) -> Option<(usize, String, bool)> {
+        let key = later_key(name);
+        let mut hit = None;
+        'outer: for (ci, ctx) in self.ctxs.iter().enumerate().rev() {
+            for (si, scope) in ctx.scopes.iter().enumerate().rev() {
+                // A binding of the name in its own scope, or nearer, is the one meant.
+                if scope.contains_key(name) {
+                    return None;
+                }
+                if let Some(Local::Later(_, def)) = scope.get(&key) {
+                    if self.ctxs[ci + 1..].iter().any(|c| c.named) {
+                        hit = Some((ci, si, *def));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let (ci, si, def) = hit?;
+        let js = match self.ctxs[ci].scopes[si].get(&key) {
+            Some(Local::Later(Some(js), _)) => js.clone(),
+            _ => {
+                let js = self.fresh(name);
+                self.ctxs[ci].scopes[si].insert(key, Local::Later(Some(js.clone()), def));
+                js
+            }
+        };
+        let is_async = self.later_async.contains(&def);
+        if !is_async {
+            self.later_assumed.insert(def);
+        }
+        self.later_ref(ci, &js);
+        Some((ci, js, is_async))
+    }
+
+    /// The local `fn` being compiled, written in the code `ci` functions deep, names that
+    /// code's function `js` (`FnCtx::refs`).
+    fn later_ref(&mut self, ci: usize, js: &str) {
+        if let Some(owner) = self.local_fns.iter().find(|f| f.0 == ci).map(|f| f.1.clone()) {
+            if owner != js && !self.ctxs[ci].refs.iter().any(|(o, t)| *o == owner && t == js) {
+                self.ctxs[ci].refs.push((owner, js.to_string()));
+            }
+        }
+    }
+
+    /// The local `fn` being compiled calls `name`, taken as one that does not wait, in its own
+    /// code and not in a lambda's: kept (`later_calls`).
+    #[cold]
+    fn later_called(&mut self, name: &str) {
+        let Some((_, own, ptr)) = self.local_fns.last().filter(|_| self.ctxs.last().is_some_and(|c| c.named)).cloned() else { return };
+        let callee = match self.later_use(name) {
+            Some((_, js, _)) => js,
+            None => match self.ctxs.iter().rev().flat_map(|c| c.scopes.iter().rev()).find_map(|s| s.get(name)) {
+                Some(Local::Var(js, Some(false))) => js.clone(),
+                _ => return,
+            },
+        };
+        self.later_calls.push((callee, own, ptr));
+    }
+
+    /// The local `fn` `js` waits: so does each that calls it, and each that calls those.
+    #[cold]
+    fn later_waits(&mut self, js: &str) {
+        let mut by: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, c) in self.later_calls.iter().enumerate() {
+            by.entry(&c.0).or_default().push(i);
+        }
+        let mut todo = vec![js];
+        while let Some(t) = todo.pop() {
+            for i in by.remove(t).unwrap_or_default() {
+                let (_, own, ptr) = &self.later_calls[i];
+                self.later_async.insert(*ptr);
+                todo.push(own);
+            }
+        }
+    }
+
+    /// The local `fn` `js` gives the answer of wait `from`: so do the functions of this code
+    /// that name it, written above it, and those that name them. In the order written a
+    /// function is held to what it names when it is made (`answer_read`); one named before
+    /// its line is known only now (FEEDBACK132.md, Q-2172, with FEEDBACK55.md, Q-800; branch
+    /// feedback132).
+    fn later_gives(&mut self, js: &str, from: usize) {
+        if self.ctx().refs.is_empty() {
+            return;
+        }
+        let mut todo = vec![js.to_string()];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(t) = todo.pop() {
+            let owners: Vec<String> = self.ctx().refs.iter().filter(|(_, x)| *x == t).map(|(o, _)| o.clone()).collect();
+            for o in owners {
+                if seen.insert(o.clone()) {
+                    self.holds_answer(&o, from);
+                    todo.push(o);
+                }
+            }
+        }
+    }
+
     /// Whether `name` means something here already, asked without reading it: a local, or a
     /// name of the program or the language (FEEDBACK66.md, Q-950, found in review; branch
     /// feedback66).
@@ -5040,6 +5228,14 @@ impl<'a> Compiler<'a> {
     }
 
     fn resolve(&mut self, name: &str) -> Result<Resolved, QuilloError> {
+        // A local `fn` written below, named from inside another (`later_use`; FEEDBACK132.md,
+        // Q-2172; branch feedback132). Asked only where one waits for its line.
+        if self.later != 0 {
+            if let Some((ci, js, is_async)) = self.later_use(name) {
+                self.last_here = self.ctxs[ci].component.is_some();
+                return Ok(Resolved::Local(js, Some(is_async)));
+            }
+        }
         let mut found = None;
         'outer: for (ci, ctx) in self.ctxs.iter().enumerate().rev() {
             for scope in ctx.scopes.iter().rev() {
@@ -5049,9 +5245,18 @@ impl<'a> Compiler<'a> {
                     Some(Local::SlotState(js)) => found = Some((ci, Resolved::SlotState(js.clone()))),
                     Some(Local::Reactive(js)) => found = Some((ci, Resolved::Reactive(js.clone()))),
                     Some(Local::Prop(n)) => found = Some((ci, Resolved::Prop(n.clone()))),
-                    None => continue,
+                    // (Kept under another key than its name: `later_key`.)
+                    Some(Local::Later(..)) | None => continue,
                 }
                 break 'outer;
+            }
+        }
+        // While a `fn` of that code is still below, a function it has made may name one: kept
+        // for the answer that one may turn out to give (`later_gives`).
+        if self.later != 0 {
+            if let Some((ci, Resolved::Local(js, Some(_)))) = &found {
+                let (ci, js) = (*ci, js.clone());
+                self.later_ref(ci, &js);
             }
         }
         if let Some((ci, r)) = found {
@@ -5489,7 +5694,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn new_ctx(&mut self, component: Option<String>, is_async: bool) {
-        self.ctxs.push(FnCtx { scopes: vec![HashMap::new()], temps: 0, is_async, needs_async: false, component, view: false, hoisted: false, state_init: false, waits_js: false, claims: Vec::new(), marks: Vec::new(), answers: Answers::default() });
+        self.ctxs.push(FnCtx { scopes: vec![HashMap::new()], temps: 0, is_async, needs_async: false, component, view: false, hoisted: false, state_init: false, waits_js: false, claims: Vec::new(), marks: Vec::new(), answers: Answers::default(), named: false, redo: false, refs: Vec::new() });
     }
 
     fn temps_decl(n: usize) -> String {
@@ -5600,19 +5805,38 @@ impl<'a> Compiler<'a> {
 
     fn function_with(&mut self, def: &FnDef, is_async: bool) -> Result<(String, bool), QuilloError> {
         let saved_line = self.line;
-        self.line = def.line;
-        self.new_ctx(None, is_async);
-        if self.handler == Some(def as *const FnDef) || self.waiting.contains(&(def as *const FnDef)) {
-            self.ctx().waits_js = true;
-        }
-        let mut pre = String::new();
-        let res = (|| -> Result<(Vec<String>, String), QuilloError> {
-            let names = self.params(def, &mut pre, true)?;
-            let body = self.body(&def.body)?;
-            Ok((names, body))
-        })();
-        let ctx = self.ctxs.pop().unwrap();
+        let (later, blocks, hoisted, calls) = (self.later, self.blocks.len(), self.hoisted.clone(), self.later_calls.len());
+        // Compiled again where a `fn` of its own, called above its line as one that does not
+        // wait, turned out to wait (`FnCtx::redo`; FEEDBACK132.md, Q-2172; branch feedback132).
+        // What the pass left unfinished has made, its templates too, goes with it.
+        let (ctx, res, pre) = loop {
+            self.line = def.line;
+            self.new_ctx(None, is_async);
+            if self.handler == Some(def as *const FnDef) || self.waiting.contains(&(def as *const FnDef)) {
+                self.ctx().waits_js = true;
+            }
+            self.ctx().named = self.local_fns.last().is_some_and(|f| f.2 == def as *const FnDef);
+            let mut pre = String::new();
+            let res = (|| -> Result<(Vec<String>, String), QuilloError> {
+                let names = self.params(def, &mut pre, true)?;
+                let body = self.body(&def.body)?;
+                Ok((names, body))
+            })();
+            let ctx = self.ctxs.pop().unwrap();
+            // (The `fn`s of its code that waited for their line went with it.)
+            self.later = later;
+            if !ctx.redo {
+                break (ctx, res, pre);
+            }
+            self.blocks.truncate(blocks);
+            self.hoisted.clone_from(&hoisted);
+            self.later_calls.truncate(calls);
+        };
         self.line = saved_line;
+        // No code is around it: what called what in it is done with.
+        if self.ctxs.is_empty() {
+            self.later_calls.clear();
+        }
         let (names, body) = res?;
         let checked = def.ret.is_some() || def.err.is_some();
         for t in def.ret.iter().chain(def.err.iter()) {
@@ -5678,6 +5902,14 @@ impl<'a> Compiler<'a> {
             )
         };
         Ok((code, ctx.needs_async))
+    }
+
+    /// A `state`'s first value as compiled in `ctx`. One with a block whose `fn`, called above its
+    /// line, turned out to wait is left there, and the component's code compiled again
+    /// (`FnCtx::redo`; FEEDBACK132.md, Q-2172; branch feedback132).
+    fn init_made(&mut self, made: Result<String, QuilloError>, ctx: &FnCtx) -> Result<String, QuilloError> {
+        self.ctx().redo |= ctx.redo;
+        made
     }
 
     /// A component: its parameters' names and its code.
@@ -6251,15 +6483,32 @@ impl<'a> Compiler<'a> {
     /// runs once, with its props as getters: `function ($i, $p)`, a view's
     /// `function ($p)`.
     fn setup(&mut self, def: &FnDef, view: bool) -> Result<String, QuilloError> {
-        self.new_ctx(Some(def.name.clone()), false);
-        self.ctx().view = view;
-        let saved = (std::mem::take(&mut self.mutable), std::mem::replace(&mut self.reactive, false));
-        self.sync_calls.push(sync_called(&def.body));
-        let res = self.setup_inner(def);
-        self.sync_calls.pop();
-        let ctx = self.ctxs.pop().unwrap();
-        self.mutable = saved.0;
-        self.reactive = saved.1;
+        let (later, counter, blocks, hoisted, calls) = (self.later, self.counter, self.blocks.len(), self.hoisted.clone(), self.later_calls.len());
+        // Compiled again where a `fn` of its own, called above its line as one that does not
+        // wait, turned out to wait (`FnCtx::redo`; FEEDBACK132.md, Q-2172; branch feedback132).
+        // Its names are numbered as in one pass: no code is around a component's or a view's.
+        let (ctx, res) = loop {
+            self.counter = counter;
+            self.new_ctx(Some(def.name.clone()), false);
+            self.ctx().view = view;
+            let saved = (std::mem::take(&mut self.mutable), std::mem::replace(&mut self.reactive, false));
+            self.sync_calls.push(sync_called(&def.body));
+            let res = self.setup_inner(def);
+            self.sync_calls.pop();
+            let ctx = self.ctxs.pop().unwrap();
+            self.mutable = saved.0;
+            self.reactive = saved.1;
+            self.later = later;
+            if !ctx.redo {
+                break (ctx, res);
+            }
+            self.blocks.truncate(blocks);
+            self.hoisted.clone_from(&hoisted);
+            self.later_calls.truncate(calls);
+        };
+        if self.ctxs.is_empty() {
+            self.later_calls.clear();
+        }
         let body = res?;
         Ok(format!("function ({}) {{\n{}{}}}", if view { "$p" } else { "$i, $p" }, Self::temps_decl(ctx.temps), body))
     }
@@ -6343,6 +6592,7 @@ impl<'a> Compiler<'a> {
         let mut body = String::new();
         let mut decls: Vec<String> = Vec::new();
         let n = stmts.len();
+        self.later_fns(stmts);
         let mut pending: Option<(usize, Option<u32>)> = None;
         for (i, st) in stmts.iter().enumerate() {
             if let Some((at, line)) = pending.take() {
@@ -6454,6 +6704,7 @@ impl<'a> Compiler<'a> {
         let mut body = String::new();
         let mut decls: Vec<String> = Vec::new();
         let n = stmts.len();
+        self.later_fns(stmts);
         for (i, s) in stmts.iter().enumerate() {
             self.stmt(s, i + 1 == n, &mut body, &mut decls)?;
         }
@@ -6669,18 +6920,56 @@ impl<'a> Compiler<'a> {
                     if def.server || def.component {
                         return self.err("`server fn` and `component` must be declared at the top level");
                     }
+                    let ptr = &**def as *const FnDef;
+                    // Made from this line on. A function above it that named it has given it its
+                    // JS name already (`Local::Later`; FEEDBACK132.md, Q-2172; branch
+                    // feedback132).
+                    if self.later != 0 {
+                        let key = later_key(&def.name);
+                        let scope = self.ctx().scopes.last_mut().expect("a scope");
+                        if matches!(scope.get(&key), Some(Local::Later(_, d)) if *d == ptr) {
+                            let was = scope.remove(&key);
+                            self.later -= 1;
+                            if let Some(Local::Later(Some(js), _)) = was {
+                                self.declare_as(&def.name, Local::Var(js, Some(false)));
+                            }
+                        }
+                    }
                     // It can see itself, as on the server (FEEDBACK25.md, Q-316; branch
                     // feedback26-fixes).
-                    self.declare(&def.name, Some(false));
-                    let is_async = self.lambda_is_async(def)?;
+                    let own_js = self.declare(&def.name, Some(false));
+                    // Its own code finds the `fn`s written below it (`FnCtx::named`).
+                    self.local_fns.push((self.ctxs.len() - 1, own_js, ptr));
+                    let waits = self.lambda_is_async(def);
+                    if waits.is_err() {
+                        self.local_fns.pop();
+                    }
+                    let is_async = waits?;
+                    // A function above it called it as one that does not wait, and it waits: the
+                    // code they are written in is compiled again, with that known of it and of
+                    // all that call it. Each time one more function is known to wait, so it ends. What is left of this pass is
+                    // not compiled: the error is never said, `FnCtx::redo` is what
+                    // `function_with` and `setup` read.
+                    let assumed = self.later_assumed.remove(&ptr);
+                    if is_async && assumed && self.later_async.insert(ptr) {
+                        self.ctx().redo = true;
+                        if let Some((_, js, _)) = self.local_fns.pop() {
+                            self.later_waits(&js);
+                        }
+                        return self.err(format!("`{}` waits, and is compiled again", def.name));
+                    }
                     let js = self.declare(&def.name, Some(is_async));
                     decls.push(js.clone());
-                    let (code, _) = self.function(def)?;
+                    let made = self.function(def);
+                    self.local_fns.pop();
+                    let (code, _) = made?;
                     let _ = writeln!(body, "{} = {};", js, code);
-                    // A function reading an answer gives it (`fn g() { r }; v = g()`).
+                    // A function reading an answer gives it (`fn g() { r }; v = g()`), and so do
+                    // those above it that name it (`later_gives`).
                     let own: Vec<String> = def.params.iter().map(|p| p.name.to_string()).collect();
                     if let Some(from) = self.answer_read(&def.body, &own) {
                         self.holds_answer(&js, from);
+                        self.later_gives(&js, from);
                     }
                     if last {
                         body.push_str("return null;\n");
@@ -6716,13 +7005,13 @@ impl<'a> Compiler<'a> {
                     self.ctxs.last_mut().unwrap().scopes.push(HashMap::new());
                     let first = self.expr(e);
                     let mut init_ctx = self.ctxs.pop().unwrap();
-                    let mut init = first?;
+                    let mut init = self.init_made(first, &init_ctx)?;
                     if init_ctx.needs_async {
-                        self.ctxs.push(FnCtx { scopes: outer.clone(), temps: 0, is_async: true, needs_async: false, component: None, view: false, hoisted: false, state_init: true, waits_js: false, claims: Vec::new(), marks: Vec::new(), answers: Answers::default() });
+                        self.ctxs.push(FnCtx { scopes: outer.clone(), temps: 0, is_async: true, needs_async: false, component: None, view: false, hoisted: false, state_init: true, waits_js: false, claims: Vec::new(), marks: Vec::new(), answers: Answers::default(), named: false, redo: false, refs: Vec::new() });
                         self.ctxs.last_mut().unwrap().scopes.push(HashMap::new());
                         let again = self.expr(e);
                         init_ctx = self.ctxs.pop().unwrap();
-                        init = again?;
+                        init = self.init_made(again, &init_ctx)?;
                     }
                     self.ctxs[0].scopes = outer;
                     self.reactive = saved_reactive;
@@ -7606,6 +7895,13 @@ impl<'a> Compiler<'a> {
 
     /// What `name` means as a function for `x.name` and `x.name()`, or "null".
     fn fallback(&mut self, name: &str) -> String {
+        // A local `fn` written below, from inside another (FEEDBACK132.md, Q-2172; branch
+        // feedback132).
+        if self.later != 0 {
+            if let Some((_, js, _)) = self.later_use(name) {
+                return js;
+            }
+        }
         for ctx in self.ctxs.iter().rev() {
             for scope in ctx.scopes.iter().rev() {
                 match scope.get(name) {
@@ -7613,7 +7909,7 @@ impl<'a> Compiler<'a> {
                     Some(Local::SlotState(js)) => return js.clone(),
                     Some(Local::State(js) | Local::Reactive(js)) => return format!("{}.v", js),
                     Some(Local::Prop(n)) => return format!("$p.{}", n),
-                    None => {}
+                    Some(Local::Later(..)) | None => {}
                 }
             }
         }
@@ -8169,6 +8465,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn is_async_name(&mut self, name: &str) -> bool {
+        if self.later != 0 {
+            if let Some((_, _, is_async)) = self.later_use(name) {
+                return is_async;
+            }
+        }
         for ctx in self.ctxs.iter().rev() {
             for scope in ctx.scopes.iter().rev() {
                 match scope.get(name) {
@@ -8209,6 +8510,9 @@ impl<'a> Compiler<'a> {
                 ),
                 self.line,
             );
+        }
+        if self.later != 0 && !is_async {
+            self.later_called(name);
         }
         Ok(self.await_if(is_async, call))
     }

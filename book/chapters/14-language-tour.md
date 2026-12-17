@@ -156,7 +156,8 @@ Most expressions read as they would in JavaScript. The differences:
   arrow's whole body, as in JavaScript: `() => count += 1` is `() => { count += 1 }`, and
   gives null. A handler is a function, so `@click={count += 1}` is an error that says so. A block that declares a
   name makes a scope: `let x` inside `{ }` hides the outer `x` until the block ends.
-  `fn` inside a function is a local closure. There is no tail-call optimisation: 10,000
+  `fn` inside a function is a local closure. The `fn`s of one body may call each other
+  whatever their order (*since 0.9.5*); the body's own lines use one only below it. There is no tail-call optimisation: 10,000
   calls deep is the limit, in a tail position or not.
 - There are no classes, interfaces, enums (a `"a" | "b"` type, checked when the program
   runs, is the nearest), generics (beyond `list<T>` and map shapes), decorators (tests use
