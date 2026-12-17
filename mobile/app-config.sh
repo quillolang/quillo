@@ -10,6 +10,8 @@
 #   site = "https://app.example.com"    # a site of yours the web view may open, with the bridge
 #   env.API_URL = "https://app.example.com"   # what env("API_URL") gives on the phone: public,
 #                                       # as everything in the app is (FEEDBACK33.md, Q-406)
+#   bundle = ["certs/ca.pem"]           # files the build would stop at as private keys, taken in
+#                                       # anyway, on one line (FEEDBACK131.md, Q-2150)
 #
 # Sets APP_NAME, APP_ID, APP_VERSION, APP_BUILD, APP_ICON (a path), APP_MAIN and APP_CONFIG
 # (the file, or empty when there is none and the defaults are used).
@@ -104,6 +106,8 @@ if [ -n "$APP_CONFIG" ]; then
     # white over a dark page (no FEEDBACK report: found building mobile/examples/calculator,
     # 2026-12-10; branch feedback114-table). The web's key, read here as six hex digits.
     APP_BACKGROUND=$(app_value background_color)
+    # What goes into the app though it looks like a private key (see app_copy_program).
+    APP_BUNDLE=$(app_value bundle)
 fi
 APP_NAME=${APP_NAME:-Quillo}
 APP_ID=${APP_ID:-org.quillolang.app}
@@ -145,24 +149,151 @@ if [ -n "$APP_BACKGROUND" ]; then
             APP_BACKGROUND="" ;;
     esac
 fi
-export APP_NAME APP_ID APP_VERSION APP_BUILD APP_ICON APP_MAIN APP_CONFIG APP_SITE APP_BACKGROUND
+# bundle: `["a", "b"]` on one line, or one name; kept a name a line.
+if [ -n "$APP_BUNDLE" ]; then
+    case "$APP_BUNDLE" in
+        \[*\])
+            APP_BUNDLE=$(printf '%s' "$APP_BUNDLE" | LC_ALL=C awk '{
+                s = substr($0, 2, length($0) - 2)
+                while (match(s, /^[ \t]*("[^"]*"|\047[^\047]*\047)[ \t]*(,|$)/)) {
+                    v = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
+                    sub(/^[ \t]*["\047]/, "", v); sub(/["\047][ \t]*,?$/, "", v)
+                    if (v != "") print v
+                }
+                if (s !~ /^[ \t]*$/) print "\001"
+            }') ;;
+        \[*) APP_BUNDLE=$(printf '\001') ;;
+    esac
+    case "$APP_BUNDLE" in
+        *$(printf '\001')*) app_fail 'bundle is a list of files on one line, like bundle = ["certs/ca.pem"]' ;;
+    esac
+    APP_BUNDLE=$(printf '%s\n' "$APP_BUNDLE" | sed 's#^\./##')
+fi
+# An env.NAME whose words say it is a secret: said, with no value, and taken. A public key, such as
+# a browser maps key, has KEY in its name too, so KEY alone says nothing (FEEDBACK131.md, Q-2150,
+# decided 2026-12-17; branch feedback131).
+if [ -n "$APP_CONFIG" ]; then
+    LC_ALL=C sed -n 's/^[[:space:]]*env\.\([A-Za-z_][A-Za-z0-9_]*\)[[:space:]]*=.*/\1/p' "$APP_CONFIG" | while read -r n; do
+        case "_$(printf '%s' "$n" | tr 'a-z' 'A-Z')_" in
+            *_SECRET_*|*_SECRETS_*|*_PASSWORD_*|*_TOKEN_*|*_PRIVATE_*)
+                echo "app.toml: env.$n goes into the app as it is written, and anyone who installs the app can read it: a secret stays on a server of yours" >&2 ;;
+        esac
+    done
+fi
+export APP_NAME APP_ID APP_VERSION APP_BUILD APP_ICON APP_MAIN APP_CONFIG APP_SITE APP_BACKGROUND APP_BUNDLE
 
 # What of the program's folder goes into the app, for both systems: everything but what is
 # the server's or the machine's. A `.env` holds a server's secrets and every app can be
 # unzipped, so it stays out, as do `.git/` (the program's history, old secrets included),
 # `.quillo/` and any other dotfile; databases, `uploads/` and a program of its own in a
 # subfolder too. What is left out is said (FEEDBACK33.md, Q-407; branch feedback27-35-fixes).
+#
+# And it stops, before a file is copied, where one of them is a private key: an APK opens as a zip
+# for anyone who has it, any app on the same Android phone included, and an IPA's `program/` is
+# plain files. A server's TLS key, an SSH key, a keystore or a cloud account's JSON beside the code
+# went into every install without a word. Known by what it holds, and by the names such files have;
+# app.toml's `bundle` takes one in anyway (FEEDBACK131.md, Q-2150, decided 2026-12-17; branch
+# feedback131). What a file holds is never said.
 app_copy_program() {
     from=$1; to=$2
     skip=$(cd "$from" && find . -mindepth 2 -name main.qwe -exec dirname {} \; | sed 's#^\./##')
     left=$(cd "$from" && find . \( -name '.*' ! -name '.' ! -name '.well-known' \) -prune -print | sed 's#^\./##' | sort | tr '\n' ' ' | sed 's/ *$//')
-    (cd "$from" && find . \( -name '.*' ! -name '.' ! -name '.well-known' \) -prune -o -type f \
+    files=$(cd "$from" && find . \( -name '.*' ! -name '.' ! -name '.well-known' \) -prune -o -type f \
         ! -name '*.db' ! -name '*.db-wal' ! -name '*.db-shm' ! -name '*.sqlite' ! -path './uploads/*' -print \
         | while read -r f; do
             rel=${f#./}; keep=1
-            for s in $skip; do case "$rel" in "$s"/*) keep="";; esac; done
-            if [ -n "$keep" ]; then mkdir -p "$to/$(dirname "$rel")"; cp "$f" "$to/$rel"; fi
-          done; true)
+            for s in $skip; do case "$rel" in ("$s"/*) keep="";; esac; done
+            [ -z "$keep" ] || printf '%s\n' "$rel"
+          done)
+    # The text files with a word of a key in them, read whole below. (None is no failure: both
+    # builds run under `set -e`.)
+    worded=$(cd "$from" && printf '%s\n' "$files" | tr '\n' '\0' | LC_ALL=C xargs -0 grep -lE 'PRIVATE KEY|PuTTY-User-Key-File|"private_key"|"kty"' /dev/null 2>/dev/null || true)
+    key_text() {
+        LC_ALL=C awk 'BEGIN { RS = "\003" }
+            # Forty characters of base64 and more, as a key has and "..." in a text about one has not.
+            function body(s) {
+                gsub(/\\[rn]/, "\n", s); gsub(/["\047`, \t\r]/, "", s)
+                while (sub(/^\n*[A-Za-z][A-Za-z-]*:[^\n]*\n/, "", s)) ;
+                sub(/^\n+/, "", s)
+                return match(s, /^[A-Za-z0-9+\/=]+/) && RLENGTH >= 40
+            }
+            function value(s, key,   v) {
+                if (!match(s, "\"" key "\"[ \t\r\n]*:[ \t\r\n]*\"[^\"]*")) return 0
+                v = substr(s, RSTART, RLENGTH); sub(/^"[^"]*"[ \t\r\n]*:[ \t\r\n]*"/, "", v)
+                return length(v)
+            }
+            {
+                if ($0 ~ /^PuTTY-User-Key-File-/) { print "a PuTTY private key"; exit }
+                s = $0
+                while (match(s, /-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY( BLOCK)?-----/)) {
+                    s = substr(s, RSTART + RLENGTH)
+                    if (body(substr(s, 1, 4096))) { print "a private key"; exit }
+                }
+                if ($0 ~ /^[ \t\r\n]*[{[]/) {
+                    if (value($0, "private_key") >= 20) { print "credentials with a private key"; exit }
+                    if ($0 ~ /"kty"/ && (value($0, "d") >= 20 || ($0 ~ /"kty"[ \t\r\n]*:[ \t\r\n]*"oct"/ && value($0, "k") >= 16))) { print "a private key (JWK)"; exit }
+                }
+            }' "$1"
+    }
+    # A DER file by its first bytes: SEQUENCE, its length, then the version a key or a PKCS#12 begins with.
+    key_bytes() {
+        h=$(od -An -tx1 -N 16 "$1" | tr -d ' \n')
+        case "$h" in
+            feedfeed*|cececece*) echo "a Java keystore"; return ;;
+            3080*|30[0-7]*) h=${h#????} ;;
+            3081*) h=${h#??????} ;;
+            3082*) h=${h#????????} ;;
+            3083*) h=${h#??????????} ;;
+            *) return ;;
+        esac
+        case "$h" in
+            020103*) echo "a PKCS#12 keystore" ;;
+            02010030*|02010002*|02010104*) echo "a private key" ;;
+        esac
+    }
+    # Three passes over the list, not a process for each file: the words, the first bytes, the names.
+    byted=$(cd "$from" && printf '%s\n' "$files" | tr '\n' '\0' | LC_ALL=C xargs -0 grep -laE "$(printf '^0[\200-\203]|^0.\002\001|^\376\355\376\355|^\316\316\316\316')" /dev/null 2>/dev/null || true)
+    found=$({
+        printf '%s\n' "$worded" | while read -r rel; do
+            [ -z "$rel" ] || { why=$(key_text "$from/$rel"); [ -z "$why" ] || printf '%s\t%s\n' "$rel" "$why"; }
+        done
+        printf '%s\n' "$byted" | while read -r rel; do
+            [ -z "$rel" ] || { why=$(key_bytes "$from/$rel"); [ -z "$why" ] || printf '%s\t%s\n' "$rel" "$why"; }
+        done
+        printf '%s\n' "$files" | LC_ALL=C awk '{
+            n = split(tolower($0), part, "/"); b = part[n]
+            if (b ~ /\.(key|p8|p12|pfx|jks|keystore|ppk)$/ || b ~ /^id_(rsa|dsa|ecdsa|ed25519)$/) print $0 "\tnamed as a private key is"
+            else if (b == "credentials.json" || b ~ /^service[-_]account.*\.json$/ || (b ~ /^secrets\./ && b !~ /\.(qwe|css|js|mjs|html|svg|png|jpg|jpeg|webp|gif)$/)) print $0 "\tnamed as credentials are"
+        }'
+    } | LC_ALL=C sort | awk -F '\t' '!seen[$1]++')
+    # app.toml's own word for it; a name in it that is no file of these is a mistake, and said.
+    taken=""; stop=""
+    if [ -n "$APP_BUNDLE" ]; then
+        missing=$(printf '%s\n' "$APP_BUNDLE" | while read -r b; do printf '%s\n' "$files" | grep -qxF -- "$b" || printf ' "%s"' "$b"; done)
+        [ -z "$missing" ] || { echo "app.toml: bundle names$missing, which is not among the files that go into the app" >&2; return 1; }
+    fi
+    if [ -n "$found" ]; then
+        stop=$(printf '%s\n' "$found" | while IFS="$(printf '\t')" read -r rel why; do
+            printf '%s\n' "$APP_BUNDLE" | grep -qxF -- "$rel" || printf '  %s: %s\n' "$rel" "$why"; done)
+        taken=$(printf '%s\n' "$found" | while IFS="$(printf '\t')" read -r rel why; do
+            ! printf '%s\n' "$APP_BUNDLE" | grep -qxF -- "$rel" || printf ' %s' "$rel"; done)
+    fi
+    if [ -n "$stop" ]; then
+        first=$(printf '%s\n' "$stop" | sed -n '1s/^  \(.*\): [^:]*$/\1/p')
+        {
+            echo "the app was not built: anyone who installs an app can read every file in it, and the program's folder holds what stays private:"
+            printf '%s\n' "$stop"
+            echo "Keep such a file outside the folder. One that everyone may have goes in by its name in app.toml: bundle = [\"$first\"]"
+        } >&2
+        return 1
+    fi
+    printf '%s\n' "$files" | while read -r rel; do
+        [ -n "$rel" ] || continue
+        case "$rel" in */*) into=${rel%/*} ;; *) into=. ;; esac
+        [ -d "$to/$into" ] || mkdir -p "$to/$into"
+        cp "$from/$rel" "$to/$rel"
+    done
     echo "   $(find "$to" -type f | wc -l | tr -d ' ') files${left:+, leaving out: $left}${skip:+, and the programs in $(echo $skip | tr '\n' ' ')}"
+    [ -z "$taken" ] || echo "   taken in as app.toml's bundle says:$taken"
     case " $left " in *" .env "*|*" .env."*) echo "   a .env is the server's: put public values in app.toml as env.NAME = \"...\"";; esac
 }

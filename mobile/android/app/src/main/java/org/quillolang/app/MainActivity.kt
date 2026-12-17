@@ -48,7 +48,8 @@ class MainActivity : Activity() {
         if (s.startsWith("https://") && !u.host.isNullOrEmpty()) "https://${u.host}${if (u.port > 0) ":${u.port}" else ""}" else ""
     }
     // `--es eval "<js>"` (and eval2, eval3, ...): run in the page as each one loads, in
-    // turn, for screenshots and tests. Only a launch from adb or the IDE passes them.
+    // turn, for screenshots and tests. Only with the token adb put in the app's own files
+    // (see `launchScripts`).
     private val pendingEvals = ArrayDeque<String>()
     private var chooser: ValueCallback<Array<Uri>>? = null
     private var captured: Uri? = null
@@ -56,6 +57,33 @@ class MainActivity : Activity() {
     // Runtime permissions asked for, by request code, and what to do with the answer.
     private val asked = HashMap<Int, (Boolean) -> Unit>()
     private var nextAsk = 100
+
+    /**
+     * Launch scripts are for tests, in debug builds only, and only from who can write into this
+     * app's own files: the activity is open to other apps, and any of them could start a debug
+     * build, the one a developer carries with real data in it, with a script of its own, which
+     * then read every page and called every route as the person. `adb shell run-as` writes a token
+     * there (`mobile/android/launch.sh`), the launch gives the same one, and it is good once
+     * (FEEDBACK131.md, Q-2152, decided 2026-12-17; branch feedback131).
+     */
+    private fun launchScripts(intent: Intent?) {
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!debuggable) return
+        // Taken away whatever the launch is: one left by a launch that never came serves no later one.
+        val file = File(filesDir, ".quillo-eval")
+        val token = runCatching { file.inputStream().use { val b = ByteArray(256); String(b, 0, maxOf(it.read(b), 0)) }.trim() }.getOrDefault("")
+        file.delete()
+        // Extras another app made may not even unpack here: then there are none.
+        val scripts = runCatching { (listOf("eval") + (2..9).map { "eval$it" }).mapNotNull { intent?.getStringExtra(it) } }.getOrDefault(emptyList())
+        if (scripts.isEmpty()) return
+        val given = runCatching { intent?.getStringExtra("token") }.getOrNull().orEmpty()
+        if (token.length < 16 || !java.security.MessageDigest.isEqual(token.toByteArray(), given.toByteArray())) {
+            Log.w("quillo", "launch scripts refused: no token of this launch in the app's files (start it with mobile/android/launch.sh)")
+            return
+        }
+        // A script may come as "base64:...", which adb's shell passes untouched.
+        for (v in scripts) pendingEvals.add(if (v.startsWith("base64:")) String(Base64.decode(v.removePrefix("base64:"), Base64.DEFAULT)) else v)
+    }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -88,15 +116,7 @@ class MainActivity : Activity() {
             }
         }
         bridge = Bridge(this, web)
-        // Launch scripts are for tests, in debug builds only: the activity is open to other
-        // apps, which could otherwise start it with a script of their own.
-        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (debuggable) intent?.extras?.let { x ->
-            // A script may come as "base64:...", which adb's shell passes untouched.
-            val script = { v: String -> if (v.startsWith("base64:")) String(Base64.decode(v.removePrefix("base64:"), Base64.DEFAULT)) else v }
-            x.getString("eval")?.let { pendingEvals.add(script(it)) }
-            for (i in 2..9) x.getString("eval$i")?.let { pendingEvals.add(script(it)) }
-        }
+        launchScripts(intent)
         web.webViewClient = object : WebViewClient() {
             // The program's pages, scripts, images and data, answered by the program here.
             override fun shouldInterceptRequest(view: WebView, req: WebResourceRequest): WebResourceResponse? {

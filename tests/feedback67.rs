@@ -925,7 +925,7 @@ fn b1_check_says_what_is_wrong_in_app_toml_at_its_line() {
         ("theme-color = \"teal\"\n", Some("app.toml:1: warning: `theme-color` is read by no one: `theme_color`?")),
         ("theme_colour = \"teal\"\n", Some("app.toml:1: warning: `theme_colour` is read by no one: `theme_color`?")),
         ("Name = \"Shop\"\n", Some("app.toml:1: warning: `Name` is read by no one: `name`?")),
-        ("colour = \"teal\"\n", Some("app.toml:1: warning: `colour` is read by no one: app.toml takes name, icon, short_name, theme_color, background_color, display, start_url and description, and the phone builds' id, version, build, main, site and env.NAME")),
+        ("colour = \"teal\"\n", Some("app.toml:1: warning: `colour` is read by no one: app.toml takes name, icon, short_name, theme_color, background_color, display, start_url and description, and the phone builds' id, version, build, main, site, bundle and env.NAME")),
         ("icon = \"nowhere/a.png\"\n", Some("app.toml:1: error: icon \"nowhere/a.png\": no such file in the program's folder")),
         ("icon = \"bomb.png\"\n", Some("app.toml:1: error: icon \"bomb.png\" cannot be read as an image: Image size exceeds limit")),
         ("icon = \"short.png\"\n", Some("app.toml:1: error: icon \"short.png\" cannot be read as an image: unexpected end of file")),

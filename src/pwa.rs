@@ -734,7 +734,7 @@ fn attr_value(tag: &str, name: &str) -> Option<String> {
 }
 
 /// The keys Quillo reads, then the phone builds' (and their `env.NAME`).
-const KNOWN: [&str; 13] = ["name", "icon", "short_name", "theme_color", "background_color", "display", "start_url", "description", "id", "version", "build", "main", "site"];
+const KNOWN: [&str; 14] = ["name", "icon", "short_name", "theme_color", "background_color", "display", "start_url", "description", "id", "version", "build", "main", "site", "bundle"];
 
 /// The known key a mistyped one is likely to be: the same once `-` is `_`, `colour` is `color` and
 /// case is set aside, or one or two letters off.
@@ -845,7 +845,7 @@ pub fn check(dir: &Path, shown: &str) -> Vec<crate::check::Diagnostic> {
         seen.push(&e.key);
         let message = match meant(&e.key) {
             Some(k) => format!("`{}` is read by no one: `{}`?", e.key, k),
-            None => format!("`{}` is read by no one: app.toml takes name, icon, short_name, theme_color, background_color, display, start_url and description, and the phone builds' id, version, build, main, site and env.NAME", e.key),
+            None => format!("`{}` is read by no one: app.toml takes name, icon, short_name, theme_color, background_color, display, start_url and description, and the phone builds' id, version, build, main, site, bundle and env.NAME", e.key),
         };
         lines.push((e.line, Severity::Warning, message));
     }

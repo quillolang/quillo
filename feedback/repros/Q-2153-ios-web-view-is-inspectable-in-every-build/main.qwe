@@ -1,0 +1,12 @@
+// Q-2153 The iOS app's web view is inspectable in every build, App Store builds included
+// mode: script
+// script: steps.sh
+// open-when: inspectable in every build: yes
+// fixed-when: inspectable in every build: no
+// From FEEDBACK131.md §Q-2153 (found on main, d831f51; since 0307b92).
+//
+// App.swift sets `web.isInspectable = true` unconditionally. A Mac the phone trusts, with Web
+// Inspector on in the phone's Safari settings, can then read the pages and their storage and run
+// scripts in them. Android's WebView is inspectable only in a debuggable build.
+
+route GET / = "hello"

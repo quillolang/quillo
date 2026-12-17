@@ -1,0 +1,13 @@
+// Q-2155 The cookie jar, with the session cookie, is written with the default mode (0644), where the session key beside it is 0600
+// mode: script
+// script: steps.sh
+// open-when: jar written with a mode of its own: no
+// fixed-when: jar written with a mode of its own: yes
+// From FEEDBACK131.md §Q-2155 (found on main, d831f51).
+//
+// Jar::keep (src/embed.rs) writes with std::fs::write. On a phone the app sandbox keeps other
+// apps out; `quillo app` on a computer keeps the jar as .quillo/app-cookies.json in the
+// program's folder, where other users of the machine may read it. The iOS simulator's jars
+// measured 0644 (-rw-r--r--) on 2026-12-16.
+
+route GET / = "hello"

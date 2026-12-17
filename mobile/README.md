@@ -171,12 +171,14 @@ icon = "icon.png"                   # 1024 x 1024 PNG without transparency; Quil
 main = "mobile.qwe"                 # the file the app starts from, in the program's folder; main.qwe when left out
 site = "https://app.example.com"    # a site of yours the web view keeps, with the bridge
 env.SHOP_URL = "https://shop.example.com"   # what env("SHOP_URL") gives on the phone
+bundle = ["certs/ca.pem"]           # files the build would stop at as private keys, taken in anyway
 ```
 
 `env.NAME = "value"` lines are what `env("NAME")` gives on the phone: the phone has no
 environment, and the app's `.env` is not read (nor bundled). Under `quillo run` the same
 code takes `NAME` from `.env`. They are public, as everything in an app is: anyone can
-unzip it (FEEDBACK33.md, Q-406).
+unzip it (FEEDBACK33.md, Q-406). The build says so of one whose name has the word SECRET,
+PASSWORD, TOKEN or PRIVATE, without its value, and goes on (Q-2150).
 
 `site` is an https address with no path (`https://app.example.com`, a port allowed).
 Pages of that origin stay in the web view, and `window.quilloNative` answers them as it
@@ -226,6 +228,35 @@ it left out; when that includes a `.env`, it adds "a .env is the server's: put p
 values in app.toml as env.NAME" (Q-407). Android keeps folders that start with `_`:
 Gradle's `ignoreAssetsPattern` is set in app/build.gradle.kts, so a program works the
 same on both systems (Q-408).
+
+**A private key stops the build**, before anything is copied or compiled: an APK opens as a
+zip for anyone who has it, any app on the same Android phone included, and an IPA's
+`program/` is plain files. The build names each such file and says why, never what it holds:
+
+```
+the app was not built: anyone who installs an app can read every file in it, and the program's folder holds what stays private:
+  certs/tls.key: a private key
+  config/credentials.json: named as credentials are
+Keep such a file outside the folder. One that everyone may have goes in by its name in app.toml: bundle = ["certs/tls.key"]
+```
+
+It knows a key by what the file holds, whatever its name: PEM (encrypted too), DER, PKCS#12,
+a Java keystore, PuTTY's, a JSON Web Key, a cloud account's JSON with a `private_key`, also
+written into a `.qwe` file; and by the usual names whatever they hold: `*.key`, `*.p8`, `*.p12`, `*.pfx`,
+`*.jks`, `*.keystore`, `*.ppk`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `credentials.json`,
+`service-account*.json` and `secrets.*` (but for code, styles and images). A certificate or a
+public key goes in. `bundle`, a list on one line, takes a file in anyway; a name in it that is no
+file of the app's stops the build too (FEEDBACK131.md, Q-2150).
+
+## What a phone's backup has
+
+A backup (iCloud's, Google's, a computer's, a move to a new phone) has the program's data: its
+database and the files it wrote. It has neither the key the program's sessions are signed with
+(`.quillo-secret`) nor the cookie jar (`.quillo/`), which signs the person in: whoever reads an
+unencrypted backup on a computer could else be them. So on a new phone the data is there and the
+person signs in again. What a program keeps in the session alone is not restored: keep it in the
+database (FEEDBACK131.md, Q-2151). Android: `res/xml/data_extraction_rules.xml` and
+`full_backup_content.xml`; iOS: `isExcludedFromBackup`, set by App.swift at each start.
 
 ## iOS
 
@@ -321,9 +352,12 @@ runtime's own sockets are not the web view's. `onStop` calls `Quillo.suspend`.
   them and of the keyboard.
 - **Back**: back goes back in the program's pages, then leaves the app; on Android 13 and
   later through the system's back callback (predictive back, the only way from Android 16).
-- **Tests**: `--es eval "<js>"` (then `eval2`, `eval3`, ...) runs scripts in the pages as
-  they load, as `--eval` does on iOS; a long one goes as `"base64:$(base64 < x.js)"`.
-  Debug builds only: the activity is open to other apps, which must not run scripts in it.
+- **Tests**: `mobile/android/launch.sh <id> "<js>" "<js for the next page>"` starts a debug
+  build with scripts that run in the pages as they load, as `--eval` does on iOS. The
+  activity is open to other apps, which must not run scripts in it, on a developer's own phone
+  either: they are taken in a debug build only, and only with a token that `launch.sh` writes
+  into the app's own files through adb's `run-as`, good for one launch (the extras `token`,
+  `eval`, `eval2` ... `eval9`; FEEDBACK131.md, Q-2152).
   An emulator can be tapped (`adb shell input tap`), so the system's prompts can be
   answered in a test, which the iOS simulator cannot do.
 

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A phone's backup has the program's data (its database, its files) and not the key its sessions
+     are signed with, nor the cookie jar, which signs the person in: they stay with one phone, and
+     on a new one the person signs in again. The unpacked program comes from the app itself
+     (FEEDBACK131.md, Q-2151, decided 2026-12-17; branch feedback131). Paths are MainActivity's:
+     filesDir/quillo is the program's data, filesDir/bundle the program. -->
+<!-- Android 12 and later. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="quillo/.quillo-secret" />
+        <exclude domain="file" path="quillo/.quillo/" />
+        <exclude domain="file" path="bundle/" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="quillo/.quillo-secret" />
+        <exclude domain="file" path="quillo/.quillo/" />
+        <exclude domain="file" path="bundle/" />
+    </device-transfer>
+</data-extraction-rules>

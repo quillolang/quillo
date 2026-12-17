@@ -488,7 +488,7 @@ description = "Groceries in ten minutes."
 - **`id`** is the phone apps' bundle id (`org.example.shop`), and the manifest never takes
   it: the manifest's `id` is the app's scope, the program's base (`/`, or `/shop/` under
   [`--base /shop`](#options-of-quillo-run)), so that a `start_url` changed later is still
-  the same app, not a second one installed beside it. `version`, `build`, `main`, `site` and
+  the same app, not a second one installed beside it. `version`, `build`, `main`, `site`, `bundle` and
   `env.NAME` are the phone builds' too, and the site leaves them alone (`mobile/README.md`).
 
 The file is flat TOML, read by Quillo as the phone builds read it: one `key = value` a

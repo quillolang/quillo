@@ -1,0 +1,13 @@
+// Q-2150 A phone app carries the program folder's private keys, keystores and credential files, without a word
+// mode: script
+// script: steps.sh
+// open-when: /bundled key files: [1-9]/
+// fixed-when: bundled key files: 0
+// From FEEDBACK131.md §Q-2150 (found on main, d831f51).
+//
+// Both builds copy the program folder with app_copy_program (mobile/app-config.sh), which leaves
+// out dotfiles, databases and uploads/ only. steps.sh runs it on a folder with the key files a
+// server program keeps beside its code. Anyone can unzip an APK or an IPA, and on Android any
+// app on the phone can read an installed app's APK.
+
+route GET / = "hello"

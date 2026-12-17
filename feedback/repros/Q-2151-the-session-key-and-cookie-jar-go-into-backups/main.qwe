@@ -1,0 +1,14 @@
+// Q-2151 The session key, the cookie jar and the database go into the phone's backups (Android Auto Backup and device transfer; iCloud and computer backups on iOS)
+// mode: script
+// script: steps.sh
+// open-when: kept out of backups: no
+// fixed-when: android: session key kept out of backups: yes
+// fixed-when: ios: session key kept out of backups: yes
+// From FEEDBACK131.md §Q-2151 (found on main, d831f51).
+//
+// Android: the manifest sets neither allowBackup="false" nor dataExtractionRules, so filesDir
+// (quillo/.quillo-secret, quillo/.quillo/cookies.json, the database) is backed up. iOS: the
+// data is in Library/Application Support/quillo, which is backed up, and nothing marks the key
+// or the jar excluded, or keeps the key in the keychain for this device only.
+
+route GET / = "hello"

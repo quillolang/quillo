@@ -1,0 +1,11 @@
+// Q-2156 On Android every console message of the program's pages goes to the system log (logcat), release builds included
+// mode: script
+// script: steps.sh
+// open-when: console to logcat in release builds: yes
+// fixed-when: console to logcat in release builds: no
+// From FEEDBACK131.md §Q-2156 (found on main, d831f51).
+//
+// onConsoleMessage logs each message as `quillo-page` with Log.i. Other apps cannot read logcat
+// (Android 4.1 and later), but adb and a bug report the person sends can.
+
+route GET / = "hello"

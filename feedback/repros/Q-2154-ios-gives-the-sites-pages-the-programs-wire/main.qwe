@@ -1,0 +1,13 @@
+// Q-2154 On iOS the pages of app.toml's `site` get the program's wire, so a script there can make any request of the program with the person's session and read the answer; Android gives the wire to the program's own origin only
+// mode: script
+// script: steps.sh
+// open-when: ios wire takes the site's pages: yes
+// fixed-when: ios wire takes the site's pages: no
+// From FEEDBACK131.md §Q-2154 (found on main, d831f51).
+//
+// Wire.userContentController accepts a message when programOwns(origin), which is true for
+// `https://<site>` too; the runtime takes the URL in the message (quillo://app/... included),
+// sets the request's origin from that URL, and the answer is handed to the main frame: the
+// site's page.
+
+route GET / = "hello"

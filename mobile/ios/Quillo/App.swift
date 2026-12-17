@@ -111,6 +111,13 @@ enum Program {
         return json.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     }
 
+    /// Keeps a file or a folder out of iCloud's and a computer's backups.
+    private static func stayHere(_ at: URL) {
+        var url = at, keep = URLResourceValues()
+        keep.isExcludedFromBackup = true
+        do { try url.setResourceValues(keep) } catch { print("quillo-ios: \(at.lastPathComponent) would go into a backup: \(error.localizedDescription)") }
+    }
+
     @MainActor
     static func startAsync(screen: UIScreen, completion: @escaping @MainActor (Started) -> Void) {
         lock.lock()
@@ -135,6 +142,15 @@ enum Program {
 
         DispatchQueue.global(qos: .userInitiated).async {
             try? fm.createDirectory(at: data, withIntermediateDirectories: true)
+            // The key the program's sessions are signed with and the cookie jar, which signs the
+            // person in, stay with this phone: a backup has the program's data and neither, and on
+            // a new phone the person signs in again (FEEDBACK131.md, Q-2151, decided 2026-12-17;
+            // branch feedback131). The jar is written anew each time, so its folder is marked; the
+            // key is there once the program has started.
+            let jar = data.appendingPathComponent(".quillo")
+            try? fm.createDirectory(at: jar, withIntermediateDirectories: true)
+            stayHere(jar)
+            defer { stayHere(data.appendingPathComponent(".quillo-secret")) }
             var out = [CChar](repeating: 0, count: 4096)
             let began = Date()
             let code = quillo_open(bundle, data.path, main, deviceJson, &out, out.count)

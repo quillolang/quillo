@@ -1,0 +1,12 @@
+// Q-2152 Any app on the phone can run a script of its own in the pages of an Android debug build: the launch `eval` extras are taken from whoever starts the activity
+// mode: script
+// script: steps.sh
+// open-when: launch scripts taken from any caller: yes
+// fixed-when: launch scripts taken from any caller: no
+// From FEEDBACK131.md §Q-2152 (found on main, d831f51).
+//
+// MainActivity is exported (it is the launcher) and, when the app is debuggable, runs the
+// `eval`..`eval9` extras of its launch intent in the program's pages. mobile/android/build.sh
+// makes a debug APK unless given --release, and `--run` installs it on a connected phone.
+
+route GET / = "hello"

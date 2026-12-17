@@ -45,15 +45,17 @@ fi
 echo "== $APP_NAME ($APP_ID) $APP_VERSION ($APP_BUILD)${APP_CONFIG:+, from app.toml}"
 [ -z "$APP_CONFIG" ] && echo "   no app.toml in $prog: Quillo's name, id and icon are used"
 
-echo "== the runtime, for $target"
-(cd "$root/mobile/quillo-mobile" && cargo build --release --target $target)
-lib="$root/mobile/quillo-mobile/target/$target/release/libquillo_mobile.a"
-
+# The program first: a folder the build stops at (FEEDBACK131.md, Q-2150) is said before the
+# minutes the runtime takes.
 build="$here/build/$sdkname"
 out="$build/Quillo.app"
 rm -rf "$build"; mkdir -p "$out/program"
 echo "== the program, from $prog"
 app_copy_program "$prog" "$out/program"
+
+echo "== the runtime, for $target"
+(cd "$root/mobile/quillo-mobile" && cargo build --release --target $target)
+lib="$root/mobile/quillo-mobile/target/$target/release/libquillo_mobile.a"
 
 echo "== the app"
 sdk=$(xcrun --sdk $sdkname --show-sdk-path)

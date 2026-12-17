@@ -20,10 +20,8 @@
 # aarch64-linux-android and x86_64-linux-android (rustup target add ...). Gradle comes
 # from the wrapper. Icons are resized with sips (macOS) or ImageMagick.
 #
-# After --run, launch it again with scripts for the page (eval2, eval3, ... run on the
-# pages loaded after; a long script goes as "base64:$(base64 < script.js)", which
-# adb's shell passes untouched):
-#   adb shell am start -n <id>/org.quillolang.app.MainActivity --es eval "\"location.href='/new'\""
+# After --run, launch.sh starts a debug build again with scripts for its pages:
+#   mobile/android/launch.sh <id> "location.href = '/new'"
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -46,13 +44,15 @@ echo "== $APP_NAME ($APP_ID) $APP_VERSION ($APP_BUILD)${APP_CONFIG:+, from app.t
 [ -z "$APP_CONFIG" ] && echo "   no app.toml in $prog: Quillo's name, id and icon are used"
 export QUILLO_APP_NAME="$APP_NAME" QUILLO_APP_ID="$APP_ID" QUILLO_APP_VERSION="$APP_VERSION" QUILLO_APP_BUILD="$APP_BUILD" QUILLO_APP_MAIN="$APP_MAIN" QUILLO_APP_SITE="$APP_SITE"
 
-echo "== the runtime, for Android"
-(cd "$root/mobile/quillo-mobile" && cargo ndk -t arm64-v8a -t x86_64 -o "$here/app/src/main/jniLibs" build --release)
-
+# The program first: a folder the build stops at (FEEDBACK131.md, Q-2150) is said before the
+# minutes the runtime takes.
 echo "== the program, from $prog"
 assets="$here/app/src/main/assets/program"
 rm -rf "$assets"; mkdir -p "$assets"
 app_copy_program "$prog" "$assets"
+
+echo "== the runtime, for Android"
+(cd "$root/mobile/quillo-mobile" && cargo ndk -t arm64-v8a -t x86_64 -o "$here/app/src/main/jniLibs" build --release)
 
 echo "== the icon"
 # A launcher icon at each density, and an adaptive one (Android 8+) whose background is
