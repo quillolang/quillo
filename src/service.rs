@@ -4493,8 +4493,12 @@ impl Drop for Split {
     }
 }
 
-fn free_port() -> std::io::Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+/// A free port, held for as long as what comes with it: each let go before the next was looked for,
+/// two services of one `--split` were now and then given one port, and the second did not start (no
+/// report: found by CI, 2026-12-17; branch feedback131).
+fn free_port() -> std::io::Result<(u16, std::net::TcpListener)> {
+    let held = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok((held.local_addr()?.port(), held))
 }
 
 /// Set for a service `--split` starts: its stdin is the app's pipe, and it stops when that
@@ -4637,11 +4641,13 @@ pub fn split(path: &Path, watch: bool, reload: bool, static_check: bool, checked
     }
     // Each copy of each service: its name, prefix, file and port.
     let mut copies = Vec::new();
+    let mut held = Vec::new();
     for (name, prefix, file) in &services {
         let n = scale.iter().find(|(s, _)| s == name).map_or(1, |(_, n)| *n);
         let mut urls = Vec::new();
         for _ in 0..n {
-            let port = free_port().map_err(|e| e.to_string())?;
+            let (port, holds) = free_port().map_err(|e| e.to_string())?;
+            held.push(holds);
             urls.push(format!("http://127.0.0.1:{}", port));
             copies.push((name.clone(), prefix.clone(), file.clone(), port));
         }
@@ -4652,6 +4658,8 @@ pub fn split(path: &Path, watch: bool, reload: bool, static_check: bool, checked
             std::env::set_var(app_key_env(name), crate::crypto::hex(&crate::crypto::secret_bytes(32)));
         }
     }
+    // Each copy has a port of its own now, and takes it.
+    drop(held);
     // A service's channels, when it runs apart: the pages connect to the app's
     // process, which asks the services which channels are theirs and hands
     // them what pages send there; what a service broadcasts comes back through
@@ -4772,6 +4780,21 @@ mod chain_tests {
         effect(&mut task, "len");
         assert!(task.chain.is_none(), "the task still looks at its builtins after the run");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    /// As many as the largest `--scale` of a few services asks for: none twice, and each free once let go.
+    #[test]
+    fn ports_held_until_all_are_chosen_are_each_their_own() {
+        let held: Vec<_> = (0..200).map(|_| super::free_port().unwrap()).collect();
+        let ports: std::collections::HashSet<u16> = held.iter().map(|h| h.0).collect();
+        assert_eq!(ports.len(), 200);
+        let one = held[0].0;
+        assert!(std::net::TcpListener::bind(("127.0.0.1", one)).is_err());
+        drop(held);
+        assert!(std::net::TcpListener::bind(("127.0.0.1", one)).is_ok());
     }
 }
 
