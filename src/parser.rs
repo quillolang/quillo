@@ -3169,6 +3169,11 @@ impl Parser {
         if self.eat(&Tok::LBrace)? {
             let mut defaults = Vec::new();
             let fields = self.parse_shape(Some(&mut defaults))?;
+            // `type Load = { phase: "idle" } | { ... }`, as TypeScript has it (FEEDBACK74.md,
+            // Q-1045; branch open-checks).
+            if self.at(&Tok::Bar)? {
+                return self.err_at(format!("a record in a union is named first: `type Idle = {{ ... }}`, then `type {} = Idle | ...`", name));
+            }
             return Ok(TypeDef { name, ty: Ty { names: vec!["map".into()], optional: false, elem: None, fields: Some(fields) }, defaults, line, id: TypeDef::next_id() });
         }
         let ty = self.parse_type()?;
@@ -6466,7 +6471,7 @@ struct Pending {
 /// The names of HTML's, SVG's and MathML's elements, old ones too, for which way an end tag that
 /// does not match its start tag is mended (`Change to`; FEEDBACK87.md, Q-1371, rounds 7 and 8;
 /// branch feedback86-89).
-const ELEMENTS: &[&str] = &[
+pub(crate) const ELEMENTS: &[&str] = &[
     // HTML's.
     "a", "abbr", "address", "area", "article", "aside", "audio", "b", "base", "bdi", "bdo", "blockquote", "body", "br", "button",
     "canvas", "caption", "cite", "code", "col", "colgroup", "data", "datalist", "dd", "del", "details", "dfn", "dialog", "div", "dl",
@@ -6496,6 +6501,11 @@ const ELEMENTS: &[&str] = &[
     "mscarry", "msgroup", "msline", "mspace", "msqrt", "msrow", "mstack", "mstyle", "msub", "msubsup", "msup", "mtable", "mtd", "mtext",
     "mtr", "munder", "munderover", "none", "semantics",
 ];
+
+/// Whether a tag is one of them, in any case, as HTML reads it.
+pub(crate) fn is_element(tag: &str) -> bool {
+    ELEMENTS.iter().any(|e| e.eq_ignore_ascii_case(tag))
+}
 
 /// Whether a block's last statement is an expression whose value is the point (`v * 2`, `p.n`,
 /// `t`), not an assignment, a call or a statement: such a block is one a program compares

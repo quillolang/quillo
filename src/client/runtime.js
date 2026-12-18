@@ -770,7 +770,11 @@ const OWN_TYPES = Object.create(null);
 const ownTyOf = (name) => ({ n: [name], o: false, e: null, f: null, t: name });
 // Where a value goes wrong, and how ("" when it is just not the type).
 const OWN_PLAIN = { path: "", what: "" };
-const ownWhyAt = (seg, w) => ({ path: w.path === "" ? seg : w.path[0] === "[" ? seg + w.path : seg + "." + w.path, what: w.what });
+// `tag`: it stopped at a field whose type, `t`, is a set of texts (`phase: "idle"`), so of a union
+// this is not the member the value says it is, and the next that says more is given, as on the
+// server (FEEDBACK74.md, Q-1045; branch open-checks).
+const ownWhyAt = (seg, w, t) => ({ path: w.path === "" ? seg : w.path[0] === "[" ? seg + w.path : seg + "." + w.path, what: w.what, tag: !!t && t.n.length > 0 && t.n.every((n) => n[0] === '"') });
+const ownSaysMore = (best, w) => !!w.what && (!best.what || (!!best.tag && !w.tag));
 const ownWhyHere = (w, t, v) => (w.what ? w : { path: w.path, what: `must be ${t.t}, got ${typeName(v)} ${short(v)}` });
 const ownWhyText = (w) => (!w.what ? null : w.path ? `\`${w.path}\` ${w.what}` : w.what);
 const ownBecause = (w) => { const t = w && ownWhyText(w); return t ? ` (${t})` : ""; };
@@ -784,7 +788,7 @@ function ownFits(t, v, deep, depth = 0) {
   for (const n of t.n) {
     const w = ownFitsName(n, t, v, deep, depth);
     if (!w) return null;
-    if (!best.what && w.what) best = w;
+    if (ownSaysMore(best, w)) best = w;
   }
   return best;
 }
@@ -793,7 +797,7 @@ function ownFieldsFit(fs, m, depth) {
     const x = hasOwn(m, k) ? m[k] : null;
     if (isNil(x)) { if (ft.o) continue; return { path: k, what: "is missing" }; }
     const w = ownFits(ft, x, true, depth + 1);
-    if (w) return ownWhyAt(k, ownWhyHere(w, ft, x));
+    if (w) return ownWhyAt(k, ownWhyHere(w, ft, x), ft);
   }
   return null;
 }
@@ -828,7 +832,7 @@ function ownMake(t, v, depth = 0) {
   for (const n of t.n) {
     const r = ownMakeName(n, t, v, depth);
     if (r.ok) return r;
-    if (!best.what && r.w.what) best = r.w;
+    if (ownSaysMore(best, r.w)) best = r.w;
   }
   return { ok: false, w: best };
 }
@@ -846,7 +850,7 @@ function ownMakeName(n, t, v, depth) {
         else return { ok: false, w: { path: k, what: "is missing" } };
       }
       const r = ownMake(ft, x, depth + 1);
-      if (!r.ok) return { ok: false, w: ownWhyAt(k, ownWhyHere(r.w, ft, x)) };
+      if (!r.ok) return { ok: false, w: ownWhyAt(k, ownWhyHere(r.w, ft, x), ft) };
       // In the order the type has its fields, a quoted "1" too (FEEDBACK55.md, Q-875; branch feedback55).
       mput(out, k, r.v);
     }
@@ -1400,7 +1404,13 @@ function tryv(v) {
 function iter(v) {
   if (Array.isArray(v)) return v;
   // In the order set (FEEDBACK55.md, Q-875; branch feedback55).
-  if (isMap(v)) return mkeys(v).map((k) => [k, v[k]]);
+  if (isMap(v)) {
+    // What the page gives as a list (`querySelectorAll`'s NodeList, an HTMLCollection, a
+    // FileList, a Set, a Map's pairs) by its items, not as a map of its own keys, which gave
+    // index and element pairs, or nothing (FEEDBACK76.md, Q-1130; branch open-checks).
+    if (v.constructor !== Object && typeof v[Symbol.iterator] === "function") return Array.from(v);
+    return mkeys(v).map((k) => [k, v[k]]);
+  }
   if (typeof v === "string" || v instanceof Css) return Array.from(v.valueOf());
   if (isNil(v)) return [];
   fail(`cannot loop over ${typeName(v)}`);

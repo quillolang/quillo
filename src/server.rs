@@ -2629,6 +2629,21 @@ impl Interp {
     }
 
     fn handle_internal(&mut self, rest: &str, req: &HttpRequest, path: &str, qs: &str) -> HttpResponse {
+        let mut resp = self.internal_answer(rest, req, path, qs);
+        // A file named by its content has its name for a validator: its gzipped copy is kept
+        // (`compress`), where each first visit paid for another, 1.97 ms for the runtime against
+        // 0.10 ms without, and a revalidation is a 304 (FEEDBACK59.md, Q-908; branch open-checks).
+        if let Some(etag) = asset_tag(rest, &resp) {
+            if req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("if-none-match") && crate::statics::matches(v, &etag)) {
+                resp.status = 304;
+                resp.body = Vec::new();
+            }
+            resp.headers.push(("etag".into(), etag));
+        }
+        resp
+    }
+
+    fn internal_answer(&mut self, rest: &str, req: &HttpRequest, path: &str, qs: &str) -> HttpResponse {
         // A page's sheet; one no longer kept (or from before a reload) is
         // every style.
         if let Some(hash) = rest.strip_prefix("s/").and_then(|r| r.strip_suffix(".css")) {
@@ -6798,6 +6813,19 @@ pub(crate) fn gzipped_as_it_goes(accepts: bool, resp: &mut HttpResponse) -> bool
     resp.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
     resp.headers.push(("content-encoding".into(), "gzip".into()));
     true
+}
+
+/// The `ETag` of one of Quillo's own files named by a hash of its content (`/_quillo/r/<hash>.js`),
+/// from its name: None for what is not kept by that name (another program's hash, given `no-cache`
+/// with what is there now).
+fn asset_tag(rest: &str, resp: &HttpResponse) -> Option<String> {
+    let (folder, file) = rest.split_once('/')?;
+    if !matches!(folder, "s" | "t" | "d" | "r" | "c" | "b") || resp.status != 200 || resp.header("etag").is_some() {
+        return None;
+    }
+    let hash = file.split_once('.')?.0;
+    let named = !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    (named && resp.header("cache-control").is_some_and(|c| c.contains("immutable"))).then(|| format!("\"{}-{}\"", folder, hash))
 }
 
 fn compress(req: &HttpRequest, resp: &mut HttpResponse) {

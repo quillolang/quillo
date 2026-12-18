@@ -147,7 +147,7 @@ pub const DOCS: &[(&str, &str, &str)] = &[
     ("new_tenant", "name, f", "Makes a tenant's database and runs `f` for it, or gives an error when that tenant exists, so a signup cannot land in a customer's data."),
     ("with_tenant", "name, f", "Runs `f` for that tenant, with its database and live updates; a new tenant's database is made."),
     // Components
-    ("url", "", "`{ path, query, hash }` of the request, or of the address bar in the browser, where it is followed."),
+    ("url", "", "`{ path, query, hash }` of the request, or of the address bar in the browser, where it is followed; `hash` without its `#`."),
     ("navigate", "path, options=", "Goes to `path` from a page's code; on the server it does nothing, and `redirect` is the way."),
     ("page_head", "head", "Sets the page's title, description, image and canonical link (and og: tags); the innermost call wins, following state."),
     ("page_url", "path=", "The page's public address (scheme, host, prefix, path), or that of `path`."),

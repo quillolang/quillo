@@ -102,6 +102,13 @@ pub(crate) fn route_component_roots(it: &Interp, body: &Expr) -> Vec<String> {
     out
 }
 
+/// `markdown(...)` where a component is drawn, said here and by `quillo check`. Not "state x =
+/// markdown(...)", which each request failed: what it gives is html, and a state is sent as data
+/// (FEEDBACK76.md, Q-1136; branch open-checks).
+pub(crate) fn markdown_in_render(component: &str) -> String {
+    format!("`markdown` waits on the server, so <{}> cannot call it as it is drawn: write `state x = str(markdown(...))`, and show it with `{{raw(x)}}`", component)
+}
+
 /// Builtins that also exist in the browser.
 pub(crate) const CLIENT_BUILTINS: &[&str] = &[
     "print", "str", "int", "float", "dec", "len", "type_of", "upper", "lower", "normalize", "local_path", "trim", "filled", "split", "join", "contains",
@@ -8540,6 +8547,9 @@ impl<'a> Compiler<'a> {
                     ),
                     self.line,
                 );
+            }
+            if name == "markdown" {
+                return self.err_here(&markdown_in_render(&c), self.line);
             }
             return self.err_here(
                 &format!(

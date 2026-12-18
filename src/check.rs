@@ -3472,6 +3472,21 @@ pub(crate) fn browser_class_called(name: &str) -> String {
 /// After "unknown name": what a name of JavaScript's that is no bare name in Quillo is written
 /// as (FEEDBACK124.md, Q-2012 and Q-2013; branch feedback123-130).
 pub(crate) fn browser_name_hint(name: &str) -> Option<String> {
+    // Other frameworks' names, with the guide's answer to each (FEEDBACK76.md, Q-1134; branch
+    // open-checks).
+    let theirs = match name {
+        "tick" | "nextTick" | "flushSync" => Some("`page_updated()` waits until the page shows what was set"),
+        "useState" | "$state" => Some("React's `useState` is `state x = v`"),
+        "useMemo" | "useCallback" => Some("React's, and not needed: `let y = ...` follows the state it reads"),
+        "useEffect" | "useLayoutEffect" => Some("React's: a statement in the component runs again when a state it reads changes, and `@mount` runs once"),
+        "useRef" | "createRef" => Some("React's: `@mount={(el) => ...}` is given the element"),
+        "useContext" | "createContext" => Some("React's: props, or a `state` at the top of the file, which the whole page has"),
+        "Portal" | "Teleport" | "createPortal" => Some("a `<dialog>` opened with `showModal()`, or an element with `popover`, shows above the page from where it stands"),
+        _ => None,
+    };
+    if let Some(how) = theirs {
+        return Some(format!(": {}", how));
+    }
     if let Some((_, own)) = LANGUAGE_OBJECTS.iter().find(|(n, _)| *n == name) {
         return Some(format!(": JavaScript's `{}` is not used in Quillo; {}", name, own));
     }
@@ -5300,6 +5315,9 @@ struct Checker {
     fwd: Fwd,
     /// Elements around this one with `@input` or `@change` (Checker::shown_only).
     input_above: usize,
+    /// Whether the `<form>` around the markup being read posts by itself: an `action`, and no
+    /// `onsubmit` that keeps the page from it (FEEDBACK77.md, Q-1143; branch open-checks).
+    form_posts: bool,
     /// Elements around this one that take keys or focus themselves: a key handler, `tabindex`, or
     /// a `role` (FEEDBACK72.md, Q-1019, found in review; branch feedback72-81).
     keys_above: usize,
@@ -5664,6 +5682,7 @@ impl Checker {
             own_def: None,
             fwd: Fwd::default(),
             input_above: 0,
+            form_posts: false,
             keys_above: 0,
             unreachable: Vec::new(),
             scope_ids: Vec::new(),
@@ -10927,6 +10946,7 @@ impl Checker {
         }
         self.check_return_expr(&d.body, t);
         if d.component {
+            self.js_at_render(d);
             self.run_once_assignments(d);
             self.run_once_states(d);
             self.let_not_state(d);
@@ -19574,6 +19594,16 @@ impl Checker {
                     name, c, c
                 ));
             }
+            // `markdown(...)` in markup passed, and `quillo run` did not start (FEEDBACK76.md,
+            // Q-1136; branch open-checks).
+            if sig.builtin && sig.name == "markdown" && !nested && !init {
+                self.error(crate::client::markdown_in_render(&c));
+            }
+            // In a component's own statement nothing waits for it (FEEDBACK76.md, Q-1138; branch
+            // open-checks).
+            if sig.builtin && sig.name == "page_updated" && !nested && !init {
+                self.warn("`page_updated()` is waited for in an event handler or @mount, not in a component's own statement: what follows it runs before the page shows the change. Write `run_after(0, () => { ... })` around what follows");
+            }
             if sig.server && !nested {
                 self.error(format!(
                     "`{}` waits on the server, so <{}> can only call it from an event handler (onclick={{() => {{ ... }}}}) or to set state: state x = {}(...)",
@@ -19783,6 +19813,111 @@ impl Checker {
         }
     }
 
+    /// A submit button's `onclick` that calls a `server fn`, in a form that posts by itself: one
+    /// click made the write twice, by the handler and by the form's route, as a click handler does
+    /// not keep the browser from sending the form (FEEDBACK77.md, Q-1143; branch open-checks).
+    /// Not one that only sets a state, which the form may well go on to send.
+    fn sends_twice(&mut self, el: &HtmlEl) {
+        let text = |n: &str| el.attrs.iter().find(|(a, _)| a == n).map(|(_, v)| match v {
+            AttrVal::Expr(Expr::Lit(Lit::Str(s))) => Some(s.to_ascii_lowercase()),
+            _ => None,
+        });
+        // A `type` made as it runs may be `button`.
+        let submits = match (el.tag.as_str(), text("type")) {
+            ("button", None) => true,
+            ("button" | "input", Some(Some(t))) => t == "submit" || (el.tag == "input" && t == "image"),
+            _ => false,
+        };
+        if !submits {
+            return;
+        }
+        let Some(AttrVal::Expr(Expr::Lambda(d))) = el.attrs.iter().find(|(a, _)| a == "@click").map(|(_, v)| v) else { return };
+        let (mut calls, mut keeps) = (None, false);
+        walk_fn(d, &mut |e| match e {
+            Expr::Call(f, ..) => match &**f {
+                Expr::Ident(n, _) if calls.is_none() && !self.is_local(n) && self.globals.get(n.as_str()).and_then(|g| g.sig.as_ref()).is_some_and(|s| s.server) => calls = Some(n.to_string()),
+                Expr::Field(_, m, _) if m == "preventDefault" => keeps = true,
+                _ => {}
+            },
+            _ => {}
+        });
+        if let Some(n) = calls.filter(|_| !keeps) {
+            self.line = el.line;
+            self.warn(format!("this button calls `{}`, and then sends its form too: call `e.preventDefault()` first in its handler, or handle the form's `onsubmit`, which keeps the page from sending it", n));
+        }
+    }
+
+    /// `let d = js("document")`, then `d.title = t` or `d.focus()`, in a component's own body: the
+    /// server renders the component first, where `js` gives null, and every request of the page was
+    /// a 500 that `quillo check` let pass (FEEDBACK76.md, Q-1135; branch open-checks). Only what
+    /// surely runs there: a statement of the body itself, not one under an `if` (`if d != null`),
+    /// nor after one that may leave the component first.
+    fn js_at_render(&mut self, d: &FnDef) {
+        if !self.page_possible {
+            return;
+        }
+        let Expr::Block(stmts) = &d.body else { return };
+        let own = |me: &Self, n: &str| me.globals.get(n).is_some_and(|g| &*g.file == "<builtin>");
+        // `js(...)`, or a variable that holds what it gave.
+        fn from_js<'a>(e: &Expr, held: &[(&'a str, &'static str)]) -> Option<&'static str> {
+            match e {
+                Expr::Call(f, ..) => match &**f {
+                    Expr::Ident(n, _) if &**n == "js" => Some("js"),
+                    Expr::Ident(n, _) if &**n == "js_new" => Some("js_new"),
+                    _ => None,
+                },
+                Expr::Ident(n, _) => held.iter().find(|(h, _)| *h == &**n).map(|(_, by)| *by),
+                _ => None,
+            }
+        }
+        let mut held: Vec<(&str, &'static str)> = Vec::new();
+        let mut said: Vec<(u32, String, &'static str)> = Vec::new();
+        for st in stmts {
+            let (value, line) = match st {
+                Stmt::Let(_, e, line) | Stmt::Assign(_, _, e, line) => (Some(e), *line),
+                Stmt::Expr(e) => (Some(e), 0),
+                Stmt::SetField(o, name, _, _, line) => {
+                    if let Some(by) = from_js(o, &held).filter(|by| own(self, by)) {
+                        said.push((*line, format!("`{}` is set on", name), by));
+                    }
+                    (None, *line)
+                }
+                _ => (None, 0),
+            };
+            if let Some(Expr::Call(f, _, at)) = value {
+                if let Expr::Field(o, m, _) = &**f {
+                    // A function of Quillo's or the program's takes null (`d.str()`).
+                    if let Some(by) = from_js(o, &held).filter(|by| own(self, by) && !self.globals.contains_key(m.as_str())) {
+                        said.push((if line > 0 { line } else { *at }, format!("`{}` is called on", m), by));
+                    }
+                }
+            }
+            match st {
+                Stmt::Let(Pattern::Bind(n), e, _) => {
+                    held.retain(|(h, _)| *h != &**n);
+                    if let Some(by) = from_js(e, &held) {
+                        held.push((n, by));
+                    }
+                }
+                Stmt::Assign(n, ..) => held.retain(|(h, _)| *h != &**n),
+                Stmt::Return(..) => break,
+                // `if d == null { return <p/> }`: what follows may never run on the server.
+                Stmt::Expr(e) => {
+                    let mut leaves = false;
+                    walk_expr(e, &mut |x| leaves = leaves || matches!(x, Expr::Block(b) if b.iter().any(|s| matches!(s, Stmt::Return(..)))));
+                    if leaves {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (line, what, by) in said {
+            self.line = line;
+            self.error(format!("{} what `{}` gives, and the server renders <{}> first, where that is null: do it in @mount or an event handler", what, by, d.name));
+        }
+    }
+
     /// `<input value={v}/>` where `v` is a parameter, or `value={f.name}` a state's field:
     /// one way, so the input shows what is typed and the program keeps what it had, with
     /// nothing said (FEEDBACK46.md, Q-532; branch feedback40-43). Not when something takes the
@@ -19923,6 +20058,17 @@ impl Checker {
             if cap != el.tag && self.globals.get(&cap).is_some_and(|g| g.sig.is_some() && &*g.file != "<builtin>") {
                 self.line = el.line;
                 self.warn(format!("<{}> is no HTML element, and is written to the page as it is: the view is <{}>", el.tag, cap));
+            } else if self.in_component().is_some() && !el.tag.contains(':') && !crate::parser::is_element(&el.tag) {
+                // `<window onkeydown>`, Svelte's, and a misspelt tag: the page has an empty element
+                // of that name. In a component only, as a route's markup may be XML (a feed, a
+                // sitemap) (FEEDBACK76.md, Q-1132; branch open-checks).
+                self.line = el.line;
+                if matches!(el.tag.as_str(), "window" | "document") {
+                    self.warn(format!("<{0}> is no HTML element, and its handlers never fire: listen in @mount, `{0}.addEventListener(\"keydown\", f)`, and take it off in the function @mount returns", el.tag));
+                } else {
+                    let near = closest(&el.tag, crate::parser::ELEMENTS.iter().copied()).map_or(String::new(), |n| format!(" (did you mean <{}>?)", n));
+                    self.warn(format!("<{}> is no HTML, SVG or MathML element{}: an element of your own has a hyphen in its name", el.tag, near));
+                }
             }
         }
         if !is_view {
@@ -20076,7 +20222,10 @@ impl Checker {
                     }
                 }
             } else if let Some(prop) = name.strip_prefix("bind:") {
-                if crate::ast::bind_event(&el.tag, prop).is_none() {
+                // `bind:this={box}`, Svelte's (FEEDBACK76.md, Q-1134; branch open-checks).
+                if prop == "this" {
+                    self.error("`bind:this` is Svelte's: write `@mount={(el) => ...}`, which is given the element");
+                } else if crate::ast::bind_event(&el.tag, prop).is_none() {
                     self.error(format!("`bind:{}` is not something a person changes in <{}> (see bind in the guide: value, checked, indeterminate, open, muted, volume, currentTime, playbackRate)", prop, el.tag));
                 }
                 match v {
@@ -20100,6 +20249,13 @@ impl Checker {
         let bubbles = el.attrs.iter().any(|(a, _)| a == "@input" || a == "@change");
         if bubbles {
             self.input_above += 1;
+        }
+        let form_was = self.form_posts;
+        if el.tag == "form" {
+            let has = |n: &str| el.attrs.iter().any(|(a, _)| a == n);
+            self.form_posts = has("action") && !has("@submit") && !el.attrs.iter().any(|(_, v)| matches!(v, AttrVal::Spread(_)));
+        } else if self.form_posts && !is_view {
+            self.sends_twice(el);
         }
         // A table that takes focus and keys, a dialog that hears Escape: a click inside it has the
         // keyboard's way already (Q-1019, found in review).
@@ -20182,6 +20338,7 @@ impl Checker {
         if bubbles {
             self.input_above -= 1;
         }
+        self.form_posts = form_was;
         if keys {
             self.keys_above -= 1;
         }

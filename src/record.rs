@@ -40,10 +40,14 @@ pub type Types = HashMap<String, Arc<TypeDef>>;
 pub struct Why {
     path: String,
     what: String,
+    /// It stopped at a field whose type is a set of texts (`phase: "idle"`): in a union, this is
+    /// not the member the value says it is (FEEDBACK74.md, Q-1045; branch open-checks).
+    tag: bool,
 }
 
 impl Why {
     fn inside(mut self, seg: &str) -> Why {
+        self.tag = false;
         // A path past this long says its innermost end: a value nested 500 deep was told its
         // whole way in, a few KB each time it was refused (FEEDBACK75.md, Q-1080's review; branch
         // feedback75).
@@ -77,8 +81,23 @@ impl Why {
         self
     }
 
+    /// Marks whether it was the field's own set of texts that refused the value.
+    fn tagged(mut self, ty: &Ty) -> Why {
+        self.tag = !ty.names.is_empty() && ty.names.iter().all(|n| n.starts_with('"'));
+        self
+    }
+
+    /// Whether `w`, of a member tried after, says more than this: the first that says anything,
+    /// but for one that stopped at its tag, which gives way to one whose tag the value has: a
+    /// `{ phase: "done" }` was told "`phase` must be \"idle\"", not that its `rows` is missing
+    /// (FEEDBACK74.md, Q-1045; branch open-checks).
+    #[inline(always)]
+    fn gives_way(&self, w: &Why) -> bool {
+        !w.what.is_empty() && (self.what.is_empty() || (self.tag && !w.tag))
+    }
+
     fn missing(field: &str) -> Why {
-        Why { path: field.to_string(), what: "is missing".into() }
+        Why { path: field.to_string(), what: "is missing".into(), tag: false }
     }
 
     /// What a `list<T>` or map shape holds that is wrong, as a function's argument (`name`) or its
@@ -191,7 +210,7 @@ const PROGRAM_DEPTH: usize = 64;
 
 /// What a constructor says of a value nested deeper than `value::DEEPEST` (`FULL`).
 fn too_deep_made() -> Why {
-    Why { path: String::new(), what: format!("is nested more than {} deep", crate::value::DEEPEST) }
+    Why { path: String::new(), what: format!("is nested more than {} deep", crate::value::DEEPEST), tag: false }
 }
 
 /// Deeper than this, a value from a request (`make`: a server fn's arguments, a route's patterns)
@@ -343,7 +362,7 @@ fn forget_all() {
 /// What a value nested past `DEPTH` is told.
 #[cold]
 fn too_deep() -> Why {
-    Why { path: String::new(), what: format!("is nested more than {} deep", DEPTH) }
+    Why { path: String::new(), what: format!("is nested more than {} deep", DEPTH), tag: false }
 }
 
 /// Whether a deep walk's stack runs low here: it goes on on a new piece.
@@ -461,15 +480,15 @@ fn fits_at<const FULL: bool>(types: &Types, ty: &Ty, v: &Value, deep: bool, dept
     if FULL && depth >= PROGRAM_DEPTH {
         return fits_full(types, ty, v, deep, depth);
     }
-    let mut best = Why::default();
+    let mut best: Option<Why> = None;
     for n in &ty.names {
         match fits_name::<FULL>(types, n, ty, v, deep, depth) {
             Ok(()) => return Ok(()),
-            Err(w) if best.what.is_empty() && !w.what.is_empty() => best = w,
+            Err(w) if best.as_ref().is_none_or(|b| b.gives_way(&w)) => best = Some(w),
             Err(_) => {}
         }
     }
-    Err(best)
+    Err(best.unwrap_or_default())
 }
 
 // In line in `fits_at`, as 0.8.8's was: `make_name` calls it too, and left out of line it cost a
@@ -478,9 +497,8 @@ fn fits_at<const FULL: bool>(types: &Types, ty: &Ty, v: &Value, deep: bool, dept
 #[inline(always)]
 fn fits_name<const FULL: bool>(types: &Types, n: &str, ty: &Ty, v: &Value, deep: bool, depth: usize) -> Result<(), Why> {
     if n.starts_with('"') {
-        let want: String = serde_json::from_str(n).unwrap_or_default();
         return match v {
-            Value::Str(s) | Value::Css(s) if **s == *want => Ok(()),
+            Value::Str(s) | Value::Css(s) if is_choice(n, s) => Ok(()),
             _ => Err(Why::default()),
         };
     }
@@ -498,7 +516,7 @@ fn fits_name<const FULL: bool>(types: &Types, n: &str, ty: &Ty, v: &Value, deep:
             match field(m, k).filter(|x| !matches!(x, Value::Nil)) {
                 None if fty.optional => {}
                 None => return Err(Why::missing(k)),
-                Some(x) => fits_at::<FULL>(types, fty, x, true, depth + 1).map_err(|w| w.here(fty, x).inside(k))?,
+                Some(x) => fits_at::<FULL>(types, fty, x, true, depth + 1).map_err(|w| w.here(fty, x).inside(k).tagged(fty))?,
             }
         }
         return Ok(());
@@ -520,7 +538,7 @@ fn fits_name<const FULL: bool>(types: &Types, n: &str, ty: &Ty, v: &Value, deep:
                     match field(m, k).filter(|x| !matches!(x, Value::Nil)) {
                         None if fty.optional => {}
                         None => return Err(Why::missing(k)),
-                        Some(x) => fits_at::<FULL>(types, fty, x, true, depth + 1).map_err(|w| w.here(fty, x).inside(k))?,
+                        Some(x) => fits_at::<FULL>(types, fty, x, true, depth + 1).map_err(|w| w.here(fty, x).inside(k).tagged(fty))?,
                     }
                 }
             }
@@ -542,11 +560,27 @@ fn fits_full(types: &Types, ty: &Ty, v: &Value, deep: bool, depth: usize) -> Res
     for n in &ty.names {
         match crate::value::deeper(depth, || fits_name::<true>(types, n, ty, v, deep, depth)) {
             Ok(()) => return Ok(()),
-            Err(w) if best.what.is_empty() && !w.what.is_empty() => best = w,
+            Err(w) if best.gives_way(&w) => best = w,
             Err(_) => {}
         }
     }
     Err(best)
+}
+
+/// Whether a text is the one a set's choice names (`"idle"`, as JSON writes it: `n`). Read in
+/// place, as each check of a set made a copy of every choice before it; a choice with a `\`, an
+/// escape, is read as JSON (FEEDBACK74.md, Q-1045; branch open-checks).
+#[inline]
+pub fn is_choice(n: &str, s: &str) -> bool {
+    match n.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        Some(bare) if !bare.as_bytes().contains(&b'\\') => bare == s,
+        _ => escaped_choice(n, s),
+    }
+}
+
+#[cold]
+fn escaped_choice(n: &str, s: &str) -> bool {
+    serde_json::from_str::<String>(n).unwrap_or_default() == s
 }
 
 /// A record's or a map shape's field, looked up as 0.8.8's walk had `IndexMap::get` in line: with
@@ -640,7 +674,7 @@ fn make_names(it: &mut Interp, ty: &Ty, v: &Value, lenient: bool, depth: usize) 
         let r = make_name(it, n, ty, v, lenient, depth)?;
         match r {
             Ok(x) => return Ok(Ok(x)),
-            Err(w) if best.what.is_empty() && !w.what.is_empty() => best = w,
+            Err(w) if best.gives_way(&w) => best = w,
             Err(_) => {}
         }
     }
@@ -681,7 +715,7 @@ fn make_name(it: &mut Interp, n: &str, ty: &Ty, v: &Value, lenient: bool, depth:
         ("dec", _) => Ok(crate::interp::as_dec(v).map(Value::Dec).ok_or_else(Why::default)),
         // Money, held to `money.of`'s rules, with what is wrong (FEEDBACK50.md, Q-621; branch
         // feedback50-fixes).
-        ("money", _) => Ok(crate::money::from_data(v).map_err(|what| Why { path: String::new(), what })),
+        ("money", _) => Ok(crate::money::from_data(v).map_err(|what| Why { path: String::new(), what, tag: false })),
         // Text converts to a scalar, not to one of a set of strings (`"oil_change" | "tire_rotation"`):
         // that is text the form or the query gives as it is, which `fits` reads below. The set
         // refused every value from a form or a query, and took it from JSON (FEEDBACK58.md,
@@ -718,7 +752,7 @@ fn make_record(it: &mut Interp, td: &TypeDef, m: &Map, lenient: bool, depth: usi
             Ok(y) => {
                 out.insert(k.as_str().into(), y);
             }
-            Err(w) => return Ok(Err(w.here(fty, &x).inside(k))),
+            Err(w) => return Ok(Err(w.here(fty, &x).inside(k).tagged(fty))),
         }
     }
     // Marked as made by this record (FEEDBACK75.md, Q-1122; branch feedback86-89).
@@ -771,7 +805,7 @@ fn req_fits_names<C: Chain, M: Mode>(types: &Types, ty: &Ty, v: &Value, deep: bo
     for n in &ty.names {
         match req_fits_name::<C, M>(types, n, ty, v, deep, depth, chain) {
             Ok(()) => return Ok(()),
-            Err(w) if best.what.is_empty() && !w.what.is_empty() => best = w,
+            Err(w) if best.gives_way(&w) => best = w,
             Err(_) => {}
         }
     }
@@ -783,9 +817,8 @@ fn req_fits_names<C: Chain, M: Mode>(types: &Types, ty: &Ty, v: &Value, deep: bo
 #[inline(always)]
 fn req_fits_name<C: Chain, M: Mode>(types: &Types, n: &str, ty: &Ty, v: &Value, deep: bool, depth: usize, chain: C) -> Result<(), Why> {
     if n.starts_with('"') {
-        let want: String = serde_json::from_str(n).unwrap_or_default();
         return match v {
-            Value::Str(s) | Value::Css(s) if **s == *want => Ok(()),
+            Value::Str(s) | Value::Css(s) if is_choice(n, s) => Ok(()),
             _ => Err(Why::default()),
         };
     }
@@ -803,7 +836,7 @@ fn req_fits_name<C: Chain, M: Mode>(types: &Types, n: &str, ty: &Ty, v: &Value, 
             match m.get(k.as_str()).filter(|x| !matches!(x, Value::Nil)) {
                 None if fty.optional => {}
                 None => return Err(Why::missing(k)),
-                Some(x) => req_fits_at::<_, M>(types, fty, x, true, depth + 1, Unnamed).map_err(|w| w.here(fty, x).inside(k))?,
+                Some(x) => req_fits_at::<_, M>(types, fty, x, true, depth + 1, Unnamed).map_err(|w| w.here(fty, x).inside(k).tagged(fty))?,
             }
         }
         return Ok(());
@@ -831,7 +864,7 @@ fn req_fits_name<C: Chain, M: Mode>(types: &Types, n: &str, ty: &Ty, v: &Value, 
                     match m.get(k.as_str()).filter(|x| !matches!(x, Value::Nil)) {
                         None if fty.optional => {}
                         None => return Err(Why::missing(k)),
-                        Some(x) => req_fits_at::<_, M>(types, fty, x, true, depth + 1, Unnamed).map_err(|w| w.here(fty, x).inside(k))?,
+                        Some(x) => req_fits_at::<_, M>(types, fty, x, true, depth + 1, Unnamed).map_err(|w| w.here(fty, x).inside(k).tagged(fty))?,
                     }
                 }
             }
@@ -896,7 +929,7 @@ fn req_make_names<C: Chain, M: Mode>(it: &mut Interp, ty: &Ty, v: &Value, lenien
         let r = req_make_name::<C, M>(it, n, ty, v, lenient, depth, chain)?;
         match r {
             Ok(x) => return Ok(Ok(x)),
-            Err(w) if best.what.is_empty() && !w.what.is_empty() => best = w,
+            Err(w) if best.gives_way(&w) => best = w,
             Err(_) => {}
         }
     }
@@ -950,7 +983,7 @@ fn req_make_name<C: Chain, M: Mode>(it: &mut Interp, n: &str, ty: &Ty, v: &Value
         ("dec", _) => Ok(crate::interp::as_dec(v).map(Value::Dec).ok_or_else(Why::default)),
         // Money, held to `money.of`'s rules, with what is wrong (FEEDBACK50.md, Q-621; branch
         // feedback50-fixes).
-        ("money", _) => Ok(crate::money::from_data(v).map_err(|what| Why { path: String::new(), what })),
+        ("money", _) => Ok(crate::money::from_data(v).map_err(|what| Why { path: String::new(), what, tag: false })),
         // Text converts to a scalar, not to one of a set of strings (`"oil_change" | "tire_rotation"`):
         // that is text the form or the query gives as it is, which `fits` reads below. The set
         // refused every value from a form or a query, and took it from JSON (FEEDBACK58.md,
@@ -1249,10 +1282,10 @@ fn req_make_shape<M: Mode>(it: &mut Interp, ty: &Ty, v: &Value, m: &Map, lenient
                     out.get_or_insert_with(|| m.clone()).insert(k.as_str().into(), y);
                 }
                 Ok(_) => {}
-                Err(w) => return Ok(Err(w.here(fty, x).inside(k))),
+                Err(w) => return Ok(Err(w.here(fty, x).inside(k).tagged(fty))),
             }
         } else if let Err(w) = req_fits_at::<_, M>(&it.types, fty, x, true, depth + 1, Unnamed) {
-            return Ok(Err(w.here(fty, x).inside(k)));
+            return Ok(Err(w.here(fty, x).inside(k).tagged(fty)));
         }
     }
     Ok(Ok(out.map_or_else(|| v.clone(), Value::map)))
@@ -1299,7 +1332,7 @@ fn req_make_record<M: Mode>(it: &mut Interp, td: &TypeDef, m: &Map, lenient: boo
             Ok(y) => {
                 out.insert(k.as_str().into(), y);
             }
-            Err(w) => return Ok(Err(w.here(fty, &x).inside(k))),
+            Err(w) => return Ok(Err(w.here(fty, &x).inside(k).tagged(fty))),
         }
     }
     // Marked as made by this record (FEEDBACK75.md, Q-1122; branch feedback86-89).

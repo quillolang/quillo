@@ -113,6 +113,23 @@ fn opened_path(_: &std::fs::File) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Says that files were applied after `name`, which comes after them: a branch's `005_five.sql`
+/// merged once `006_six.sql` had run. A new database runs the two the other way round, and they
+/// differ where both touch one table; nothing said so (FEEDBACK62.md, Q-917; branch open-checks).
+/// Files are taken in name order, so what this run applied before it met `name` is what came late;
+/// `told` counts those said already.
+fn out_of_order(applied: &[String], told: &mut usize, name: &str) {
+    if let Some(late) = applied.get(*told..).filter(|l| !l.is_empty()) {
+        eprintln!(
+            "quillo: warning: migration {} ran after {}, which comes after {} by name: a new database runs them the other way round",
+            late.join(", "),
+            name,
+            if late.len() == 1 { "it" } else { "them" }
+        );
+        *told = applied.len();
+    }
+}
+
 fn digest(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect()
 }
@@ -462,7 +479,7 @@ pub fn run_keyed(db: &Backend, dir: &Path, judge: Judge<'_>, prefix: &str, shown
                 let _own = crate::db::OwnSql::enter();
                 c.execute_batch(TABLE).map_err(|e| e.to_string())?;
             }
-            let mut applied = Vec::new();
+            let (mut applied, mut told) = (Vec::new(), 0);
             for (name, text) in &todo {
                 // SQLite takes `pragma foreign_keys` only outside a transaction, and each file
                 // runs in one: a file that turns them off to rebuild a table, as SQLite's own
@@ -481,6 +498,8 @@ pub fn run_keyed(db: &Backend, dir: &Path, judge: Judge<'_>, prefix: &str, shown
                 }
                 if r? {
                     applied.push(name.clone());
+                } else {
+                    out_of_order(&applied, &mut told, name);
                 }
             }
             Ok(applied)
@@ -872,7 +891,7 @@ fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own:
     c.query("select get_lock('quillo_migrations', 600) as got", &[], Some(1))?;
     let r = (|| {
         record(c, "create table if not exists _quillo_migrations (name varchar(255) primary key, sha256 char(64) not null, applied_at varchar(32) not null)", &[], false)?;
-        let mut applied = Vec::new();
+        let (mut applied, mut told) = (Vec::new(), 0);
         for (name, text) in todo {
             let (hash, key) = (digest(text), format!("{}{}", prefix, name));
             let had = record(c, "select sha256 from _quillo_migrations where name = ?", &[Value::str(&key)], true)?;
@@ -880,6 +899,7 @@ fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own:
                 if !matches!(row.get("sha256"), Some(Value::Str(s) | Value::Css(s)) if **s == *hash) {
                     eprintln!("quillo: warning: migration {} changed after it was applied; it is not run again", name);
                 }
+                out_of_order(&applied, &mut told, name);
                 continue;
             }
             c.batch("start transaction")?;
@@ -935,7 +955,7 @@ fn pg_run(c: &mut pg::Conn, prefix: &str, todo: &[(String, String)], own: Option
     c.batch("select pg_advisory_lock(7171717171)")?;
     let r = (|| {
         record(c, TABLE, &[], false)?;
-        let mut applied = Vec::new();
+        let (mut applied, mut told) = (Vec::new(), 0);
         for (name, text) in todo {
             let (hash, key) = (digest(text), format!("{}{}", prefix, name));
             let had = record(c, "select sha256 from _quillo_migrations where name = $1", &[Value::str(&key)], true)?;
@@ -943,6 +963,7 @@ fn pg_run(c: &mut pg::Conn, prefix: &str, todo: &[(String, String)], own: Option
                 if !matches!(row.get("sha256"), Some(Value::Str(s) | Value::Css(s)) if **s == *hash) {
                     eprintln!("quillo: warning: migration {} changed after it was applied; it is not run again", name);
                 }
+                out_of_order(&applied, &mut told, name);
                 continue;
             }
             c.batch("begin")?;

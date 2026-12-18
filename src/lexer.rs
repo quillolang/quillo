@@ -675,6 +675,10 @@ impl Lexer {
                     if after.starts_with("test") && !after.chars().nth(4).is_some_and(|c| c.is_alphanumeric() || c == '_') {
                         return Err(QuilloError::new("unexpected character `@`: there are no decorators (to write a test, use `test fn name() { ... }`), and in markup it starts an event, as `@click`", line));
                     }
+                    let word: String = self.text().get(self.pos..).unwrap_or_default().iter().take(60).take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.')).collect();
+                    if let Some(how) = decorator_advice(&word) {
+                        return Err(QuilloError::new(format!("unexpected character `@`: there are no decorators: {}", how), line));
+                    }
                     return Err(QuilloError::new("unexpected character `@`: there are no decorators, and in markup it starts an event, as `@click`", line));
                 }
                 // One that cannot be seen is named by its code (FEEDBACK31.md, Q-386; branch
@@ -999,4 +1003,21 @@ impl Lexer {
         }
         Ok(parts)
     }
+}
+
+/// What Quillo writes for a decorator of another language's (`@mcp.tool()`, `@app.route("/")`),
+/// which all had one sentence that named none of its forms (FEEDBACK63.md, Q-929; branch
+/// open-checks).
+fn decorator_advice(word: &str) -> Option<&'static str> {
+    let last = word.rsplit('.').next().unwrap_or(word);
+    let of_app = word.split_once('.').is_some_and(|(a, _)| matches!(a, "app" | "router" | "api" | "bp" | "blueprint" | "server"));
+    Some(match last {
+        "tool" | "mcp" => "a tool is `fn mcp name(...)`, with a `///` comment above it for its description",
+        "route" => "a route is `route GET /path { ... }`",
+        "get" | "post" | "put" | "patch" | "delete" if of_app => "a route is `route GET /path { ... }`",
+        "login_required" | "requires_auth" | "auth_required" | "auth" => "a check before routes is middleware, `routes / | signed_in { ... }`",
+        "cache" | "lru_cache" | "cached" | "memoize" => "keep the value in a variable at the top level, or use the plugin `memory_cache.qwer`",
+        "property" | "staticmethod" | "classmethod" | "dataclass" => "there are no classes: a `type` says what a record holds, and functions take it",
+        _ => return None,
+    })
 }

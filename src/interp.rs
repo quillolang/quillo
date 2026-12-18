@@ -9977,9 +9977,8 @@ impl Interp {
         (td.ty.optional && matches!(x, Value::Nil))
             || td.ty.names.iter().any(|n| {
                 if n.starts_with('"') {
-                    let want: String = serde_json::from_str(n).unwrap_or_default();
                     // Trusted CSS is the text it is (FEEDBACK79.md, Q-1250; branch feedback72-81).
-                    matches!(x, Value::Str(s) | Value::Css(s) if **s == *want)
+                    matches!(x, Value::Str(s) | Value::Css(s) if crate::record::is_choice(n, s))
                 } else if self.types.contains_key(n) {
                     self.named_fits(n, x, lenient, depth + 1)
                 } else {

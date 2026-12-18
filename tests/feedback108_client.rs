@@ -476,6 +476,42 @@ route GET / = <html><body><Panel/></body></html>
         assert!(!r.to_string().contains("51"), "{r}");
     }
 
+    const PAGE_LISTS: &str = r#"type Idle = { phase: "idle" }
+type Done = { phase: "done", rows: list<str> }
+type Load = Idle | Done
+
+fn show(s: Load) -> str {
+    return s.phase
+}
+
+component Panel() {
+    state said = ""
+    <div>
+        <i class="row">a</i><i class="row">b</i>
+        <button id="nodes" onclick={() => { for row in js("document.querySelectorAll", ".row") { said = said + row.textContent } }}>nodes</button>
+        <button id="none" onclick={() => { for row in js("document.querySelectorAll", ".nothing") { said = said + "!" } }}>none</button>
+        <button id="map" onclick={() => { for [k, v] in { x: 1, y: 2 } { said = said + k + str(v) } }}>map</button>
+        <button id="union" onclick={() => { said = show({ phase: "done" }) }}>union</button>
+        <p id="s">{said}</p>
+    </div>
+}
+
+route GET / = <html><body><Panel/></body></html>
+"#;
+
+    /// What the page gives as a list is looped by its items, a map as before (FEEDBACK76.md,
+    /// Q-1130), and a union's reason is the member's whose tag the value has (FEEDBACK74.md,
+    /// Q-1045; branch open-checks).
+    #[test]
+    fn a_node_list_is_looped_by_its_elements() {
+        let d = Dir::new("q1130", &[("main.qwe", PAGE_LISTS)]);
+        let s = Served::new(&d, &["--no-check"]);
+        let Some(r) = clicked(&s, &["#nodes", "#none", "#map", "#union"], &["", "", "", ""]) else { return };
+        let said = lines(&r, "said").join("\n");
+        assert_eq!(r["shown"], serde_json::json!(["ab", "ab", "abx1y2", "abx1y2"]), "{r}");
+        assert!(!said.contains("has no field") && said.contains("`rows` is missing"), "{said}");
+    }
+
     /// The server says a component's prop as a prop too.
     #[test]
     fn the_server_says_prop() {
