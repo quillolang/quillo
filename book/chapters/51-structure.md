@@ -88,8 +88,8 @@ losing its orders at each restart.
   error when two are: `` `lib/helpers` could be lib/helpers.qwe or lib/helpers.rs:
   write the one you mean with its extension ``. Written with its extension, in any case
   (`MAIN.QWE`, `x.RS`), it is that file only. A file that is not there is one error at
-  its line, with a file near it: `cannot read lib/helper.qwe: No such file or directory
-  (os error 2) (did you mean lib/helpers.qwe?)`.
+  its line, with a file near it: `there is no file lib/helper.qwe (paths count
+  from the program's folder, /srv/app) (did you mean lib/helpers.qwe?)`.
 - **The main file lists the parts, and each part takes what it calls.** One list in one
   place shows the whole program at a glance, and its order says what comes first. A
   part's own `use` lines say what it depends on.

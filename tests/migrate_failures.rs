@@ -60,7 +60,7 @@ fn a_file_where_the_folder_should_be_is_named() {
     let d = dir("a-file");
     std::fs::write(d.join("migrations"), "not a folder").unwrap();
     let mut it = load(&d, "db.open(\"app.db\")\n");
-    says(eval(&mut it, "db.migrate()"), "Not a directory");
+    says(eval(&mut it, "db.migrate()"), "migrations: it is a file, not a folder");
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn a_folder_it_may_not_read_is_named() {
     std::fs::create_dir(&folder).unwrap();
     let mut it = load(&d, "db.open(\"app.db\")\n");
     let _shut = Mode::set(&folder, 0o000);
-    says(eval(&mut it, "db.migrate()"), "Permission denied");
+    says(eval(&mut it, "db.migrate()"), "migrations: permission denied");
 }
 
 #[test]
@@ -83,7 +83,8 @@ fn a_migration_it_may_not_read_is_named_and_nothing_runs() {
     let shut = Mode::set(&d.join("migrations/002_shut.sql"), 0o000);
     let got = eval(&mut it, "db.migrate()");
     says(got.clone(), "cannot read");
-    says(got, "002_shut.sql: Permission denied");
+    assert!(!got.contains("os error"), "{}", got);
+    says(got, "002_shut.sql: permission denied");
     assert_eq!(eval(&mut it, "len(db.query(\"select name from sqlite_master where name = 'one'\"))"), "0", "no file ran");
     drop(shut);
     assert_eq!(eval(&mut it, "db.migrate()"), r#"["001_ok.sql", "002_shut.sql"]"#);

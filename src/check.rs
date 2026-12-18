@@ -4319,7 +4319,8 @@ fn check_file_budgeted(path: &Path, overrides: HashMap<PathBuf, String>, opts: O
                 file: path.display().to_string(),
                 line: 0,
                 severity: Severity::Error,
-                message: format!("cannot read file: {}", e),
+                // Q-1654, as `modules::unread_use` says it.
+                message: format!("cannot read file: {}", crate::builtins::io_words(&e)),
             });
             // A mounted program or a service past what a check reads, which its start reads
             // (`untaken_at_load`; FEEDBACK83.md, Q-1300, found by the coverage tests of 0038a97;
@@ -6504,7 +6505,7 @@ impl Checker {
         // (`modules::FOLDER_SHOWN`), never where a check is confined or a run's message may reach
         // a page.
         let folder = (!self.confined && crate::modules::FOLDER_SHOWN.load(std::sync::atomic::Ordering::Relaxed)).then(|| base.canonicalize().unwrap_or_else(|_| base.to_path_buf()));
-        let said = if past { format!("cannot read {}: {}", shown, e) } else { crate::modules::unread_use(base, path, implied, &e, folder.as_deref(), names, (written, Path::new(&**file))) };
+        let said = if past { format!("cannot read {}: {}", shown, crate::builtins::io_words(&e)) } else { crate::modules::unread_use(base, path, implied, &e, folder.as_deref(), names, (written, Path::new(&**file))) };
         let hint = if said.contains(" is a folder: ") { String::new() } else { hint };
         let message = format!("{}{}", said, hint);
         if past {
@@ -19610,8 +19611,15 @@ impl Checker {
             }
         }
         if sig.builtin && matches!(sig.name.as_str(), "t" | "t_html") && args.len() == arg_exprs.len() {
-            if let (Some(Expr::Lit(Lit::Str(key))), Some(Expr::Map(given))) = (arg_exprs.first(), arg_exprs.get(1)) {
-                let given: Vec<&str> = given.iter().map(|(k, _)| k.as_str()).collect();
+            // No values at all is said too: `t("hi")` of "Hi {name}" showed the braces, and the run
+            // says nothing where none were given, as a program may read the text itself
+            // (FEEDBACK108.md, Q-1656; branch feedback108-rest).
+            let given = match arg_exprs.get(1) {
+                Some(Expr::Map(given)) => Some(given.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()),
+                None => Some(Vec::new()),
+                Some(_) => None,
+            };
+            if let (Some(Expr::Lit(Lit::Str(key))), Some(given)) = (arg_exprs.first(), given) {
                 let said = self.tr_texts.get(&**key).and_then(|texts| texts.iter().find_map(|(locale, text)| crate::i18n::placeholder_missing(key, locale, text, &given).map(|w| (w, locale.clone()))));
                 if let Some((w, locale)) = said {
                     self.warn(w);

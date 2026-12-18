@@ -813,17 +813,35 @@ impl Conn {
     }
 
     pub fn batch(&mut self, sql: &str) -> Result<(), String> {
+        self.batch_counted(sql).map_err(|(e, _)| e)
+    }
+
+    /// `batch`, and with an error which of the text's statements it is of, counted from 0: each gives
+    /// one result, and a statement's error is given as its own result is read (the driver keeps it
+    /// from the reading before). None in a text with a `call`, which gives any number of results. For
+    /// a migration, which says the statement and its line (FEEDBACK108.md, Q-1659; branch
+    /// feedback108-rest).
+    pub fn batch_counted(&mut self, sql: &str) -> Result<(), (String, Option<usize>)> {
         let scan = crate::sql::scan(crate::sql::Dialect::Mysql, sql);
         // A migration's `||` too (found in review).
-        self.bars(&scan)?;
-        let r = run(self.conn().query_drop(sql));
+        self.bars(&scan).map_err(|e| (e, None))?;
+        let mut at = 0;
+        let r = run(async {
+            let mut results = self.conn().query_iter(sql).await?;
+            while !results.is_empty() {
+                results.for_each(drop).await?;
+                at += 1;
+            }
+            results.drop_result().await
+        });
         self.changed(&scan);
         // Quillo's own `begin`, `commit`, `rollback` (the program's are refused); and a
         // migration's schema, which commits as it runs there, so not in a transaction after.
         let after = crate::sql::in_tx_after(&scan, self.2);
         let server = self.conn().last_ok_packet().map_or(true, |ok| ok.status_flags().contains(mysql_async::consts::StatusFlags::SERVER_STATUS_IN_TRANS));
         self.2 = if r.is_ok() { after && server } else { self.2 && after };
-        r.map_err(|e| self.failed(e))
+        let calls = || scan.stmts.iter().any(|s| sql.get(s.start..s.start + 4).is_some_and(|w| w.eq_ignore_ascii_case("call")));
+        r.map_err(|e| (self.failed(e), (!calls()).then_some(at)))
     }
 
     /// The error's message; a deadlock (1213, which rolls the whole

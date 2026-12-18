@@ -5326,7 +5326,7 @@ impl Interp {
 
     pub fn load_file(&mut self, path: &Path) -> Result<Value, QuilloError> {
         let src = crate::error::read_source(path)
-            .map_err(|e| QuilloError::new(format!("cannot read {}: {}", path.display(), e), 0))?;
+            .map_err(|e| QuilloError::new(format!("cannot read {}: {}", path.display(), crate::builtins::io_words(&e)), 0))?;
         if let Ok(p) = path.canonicalize() {
             // Its private names' tags count from its folder, wherever it was started from
             // (FEEDBACK55.md, Q-807; branch feedback55).

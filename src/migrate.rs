@@ -28,7 +28,9 @@ fn files(dir: &Path, judge: Judge<'_>) -> Result<Vec<(String, String)>, String> 
             "cannot read {}: there is no such folder (git keeps no empty folder: put the first migration in it, or a .gitkeep, which is not read)",
             dir.display()
         ),
-        _ => format!("cannot read {}: {}", dir.display(), e),
+        // In words, as a file builtin says it (FEEDBACK108.md, Q-1654; branch feedback108-rest).
+        _ if std::fs::metadata(dir).is_ok_and(|m| !m.is_dir()) => format!("cannot read {}: it is a file, not a folder", dir.display()),
+        _ => format!("cannot read {}: {}", dir.display(), crate::builtins::io_words(&e)),
     })?;
     let mut out = Vec::new();
     for e in entries.flatten() {
@@ -56,7 +58,7 @@ fn files(dir: &Path, judge: Judge<'_>) -> Result<Vec<(String, String)>, String> 
 /// the two had the file read be another than the one judged (FEEDBACK83.md, Q-1300, found by review
 /// 6 of aebe60e; branch feedback82-85).
 fn read_judged(path: &Path, judge: Judge<'_>) -> Result<String, String> {
-    let cannot = |e: std::io::Error| format!("cannot read {}: {}", path.display(), e);
+    let cannot = |e: std::io::Error| format!("cannot read {}: {}", path.display(), crate::builtins::io_words(&e));
     let real = std::fs::canonicalize(path).map_err(cannot)?;
     let mut o = std::fs::OpenOptions::new();
     o.read(true);
@@ -174,9 +176,9 @@ pub fn draft_name(existing: &[String], tables: &[String]) -> String {
 /// over. A draft already there is the developer's to take or delete first: its number is the
 /// one a new draft would have.
 pub fn write_draft(dir: &Path, tables: &[String], text: &str) -> Result<std::path::PathBuf, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {}", dir.display(), e))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {}", dir.display(), crate::builtins::io_words(&e)))?;
     let mut existing = Vec::new();
-    for e in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))?.flatten() {
+    for e in std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {}", dir.display(), crate::builtins::io_words(&e)))?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.ends_with(".sql.draft") {
             return Err(format!("{} is a draft already: take `.draft` off its name to have `db.migrate()` run it, or delete it, then draft again", dir.join(&name).display()));
@@ -532,6 +534,11 @@ impl Failed {
     /// rolled back)", or for a syntax error, its line and column: "migrations/002_b.sql:1:8: near
     /// \"tabel\": syntax error" (FEEDBACK108.md, Q-1659; branch feedback107-109).
     fn said(self, path: &str, text: &str, d: crate::sql::Dialect) -> String {
+        // What became of the file: MySQL commits a schema change as it runs.
+        let then = match d {
+            crate::sql::Dialect::Mysql => "on MySQL, its schema changes before the failure stay: they commit as they run",
+            _ => "the file was rolled back",
+        };
         let line_col = |b: usize| {
             let b = b.min(text.len());
             let before = &text[..b];
@@ -563,9 +570,10 @@ impl Failed {
                     Some((i, _)) => format!("{}…", &one[..i]),
                     None => one,
                 };
-                format!("{}:{}: {} (in `{}`; the file was rolled back){}", path, l, why, one, code)
+                format!("{}:{}: {} (in `{}`; {}){}", path, l, why, one, then, code)
             }
-            (Some(at), None) => format!("{}:{}: {} (the file was rolled back){}", path, line_col(at).0, why, code),
+            (Some(at), None) => format!("{}:{}: {} ({}){}", path, line_col(at).0, why, then, code),
+            (None, None) if matches!(d, crate::sql::Dialect::Mysql) => format!("{}: {} ({})", path, self.why, then),
             (None, None) => format!("{}: {}", path, self.why),
         }
     }
@@ -875,7 +883,14 @@ fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own:
                 continue;
             }
             c.batch("start transaction")?;
-            let done = c.batch(text).and_then(|_| {
+            // The statement that failed, where its place among the results says it (FEEDBACK108.md,
+            // Q-1659; branch feedback108-rest).
+            let mut stmt = None;
+            let done = c.batch_counted(text).map_err(|(e, at)| {
+                stmt = at.and_then(|n| crate::sql::scan(crate::sql::Dialect::Mysql, text).stmts.get(n).map(|st| (st.start, st.end)));
+                e
+            });
+            let done = done.and_then(|_| {
                 record(c, "insert into _quillo_migrations (name, sha256, applied_at) values (?, ?, cast(now() as char))", &[Value::str(&key), Value::str(&hash)], false)
             });
             match done {
@@ -888,7 +903,7 @@ fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own:
                 }
                 Err(e) => {
                     let _ = c.batch("rollback");
-                    return Err(format!("{}{}: {} (on MySQL, its schema changes before the failure stay: they commit as they run)", shown, name, e));
+                    return Err(Failed { why: e, at: None, stmt }.said(&format!("{}{}", shown, name), text, crate::sql::Dialect::Mysql));
                 }
             }
         }

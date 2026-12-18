@@ -1690,7 +1690,9 @@ database, and are additionally held per file when a `quillo.confirmed` *(since 0
 - `db.migrate()` takes turns through a named lock (`get_lock`). A migration may change
   the schema, but such a statement commits at once in MySQL (outside the refusal above),
   so a migration that fails part way keeps what it did before the failure: put one
-  change in each file.
+  change in each file. The error names the file, and the failed statement with its line
+  *(the statement since 0.9.6)*, except in a file with a `call`, whose results do not
+  say which statement failed.
 - A database per tenant: `mysql://host/app_{tenant}`, made when the program makes the
   tenant, and listed by `db.tenants()`.
 - TLS is required for a server on another machine, with its certificate and name

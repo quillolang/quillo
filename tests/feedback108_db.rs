@@ -397,6 +397,49 @@ fn q1659_a_migration_names_its_file_line_and_statement() {
     assert_eq!(out, "[\"_quillo_migrations\", \"a\"]\n");
 }
 
+/// On MySQL too, the failed statement and its line, where its place among the results says it; the
+/// file alone with a `call`, whose results do not (branch feedback108-rest).
+#[cfg(feature = "mysql")]
+#[test]
+fn q1659_a_mysql_migration_names_its_line_and_statement() {
+    const MANY: &str = concat!(
+        "do 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\n",
+        "do 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\n",
+        "do 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\n",
+        "do 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndo 1;\ndrop table bb;"
+    );
+    let Some(my) = support::mariadb("f108i-mig") else { return };
+    let stay = "on MySQL, its schema changes before the failure stay: they commit as they run";
+    let cases: [(&str, String); 10] = [
+        ("create table b (id int);\ninsert into b (id) values (1);\ninsert into bb (id) values (2);\ninsert into b (id) values (3);\n", format!("migrations/002_b.sql:3: Table 'f108_0.bb' doesn't exist [42S02, 1146] (in `insert into bb (id) values (2)`; {})", stay)),
+        // The first, the last, and the only one.
+        ("insert into bb values (1);\ncreate table c (id int);\n", format!("migrations/002_b.sql:1: Table 'f108_1.bb' doesn't exist [42S02, 1146] (in `insert into bb values (1)`; {})", stay)),
+        ("create table c (id int);\n-- then\ninsert into bb\n  values (1)", format!("migrations/002_b.sql:3: Table 'f108_2.bb' doesn't exist [42S02, 1146] (in `insert into bb values (1)`; {})", stay)),
+        ("drop table bb;", format!("migrations/002_b.sql:1: Unknown table 'f108_3.bb' [42S02, 1051] (in `drop table bb`; {})", stay)),
+        // A `;` in text and a comment is no statement's end.
+        ("create table c (s text);\ninsert into c values ('a;b'); /* x; y */ insert into bb values (1);", format!("migrations/002_b.sql:2: Table 'f108_4.bb' doesn't exist [42S02, 1146] (in `insert into bb values (1)`; {})", stay)),
+        // After statements that give rows, one of them with none.
+        ("select 1;\nselect 2 from a;\ninsert into bb values (1);", format!("migrations/002_b.sql:3: Table 'f108_5.bb' doesn't exist [42S02, 1146] (in `insert into bb values (1)`; {})", stay)),
+        ("call nothing_there();\n", format!("migrations/002_b.sql: PROCEDURE f108_6.nothing_there does not exist [42000, 1305] ({})", stay)),
+        // A `select` that fails as its second row is read, with a statement after it.
+        ("insert into a values (1), (2);\nselect 1;\nselect json_value(id, '$') + (select id from a where a.id >= b.id) from a b order by id desc;\ninsert into a values (3);\n", format!("migrations/002_b.sql:3: Subquery returns more than 1 row [21000, 1242] (in `select json_value(id, '$') + (select id from a where a.id >=…`; {})", stay)),
+        // Counted with 40 statements before it.
+        (MANY, format!("migrations/002_b.sql:41: Unknown table 'f108_8.bb' [42S02, 1051] (in `drop table bb`; {})", stay)),
+        // A row refused as it ran, not as it was made.
+        ("insert into a (id) values (1);\ninsert into a (id) values (1);\n", format!("migrations/002_b.sql:2: Duplicate entry '1' for key 'PRIMARY' [23000, 1062] (in `insert into a (id) values (1)`; {})", stay)),
+    ];
+    for (i, (text, want)) in cases.iter().enumerate() {
+        let url = my.url(&format!("f108_{}", i));
+        let got = migrate_said(&format!("mymig-{}", i), &url, &[("migrations/001_a.sql", "create table a (id int primary key);\n"), ("migrations/002_b.sql", text)]);
+        assert_eq!(got, *want, "case {}", i);
+    }
+    // What works still does: rows, several statements, a comment at the end, and text with `;`.
+    let url = my.url("f108_ok");
+    let d = Dir::new("mymig-ok", &[("main.qwe", &format!("db.open({:?})\nprint(db.migrate())\nprint(db.query(\"select s from c order by s\") | map(r => r.s))\nprint(db.migrate())\n", url)), ("migrations/001_a.sql", "create table c (s varchar(9));\nselect 1;\ninsert into c values ('a;b');\nselect s from c;\ninsert into c values ('z');\n-- the end\n")]);
+    let (_, out, err) = d.quillo(&["run", "--no-check", "main.qwe"], &[]);
+    assert_eq!(out, "[\"001_a.sql\"]\n[\"a;b\", \"z\"]\n[]\n", "{}", err);
+}
+
 // ---- PostgreSQL (Q-1658, Q-1659, Q-1663, Q-1665, Q-1666, Q-1667) ----------------------------
 
 #[test]

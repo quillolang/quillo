@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`quillo check` says when a translation is asked for with none of the values it uses** (`FEEDBACK108`, `Q-1656`). With `translations({ en: { hi: "Hi {name}" } })`, `t("hi")` showed `Hi {name}` and nothing said so; the warning was only for a call that gave some values and missed one. Only where the table and the key are written out; the run says nothing, as a program may read the text itself.
+- **On MySQL, a failed migration names the statement and its line** (`FEEDBACK108`, `Q-1659`), as on SQLite: ``migrations/002_b.sql:3: Table 'app.bb' doesn't exist [42S02, 1146] (in `insert into bb (id) values (2)`; on MySQL, its schema changes before the failure stay: they commit as they run)``. The file alone, as before, where it has a `call`: its results do not say which statement failed.
+
+### Fixed
+
+- **A source, or a migration, that cannot be read is said in words** (`FEEDBACK108`, `Q-1654`): `cannot read lib/x.qwe: permission denied`, where `quillo check`, `run` and `fix` still gave the system's `Permission denied (os error 13)` for an imported file, the program itself and a migration's folder or file.
+
 ## 0.9.5 (2026-12-18)
 
 **Upgrading:** `quillo check` refuses a lambda or a local `fn` that reads a `let` written below it, and a `let` below such a function of a name it already uses from outside (see Changed): `quillo run` checks first, so a program that does either stops until the `let` is moved up or one name is renamed (none of 7,016 programs looked at does). A phone app is no longer built from a folder that holds a private key: keep the key out of the folder, or name a file meant for everyone in app.toml's `bundle` (see Security). After a phone is restored from a backup, the person signs in again. An Android debug build takes launch scripts only through `mobile/android/launch.sh`. An iOS build for the App Store, or with the new `--release`, cannot be opened in Safari's inspector: debug with a simulator or a plain `--device` build. **If you published a phone app built from a folder with a private key in it, that key is out: replace it wherever it is used.**

@@ -203,7 +203,9 @@ pub fn unread_use(base: &Path, path: &str, implied: bool, e: &std::io::Error, fo
         };
     }
     if e.kind() != std::io::ErrorKind::NotFound {
-        return format!("cannot read {}: {}", shown, e);
+        // The system's refusal in words, with no "(os error N)", here and where a source is read again
+        // (FEEDBACK108.md, Q-1654; branch feedback108-rest).
+        return format!("cannot read {}: {}", shown, crate::builtins::io_words(e));
     }
     let none = if implied { format!("there is no file {0}.qwe, {0}.qwer or {0}.rs", stem) } else { format!("there is no file {}", shown) };
     if written.starts_with("./") || written.starts_with("../") {
@@ -778,7 +780,7 @@ fn script_line(all: &[Respell], file: &str, line: u32) -> Result<String, String>
     if let Some(r) = all.iter().find(|r| r.file == file && r.line == line) {
         return Ok(r.written());
     }
-    let text = crate::error::read_source(file).map_err(|e| format!("cannot read {}: {}", crate::confirm::escaped(file), e))?;
+    let text = crate::error::read_source(file).map_err(|e| format!("cannot read {}: {}", crate::confirm::escaped(file), crate::builtins::io_words(&e)))?;
     let mut lines = text.lines().skip(line as usize - 1);
     let first = lines.next().unwrap_or("").trim();
     Ok(match lines.next().map(str::trim).filter(|n| n.starts_with("use ") && !first.contains(" use ")) {
@@ -922,7 +924,7 @@ pub fn fix(main: &Path) -> Result<Vec<String>, String> {
     // whose routes are then held, which is said after (`confirm::fix_note`).
     let before = if a.untaken.is_empty() { None } else { crate::confirm::left_unconfirmed(main) };
     // A file as it stands: as this has left it, or as it is.
-    let read = |files: &Written, f: &str| files.get(f).map_or_else(|| crate::error::read_source(f).map_err(|e| format!("cannot read {}: {}", crate::confirm::escaped(f), e)), Ok);
+    let read = |files: &Written, f: &str| files.get(f).map_or_else(|| crate::error::read_source(f).map_err(|e| format!("cannot read {}: {}", crate::confirm::escaped(f), crate::builtins::io_words(&e))), Ok);
     let mut respell = a.respell.clone();
     respell.sort_by(|x, y| (&x.file, x.line).cmp(&(&y.file, y.line)));
     respell.dedup_by(|x, y| (&x.file, x.line) == (&y.file, y.line));

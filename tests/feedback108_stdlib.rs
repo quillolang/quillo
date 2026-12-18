@@ -819,6 +819,68 @@ mod q1654_the_os_in_words {
         stops("q1654-tr", "translations(\"nolocales\")\n", "main.qwe:1: `translations`: cannot read ./nolocales: no such folder");
     }
 
+    /// A source that is there and cannot be read: the import's line, the program itself and a
+    /// `use`, by `check`, `run` and `fix`, with no "(os error 13)" (branch feedback108-rest).
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root reads whatever its mode says.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("this test needs a user that is not root");
+            return;
+        }
+        let d = Dir::new("q1654-locked", &[("imp.qwe", b"import lib/x.qwe use f\nprint(f())\n"), ("use.qwe", b"use \"lib/x.qwe\"\nprint(f())\n"), ("lib/x.qwe", b"fn f() = 1\n"), ("m.qwe", b"print(1)\n"), ("ok.qwe", b"print(2)\n")]);
+        for f in ["lib/x.qwe", "m.qwe"] {
+            std::fs::set_permissions(d.0.join(f), std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        for (cmd, want) in [
+            (["check", "imp.qwe"], "imp.qwe:1: error: cannot read lib/x.qwe: permission denied\n"),
+            (["run", "imp.qwe"], "imp.qwe:1: error: cannot read lib/x.qwe: permission denied\n"),
+            (["check", "use.qwe"], "use.qwe:1: error: cannot read lib/x.qwe: permission denied\n"),
+            (["run", "use.qwe"], "use.qwe:1: error: cannot read lib/x.qwe: permission denied\n"),
+            (["fix", "imp.qwe"], "imp.qwe:1: cannot read lib/x.qwe: permission denied\n"),
+            (["check", "m.qwe"], "m.qwe: error: cannot read file: permission denied\n"),
+            (["run", "m.qwe"], "m.qwe: error: cannot read file: permission denied\n"),
+        ] {
+            let (ok, out, err) = d.quillo(&cmd);
+            let said = format!("{}{}", out, err);
+            assert!(!ok && said.contains(want) && !said.contains("os error"), "{:?}: {}", cmd, said);
+        }
+        // Readable again, it runs.
+        std::fs::set_permissions(d.0.join("lib/x.qwe"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(d.quillo(&["run", "imp.qwe"]).1, "1\n");
+        assert_eq!(d.quillo(&["run", "ok.qwe"]).1, "2\n");
+    }
+
+    /// A migration's folder or file that cannot be read, in words.
+    #[cfg(unix)]
+    #[test]
+    fn a_migration_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("this test needs a user that is not root");
+            return;
+        }
+        let d = Dir::new("q1654-mig", &[("main.qwe", b"db.open(\":memory:\")\nprint(db.migrate(\"m\"))\n"), ("m/001_a.sql", b"create table a (id int);\n"), ("file.qwe", b"db.open(\":memory:\")\nprint(db.migrate(\"file.qwe\"))\n")]);
+        let said = |main: &str| {
+            let (_, out, err) = d.quillo(&["run", "--no-check", main]);
+            format!("{}{}", out, err)
+        };
+        let mode = |f: &str, m: u32| std::fs::set_permissions(d.0.join(f), std::fs::Permissions::from_mode(m)).unwrap();
+        mode("m/001_a.sql", 0o000);
+        let one = said("main.qwe");
+        assert!(one.contains("001_a.sql: permission denied") && !one.contains("os error"), "{}", one);
+        mode("m/001_a.sql", 0o644);
+        mode("m", 0o000);
+        let folder = said("main.qwe");
+        mode("m", 0o755);
+        assert!(folder.contains("cannot read") && folder.contains("permission denied") && !folder.contains("os error"), "{}", folder);
+        let file = said("file.qwe");
+        assert!(file.contains("file.qwe: it is a file, not a folder") && !file.contains("os error"), "{}", file);
+        assert!(said("main.qwe").contains("001_a.sql"));
+    }
+
     #[test]
     fn a_missing_program_is_said_one_way() {
         let d = Dir::new("q1654-cmd", &[("other.qwe", b"print(1)\n")]);
@@ -881,6 +943,24 @@ mod q1656_a_translation_missing_its_value {
         assert!(said.contains("main.qwe:2: warning: translation `hi` (en) uses {name}, and `t(\"hi\", …)` gives no `name` (it gives `nam`)\n"), "{}", said);
         assert!(said.contains("main.qwe:4: warning: translation `bye` (en) uses {x}, and `t(\"bye\", …)` gives no `x` (it gives `name`)\n"), "{}", said);
         assert_eq!(said.matches("warning: translation").count(), 3, "{}", said);
+    }
+
+    /// A key written out with no values at all, whose text has a placeholder: `t("hi")` showed
+    /// "Hi {name}" and neither check nor the run said so (branch feedback108-rest). Said once a
+    /// call, by check alone; nothing where the text has none, the values are not written out, or the
+    /// key is not the table's.
+    #[test]
+    fn check_warns_where_no_values_are_given() {
+        let src = "translations({en: {hi: \"Hi {name}\", plain: \"Plain\", odd: \"{} { a } {\", é: \"é {n}\"}, fr: {hi: \"Salut\"}})\nlet vals = {name: \"a\"}\nprint(t(\"hi\"))\nprint(t(\"plain\"))\nprint(t(\"odd\"))\nprint(t(\"nope\"))\nprint(t(\"hi\", vals))\nprint(t(\"hi\", {}))\nprint(t(\"é\"))\nlet k = \"hi\"\nprint(t(k))\n";
+        let said = check("q1656-none", src);
+        for line in [3, 8] {
+            assert!(said.contains(&format!("main.qwe:{}: warning: translation `hi` (en) uses {{name}}, and `t(\"hi\", …)` gives no `name` (it gives none)\n", line)), "{}", said);
+        }
+        assert!(said.contains("main.qwe:9: warning: translation `é` (en) uses {n}, and"), "{}", said);
+        assert_eq!(said.matches("warning: translation").count(), 3, "{}", said);
+        let (out, err) = run_in("q1656-none-run", src, &[]);
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["Hi {name}", "Plain", "{} { a } {", "nope", "Hi a", "Hi {name}", "é {n}", "Hi {name}"]);
+        assert!(!err.contains("gives no `n`"), "{}", err);
     }
 
     /// Where check told of the key, the run says nothing more (found in review of slice H).
