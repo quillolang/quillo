@@ -264,11 +264,12 @@ pub mod fuzzing {
 
 // ---- arguments ---------------------------------------------------------
 
+/// What was given, for a message: a text as it is written, else the kind and the value, `int 5`, as
+/// the other builtins say it (FEEDBACK108.md, Q-1653; branch feedback108-rest).
 fn got(v: Option<&Value>) -> String {
     match v {
         Some(v @ (Value::Str(_) | Value::Css(_))) => v.repr(),
-        Some(v) => v.type_name().into(),
-        None => "nothing".into(),
+        v => crate::builtins::got_said(v),
     }
 }
 

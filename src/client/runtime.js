@@ -1442,18 +1442,32 @@ function argty(v, names, opt, p, name) {
   if (f === undefined) fail(`argument \`${p}\` of \`${name}\` must be ${tyText(names, opt)}, got ${typeName(v)} ${short(v)}${lacks(v, names, opt)}`);
   return f;
 }
-// A view's typed prop, checked as the view is made (the compiler says why not on each value).
-// Where it asks for a float, it is read as one from then on: a whole number its parent gives
-// later too (Q-2091).
+// A view's typed prop, checked as the view is made, and each time a new value comes after, as a
+// component's is (see `propty`): a view made with `n: 1` whose parent then gave it `"5"` showed
+// `51`, and nothing said so (FEEDBACK108.md, Q-1689; branch feedback108-rest). But not a null that
+// comes after: a view waits on its props as they load, and that was said again at each. Where it
+// asks for a float, a whole number is read as one (Q-2091).
 function viewty(p, k, names, opt, name) {
-  const v = p[k], out = argty(v, names, opt, k, name);
-  if (!asksFloat(names)) return;
-  const d = Object.getOwnPropertyDescriptor(p, k), get = d && d.get;
-  if (get && d.configurable && !get.$fl) {
-    const read = function () { const x = get.call(p), f = widened(x, names); return f === undefined ? x : f; };
-    read.$fl = true;
-    Object.defineProperty(p, k, { enumerable: true, configurable: true, get: read });
-  } else if (!get && out !== v) Object.defineProperty(p, k, { value: out, enumerable: true, configurable: true, writable: true });
+  let last = p[k], out = argty(last, names, opt, k, name);
+  const w = Writer, d = Object.getOwnPropertyDescriptor(p, k), get = d && d.get;
+  if (!get && out !== last) Object.defineProperty(p, k, { value: out, enumerable: true, configurable: true, writable: true });
+  if (!get || get.$ty || !d.configurable) return;
+  const read = function () {
+    const v = get.call(p);
+    if (v !== last) { out = v === null ? v : propFits(v, names, opt, k, name, w); last = v; }
+    return out;
+  };
+  read.$ty = true;
+  Object.defineProperty(p, k, { enumerable: true, configurable: true, get: read });
+}
+// The prop as its component reads it: itself, or the float a whole number is where a float is asked
+// for (FEEDBACK128.md, Q-2091; branch feedback123-130); refused where it is neither, with `w`, whose
+// markup gave it.
+function propFits(v, names, opt, k, name, w) {
+  if (tyOk(v, names, opt)) return v;
+  const f = widened(v, names);
+  if (f === undefined) fail(`prop \`${k}\` of <${name}> must be ${tyText(names, opt)}, got ${typeName(v)} ${short(v)}${lacks(v, names, opt)}${w && w.def ? ` (given by <${w.def.$name}>)` : ""}`);
+  return f;
 }
 // A typed prop of component (or view) `name`, `k` of props `p`: checked as it is made, and each
 // time a new value comes after, as the server checks it as it renders: a child made with `n: 5`
@@ -1463,22 +1477,14 @@ function viewty(p, k, names, opt, name) {
 // change.
 function propty(p, k, names, opt, name, i) {
   const w = i ? i.writer : Writer;
-  // The prop as the component reads it: itself, or the float a whole number is where a float is
-  // asked for (FEEDBACK128.md, Q-2091; branch feedback123-130).
-  const check = (v) => {
-    if (tyOk(v, names, opt)) return v;
-    const f = widened(v, names);
-    if (f === undefined) fail(`prop \`${k}\` of <${name}> must be ${tyText(names, opt)}, got ${typeName(v)} ${short(v)}${lacks(v, names, opt)}${w && w.def ? ` (given by <${w.def.$name}>)` : ""}`);
-    return f;
-  };
   let last = p[k];
-  let out = check(last);
+  let out = propFits(last, names, opt, k, name, w);
   const d = Object.getOwnPropertyDescriptor(p, k), get = d && d.get;
   // One that is no getter, made a float: kept as that.
   if (!get && out !== last) Object.defineProperty(p, k, { value: out, enumerable: true, configurable: true, writable: true });
   // Wrapped once: the same props made again (a remade island) keep the one check.
   if (!get || get.$ty || !d.configurable) return;
-  const checked = function () { const v = get.call(p); if (v !== last) { out = check(v); last = v; } return out; };
+  const checked = function () { const v = get.call(p); if (v !== last) { out = propFits(v, names, opt, k, name, w); last = v; } return out; };
   checked.$ty = true;
   Object.defineProperty(p, k, { enumerable: true, configurable: true, get: checked });
 }
@@ -4641,14 +4647,13 @@ function formatAmount(d, code, places, locName) {
   const num = moneyDigits(loc, [loc.decimal, loc.group], d);
   return pat.replace("-", () => loc.minus).replace("¤", () => sym).replace("#", () => num);
 }
-const moneyShort = (v) => (v === undefined ? "nothing" : `${typeName(v)} ${short(v)}`);
 // Trimmed as Rust's trim() trims (its White_Space, not JavaScript's \s), and a code
 // upper-cased in ASCII only, as on the server (found in review of FEEDBACK50's fixes).
 const rsTrim = (s) => s.replace(/^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g, "");
 const moneyCode = (c) => rsTrim(c).replace(/[a-z]/g, (x) => x.toUpperCase());
 function moneyCurrency(c, f, i) {
   c = un(c);
-  if (typeof c !== "string") fail(`\`${f}\` expects a currency code (a str) as argument ${i}, got ${moneyShort(c)}`);
+  if (typeof c !== "string") fail(`\`${f}\` expects a currency code (a str) as argument ${i}, got ${gotSaid(c)}`);
   const code = moneyCode(c), u = unitsOf(code);
   return u === null ? new Err(`unknown currency ${repr(c)}`) : { code, units: u };
 }
@@ -4656,7 +4661,7 @@ function moneyCurrency(c, f, i) {
 // exponent in text, no more decimals than the currency has, minor units that fit an int;
 // `exact` false for money.round (FEEDBACK50.md, Q-622 and Q-623; branch feedback50-fixes).
 function moneyArg(v, f, i, exact = true) {
-  const bad = (why) => fail(`\`${f}\` expects money ({ amount, currency }) as argument ${i}, got ${moneyShort(v)}${why}`);
+  const bad = (why) => fail(`\`${f}\` expects money ({ amount, currency }) as argument ${i}, got ${gotSaid(v)}${why}`);
   if (!isMap(v)) bad("");
   const c = hasOwn(v, "currency") ? un(v.currency) : null;
   if (typeof c !== "string") bad(": no currency");
@@ -4713,7 +4718,7 @@ function useMoney() { MONEY = { op: moneyOp, is: moneyIs, from: moneyFromData };
 function moneyMode(m, f, i = f === "money.round" ? 2 : 3) {
   m = un(m);
   if (isNil(m)) return "half_even";
-  if (typeof m !== "string") fail(`\`${f}\` expects a rounding mode (a str) as argument ${i}, got ${moneyShort(m)}`);
+  if (typeof m !== "string") fail(`\`${f}\` expects a rounding mode (a str) as argument ${i}, got ${gotSaid(m)}`);
   if (!["half_even", "half_up", "half_down", "up", "down", "ceiling", "floor"].includes(m)) fail(`\`${f}\`: unknown rounding ${JSON.stringify(m)} (one of ${ROUNDINGS})`);
   return m;
 }
@@ -4770,7 +4775,7 @@ function moneySame(a, b, verb) {
 function moneyLocale(l, f, i) {
   l = un(l);
   if (isNil(l)) { const d = i18n(); return d ? d.locale : "en-US"; }
-  if (typeof l !== "string") fail(`\`${f}\` expects a locale (a str) as argument ${i}, got ${moneyShort(l)}`);
+  if (typeof l !== "string") fail(`\`${f}\` expects a locale (a str) as argument ${i}, got ${gotSaid(l)}`);
   return l;
 }
 B.money = {
@@ -4785,14 +4790,14 @@ B.money = {
     // on the server (FEEDBACK14.md, Q-096; branch feedback14-fixes).
     else if (typeof amount === "string") { d = /[eE]/.test(amount) ? null : decParse(rsTrim(amount), false); if (d === null) return new Err(`not an amount: ${repr(amount)}`); }
     else if (typeof amount === "number" || amount instanceof Fl) fail("`money.of` takes a dec, an int or text, not a float: convert it with dec(x)");
-    else fail(`\`money.of\` expects an amount (a dec, int or str) as argument 1, got ${moneyShort(amount)}`);
+    else fail(`\`money.of\` expects an amount (a dec, int or str) as argument 1, got ${gotSaid(amount)}`);
     return moneyOfAmount(d, c, mode, "money.of", 3);
   },
   // An amount as the locale writes one, as src/money.rs's parse (FEEDBACK50.md, Q-624; branch
   // feedback50-fixes).
   parse: (text, currency, locale, mode) => {
     text = un(text);
-    if (typeof text !== "string") fail(`\`money.parse\` expects text as argument 1, got ${moneyShort(text)}`);
+    if (typeof text !== "string") fail(`\`money.parse\` expects text as argument 1, got ${gotSaid(text)}`);
     const c = moneyCurrency(currency, "money.parse", 2);
     if (c instanceof Err) return c;
     const d = moneyRead(text, c.code, localeData(moneyLocale(locale, "money.parse", 3)));
@@ -4801,7 +4806,7 @@ B.money = {
   from_minor: (n, currency) => {
     const c = moneyCurrency(currency, "money.from_minor", 2);
     if (c instanceof Err) return c;
-    if (!isInt(n) && typeof n !== "bigint") fail(`\`money.from_minor\` expects an int as argument 1, got ${moneyShort(n)}`);
+    if (!isInt(n) && typeof n !== "bigint") fail(`\`money.from_minor\` expects an int as argument 1, got ${gotSaid(n)}`);
     return moneyOf(new Dec(BigInt(n), c.units), c.code);
   },
   to_minor: (m) => bigChecked(moneyArg(m, "money.to_minor", 1).amount.m),
@@ -4813,7 +4818,7 @@ B.money = {
     if (factor instanceof Dec) f = factor;
     else if (isInt(factor) || typeof factor === "bigint") f = new Dec(BigInt(factor), 0);
     else if (typeof factor === "number" || factor instanceof Fl) fail("`money.mul` takes a dec or an int, not a float: convert it with dec(x)");
-    else fail(`\`money.mul\` expects a dec or an int as argument 2, got ${moneyShort(factor)}`);
+    else fail(`\`money.mul\` expects a dec or an int as argument 2, got ${gotSaid(factor)}`);
     return moneyIn(decRound(decMul(a.amount, f), a.units, moneyMode(mode, "money.mul")), a.code);
   },
   neg: (x) => { const a = moneyArg(x, "money.neg", 1); return moneyIn(new Dec(-a.amount.m, a.amount.s), a.code); },
@@ -4833,9 +4838,9 @@ B.money = {
       rs = ratios.map((v, k) => {
         if ((isInt(v) || typeof v === "bigint") && v >= 0) return new Dec(BigInt(v), 0);
         if (v instanceof Dec && v.m >= 0n) return v;
-        fail(`\`${F}\`: ratio ${k} must be an int or a dec, 0 or more, got ${moneyShort(v)}`);
+        fail(`\`${F}\`: ratio ${k} must be an int or a dec, 0 or more, got ${gotSaid(v)}`);
       });
-    } else fail(`\`${F}\` expects a list of ratios or a number of parts as argument 2, got ${moneyShort(ratios)}`);
+    } else fail(`\`${F}\` expects a list of ratios or a number of parts as argument 2, got ${gotSaid(ratios)}`);
     const s = Math.max(...rs.map((r) => r.s));
     const whole = rs.map((r) => r.m * p10(s - r.s));
     const total = whole.reduce((t, r) => t + r, 0n);
@@ -4858,7 +4863,7 @@ B.format_number = meta((x, locale, digits, mode) => {
   // branch feedback55).
   else if (Number.isSafeInteger(x) || typeof x === "bigint") d = new Dec(BigInt(x), 0);
   else if (typeof x === "number" || x instanceof Fl) { d = decFromFloat(numOf(x)); if (d === null) return display(x); }
-  else fail(`\`format_number\` expects a number as argument 1, got ${moneyShort(x)}`);
+  else fail(`\`format_number\` expects a number as argument 1, got ${gotSaid(x)}`);
   const loc = localeData(moneyLocale(locale, "format_number", 2));
   const rounding = isNil(mode) ? "half_up" : moneyMode(mode, "format_number", 4);
   // Below 0, and -0.0, keep the sign rounded to 0, as on the server and in Intl: -0.001 to two
@@ -4873,11 +4878,11 @@ B.format_number = meta((x, locale, digits, mode) => {
       // The first one set, as on the server (FEEDBACK55.md, Q-875; branch feedback55).
       const k = mkeys(digits).find((k) => k !== "min" && k !== "max");
       if (k !== undefined) fail(`\`format_number\`'s digits are \`{ min, max }\`, not \`${k}\``);
-      const get = (k) => { const v = digits[k]; if (isNil(v)) return null; if (!isInt(v)) fail(`\`format_number\`'s ${k} is an int, got ${moneyShort(v)}`); return clamp(v); };
+      const get = (k) => { const v = digits[k]; if (isNil(v)) return null; if (!isInt(v)) fail(`\`format_number\`'s ${k} is an int, got ${gotSaid(v)}`); return clamp(v); };
       min = get("min") ?? 0; max = get("max") ?? Math.max(min, 3);
       if (min > max) fail(`\`format_number\`: min ${min} is more than max ${max}`);
     } else if (isInt(digits)) min = max = clamp(digits);
-    else fail(`\`format_number\` expects an int or \`{ min, max }\` as argument 3, got ${moneyShort(digits)}`);
+    else fail(`\`format_number\` expects an int or \`{ min, max }\` as argument 3, got ${gotSaid(digits)}`);
     // A tie away from zero unless `mode` says (FEEDBACK50.md, Q-626; branch feedback50-fixes).
     d = decRound(d, max, rounding);
     while (d.s > min && d.m % 10n === 0n) d = new Dec(d.m / 10n, d.s - 1);
@@ -5526,7 +5531,7 @@ B.vec = {
     key = un(key);
     if (typeof key === "string") return rows.map((r) => isMap(r) && hasOwn(r, key) ? r[key] : null);
     if (isInt(key)) return rows.map((r) => Array.isArray(r) && key >= 0 && key < r.length ? r[key] : null);
-    fail(`\`vec.column\` expects a str or int key as argument 2, got ${typeName(key)}`);
+    fail(`\`vec.column\` expects a str or int key as argument 2, got ${gotSaid(key)}`);
   },
 };
 
@@ -5617,7 +5622,7 @@ function dtStampText(instant, frac, off) {
   return `${dtText(day)}T${dtPad(Math.floor(sec / 3600))}:${dtPad(Math.floor(sec % 3600 / 60))}:${dtPad(sec % 60)}${frac}${dtOffsetText(off)}`;
 }
 
-const dtGot = (v) => v === undefined ? "nothing" : typeof v === "string" ? JSON.stringify(v) : typeName(v);
+const dtGot = (v) => v === undefined ? "nothing" : typeof v === "string" ? JSON.stringify(v) : gotSaid(v);
 function dtDateArg(v, f, i) {
   const z = dtDate(v);
   if (z !== null) return z;

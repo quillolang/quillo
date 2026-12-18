@@ -6556,8 +6556,9 @@ impl<'a> Compiler<'a> {
             if let Some(ty) = &p.ty {
                 self.need_types_in(ty)?;
                 // A component's checked again when a new value comes (FEEDBACK108.md, Q-1689; branch
-                // feedback107-109). A view's as it is made, as before: its failed draws wait on its
-                // props as they load (FEEDBACK86-89), which a check on each value said again.
+                // feedback107-109). A view's too, but for a null that comes after: its failed draws
+                // wait on its props as they load (FEEDBACK86-89), which was said again at each (see
+                // `viewty`; branch feedback108-rest).
                 if self.ctx().view {
                     // `viewty`: `argty`, and the prop read as the float a whole number is (Q-2091).
                     let _ = writeln!(out, "W.viewty($p, {}, {}, {});", js_str(&p.name), ty_js(&Some(ty.clone())), fname);

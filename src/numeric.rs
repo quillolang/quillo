@@ -108,10 +108,6 @@ fn fail<T>(line: u32, msg: impl Into<String>) -> Result<T, Ctrl> {
     crate::interp::fail(line, msg)
 }
 
-fn tn(v: Option<&Value>) -> &'static str {
-    v.map_or("nothing", |v| v.type_name())
-}
-
 fn given(args: &[Value], i: usize) -> Option<&Value> {
     args.get(i).filter(|v| !matches!(v, Value::Nil))
 }
@@ -2462,7 +2458,7 @@ fn v_column(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
                 _ => Value::Nil,
             })
             .collect(),
-        other => return fail(line, format!("`vec.column` expects a str or int key as argument 2, got {}", tn(other))),
+        other => return fail(line, format!("`vec.column` expects a str or int key as argument 2, got {}", crate::builtins::got_said(other))),
     };
     Ok(Value::list(out))
 }

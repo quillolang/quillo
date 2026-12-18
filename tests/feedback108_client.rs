@@ -435,6 +435,47 @@ route GET / = <html><body><Panel/></body></html>
         assert!(!chrome_said.to_string().contains("51"), "{chrome_said}");
     }
 
+    const VIEW: &str = r#"view Count(n: int, part: float, label: str? = null) {
+    <p id="c">{n + 1}{" "}{part}{" "}{label ?? "none"}</p>
+}
+
+component Panel() {
+    state n = 1
+    state part = 1
+    state label = null
+    <div>
+        <button id="ok" onclick={() => { n = 7 }}>ok</button>
+        <button id="whole" onclick={() => { part = 3 }}>whole</button>
+        <button id="opt" onclick={() => { label = "é" }}>opt</button>
+        <button id="bad" onclick={() => { n = "5" }}>bad</button>
+        <button id="again" onclick={() => { n = 8 }}>again</button>
+        <button id="null" onclick={() => { n = null }}>null</button>
+        <Count n={n} part={part} label={label}/>
+    </div>
+}
+
+route GET / = <html><body><Panel/></body></html>
+"#;
+
+    /// A view's typed prop too (branch feedback108-rest): `"5"` for `n: int` showed `51` and nothing
+    /// was said. A good value after it is shown again; a float asked for reads a whole number as one;
+    /// a null that comes after is what the view's code makes of it, as before.
+    #[test]
+    fn a_views_new_value_of_the_wrong_type_is_refused() {
+        let d = Dir::new("q1689v", &[("main.qwe", VIEW)]);
+        assert!(d.quillo(&["check", "main.qwe"], &[]).status.success(), "{}", d.said(&["check", "main.qwe"]));
+        let s = Served::new(&d, &[]);
+        let Some(r) = clicked(&s, &["#ok", "#whole", "#opt", "#bad", "#again", "#null"], &["", "", "", "", "", ""]) else { return };
+        let said = lines(&r, "said");
+        assert_eq!(
+            said[..6],
+            ["== #ok".to_string(), "== #whole".into(), "== #opt".into(), "== #bad".into(), "quillo: prop `n` of <Count> must be int, got str \"5\" (given by <Panel>)".into(), "== #again".into()],
+            "{said:?}"
+        );
+        assert!(said.len() == 8 && said[6] == "== #null" && said[7].contains("cannot add null and int") && !said[7].contains("must be int"), "{said:?}");
+        assert!(!r.to_string().contains("51"), "{r}");
+    }
+
     /// The server says a component's prop as a prop too.
     #[test]
     fn the_server_says_prop() {

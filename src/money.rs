@@ -451,10 +451,6 @@ impl Money {
     }
 }
 
-fn tn(v: Option<&Value>) -> String {
-    v.map_or("nothing".into(), |v| format!("{} {}", v.type_name(), crate::interp::short(v)))
-}
-
 /// A currency code given as argument `i`: Ok(Err(..)) is an error value
 /// for an unknown one (it may come from data); a non-string is a mistake.
 fn currency(args: &[Value], i: usize, f: &str, line: u32) -> Result<Result<(String, u32), Value>, Ctrl> {
@@ -463,7 +459,7 @@ fn currency(args: &[Value], i: usize, f: &str, line: u32) -> Result<Result<(Stri
             let code = s.trim().to_ascii_uppercase();
             Ok(units_of(&code).map(|u| (code, u)).ok_or_else(|| Value::err(Value::str(format!("unknown currency {}", Value::Str(s.clone()).repr())))))
         }
-        other => fail(line, format!("`{}` expects a currency code (a str) as argument {}, got {}", f, i + 1, tn(other))),
+        other => fail(line, format!("`{}` expects a currency code (a str) as argument {}, got {}", f, i + 1, crate::builtins::got_said(other))),
     }
 }
 
@@ -480,7 +476,7 @@ fn money(args: &[Value], i: usize, f: &str, line: u32) -> Result<Money, Ctrl> {
 /// `money`, with `exact` false for `money.round`, which takes an amount made by hand with
 /// more decimals than its currency has.
 fn read(v: Option<&Value>, i: usize, f: &str, line: u32, exact: bool) -> Result<Money, Ctrl> {
-    let bad = |why: String| fail(line, format!("`{}` expects money ({{ amount, currency }}) as argument {}, got {}{}", f, i + 1, tn(v), why));
+    let bad = |why: String| fail(line, format!("`{}` expects money ({{ amount, currency }}) as argument {}, got {}{}", f, i + 1, crate::builtins::got_said(v), why));
     let Some(Value::Map(m)) = v else { return bad(String::new()) };
     let code = match m.get("currency") {
         Some(Value::Str(s) | Value::Css(s)) => s.trim().to_ascii_uppercase(),
@@ -520,7 +516,7 @@ fn mode(args: &[Value], i: usize, f: &str, line: u32) -> Result<Rounding, Ctrl> 
             Some(m) => Ok(m),
             None => fail(line, format!("`{}`: unknown rounding {:?} (one of {})", f, &**s, Rounding::NAMES)),
         },
-        other => fail(line, format!("`{}` expects a rounding mode (a str) as argument {}, got {}", f, i + 1, tn(other))),
+        other => fail(line, format!("`{}` expects a rounding mode (a str) as argument {}, got {}", f, i + 1, crate::builtins::got_said(other))),
     }
 }
 
@@ -560,7 +556,7 @@ fn of(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
             None => return Ok(Value::err(Value::str(format!("not an amount: {}", Value::Str(s.clone()).repr())))),
         },
         Some(Value::Float(_)) => return fail(line, "`money.of` takes a dec, an int or text, not a float: convert it with dec(x)"),
-        other => return fail(line, format!("`money.of` expects an amount (a dec, int or str) as argument 1, got {}", tn(other))),
+        other => return fail(line, format!("`money.of` expects an amount (a dec, int or str) as argument 1, got {}", crate::builtins::got_said(other))),
     };
     of_amount(amount, code, units, &args, 2, "money.of", line)
 }
@@ -598,7 +594,7 @@ fn parse(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     const F: &str = "money.parse";
     let text = match args.first() {
         Some(Value::Str(s) | Value::Css(s)) => s.clone(),
-        other => return fail(line, format!("`{}` expects text as argument 1, got {}", F, tn(other))),
+        other => return fail(line, format!("`{}` expects text as argument 1, got {}", F, crate::builtins::got_said(other))),
     };
     let (code, units) = match currency(&args, 1, F, line)? {
         Ok(c) => c,
@@ -681,7 +677,7 @@ fn from_minor(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     };
     let n = match args.first() {
         Some(Value::Int(n)) => *n,
-        other => return fail(line, format!("`money.from_minor` expects an int as argument 1, got {}", tn(other))),
+        other => return fail(line, format!("`money.from_minor` expects an int as argument 1, got {}", crate::builtins::got_said(other))),
     };
     let amount = Dec::new(n as i128, units).expect("an int's digits fit a decimal");
     Ok(Money { amount, code, units }.value())
@@ -798,7 +794,7 @@ fn mul(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
         Some(Value::Dec(d)) => *d,
         Some(Value::Int(n)) => Dec::from_i64(*n),
         Some(Value::Float(_)) => return fail(line, "`money.mul` takes a dec or an int, not a float: convert it with dec(x)"),
-        other => return fail(line, format!("`money.mul` expects a dec or an int as argument 2, got {}", tn(other))),
+        other => return fail(line, format!("`money.mul` expects a dec or an int as argument 2, got {}", crate::builtins::got_said(other))),
     };
     let mode = mode(&args, 2, "money.mul", line)?;
     let product = m.amount.mul(factor).map_err(dec_err(line))?;
@@ -862,12 +858,12 @@ fn allocate(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
                 match v {
                     Value::Int(n) if *n >= 0 => out.push(Dec::from_i64(*n)),
                     Value::Dec(d) if !d.is_negative() => out.push(*d),
-                    other => return fail(line, format!("`{}`: ratio {} must be an int or a dec, 0 or more, got {}", F, k, tn(Some(other)))),
+                    other => return fail(line, format!("`{}`: ratio {} must be an int or a dec, 0 or more, got {}", F, k, crate::builtins::got_said(Some(other)))),
                 }
             }
             out
         }
-        other => return fail(line, format!("`{}` expects a list of ratios or a number of parts as argument 2, got {}", F, tn(other))),
+        other => return fail(line, format!("`{}` expects a list of ratios or a number of parts as argument 2, got {}", F, crate::builtins::got_said(other))),
     };
     // The ratios as whole numbers of one scale.
     let scale = ratios.iter().map(|r| r.scale()).max().unwrap_or(0);
@@ -915,7 +911,7 @@ fn locale_arg(it: &mut Interp, args: &[Value], i: usize, f: &str, line: u32) -> 
             it.note_locale();
             Ok(it.locale().map_or_else(|| "en-US".to_string(), |l| l.to_string()))
         }
-        other => fail(line, format!("`{}` expects a locale (a str) as argument {}, got {}", f, i + 1, tn(other))),
+        other => fail(line, format!("`{}` expects a locale (a str) as argument {}, got {}", f, i + 1, crate::builtins::got_said(other))),
     }
 }
 
@@ -941,7 +937,7 @@ pub fn format_number_fn(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             Some(d) => d,
             None => return Ok(Value::str(Value::Float(*f).display())),
         },
-        other => return fail(line, format!("`{}` expects a number as argument 1, got {}", F, tn(other))),
+        other => return fail(line, format!("`{}` expects a number as argument 1, got {}", F, crate::builtins::got_said(other))),
     };
     let loc = locale_arg(it, &args, 1, F, line)?;
     // Digits after the point: exactly `n`, or `{ min, max }` as `Intl` takes them, so 10 and
@@ -956,7 +952,7 @@ pub fn format_number_fn(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             let get = |k: &str| match m.get(k) {
                 None | Some(Value::Nil) => Ok(None),
                 Some(Value::Int(n)) => Ok(Some((*n).clamp(0, 28) as u32)),
-                Some(other) => Err(format!("`{}`'s {} is an int, got {}", F, k, tn(Some(other)))),
+                Some(other) => Err(format!("`{}`'s {} is an int, got {}", F, k, crate::builtins::got_said(Some(other)))),
             };
             let (min, max) = match (get("min"), get("max")) {
                 (Ok(a), Ok(b)) => (a, b),
@@ -969,7 +965,7 @@ pub fn format_number_fn(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             }
             Some((min, max))
         }
-        other => return fail(line, format!("`{}` expects an int or `{{ min, max }}` as argument 3, got {}", F, tn(other))),
+        other => return fail(line, format!("`{}` expects an int or `{{ min, max }}` as argument 3, got {}", F, crate::builtins::got_said(other))),
     };
     // How a tie rounds: away from zero unless told (FEEDBACK50.md, Q-626; branch feedback50-fixes).
     let rounding = match args.get(3) {

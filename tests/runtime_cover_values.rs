@@ -249,11 +249,11 @@ fn money_says_what_it_was_given_that_is_not_an_amount() {
     let usd = "let m = money.of(dec(\"1.00\"), \"USD\")\n";
     same_error("money.of(true, \"USD\")", "`money.of` expects an amount (a dec, int or str) as argument 1, got bool true");
     same_error("money.of([1], \"USD\")", "`money.of` expects an amount (a dec, int or str) as argument 1, got list [1]");
-    same_error("money.of(null, \"USD\")", "`money.of` expects an amount (a dec, int or str) as argument 1, got null null");
+    same_error("money.of(null, \"USD\")", "`money.of` expects an amount (a dec, int or str) as argument 1, got null");
     same_error(&format!("{}money.mul(m, \"2\")", usd), "`money.mul` expects a dec or an int as argument 2, got str \"2\"");
-    same_error(&format!("{}money.mul(m, null)", usd), "`money.mul` expects a dec or an int as argument 2, got null null");
+    same_error(&format!("{}money.mul(m, null)", usd), "`money.mul` expects a dec or an int as argument 2, got null");
     same_error(&format!("{}money.mul(m, 1.5)", usd), "`money.mul` takes a dec or an int, not a float: convert it with dec(x)");
-    for (ratio, got) in [("-1", "int -1"), ("\"x\"", "str \"x\""), ("2.5", "float 2.5"), ("dec(\"-0.5\")", "dec -0.5m"), ("null", "null null")] {
+    for (ratio, got) in [("-1", "int -1"), ("\"x\"", "str \"x\""), ("2.5", "float 2.5"), ("dec(\"-0.5\")", "dec -0.5m"), ("null", "null")] {
         same_error(
             &format!("{}money.allocate(m, [1, {}])", usd, ratio),
             &format!("`money.allocate`: ratio 1 must be an int or a dec, 0 or more, got {}", got),
@@ -267,7 +267,7 @@ fn money_says_what_it_was_given_that_is_not_an_amount() {
         "[{ amount: 0.00m, currency: \"USD\" }, { amount: 0.33m, currency: \"USD\" }, { amount: 0.67m, currency: \"USD\" }]",
     );
     same_error("format_number(\"12\")", "`format_number` expects a number as argument 1, got str \"12\"");
-    same_error("format_number(null)", "`format_number` expects a number as argument 1, got null null");
+    same_error("format_number(null)", "`format_number` expects a number as argument 1, got null");
     same_error("format_number([1])", "`format_number` expects a number as argument 1, got list [1]");
 }
 
@@ -304,9 +304,9 @@ fn vectors_of_floats_scalars_and_norms() {
         "[vec.column([[1, 2], [3], \"x\", [5, 6]], 1), vec.column([[1, 2]], -1), vec.column([[1, 2]], 0), vec.column([], 0), vec.column([{ a: 1 }, [2]], \"a\")]",
         "[[2, null, null, 6], [null], [1], [], [1, null]]",
     );
-    same_error("vec.column([[1, 2]], 1.5)", "`vec.column` expects a str or int key as argument 2, got float");
+    same_error("vec.column([[1, 2]], 1.5)", "`vec.column` expects a str or int key as argument 2, got float 1.5");
     same_error("vec.column([[1, 2]], null)", "`vec.column` expects a str or int key as argument 2, got null");
-    same_error("vec.column([[1, 2]], [0])", "`vec.column` expects a str or int key as argument 2, got list");
+    same_error("vec.column([[1, 2]], [0])", "`vec.column` expects a str or int key as argument 2, got list [0]");
 }
 
 #[test]
@@ -415,9 +415,9 @@ fn dates_are_read_by_a_pattern() {
             &format!("err({:?})", format!("{:?} is not a date in the form {:?}", text, pattern)),
         );
     }
-    same_error(r#"date.parse("x", 5)"#, "`date.parse` expects a pattern (like \"DD/MM/YYYY\") as argument 2, got int");
-    same_error(r#"date.parse("x", ["YYYY"])"#, "`date.parse` expects a pattern (like \"DD/MM/YYYY\") as argument 2, got list");
-    same_error(r#"date.parse(5, "YYYY")"#, "`date.parse` expects a str as argument 1, got int");
+    same_error(r#"date.parse("x", 5)"#, "`date.parse` expects a pattern (like \"DD/MM/YYYY\") as argument 2, got int 5");
+    same_error(r#"date.parse("x", ["YYYY"])"#, "`date.parse` expects a pattern (like \"DD/MM/YYYY\") as argument 2, got list [\"YYYY\"]");
+    same_error(r#"date.parse(5, "YYYY")"#, "`date.parse` expects a str as argument 1, got int 5");
 }
 
 #[test]
@@ -531,17 +531,17 @@ fn months_are_added_and_counted_to_the_end_of_shorter_months() {
         r#"date.add_months("2026-10-27T14:30:00Z", 1)"#,
         "`date.add_months` expects a date (YYYY-MM-DD) as argument 1, got the date-time \"2026-10-27T14:30:00Z\" (`date.date_in` gives its date)",
     );
-    same_error("date.add_days(5, 1)", "`date.add_days` expects a date (YYYY-MM-DD) as argument 1, got int");
+    same_error("date.add_days(5, 1)", "`date.add_days` expects a date (YYYY-MM-DD) as argument 1, got int 5");
     same_error("date.add_days(null, 1)", "`date.add_days` expects a date (YYYY-MM-DD) as argument 1, got null");
     same_error("date.add_days()", "`date.add_days` expects a date (YYYY-MM-DD) as argument 1, got nothing");
-    same_error(r#"date.add_days("2026-10-27", 1.5)"#, "`date.add_days` expects an int as argument 2, got float");
+    same_error(r#"date.add_days("2026-10-27", 1.5)"#, "`date.add_days` expects an int as argument 2, got float 1.5");
     same_is(
         "",
         r#"[date.months_between("2026-01-31", "2026-02-28"), date.months_between("2026-01-31", "2026-03-31"), date.months_between("2026-03-31", "2026-01-31"), date.months_between("2026-10-27", "2026-10-27"), date.months_between("2020-02-29", "2021-02-28"), date.months_between("0001-01-01", "9999-12-31"), date.months_between("2026-05-15", "2025-05-16"), date.months_between("9999-12-31", "9999-11-30")]"#,
         "[1, 2, -2, 0, 12, 119987, -11, -1]",
     );
     same_error(r#"date.months_between("2026-01-01", "x")"#, "`date.months_between` expects a date (YYYY-MM-DD) as argument 2, got \"x\"");
-    same_error(r#"date.months_between(1, "2026-01-01")"#, "`date.months_between` expects a date (YYYY-MM-DD) as argument 1, got int");
+    same_error(r#"date.months_between(1, "2026-01-01")"#, "`date.months_between` expects a date (YYYY-MM-DD) as argument 1, got int 1");
 }
 
 #[test]
@@ -560,13 +560,13 @@ fn instants_go_to_and_from_milliseconds_and_zones() {
         r#"[date.ms("2026-10-27"), date.ms("2026-10-27T14:30:15.250Z"), date.ms("2026-10-27T14:30:15Z"), date.ms("1969-12-31T23:59:59.5Z"), date.ms("2026-10-27T14:30:15.1+01:00"), date.ms("0001-01-01")]"#,
         "[1793059200000, 1793111415250, 1793111415000, -500, 1793107815100, -62135596800000]",
     );
-    same_error("date.ms(0)", "`date.ms` expects a date or a date-time as argument 1, got int");
+    same_error("date.ms(0)", "`date.ms` expects a date or a date-time as argument 1, got int 0");
     same_is(
         "",
         r#"[date.from_ms(0, "UTC"), date.from_ms(1793197815250, "UTC"), date.from_ms(-1, "UTC"), date.from_ms(1793197815250, "Asia/Kolkata"), date.from_ms(-62135596800000, "UTC")]"#,
         r#"["1970-01-01T00:00:00Z", "2026-10-28T14:30:15Z", "1969-12-31T23:59:59Z", "2026-10-28T20:00:15+05:30", "0001-01-01T00:00:00Z"]"#,
     );
-    same_error(r#"date.from_ms(1.5, "UTC")"#, "`date.from_ms` expects an int as argument 1, got float");
+    same_error(r#"date.from_ms(1.5, "UTC")"#, "`date.from_ms` expects an int as argument 1, got float 1.5");
     same_error(r#"date.from_ms(253402300800000, "UTC")"#, "`date.from_ms`: the date is out of range (years 1 to 9999)");
     same_error(r#"date.from_ms(0, "Nowhere/City")"#, "`date.from_ms`: unknown time zone \"Nowhere/City\"");
     same_is(
@@ -599,12 +599,12 @@ fn dates_are_written_in_a_locale_by_style_or_pattern() {
         r#"[date.format("2026-10-27T14:05:09-04:00", { pattern: "[at] h:mm A Z [on] ddd" }), date.format("2026-10-27", { pattern: "[YYYY] YYYY [unclosed" }), date.format("2026-10-27", "[]D[é😀]"), date.format("2026-10-27T00:30:00Z", "hh h A HH H YY M D"), date.format("2026-10-27T12:30:00Z", "hh h A"), date.format("0005-01-02", "YYYY YY")]"#,
         r#"["at 2:05 PM -04:00 on Tue", "YYYY 2026 unclosed", "27é😀", "12 12 AM 00 0 26 10 27", "12 12 PM", "0005 05"]"#,
     );
-    same_error(r#"date.format("2026-10-27", { locale: 5 })"#, "`date.format`: locale is a str, like \"de-DE\", got int");
+    same_error(r#"date.format("2026-10-27", { locale: 5 })"#, "`date.format`: locale is a str, like \"de-DE\", got int 5");
     same_error(r#"date.format("2026-10-27", { zone: "UTC" })"#, "`date.format`: the options are locale, style and pattern, not `zone`");
     same_error(r#"date.format("2026-10-27", { style: "huge" })"#, "`date.format`: style is short, medium, long or full, got \"huge\"");
-    same_error(r#"date.format("2026-10-27", { style: 5 })"#, "`date.format`: pattern and style are strs, got int");
-    same_error(r#"date.format("2026-10-27", { pattern: 5 })"#, "`date.format`: pattern and style are strs, got int");
-    same_error(r#"date.format("2026-10-27", 5)"#, "`date.format` expects a pattern (like \"DD/MM/YYYY\") or options as argument 2, got int");
+    same_error(r#"date.format("2026-10-27", { style: 5 })"#, "`date.format`: pattern and style are strs, got int 5");
+    same_error(r#"date.format("2026-10-27", { pattern: 5 })"#, "`date.format`: pattern and style are strs, got int 5");
+    same_error(r#"date.format("2026-10-27", 5)"#, "`date.format` expects a pattern (like \"DD/MM/YYYY\") or options as argument 2, got int 5");
     same_error(r#"date.format("2026-10-27", "HH:mm")"#, "`date.format`: the pattern has a time (HH), but \"2026-10-27\" is a date");
     same_error(r#"date.format("x", "YYYY")"#, "`date.format` expects a date or a date-time as argument 1, got \"x\"");
 }
