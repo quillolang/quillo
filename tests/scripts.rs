@@ -70,26 +70,28 @@ run_script("1.secret", {})"#);
 
 #[test]
 fn scripts_cannot_make_huge_values() {
+    // Given a minute each, as in `scripts_stop_after_their_budget`: on a busy machine the 100 ms a
+    // script has by default stopped one before its size did (CI, 2026-12-18).
     // Doubling a string: refused once it passes 1 MB.
-    let e = run(r#"run_script("let s = \"x\"\nfor i in 0..28 { s = s + s }\nlen(s)", {})"#);
+    let e = run(r#"run_script("let s = \"x\"\nfor i in 0..28 { s = s + s }\nlen(s)", {}, { timeout: "60s" })"#);
     assert!(e.contains("larger than 1 MB"), "{:.200}", e);
-    let e = run(r#"run_script("let xs = [1]\nfor i in 0..28 { xs = xs + xs }\nlen(xs)", {})"#);
+    let e = run(r#"run_script("let xs = [1]\nfor i in 0..28 { xs = xs + xs }\nlen(xs)", {}, { timeout: "60s" })"#);
     assert!(e.contains("larger than 1 MB"), "{:.200}", e);
     // Lists that share themselves count each time they appear.
-    let e = run(r#"run_script("let xs = [1]\nfor i in 0..40 { xs = [xs, xs] }\nstr(xs)", {})"#);
+    let e = run(r#"run_script("let xs = [1]\nfor i in 0..40 { xs = [xs, xs] }\nstr(xs)", {}, { timeout: "60s" })"#);
     assert!(e.contains("larger than 1 MB"), "{:.200}", e);
-    let e = run(r#"run_script("let xs = 0\nfor i in 0..1000 { xs = [xs] }\n1", {})"#);
+    let e = run(r#"run_script("let xs = 0\nfor i in 0..1000 { xs = [xs] }\n1", {}, { timeout: "60s" })"#);
     assert!(e.contains("too deeply"), "{:.200}", e);
     // Builtins that make much more than they are given are stopped before.
-    let e = run(r#"run_script("let s = join(map(0..1000, (i) => \"x\"), \"\")\nreplace(s + s, \"\", s)", {})"#);
+    let e = run(r#"run_script("let s = join(map(0..1000, (i) => \"x\"), \"\")\nreplace(s + s, \"\", s)", {}, { timeout: "60s" })"#);
     assert!(e.contains("larger than 1 MB"), "{:.200}", e);
-    let e = run(r#"run_script("let s = join(map(0..1000, (i) => \"x\"), \"\")\njoin(map(0..1000, (i) => \"\"), s + s)", {})"#);
+    let e = run(r#"run_script("let s = join(map(0..1000, (i) => \"x\"), \"\")\njoin(map(0..1000, (i) => \"\"), s + s)", {}, { timeout: "60s" })"#);
     assert!(e.contains("larger than 1 MB"), "{:.200}", e);
-    let e = run(r#"run_script("let s = join(map(0..1000, (i) => \"x\"), \"\")\n`${s}${s}`.len", {})"#);
+    let e = run(r#"run_script("let s = join(map(0..1000, (i) => \"x\"), \"\")\n`${s}${s}`.len", {}, { timeout: "60s" })"#);
     assert_eq!(e, "2000");
-    let e = run(r#"run_script("len(0..10000000)", {})"#);
+    let e = run(r#"run_script("len(0..10000000)", {}, { timeout: "60s" })"#);
     assert!(e.contains("larger than 1 MB"), "{:.200}", e);
     // Big values cost steps.
-    let e = run(r#"run_script("let s = join(map(0..1000, (i) => \"x\"), \"\")\nlet t = s\nfor i in 0..9 { t = t + t }\nfor i in 0..40 { len(t + \"y\") }", {})"#);
+    let e = run(r#"run_script("let s = join(map(0..1000, (i) => \"x\"), \"\")\nlet t = s\nfor i in 0..9 { t = t + t }\nfor i in 0..40 { len(t + \"y\") }", {}, { timeout: "60s" })"#);
     assert!(e.contains("too many steps"), "{:.200}", e);
 }

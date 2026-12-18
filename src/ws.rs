@@ -1063,8 +1063,12 @@ pub const PIECE: usize = 8 << 10;
 
 /// What a `Reader` reads from: as many bytes as the buffer holds, or an error; with `fill_by`, by
 /// `by`, where the source can wait (else whenever it comes); with `some_by`, what has come, at
-/// least a byte.
-trait Source {
+/// least a byte. Implemented on the connection itself, with `How` (`Blocks` or `Waits`) saying which
+/// of the two it is, and not on a borrow of it (`Waiting<'a, R>(&'a mut R)`, as it was): a compiler
+/// from 2026-12-17 on cannot prove such a future `Send` for every `'a`, so the page's reader could
+/// not be spawned and the nightly fuzz targets did not build (no report: found by CI; branch
+/// ci-green-after-095).
+trait Source<How> {
     fn fill(&mut self, buf: &mut [u8]) -> impl std::future::Future<Output = std::io::Result<()>>;
     fn fill_by(&mut self, buf: &mut [u8], by: Option<std::time::Instant>) -> impl std::future::Future<Output = std::io::Result<()>>;
     fn some_by(&mut self, buf: &mut [u8], by: Option<std::time::Instant>) -> impl std::future::Future<Output = std::io::Result<usize>>;
@@ -1072,19 +1076,19 @@ trait Source {
 
 /// A connection read as it blocks: each read done when it is asked for, within the socket's own
 /// timeout.
-struct Reading<'a, R>(&'a mut R);
+struct Blocks;
 
-impl<R: Read> Source for Reading<'_, R> {
+impl<R: Read> Source<Blocks> for R {
     async fn fill(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        self.0.read_exact(buf)
+        self.read_exact(buf)
     }
 
     async fn fill_by(&mut self, buf: &mut [u8], _: Option<std::time::Instant>) -> std::io::Result<()> {
-        self.0.read_exact(buf)
+        self.read_exact(buf)
     }
 
     async fn some_by(&mut self, buf: &mut [u8], _: Option<std::time::Instant>) -> std::io::Result<usize> {
-        match self.0.read(buf)? {
+        match self.read(buf)? {
             0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => Ok(n),
         }
@@ -1092,7 +1096,7 @@ impl<R: Read> Source for Reading<'_, R> {
 }
 
 /// A connection a task reads, waiting for what has not come, until `by`.
-struct Waiting<'a, R>(&'a mut R);
+struct Waits;
 
 /// `read` by `by`: what has come already read with no timer made for it (a page's message is
 /// mostly read ahead whole); only a read that waits is given one.
@@ -1108,17 +1112,17 @@ async fn by_when<T>(read: impl std::future::Future<Output = std::io::Result<T>>,
     }
 }
 
-impl<R: tokio::io::AsyncRead + Unpin> Source for Waiting<'_, R> {
+impl<R: tokio::io::AsyncRead + Unpin> Source<Waits> for R {
     async fn fill(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        tokio::io::AsyncReadExt::read_exact(self.0, buf).await.map(|_| ())
+        tokio::io::AsyncReadExt::read_exact(self, buf).await.map(|_| ())
     }
 
     async fn fill_by(&mut self, buf: &mut [u8], by: Option<std::time::Instant>) -> std::io::Result<()> {
-        by_when(tokio::io::AsyncReadExt::read_exact(&mut *self.0, buf), by).await.map(|_| ())
+        by_when(tokio::io::AsyncReadExt::read_exact(&mut *self, buf), by).await.map(|_| ())
     }
 
     async fn some_by(&mut self, buf: &mut [u8], by: Option<std::time::Instant>) -> std::io::Result<usize> {
-        match by_when(tokio::io::AsyncReadExt::read(&mut *self.0, buf), by).await? {
+        match by_when(tokio::io::AsyncReadExt::read(&mut *self, buf), by).await? {
             0 => Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => Ok(n),
         }
@@ -1151,14 +1155,14 @@ impl<R: Read> Reader<R> {
     pub fn next(&mut self) -> std::io::Result<Message> {
         // Each read blocks till it is done, so the reading is done when first asked.
         let started = match self.since {
-            None => match now(read_message(Reading(&mut self.r), self.max, &mut self.partial, self.hold.is_some()))? {
+            None => match now(read_message::<Blocks, _>(&mut self.r, self.max, &mut self.partial, self.hold.is_some()))? {
                 Next::Got(m) => return Ok(m),
                 Next::Held(f) => f.0,
             },
             Some(_) => None,
         };
         let mut st = State { max: self.max, partial: &mut self.partial, hold: self.hold, counted: &mut self.counted, since: &mut self.since, got: &mut self.got, client: &self.client };
-        now(read_held(Reading(&mut self.r), &mut st, started))
+        now(read_held::<Blocks, _>(&mut self.r, &mut st, started))
     }
 }
 
@@ -1180,13 +1184,13 @@ impl<R: tokio::io::AsyncRead + Unpin> Reader<R> {
         if self.since.is_some() {
             return Ok(Next::Held(Started(None)));
         }
-        read_message(Waiting(&mut self.r), self.max, &mut self.partial, self.hold.is_some()).await
+        read_message::<Waits, _>(&mut self.r, self.max, &mut self.partial, self.hold.is_some()).await
     }
 
     /// The message `next_or_held` said has begun.
     pub async fn held_async(&mut self, started: Started) -> std::io::Result<Message> {
         let mut st = State { max: self.max, partial: &mut self.partial, hold: self.hold, counted: &mut self.counted, since: &mut self.since, got: &mut self.got, client: &self.client };
-        read_held(Waiting(&mut self.r), &mut st, started.0).await
+        read_held::<Waits, _>(&mut self.r, &mut st, started.0).await
     }
 }
 
@@ -1243,7 +1247,7 @@ impl State<'_> {
 /// (`held`: the reader has one), whose head it gives back for `read_held` to go on with, out of
 /// line: with a deadline and a count in reach of every read, every message cost 3% more
 /// instructions, counted or not (measured; FEEDBACK75.md, Q-1073; branch feedback75).
-async fn read_message(mut r: impl Source, max: usize, partial: &mut Option<(u8, Vec<u8>)>, held: bool) -> std::io::Result<Next> {
+async fn read_message<How, S: Source<How>>(r: &mut S, max: usize, partial: &mut Option<(u8, Vec<u8>)>, held: bool) -> std::io::Result<Next> {
     loop {
         let mut head = [0u8; 2];
         r.fill(&mut head).await?;
@@ -1319,7 +1323,7 @@ async fn read_message(mut r: impl Source, max: usize, partial: &mut Option<(u8, 
 /// room counted in the hold and the client's share first, where a frame's whole length was made
 /// before any of it came and a message begun was waited for for good (FEEDBACK75.md, Q-1073; branch
 /// feedback75).
-async fn read_held<S: Source>(mut r: S, st: &mut State<'_>, mut started: Option<(bool, u8, usize)>) -> std::io::Result<Message> {
+async fn read_held<How, S: Source<How>>(r: &mut S, st: &mut State<'_>, mut started: Option<(bool, u8, usize)>) -> std::io::Result<Message> {
     if st.since.is_none() {
         *st.since = Some(std::time::Instant::now());
         *st.got = 0;

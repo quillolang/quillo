@@ -515,7 +515,11 @@ fn http2_bodies_past_the_budget_wait_up_to_three_a_connection() {
                     let Some(room) = std::future::poll_fn(|cx| body.poll_capacity(cx)).await else { break };
                     let room = room.map_err(|e| format!("capacity: {}", e))?;
                     let part = left.split_to(room.min(left.len()));
-                    body.send_data(part, left.is_empty()).map_err(|e| format!("send_data: {}", e))?;
+                    // The reset may come between the room given and this (CI, 2026-12-18: "inactive
+                    // stream"): the answer says why here too.
+                    if body.send_data(part, left.is_empty()).is_err() {
+                        break;
+                    }
                 }
                 let answer = answer.await.map_err(|e| format!("answer: {}", e))?;
                 let mut got = Vec::new();

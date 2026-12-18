@@ -655,8 +655,14 @@ impl FifoWriter {
         FifoWriter { path: path.to_path_buf(), stop, served, thread }
     }
 
-    /// The writer waits for a reader: one that opens and goes lets it see the stop.
+    /// The writer waits for a reader: one that opens and goes lets it see the stop. A reader may be
+    /// done before the writer has counted it (CI, 2026-12-18: the program had printed the text and
+    /// the count said 0), so the first count is waited for before the stop.
     fn finish(self) -> usize {
+        let counted = Instant::now() + Duration::from_secs(10);
+        while self.served.load(Ordering::SeqCst) == 0 && Instant::now() < counted {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         self.stop.store(true, Ordering::SeqCst);
         let mut o = std::fs::OpenOptions::new();
         std::os::unix::fs::OpenOptionsExt::custom_flags(o.read(true), libc::O_NONBLOCK);
