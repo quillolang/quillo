@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.9.4-informational.svg" alt="Version 0.9.4">
+  <img src="https://img.shields.io/badge/version-0.9.5-informational.svg" alt="Version 0.9.5">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -236,7 +236,11 @@ inside the 150 that a build's layout moves. What it speeds up is beside that pat
 `--instances`, requests that compute no longer take turns at one count (FEEDBACK130,
 Q-2136), a start with `--instances N` takes about the time of two (Q-2131), and a call of
 the browser's own costs about half (FEEDBACK124, Q-2017); [CHANGELOG.md](CHANGELOG.md)
-has each measurement.
+has each measurement. 0.9.5 leaves it there too: 0.9.4 and 0.9.5 built the same way, in turn,
+the least of ten runs of 2,000 requests in process, a text request is 7,280 instructions
+against 7,247, JSON 10,384 against 10,424, the Fortunes page 49,031 against 48,972, a
+computation 280,796 against 280,843, a cookie read 37,916 against 37,791: all inside the 150
+that a build's layout moves, and none of 0.9.5's changes is on that path.
 
 Waiting (on a database, another server, `sleep`) never blocks other requests, and code
 is written as if it simply waited.
@@ -358,28 +362,22 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.42% of lines** run under the tests (137,405 lines, 6,299 not run), **94.71% of
-regions** (328,369, 17,381 not run).
-**Browser runtime (`src/client/runtime.js`): 99.69% of lines** (8,161 lines, 25 not run).
-Both were measured together on 2026-12-16 on 0.9.4's code (5731401) on macOS, from 6,662
-tests with Chrome, PostgreSQL and MariaDB included; nine failed under the run's load (four
-timed checks of `quillo check`, one of the SQL reader, a call made later, a page fetched
-ahead, a compiled call given up for the stack, and a burst of live data) and passed run
-alone. Rust is 0.19 points over 0.9.3's 95.23%: 4,371 more lines are counted, 1,005 of them
-in `src/check.rs` (what the browser's own objects have, FEEDBACK124), and 51 fewer read as
-not run. It is under the 97.90% floor below, as 0.8.23 to 0.9.3 already were: the files
-with the most lines not run are `src/packages.rs` (670), `src/binary.rs` (506),
-`src/h2srv.rs` (418), `src/check.rs` (362), `src/h3srv.rs` (327) and `src/udp.rs` (287).
-Of the 4,271 counted Rust lines that 0.9.4 added or changed, 23 ran in no test: ten of the
-paid packages' (six of a lease's round trip, which needs a catalog signed by the vault's
-root key, kept off every machine that runs tests, and four lines of tests that only an
-official build runs) and the line that builds an unlocked package's Rust; five of `quillo
-build` that keep a lazy chunk only a rendered page asked for; the three lines that would
-print the refusal of a socket systemd hands over (the start reads its text and never
-prints it that way) and the end of the note a start says once; and three closing lines
-of an `if` whose other way no test takes (`src/check.rs`, `src/fetch.rs`, and a test's
-own in `src/signed.rs`). runtime.js has 45 more lines counted than in 0.9.3 (the browser's
-own names written bare, FEEDBACK124) and 25 not run, where 0.9.3 had 26.
+**Rust: 95.43% of lines** run under the tests (138,173 lines, 6,321 not run), **94.72% of
+regions** (330,118, 17,420 not run).
+**Browser runtime (`src/client/runtime.js`): 99.69% of lines** (8,172 lines, 25 not run).
+Both were measured together on 2026-12-18 on 0.9.5's code (225e6be9) on macOS, from 6,716
+tests with Chrome, PostgreSQL and MariaDB included; nine failed under the run's load (timed
+checks of `quillo check`, of compiled calls and of a service's call) and passed run
+alone. Rust is 0.01 points over 0.9.4's 95.42%: 768 more lines are counted,
+most of them in `src/check.rs` and `src/client.rs` (a block's functions in any order, the
+closure rules, FEEDBACK132), and 22 more read as not run. It is under the 97.90% floor below,
+as 0.8.23 to 0.9.4 already were: the files with the most lines not run are
+`src/packages.rs` (670), `src/binary.rs` (506), `src/h2srv.rs` (418), `src/check.rs` (366),
+`src/h3srv.rs` (327) and `src/udp.rs` (286). Of the 772 counted Rust lines that 0.9.5 added
+or changed, two ran in no test: the closing line of an `if` whose other way no test takes
+(`src/client.rs`), and the removal of a half-written cookie jar after a write that failed
+(`src/embed.rs`). runtime.js has 11 more lines counted than in 0.9.4 (the `--watch` line of
+FEEDBACK132, Q-2171, which only development pages carry) and the same 25 not run.
 The Rust figures are the Lines and Regions columns of `cargo llvm-cov`'s total. A line counts as
 run when any part of it ran, so `let x = f()?;` is run though `f` never failed; regions
 count each part, which is why they are lower (FEEDBACK49.md). The runtime's is V8's own

@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.9.5 (2026-12-18)
+
+**Upgrading:** `quillo check` refuses a lambda or a local `fn` that reads a `let` written below it, and a `let` below such a function of a name it already uses from outside (see Changed): `quillo run` checks first, so a program that does either stops until the `let` is moved up or one name is renamed (none of 7,016 programs looked at does). A phone app is no longer built from a folder that holds a private key: keep the key out of the folder, or name a file meant for everyone in app.toml's `bundle` (see Security). After a phone is restored from a backup, the person signs in again. An Android debug build takes launch scripts only through `mobile/android/launch.sh`. An iOS build for the App Store, or with the new `--release`, cannot be opened in Safari's inspector: debug with a simulator or a plain `--device` build. **If you published a phone app built from a folder with a private key in it, that key is out: replace it wherever it is used.**
 
 ### Added
 
