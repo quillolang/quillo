@@ -393,8 +393,14 @@ match v {
   functions, which fail on anything else, are safe on what got through. It is a `str` to
   `quillo check` and to JSON (OpenAPI's `format: date`); as a variable's name, `date`
   still hides the module.
-- Strings in a type (`"admin" | "member"`) are checked when the program runs; `quillo
-  check` takes them as `str`.
+- Strings in a type (`"admin" | "member"`) are checked when the program runs, and
+  `quillo check` refuses one written out that the set does not have, as an argument or a
+  result. *(since 0.9.6)* Of a parameter, a record's field or a function's result whose type
+  is such a set, it also says when a comparison can never be true (`s == "aproved"`), and
+  when a `match` has an arm for a string the set lacks, or none for one it has:
+  ``this `match` has no arm for `"cancelled"` of Leave``. A union of records
+  (`type Load = Idle | Done`) is held the same way, by its records' names; and `s.rows`,
+  where only Done has `rows`, is said when the function never asks which one `s` is.
 
 ## Pipelines and method calls
 

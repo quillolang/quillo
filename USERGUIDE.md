@@ -1344,8 +1344,14 @@ match v {
   functions, which fail on anything else, are safe on what got through. It is a `str` to
   `quillo check` and to JSON (OpenAPI's `format: date`); as a variable's name, `date`
   still hides the module.
-- Strings in a type (`"admin" | "member"`) are checked when the program runs; `quillo
-  check` takes them as `str`.
+- Strings in a type (`"admin" | "member"`) are checked when the program runs, and
+  `quillo check` refuses one written out that the set does not have, as an argument or a
+  result. *(since 0.9.6)* Of a parameter, a record's field or a function's result whose type
+  is such a set, it also says when a comparison can never be true (`s == "aproved"`), and
+  when a `match` has an arm for a string the set lacks, or none for one it has:
+  ``this `match` has no arm for `"cancelled"` of Leave``. A union of records
+  (`type Load = Idle | Done`) is held the same way, by its records' names; and `s.rows`,
+  where only Done has `rows`, is said when the function never asks which one `s` is.
 
 ### Pipelines and method calls
 
@@ -2450,7 +2456,9 @@ route GET / = <html><body><Counter start={5}/></body></html>
   ```
 
   "Saved" shows for two seconds. Add puts a new input in the page and focuses it, which it
-  could not do before `page_updated()`, as the input was not there yet.
+  could not do before `page_updated()`, as the input was not there yet. In a component's
+  own statement nothing waits for it, and `quillo check` says so *(since 0.9.6)*: write
+  `run_after(0, () => { ... })` around what needs the page.
 - Component code, and the functions, views and constants it uses, is compiled to
   JavaScript. Code that cannot run in a browser is an error when the program loads
   (under [`--watch`](#options-of-quillo-run), the option for working on a program, `quillo run main.qwe --watch`: in the log right after the load, and in the browser's console of
@@ -2514,7 +2522,12 @@ route GET / = <html><body><Counter start={5}/></body></html>
   }
   ```
 
-  `js("document.querySelector", "#name").focus()` focuses an input the same way.
+  `js("document.querySelector", "#name").focus()` focuses an input the same way. A loop over
+  what the page gives as a list reads its items *(since 0.9.6; before, index and element
+  pairs)*: `for row in js("document.querySelectorAll", ".row") { row.classList.add("on") }`.
+  While the server renders a component `js` gives null, so using what it gives in the
+  component's own body, outside a handler, `@mount` or an `if` that asks for it, is an error
+  in `quillo check` *(since 0.9.6: each request of the page was a 500)*.
 - Each page loads two scripts, whose addresses change with their content, so the browser
   keeps them for good. Their comment lines, blank lines and indentation are taken out, but
   they are not minified: names and the spaces inside a line stay.
@@ -9603,7 +9616,9 @@ brings the schema up to date from SQL files applied in name order: `001_todos.sq
 `002_tags.sql`, and so on. Each file runs once, in its own transaction, and is recorded
 in a table `_quillo_migrations` with its SHA-256. A file that fails is rolled back and
 stops the program from starting, with the file's name and the database's message; a
-recorded file whose text changed later gets a warning, not a second run. Servers that
+recorded file whose text changed later gets a warning, not a second run. So does a file
+that runs after one whose name comes later (a branch's `005_five.sql`, merged once
+`006_six.sql` had run), as a new database runs the two the other way round *(since 0.9.6)*. Servers that
 start together take turns (an advisory lock on Postgres, an immediate transaction on
 SQLite), so each file still runs once. Only files ending `.sql` directly in the folder
 count (no subfolders); they sort by name as text, so `10_x.sql` comes before `2_x.sql`:
@@ -13353,7 +13368,8 @@ does not do it today; the way around it follows.
 
 ## Not built yet
 
-- `match` exhaustiveness in the checker
+- `match` exhaustiveness in the checker for anything but a set of strings or a union of
+  records
 - compiling components to WebAssembly (they compile to JavaScript)
 - a formatter
 - a file's names under a prefix (`use lib/auth as auth`, then `auth.login()`), where `.`

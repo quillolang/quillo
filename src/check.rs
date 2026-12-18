@@ -6618,6 +6618,147 @@ impl Checker {
         }
     }
 
+    /// The type the code declares a value to have, as `declared_name` names a record's: a
+    /// parameter's annotation (of one its function never sets), what a function says it returns, or
+    /// a field of either (FEEDBACK74.md, Q-1042; branch checked-sets).
+    fn declared_ty(&self, e: &Expr, depth: u32) -> Option<Ty> {
+        if depth > 8 {
+            return None;
+        }
+        match e {
+            Expr::Ident(n, _) if self.binding(n).is_some_and(|v| v.kind == Kind::Param) => {
+                let d = self.fns.iter().rev().filter_map(|f| f.def.as_ref()).find(|d| d.params.iter().any(|p| p.name == *n))?;
+                let ty = d.params.iter().find(|p| p.name == *n)?.ty.clone()?;
+                (!sets_name(&d.body, n)).then_some(ty)
+            }
+            Expr::Call(f, _, _) => match &**f {
+                Expr::Ident(n, _) => {
+                    let sig = self.binding(n)?.sig.clone()?;
+                    sig.def.as_ref().filter(|_| !sig.builtin)?.ret.clone()
+                }
+                _ => None,
+            },
+            Expr::Field(o, k, _) => {
+                let of = self.declared_ty(o, depth + 1)?;
+                let fields = |t: &Ty| t.fields.as_ref().and_then(|fs| fs.iter().find(|(f, _)| f == k).map(|(_, t)| t.clone()));
+                match of.names.as_slice() {
+                    [_] if of.fields.is_some() => fields(&of),
+                    [n] => record(n).filter(|td| td.is_record()).and_then(|td| fields(&td.ty)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `s == "aproved"` where `s` is one of a set of texts that has no such text: never true, and
+    /// nothing said so (FEEDBACK74.md, Q-1042; branch checked-sets).
+    fn set_compared(&mut self, op: &BinOp, a: &Expr, b: &Expr) {
+        for (e, lit) in [(a, b), (b, a)] {
+            let Expr::Lit(Lit::Str(s)) = lit else { continue };
+            let Some(ty) = self.declared_ty(e, 0) else { continue };
+            let Some(set) = string_choices(&ty) else { continue };
+            if !set.iter().any(|c| **c == **s) {
+                let way = if matches!(op, BinOp::Eq) { "never" } else { "always" };
+                self.warn(format!("this is {} true: {} is not one of {}{}", way, lit_shown(lit_of(lit)), written_text(&ty), near_choice(s, &set)));
+                return;
+            }
+        }
+    }
+
+    /// A `match` on one of a set of texts, or of a union's records: an arm for a text the set does
+    /// not have, and what no arm takes, which stopped the request when it came (FEEDBACK74.md,
+    /// Q-1042 and Q-1044; branch checked-sets). Where an arm is of another kind (a record's
+    /// fields, a list) nothing is said of what is missing: it may well take it.
+    fn set_matched(&mut self, subj: &Expr, arms: &[Arm], line: u32) {
+        let Some(ty) = self.declared_ty(subj, 0) else { return };
+        fn each<'a>(p: &'a Pattern, out: &mut Vec<&'a Pattern>) {
+            match p {
+                Pattern::Alt(ps) => ps.iter().for_each(|q| each(q, out)),
+                Pattern::As(q, _) => each(q, out),
+                p => out.push(p),
+            }
+        }
+        let (mut texts, mut types, mut other): (Vec<String>, Vec<&str>, bool) = (Vec::new(), Vec::new(), false);
+        let set = string_choices(&ty);
+        for arm in arms {
+            let mut ps = Vec::new();
+            each(&arm.pat, &mut ps);
+            for p in ps {
+                match p {
+                    Pattern::Lit(Lit::Str(s)) => {
+                        if let Some(set) = set.as_ref().filter(|set| !set.iter().any(|c| **c == **s)) {
+                            self.line = arm.line;
+                            self.warn(format!("this arm never matches: {} is not one of {}{}", lit_shown(&Lit::Str(s.clone())), written_text(&ty), near_choice(s, set)));
+                        }
+                        if arm.guard.is_none() {
+                            texts.push(s.to_string());
+                        }
+                    }
+                    Pattern::Lit(Lit::Nil) => {}
+                    Pattern::Type(n) if record(n).is_some_and(|td| td.is_record()) => {
+                        if arm.guard.is_none() {
+                            types.push(n);
+                        }
+                    }
+                    _ => other = true,
+                }
+            }
+        }
+        if other || arms.is_empty() {
+            return;
+        }
+        let missing: Vec<String> = match (&set, union_members(&ty)) {
+            // Texts alone: `int | "auto"` has what no arm of texts takes.
+            (Some(set), _) if only_texts(&ty, 0) => set.iter().filter(|c| !texts.contains(c)).map(|c| lit_shown(&Lit::Str(c.as_str().into()))).collect(),
+            (None, Some(members)) => members.iter().filter(|m| !types.contains(&m.name.as_str())).map(|m| m.name.clone()).collect(),
+            _ => return,
+        };
+        if !missing.is_empty() {
+            self.line = line;
+            self.warn(format!("this `match` has no arm for {} of {}, and stops there when one comes: add it, or `_ => ...` for the rest", named_list(&missing), cut_union(ty.text())));
+        }
+    }
+
+    /// `len(s.rows)` where only some of the records `s` may be have `rows`: null on the others, and
+    /// nothing said so (FEEDBACK74.md, Q-1043; branch checked-sets). Said only where the function
+    /// never asks which it is: no `match s`, no read of the field that tells them apart, no test of
+    /// the field read, and `s` given to no other function.
+    fn union_fields(&mut self, d: &FnDef) {
+        for p in &d.params {
+            let Some(members) = p.ty.as_ref().and_then(union_members) else { continue };
+            let has = |f: &str| members.iter().filter(|m| m.ty.fields.as_deref().unwrap_or_default().iter().any(|(k, _)| k == f)).count();
+            let is = |e: &Expr| matches!(e, Expr::Ident(n, _) if *n == p.name);
+            let of = |e: &Expr| is(e) || matches!(e, Expr::Field(o, ..) if is(o));
+            let (mut reads, mut asked): (Vec<(String, u32)>, bool) = (Vec::new(), sets_name(&d.body, &p.name));
+            walk_fn(d, &mut |e| match e {
+                Expr::Field(o, f, line) if is(o) => {
+                    // A field of them all, as `phase` is, may be how they are told apart.
+                    match has(f) {
+                        n if n == members.len() => asked |= tells_apart(&members, f),
+                        0 => {}
+                        _ => reads.push((f.clone(), *line)),
+                    }
+                }
+                Expr::Match(x, ..) | Expr::Unary(UnOp::Not, x, _) | Expr::If(x, ..) | Expr::Coalesce(x, _) | Expr::Try(x) => asked |= of(x),
+                Expr::Binary(BinOp::Eq | BinOp::Ne | BinOp::And | BinOp::Or, a, b, _) => asked |= of(a) || of(b),
+                Expr::Call(_, args, _) => asked |= args.iter().any(is),
+                Expr::Pipe(a, ..) => asked |= is(a),
+                Expr::Lambda(l) => asked |= l.params.iter().any(|q| q.name == p.name),
+                _ => {}
+            });
+            if asked {
+                continue;
+            }
+            reads.dedup_by(|a, b| a.0 == b.0);
+            for (f, line) in reads {
+                let with: Vec<String> = members.iter().filter(|m| m.ty.fields.as_deref().unwrap_or_default().iter().any(|(k, _)| *k == f)).map(|m| m.name.clone()).collect();
+                self.line = line;
+                self.warn(format!("`{}.{}` is null unless `{}` is {}: ask which it is first, `match {} {{ {} as x => ... }}`", p.name, f, p.name, with.join(" or "), p.name, with.first().map_or("_", |w| w.as_str())));
+            }
+        }
+    }
+
     fn shown_at(&self, f: &str, l: u32) -> String {
         let dir = Path::new(&*self.main).parent().unwrap_or(Path::new(""));
         let short = Path::new(f).strip_prefix(dir).unwrap_or(Path::new(f));
@@ -10945,6 +11086,7 @@ impl Checker {
             (self.prop.text, self.prop.later, self.prop.apart, self.prop.attr, self.prop.collect) = (text, later, apart, attr, collect);
         }
         self.check_return_expr(&d.body, t);
+        self.union_fields(d);
         if d.component {
             self.js_at_render(d);
             self.run_once_assignments(d);
@@ -14546,6 +14688,7 @@ impl Checker {
             Expr::Binary(op, a, b, line) => {
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
                     self.type_name_compared(a, b);
+                    self.set_compared(op, a, b);
                 }
                 let x = self.expr(a);
                 // `x != null && f(x)`: the right side runs only if the left holds.
@@ -14984,6 +15127,7 @@ impl Checker {
                 if matched {
                     self.matching.pop();
                 }
+                self.set_matched(subj, arms, *line);
                 t
             }
             Expr::For(pat, iter, body, line) => {
@@ -21869,6 +22013,59 @@ fn cut_union(text: String) -> String {
         return text;
     }
     format!("{} | …", shown.join(" | "))
+}
+
+/// Whether a function's body gives `name` a value of its own (a parameter it sets).
+fn sets_name(body: &Expr, name: &str) -> bool {
+    let mut sets = false;
+    walk_expr(body, &mut |e| {
+        if let Expr::Block(stmts) = e {
+            sets = sets || stmts.iter().any(|s| matches!(s, Stmt::Assign(n, ..) if &**n == name));
+        }
+    });
+    sets
+}
+
+fn lit_of(e: &Expr) -> &Lit {
+    match e {
+        Expr::Lit(l) => l,
+        _ => &Lit::Nil,
+    }
+}
+
+/// " (did you mean "approved"?)", of a set's texts.
+fn near_choice(s: &str, set: &[String]) -> String {
+    closest(s, set.iter().map(|c| c.as_str())).map_or(String::new(), |n| format!(" (did you mean {}?)", lit_shown(&Lit::Str(n.as_str().into()))))
+}
+
+/// Whether a type holds texts of a set and nothing else but null.
+fn only_texts(ty: &Ty, depth: u32) -> bool {
+    depth < 8 && ty.names.iter().all(|n| n.starts_with('"') || record(n).is_some_and(|td| !td.is_record() && only_texts(&td.ty, depth + 1)))
+}
+
+/// The records a union is of (`Idle | Done`), through the program's `type`s: None for one record,
+/// or where it is of anything else too.
+fn union_members(ty: &Ty) -> Option<Vec<Arc<TypeDef>>> {
+    fn add(ty: &Ty, out: &mut Vec<Arc<TypeDef>>, depth: u32) -> bool {
+        depth < 8
+            && ty.names.iter().all(|n| match record(n) {
+                Some(td) if td.is_record() => {
+                    if !out.iter().any(|o| o.name == td.name) {
+                        out.push(td);
+                    }
+                    true
+                }
+                Some(td) => add(&td.ty, out, depth + 1),
+                None => false,
+            })
+    }
+    let mut out = Vec::new();
+    (add(ty, &mut out, 0) && out.len() > 1).then_some(out)
+}
+
+/// Whether a field tells a union's records apart: a set of texts in each.
+fn tells_apart(members: &[Arc<TypeDef>], f: &str) -> bool {
+    members.iter().all(|m| m.ty.fields.as_deref().unwrap_or_default().iter().any(|(k, t)| k == f && only_texts(t, 0)))
 }
 
 /// The strings a union of strings allows, through the program's `type`s: None when it allows other

@@ -406,7 +406,9 @@ route GET / = <html><body><Counter start={5}/></body></html>
   ```
 
   "Saved" shows for two seconds. Add puts a new input in the page and focuses it, which it
-  could not do before `page_updated()`, as the input was not there yet.
+  could not do before `page_updated()`, as the input was not there yet. In a component's
+  own statement nothing waits for it, and `quillo check` says so *(since 0.9.6)*: write
+  `run_after(0, () => { ... })` around what needs the page.
 - Component code, and the functions, views and constants it uses, is compiled to
   JavaScript. Code that cannot run in a browser is an error when the program loads
   (under [`--watch`](#options-of-quillo-run), the option for working on a program, `quillo run main.qwe --watch`: in the log right after the load, and in the browser's console of
@@ -470,7 +472,12 @@ route GET / = <html><body><Counter start={5}/></body></html>
   }
   ```
 
-  `js("document.querySelector", "#name").focus()` focuses an input the same way.
+  `js("document.querySelector", "#name").focus()` focuses an input the same way. A loop over
+  what the page gives as a list reads its items *(since 0.9.6; before, index and element
+  pairs)*: `for row in js("document.querySelectorAll", ".row") { row.classList.add("on") }`.
+  While the server renders a component `js` gives null, so using what it gives in the
+  component's own body, outside a handler, `@mount` or an `if` that asks for it, is an error
+  in `quillo check` *(since 0.9.6: each request of the page was a 500)*.
 - Each page loads two scripts, whose addresses change with their content, so the browser
   keeps them for good. Their comment lines, blank lines and indentation are taken out, but
   they are not minified: names and the spaces inside a line stay.

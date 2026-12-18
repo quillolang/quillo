@@ -6,6 +6,16 @@
 
 - **`quillo check` says when a translation is asked for with none of the values it uses** (`FEEDBACK108`, `Q-1656`). With `translations({ en: { hi: "Hi {name}" } })`, `t("hi")` showed `Hi {name}` and nothing said so; the warning was only for a call that gave some values and missed one. Only where the table and the key are written out; the run says nothing, as a program may read the text itself.
 - **On MySQL, a failed migration names the statement and its line** (`FEEDBACK108`, `Q-1659`), as on SQLite: ``migrations/002_b.sql:3: Table 'app.bb' doesn't exist [42S02, 1146] (in `insert into bb (id) values (2)`; on MySQL, its schema changes before the failure stay: they commit as they run)``. The file alone, as before, where it has a `call`: its results do not say which statement failed.
+- **`quillo check` says seven mistakes it let pass** (found by the studies of `FEEDBACK74`, `FEEDBACK76` and `FEEDBACK77`):
+  - `let d = js("document")`, then `d.title = t` or `d.focus()`, in a component's own body is an error: the server renders the component first, where `js` gives null, and every request of the page was a 500 (`Q-1135`). `if d != null { ... }` is as it was.
+  - `markdown(...)` in a component's markup is an error, as `quillo run` refused to start on it, and both say what works: `state x = str(markdown(...))`, shown with `{raw(x)}` (`Q-1136`).
+  - `<window onkeydown>`, `<document onclick>` and a tag no browser has (`<buton>`) are warned of in a component (`Q-1132`). A route's markup, which may be XML, is let be.
+  - `page_updated()` in a component's own statement, where nothing waits for it, is warned of (`Q-1138`).
+  - A submit button whose `onclick` calls a `server fn`, in a form with an `action`, is warned of: one click made the write twice (`Q-1143`).
+  - `tick`, `nextTick`, `useState`, `useEffect`, `useRef`, `Portal` and `bind:this` are answered with what Quillo writes (`Q-1134`).
+  - `@mcp.tool()`, `@app.route("/")`, `@cache`, `@dataclass` and their like are answered with Quillo's form (`FEEDBACK63`, `Q-929`).
+- **`quillo check` holds a set of strings and a union of records to what they have** (`FEEDBACK74`, `Q-1042` to `Q-1044`). For a parameter, a record's field or a function's result whose type is such a set, it warns of a comparison that can never be true (`s == "aproved"`) and of a `match` arm for a string the set lacks. It warns of a `match` with no arm for one of the set or of the union's records, which stopped the request when that one came, and of a field only some of a union's records have (`s.rows`) where the function never asks which one it is.
+- **A migration that runs after one whose name comes later is said** (`FEEDBACK62`, `Q-917`): a branch's `005_five.sql` merged once `006_six.sql` had run. A new database runs the two the other way round.
 
 ### Fixed
 
@@ -15,6 +25,9 @@
 - **Date, money and `vec.column` errors give the value they were handed, as the other builtins do** (`FEEDBACK108`, `Q-1653`): `got int 5`, where a date said `got int`; and a null is `got null`, where money said `got null null`.
 - **A source, or a migration, that cannot be read is said in words** (`FEEDBACK108`, `Q-1654`): `cannot read lib/x.qwe: permission denied`, where `quillo check`, `run` and `fix` still gave the system's `Permission denied (os error 13)` for an imported file, the program itself and a migration's folder or file.
 - **On x86_64, a compiled function calls one compiled before it however far apart the two are in memory** (`FEEDBACK133`, `Q-2180`). Numeric functions are compiled to machine code, each piece in a mapping of its own, and a call between two was made for a distance under 2 GB. In a process with a few GB of addresses taken (many threads, a large file) two could be further apart: making the caller then panicked, and the request got a 500. Each thread's code is in one range of addresses now, so a call is as fast as before (measured: the same instructions); on Windows, and where the system gives no range, a function calls another by its whole address, up to 7% slower for two small functions that call each other. Found by Quillo's nightly fuzz run; ARM was not affected.
+- **`for` over what the page gives as a list reads its items** (`FEEDBACK76`, `Q-1130`): a loop over `js("document.querySelectorAll", ".row")` gave index and element pairs, so `row.classList` stopped the handler; a `Set` or a `Map` of the page's looped no times. A program that took the pairs apart itself (`p[1]`) writes `p` now; one that went through `js("Array.from", ...)` is as it was.
+- **A union's error gives the reason of the member the value says it is** (`FEEDBACK74`, `Q-1045`): `{ phase: "done" }` with no `rows` was told its `phase` must be `"idle"`. And `type Load = { ... } | { ... }` says that a record in a union is named first.
+- **Quillo's own files named by their content are gzipped once, not for each first visit** (`FEEDBACK59`, `Q-908`): they have an `ETag`, so the copy is kept, and a revalidation is a `304`.
 
 ## 0.9.5 (2026-12-18)
 

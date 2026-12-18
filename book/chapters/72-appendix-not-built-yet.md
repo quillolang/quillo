@@ -1,6 +1,7 @@
 # Appendix B: Not built yet {#not-built-yet}
 
-- `match` exhaustiveness in the checker
+- `match` exhaustiveness in the checker for anything but a set of strings or a union of
+  records
 - compiling components to WebAssembly (they compile to JavaScript)
 - a formatter
 - a file's names under a prefix (`use lib/auth as auth`, then `auth.login()`), where `.`

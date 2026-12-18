@@ -1455,7 +1455,9 @@ brings the schema up to date from SQL files applied in name order: `001_todos.sq
 `002_tags.sql`, and so on. Each file runs once, in its own transaction, and is recorded
 in a table `_quillo_migrations` with its SHA-256. A file that fails is rolled back and
 stops the program from starting, with the file's name and the database's message; a
-recorded file whose text changed later gets a warning, not a second run. Servers that
+recorded file whose text changed later gets a warning, not a second run. So does a file
+that runs after one whose name comes later (a branch's `005_five.sql`, merged once
+`006_six.sql` had run), as a new database runs the two the other way round *(since 0.9.6)*. Servers that
 start together take turns (an advisory lock on Postgres, an immediate transaction on
 SQLite), so each file still runs once. Only files ending `.sql` directly in the folder
 count (no subfolders); they sort by name as text, so `10_x.sql` comes before `2_x.sql`:
