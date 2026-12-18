@@ -45,14 +45,24 @@ fn server_with(name: &str, more: impl FnOnce(&std::path::Path) -> Vec<String>) -
     let dir = std::env::temp_dir().join(format!("quillo-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).ok()?;
-    let ok = Command::new(bin.join("mariadb-install-db"))
-        .arg(format!("--datadir={}", dir.join("data").display()))
-        .args(["--auth-root-authentication-method=normal", "--skip-test-db"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .ok()?;
-    assert!(ok.success(), "mariadb-install-db failed");
+    // One at a time, and what it says when it fails: three tests ran it at once and it failed on CI
+    // twice in a day, saying nothing of why (no report: 2026-12-18).
+    static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let installed = {
+        let _one = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+        Command::new(bin.join("mariadb-install-db"))
+            .arg(format!("--datadir={}", dir.join("data").display()))
+            .args(["--auth-root-authentication-method=normal", "--skip-test-db"])
+            .output()
+            .ok()?
+    };
+    assert!(
+        installed.status.success(),
+        "mariadb-install-db failed ({}): {}{}",
+        installed.status,
+        String::from_utf8_lossy(&installed.stdout),
+        String::from_utf8_lossy(&installed.stderr)
+    );
     let more = more(&dir);
     let child = Command::new(bin.join("mariadbd"))
         .arg("--no-defaults")
