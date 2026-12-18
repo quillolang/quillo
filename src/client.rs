@@ -8621,7 +8621,14 @@ impl<'a> Compiler<'a> {
         let saved = std::mem::replace(&mut self.reactive, false);
         let v = self.expr(e);
         let r = std::mem::replace(&mut self.reactive, saved);
-        Ok((v?, r))
+        let mut v = v?;
+        // In development, its own line: a template's code is one line however many the markup has, so
+        // what failed in a row's `{helper(r)}` was said of the last handler written above it. What is
+        // markup itself has its parts' lines (FEEDBACK108.md, Q-1694; branch feedback108-rest).
+        if self.dev && !matches!(e, Expr::Html(..) | Expr::Lambda(_)) {
+            self.mark(&mut v, 0, Some(crate::debug::expr_line(e)).filter(|l| *l > 0));
+        }
+        Ok((v, r))
     }
 
     /// A value for markup: as it is when fixed, else a function giving it,

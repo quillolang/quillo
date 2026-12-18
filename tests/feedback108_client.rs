@@ -331,6 +331,70 @@ route GET / = <html><body><Panel/></body></html>
             ]
         );
     }
+
+    // ---- Q-1693 and Q-1694: what fails outside a handler (branch feedback108-rest) ----
+
+    const PARTS: &str = r#"fn helper(x) {
+    let a = x.k
+    return a + 1
+}
+
+component Draws(v) {
+    <p id="d">{helper(v)}</p>
+}
+
+component Names(n: int) {
+    <p id="n">{n}</p>
+}
+
+component Panel() {
+    state v = { k: 1 }
+    state rows = [{ k: 1 }]
+    state n = 1
+    state on = false
+    <div>
+        <button id="draw" onclick={() => { v = {} }}>draw</button>
+        <button id="row" onclick={() => { rows = [{ k: 1 }, {}] }}>row</button>
+        <button id="after" onclick={() => { run_after(10, () => helper({})) }}>after</button>
+        <button id="mount" onclick={() => { on = true }}>mount</button>
+        <button id="prop" onclick={() => { n = "5" }}>prop</button>
+        <Draws v={v}/>
+        <Names n={n}/>
+        <ul>{for r in rows { <li>{helper(r)}</li> }}</ul>
+        {if on { <em @mount={(el) => { helper({}) }}>m</em> }}
+    </div>
+}
+
+route GET / = <html><body><Panel/></body></html>
+"#;
+
+    const PARTS_CLICKS: [&str; 5] = ["#draw", "#row", "#after", "#mount", "#prop"];
+
+    /// The component whose code failed, where no handler did: one that draws, a list's row, a timer
+    /// and an `@mount`; said once where the message names it (a prop's).
+    #[test]
+    fn production_names_the_component_of_what_is_no_handler() {
+        let d = Dir::new("q1693b", &[("main.qwe", PARTS)]);
+        let s = Served::new(&d, &["--no-check"]);
+        let Some(r) = clicked(&s, &PARTS_CLICKS, &[]) else { return };
+        let of = |c: &str| format!("quillo: in <{c}>: {NULL_ADD} (run with --watch for the .qwe line)");
+        assert_eq!(
+            lines(&r, "said"),
+            vec!["== #draw".to_string(), of("Draws"), "== #row".into(), of("Panel"), "== #after".into(), of("Panel"), "== #mount".into(), of("Panel"), "== #prop".into(), "quillo: prop `n` of <Names> must be int, got str \"5\" (given by <Panel>)".into()]
+        );
+    }
+
+    /// Under `--watch`, after the call chain.
+    #[test]
+    fn watch_names_the_component_of_what_is_no_handler() {
+        let d = Dir::new("q1694c", &[("main.qwe", PARTS)]);
+        let s = Served::new(&d, &["--no-check", "--watch"]);
+        let Some(r) = clicked(&s, &PARTS_CLICKS, &[]) else { return };
+        let said = lines(&r, "said");
+        let of = |line: u32, c: &str| format!("quillo: main.qwe:3: {NULL_ADD}\n  in helper, called at main.qwe:{line}\n  in <{c}>");
+        assert_eq!(said[..8], ["== #draw".to_string(), of(7, "Draws"), "== #row".into(), of(27, "Panel"), "== #after".into(), of(22, "Panel"), "== #mount".into(), of(28, "Panel")]);
+        assert!(said.len() == 10 && said[9].contains("prop `n` of <Names> must be int, got str \"5\" (given by <Panel>)") && !said[9].contains("\n  in <Names>"), "{said:?}");
+    }
 }
 
 // ---- Q-1689: a typed prop checked when a new value comes ------------------------------------------

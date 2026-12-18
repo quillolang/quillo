@@ -2140,7 +2140,7 @@ B.listen = meta((url, f, inst) => {
         return;
       } catch (e) {
         if (ctl.signal.aborted) return;
-        if (e instanceof QuilloError) return report(e);
+        if (e instanceof QuilloError) return report(e, by);
         await new Promise((r) => setTimeout(r, at.retry ?? wait));
         wait = Math.min(wait * 2, 30000);
       }
@@ -2190,9 +2190,9 @@ B.run_after = meta((ms, f, inst) => {
     By = by;
     try {
       const r = f();
-      if (r instanceof Promise) r.catch(report);
+      if (r instanceof Promise) r.catch((e) => report(e, by));
     } catch (e) {
-      report(e);
+      report(e, by);
     } finally {
       Acting = was;
       By = wasBy;
@@ -2250,10 +2250,10 @@ B.every = meta((ms, f, _opts, inst) => {
         waiting = r;
         since = performance.now();
         const done = () => { if (waiting === r) waiting = null; };
-        r.then(done, (e) => { done(); report(e); });
+        r.then(done, (e) => { done(); report(e, by); });
       }
     } catch (e) {
-      report(e);
+      report(e, by);
     } finally {
       Acting = was;
       By = wasBy;
@@ -7740,7 +7740,7 @@ function effectFailed(c, e, v, inMarkup, n, m) {
   const made = (c.owned ? c.owned.length : 0) - n;
   // Said at once, a markup's once while it fails so (also of a part that goes before the failure
   // code's file comes).
-  if (!inMarkup || !sameFailure(c, e, c.runs, made)) report(e);
+  if (!inMarkup || !sameFailure(c, e, c.runs, made)) report(e, c);
   // What its markup made goes; what its value's code made and started (a body made again whole:
   // its `every`) stays until that runs again. Its markup's is waited on by the code only a failure
   // runs (see `recover`).
@@ -9735,8 +9735,8 @@ let delegating = false;
 // so, and the bundle carries it only then).
 let mountHook = null;
 
-function unhook(g) {
-  try { g(); } catch (e) { report(e); }
+function unhook(g, c) {
+  try { g(); } catch (e) { report(e, c); }
 }
 
 // `@mount={(el) => ...}`: called once the element is on the page, once in
@@ -9748,16 +9748,16 @@ function $mount(el, f) {
   if ($mount.q.length === 0) queueMicrotask(() => {
     for (const [el, f, owner, by] of $mount.q.splice(0)) {
       if (!el.isConnected || (owner && owner.dead)) continue;
-      const keep = (g) => { if (typeof g === "function" && owner) (owner.clean || (owner.clean = [])).push(() => unhook(g)); };
+      const keep = (g) => { if (typeof g === "function" && owner) (owner.clean || (owner.clean = [])).push(() => unhook(g, by || owner)); };
       const was = Acting, wasBy = By;
       Acting = owner;
       // Its element's writer, whose code it is (see `By`).
       By = by;
       try {
         const r = f.length > 0 ? f(el) : f();
-        if (r instanceof Promise) r.then(keep, report); else keep(r);
+        if (r instanceof Promise) r.then(keep, (e) => report(e, by || owner)); else keep(r);
       } catch (e) {
-        report(e);
+        report(e, by || owner);
       } finally {
         Acting = was;
         By = wasBy;
@@ -10132,7 +10132,7 @@ function newRow(x, k, row, c, out) {
 // feedback86-89).
 function rowFailed(r, row, svg, e) {
   const sc = r.scope;
-  if (!sameFailure(r, e, (r.failedAt | 0) + 1, sc.owned ? sc.owned.length : 0)) report(e);
+  if (!sameFailure(r, e, (r.failedAt | 0) + 1, sc.owned ? sc.owned.length : 0)) report(e, sc);
   disposeKids(sc);
   // Nor its item's records of what the failed make built: they piled up at each try.
   r.item.direct = null;
@@ -10935,7 +10935,7 @@ function runOwn(inst, el, claim, svg, p) {
       view = part(inst.def(inst, inst.props));
     } catch (e) {
       if (e instanceof Ret) view = e.v;
-      else if (claim) { report(e); return; }
+      else if (claim) { report(e, inst); return; }
       else return drawFailed(inst, d, el, svg, p, e, null, 0, 0, hq);
     }
     if (claim && el.nodeType === 8) {
@@ -10991,7 +10991,7 @@ function drawView(inst, d, view, el, svg, p, hq) {
 // takes them away with (see `nodesOf`).
 function drawFailed(inst, d, el, svg, p, e, view, n, m, hq) {
   const first = !el && !inst.at;
-  if (!sameFailure(inst, e, (inst.failedAt | 0) + 1, (d.owned ? d.owned.length : 0) - n)) report(e);
+  if (!sameFailure(inst, e, (inst.failedAt | 0) + 1, (d.owned ? d.owned.length : 0) - n)) report(e, inst);
   if (first) { inst.at = docText(""); inst.at.__part = { nodes: [] }; }
   // Its view failed: what building it made goes (see `drawView`). Its code failed: what that made
   // and started (an `every` that fills the state it needs) stays until the code runs again.
@@ -11085,7 +11085,7 @@ function sameFailure(o, e, n, at) {
 function failsAgain(o, e, n, at, skipped) {
   if (e === true) return true;
   if (skipped && !(o.failed === String(e && e.message || e) && o.failedAt >= n - 1 && (o.failedIn === at || o.failedIn === undefined))) return false;
-  if (!sameFailure(o, e, n, at)) report(e);
+  if (!sameFailure(o, e, n, at)) report(e, o.scope || o);
   return true;
 }
 
@@ -11275,9 +11275,10 @@ const placed = (e, at) => { // dev
     if (last && last[2] && last[0] === name) { last[2] = !l.includes("("); continue; } // dev
     calls.push([name, `${f[0]}:${mark[1]}`, !l.includes("(")]); // dev
   } // dev
-  // The component and the event, where a handler failed (FEEDBACK108.md, Q-1694; branch
+  // The component, and the event where a handler failed (FEEDBACK108.md, Q-1694; branch
   // feedback107-109).
-  const end = at ? `\n  in ${handlerAt(at, false)}` : ""; // dev
+  const of = at ? whereAt(at, e.message, false) : ""; // dev
+  const end = of && `\n  in ${of}`; // dev
   if (!calls.length) return e.message + end; // dev
   const chain = calls.slice(0, -1).map((c, i) => `\n  in ${c[0]}, called at ${calls[i + 1][1]}`); // dev
   return `${calls[0][1]}: ${e.message}${chain.join("")}${end}`; // dev
@@ -11289,18 +11290,33 @@ const placed = (e, at) => { // dev
 // slot's component, whose elements hold none.
 function handlerAt(at, el) {
   const [n, t, i] = at;
-  let c = i || n.__by || (n.__own ? n.__own.comp : null);
-  for (let s = n.__own; s && !(c && c.def); s = s.up) if (s.def) c = s;
-  const named = c && c.def ? `<${c.def.$name}>, ` : "";
-  return `${named}on${t}${el ? ` on <${n.localName}${n.id ? ` id="${n.id}"` : ""}>` : ""}`;
+  const named = compOf(i || n.__by || (n.__own ? n.__own.comp : null), n.__own);
+  return `${named && named + ", "}on${t}${el ? ` on <${n.localName}${n.id ? ` id="${n.id}"` : ""}>` : ""}`;
 }
 
-// `at`: where a handler failed (see `handlerAt`).
+// The component whose code it is, `<Panel>`: `c`, or, where that says none, the one scope `s` is in.
+function compOf(c, s) {
+  for (; s && !(c && c.def); s = s.up) if (s.def) c = s;
+  return c && c.def ? `<${c.def.$name}>` : "";
+}
+
+// Where what failed is: a handler (see `handlerAt`), or the component, or the part of one, whose
+// code it was: its draw, an effect, a timer, a stream, an `@mount`. It was named for a handler
+// alone, and a page that drew wrong said "cannot add null and int", with no word of where. Not said
+// again where the message names it (FEEDBACK108.md, Q-1693 and Q-1694; branch feedback108-rest).
+function whereAt(at, msg, el) {
+  if (Array.isArray(at)) return handlerAt(at, el);
+  const named = compOf(at.def ? at : at.fn && at.fn.i || at.comp, at);
+  return String(msg).includes(named) ? "" : named;
+}
+
+// `at`: where what failed is (see `whereAt`).
 function report(e, at) {
   // What a probe runs again was said (see `probe`).
   if (Probe !== null) return;
   const msg = e instanceof Error ? e.message : e;
-  const said = ["quillo:", at ? `in ${handlerAt(at, true)}: ${msg} (run with --watch for the .qwe line)` : msg];
+  const of = at ? whereAt(at, msg, true) : "";
+  const said = ["quillo:", of ? `in ${of}: ${msg} (run with --watch for the .qwe line)` : msg];
   if (DEV) said[1] = msg; // dev
   if (DEV && e instanceof Error) said.splice(1, 1, placed(e, at), e); // dev
   console.error(...said);
@@ -11766,7 +11782,10 @@ function slotMount(inst, el, claim) {
     patch = inst.def.$slot(el, inst.s0, inst.props, upd, c);
     if (c) patch(true);
     if (inst.reactive && SLOT_EFFECT && inst.def.$p.length) {
-      SLOT_EFFECT(() => patch(false));
+      const draw = () => patch(false);
+      // Whose it is, as `upd.i` says of a handler: the effect is its caller's scope (see `whereAt`).
+      draw.i = inst;
+      SLOT_EFFECT(draw);
     } else if (!c) {
       patch(false);
     }

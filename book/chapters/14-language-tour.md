@@ -582,7 +582,8 @@ In a page under `--watch`, the browser's console says the same, from the error's
 the `.qwe` file and line, and the calls. In production it says the message alone, and
 where *(since 0.8.24)*: a handler's error with its component, event and element
 (`quillo: in <Panel>, onclick on <button id="b6">: ... (run with --watch for the .qwe
-line)`), and a failed call of a `server fn` with its status and the request's id, which
+line)`), any other error with the component whose code failed *(since 0.9.6)* (as it draws, in a
+row, an effect, a timer, a stream or an `@mount`: `quillo: in <Panel>: ...`), and a failed call of a `server fn` with its status and the request's id, which
 the server's log line has (``server fn `save` failed (500, request 3f2a…)``), never the
 server's own text.
 The browser hides a builtin's error in production as the server does (see [What a route
