@@ -102,7 +102,7 @@ on the iOS 27 simulator and in WebView 124 on the Android 15 emulator).
 What else differs from a server:
 
 - **Cookies.** The web view keeps none for a custom scheme, so the runtime keeps the jar,
-  in `.quillo/cookies.json` in the app's data, and a session key in `.quillo-secret`
+  in `.quillo/cookies.json` in the app's data (its owner's alone, `0600`; Q-2155), and a session key in `.quillo-secret`
   beside it (unless `QUILLO_SECRET` is set): a session lasts from one launch to the next.
   Answers reach the web view without `Set-Cookie`, and `document.cookie` is empty to the
   page's scripts.
@@ -129,7 +129,10 @@ What else differs from a server:
 - **The origin is new.** An app installed before kept its pages' `localStorage` and
   IndexedDB under `http://127.0.0.1:<port>`; they stay there and are not copied. The
   program's own database is the program's, and is not touched.
-- Safari's and Chrome's inspectors work as before, at the new addresses.
+- Safari's and Chrome's inspectors work as before, at the new addresses: Safari's for a simulator
+  build and a plain `--device` one, not for `--archive` (the App Store) or `--release` (FEEDBACK131.md,
+  Q-2153). An Android release build writes nothing of its pages' console to the system's log
+  (Q-2156).
 
 ## The calls into the runtime
 
@@ -182,7 +185,8 @@ PASSWORD, TOKEN or PRIVATE, without its value, and goes on (Q-2150).
 
 `site` is an https address with no path (`https://app.example.com`, a port allowed).
 Pages of that origin stay in the web view, and `window.quilloNative` answers them as it
-answers the program's pages. The bundled program still starts first and can link or
+answers the program's pages. The program itself is not theirs to call: its routes answer the program's
+own pages, on both systems (FEEDBACK131.md, Q-2154). The bundled program still starts first and can link or
 redirect there. An app that only wraps a website is turned down by Apple's App Review
 (guideline 4.2), so the app should be more than the site (Q-410).
 

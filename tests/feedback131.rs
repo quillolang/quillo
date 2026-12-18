@@ -241,3 +241,42 @@ fn q2152_a_launch_script_needs_the_token_adb_wrote() {
     }
     assert_eq!(std::fs::read_to_string(d.join("said")).unwrap(), before);
 }
+
+// Q-2153: Safari's inspector opens an iOS app's pages in what is built to work on, not in a build
+// for the App Store or `--release`; the app reads which from its Info.plist, closed when it says
+// nothing.
+#[test]
+fn q2153_a_store_build_is_closed_to_the_inspector() {
+    let swift = read("mobile/ios/Quillo/App.swift");
+    assert!(swift.contains("web.isInspectable = (Bundle.main.object(forInfoDictionaryKey: \"QuilloInspectable\") as? Bool) ?? false"));
+    assert!(!swift.contains("isInspectable = true"));
+    let b = read("mobile/ios/build.sh");
+    assert!(b.contains("--release) device=1; release=1 ;;") && b.contains("--archive) device=1; archive=1; release=1 ;;"));
+    assert!(b.contains("if [ -n \"$release\" ]; then plutil -replace QuilloInspectable -bool NO \"$plist\"; else plutil -replace QuilloInspectable -bool YES \"$plist\"; fi"));
+}
+
+// Q-2154: on iOS the wire is the program's pages' alone, as on Android: its messages are taken from
+// `quillo://app` only, sent to it only, and the shell's script does nothing on another page; the
+// site keeps `window.quilloNative`.
+#[test]
+fn q2154_the_wire_is_the_programs_pages_alone() {
+    let s = read("mobile/ios/Quillo/App.swift");
+    let wire = &s[s.find("final class Wire").unwrap()..];
+    let wire = &wire[..wire.find("\n}\n").unwrap()];
+    assert!(wire.contains("programItself(message.frameInfo.securityOrigin)") && !wire.contains("programOwns("), "{}", wire);
+    assert!(wire.contains("web.url?.scheme == \"quillo\", web.url?.host == \"app\""), "{}", wire);
+    assert!(s.contains("return \"if (location.protocol === \\\"quillo:\\\" && location.host === \\\"app\\\") {\\n\\(String(cString: js))\\n}\""));
+    let item = &s[s.find("func programItself").unwrap()..];
+    assert!(item[..item.find("\n}").unwrap()].contains("o.protocol == \"quillo\" && o.host == \"app\""));
+    // The bridge still answers the site.
+    assert!(s.contains("guard message.frameInfo.isMainFrame, programOwns(message.frameInfo.securityOrigin) else { return replyHandler(nil, \"not from the program\") }"));
+}
+
+// Q-2156: Android's pages' console goes to the system's log in a debug build only.
+#[test]
+fn q2156_a_release_builds_console_stays_out_of_the_log() {
+    let k = read("mobile/android/app/src/main/java/org/quillolang/app/MainActivity.kt");
+    let f = &k[k.find("override fun onConsoleMessage").unwrap()..];
+    let f = &f[..f.find("return true").unwrap()];
+    assert!(f.contains("FLAG_DEBUGGABLE") && f.contains("if (debuggable) Log.i(\"quillo-page\""), "{}", f);
+}

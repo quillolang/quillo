@@ -167,6 +167,9 @@ impl Program {
         crate::value::HIDING.store(!app.watch, SeqCst);
         crate::server::SHOW_ERRORS.store(app.watch, SeqCst);
         let jar = jar_file.as_deref().map(Jar::read).unwrap_or_default();
+        if let Some(f) = jar_file.as_deref() {
+            own_jar(f);
+        }
         let inner = Arc::new(Inner {
             app: Arc::new(app),
             queue: Mutex::new(VecDeque::new()),
@@ -343,6 +346,17 @@ impl Program {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
+}
+
+/// A jar written before 0.9.5, readable by others, is its owner's alone from now on: a plain file
+/// only, not what a link points to (FEEDBACK131.md, Q-2155; branch feedback131).
+fn own_jar(f: &Path) {
+    #[cfg(unix)]
+    if std::fs::symlink_metadata(f).is_ok_and(|m| m.is_file()) {
+        let _ = std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = f;
 }
 
 /// A key for signing sessions kept in `dir`, made once, unless `QUILLO_SECRET` is set: an app is
@@ -919,9 +933,21 @@ impl Jar {
         if let Some(dir) = file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        // Read by its owner alone, as the session key beside it: it holds the session cookie, and
+        // was written with the default mode, readable by every user of the system where the
+        // program's folder is shared, or backed up (FEEDBACK131.md, Q-2155, decided 2026-12-18;
+        // branch feedback131). Made anew, so a file or a link left there takes nothing.
         let tmp = file.with_extension("tmp");
-        if std::fs::write(&tmp, serde_json::Value::Object(m).to_string()).is_ok() {
+        let _ = std::fs::remove_file(&tmp);
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        let written = open.open(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, serde_json::Value::Object(m).to_string().as_bytes()));
+        if written.is_ok() {
             let _ = std::fs::rename(&tmp, file);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -1507,5 +1533,50 @@ mod tests {
         for no in ["", " ", "text/htm", "text/html5", "text/html+xml", "text/html/", "text/html\u{e9}", "*/*", "*/*, text/html", "application/xhtml+xml", "image/png", "text", "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", "text/htm\u{e9}"] {
             assert!(!page_first(no), "{:?}", no);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod jar_mode_tests {
+    use super::Jar;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(p: &std::path::Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    // FEEDBACK131.md, Q-2155: the jar is its owner's alone, written anew each time, and one left
+    // readable by others is made so too; a file or a link where the jar is made takes nothing.
+    #[test]
+    fn the_jar_is_written_for_its_owner_alone() {
+        let d = std::env::temp_dir().join(format!("quillo-jar-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".quillo")).unwrap();
+        let file = d.join(".quillo").join("cookies.json");
+        let mut jar = Jar::default();
+        jar.cookies.insert(("s".into(), "/".into(), String::new()), ("v".into(), None));
+        jar.keep(Some(&file));
+        assert_eq!(mode(&file), 0o600);
+        assert!(Jar::read(&file).cookies.len() == 1);
+        // A link where the jar is made, to a file of someone else's: left as it is.
+        let other = d.join("other");
+        std::fs::write(&other, "theirs").unwrap();
+        std::os::unix::fs::symlink(&other, file.with_extension("tmp")).unwrap();
+        jar.keep(Some(&file));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "theirs");
+        assert_eq!(mode(&file), 0o600);
+        assert!(!file.with_extension("tmp").exists());
+        // One written by an older Quillo: its owner's alone once the program starts.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::own_jar(&file);
+        assert_eq!(mode(&file), 0o600);
+        // Not through a link.
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = d.join("link.json");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        super::own_jar(&link);
+        assert_eq!(mode(&other), 0o644);
+        super::own_jar(&d.join("none.json"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

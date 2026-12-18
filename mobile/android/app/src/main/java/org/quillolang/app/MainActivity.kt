@@ -199,8 +199,13 @@ class MainActivity : Activity() {
                 }
             }
 
+            // The pages' console in the system's log, which other tools on a computer the phone is
+            // plugged into read: in a debug build only, as launch scripts are. A release build's
+            // pages wrote what they logged, the person's data too, there (FEEDBACK131.md,
+            // Q-2156, decided 2026-12-18; branch feedback131).
             override fun onConsoleMessage(m: ConsoleMessage): Boolean {
-                Log.i("quillo-page", "${m.message()} (${m.sourceId()}:${m.lineNumber()})")
+                val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                if (debuggable) Log.i("quillo-page", "${m.message()} (${m.sourceId()}:${m.lineNumber()})")
                 return true
             }
         }

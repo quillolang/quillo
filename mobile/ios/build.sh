@@ -7,6 +7,8 @@
 #   mobile/ios/build.sh app --device         for iPhones and iPads (arm64)
 #   mobile/ios/build.sh app --archive        ... and an .ipa for App Store Connect (build/<Name>-<version>-<build>.ipa)
 #   mobile/ios/build.sh app --device --run   ... and install it on a connected iPhone (signed only)
+#   mobile/ios/build.sh app --device --release   for a phone, its pages closed to Safari's inspector
+#                                            (as an --archive for the App Store always is)
 #
 # A device build is signed when these are set, with what an Apple Developer account
 # gives (Xcode > Settings > Accounts, or developer.apple.com):
@@ -23,12 +25,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 prog=$(cd "${1:-$root/app}" && pwd)
 [ $# -gt 0 ] && shift
-run=""; device=""; archive=""
+run=""; device=""; archive=""; release=""
 for a in "$@"; do
     case "$a" in
         --run) run=1 ;;
         --device) device=1 ;;
-        --archive) device=1; archive=1 ;;
+        --release) device=1; release=1 ;;
+        --archive) device=1; archive=1; release=1 ;;
         *) echo "build.sh: unknown option $a" >&2; exit 2 ;;
     esac
 done
@@ -79,6 +82,9 @@ plutil -replace QuilloSite -string "${APP_SITE:-}" "$plist"
 # app.toml's background_color, as six hex digits or nothing (no FEEDBACK report: found
 # building mobile/examples/calculator, 2026-12-10; branch feedback114-table).
 plutil -replace QuilloBackground -string "${APP_BACKGROUND:-}" "$plist"
+# Whether Safari's inspector may open the app's pages: not in a build for the App Store or
+# --release (FEEDBACK131.md, Q-2153; branch feedback131).
+if [ -n "$release" ]; then plutil -replace QuilloInspectable -bool NO "$plist"; else plutil -replace QuilloInspectable -bool YES "$plist"; fi
 cp "$here/Quillo/PrivacyInfo.xcprivacy" "$out/"
 
 # The icon: an asset catalog of one 1024-point image, compiled by actool, which also

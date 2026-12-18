@@ -8,8 +8,8 @@
 | Tested with | The builds' copy filter (`app_copy_program`) on a folder holding ten kinds of key file; the merged Android manifest of the last debug build (`app/build/intermediates/merged_manifests/debug`); the files of 7 Quillo apps on the booted iOS 27.0 simulator (modes, extended attributes, the cookie jar's shape, values not printed); `node feedback/run.mjs Q-2150 … Q-2156` (7 open). No Android device or emulator was attached, so nothing ran on Android |
 | Q-range | Q-2150 to Q-2169 is this report's block, after FEEDBACK130's Q-2130 to Q-2149. It uses Q-2150 to Q-2156 |
 
-**State (2026-12-18):** Q-2150, Q-2151 and Q-2152 were decided on 2026-12-17 and are fixed on
-branch `feedback131`, each with its measurements under its question. Q-2153 to Q-2156 are open.
+**State (2026-12-18):** Q-2150, Q-2151 and Q-2152 were decided on 2026-12-17, Q-2153 to Q-2156 on
+2026-12-18, and all are fixed on branch `feedback131`, each under its question.
 
 As first written, this was a report only: no source was changed. Seven repros are saved in `feedback/repros/`
 and all read open. `feedback/INDEX.md` is not changed, as for the earlier studies, and
@@ -331,6 +331,11 @@ given. `App.swift` then sets `isInspectable` from that key. The guide says which
 be inspected. Trade-off: a store build can no longer be inspected to debug a problem seen
 only in production.
 
+**Decided 2026-12-18: as recommended. Built (branch `feedback131`).** `build.sh` writes
+`QuilloInspectable` into Info.plist: on for simulator and plain `--device` builds, off for
+`--archive` and the new `--release`, and `App.swift` reads it, off when it says nothing. Checked
+in the two builds' Info.plist. Test: `tests/feedback131.rs`.
+
 ### Q-2154. On iOS the pages of app.toml's `site` get the program's wire, with the person's session (LOW)
 
 | Kind | Detected by | Attempts |
@@ -369,6 +374,12 @@ under `--dev`), as Android does. Start the shell script with an origin check so 
 nothing on other pages. Keep `programOwns` for `quilloNative`. Trade-off: none known. No
 program is meant to reach the local program from its site.
 
+**Decided 2026-12-18: as recommended. Built (branch `feedback131`).** The wire takes messages
+from `quillo://app` only (`programItself`), sends the program's messages to that page only, and
+the shell's script starts with the same test, so it does nothing on the site's pages. The site
+keeps `window.quilloNative` (`programOwns`). Run on the iOS simulator: the program's pages sign in
+and post as before. Test: `tests/feedback131.rs`.
+
 ### Q-2155. The cookie jar is written `0644`, the session key beside it `0600` (LOW)
 
 | Kind | Detected by | Attempts |
@@ -397,6 +408,11 @@ Repro: `feedback/repros/Q-2155-the-cookie-jar-is-written-readable-by-others/` (o
 `0600` and `create_new`, then renamed into place. Fix an existing jar's mode once, as
 `keep_secret` does. Trade-off: none.
 
+**Decided 2026-12-18: as recommended. Built (branch `feedback131`).** `Jar::keep` writes a new
+file with mode `0600` (`create_new`, so a file or a link left where it is made takes nothing) and
+renames it into place; `Program::of` makes an existing jar `0600`, a plain file only. Test: the
+unit test `embed::jar_mode_tests`.
+
 ### Q-2156. Android sends every console message of the pages to the system log, release builds too (LOW)
 
 | Kind | Detected by | Attempts |
@@ -420,6 +436,9 @@ Repro: `feedback/repros/Q-2156-android-page-console-goes-to-the-system-log/` (op
 
 **Recommendation:** log console messages only when the app is debuggable, as launch scripts
 already are. Trade-off: a problem on a store build can no longer be read from logcat.
+
+**Decided 2026-12-18: as recommended. Built (branch `feedback131`).** `onConsoleMessage` writes
+to the log in a debug build only. Test: `tests/feedback131.rs`.
 
 ## Where the AI struggled
 

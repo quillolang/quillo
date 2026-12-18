@@ -303,7 +303,11 @@ final class Wire: NSObject, WKScriptMessageHandler {
     weak var web: WKWebView?
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame, programOwns(message.frameInfo.securityOrigin), let text = message.body as? String else { return }
+        // The program's own pages alone, as on Android: a page of app.toml's `site` got the wire,
+        // and through it every route of the program with the person's session, and so did any
+        // script on that site (FEEDBACK131.md, Q-2154, decided 2026-12-18; branch feedback131).
+        // The site keeps `window.quilloNative` (`programOwns`).
+        guard message.frameInfo.isMainFrame, programItself(message.frameInfo.securityOrigin), let text = message.body as? String else { return }
         DispatchQueue.global(qos: .userInitiated).async { quillo_bridge(text) }
     }
 
@@ -316,7 +320,11 @@ final class Wire: NSObject, WKScriptMessageHandler {
                 }
                 let json = String(cString: m)
                 quillo_free_text(m)
-                DispatchQueue.main.async { self?.web?.evaluateJavaScript("document.dispatchEvent(new CustomEvent(\"quillo-wire-receive\", { detail: \(json) }))") }
+                // To the program's page only: what it sends is not the site's to read (Q-2154).
+                DispatchQueue.main.async {
+                    guard let web = self?.web, web.url?.scheme == "quillo", web.url?.host == "app" else { return }
+                    web.evaluateJavaScript("document.dispatchEvent(new CustomEvent(\"quillo-wire-receive\", { detail: \(json) }))")
+                }
             }
         }
     }
@@ -325,7 +333,8 @@ final class Wire: NSObject, WKScriptMessageHandler {
 let shellScript: String = {
     guard let js = quillo_shell_js("window.webkit.messageHandlers.quilloWire.postMessage", "bytes") else { return "" }
     defer { quillo_free_text(js) }
-    return String(cString: js)
+    // On the program's pages only (Q-2154).
+    return "if (location.protocol === \"quillo:\" && location.host === \"app\") {\n\(String(cString: js))\n}"
 }()
 
 /// app.toml's `background_color`, which the build wrote in Info.plist as six hex digits:
@@ -398,7 +407,11 @@ final class ProgramViewController: UIViewController, WKNavigationDelegate, WKUID
             web.backgroundColor = b.color
             web.scrollView.backgroundColor = b.color
         }
-        web.isInspectable = true
+        // Safari's inspector, on a Mac the phone is plugged into: in what is built to work on,
+        // not in a build for the App Store or `--release`, where anyone with the phone and a Mac
+        // could read the person's pages and run code in them (FEEDBACK131.md, Q-2153, decided
+        // 2026-12-18; branch feedback131). The build says which (`QuilloInspectable`).
+        web.isInspectable = (Bundle.main.object(forInfoDictionaryKey: "QuilloInspectable") as? Bool) ?? false
         view.addSubview(web)
         let g = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
@@ -682,9 +695,14 @@ let ownSite: String = {
     return "https://\(host)\(u.port.map { ":\($0)" } ?? "")"
 }()
 
+/// Whether a page's origin is the program's own, `quillo://app`.
+func programItself(_ o: WKSecurityOrigin) -> Bool {
+    o.protocol == "quillo" && o.host == "app"
+}
+
 /// Whether a page's origin is the program's (`quillo://app`) or the developer's site.
 func programOwns(_ o: WKSecurityOrigin) -> Bool {
-    if o.protocol == "quillo" && o.host == "app" { return true }
+    if programItself(o) { return true }
     guard !ownSite.isEmpty, let u = URL(string: ownSite) else { return false }
     return o.protocol == "https" && o.host == u.host && (o.port == 0 ? 443 : o.port) == (u.port ?? 443)
 }
