@@ -79,6 +79,8 @@ pub mod interp;
 pub mod jit;
 #[cfg(feature = "jit")]
 pub mod jitloop;
+#[cfg(all(feature = "jit", unix, target_arch = "x86_64"))]
+pub mod jitmem;
 pub mod lexer;
 pub mod livecache;
 pub mod lsp;

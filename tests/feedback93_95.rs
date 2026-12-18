@@ -394,9 +394,17 @@ route GET /fast = "ok"
 "#,
     )
     .unwrap();
+    // Made by a server with no limit: `--max-compute` counts a statement's wait for the disk too, and
+    // making the first tenant's file took over 250 ms on CI once (run 50159436803), a 500 as it should
+    // be. The tenants stay in their files.
+    {
+        let making = serve_with(&tmain, &["--watch", "--allowed-hosts", "acme.example.com,evil.example.com"]);
+        for host in ["acme.example.com", "evil.example.com"] {
+            let made = send(making.port, "POST", "/init", &[("host", host)], "");
+            assert_eq!((made.status, made.body.as_str()), (200, "ok"), "{}", host);
+        }
+    }
     let s_t = serve_with(&tmain, &["--max-compute", "250ms", "--watch", "--allowed-hosts", "acme.example.com,evil.example.com"]);
-    assert_eq!(send(s_t.port, "POST", "/init", &[("host", "acme.example.com")], "").status, 200);
-    assert_eq!(send(s_t.port, "POST", "/init", &[("host", "evil.example.com")], "").status, 200);
 
     // Cross-tenant attach refused (F95-2)
     let evil_path = td.join("data").join("evil.db");

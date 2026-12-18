@@ -10,6 +10,7 @@
 ### Fixed
 
 - **A source, or a migration, that cannot be read is said in words** (`FEEDBACK108`, `Q-1654`): `cannot read lib/x.qwe: permission denied`, where `quillo check`, `run` and `fix` still gave the system's `Permission denied (os error 13)` for an imported file, the program itself and a migration's folder or file.
+- **On x86_64, a compiled function calls one compiled before it however far apart the two are in memory** (`FEEDBACK133`, `Q-2180`). Numeric functions are compiled to machine code, each piece in a mapping of its own, and a call between two was made for a distance under 2 GB. In a process with a few GB of addresses taken (many threads, a large file) two could be further apart: making the caller then panicked, and the request got a 500. Each thread's code is in one range of addresses now, so a call is as fast as before (measured: the same instructions); on Windows, and where the system gives no range, a function calls another by its whole address, up to 7% slower for two small functions that call each other. Found by Quillo's nightly fuzz run; ARM was not affected.
 
 ## 0.9.5 (2026-12-18)
 

@@ -19,7 +19,7 @@ use crate::ast::*;
 use crate::interp::{Ctrl, MAX_DEPTH};
 use crate::value::{lookup, lookup_global, Closure, Env, Value};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{types, AbiParam, Block, InstBuilder, MemFlagsData, Type, UserFuncName, Value as V};
+use cranelift_codegen::ir::{types, AbiParam, Block, FuncRef, Function, InstBuilder, MemFlagsData, Type, UserFuncName, Value as V};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -483,7 +483,9 @@ pub(crate) fn with_module<R>(f: impl FnOnce(&mut JITModule) -> Option<R>) -> Opt
         if j.is_none() {
             *j = new_jit();
         }
-        f(&mut j.as_mut()?.module)
+        let jit = j.as_mut()?;
+        with_room(jit)?;
+        f(&mut jit.module)
     })
 }
 
@@ -497,7 +499,37 @@ fn new_jit() -> Option<Jit> {
     flags.set("enable_probestack", "true").ok()?;
     flags.set("probestack_strategy", "inline").ok()?;
     let isa = cranelift_native::builder().ok()?.finish(settings::Flags::new(flags)).ok()?;
-    Some(Jit { module: JITModule::new(JITBuilder::with_isa(isa, default_libcall_names())), done: HashMap::new(), keep: Vec::new(), over: Default::default() })
+    #[allow(unused_mut)]
+    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    if let Some(range) = crate::jitmem::provider() {
+        builder.memory_provider(range);
+    }
+    Some(Jit { module: JITModule::new(builder), done: HashMap::new(), keep: Vec::new(), over: Default::default() })
+}
+
+/// Asked before each compile: where this thread's range of addresses is nearly used up (src/jitmem.rs),
+/// the code from here on goes to a new one. What is in the old one stays there, as it may be
+/// running, and a function called again is compiled again, since a call from one range to another
+/// may be too far; one known not to compile stays known. None where there is no new module: nothing
+/// is compiled then (FEEDBACK133.md, Q-2180; branch fuzz-far-call).
+fn with_room(_jit: &mut Jit) -> Option<()> {
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    if crate::jitmem::full() {
+        let new = new_jit()?;
+        let old = std::mem::replace(_jit, new);
+        _jit.done = old.done.into_iter().filter(|(_, made)| made.is_none()).collect();
+        (_jit.keep, _jit.over) = (old.keep, old.over);
+    }
+    Some(())
+}
+
+/// Whether this thread's functions are within a near call of each other, whichever they are.
+fn near() -> bool {
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    return crate::jitmem::near();
+    #[cfg(not(all(unix, target_arch = "x86_64")))]
+    return cfg!(not(target_arch = "x86_64"));
 }
 
 /// `c(args)` in machine code, when it can be: None to interpret it.
@@ -661,7 +693,7 @@ pub fn call<A: Arg>(c: &Closure, args: &[A], depth: usize) -> Ran {
         if let Some(done) = jit.done.get(&key) {
             return done.clone();
         }
-        let made = compile(jit, c, &sig).map(Arc::new);
+        let made = with_room(jit).and_then(|()| compile(jit, c, &sig)).map(Arc::new);
         if made.is_none() && !shape_ok(def) {
             def.hot.store(NEVER, Relaxed);
         }
@@ -743,7 +775,7 @@ pub(crate) fn fast_unary(c: &Closure, sample: &Value, depth: usize) -> Option<Fa
         if let Some(done) = jit.done.get(&key) {
             return done.clone();
         }
-        let made = compile(jit, c, &sig).map(Arc::new);
+        let made = with_room(jit).and_then(|()| compile(jit, c, &sig)).map(Arc::new);
         if made.is_none() && !shape_ok(def) {
             def.hot.store(NEVER, Relaxed);
         }
@@ -1468,7 +1500,7 @@ fn compile(jit: &mut Jit, c: &Closure, sig: &[T]) -> Option<Compiled> {
         let left = b.ins().isub(max, d);
         vals.push(left);
         vals.push(cx);
-        let f = jit.module.declare_func_in_func(target, b.func);
+        let f = func_ref(&mut jit.module, target, b.func);
         let call = b.ins().call(f, &vals);
         let r = b.inst_results(call)[0];
         let bailed = b.inst_results(call)[1];
@@ -1506,6 +1538,20 @@ fn compile(jit: &mut Jit, c: &Closure, sig: &[T]) -> Option<Compiled> {
     let entry = unsafe { std::mem::transmute::<*const u8, Entry>(code) };
     let reserve = if per > LEVEL || excess > 0 { excess + RESERVE + per } else { 0 };
     Some(Compiled { entry, ret, deps, id: target, per, excess, reserve, deep: Default::default() })
+}
+
+/// `id` as `func`'s code calls it. Cranelift takes each function of a module to be near the others,
+/// and on x86_64 then calls it by a distance of 32 bits. Where this thread's code has no range of
+/// its own (src/jitmem.rs) each piece is wherever the system puts it, and with a few GB mapped
+/// (threads, a large file) two were over 2 GB apart: making the second panicked, at that call and at
+/// every one after it. So there a function is near only to itself, and any other is called by its
+/// whole address (FEEDBACK133.md, Q-2180; branch fuzz-far-call).
+fn func_ref(m: &mut JITModule, id: FuncId, func: &mut Function) -> FuncRef {
+    let f = m.declare_func_in_func(id, func);
+    if !near() && func.name != UserFuncName::user(0, id.as_u32()) {
+        func.dfg.ext_funcs[f].colocated = false;
+    }
+    f
 }
 
 /// The stack counted for each call of a compile's code (`Compiled::per`) and kept beyond that
@@ -1795,7 +1841,7 @@ impl Gen<'_, '_> {
                 let next_left = self.b.ins().iadd_imm_s(self.left, -1);
                 vs.push(next_left);
                 vs.push(self.ctx);
-                let fr = self.module.declare_func_in_func(id, self.b.func);
+                let fr = func_ref(self.module, id, self.b.func);
                 let call = self.b.ins().call(fr, &vs);
                 let r = self.b.inst_results(call)[0];
                 // Gave up inside: give up here too.

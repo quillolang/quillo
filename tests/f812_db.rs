@@ -1446,12 +1446,20 @@ fn q1060_a_failed_reset_runs_nothing_after_it() {
         }
         for _ in 0..8 {
             let a = get(&s, "GET", "/a");
+            // Cut short too: the 1 ms the view leaves holds until `reset all`, and on a slow machine
+            // the reset's first statements took longer (CI run 50159436803). Its statement is then
+            // not run and the answer is a 500, for that reason alone, which the database's log has.
+            let cut = || {
+                let log = pg.log();
+                !revoke && log.lines().collect::<Vec<_>>().windows(2).any(|l| l[0].contains("canceling statement due to statement timeout") && ["set session authorization default", "STATEMENT:  reset all"].iter().any(|r| l[1].contains(r)))
+            };
             assert!(
-                a.status == 200 || (revoke && a.status == 500),
-                "{}: {} ({})",
+                a.status == 200 || (a.status == 500 && (revoke || cut())),
+                "{}: {} ({})\n{}",
                 name,
                 a.status,
-                a.body
+                a.body,
+                pg.log()
             );
         }
         for _ in 0..16 {
