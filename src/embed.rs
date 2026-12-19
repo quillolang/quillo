@@ -1579,6 +1579,24 @@ mod tests {
     }
 
     /// FEEDBACK123.md, Q-1990: an answer is shown as often as it is asked for, not once.
+    /// What is kept beside an answer is the request again, without its body; without its headers
+    /// where it is not asked again (FEEDBACK111.md, Q-1755; branch phone-finish).
+    #[test]
+    fn what_was_asked_is_the_request_again() {
+        let headers = [("accept", "image/*"), ("x-none", ""), ("", "no name"), ("x-é", "ünï 山\n:")].map(|(k, v)| (k.to_string(), v.to_string())).to_vec();
+        for headers in [headers, vec![]] {
+            let mut req = request_of("get", "quillo://app/pic/山?a=1&b=é", headers, b"left out".to_vec());
+            req.remote = String::new();
+            let kept = Asked::of(&req, true);
+            assert_eq!(kept.line(), "GET /pic/山", "no query in the log");
+            let again = kept.request();
+            assert_eq!((again.method, again.url, again.remote, again.body), (req.method.clone(), req.url.clone(), req.remote.clone(), vec![]));
+            assert_eq!(again.headers, req.headers);
+            let bare = Asked::of(&req, false);
+            assert_eq!((bare.line(), bare.request().headers), ("GET /pic/山".to_string(), vec![]));
+        }
+    }
+
     #[test]
     fn q1990_a_kept_answer_is_shown_again_and_again() {
         let mut p = Posted::default();
@@ -1688,7 +1706,7 @@ mod tests {
     fn carried(page: bool, follows: bool, status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
         let (tx, rx) = std::sync::mpsc::channel();
         let whole = Whole { status: 0, headers: Vec::new(), body: Vec::new(), done: Some(tx) };
-        let mut c = Carried { to: Box::new(whole), replaced: false, follows, page, asked: "GET /x".into() };
+        let mut c = Carried { to: Box::new(whole), replaced: false, follows, page, next: None, asked: Asked::of(&request_of("GET", "/x?a=1", vec![], vec![]), false) };
         let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         c.head(status, &headers);
         c.body(body.as_bytes());
