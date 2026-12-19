@@ -66,6 +66,17 @@ fn what_is_refused_would_have_been_a_500() {
     assert_eq!(support::send(s.port, "GET", "/", &[], "").status, 500);
 }
 
+// Q-1136: `markdown` in a component's markup, run without the check: `quillo run` stops before it
+// serves, with the check's words and the line.
+#[test]
+fn markdown_in_markup_is_refused_where_nothing_checked_it() {
+    let d = dir("markdown-run");
+    std::fs::write(d.join("main.qwe"), "component C() {\n    <div>{raw(markdown(\"x\"))}</div>\n}\nroute GET / = <html><body><C/></body></html>\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "main.qwe", "--no-check", "--port", "0"]).env("QUILLO_ALLOW_DEV_SECRET", "1").current_dir(&d).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success() && said.contains("main.qwe:2: `markdown` waits on the server, so <C> cannot call it as it is drawn"), "{said}");
+}
+
 // Q-1136 and Q-1138: what waits, where nothing waits for it.
 #[test]
 fn markdown_and_page_updated_in_a_components_own_body() {
@@ -144,6 +155,7 @@ fn a_submit_button_that_calls_and_sends_is_said() {
         (posts, "<button type=\"button\" onclick={() => { n = add() }}>Add</button>"),
         (posts, "<button onclick={(e) => { e.preventDefault()\n n = add() }}>Add</button>"),
         (posts, "<button onclick={() => { n = 2 }}>Draft</button>"),
+        (posts, "<button onclick={() => { let fs = [() => 2]\n n = fs[0]() }}>Draft</button>"),
         ("method=\"post\" action=\"/add\" onsubmit={() => { n = add() }}", "<button onclick={() => { n = 2 }}>Add</button>"),
         ("onsubmit={() => { n = add() }}", "<button>Add</button>"),
     ] {
@@ -197,6 +209,23 @@ fn a_union_gives_the_reason_of_the_member_whose_tag_the_value_has() {
     // Written inline, as TypeScript has it.
     let said = check_in(&d, "type Load = { phase: \"idle\" } | { phase: \"done\" }\n");
     assert!(said.contains("main.qwe:1: error: a record in a union is named first: `type Idle = { ... }`, then `type Load = Idle | ...`"), "{said}");
+}
+
+// Q-1045: the reason is kept from as deep as a constructor looks, past 64 steps, where the walk goes
+// on out of the way of the shallow values (each list here is two steps).
+#[test]
+fn a_union_deep_in_a_value_gives_its_reason_too() {
+    let d = dir("union-deep");
+    let of = |leaf: &str, n: usize| {
+        let src = format!("type Tree = int | list<Tree>\ntype Box = {{ t: Tree }}\nlen(str(Box({{ t: {}{leaf}{} }})?))", "[".repeat(n), "]".repeat(n));
+        let mut it = Interp::new(&d);
+        it.load_source(&src, "app.qwe").map(|v| v.repr()).map_err(|e| e.to_string())
+    };
+    for n in [0, 1, 30, 31, 32, 33, 60] {
+        assert!(of("1", n).is_ok(), "{n}: {:?}", of("1", n));
+        let no = of("\"x\"", n).unwrap_err();
+        assert!(no.contains(&format!("`t{}` must be ", "[0]".repeat(n))) && no.contains("got str \"x\""), "{n}: {no}");
+    }
 }
 
 // A set's texts are compared where they stand: one with an escape, an empty one, one with a `"`.

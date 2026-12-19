@@ -989,3 +989,25 @@ fn pg_run(c: &mut pg::Conn, prefix: &str, todo: &[(String, String)], own: Option
     let _ = c.batch("select pg_advisory_unlock(7171717171)");
     r
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::Dialect::{Mysql, Postgres, Sqlite};
+
+    /// A failure is said with what the database gave of its place: a byte in a statement, one in
+    /// none (a comment after the last), a statement alone, or nothing (FEEDBACK108.md, Q-1659;
+    /// branch feedback107-109).
+    #[test]
+    fn a_failure_is_said_with_what_is_known_of_its_place() {
+        const TEXT: &str = "create table a (id int);\ninsert into b values (1);\n-- the end, é\n";
+        let said = |at, stmt, d| Failed { why: "no such table: b".into(), at, stmt }.said("002.sql", TEXT, d);
+        assert_eq!(said(Some(37), None, Sqlite), "002.sql:2: no such table: b (in `insert into b values (1)`; the file was rolled back)");
+        assert_eq!(said(Some(55), None, Postgres), "002.sql:3: no such table: b (the file was rolled back)");
+        // Past the end of the file: its last line.
+        assert_eq!(said(Some(9999), None, Sqlite), "002.sql:4: no such table: b (the file was rolled back)");
+        assert_eq!(said(None, Some((0, 24)), Sqlite), "002.sql:1: no such table: b (in `create table a (id int)`; the file was rolled back)");
+        assert_eq!(said(None, None, Sqlite), "002.sql: no such table: b");
+        assert!(said(None, None, Mysql).contains("they commit as they run"));
+    }
+}

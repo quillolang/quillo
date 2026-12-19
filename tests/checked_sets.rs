@@ -54,8 +54,20 @@ fn a_text_the_set_does_not_have_is_never_equal() {
             ("fn f(s: Leave) -> bool {\n    s = \"other\"\n    return s == \"other\"\n}\nprint(f(\"pending\"))\n", ""),
             ("fn f(s: Leave) -> list = [\"x\"] | map((s) => s == \"aproved\")\nprint(f(\"pending\"))\n", ""),
             ("fn f(s: str) -> bool = s == \"aproved\"\nprint(f(\"pending\"))\n", ""),
+            // Nor is a field of what may be one record or another.
+            ("fn f(s: Idle | Busy) -> bool = s.phase == \"aproved\"\nprint(f({ phase: \"idle\" }))\n", ""),
+            // What a function kept in a list gives is not declared.
+            ("fn f(fs: list) -> bool = fs[0]() == \"aproved\"\nprint(f([() => \"pending\"]))\n", ""),
         ],
     );
+}
+
+// Q-1042: a field's type is followed through eight fields, and not looked for past them.
+#[test]
+fn a_field_is_followed_eight_deep() {
+    let at = |n: usize| format!("type Node = {{ next: Node, status: Leave }}\nfn f(x: Node) -> bool = x{}.status == \"aproved\"\nprint(len(\"f\"))\n", ".next".repeat(n));
+    let (eight, nine) = (at(7), at(8));
+    each("deep", &[(&at(0), "this is never true: \"aproved\" is not one of Leave"), (&eight, "this is never true: \"aproved\" is not one of Leave"), (&nine, "")]);
 }
 
 // Q-1044, and an arm of Q-1042's.
@@ -94,8 +106,14 @@ fn a_field_only_some_have_is_said_unless_it_is_asked_for() {
         (f("    return s.rows != null && len(s.rows) > 0"), ""),
         (f("    if s.rows { return len(s.rows) }\n    return 0"), ""),
         (f("    return s.phase"), ""),
+        // Piped to a function, or a lambda's own `s`: which it is may be asked there.
+        (f("    let n = s | keys | len\n    return s.rows ?? n"), ""),
+        (f("    let all = [{ rows: [1] }] | map((s) => s.rows)\n    return len(all)"), ""),
         ("fn done(s: Load) -> bool = s.phase == \"done\"\nfn f(s: Load) -> int {\n    if done(s) { return len(s.rows) }\n    return 0\n}\nprint(f({ phase: \"idle\" }))\n".into(), ""),
         ("fn f(s: Done) -> int = len(s.rows)\nprint(f({ phase: \"done\", since: 1, rows: [] }))\n".into(), ""),
     ];
     each("fields", &cases.iter().map(|(a, b)| (a.as_str(), *b)).collect::<Vec<_>>());
+    // A field none of them has is not said to be some members' own.
+    let said = check(&support::temp_dir("checked-sets-none"), &f("    return s.rowz"));
+    assert!(!said.contains("is null unless"), "{said}");
 }

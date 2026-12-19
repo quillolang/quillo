@@ -1597,6 +1597,16 @@ mod tests {
         }
     }
 
+    /// What is left of an answer another took the place of goes nowhere, and its sender is told to
+    /// stop (FEEDBACK111.md, Q-1755; branch phone-finish).
+    #[test]
+    fn the_rest_of_a_replaced_answer_is_not_taken() {
+        let mut to: Box<dyn Reply> = Box::new(Nowhere);
+        to.head(200, &[("content-type".to_string(), "text/plain".to_string())]);
+        assert!(!to.body(b"more"));
+        to.end();
+    }
+
     #[test]
     fn q1990_a_kept_answer_is_shown_again_and_again() {
         let mut p = Posted::default();
