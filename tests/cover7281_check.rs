@@ -262,7 +262,10 @@ fn q1261_a_guard_a_while_and_a_reply() {
 fn q1261_a_field_set_and_a_local_fn_in_a_components_body() {
     says(
         "component C() {\n    let el = js(\"document.body\")\n    el.title = str(now())\n    fn later() { print(random()) }\n    <p>x</p>\n}\nroute GET / with db = <html><body><C/></body></html>\n",
-        &["7 `now` needs the time effect, but `route GET /` is declared `with db`: <C> calls it as it renders (line 3), which the server runs while it makes the page"],
+        &[
+            "3 `title` is set on what `js` gives, and the server renders <C> first, where that is null: do it in @mount or an event handler",
+            "7 `now` needs the time effect, but `route GET /` is declared `with db`: <C> calls it as it renders (line 3), which the server runs while it makes the page",
+        ],
     );
 }
 

@@ -146,10 +146,18 @@ fn code_past_its_range_goes_on_in_a_new_one() {
 }
 
 /// A thread that ends gives back the addresses its code did not use: 4,000 threads of 16 MB each
-/// would be 64 GB.
+/// would be 64 GB. In a process of its own: the tests beside it take the addresses that are free,
+/// terabytes of them, which were counted as left by these threads.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_thread_that_ends_leaves_no_range_behind() {
+    if std::env::var_os("F133_ALONE").is_none() {
+        let name = "a_thread_that_ends_leaves_no_range_behind";
+        let o = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env("F133_ALONE", "1").output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&o.stderr));
+        return;
+    }
     let taken = || std::fs::read_to_string("/proc/self/statm").unwrap().split(' ').next().unwrap().parse::<usize>().unwrap() * 4096;
     let one = || {
         let mut it = Interp::new(".");
