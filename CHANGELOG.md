@@ -40,6 +40,7 @@
 ### Docs
 
 - **The guide says what to keep a time in, for 2038** (`FEEDBACK134`, `Q-2192`): Quillo's times are 64-bit; a program's own 32-bit `int` column, and MySQL's `timestamp`, are not.
+- The guide says that an element moved out of its component with `js(...)` is the program's to take away, in the cleanup its `@mount` returns (`FEEDBACK76`, `Q-1131`).
 
 ## 0.9.5 (2026-12-18)
 

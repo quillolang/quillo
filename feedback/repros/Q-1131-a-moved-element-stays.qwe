@@ -1,0 +1,34 @@
+// Q-1131 An element moved out of its component to `<body>` stays on the page, dead, after the component goes
+// mode: browser
+// page: /
+// probe: const tick = (ms) => new Promise((r) => setTimeout(r, ms)); const now = () => [...document.querySelectorAll(".dlg")].map((d) => d.className.slice(4) + (d.parentNode === document.body ? "@body" : "")).join(" ") || "none"; await tick(300); const out = ["start: " + now()]; for (const b of ["drop", "clear", "close", "reopen", "close"]) { document.getElementById(b).click(); await tick(150); out.push(b + ": " + now()); } return out.join("; ")
+// open-when: close: cond@body
+// fixed-when: close: none
+//
+// FEEDBACK76.md, Q-1131 (seen again on 0.9.5, 91263ed8, and on f2f182c2). By design: an element the
+// program moves is the program's to take away. With `return () => el.remove()` at the end of each
+// `@mount` below, every copy goes with its component: one row, all rows, the branch, the nested one.
+
+component Dialog(at: str) {
+    state n = 0
+    <div class={`dlg ${at}`} @mount={(el) => { js("document.body.appendChild", el) }}>
+        <span>{n}</span><button onclick={() => { n += 1 }}>inc</button>
+    </div>
+}
+component Inner() {
+    <section><p>in</p><div class="dlg nested" @mount={(el) => { js("document.body.appendChild", el) }}>x</div></section>
+}
+component Host() {
+    state open = true
+    state rows = [1, 2, 3]
+    <div>
+        <button id="close" onclick={() => { open = false }}>close</button>
+        <button id="reopen" onclick={() => { open = true }}>open</button>
+        <button id="clear" onclick={() => { rows = [] }}>clear</button>
+        <button id="drop" onclick={() => { rows = [1, 3] }}>drop</button>
+        {open && <Dialog at="cond"/>}
+        {open ? <Inner/> : <i>none</i>}
+        <ul>{for r in rows => <li key={r}><Dialog at={`row${r}`}/></li>}</ul>
+    </div>
+}
+route GET / { return <html><head><title>t</title></head><body><Host/></body></html> }

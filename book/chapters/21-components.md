@@ -771,6 +771,10 @@ component Dashboard() {
   null` keeps an element. What must be drawn over the rest of the page (a menu, a tip, a
   modal) is not moved to the end of `<body>`: it goes in the browser's top layer, from
   where it is written (see [Layers](#layers)).
+  An element the program does move out of its component, with `js(...)`, is the program's
+  to take away: it stays on the page, with nothing behind it, after the component goes,
+  unless its `@mount` returns the cleanup
+  (`@mount={(el) => { js("document.body.appendChild", el); return () => el.remove() }}`).
 - What reads a prop follows it, as what reads state does: a place in the markup that
   shows it (`{label}`, `class={...}`), a `let` (`let doubled = count * 2`), a statement
   (`if active { every(1000, tick) }` starts and stops with it), `live(load, id)` (loads
