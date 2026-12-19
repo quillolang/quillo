@@ -33,6 +33,9 @@
 - **A phone app is held to its program's `quillo.policy`** (`FEEDBACK111`, `Q-1750`). Only the start that serves on a port read it, which no app calls any more, so an app ran with no policy at all: a host the policy refuses was asked, and a policy that could not be read stopped nothing. Its hosts, effects and limits now hold, and a body over its `max_body` is a 413. **Upgrading:** an app whose bundle has a `quillo.policy` is held to it from its next build on; try it with `quillo run` first.
 - **In an app, a request that computes without end is named in the log, and ended under the policy's `max_compute`** (`FEEDBACK111`, `Q-1759`), as a server's is. The watchdog looked at event loops alone, which an app has none of, so the app froze and nothing said on which route.
 - **In an app, a form whose `@submit` prevents it is not sent** (`FEEDBACK111`, `Q-1753`). The app's script took the form before the page's handlers had run, so one found wrong was posted all the same, in an app and not in a browser.
+- **In a phone app, what a page that died left open is closed by the page after it** (`FEEDBACK111`, `Q-1754`). When iOS ends a web view's process, no script of its page runs, so its live data and channels stayed connected until the app ended, and a channel went on counting a member who had gone.
+- **In a phone app, what waits to go to the page has a bound** (`FEEDBACK111`, `Q-1757`), 1,024 messages or 16 MB: a connection whose page takes nothing is held back, as a slow browser's is, where the queue grew for as long as the program had something to send.
+- **In an app, an image, a style sheet or a script behind a redirect is what the redirect leads to** (`FEEDBACK111`, `Q-1755`), as in a browser. No web view follows a redirect an app answers with, so it was broken; the program now follows it within itself, at most 20 times. One to another site is handed over as before.
 
 ### Docs
 

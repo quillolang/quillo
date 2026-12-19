@@ -703,11 +703,12 @@ fn q2052_a_page_answered_by_a_redirect_is_a_page_that_goes_on() {
     for accept in [("Accept", "text/html"), ("ACCEPT", "  TEXT/HTML, */*"), ("accept", "text/html;q=0.9"), ("accept", "text/html , */*"), ("accept", "\ttext/html\t;q=1")] {
         assert_eq!(text(&ask(&p, "GET", "/hop", &[accept], b"")), goes_to("/there"), "{:?}", accept);
     }
-    // Not a page asked for (a script of an older app, an image, a style sheet): the redirect as it was.
+    // Not a page asked for (a script of an older app, an image, a style sheet): no page that goes
+    // on, but what the redirect leads to, as in a browser (FEEDBACK111.md, Q-1755; branch
+    // phone-finish). It was the redirect as it was, which no web view follows.
     for accept in ["*/*", "image/webp,image/avif,*/*;q=0.5", "application/json", "text/plain, text/html", "text/htm", "text/html5", "text/html+xml", "text/htmlé", "", "text/css,*/*;q=0.1"] {
         let r = ask(&p, "GET", "/hop", &[("accept", accept)], b"");
-        assert_eq!((sent(&r, "location"), text(&r).as_str()), (Some("/there"), ""), "{:?}", accept);
-        assert_ne!(sent(&r, "content-type"), Some("text/html; charset=utf-8"), "{:?}", accept);
+        assert_eq!((r.status, sent(&r, "location"), text(&r).as_str()), (200, None, "there"), "{:?}", accept);
     }
     assert_eq!(text(&get(&p, "/hop")), "", "no Accept at all");
     // The shell's script asks first: a `fetch` that names a page's type is still a `fetch`.

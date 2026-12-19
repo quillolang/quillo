@@ -95,8 +95,10 @@ answered by the program with a small page that goes on to the address, by
 and `Location`; Android's shell sends it as a 200 (it wrote a page of its own before).
 The page goes on with a GET, also after a 307 or 308. It is the one place that writes an
 address into a page, and writes none that would run as script (`javascript:`, `data:`),
-which `redirect` and `respond` refuse already. An image or a style sheet answered by a
-redirect is not followed (FEEDBACK126, Q-2052; a navigation's `Accept` measured in WebKit
+which `redirect` and `respond` refuse already. An image, a style sheet, a script or a video
+answered by a redirect to the program's own address is answered with what that address
+gives, the program asking itself, at most 20 times; one to another site is not followed
+(FEEDBACK111, Q-1755). (FEEDBACK126, Q-2052; a navigation's `Accept` measured in WebKit
 on the iOS 27 simulator and in WebView 124 on the Android 15 emulator).
 
 What else differs from a server:
@@ -122,6 +124,12 @@ What else differs from a server:
   reach its `DownloadListener`, which hands over the answer the WebView was just given, so
   the route runs once. Not handed over: a `blob:` or `data:` link a page's script makes,
   and a download link to another site, which opens in the browser as before.
+- **A page that ends without a word** (iOS ends the web view's process) leaves its connections
+  open. The shell's script says which page it is as it starts, and the program closes those of
+  every page before it (FEEDBACK111, Q-1754). What waits to go to the page is held to 1,024
+  messages or 16 MB (Q-1757).
+- **The program's `quillo.policy` holds the app**, a body over its `max_body` is a 413, and a
+  request that computes for 5 s is named in the log (FEEDBACK111, Q-1750 and Q-1759).
 - **Jobs, ticks and calls made later** reach the program with no connection to itself
   (Q-468).
 - **A `stream` route's answer arrives whole**, when it ends: `quillo_request` answers whole.

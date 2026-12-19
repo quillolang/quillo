@@ -201,6 +201,11 @@ impl Program {
 
     /// One request: its answer comes on `reply`, on one of the program's threads.
     pub fn request(&self, req: HttpRequest, reply: Box<dyn Reply>) {
+        self.ask(req, reply, 0)
+    }
+
+    /// `request`, after `hops` redirects (see `Carried`'s `next`).
+    fn ask(&self, req: HttpRequest, reply: Box<dyn Reply>, hops: u8) {
         let mut req = req;
         // Asked for whole, whatever copy the page holds: a web view revalidates a file (`files`
         // answers with an ETag and `no-cache`) with `If-None-Match`, the program answered 304,
@@ -222,7 +227,11 @@ impl Program {
         // does not say (measured in WebKit on the iOS simulator and in Android's WebView on
         // the emulator: neither sends `Sec-Fetch-Dest` to an app's own address).
         let page = req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("accept") && page_first(v));
-        let reply: Box<dyn Reply> = Box::new(Carried { to: reply, replaced: false, follows, page, asked: format!("{} {}", req.method, req.url.split('?').next().unwrap_or("/")) });
+        // What a page shows or runs, an image or a script, says another `Accept` (see `next`).
+        let part = !follows && !page && (req.method == "GET" || req.method == "HEAD") && req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept"));
+        let next = (part && hops < MOST_HOPS).then(|| (self.clone(), hops + 1));
+        let asked = Asked::of(&req, next.is_some());
+        let reply: Box<dyn Reply> = Box::new(Carried { to: reply, replaced: false, follows, page, next, asked });
         // A form's answer, kept for the page to show (see `post`).
         if let Some(rest) = req.url.strip_prefix("/_quillo/posted/") {
             let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -707,8 +716,77 @@ struct Carried {
     follows: bool,
     /// A page was asked for: a redirect is a page that goes on.
     page: bool,
-    /// The request's method and path, for the log.
-    asked: String,
+    /// Who to ask again, for a part of a page (an image, a style sheet, a script, a video): the
+    /// program is asked for the address a redirect gives, when it is its own, and that is the
+    /// answer, as no web view follows one here. A file behind a redirect was broken in an app and
+    /// not in a browser: Android's shell showed its page for a redirect as the image, under a 200
+    /// (FEEDBACK111.md, Q-1755; branch phone-finish). Not one to another site, which only the web
+    /// view could ask for.
+    next: Option<(Program, u8)>,
+    /// What was asked, for the log and for `next`.
+    asked: Asked,
+}
+
+/// A request as it is kept beside its answer: its method, address and sender, and the headers
+/// where it may be asked again, one after another in one text. Every request has one and few are
+/// read, so it costs no more than the line for the log did (FEEDBACK111.md, Q-1755; branch
+/// phone-finish).
+struct Asked {
+    text: String,
+    /// Where each piece of `text` ends.
+    ends: Vec<usize>,
+}
+
+impl Asked {
+    fn of(req: &HttpRequest, again: bool) -> Asked {
+        let headers: &[(String, String)] = if again { &req.headers } else { &[] };
+        let size = headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+        let mut kept = Asked { text: String::with_capacity(req.method.len() + req.url.len() + req.remote.len() + size), ends: Vec::with_capacity(3 + 2 * headers.len()) };
+        for piece in [&req.method, &req.url, &req.remote].into_iter().chain(headers.iter().flat_map(|(k, v)| [k, v])) {
+            kept.text.push_str(piece);
+            kept.ends.push(kept.text.len());
+        }
+        kept
+    }
+
+    fn piece(&self, i: usize) -> &str {
+        &self.text[if i == 0 { 0 } else { self.ends[i - 1] }..self.ends[i]]
+    }
+
+    /// The method and path, for the log.
+    fn line(&self) -> String {
+        format!("{} {}", self.piece(0), self.piece(1).split('?').next().unwrap_or("/"))
+    }
+
+    /// The request again, one with no body.
+    fn request(&self) -> HttpRequest {
+        let headers = (3..self.ends.len()).step_by(2).map(|i| (self.piece(i).to_string(), self.piece(i + 1).to_string())).collect();
+        HttpRequest { method: self.piece(0).to_string(), url: self.piece(1).to_string(), headers, body: Vec::new(), remote: self.piece(2).to_string() }
+    }
+}
+
+/// How many redirects are followed for a part of a page, as `fetch` has it.
+const MOST_HOPS: u8 = 20;
+
+/// Where `to`, a redirect's address, is in the program `req` asked: the path and query; None for
+/// another site's, or one that is no address.
+fn own_address(req: &HttpRequest, to: &str) -> Option<String> {
+    let host = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")).map_or("app", |(_, v)| v.as_str());
+    let base = url::Url::parse(&format!("{}://{}{}", if host == "app" { "quillo" } else { "https" }, host, req.url)).ok()?;
+    let u = base.join(to).ok()?;
+    let same = (u.scheme(), u.host_str(), u.port()) == (base.scheme(), base.host_str(), base.port());
+    same.then(|| format!("{}{}{}", u.path(), if u.query().is_some() { "?" } else { "" }, u.query().unwrap_or("")))
+}
+
+/// Where the rest of an answer goes that another took the place of.
+struct Nowhere;
+
+impl Reply for Nowhere {
+    fn head(&mut self, _: u16, _: &[(String, String)]) {}
+    fn body(&mut self, _: &[u8]) -> bool {
+        false
+    }
+    fn end(&mut self) {}
 }
 
 impl Reply for Carried {
@@ -735,12 +813,23 @@ impl Reply for Carried {
                 return;
             }
         }
+        if let (Some(to), 301 | 302 | 303 | 307 | 308) = (to, status) {
+            if let Some((p, hops)) = self.next.take() {
+                let mut req = self.asked.request();
+                if let Some(at) = own_address(&req, to) {
+                    self.replaced = true;
+                    req.url = at;
+                    p.ask(req, std::mem::replace(&mut self.to, Box::new(Nowhere)), hops);
+                    return;
+                }
+            }
+        }
         if !(300..400).contains(&status) || to.is_some() {
             self.to.head(status, headers);
             return;
         }
         self.replaced = true;
-        let why = format!("{} answered {} with no Location, which an app's page cannot be given: answer whole, or redirect with a Location", self.asked, status);
+        let why = format!("{} answered {} with no Location, which an app's page cannot be given: answer whole, or redirect with a Location", self.asked.line(), status);
         eprintln!("quillo: {}", why);
         let shown = if crate::server::SHOW_ERRORS.load(SeqCst) { format!("{}\n", why) } else { "internal error\n".to_string() };
         let resp = crate::server::plain_response(500, &shown);
