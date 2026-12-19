@@ -54,10 +54,25 @@ fn one_form(it: &mut Interp, views: bool) {
     assert_eq!(eval(it, "db.exec(\"update ev set meta = ? where id = 3\", json.stringify({ a: [1, { b: true }] }))\ndb.one(\"select meta from ev where id = 3\").meta"), "{ a: [1, { b: true }] }");
 }
 
+/// A `timestamp` reads as its database gives it, `sep` between the day and the time (the user's
+/// decision of 2026-12-20), so that one read and given back finds its row, and those before it, on
+/// SQLite too, which compares times as text.
+fn a_time_goes_round(it: &mut Interp, sep: char) {
+    let made = "db.exec(\"create table at_times (id int primary key, at timestamp)\")\nfor i in range(1, 6) { let _ = db.exec(\"insert into at_times values (?, ?)\", i, `2026-11-02 1${i}:00:00`) }\ndb.exec(\"insert into at_times values (6, null)\")\nlen(db.query(\"select * from at_times\"))";
+    assert_eq!(eval(it, made), "6");
+    assert_eq!(eval(it, "db.one(\"select at from at_times where id = 3\").at"), format!("\"2026-11-02{}13:00:00\"", sep));
+    assert_eq!(eval(it, "db.one(\"select at from at_times where id = 6\").at"), "null");
+    let read = "let at = db.one(\"select at from at_times where id = 3\").at\n";
+    assert_eq!(eval(it, &format!("{}db.query(\"select id from at_times where at = ?\", at) | map((r) => r.id)", read)), "[3]");
+    assert_eq!(eval(it, &format!("{}db.query(\"select id from at_times where at < ? order by at\", at) | map((r) => r.id)", read)), "[1, 2]");
+    assert_eq!(eval(it, &format!("{}db.query(\"select id from at_times where at >= ? order by at desc\", at) | map((r) => r.id)", read)), "[5, 4, 3]");
+}
+
 #[test]
 fn a_row_reads_the_same_on_sqlite() {
     let (_d, mut it) = program("lite", &format!("db.open(\"a.db\"){}", MADE));
     one_form(&mut it, true);
+    a_time_goes_round(&mut it, ' ');
 }
 
 #[test]
@@ -65,6 +80,7 @@ fn a_row_reads_the_same_on_postgresql() {
     let Some(pg) = support::postgres("f43val") else { return };
     let (_d, mut it) = program("pg", &format!("db.open(\"{}\"){}", pg.database("f43val"), MADE));
     one_form(&mut it, true);
+    a_time_goes_round(&mut it, 'T');
 }
 
 #[test]
@@ -73,6 +89,7 @@ fn a_row_reads_the_same_on_mariadb_and_its_odd_columns_too() {
     let url = my.url("f43val");
     let (_d, mut it) = program("my", &format!("db.open(\"{}\"){}", url, MADE));
     one_form(&mut it, false);
+    a_time_goes_round(&mut it, ' ');
     // A name with a backtick; long text that is no JSON column, whatever it holds; bytes; two
     // columns by one name, of which a row has the last.
     eval(&mut it, "db.exec(\"create table odd (id int, `a``b` json, plain longtext, bin longtext character set utf8mb4 collate utf8mb4_bin, raw longblob)\")");

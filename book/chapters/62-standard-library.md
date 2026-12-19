@@ -1547,7 +1547,7 @@ program's folder (and [`--allow-path`](#options-of-quillo-run)), cannot attach a
 database, and are additionally held per file when a `quillo.confirmed` *(since 0.8.11)* is in force (see [What a program reaches](#what-a-program-reaches)).
 
 **One form for each value** *(since 0.9.7)*. A row reads the same from SQLite, PostgreSQL, MySQL
-and MariaDB, so moving a database changes nothing a page shows:
+and MariaDB, but for what this list says still differs:
 
 - a column declared `json` (or `jsonb`) is the value it holds, a map, a list or any other:
   `db.one("select meta from events").meta.tags`. On SQLite, which takes any text there, text
@@ -1556,8 +1556,12 @@ and MariaDB, so moving a database changes nothing a page shows:
 - Two things a database does not say of a column, so they differ still: what SQL works out
   (`max(price)`, `(select meta from ...)`) is a plain number or text on SQLite, and JSON worked
   out, or read through a view, is text on MariaDB; and a whole number in `decimal(10, 0)` is `9m` on SQLite, `9` on the
-  others. A `timestamp` reads `2026-11-02T15:00:00` from PostgreSQL, and with a space from the
   others. MariaDB before 10.4.3 does not say which columns are `json`: they are text.
+- A `timestamp` reads as its database gives it: `2026-11-02T15:00:00` from PostgreSQL, and
+  `2026-11-02 15:00:00` from the others. SQLite compares times as text, so one read there and given
+  back finds its row and sorts right only in the form it was stored in: `at < ?` with a `T` where
+  the column has spaces gives wrong rows and no error. Keep to one form in a SQLite column. A page
+  that shows a time as it was read shows that difference; format it instead.
 - `{ raw: true }` gives what the database itself does, as before 0.9.7: `db.open(url, { raw: true
   })`, `database old = url, { raw: true }`, and `db.connect` and `db.switch` too. It holds for
   every query on that database.

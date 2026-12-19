@@ -681,8 +681,9 @@ prefixes, and how many databases stay open at once.
 
 A row reads the same from each *(since 0.9.7)*: a column declared `json` is the map or list it
 holds, and one declared `decimal(10, 2)` has its two decimals, `9.90m`, on SQLite too. What SQL
-works out (`max(price)`) is a plain number or text on SQLite, and a `timestamp` has a `T` from
-PostgreSQL and a space from the others. `db.open(url, { raw: true })` gives each database's own
+works out (`max(price)`) is a plain number or text on SQLite. A `timestamp` reads as its database
+gives it, with a `T` from PostgreSQL and a space from the others: SQLite compares times as text, so
+one given back in another form than the column's finds the wrong rows, with no error. `db.open(url, { raw: true })` gives each database's own
 forms; `database` and `db.connect` take it too.
 
 ### SQLite

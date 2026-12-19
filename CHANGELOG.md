@@ -13,7 +13,7 @@ A Quillo built from source with `--no-default-features` now has PostgreSQL only 
 - **A database moves while the program runs** (`FEEDBACK43`, `Q-494`): `db.switch("analytics", url)`, or a changed `ANALYTICS_URL` in the program's `.env` under `--reload`. The new one is opened and migrated first, and a failure leaves the old one in place. Every instance moves, open pages ask again, and an open transaction ends where it began.
 - **A reload reads the program's `.env` again** (`FEEDBACK43`, `Q-494`), and the file's change makes one, under `--reload` and `--watch`. What the environment sets still wins.
 
-- **A row reads the same from every database** (`FEEDBACK43`, `Q-494`). A `json` column is the value it holds on SQLite and MariaDB too, where it was text, and a `decimal(10, 2)` column of SQLite keeps its two decimals. `{ raw: true }`, given to `db.open`, `db.connect`, `database` or `db.switch`, gives each database's own forms as before.
+- **A row reads the same from every database** (`FEEDBACK43`, `Q-494`). A `json` column is the value it holds on SQLite and MariaDB too, where it was text, and a `decimal(10, 2)` column of SQLite keeps its two decimals. A `timestamp` reads as its database gives it, as before: SQLite compares times as text, so another form would find the wrong rows. `{ raw: true }`, given to `db.open`, `db.connect`, `database` or `db.switch`, gives each database's own forms as before.
 
 ### Fixed
 
