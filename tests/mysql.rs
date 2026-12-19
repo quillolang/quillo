@@ -44,7 +44,12 @@ fn server_with(name: &str, more: impl FnOnce(&std::path::Path) -> Vec<String>) -
     let port = low_port();
     let dir = std::env::temp_dir().join(format!("quillo-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).ok()?;
+    // Temporary files of its own, the install's and the server's, as tests/support's: a server that
+    // starts removes the temporary tables it finds in its folder, and in the system's shared one
+    // took those of another test's install, which then failed (`Unknown table 'mysql.tmp_user_sys'`;
+    // found in CI with FEEDBACK43.md, Q-494; branch feedback43-drivers).
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).ok()?;
     // One at a time, and what it says when it fails: three tests ran it at once and it failed on CI
     // twice in a day, saying nothing of why (no report: 2026-12-18).
     static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -52,6 +57,7 @@ fn server_with(name: &str, more: impl FnOnce(&std::path::Path) -> Vec<String>) -
         let _one = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
         Command::new(bin.join("mariadb-install-db"))
             .arg(format!("--datadir={}", dir.join("data").display()))
+            .arg(format!("--tmpdir={}", tmp.display()))
             .args(["--auth-root-authentication-method=normal", "--skip-test-db"])
             .output()
             .ok()?
@@ -72,6 +78,7 @@ fn server_with(name: &str, more: impl FnOnce(&std::path::Path) -> Vec<String>) -
         .arg(format!("--socket={}", dir.join("s").display()))
         .arg(format!("--pid-file={}", dir.join("pid").display()))
         .arg(format!("--log-error={}", dir.join("err.log").display()))
+        .arg(format!("--tmpdir={}", tmp.display()))
         .arg("--skip-grant-tables")
         .args(more)
         .stdout(Stdio::null())
