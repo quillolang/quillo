@@ -2157,7 +2157,7 @@ B.listen = meta((url, f, inst) => {
       } catch (e) {
         if (ctl.signal.aborted) return;
         if (e instanceof QuilloError) return report(e, by);
-        await new Promise((r) => setTimeout(r, at.retry ?? wait));
+        await new Promise((r) => afterMs(r, at.retry ?? wait)); // Q-2190: a long `retry` was no wait
         wait = Math.min(wait * 2, 30000);
       }
     }
@@ -2165,6 +2165,20 @@ B.listen = meta((url, f, inst) => {
   return null;
 }, "listen", null);
 
+// A browser keeps a timer's wait in 32 bits: one over LONGEST ms (24.8 days) is taken as none, so a
+// `run_after` of 30 days fired at once, and an `every` ran hundreds of times a second. `afterMs` is
+// `setTimeout` for a wait of any length, in steps a browser can hold: it gives `{ id }`, the timer
+// now waiting, for `clearTimeout` (FEEDBACK134.md, Q-2190; branch long-timers).
+const LONGEST = 2147483647;
+const afterMs = (f, ms) => {
+  const t = { id: 0 };
+  const go = () => {
+    const step = Math.min(ms, LONGEST);
+    t.id = setTimeout(() => { if ((ms -= step) > 0) go(); else f(); }, step);
+  };
+  go();
+  return t;
+};
 // `every(ms, f)` in a component: calls f every ms milliseconds for as long
 // as the code that asked keeps asking. `if running { every(100, step) }`
 // runs again when `running` changes, and stops it when it is false; the
@@ -2193,14 +2207,14 @@ B.run_after = meta((ms, f, inst) => {
       AfterTimers.set(own, mine);
       (own.clean || (own.clean = [])).push(() => {
         if (AfterTimers.get(own) === mine) AfterTimers.delete(own);
-        for (const t of mine) clearTimeout(t);
+        for (const t of mine) clearTimeout(t.id);
       });
     }
   }
   // Its callback runs as the code that started it (see `By`).
   const by = inst || byNow();
-  const id = setTimeout(() => {
-    if (ids) ids.delete(id);
+  const timer = afterMs(() => {
+    if (ids) ids.delete(timer);
     const was = Acting, wasBy = By;
     Acting = own;
     By = by;
@@ -2214,7 +2228,7 @@ B.run_after = meta((ms, f, inst) => {
       By = wasBy;
     }
   }, Math.max(ms, 0));
-  if (ids) ids.add(id);
+  if (ids) ids.add(timer);
   return null;
 }, "run_after", null);
 // What `run_after` started for each owner and has not fired (see `run_after`).
@@ -2254,7 +2268,13 @@ B.every = meta((ms, f, _opts, inst) => {
   const stalled = Math.max(EVERY_STALLED, ms * 2);
   let waiting = null, since = 0;
   const by = inst || byNow();
+  // A gap over LONGEST is `parts` shorter ones, of which the last is the tick; one with no end has
+  // none (FEEDBACK134.md, Q-2190; branch long-timers).
+  ms = Math.max(ms, 1);
+  const parts = Math.ceil(ms / LONGEST);
+  let part = 0;
   const id = setInterval(() => {
+    if (parts > 1 && ++part % parts) return;
     if (waiting !== null && performance.now() - since < stalled) return;
     // What a tick starts belongs to the timer's own (see `run_after`).
     const was = Acting, wasBy = By;
@@ -2274,7 +2294,7 @@ B.every = meta((ms, f, _opts, inst) => {
       Acting = was;
       By = wasBy;
     }
-  }, Math.max(ms, 1));
+  }, parts > 1 ? ms / parts || LONGEST : ms);
   (own.clean || (own.clean = [])).push(() => clearInterval(id));
   return null;
 }, "every", null);
@@ -2759,7 +2779,7 @@ B.notify = meta((message, options) => {
   if (!toastsFlow) placeToasts();
   if (noticePlain(t)) t.classList.add("q-plain");
   requestAnimationFrame(() => t.classList.add("q-open"));
-  setTimeout(close, (o.seconds != null ? +o.seconds : 4) * 1000);
+  afterMs(close, (o.seconds != null ? +o.seconds : 4) * 1000);
   return null;
 }, "notify", ["message", "options"]);
 
@@ -7281,7 +7301,7 @@ function liveChanged(j) {
     const gap = s.every ? s.last + s.every - Date.now() : 0;
     if (late || gap > 0) {
       if (s.held) continue;
-      s.held = setTimeout(() => {
+      s.held = afterMs(() => {
         s.held = null;
         if (s.inst.dead) return;
         if (s.loading) s.wanted = Live.seq;

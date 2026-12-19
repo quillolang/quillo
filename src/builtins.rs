@@ -6580,8 +6580,10 @@ pub fn live_every(e: &crate::ast::Expr) -> Result<u64, String> {
             let n: u64 = s[..at].parse().map_err(|_| wrong())?;
             match &s[at..] {
                 "ms" if n > 0 => Ok(n),
-                "s" if n > 0 => Ok(n * 1000),
-                "m" if n > 0 => Ok(n * 60_000),
+                // Past what a number of milliseconds holds it wrapped round to a short gap
+                // (FEEDBACK134.md, Q-2190; branch long-timers).
+                "s" if n > 0 => n.checked_mul(1000).ok_or_else(wrong),
+                "m" if n > 0 => n.checked_mul(60_000).ok_or_else(wrong),
                 _ => Err(wrong()),
             }
         }

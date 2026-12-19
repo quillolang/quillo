@@ -360,7 +360,9 @@ route GET / = <html><body><Counter start={5}/></body></html>
   than its timer runs one call at a time and shows each answer; a run with no answer
   after 30 seconds (or two gaps, if that is longer) is given up on, and the next tick
   starts anew. A clock's tick should not share an `every` with a call that waits: give
-  it its own.
+  it its own. The time may be of any length, as `run_after`'s may: a browser's own timer
+  takes one over 2,147,483,647 ms (24.8 days) as none, and so did both before 0.9.6
+  (FEEDBACK134.md, Q-2190).
 
   ```quillo
   component Stopwatch() {

@@ -32,7 +32,9 @@ fn read(s: &str) -> Option<(BigInt, i64)> {
     }
     let e: i64 = exp.parse().ok()?;
     let n: BigInt = format!("{}{}", whole, frac).parse().ok()?;
-    Some((if neg { -n } else { n }, e - frac.len() as i64))
+    // Saturating: `1.0E-9223372036854775808` is a number, and the nightly run stopped on the
+    // subtraction here, not on Quillo (2026-12-19).
+    Some((if neg { -n } else { n }, e.saturating_sub(frac.len() as i64)))
 }
 
 fuzz_target!(|s: &str| {

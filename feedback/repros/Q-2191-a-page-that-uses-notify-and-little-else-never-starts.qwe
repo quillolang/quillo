@@ -1,0 +1,17 @@
+// Q-2191 A page whose components use `notify`, decimals or `highlight`, and no code that a failed draw needs, never starts in the browser
+// mode: browser
+// page: /
+// probe: const b = document.querySelector("#save"); b.click(); await new Promise((r) => setTimeout(r, 1000)); return `after one click: ${b.textContent}, ${document.querySelector(".q-toast") ? "a note" : "no note"}`
+// open-when: after one click: Saved 0, no note
+// fixed-when: after one click: Saved 1, a note
+//
+// FEEDBACK134.md, Q-2191 (found on 0.9.5, 91263ed8; 0.9.1 to 0.9.5 have it, 0.8.15 does not). The
+// console says `RecAt is not defined`, and no button of the page does anything. `quillo check` and
+// `quillo run` say nothing.
+
+component Save() {
+    state n = 0
+    <button #save onclick={() => { n += 1; notify("Saved") }}>Saved {n}</button>
+}
+
+route GET / = <html><head><title>Save</title></head><body><Save/></body></html>

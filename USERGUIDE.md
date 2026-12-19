@@ -2410,7 +2410,9 @@ route GET / = <html><body><Counter start={5}/></body></html>
   than its timer runs one call at a time and shows each answer; a run with no answer
   after 30 seconds (or two gaps, if that is longer) is given up on, and the next tick
   starts anew. A clock's tick should not share an `every` with a call that waits: give
-  it its own.
+  it its own. The time may be of any length, as `run_after`'s may: a browser's own timer
+  takes one over 2,147,483,647 ms (24.8 days) as none, and so did both before 0.9.6
+  (FEEDBACK134.md, Q-2190).
 
   ```quillo
   component Stopwatch() {
@@ -9240,6 +9242,13 @@ date.parse("27/10/2026", "DD/MM/YYYY")                     // "2026-10-27", or a
 - **Milliseconds:** `date.ms(t)` is a date-time (or a date, at its midnight in UTC) as
   milliseconds since 1970, what `now()` gives, and `date.from_ms(ms, tz)` a time kept that
   way as a date-time (to the second): `date.from_ms(now(), "Europe/Lisbon")`.
+- **Past 2038:** Quillo's times are 64-bit, so a program is as right after 19 January 2038,
+  when seconds since 1970 pass what 32 bits hold, as before it. Its columns are yours to
+  choose: keep `now()` in a `bigint`, as `table` does for an `int` field. Seconds in a
+  32-bit `int` (PostgreSQL, MySQL, MariaDB) are refused from that day, as `now()` already
+  is. MySQL's `timestamp` ends on it too, and MariaDB's, since 11.5, in 2106: use
+  `datetime` there. PostgreSQL's `timestamptz` and SQLite's `integer` have no such end
+  (FEEDBACK134.md, Q-2192).
 - **Comparing:** `date.compare(a, b)` *(since 0.7)* is -1, 0 or 1 by the instants, fractions of a
   second included, a date counting as its midnight in UTC: the safe way to order or
   compare date-times written differently, `sort_by(xs, (x) => date.ms(x.at))` the way

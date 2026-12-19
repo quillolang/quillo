@@ -19,6 +19,8 @@
 
 ### Fixed
 
+- **A page whose components use `notify`, decimals or `highlight` starts again** (`FEEDBACK134`, `Q-2191`). In a small program that used one of them and little else, no component of the page started in the browser, so no button did anything: the console said `RecAt is not defined`, and neither `quillo check` nor `quillo run` said a word. The browser's code is split into files, and what such a feature brought was taken for the code a failed draw needs, whose address was then set where nothing declares it. 0.9.1 to 0.9.5 have it; a program that also shows a branch, a list or another component, or has a form, an effect or a call to the server, did not meet it. Under `--watch` all was well, as nothing is split there. The file fetched when a draw fails no longer holds a second copy of that code.
+- **`run_after` and `every` in a component wait any length of time** (`FEEDBACK134`, `Q-2190`). A browser keeps a timer's wait in 32 bits, and takes one over 2,147,483,647 ms (24.8 days) as none: a `run_after` of 30 days ran at once, and an `every` of 30 days ran hundreds of times a second. So did the same wait in `notify`'s `seconds` (the note went at once), in the gap of `live({ every: ... })` (no gap), and in a stream's `retry:` for `listen`, which then asked the server again without a pause. The server's `every` and `schedule` were right. A gap of `live` too large for a number of milliseconds is refused by `quillo check`, where it wrapped round to a short one.
 - **An error in the browser names the component whose code failed, also where no handler did** (`FEEDBACK108`, `Q-1693`, `Q-1694`): a component as it draws, a list's row, an effect, a timer, a stream, an `@mount`. A page that drew wrong said `quillo: cannot add null and int: …` with no word of where; now `quillo: in <Panel>: cannot add null and int: … (run with --watch for the .qwe line)`, and under `--watch` `in <Panel>` after the calls that led there. Not said again where the message names the component itself.
 - **Under `--watch`, what fails in markup is said with its own line** (`FEEDBACK108`, `Q-1694`): `{helper(r)}` in a list's row was given the line of the last handler written above it.
 - **A view's typed prop is checked at each new value, as a component's is** (`FEEDBACK108`, `Q-1689`). A view made with `n: 1` whose parent then gave it `"5"` showed `51`, and nothing said so; now the draw is refused with ``prop `n` of <Row> must be int, got str "5"``. A null that comes after the first value passes, as before: a view waits on its props as they load.
@@ -28,6 +30,10 @@
 - **`for` over what the page gives as a list reads its items** (`FEEDBACK76`, `Q-1130`): a loop over `js("document.querySelectorAll", ".row")` gave index and element pairs, so `row.classList` stopped the handler; a `Set` or a `Map` of the page's looped no times. A program that took the pairs apart itself (`p[1]`) writes `p` now; one that went through `js("Array.from", ...)` is as it was.
 - **A union's error gives the reason of the member the value says it is** (`FEEDBACK74`, `Q-1045`): `{ phase: "done" }` with no `rows` was told its `phase` must be `"idle"`. And `type Load = { ... } | { ... }` says that a record in a union is named first.
 - **Quillo's own files named by their content are gzipped once, not for each first visit** (`FEEDBACK59`, `Q-908`): they have an `ETag`, so the copy is kept, and a revalidation is a `304`.
+
+### Docs
+
+- **The guide says what to keep a time in, for 2038** (`FEEDBACK134`, `Q-2192`): Quillo's times are 64-bit; a program's own 32-bit `int` column, and MySQL's `timestamp`, are not.
 
 ## 0.9.5 (2026-12-18)
 

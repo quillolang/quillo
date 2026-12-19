@@ -1,0 +1,26 @@
+// Q-2190 In a component, `run_after` or `every` with more than 2,147,483,647 ms (24.8 days) fires at once
+// mode: browser
+// page: /
+// probe: document.querySelector("#go").click(); await new Promise((r) => setTimeout(r, 600)); const t = (id) => document.querySelector(id).textContent; return `after 0.6 s: once ${t("#once")}, every ${+t("#ticks") > 0 ? "ticked" : "0"}, note ${document.querySelector(".q-toast") ? "shown" : "gone"}, longest ${t("#edge")}`
+// open-when: after 0.6 s: once 1, every ticked, note gone, longest 0
+// fixed-when: after 0.6 s: once 0, every 0, note shown, longest 0
+//
+// FEEDBACK134.md, Q-2190 (found on 0.9.5, 91263ed8). A browser keeps a timer's wait in 32 bits, and
+// takes a longer one as none. `longest` is the most it holds, which was right before too.
+
+component Timers() {
+    state once = 0
+    state ticks = 0
+    state edge = 0
+    <div>
+        <button #go onclick={() => {
+            run_after(2592000000, () => { once += 1 })         // 30 days
+            every(2592000000, () => { ticks += 1 })
+            run_after(2147483647, () => { edge += 1 })
+            notify("Kept until closed", { seconds: 2592000 })
+        }}>Start</button>
+        <p #once>{once}</p><p #ticks>{ticks}</p><p #edge>{edge}</p>
+    </div>
+}
+
+route GET / = <html><head><title>Timers</title></head><body><Timers/></body></html>

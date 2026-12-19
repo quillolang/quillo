@@ -918,6 +918,9 @@ fn runtime_from(it: &Interp, c: &Compiler, boots: bool) -> RuntimeFile {
                 }
             }
         }
+        // What this file's own lines below set is declared here, also where only a pack reads it
+        // (FEEDBACK134.md, Q-2191; branch long-timers).
+        core_roots.extend(["RecAt", "ToolsAt", "BASE", "VERSION"].iter().filter_map(|n| rt.by_name.get(n).copied()).filter(|&i| main[i]));
         for i in 0..rt.units.len() {
             if !main[i] && (keep[i] || keep_tools[i]) {
                 core_roots.extend_from_slice(&rt.deps[i]);
@@ -994,11 +997,11 @@ fn runtime_from(it: &Interp, c: &Compiler, boots: bool) -> RuntimeFile {
     if rt.by_name.get("VERSION").is_some_and(|&i| core_keep[i]) {
         js.push_str(&version_line());
     }
-    let rec = recovery_file(rt, &keep, &core_keep);
+    let rec = recovery_file(rt, &keep, &main, &core_keep);
     if let Some((hash, _, with)) = &rec {
         let _ = writeln!(js, "RecAt = {}; RecWith = () => ({{ {} }});{}", js_str(&format!("{}/_quillo/r/{}.js", it.base, hash)), with, if offline { " recKeep();" } else { "" });
     }
-    let tools = devtools_file(rt, &keep_tools, &core_keep);
+    let tools = devtools_file(rt, &keep_tools, &main, &core_keep);
     if let Some((hash, _, with)) = &tools {
         let _ = writeln!(js, "ToolsAt = {}; ToolsWith = () => ({{ {} }});", js_str(&format!("{}/_quillo/d/{}.js", it.base, hash)), with);
     }
@@ -1083,17 +1086,21 @@ fn shake_split(rt: &Runtime, program: &str, extra: &str) -> (Vec<bool>, Vec<bool
     (keep, keep_tools, main)
 }
 
-fn recovery_file(rt: &Runtime, keep: &[bool], main: &[bool]) -> Option<(String, String, String)> {
-    lazy_module(rt, keep, main, 'f', "recover", "LAZY")
+fn recovery_file(rt: &Runtime, keep: &[bool], main: &[bool], core: &[bool]) -> Option<(String, String, String)> {
+    lazy_module(rt, keep, main, core, 'f', "recover", "LAZY")
 }
 
-fn devtools_file(rt: &Runtime, keep: &[bool], main: &[bool]) -> Option<(String, String, String)> {
-    lazy_module(rt, keep, main, 'd', "tools", "TOOLS_MOD")
+fn devtools_file(rt: &Runtime, keep: &[bool], main: &[bool], core: &[bool]) -> Option<(String, String, String)> {
+    lazy_module(rt, keep, main, core, 'd', "tools", "TOOLS_MOD")
 }
 
 /// Code loaded on demand (`recover` on first draw failure, `tools` for devtools): what the program
-/// needs (`keep`) that the runtime file (`main`) does not hold, bound via `with`.
-fn lazy_module(rt: &Runtime, keep: &[bool], main: &[bool], prefix: char, hook: &str, ret: &str) -> Option<(String, String, String)> {
+/// needs (`keep`) that the page's runtime (`main`: its file, `core`, and the packs) does not hold,
+/// what it reads of `core` bound via `with`. A pack's code was taken for failure code, as it is not
+/// in `core`: a program whose components had a pack (`notify`, decimals, `highlight`) and no failure
+/// code was given an address for it, `RecAt = ...`, which nothing in its runtime declares, and no
+/// component of its pages started (FEEDBACK134.md, Q-2191; branch long-timers).
+fn lazy_module(rt: &Runtime, keep: &[bool], main: &[bool], core: &[bool], prefix: char, hook: &str, ret: &str) -> Option<(String, String, String)> {
     let lazy: Vec<usize> = (0..rt.units.len()).filter(|&i| keep[i] && !main[i]).collect();
     if lazy.is_empty() {
         return None;
@@ -1126,7 +1133,7 @@ fn lazy_module(rt: &Runtime, keep: &[bool], main: &[bool], prefix: char, hook: &
     let mut with = Vec::new();
     for &n in &used {
         let Some(&i) = rt.by_name.get(n) else { continue };
-        if !main[i] {
+        if !core[i] {
             continue;
         }
         if rt.units[i].1.starts_with("let ") {
