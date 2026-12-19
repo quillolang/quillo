@@ -1184,6 +1184,60 @@ fn is_pe_bytes(b: &[u8]) -> bool {
     b.starts_with(b"MZ")
 }
 
+/// The load command `libsui` adds to an arm64 Mach-O file: a segment (72 bytes) with one section
+/// (80).
+const ADDED_COMMAND: usize = 152;
+
+/// Bytes free between the load commands of the 64-bit Mach-O file `b` and its first section's
+/// contents; none where `b` is no such file, or is cut short.
+fn macho_room(b: &[u8]) -> Option<usize> {
+    let u32_at = |at: usize| Some(u32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize);
+    if !b.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+        return None;
+    }
+    let (count, end) = (u32_at(16)?, 32 + u32_at(20)?);
+    let (mut at, mut first) = (32, b.len());
+    for _ in 0..count {
+        let size = u32_at(at + 4)?;
+        if size < 8 || at + size > end {
+            return None;
+        }
+        // LC_SEGMENT_64, its sections after its 72 bytes, 80 each. One with no contents in the
+        // file (zeros, as `__bss`) has 0 for where they are.
+        if u32_at(at)? == 0x19 {
+            for s in 0..u32_at(at + 64)? {
+                if 72 + (s + 1) * 80 > size {
+                    return None;
+                }
+                let from = u32_at(at + 72 + s * 80 + 48)?;
+                if from != 0 {
+                    first = first.min(from);
+                }
+            }
+        }
+        at += size;
+    }
+    first.checked_sub(end)
+}
+
+/// Whether `libsui` may add its load command to this Mach-O runner. It writes it after the others
+/// and does not look at what is there: with less room, over the program's first function, which then
+/// ends the process where it is called (an illegal instruction). Every macOS Quillo before this one
+/// had 80 bytes, and only which function came first decided what broke; `build.rs` asks the linker
+/// for more now (FEEDBACK43.md, Q-2212; branch feedback43-drivers). An Intel one gets no command:
+/// its payload goes after the file's end.
+fn room_for_the_section(b: &[u8]) -> Result<(), String> {
+    const ARM64: [u8; 4] = [0x0c, 0, 0, 1];
+    if b.get(4..8) != Some(&ARM64[..]) {
+        return Ok(());
+    }
+    match macho_room(b) {
+        Some(room) if room >= ADDED_COMMAND => Ok(()),
+        Some(room) => Err(format!("this macOS Quillo has {} bytes of room where the program's section needs {}, so the binary would be broken: use a later Quillo", room, ADDED_COMMAND)),
+        None => Err("this macOS Quillo's headers cannot be read".into()),
+    }
+}
+
 pub fn inject_section(runner_bytes: Vec<u8>, payload: Vec<u8>, target: TargetSpec) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(runner_bytes.len() + payload.len() + 65536);
     match target.os {
@@ -1191,6 +1245,7 @@ pub fn inject_section(runner_bytes: Vec<u8>, payload: Vec<u8>, target: TargetSpe
             if !is_macho_bytes(&runner_bytes) {
                 return Err(format!("runner for `{}` is not a Mach-O executable", target.triple));
             }
+            room_for_the_section(&runner_bytes)?;
             libsui::Macho::from(runner_bytes)
                 .map_err(|e| format!("Mach-O parse error: {}", e))?
                 .write_section(SECTION_NAME, payload)
@@ -2694,6 +2749,60 @@ fn child_marker_ok(meta: &PayloadMeta, marker: &str, args: &[String]) -> Result<
 mod tests {
     use super::*;
     use crate::signed::Keys;
+
+    /// A Mach-O header for `cpu` with one segment of the sections whose contents are at `at`, and
+    /// 4 KB in all.
+    fn macho(cpu: u32, at: &[u32]) -> Vec<u8> {
+        let size = 72 + 80 * at.len() as u32;
+        let mut b = vec![0xcf, 0xfa, 0xed, 0xfe];
+        for n in [cpu, 0, 2, 1, size, 0, 0, 0x19, size] {
+            b.extend_from_slice(&n.to_le_bytes());
+        }
+        b.resize(32 + 64, 0);
+        b.extend_from_slice(&(at.len() as u32).to_le_bytes());
+        b.resize(32 + 72, 0);
+        for from in at {
+            b.extend_from_slice(&[0; 48]);
+            b.extend_from_slice(&from.to_le_bytes());
+            b.extend_from_slice(&[0; 28]);
+        }
+        b.resize(4096, 0);
+        b
+    }
+
+    // Q-2212 (FEEDBACK43.md; branch feedback43-drivers): the command `--binary` adds went over the
+    // program's first function where the headers had less room than it takes.
+    #[test]
+    fn q2212_a_macos_runner_with_no_room_for_the_section_is_refused() {
+        const ARM64: u32 = 0x0100_000c;
+        let end = 32 + 72 + 160;
+        // The first of its sections in the file counts, in any order; one with no contents does not.
+        assert_eq!(macho_room(&macho(ARM64, &[end + 900, end + 152])), Some(152));
+        assert_eq!(macho_room(&macho(ARM64, &[0, end + 151])), Some(151));
+        // The room at the limit, one under it, what every Quillo to 0.9.6 had, and none.
+        assert_eq!(room_for_the_section(&macho(ARM64, &[end + 900, end + 152])), Ok(()));
+        for room in [151, 80, 0] {
+            let e = room_for_the_section(&macho(ARM64, &[0, end + room])).unwrap_err();
+            assert!(e.contains(&format!("has {} bytes of room where the program's section needs 152", room)), "{}", e);
+        }
+        // An Intel one's payload goes after its end.
+        assert_eq!(room_for_the_section(&macho(0x0100_0007, &[0, end])), Ok(()));
+        // Headers cut short, or that say what cannot be: an error, never a panic.
+        let whole = macho(ARM64, &[end + 900, end + 152]);
+        for n in 0..end as usize {
+            assert!(n < 8 || room_for_the_section(&whole[..n]).is_err(), "cut at {}", n);
+        }
+        for (at, what) in [(16, "commands"), (20, "their size"), (36, "a command's size"), (96, "sections")] {
+            for n in [u32::MAX, 0x7fff_ffff, 10_000] {
+                let mut b = whole.clone();
+                b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+                assert!(room_for_the_section(&b).is_err(), "{} {}", n, what);
+            }
+        }
+        let mut b = whole.clone();
+        b[36..40].copy_from_slice(&0u32.to_le_bytes());
+        assert!(room_for_the_section(&b).is_err(), "a command of no size");
+    }
 
     // A release is held to the releases' own keys, which are not the catalog's (FEEDBACK117.md,
     // Q-1873 and Q-1874, the user's decision 14 of 2026-12-15; branch feedback123-130).

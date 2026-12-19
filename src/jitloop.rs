@@ -31,7 +31,7 @@
 
 use crate::ast::*;
 use crate::interp::{binop, call_on, same_expr, Ctrl, Interp};
-use crate::jit::{arith_type, with_module, T};
+use crate::jit::{arith_type, with_compile_room, with_module, T};
 use crate::sym::Sym;
 use crate::value::{self, Env, Value};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -1198,6 +1198,10 @@ struct Gen<'f> {
 }
 
 fn compile(node: &Expr, shape: &Shape, kinds: &[Kind], iter_item: Option<T>) -> Option<Code> {
+    with_compile_room(|| compile_here(node, shape, kinds, iter_item))
+}
+
+fn compile_here(node: &Expr, shape: &Shape, kinds: &[Kind], iter_item: Option<T>) -> Option<Code> {
     with_module(|module| {
         let ptr = module.target_config().pointer_type();
         let cc = module.target_config().default_call_conv;

@@ -1369,7 +1369,26 @@ pub(crate) fn swapped(op: BinOp) -> BinOp {
 
 // ---- making the code ---------------------------------------------------
 
+/// The stack a compile is given: what code nested as deep as a program's may be takes, of which
+/// Cranelift's own frames, some 200 KB in a debug build, are a small part.
+const COMPILE_ROOM: usize = crate::parser::MAX_NESTING as usize * crate::stack::PER_LEVEL;
+
+/// Runs `f`, which makes machine code, with `COMPILE_ROOM`: on a new piece of stack where less is
+/// left. A call is sure of 128 KB (`stack::for_nesting`), and a function was compiled on what its
+/// caller had left: at the end of a recursion that had nearly used up a piece of stack, Cranelift
+/// ran past its end and the process died (seen in a debug build alone, at 2 depths of each 166).
+/// Asked once a compile, never by a call (FEEDBACK43.md, Q-2211; branch feedback43-drivers).
+pub(crate) fn with_compile_room<R>(f: impl FnOnce() -> R) -> R {
+    let (mut f, mut made) = (Some(f), None);
+    crate::stack::with_room(COMPILE_ROOM, &mut || made = f.take().map(|f| f()));
+    made.expect("called once")
+}
+
 fn compile(jit: &mut Jit, c: &Closure, sig: &[T]) -> Option<Compiled> {
+    with_compile_room(|| compile_here(jit, c, sig))
+}
+
+fn compile_here(jit: &mut Jit, c: &Closure, sig: &[T]) -> Option<Compiled> {
     let mut plan = Plan { env: &c.env, types: HashMap::new(), order: Vec::new(), open: HashMap::new(), deps: Vec::new(), done: &jit.done, stands_on: HashMap::new(), reads: Vec::new(), steps: 0, seen: Default::default(), over: &jit.over, met: false };
     let Some(ret) = plan.func(&c.def, sig) else {
         // Its plan met the budget, or a function whose plan did: it is not planned again, as

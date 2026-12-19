@@ -126,6 +126,20 @@ pub fn maybe_grow<R>(red_zone: usize, size: usize, f: impl FnOnce() -> R) -> R {
     grow(size, f)
 }
 
+/// `maybe_grow` for what is rare and large: `f` with `need` bytes, on a new piece of stack if this
+/// one has fewer left. One function for all its callers, not one made for each: with `maybe_grow`
+/// made once more, for the JIT's compiles, the compiler changed what it writes into every Quillo
+/// call, 10 instructions each, 0.4% of a deep recursion (FEEDBACK43.md, Q-2211; branch
+/// feedback43-drivers).
+#[cold]
+#[inline(never)]
+pub fn with_room(need: usize, f: &mut dyn FnMut()) {
+    if remaining().is_some_and(|left| left >= need) {
+        return f();
+    }
+    grow(need + (256 << 10), f)
+}
+
 /// Out of `maybe_grow`, which every Quillo call goes through: written into it, its locals made
 /// the frame of each call larger, though few calls grow the stack (FEEDBACK109.md, Q-1701; branch
 /// feedback107-109).

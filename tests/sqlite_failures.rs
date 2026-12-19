@@ -46,7 +46,8 @@ fn a_failure_past_the_first_row_gives_the_error_not_the_first_rows() {
 fn words_in_a_decimal_column_come_back_as_words() {
     let d = dir("decimal");
     let mut it = load(&d, "db.open(\"app.db\")\ndb.exec(\"create table prices (amount decimal(12,2))\")\ndb.exec(\"insert into prices values ('about ten'), ('12.50')\")\n");
-    assert_eq!(eval(&mut it, "db.query(\"select amount from prices order by rowid\").map(p => p.amount)"), r#"["about ten", 12.5m]"#);
+    // The number has its column's two decimals (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+    assert_eq!(eval(&mut it, "db.query(\"select amount from prices order by rowid\").map(p => p.amount)"), r#"["about ten", 12.50m]"#);
 }
 
 #[test]

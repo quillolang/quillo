@@ -44,6 +44,13 @@ fn main() {
         }
     }
 
+    // Room after a macOS binary's load commands: `quillo build --binary` adds one there, of 152
+    // bytes, and the linker left 80, so the last 72 went over the first function of the program
+    // (FEEDBACK43.md, Q-2212; branch feedback43-drivers). 4 KB, in hexadecimal as ld reads it.
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "macos") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-headerpad,0x1000");
+    }
+
     emit_vault_secret();
 }
 

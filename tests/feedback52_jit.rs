@@ -1854,3 +1854,78 @@ fn a_server_keeps_no_deeply_touched_stack_after_frames_just_under_the_kept_size(
     let after = resident(server.0.id());
     assert!(after < before + (6 << 10), "{} KB before, {} KB after", before, after);
 }
+
+// ---- a compile has room of its own (FEEDBACK43.md, Q-2211; branch feedback43-drivers) --------
+
+/// `f` with at most `left` bytes of this thread's stack left, within a few KB: what a compile had
+/// at the end of a recursion that had nearly used up its piece of stack.
+#[cfg(feature = "jit")]
+fn with_left<R>(left: usize, f: &mut dyn FnMut() -> R) -> R {
+    if quillo::stack::remaining().expect("this thread's stack is known") <= left + (8 << 10) {
+        return f();
+    }
+    let pad = std::hint::black_box([1u8; 4096]);
+    let r = with_left(left, f);
+    std::hint::black_box(&pad);
+    r
+}
+
+/// On a thread of 8 MB, whose stack's end is known: `src` loaded with all of it, then `f` at each
+/// of these KB left, from just over what a call is sure of (128 KB, `stack::for_nesting`) to what
+/// a debug build's compile takes and more.
+#[cfg(feature = "jit")]
+fn at_each_amount_left(src: String, f: fn(&mut Interp, usize)) {
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || {
+            for left in [132, 148, 164, 180, 196, 228, 260, 324, 516, 1028, 3076, 6148] {
+                let mut it = Interp::new(".");
+                it.load_source(&src, "case.qwe").unwrap();
+                with_left(left << 10, &mut || f(&mut it, left));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn a_function_is_compiled_whatever_its_caller_left_of_the_stack() {
+    let _one = heavy();
+    // Before, "overflowed its stack" in a debug build: the whole process died, so a failure here
+    // ends this file's run.
+    at_each_amount_left(keeping(130), |it, left| {
+        let Some(quillo::value::Value::Func(r)) = quillo::value::lookup(&it.globals, "r") else { panic!("no r") };
+        let args = [quillo::value::Value::Int(0), quillo::value::Value::Float(1.5)];
+        let before = quillo::jit::compiled();
+        // The first call is the interpreter's, the second compiles it.
+        assert!(matches!(quillo::jit::call(&r, &args, 0), quillo::jit::Ran::Interpret), "{} KB", left);
+        let quillo::jit::Ran::Done(Ok(quillo::value::Value::Float(v))) = quillo::jit::call(&r, &args, 0) else { panic!("{} KB: not machine code's", left) };
+        assert_eq!((v, quillo::jit::compiled() - before), (1.5, 1), "{} KB", left);
+    });
+}
+
+#[test]
+#[cfg(feature = "jit")]
+fn a_loop_and_a_mapped_function_are_compiled_whatever_is_left_of_the_stack() {
+    let _one = heavy();
+    let src = "fn loops(n, s) {\n    let t = 0\n    let i = 0\n    while i < n {\n        t += i % 7\n        i += 1\n    }\n    t\n}\nfn twice(x) = x * 2 + 1\nfn mapped(n, s) = range(0, n) | map(twice) | sum()\n";
+    at_each_amount_left(src.to_string(), |it, left| {
+        let mut call = |name: &str| {
+            let f = quillo::value::lookup(&it.globals, name).unwrap();
+            // A text among the arguments: the function itself is the interpreter's.
+            let args = vec![quillo::value::Value::Int(2000), quillo::value::Value::Str("x".into())];
+            match it.call(&f, args, 0) {
+                Ok(v) => v.display(),
+                Err(_) => "failed".into(),
+            }
+        };
+        let (functions, loops) = (quillo::jit::compiled(), quillo::jitloop::compiled());
+        let want = (0..2000i64).map(|i| i % 7).sum::<i64>().to_string();
+        assert_eq!(call("loops"), want, "{} KB", left);
+        assert!(quillo::jitloop::compiled() > loops, "{} KB: the loop was not compiled", left);
+        assert_eq!(call("mapped"), "4000000", "{} KB", left);
+        assert!(quillo::jit::compiled() > functions, "{} KB: `twice` was not compiled", left);
+    });
+}

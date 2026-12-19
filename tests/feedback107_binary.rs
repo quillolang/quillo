@@ -1282,3 +1282,28 @@ mod q1598_unpack_names {
         }
     }
 }
+
+// Q-2212 (FEEDBACK43.md; branch feedback43-drivers): on an arm64 Mac, `--binary` adds a load command
+// of 152 bytes where the linker had left 80, so the last 72 went over the program's first function:
+// in a debug build the one that reads `--drain 1s`, and the program ended with SIGILL.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn q2212_the_section_added_leaves_the_programs_code_as_it_was() {
+    let _g = Gone;
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let dir = setup("room", &[("main.qwe", "print(\"args=\" + str(args()))\n")]);
+    let (bin, _) = build(&dir, "app", &[]);
+    let (before, after) = (fs::read(env!("CARGO_BIN_EXE_quillo")).unwrap(), fs::read(&bin).unwrap());
+    // Where the first section (`__text`, of the second command, `__TEXT`) is, and its length.
+    let text = 32 + u32_at(&before, 36) + 72;
+    assert!(before[text..].starts_with(b"__text\0"), "the first section is not the code");
+    let (from, len) = (u32_at(&before, text + 48), u32_at(&before, text + 40));
+    assert!(32 + u32_at(&before, 20) + 152 <= from, "the linker left no room");
+    assert!(32 + u32_at(&after, 20) <= from, "the commands end at {}, the code starts at {}", 32 + u32_at(&after, 20), from);
+    assert!(before[from..from + len] == after[from..from + len], "the program's code was changed");
+    let (run_dir, iso) = isolate(&bin, "room");
+    for opts in [&["--drain", "1s"][..], &["--max-compute", "1s"], &["--max-memory", "64MB"], &["--workers", "2"], &[]] {
+        let r = run(Command::new(&iso).args(opts).current_dir(&run_dir));
+        assert_eq!((so(&r).trim(), r.status.success()), ("args=[]", true), "{:?}: {:?} {}", opts, r.status, se(&r));
+    }
+}

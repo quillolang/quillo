@@ -358,6 +358,52 @@ Added on 2026-12-20, found on 0.9.6 (`f5c2aed5`) while building Q-496; its numbe
 
 **Recommendation:** ship it with the next release; it has no trade-off to decide.
 
+### Q-2211. A numeric function first compiled at the end of a deep recursion can end the process, in a debug build
+
+Added on 2026-12-20. CI's debug run of `tests/feedback52_jit.rs` failed on three commits of this branch, the program's output cut short; on a Mac the same program ends with SIGBUS, in Cranelift. A function is compiled as it is first used, on what stack its caller had left. A call is sure of 128 KB, and in a debug build a compile takes more. Measured, with a recursion 2,600 to 3,400 calls deep that then calls a function keeping 130 floats:
+
+| Build | Depths that end the process |
+|---|---|
+| 0.9.6, debug | 10 of 800 (2 of each 166) |
+| This branch before the fix, debug | 10 of 800 (the same two, 2 levels sooner) |
+| 0.9.6 and this branch, release | 0 of 9,800 (100 to 9,900 deep) |
+
+So the bug is older than this branch, whose larger frames only moved the test's depth onto it. Fixed on branch `feedback43-drivers`: a compile has the room the deepest program needs, on a new piece of stack where less is left. Asked once a compile, never by a call. Tests: the two last of `tests/feedback52_jit.rs`, which end the process without the fix. Kind: crash.
+
+| | Impact of the fix |
+|---|---|
+| **Functionality** | Numeric code is compiled at any depth |
+| **User** | No change seen in a release build |
+| **Requests** | One test of the room left for each function compiled; none for a call |
+| **Security** | One less way for a deep recursion to end the process, were a compile ever to need as much in a release build |
+
+**Recommendation:** ship it with the branch; it has no trade-off to decide.
+
+### Q-2212. On a Mac with Apple silicon, `quillo build --binary` writes over Quillo's first function
+
+Added on 2026-12-20, found by running the whole test suite on a Mac: a program built by a debug build ended with SIGILL at `--drain 1s`, each time. `--binary` puts the program in a section of its own, and libsui, which adds it, writes one more load command after the file's others: 152 bytes, with no look at what is there. The linker had left 80, so the last 72 went over the start of the code.
+
+Measured: 80 bytes of room in the installed release of 0.9.6, and in release and debug builds of 0.9.6 and of this branch. What breaks is whichever function the linker put first:
+
+| Build | Its first function | What a built program does |
+|---|---|---|
+| This branch, debug | part of the reader of `--drain` and `--max-compute` | SIGILL at `--drain 1s` |
+| 0.9.6, debug | another | `--drain 1s`, `--max-memory` and no options run |
+| 0.9.6, released | one that looks for `--secure` | eleven starts tried, a server and one built with `--secure`: all run |
+
+Every release since `--binary` came (0.8.21) was linked the same way; only 0.9.6 was measured. Not concerned: Linux, Windows, and Intel Macs, whose payload goes after the file's end (read from libsui's code). CI did not see it, as its whole suite runs on Linux.
+
+Fixed on branch `feedback43-drivers`: `build.rs` asks the linker for 4 KB there, and `build --binary` refuses an arm64 macOS Quillo without the 152 bytes, which `--target` and a mirror could give. Tests: `q2212_*` in `src/binary.rs` and `tests/feedback107_binary.rs`. Kind: crash.
+
+| | Impact of the fix |
+|---|---|
+| **Functionality** | A built program's code is Quillo's own, whole |
+| **User** | No built program on a Mac ends at an option or a feature for no reason it could give |
+| **Requests** | No change |
+| **Security** | No change: the bytes written were Quillo's own headers, not an input's |
+
+**Recommendation:** ship it with the next release. Programs built on a Mac by 0.8.21 to 0.9.6 are worth building again then.
+
 ## Proposed order of work
 
 1. **The six bugs, now, on any branch** (each with tests and edge tests; none needs the redesign): Q-493 (SQLSTATE into PostgreSQL's errors, `error_kind` by code), Q-492 (`conn.sql_name`; a warning for the bare one), Q-490 (`db.open` after the start announces `db:*` and drops the shared runs), Q-491 (absolute SQLite paths; labels without credentials), Q-488 (connections in the checker), Q-489 (`//! effects:` in `.qwer` headers).
