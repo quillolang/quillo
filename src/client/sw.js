@@ -164,7 +164,10 @@ async function save(g) {
 
 // The browser holds session `who` ("-": none): the pages of every other are dropped. Said by the
 // page (`sure`), it is the session even if it was dropped before; said by an answer, one dropped
-// stays so, and the answer is not taken.
+// stays so, and the answer is not taken. `held`: the session it was last said to be, which is dropped
+// with no cache of its own too where that is sure: its first page may still be being written, and was
+// then kept after its session ended (`keep` looks; FEEDBACK43.md, Q-2214; branch feedback43-drivers).
+let held = "-";
 async function current(who, sure) {
   const g = await dropped();
   let changed = false;
@@ -173,6 +176,11 @@ async function current(who, sure) {
     g.delete(who);
     changed = true;
   }
+  if (sure && held !== "-" && held !== who && !g.has(held)) {
+    g.add(held);
+    changed = true;
+  }
+  held = who;
   for (const c of await mine()) {
     if (!c.who || c.who === who) continue;
     await caches.delete(c.k);
@@ -184,8 +192,10 @@ async function current(who, sure) {
 
 async function drop(who) {
   const g = await dropped();
+  // Named before its caches are looked for, which `keep` reads once it has written (Q-2214).
+  if (who !== "-") g.add(who);
   for (const c of await mine()) if (c.who === who) await caches.delete(c.k);
-  if (who !== "-") { g.add(who); await save(g); }
+  if (who !== "-") await save(g);
 }
 
 // What an answer says: the session it leaves, and a page to keep.
@@ -203,6 +213,8 @@ async function keep(url, res, who) {
   // Written first, then taken from this version's other caches: never missing between.
   const name = who === null ? NAME : AWAY + who, c = await caches.open(name);
   await c.put(url, copy);
+  // Its session ended meanwhile: what was just written goes (Q-2214).
+  if (who !== null && ((await dropped()).has(who) || held !== who)) return void (await caches.delete(name));
   for (const o of await mine()) if (o.v === V && o.k !== name && (await caches.has(o.k))) await (await caches.open(o.k)).delete(url);
   // The oldest pages first, past the bound; not the files they name.
   const pages = (await c.keys()).filter((k) => k.url !== STATE && !ONE.test(new URL(k.url).pathname));

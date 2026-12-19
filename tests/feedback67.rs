@@ -3056,6 +3056,51 @@ console.log(JSON.stringify({{ before, after }}));
     assert_eq!(harness(port, &script(false)), serde_json::json!({ "before": true, "after": true }));
 }
 
+// FEEDBACK43.md, Q-2214 (branch feedback43-drivers; found by b2_a_sessions_kept_page_is_shown_only_to_that_session
+// on CI): the session ended while the worker was still writing her first page. There was no cache to drop
+// yet, so she was not noted as dropped, and the page was written after it: hers, on the device, until the
+// next page that names a session. Told by the cookie, by the gate and by another person's answer; and a
+// page written while she is still the session is kept, as is one of a session that came back.
+#[test]
+fn q2214_a_page_written_as_its_session_ends_is_not_kept() {
+    let d = dir("late-write", SECOND);
+    let (_s, port) = logged(&d, &["--no-check"]);
+    let script = |ends: &str| {
+        format!(
+            r#"const b = await makeBrowser(O, {{ cookieStore: true }});
+await b.install();
+await b.go("/in/ana");
+const ana = b.jar.get("quillo_tag");
+let go;
+b.lateOpen = new Promise((r) => (go = r));
+const written = b.go("/mine");
+for (let i = 0; i < 200 && !(b.asks > 0); i++) await new Promise((r) => setTimeout(r, 5));
+{ends}
+go();
+await written;
+b.lateOpen = null;
+const kept = [...b.store].filter(([n, m]) => n.endsWith(":" + ana) && m.size).length;
+console.log(JSON.stringify({{ asked: b.asks > 0, kept, dropped: (await b.droppedList()).includes(ana) }}));
+"#
+        )
+    };
+    let cookie = r#"b.jar.set("quillo_tag", "someone"); await b.cookieChange({ changed: [{ name: "quillo_tag", value: "someone" }] });"#;
+    let gone = r#"b.jar.delete("quillo_tag"); await b.cookieChange({ deleted: [{ name: "quillo_tag" }] });"#;
+    let gate = r#"await b.message({ quillo: "drop", who: ana });"#;
+    let page = r#"b.jar.set("quillo_tag", "someone"); await b.message({ quillo: "session", who: "someone" });"#;
+    // Another person's answer only says who it is for: the page goes, and she may come back.
+    let answer = r#"const ours = b.jar.get("quillo_tag"); await b.go("/in/bob"); b.jar.get("quillo_tag") !== ours || process.exit(3);"#;
+    let r = harness(port, &script(answer));
+    assert_eq!((&r["asked"], &r["kept"]), (&true.into(), &0.into()), "{r}");
+    for ends in [cookie, gone, gate, page] {
+        assert_eq!(harness(port, &script(ends)), serde_json::json!({ "asked": true, "kept": 0, "dropped": true }), "{ends}");
+    }
+    let back = format!("{cookie} b.jar.set(\"quillo_tag\", ana); await b.cookieChange({{ changed: [{{ name: \"quillo_tag\", value: ana }}] }});");
+    for ends in ["", "await b.message({ quillo: \"session\", who: ana });", &back] {
+        assert_eq!(harness(port, &script(ends)), serde_json::json!({ "asked": true, "kept": 1, "dropped": false }), "{ends}");
+    }
+}
+
 const OTHER_READS_SCRIPT: &str = r#"
 const b = await makeBrowser(O);
 await b.install();

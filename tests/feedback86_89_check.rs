@@ -414,25 +414,32 @@ fn q1361_many_states_are_read_in_linear_time() {
     // Found in review: each warned state walked the component again, and each operation in it its
     // own part again: 3,200 took 2.2 s, 0.04 s on 0.8.11, and a confined check went past its time.
     // Twice the states take about twice as long, not four times; timed by the CPU time of the
-    // least of three checks, the ratio tells the two apart on any machine.
+    // least of the checks, the ratio tells the two apart on any machine. The two sizes take turns,
+    // three times and up to twelve while the bound does not hold: on CI a neighbour on the machine
+    // slowed every one of three in a row of the larger (61 ms and 211 ms; 34 and 77 alone), and four
+    // times the work is so in every round.
     let d = temp_dir("feedback86-89-check-linear");
     let k = if cfg!(debug_assertions) { 400 } else { 1600 };
     for (with_a, confined) in [(true, false), (true, true), (false, false)] {
         let check = |src: &str| {
             std::fs::write(d.join("main.qwe"), src).unwrap();
             let opts = Options { confined, time: Some(Duration::from_secs(600)), ..Default::default() };
-            let mut least = Duration::MAX;
-            let mut said = 0;
-            for _ in 0..3 {
-                let t = thread_cpu();
-                let a = check_file_opts(&d.join("main.qwe"), HashMap::new(), opts.clone());
-                least = least.min(thread_cpu() - t);
-                said = a.diagnostics.iter().filter(|x| x.message.contains(ONCE)).count();
-            }
-            (least, said)
+            let t = thread_cpu();
+            let a = check_file_opts(&d.join("main.qwe"), HashMap::new(), opts);
+            (thread_cpu() - t, a.diagnostics.iter().filter(|x| x.message.contains(ONCE)).count())
         };
-        let (small, said_small) = check(&many_states(k, with_a));
-        let (big, said_big) = check(&many_states(2 * k, with_a));
+        let (one, two) = (many_states(k, with_a), many_states(2 * k, with_a));
+        let (mut small, mut big) = (Duration::MAX, Duration::MAX);
+        let (mut said_small, mut said_big) = (0, 0);
+        for round in 0..12 {
+            if round >= 3 && big < small * 3 + Duration::from_millis(20) {
+                break;
+            }
+            let (t, said) = check(&one);
+            (small, said_small) = (small.min(t), said);
+            let (t, said) = check(&two);
+            (big, said_big) = (big.min(t), said);
+        }
         assert_eq!((said_small, said_big), if with_a { (0, 0) } else { (k, 2 * k) }, "with_a {}", with_a);
         assert!(big < small * 3 + Duration::from_millis(20), "with_a {} confined {}: {:?} for {} states, {:?} for {}", with_a, confined, small, k, big, 2 * k);
     }
@@ -1394,6 +1401,12 @@ fn grows_linearly(name: &str, k: usize, make: &dyn Fn(usize) -> String) {
 /// Asserts that a confined check of `src`, given 300 ms, ends well within ten times that (a debug
 /// build ten times more), with nothing said but, past its time, the one error.
 fn confined_ends(name: &str, src: &str) {
+    confined_ends_saying(name, src, None)
+}
+
+/// `confined_ends` of a program with an error of its own, `own`, said instead where the machine
+/// checks it all in that time.
+fn confined_ends_saying(name: &str, src: &str, own: Option<&str>) {
     let d = temp_dir(&format!("feedback86-89-check-conf-{}", name));
     std::fs::write(d.join("main.qwe"), src).unwrap();
     let budget = Duration::from_millis(300);
@@ -1402,7 +1415,7 @@ fn confined_ends(name: &str, src: &str) {
     let took = t.elapsed();
     let _ = std::fs::remove_dir_all(&d);
     let errors: Vec<String> = a.diagnostics.iter().filter(|x| x.severity == Severity::Error).map(|x| x.message.clone()).collect();
-    assert!(errors.is_empty() || errors == ["the code is too complex to check: its types grew past what a check keeps, or the check took too long"], "{}: {:?}", name, errors);
+    assert!(errors.is_empty() || errors == ["the code is too complex to check: its types grew past what a check keeps, or the check took too long"] || own.is_some_and(|own| errors == [own]), "{}: {:?}", name, errors);
     assert!(took < budget * 10 * if cfg!(debug_assertions) { 10 } else { 1 }, "{}: {:?}", name, took);
 }
 
@@ -1965,7 +1978,10 @@ fn round7_closures_and_sites_are_read_in_linear_time() {
     // all it reaches again (lbb).
     let k = if cfg!(debug_assertions) { 2000 } else { 16000 };
     grows_linearly("closures-then-lets", k, &closures_then_lets);
-    confined_ends("closures-then-lets", &closures_then_lets(4 * k));
+    // Its error is true: the last closure uses the `x` above, and the next line makes another. A fast
+    // machine's debug build checks all 8,000 in the 300 ms (288 ms, on 0.9.6 too), and says so.
+    let own = format!("`x` is defined here, below a function that uses `x` (line {}): that function would find this one on the server and the one from line 2 in the browser, so rename one, or write this line above the function", 4 * k + 3);
+    confined_ends_saying("closures-then-lets", &closures_then_lets(4 * k), Some(&own));
     let k = if cfg!(debug_assertions) { 150 } else { 600 };
     grows_linearly("many-sites", k, &many_sites);
     confined_ends("many-sites", &many_sites(4 * k));

@@ -406,6 +406,40 @@ Fixed on branch `feedback43-drivers`: `build.rs` asks the linker for 4 KB there,
 
 **Recommendation:** ship it with the next release. Programs built on a Mac by 0.8.21 to 0.9.6 are worth building again then.
 
+### Q-2213. In an app, a connection can speak, or end, before the page is told it is open
+
+Added on 2026-12-20. CI's run of `tests/feedback92.rs` failed once on this branch: the first thing the page was sent of a new connection was a `frame`, not `opened`. In a phone or desktop app the page's connections (live data, channels) go through the bridge of `src/embed.rs`. One thread reads what the program says on a connection, another tells the page it is open, and nothing said which is first. The branch does not change that code, and 0.9.6 has it as it is.
+
+Measured: with the second thread held for 300 ms, the page is sent the `frame` first every time. What follows from it, read from the code: the page takes the early message, but does not yet take the connection for open, so new live topics open another connection in place of using this one. Where the connection ends that early, its entry is put in the bridge's list after its end and is never taken out, with its thread, until the next page.
+
+Fixed on branch `feedback43-drivers`: what comes before `opened` waits for it, in order, the end too. Test: `a_connection_is_opened_before_it_speaks_or_ends` in `src/embed.rs`, which fails without the fix. Kind: silent.
+
+| | Impact of the fix |
+|---|---|
+| **Functionality** | A connection in an app opens, speaks and ends in that order, as a WebSocket does |
+| **User** | No change seen, but for a connection less at times |
+| **Requests** | No change on a server. In an app, one uncontended lock for each message |
+| **Security** | No change |
+
+**Recommendation:** ship it with the branch; it has no trade-off to decide.
+
+### Q-2214. An offline page still being written as its session ends is kept after it
+
+Added on 2026-12-20. CI's run of `tests/feedback67.rs` failed once on this branch: a page kept for one person was still in the browser's storage after another's session had begun, and the first was not on the list of sessions dropped. The service worker gives the page first and keeps its copy after. A session that ends in between has no cache yet, so nothing was dropped or noted, and the copy was written next. The branch does not change the worker, and 0.9.6 has it as it is.
+
+Measured: with the opening of the cache held until the session has ended, the page is kept every time, whether the cookie or the gate says it ended. It is not shown to anyone else: the gate compares its session with the browser's before it shows it, and drops it. But it stays readable on the device until a page is next opened online, which is what Q-1082 was to end.
+
+Fixed on branch `feedback43-drivers`: the session held before is noted as dropped with no cache of its own too, where the cookie or the page says it ended, and the worker looks at the session again once it has written a page. Test: `q2214_a_page_written_as_its_session_ends_is_not_kept` in `tests/feedback67.rs`, which fails without the fix; a page whose session stays, or comes back, is still kept. Kind: silent.
+
+| | Impact of the fix |
+|---|---|
+| **Functionality** | An offline page is kept only while its session is the browser's |
+| **User** | No change seen |
+| **Requests** | No change: the worker asks the server nothing more |
+| **Security** | A page of a session that has ended is not left on a shared device |
+
+**Recommendation:** ship it with the branch; it has no trade-off to decide.
+
 ## Proposed order of work
 
 1. **The six bugs, now, on any branch** (each with tests and edge tests; none needs the redesign): Q-493 (SQLSTATE into PostgreSQL's errors, `error_kind` by code), Q-492 (`conn.sql_name`; a warning for the bare one), Q-490 (`db.open` after the start announces `db:*` and drops the shared runs), Q-491 (absolute SQLite paths; labels without credentials), Q-488 (connections in the checker), Q-489 (`//! effects:` in `.qwer` headers).

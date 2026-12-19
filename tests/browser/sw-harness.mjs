@@ -30,7 +30,9 @@ export async function makeBrowser(origin, opts = {}) {
   });
   const caches = {
     async keys() { return [...store.keys()]; },
-    async open(n) { if (!store.has(n)) store.set(n, new Map()); return cacheOf(store.get(n)); },
+    // A session's cache opened late, as on a busy phone (`browser.lateOpen`, a promise; FEEDBACK43.md,
+    // Q-2214; branch feedback43-drivers).
+    async open(n) { if (browser.lateOpen && n.slice("quillo:".length).split(":").length > 2) { browser.asks = (browser.asks || 0) + 1; await browser.lateOpen; } if (!store.has(n)) store.set(n, new Map()); return cacheOf(store.get(n)); },
     async has(n) { return store.has(n); },
     // In one cache by its name (`cacheName`), or in each; never makes one.
     async match(r, opts = {}) {
@@ -127,7 +129,7 @@ export async function makeBrowser(origin, opts = {}) {
         return { status: res.status, h1: (/<h1>(.*?)<\/h1>/.exec(text) || [])[1] || null, kept: /data-kept/.test(text), session: ks, offlinePage: /data-quillo-offline/.test(text) };
       }
     },
-    async message(data) { await run("message", { data }); },
+    async message(data) { await run("message", { data, ports: [] }); },
     // The browser's cookiechange, as the jar was changed by the test: `{ changed, deleted }`.
     async cookieChange(e) { if (handlers.cookiechange) await run("cookiechange", { changed: [], deleted: [], ...e }); },
     // The worker's list of dropped sessions, as it saved it.

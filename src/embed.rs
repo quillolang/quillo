@@ -1359,22 +1359,35 @@ pub fn bridge_message(p: &Program, message: &str, to_page: Arc<dyn Fn(String) + 
                 let tag = BRIDGED_TAG.fetch_add(1, SeqCst);
                 let req = request_of("GET", &url, vec![("origin".into(), origin_of(&url))], Vec::new());
                 let out = page.clone();
+                let give = move |f: Frame| {
+                    let is_close = matches!(f, Frame::Close);
+                    if is_close {
+                        let mut map = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if map.get(&id).is_some_and(|e| e.tag == tag) {
+                            map.remove(&id);
+                        }
+                    }
+                    let msg = match f {
+                        Frame::Text(t) => serde_json::json!({ "op": "frame", "id": id, "text": t }),
+                        Frame::Binary(b) => serde_json::json!({ "op": "frame", "id": id, "bin": crate::crypto_b64(&b) }),
+                        Frame::Close => serde_json::json!({ "op": "closed", "id": id }),
+                    };
+                    out(msg.to_string());
+                };
+                // What the program says before the page is told the connection is open waits for it, its
+                // end too: the thread that reads them was first at times, so a page heard a connection
+                // speak that was not open, and one that ended so was kept, with its thread, until the
+                // page went (FEEDBACK43.md, Q-2213; branch feedback43-drivers).
+                let early = Arc::new(Mutex::new((Some(Vec::new()), give)));
+                let frames = early.clone();
                 let connected = p.connect(
                     req,
                     Box::new(move |f| {
-                        let is_close = matches!(f, Frame::Close);
-                        if is_close {
-                            let mut map = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if map.get(&id).is_some_and(|e| e.tag == tag) {
-                                map.remove(&id);
-                            }
+                        let mut e = frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match &mut *e {
+                            (Some(waiting), _) => waiting.push(f),
+                            (None, give) => give(f),
                         }
-                        let msg = match f {
-                            Frame::Text(t) => serde_json::json!({ "op": "frame", "id": id, "text": t }),
-                            Frame::Binary(b) => serde_json::json!({ "op": "frame", "id": id, "bin": crate::crypto_b64(&b) }),
-                            Frame::Close => serde_json::json!({ "op": "closed", "id": id }),
-                        };
-                        out(msg.to_string());
                         true
                     }),
                 );
@@ -1410,7 +1423,11 @@ pub fn bridge_message(p: &Program, message: &str, to_page: Arc<dyn Fn(String) + 
                         if let Some(old) = prev {
                             close_bridged(&p, old);
                         }
+                        let mut e = early.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         page(serde_json::json!({ "op": "opened", "id": id }).to_string());
+                        for f in e.0.take().into_iter().flatten() {
+                            (e.1)(f);
+                        }
                     }
                     Err(e) => page(serde_json::json!({ "op": "failed", "id": id, "error": e }).to_string()),
                 }
@@ -1576,6 +1593,71 @@ mod tests {
 
     fn body(r: Option<HttpResponse>) -> Option<String> {
         r.map(|r| String::from_utf8(r.body).unwrap())
+    }
+
+    /// A connection opens before it says anything or ends, as a WebSocket does, whichever thread is
+    /// first: the one that says it is open is held here until the program has spoken, and for the
+    /// second connection until it has ended too (FEEDBACK43.md, Q-2213; branch feedback43-drivers;
+    /// found by tests/feedback92.rs on CI).
+    #[test]
+    fn a_connection_is_opened_before_it_speaks_or_ends() {
+        // In a process of its own: the bridge's list is the process's, and a program opened in an app
+        // sets the process's session key, which the tests of src/mobile.rs make for themselves.
+        const ALONE: &str = "QUILLO_TEST_OPENED_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "embed::tests::a_connection_is_opened_before_it_speaks_or_ends";
+            let o = std::process::Command::new(std::env::current_exe().unwrap()).args([name, "--exact", "--nocapture"]).env(ALONE, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&o.stderr));
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("quillo-embed-opened-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("bundle")).unwrap();
+        std::fs::write(d.join("bundle/main.qwe"), "route GET / = \"hi\"\n").unwrap();
+        let p = Program::open(&d.join("bundle"), &d.join("data"), "", "{}", "mobile").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+        let to: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| tx.send(serde_json::from_str(&m).unwrap()).unwrap_or(()));
+        let (wait, quiet) = (std::time::Duration::from_secs(30), std::time::Duration::from_millis(300));
+        let conns = || p.inner.conns.lock().unwrap().len();
+        for (id, ends) in [(9_000_001u64, false), (9_000_002, true)] {
+            let held = BRIDGED.lock().unwrap();
+            // `tk=1`: the server speaks as the connection opens.
+            bridge_message(&p, &serde_json::json!({ "op": "open", "id": id, "url": "quillo://app/_quillo/live?since=0&tk=1&t=notes" }).to_string(), to.clone());
+            let by = std::time::Instant::now() + wait;
+            while conns() == 0 {
+                assert!(std::time::Instant::now() < by, "never connected");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if ends {
+                std::thread::sleep(quiet);
+                for (_, s) in p.inner.conns.lock().unwrap().iter() {
+                    s.shutdown(std::net::Shutdown::Both).unwrap();
+                }
+                while conns() != 0 && std::time::Instant::now() < by {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            let early = rx.recv_timeout(quiet).ok();
+            drop(held);
+            assert_eq!(early, None, "said before it was opened");
+            let ops: Vec<String> = (0..if ends { 3 } else { 2 })
+                .map(|_| rx.recv_timeout(wait).unwrap())
+                .inspect(|m| assert_eq!(m["id"], id))
+                .map(|m| m["op"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(ops, if ends { vec!["opened", "frame", "closed"] } else { vec!["opened", "frame"] });
+            assert_eq!(BRIDGED.lock().unwrap().contains_key(&id), !ends, "one that ended is forgotten");
+            if !ends {
+                bridge_message(&p, &serde_json::json!({ "op": "close", "id": id }).to_string(), to.clone());
+                assert_eq!(rx.recv_timeout(wait).unwrap()["op"], "closed");
+                while conns() != 0 {
+                    assert!(std::time::Instant::now() < by, "never left");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+        }
+        p.stop();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// FEEDBACK123.md, Q-1990: an answer is shown as often as it is asked for, not once.
