@@ -125,6 +125,21 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  # Quillo with each database's driver left out still builds, and refuses that database by name
+  # (src/driver.rs; FEEDBACK43.md, Q-495).
+  features:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Neither server
+        run: cargo check --no-default-features
+      - name: MySQL alone
+        run: cargo check --no-default-features --features mysql
+      - name: PostgreSQL alone
+        run: cargo test --no-default-features --features postgres --lib -- driver:: dialect::
+
   # `quillo app` (the native window) builds on each desktop platform.
   app:
     strategy:

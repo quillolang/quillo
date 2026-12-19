@@ -28,7 +28,7 @@ loop, on doubles).
   is 3.5).
 - A function it calls that is assigned something else is not called by the old code.
 - Not with a fuel limit (scripts given a budget of steps), and not in builds without
-  the `jit` feature (`cargo build --no-default-features --features mysql`).
+  the `jit` feature (`cargo build --no-default-features --features postgres,mysql`).
   `QUILLO_JIT=0` runs everything in the interpreter, to compare the two.
 - Not where the system refuses memory that is written and then run: systemd's
   `MemoryDenyWriteExecute=yes`, SELinux's `deny_execmem`. At the first refusal the JIT

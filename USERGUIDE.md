@@ -9825,6 +9825,12 @@ database, and are additionally held per file when a `quillo.confirmed` *(since 0
   everywhere: a URL to another machine whose server has no TLS now needs
   `?sslmode=disable` to connect.
 
+**Building Quillo without a driver.** Both servers' drivers are built in: `cargo build
+--no-default-features` leaves them out, `--features postgres` or `--features mysql` puts one
+back *(since 0.9.7; PostgreSQL's was always in before)*. SQLite is always there. A URL of a
+database whose driver was left out is refused as it is opened: `this Quillo was built without
+PostgreSQL (cargo build --features postgres)`.
+
 **MySQL and MariaDB** (the `mysql` feature, built in by default; `cargo build
 --no-default-features` leaves it out):
 
@@ -12857,7 +12863,7 @@ loop, on doubles).
   is 3.5).
 - A function it calls that is assigned something else is not called by the old code.
 - Not with a fuel limit (scripts given a budget of steps), and not in builds without
-  the `jit` feature (`cargo build --no-default-features --features mysql`).
+  the `jit` feature (`cargo build --no-default-features --features postgres,mysql`).
   `QUILLO_JIT=0` runs everything in the interpreter, to compare the two.
 - Not where the system refuses memory that is written and then run: systemd's
   `MemoryDenyWriteExecute=yes`, SELinux's `deny_execmem`. At the first refusal the JIT

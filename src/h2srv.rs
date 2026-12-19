@@ -644,7 +644,7 @@ pub(crate) fn https_connections(
         if apps.is_empty() {
             return;
         }
-        let rt = crate::pg::runtime();
+        let rt = crate::driver::runtime();
         let _ = listener.set_nonblocking(true);
         let acceptor = TlsAcceptor::from(tls);
         let apps = Arc::new(apps);
@@ -862,7 +862,7 @@ pub(crate) fn bridge_detached_tls(
     before: Vec<u8>,
 ) {
     let Ok((ours, theirs)) = local_pair() else { return };
-    let rt = crate::pg::runtime();
+    let rt = crate::driver::runtime();
     let _ = stream.set_nonblocking(true);
     let _ = ours.set_nonblocking(true);
     if theirs.set_nonblocking(false).is_err() {
@@ -883,7 +883,7 @@ pub(crate) fn bridge_detached_tls(
 /// Spawns a plain-TCP `h2c` prior-knowledge connection detached from `httpd::Loop`, with the place
 /// it took there (`held`), given back when it ends (FEEDBACK110.md, Q-1730; branch feedback110).
 pub(crate) fn spawn_plain(stream: std::net::TcpStream, prefix: Vec<u8>, apps: Arc<Vec<Arc<App>>>, turn: Arc<AtomicUsize>, peer: String, https: bool, held: crate::httpd::Held) {
-    let rt = crate::pg::runtime();
+    let rt = crate::driver::runtime();
     let _ = stream.set_nonblocking(true);
     rt.spawn(async move {
         let _held = held;

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+**Upgrading:** a Quillo built from source with `--no-default-features` now has PostgreSQL only with `--features postgres`, as it has MySQL only with `--features mysql`; it was always in. The released builds have both.
+
+### Changed
+
+- **Each database is behind one interface** (`FEEDBACK43`, `Q-495`). SQLite, PostgreSQL and MySQL were told apart in some seventy places of the code; now each driver answers the same calls (`src/driver.rs`), and what is said differently in each one's SQL is in one place (`src/dialect.rs`). Nothing a program sees changes, with two exceptions on MySQL: a migration whose `commit` fails says too that its schema changes before the failure stay, and `db.tenants()` of a MySQL URL on a Quillo built without MySQL is an error that says so, where it was an empty list.
+- **PostgreSQL's driver can be left out of a build** (`FEEDBACK43`, `Q-495`): it is the Cargo feature `postgres`, on by default, as MySQL's is `mysql`. A URL of a database left out is refused as it is opened, with the build that has it.
+
 ## 0.9.6 (2026-12-19)
 
 **Upgrading:** this release matters most to a program with few features: since 0.9.1 a page whose components use `notify`, a decimal or `highlight` and little else did not start in the browser, though it worked under `--watch` (see Fixed). Build or run it again with 0.9.6; nothing in it changes. A loop over a list the page gives (`for el in js("document.querySelectorAll", ".row")`) reads its items, where it gave index and element pairs: a program that took the pairs apart (`p[1]`) writes `p`. `quillo check` refuses what each request of a page already failed on: what `js(...)` gives, used in a component's own body, and `markdown(...)` in a component's markup. A phone app is held to its program's `quillo.policy` from its next build on: try it with `quillo run` first.

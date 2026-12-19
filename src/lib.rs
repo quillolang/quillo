@@ -34,6 +34,8 @@ pub mod describe;
 pub mod dotenv;
 pub mod embed;
 pub mod entities;
+pub(crate) mod dialect;
+pub mod driver;
 pub mod error;
 pub mod fcgi;
 pub mod fetch;
@@ -98,6 +100,7 @@ pub mod numeric;
 pub mod packages;
 pub mod par;
 pub mod parser;
+#[cfg(feature = "postgres")]
 pub mod pg;
 pub mod platform;
 pub mod privacy;

@@ -7097,10 +7097,8 @@ pub(crate) fn sql_idents(args: &[Value], f: &str, line: u32, each: impl Fn(Strin
 /// for SQL that cannot take it as a `?`; a list gives them comma-separated.
 fn sql_name(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // MySQL reads "x" as text (unless in ANSI_QUOTES mode): a name there is `x`.
-    if crate::db::program_db_is_mysql(it) {
-        return sql_idents(&args, "sql_name", line, |s| format!("`{}`", s));
-    }
-    sql_idents(&args, "sql_name", line, |s| format!("\"{}\"", s))
+    let d = crate::db::dialect_on(it, None);
+    sql_idents(&args, "sql_name", line, |s| d.quote(&s))
 }
 
 /// `sql_param("title")`: a named parameter, `:title`, checked; a list gives

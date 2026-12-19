@@ -192,13 +192,14 @@ Three of them are features, on by default, that a smaller build can leave out:
 
 | Feature | Brings | Without it |
 |---|---|---|
+| `postgres` | PostgreSQL for `db` *(since 0.9.7; always in before)* | SQLite and MySQL still work |
 | `mysql` | MySQL and MariaDB for `db` | SQLite and PostgreSQL still work |
 | `jit` | compiled numbers (Cranelift) | arithmetic runs in the interpreter, with the same answers |
 | `realtime` | WebTransport and HTTP/3 (QUIC) | pages use a WebSocket, HTTP/3 disabled |
 
 ```sh
 # For example, without MySQL and WebTransport:
-cargo build --release --no-default-features --features jit
+cargo build --release --no-default-features --features jit,postgres
 ```
 
 One more, `app`, is off by default: `cargo build --release --features app` adds

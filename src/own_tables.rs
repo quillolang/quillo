@@ -112,6 +112,7 @@ fn pads_for(db: &str) -> Option<([u8; 64], [u8; 64])> {
 
 /// Where a program's or tenant's own tables are on PostgreSQL: `quillo`, or `quillo_<schema>`
 /// for one in a schema of its own (63 bytes at most, as PostgreSQL's names).
+#[cfg(feature = "postgres")]
 pub(crate) fn pg_place(schema: Option<&str>) -> String {
     match schema {
         None => SCHEMA.to_string(),
@@ -126,6 +127,7 @@ pub(crate) fn pg_place(schema: Option<&str>) -> String {
 }
 
 /// A name quoted as PostgreSQL takes it.
+#[cfg(feature = "postgres")]
 fn pg_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -224,12 +226,13 @@ enum Found {
 /// keeps 0.8.11's reading, with one warning where a quillo.confirmed holds the run.
 pub(crate) fn probe(it: &mut Interp, b: &Arc<Backend>) -> Result<(), String> {
     let b2 = b.clone();
-    let found = it.unlocked(move || match &*b2 {
+    let found: Found = it.unlocked(move || match &*b2 {
+        #[cfg(feature = "postgres")]
         Backend::Postgres(p) => pg_probe(p),
         #[cfg(feature = "mysql")]
         Backend::Mysql(p) => my_probe(p),
         #[allow(unreachable_patterns)]
-        _ => Ok(Found::None(String::new(), String::new())),
+        _ => Ok::<Found, String>(Found::None(String::new(), String::new())),
     })?;
     match found {
         Found::Held(own) => hold(b, own),
@@ -247,6 +250,7 @@ fn changed(db: &str) -> String {
     )
 }
 
+#[cfg(feature = "postgres")]
 fn pg_probe(p: &crate::pg::Pool) -> Result<Found, String> {
     let db = p.dbname();
     let place = pg_place(p.schema_name());
@@ -287,6 +291,7 @@ fn pg_probe(p: &crate::pg::Pool) -> Result<Found, String> {
 /// takes a call's MAC, and sets only a local `search_path`), though they are PL/pgSQL, run
 /// `execute` of text and make tables (FEEDBACK75.md, Q-1060, the fifth review; the user's decision
 /// of 2026-11-26 on own tables; branch feedback86-89). Each as `pg_proc.prosrc` holds it.
+#[cfg(feature = "postgres")]
 pub(crate) fn bodies() -> &'static [&'static str] {
     static BODIES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     BODIES.get_or_init(|| PG_FUNCTIONS.split("$f$").skip(1).step_by(2).collect())
@@ -296,6 +301,7 @@ pub(crate) fn bodies() -> &'static [&'static str] {
 /// through a second hash under a random salt, so the comparison takes the same time wherever the
 /// two differ. A call that fails it is refused (42501). Each function's search_path is fixed, with
 /// `pg_temp` last, so no temporary table of a session stands for a table of Quillo's.
+#[cfg(feature = "postgres")]
 const PG_FUNCTIONS: &str = r#"
 create table if not exists quillo._quillo_secret (ipad bytea not null, opad bytea not null, cmp bytea not null);
 create or replace function quillo._quillo_check(msg text, mac text) returns void
@@ -352,11 +358,14 @@ revoke all on function quillo._quillo_check(text, text), quillo._quillo_hello(te
 "#;
 
 /// Quillo's own tables the program's views need, made before them.
+#[cfg(feature = "postgres")]
 const PG_MIGRATIONS: &str = "create table if not exists _quillo_migrations (name text primary key, sha256 text not null, applied_at text not null)";
+#[cfg(feature = "postgres")]
 const PG_LATER: &str = "create table if not exists _quillo_later (id text primary key, service text not null, fn text not null, \
      args text not null, tenant text not null, rid text not null, at bigint not null, tries bigint not null, error text)";
 
 /// A statement's rows on a connection, or why not.
+#[cfg(feature = "postgres")]
 fn rows(c: &mut crate::pg::Conn, sql: &str, params: &[Value]) -> Result<Vec<Value>, String> {
     c.query(sql, params, None)
 }
@@ -370,6 +379,7 @@ fn first_text(rows: &[Value], col: &str) -> String {
 
 /// `db.own_setup(q_url)` on PostgreSQL: run by the program's operator once, as Q. Returns what it
 /// did, a line each.
+#[cfg(feature = "postgres")]
 pub(crate) fn pg_setup(p: &crate::pg::Pool, q_url: &str) -> Result<Vec<String>, String> {
     let mut said = Vec::new();
     let db = p.dbname();
@@ -481,6 +491,7 @@ pub(crate) fn pg_setup(p: &crate::pg::Pool, q_url: &str) -> Result<Vec<String>, 
 /// program's role lets Q read it and holds it from writers, Q makes its table as that one is (its
 /// columns, keys and indexes, under their names) and copies the rows, and the program's role drops
 /// its own. Its rows: how many were moved.
+#[cfg(feature = "postgres")]
 fn pg_move(pc: &mut crate::pg::Conn, qc: &mut crate::pg::Conn, s: &str, t: &str, to: &str, pi: &str, qi: &str) -> Result<i64, String> {
     let _ = pi;
     let (old, new) = (format!("{}.{}", pg_ident(s), pg_ident(t)), format!("{}.{}", pg_ident(to), pg_ident(t)));

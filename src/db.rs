@@ -29,7 +29,9 @@
 //! it ends, so other requests never run inside it.
 
 use crate::interp::{fail, Ctrl, Interp};
-use crate::pg;
+use crate::driver::{self, Owner};
+pub use crate::driver::{Backend, Pinned};
+use crate::sql::Dialect;
 use crate::value::*;
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::Connection;
@@ -67,17 +69,9 @@ pub fn install(m: &mut Map) {
     }
 }
 
-/// The database a program uses.
-pub enum Backend {
-    Sqlite(Mutex<Connection>),
-    Postgres(pg::Pool),
-    #[cfg(feature = "mysql")]
-    Mysql(crate::my::Pool),
-}
-
 /// A MySQL or MariaDB URL (whether or not this Quillo was built with MySQL).
 pub fn is_mysql_url(s: &str) -> bool {
-    s.starts_with("mysql://") || s.starts_with("mariadb://")
+    driver::server_of(s) == Some(Dialect::Mysql)
 }
 
 /// The hosts a database target's driver connects to, as each driver reads its address; None for a
@@ -85,50 +79,28 @@ pub fn is_mysql_url(s: &str) -> bool {
 /// `quillo.confirmed`'s scan and hold as for opening (FEEDBACK83.md, Q-1300, found in review 3;
 /// branch feedback82-85).
 pub fn server_hosts(target: &str) -> Option<Result<Vec<String>, String>> {
-    if pg::is_url(target) {
-        return Some(pg::hosts(target));
-    }
-    if is_mysql_url(target) {
-        #[cfg(feature = "mysql")]
-        return Some(crate::my::hosts(target));
-        #[cfg(not(feature = "mysql"))]
-        return Some(Err("this Quillo was built without MySQL".into()));
-    }
-    None
+    server_addrs(target).map(|r| r.map(|l| l.into_iter().map(|(h, _)| h).collect()))
 }
 
 /// `server_hosts`, each host with the TCP port its driver connects to (FEEDBACK119.md, Q-1911,
 /// the user's decision of 2026-12-14; branch feedback119-ports).
 pub fn server_addrs(target: &str) -> Option<Result<Vec<(String, u16)>, String>> {
-    if pg::is_url(target) {
-        return Some(pg::addrs(target));
-    }
-    if is_mysql_url(target) {
-        #[cfg(feature = "mysql")]
-        return Some(crate::my::addrs(target));
-        #[cfg(not(feature = "mysql"))]
-        return Some(Err("this Quillo was built without MySQL".into()));
-    }
-    None
+    driver::server_of(target).map(|d| driver::addrs(d, target))
 }
 
-/// Whether the program's database is MySQL (or will be, once opened):
-/// `sql_name` quotes names as it reads them.
-pub(crate) fn program_db_is_mysql(it: &Interp) -> bool {
-    is_mysql_on(it, None)
-}
-
-/// Whether the database `on` names (the program's for `None`) is MySQL.
-fn is_mysql_on(it: &Interp, on: Option<usize>) -> bool {
+/// How the database `on` names (the program's for `None`) reads SQL, or will once opened:
+/// `sql_name` quotes names as it does.
+pub(crate) fn dialect_on(it: &Interp, on: Option<usize>) -> Dialect {
+    let of = |target: &str| driver::server_of(target).unwrap_or(Dialect::Sqlite);
     match slot_on(it, on) {
-        Some(DbSlot::One(b)) => b.is_mysql(),
+        Some(DbSlot::One(b)) => b.dialect(),
         Some(DbSlot::PerTenant(t)) => match &t.target {
-            Target::Text(s) => is_mysql_url(s),
-            Target::Fn(_) => t.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().next().map_or(false, |b| b.is_mysql()),
+            Target::Text(s) => of(s),
+            Target::Fn(_) => t.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).values().next().map_or(Dialect::Sqlite, |b| b.dialect()),
         },
-        Some(DbSlot::Shards(_)) => false,
-        None if on.is_some() => false,
-        None => std::env::var("QUILLO_DB").map_or(false, |t| is_mysql_url(&t)),
+        Some(DbSlot::Shards(_)) => Dialect::Sqlite,
+        None if on.is_some() => Dialect::Sqlite,
+        None => std::env::var("QUILLO_DB").map_or(Dialect::Sqlite, |t| of(&t)),
     }
 }
 
@@ -136,134 +108,13 @@ fn is_mysql_on(it: &Interp, on: Option<usize>) -> bool {
 /// program's: MySQL reads "x" as text (FEEDBACK43.md, Q-492; branch feedback40-43).
 fn sql_name_on(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let on = it.db_on.take();
-    let mysql = is_mysql_on(it, on);
-    crate::builtins::sql_idents(&args, "sql_name", line, |s| if mysql { format!("`{}`", s) } else { format!("\"{}\"", s) })
+    let d = dialect_on(it, on);
+    crate::builtins::sql_idents(&args, "sql_name", line, |s| d.quote(&s))
 }
 
 /// A database on a server (not a SQLite file).
 pub(crate) fn is_server_url(s: &str) -> bool {
-    pg::is_url(s) || is_mysql_url(s)
-}
-
-/// A connection taken from a server database's pool.
-pub enum Pinned {
-    Pg(pg::Conn),
-    #[cfg(feature = "mysql")]
-    My(crate::my::Conn),
-}
-
-/// What a statement gets in a transaction that already failed because of
-/// another (see `crate::txn`).
-const CONFLICTED: &str = "the transaction conflicted with another and was rolled back";
-
-impl Pinned {
-    pub(crate) fn query(&mut self, sql: &str, params: &[Value], limit: Option<usize>) -> Result<Vec<Value>, String> {
-        if self.conflicted() {
-            return Err(CONFLICTED.into());
-        }
-        match self {
-            Pinned::Pg(c) => c.query(sql, params, limit),
-            #[cfg(feature = "mysql")]
-            Pinned::My(c) => c.query(sql, params, limit),
-        }
-    }
-
-    pub(crate) fn exec(&mut self, sql: &str, params: &[Value]) -> Result<Value, String> {
-        if self.conflicted() {
-            return Err(CONFLICTED.into());
-        }
-        match self {
-            Pinned::Pg(c) => c.exec(sql, params),
-            #[cfg(feature = "mysql")]
-            Pinned::My(c) => c.exec(sql, params),
-        }
-    }
-
-    pub(crate) fn batch(&mut self, sql: &str) -> Result<(), String> {
-        match self {
-            Pinned::Pg(c) => c.batch(sql),
-            #[cfg(feature = "mysql")]
-            Pinned::My(c) => c.batch(sql),
-        }
-    }
-
-    fn watch_conflicts(&mut self, on: bool) {
-        match self {
-            Pinned::Pg(c) => c.watch_conflicts(on),
-            #[cfg(feature = "mysql")]
-            Pinned::My(c) => c.watch_conflicts(on),
-        }
-    }
-
-    fn conflicted(&self) -> bool {
-        match self {
-            Pinned::Pg(c) => c.conflicted(),
-            #[cfg(feature = "mysql")]
-            Pinned::My(c) => c.conflicted(),
-        }
-    }
-}
-
-impl Backend {
-    /// A connection from the pool, for a server database.
-    pub(crate) fn checkout(&self) -> Result<Pinned, String> {
-        match self {
-            Backend::Postgres(p) => p.checkout().map(Pinned::Pg),
-            #[cfg(feature = "mysql")]
-            Backend::Mysql(p) => p.checkout().map(Pinned::My),
-            Backend::Sqlite(_) => Err("SQLite has no pool".into()),
-        }
-    }
-
-    /// A connection for work done while the request may hold one already
-    /// (Quillo's own tables): it never waits for one of the pool's (see
-    /// `pg::Pool::checkout_nested`). MySQL's pool is the driver's, larger.
-    pub(crate) fn checkout_nested(&self) -> Result<Pinned, String> {
-        match self {
-            Backend::Postgres(p) => p.checkout_nested().map(Pinned::Pg),
-            #[cfg(feature = "mysql")]
-            Backend::Mysql(p) => p.checkout().map(Pinned::My),
-            Backend::Sqlite(_) => Err("SQLite has no pool".into()),
-        }
-    }
-
-    pub(crate) fn discard(&self, c: Pinned) {
-        match (self, c) {
-            (Backend::Postgres(p), Pinned::Pg(c)) => p.discard(c),
-            #[cfg(feature = "mysql")]
-            (Backend::Mysql(p), Pinned::My(c)) => p.give_back(c),
-            #[allow(unreachable_patterns)]
-            _ => {}
-        }
-    }
-
-    pub(crate) fn give_back(&self, c: Pinned) {
-        match (self, c) {
-            (Backend::Postgres(p), Pinned::Pg(c)) => p.give_back(c),
-            #[cfg(feature = "mysql")]
-            (Backend::Mysql(p), Pinned::My(c)) => p.give_back(c),
-            #[allow(unreachable_patterns)]
-            _ => {}
-        }
-    }
-
-    pub(crate) fn is_mysql(&self) -> bool {
-        #[cfg(feature = "mysql")]
-        if let Backend::Mysql(_) = self {
-            return true;
-        }
-        false
-    }
-
-    /// How the database reads SQL (src/sql.rs).
-    pub(crate) fn dialect(&self) -> crate::sql::Dialect {
-        match self {
-            Backend::Sqlite(_) => crate::sql::Dialect::Sqlite,
-            Backend::Postgres(_) => crate::sql::Dialect::Postgres,
-            #[cfg(feature = "mysql")]
-            Backend::Mysql(_) => crate::sql::Dialect::Mysql,
-        }
-    }
+    driver::server_of(s).is_some()
 }
 
 /// The program's database: one, or one per tenant when `db.open`'s target
@@ -412,75 +263,9 @@ pub struct TxConn {
     catalog: Option<Changing>,
 }
 
-/// What a session changed is set back, its prepared statements kept (Quillo's own among them):
-/// whether that worked. One that did not is closed, not given back (found in review).
-fn reset_session(c: &mut Pinned) -> bool {
-    match c {
-        Pinned::Pg(conn) => {
-            let ok = conn.batch(pg::RESET).is_ok();
-            // Set back: anyone's next statement needs no reset of its own (FEEDBACK75.md, Q-1060;
-            // branch feedback86-89).
-            if ok {
-                conn.owner = pg::Owner::Nobody;
-                conn.dirty = false;
-            }
-            ok
-        }
-        #[allow(unreachable_patterns)]
-        _ => true,
-    }
-}
-
-/// A transaction's `begin`, after a reset, apart, where someone else's statement ran on its
-/// connection last and the database uses a session's state, is not known to use none, or did when
-/// that statement ran (`set_back_for`; FEEDBACK75.md, Q-1060, the fifth review; branch
-/// feedback86-89).
-fn begin_on(b: &Backend, c: &mut Pinned, known: Option<bool>, me: pg::Owner, begin: &str) -> Result<(), String> {
-    let other = matches!(c, Pinned::Pg(conn) if conn.owner != pg::Owner::Nobody && conn.owner != me);
-    if set_back_for(b, c, known, me)? || !other {
-        return c.batch(begin);
-    }
-    // Someone else's statement ran here last, on a database that uses no session state: its
-    // sequences' last values are let go, in the same query, so that the transaction's first
-    // `lastval()` or `currval()` never reads another request's id. `begin; commit` ends the
-    // transaction `discard sequences` ran in (a bare `commit` warned, on every transaction), so
-    // the `begin` after it still sets its isolation level, and a `set transaction` after it is
-    // still taken (FEEDBACK75.md, Q-1060, reviewS1f's f3; branch feedback86-89).
-    c.batch(&format!("discard sequences; begin; commit; {}", begin))
-}
-
 /// Who runs a statement now: the request, or the program's own code outside any.
-fn owner_now() -> pg::Owner {
-    if crate::httpd::in_task() { pg::Owner::Request(crate::httpd::request_number()) } else { pg::Owner::Program }
-}
-
-/// On a database whose code uses a session's state (`reset`), a connection someone else's
-/// statement ran on last is set back before `me`'s; it is `me`'s after. A reset that fails is
-/// the answer, and the connection is closed (`Taken`), never handed on (FEEDBACK75.md, Q-1060,
-/// the third and fourth reviews; branch feedback86-89).
-fn set_back_for(b: &Backend, c: &mut Pinned, reset: Option<bool>, me: pg::Owner) -> Result<bool, String> {
-    let mut did = false;
-    if let (Pinned::Pg(conn), Backend::Postgres(pool)) = (c, b) {
-        if conn.owner != pg::Owner::Nobody && conn.owner != me {
-            // Not known: set back, and the watcher started (a script's statements, one after
-            // another, never come here). A statement of a time the database counted as using a
-            // session's state ran here: set back too (the fifth review).
-            let uses = reset.unwrap_or_else(|| {
-                let _ = pool.state();
-                true
-            });
-            if uses || conn.dirty {
-                conn.batch(pg::LANE_RESET)?;
-                conn.dirty = false;
-                did = true;
-            }
-        }
-        conn.owner = me;
-        if reset != Some(false) {
-            conn.dirty = true;
-        }
-    }
-    Ok(did)
+fn owner_now() -> Owner {
+    if crate::httpd::in_task() { Owner::Request(crate::httpd::request_number()) } else { Owner::Program }
 }
 
 /// A statement that changes the session, on PostgreSQL: refused outside a transaction, where
@@ -489,7 +274,7 @@ fn set_back_for(b: &Backend, c: &mut Pinned, reset: Option<bool>, me: pg::Owner)
 /// statement and with the values given (`set_config(?, ?, ?)` with false; FEEDBACK55.md,
 /// Q-708; branch feedback55).
 fn session_change(it: &Interp, b: &Arc<Backend>, scan: &crate::sql::Scan, params: &[Value]) -> Result<(), String> {
-    if !matches!(&**b, Backend::Postgres(_)) {
+    if !b.shared() {
         return Ok(());
     }
     // A statement prepared by name outlives everything, and cannot be let go without Quillo's
@@ -530,23 +315,26 @@ fn in_tx_on(it: &Interp, b: &Arc<Backend>) -> bool {
 /// reset as it ends (FEEDBACK55.md, Q-708; branch feedback55).
 #[inline]
 fn isolated(it: &mut Interp, b: &Arc<Backend>, scan: &crate::sql::Scan) -> bool {
-    let Backend::Postgres(pool) = &**b else { return false };
+    if !b.shared() {
+        return false;
+    }
     if (!scan.unseen && scan.calls.is_empty()) || in_tx_on(it, b) {
         return false;
     }
     if scan.unseen {
         return true;
     }
-    if let Some(own) = pool.calls_own(&scan.calls) {
+    calls_own(it, b, scan)
+}
+
+/// Whether a statement calls a function of the database's own, looked up once a name. One that
+/// cannot be looked up is taken for one.
+fn calls_own(it: &mut Interp, b: &Arc<Backend>, scan: &crate::sql::Scan) -> bool {
+    if let Some(own) = b.calls_own(&scan.calls) {
         return own;
     }
     let (names, b) = (scan.calls.clone(), b.clone());
-    // One that cannot be looked up is taken for the program's.
-    it.unlocked(move || match &*b {
-        Backend::Postgres(p) => p.look_up_fns(&names),
-        _ => Ok(false),
-    })
-    .unwrap_or(true)
+    it.unlocked(move || b.look_up_fns(&names)).unwrap_or(true)
 }
 
 /// Whether a statement on a connection requests share goes after a reset of what the one before
@@ -559,10 +347,10 @@ fn isolated(it: &mut Interp, b: &Arc<Backend>, scan: &crate::sql::Scan) -> bool 
 /// row-level security. On one whose code uses none, nothing changes. Asked once for each state of
 /// the catalog; while unknown, yes (FEEDBACK75.md, Q-1060, the user's decisions after its second
 /// review; branch feedback86-89).
+#[cfg(feature = "postgres")]
 #[inline]
 fn session_reset(it: &mut Interp, b: &Arc<Backend>) -> bool {
-    let Backend::Postgres(pool) = &**b else { return false };
-    match pool.uses_session() {
+    match b.uses_session() {
         Some(uses) => uses,
         None => not_known(it, b),
     }
@@ -571,17 +359,11 @@ fn session_reset(it: &mut Interp, b: &Arc<Backend>) -> bool {
 /// Not known yet: set back, and the database's watcher started if it was not (`pg::Pool::state`).
 /// A request never waits for the check (FEEDBACK75.md, Q-1060, the fifth review; branch
 /// feedback86-89).
+#[cfg(feature = "postgres")]
 #[inline(never)]
 fn not_known(it: &mut Interp, b: &Arc<Backend>) -> bool {
-    if let Backend::Postgres(p) = &**b {
-        if p.uses_session().is_none() {
-            let b = b.clone();
-            let _ = it.unlocked(move || match &*b {
-                Backend::Postgres(p) => p.state().map(|_| ()),
-                _ => Ok(()),
-            });
-        }
-    }
+    let b = b.clone();
+    let _ = it.unlocked(move || b.watch_session());
     true
 }
 
@@ -595,17 +377,16 @@ fn not_known(it: &mut Interp, b: &Arc<Backend>) -> bool {
 /// were set back (FEEDBACK75.md, Q-1060, its reviews; the fourth: the change was counted only after
 /// it was made; branch feedback86-89).
 fn catalog_changing(it: &Interp, b: &Arc<Backend>, scan: &crate::sql::Scan) -> Option<Changing> {
-    let Backend::Postgres(pool) = &**b else { return None };
-    if !scan.changes_catalog() {
+    if !b.shared() || !scan.changes_catalog() {
         return None;
     }
     if let Some(tx) = it.pg_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut().find(|t| Arc::ptr_eq(&t.backend, b)) {
-        if tx.catalog.is_none() && pool.begin_change() {
+        if tx.catalog.is_none() && b.begin_change() {
             tx.catalog = Some(Changing(b.clone()));
         }
         return None;
     }
-    pool.begin_change().then(|| Changing(b.clone()))
+    b.begin_change().then(|| Changing(b.clone()))
 }
 
 /// A schema's statement outside a transaction, under way (`catalog_changing`).
@@ -613,9 +394,7 @@ struct Changing(Arc<Backend>);
 
 impl Drop for Changing {
     fn drop(&mut self) {
-        if let Backend::Postgres(p) = &*self.0 {
-            p.end_change();
-        }
+        self.0.end_change();
     }
 }
 
@@ -624,10 +403,7 @@ impl Drop for Changing {
 fn isolated_run<T: Send>(it: &mut Interp, b: &Arc<Backend>, f: impl FnOnce(&mut Pinned) -> Result<T, String> + Send) -> Result<T, String> {
     // Set back first too, where another's statement ran on it last (FEEDBACK75.md, Q-1060, the
     // fourth review: a pooled statement's view left `boss` for the next request's own function).
-    let reset = match &**b {
-        Backend::Postgres(p) => p.uses_session(),
-        _ => Some(false),
-    };
+    let reset = b.uses_session();
     let me = owner_now();
     let c = checkout_for_tx(it, b)?;
     let b = b.clone();
@@ -637,9 +413,9 @@ fn isolated_run<T: Send>(it: &mut Interp, b: &Arc<Backend>, f: impl FnOnce(&mut 
         // feedback56); and when its session cannot be reset.
         let mut c = Taken { b: &b, conn: Some(c) };
         faulted(boom);
-        set_back_for(&b, c.conn(), reset, me)?;
+        b.set_back_for(c.conn(), reset, me)?;
         let r = f(c.conn());
-        if reset_session(c.conn()) {
+        if c.conn().reset() {
             b.give_back(c.keep());
         }
         r
@@ -1269,16 +1045,7 @@ fn sqlite_again<T>(it: &mut Interp, m: &Mutex<Connection>, mut f: impl FnMut(&Co
 /// connection requests share, as the call leaves nothing in the session.
 fn own_routed(it: &mut Interp, b: &Arc<Backend>, own: &own_tables::Own, sql: &str, params: Vec<Value>, rows: bool) -> Result<Value, String> {
     let (call, p) = own_tables::call(own, sql, &params, rows);
-    let got = match &**b {
-        Backend::Postgres(pool) => match shared_lanes(it, b, pool) {
-            Some(lanes) => {
-                let reset = session_reset(it, b);
-                awaited(crate::httpd::await_elsewhere(Box::pin(lanes.query(crate::httpd::request_number(), call, p, None, reset))))
-            }
-            None => pooled_run(it, b, move |c| c.query(&call, &p, None)),
-        },
-        _ => pooled_run(it, b, move |c| c.query(&call, &p, None)),
-    }?;
+    let got = server_query(it, b, None, call, p, None)?;
     Ok(own_tables::result(own, got, rows))
 }
 
@@ -1290,6 +1057,7 @@ fn own_routed(it: &mut Interp, b: &Arc<Backend>, own: &own_tables::Own, sql: &st
 /// 2026-11-26; branch feedback86-89).
 fn own_setup(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let on = it.db_on.take();
+    #[cfg_attr(not(any(feature = "postgres", feature = "mysql")), allow(unused_variables))]
     let q = match args.first() {
         Some(Value::Str(s) | Value::Css(s)) => s.to_string(),
         _ => return fail(line, "`db.own_setup` expects the URL of Quillo's role, as text"),
@@ -1302,7 +1070,8 @@ fn own_setup(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         Err(e) => return Ok(db_err(e)),
     };
     let b2 = b.clone();
-    let done = it.unlocked(move || match &*b2 {
+    let done: Result<Vec<String>, String> = it.unlocked(move || match &*b2 {
+        #[cfg(feature = "postgres")]
         Backend::Postgres(p) => own_tables::pg_setup(p, &q),
         #[cfg(feature = "mysql")]
         Backend::Mysql(p) => own_tables::my_setup(p, &q),
@@ -3720,21 +3489,9 @@ fn open_backend_as(it: &mut Interp, target: &str, make: bool, tenant: bool) -> R
         }
         return connect(":memory:").map(|c| Arc::new(Backend::Sqlite(Mutex::new(c)))).map_err(|e| e.to_string());
     }
-    if is_mysql_url(target) {
-        #[cfg(feature = "mysql")]
-        {
-            let url = target.to_string();
-            let make = make && tenant;
-            let b = it.unlocked(move || crate::my::Pool::open_as(&url, make)).map(|p| Arc::new(Backend::Mysql(p)))?;
-            own_tables::probe(it, &b)?;
-            return Ok(b);
-        }
-        #[cfg(not(feature = "mysql"))]
-        return Err("this Quillo was built without MySQL (cargo build --features mysql)".into());
-    }
-    if pg::is_url(target) {
+    if let Some(d) = driver::server_of(target) {
         let url = target.to_string();
-        let b = it.unlocked(move || pg::Pool::open_as(&url, make)).map(|p| Arc::new(Backend::Postgres(p)))?;
+        let b = it.unlocked(move || driver::open(d, &url, make, tenant)).map(Arc::new)?;
         // Whether a role holds Quillo's own tables here (`own_tables`).
         own_tables::probe(it, &b)?;
         return Ok(b);
@@ -4343,14 +4100,8 @@ pub(crate) fn claim_tenant(it: &mut Interp, name: &str, line: u32) -> Result<boo
     if let Err(e) = crate::confirm::db_ok(dbs.held, &it.base_dir, &target) {
         return fail(line, format!("`new_tenant`: {}", e));
     }
-    let made = if pg::is_url(&target) {
-        it.unlocked(move || pg::Pool::claim(&target))
-    } else if is_mysql_url(&target) {
-        #[cfg(feature = "mysql")]
-        let r = it.unlocked(move || crate::my::Pool::claim(&target));
-        #[cfg(not(feature = "mysql"))]
-        let r = Err("this Quillo was built without MySQL (cargo build --features mysql)".to_string());
-        r
+    let made = if let Some(d) = driver::server_of(&target) {
+        it.unlocked(move || driver::claim(d, &target))
     // In `quillo test`, a tenant's database is in memory, as every database is there: no file is
     // made for it (`.git/hooks/pre-commit` was, by `db.open((t) => ".git/hooks/" + t)`)
     // (FEEDBACK107.md, Q-1581, found in the second review; branch feedback107-109).
@@ -4423,29 +4174,22 @@ fn tenant_target_or_none(it: &mut Interp, dbs: &Arc<TenantDbs>, name: &str) -> R
 /// threads: those also run the queries and commits of the transactions
 /// that hold the connections, so waiting there could stop them all.
 pub(crate) fn checkout_for_tx(it: &mut Interp, b: &Arc<Backend>) -> Result<Pinned, String> {
-    let Backend::Postgres(pool) = &**b else {
-        // MySQL's too, for as long as PostgreSQL's: it waited on one of those threads, with no
-        // limit (FEEDBACK78.md, Q-1170; branch feedback75). In place outside a request, and in a
-        // SQLite transaction, as before.
-        #[cfg(feature = "mysql")]
-        if let Backend::Mysql(p) = &**b {
-            if let Some(r) = crate::httpd::await_elsewhere(Box::pin(p.checkout_later())) {
-                return r.and_then(|c| c).map(Pinned::My);
-            }
+    // As a future where the driver has one, for as long as the others: MySQL's waited on one of
+    // those threads, with no limit (FEEDBACK78.md, Q-1170; branch feedback75). In place outside a
+    // request, and in a SQLite transaction, as before.
+    if let Some(later) = b.checkout_later() {
+        if let Some(r) = crate::httpd::await_elsewhere(later) {
+            return r.and_then(|c| c);
         }
         let b = b.clone();
         return it.unlocked(move || b.checkout());
-    };
-    let until = std::time::Instant::now() + crate::pg::CHECKOUT_WAIT;
+    }
+    let until = std::time::Instant::now() + driver::CHECKOUT_WAIT;
     let mut pause = std::time::Duration::from_millis(2);
     loop {
         let p = b.clone();
-        let taken = it.unlocked(move || match &*p {
-            Backend::Postgres(pool) => pool.try_checkout(),
-            _ => unreachable!(),
-        })?;
-        if let Some(c) = taken {
-            return Ok(Pinned::Pg(c));
+        if let Some(c) = it.unlocked(move || p.try_checkout())? {
+            return Ok(c);
         }
         // Inside a SQLite transaction nothing else runs, the requests that would give a
         // connection back included: waiting would hold the whole server (found in review).
@@ -4453,7 +4197,7 @@ pub(crate) fn checkout_for_tx(it: &mut Interp, b: &Arc<Backend>) -> Result<Pinne
             return Err(held_none_free());
         }
         if std::time::Instant::now() >= until {
-            return Err(pool.none_free());
+            return Err(b.none_free());
         }
         // Made inside the future: a timer belongs to the runtime that runs it.
         // Outside a request the lock is let go for it: whoever holds the connection needs
@@ -4488,9 +4232,7 @@ pub(crate) fn pooled_run<T: Send>(
                 faulted(boom);
                 // After `f`: a transaction's `begin` reads whose statement ran here last.
                 let r = f(c.conn());
-                if let Pinned::Pg(conn) = c.conn() {
-                    conn.owner = me;
-                }
+                c.conn().ran_for(me);
                 (c.keep(), r)
             });
             if let Some(tx) = it.pg_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter_mut().find(|tx| Arc::ptr_eq(&tx.backend, b)) {
@@ -4505,20 +4247,14 @@ pub(crate) fn pooled_run<T: Send>(
             // code uses a session's state: after a reset when another's ran there last, as on a
             // lane (FEEDBACK75.md, Q-1060, the third review; branch feedback86-89). A script's
             // statements, one after another, pay none.
-            let reset = match pool {
-                Backend::Postgres(p) => p.uses_session(),
-                _ => Some(false),
-            };
+            let reset = pool.uses_session();
             let me = owner_now();
             it.unlocked(move || {
-                let c = match (held, pool) {
-                    // As above: in a SQLite transaction, one free now or none.
-                    (true, Backend::Postgres(p)) => Pinned::Pg(p.try_checkout()?.ok_or_else(held_none_free)?),
-                    _ => pool.checkout()?,
-                };
+                // As above: in a SQLite transaction, one free now or none.
+                let c = if held { pool.try_checkout()?.ok_or_else(held_none_free)? } else { pool.checkout()? };
                 let mut c = Taken { b: pool, conn: Some(c) };
                 faulted(boom);
-                set_back_for(pool, c.conn(), reset, me)?;
+                pool.set_back_for(c.conn(), reset, me)?;
                 let r = f(c.conn());
                 pool.give_back(c.keep());
                 r
@@ -4609,14 +4345,49 @@ fn held_none_free() -> String {
 }
 
 /// In the server, outside a transaction, queries use the connections all
-/// requests share (pipelined; see `pg::Lanes`). `None`: use `pg_run`.
-fn shared_lanes(it: &Interp, b: &Arc<Backend>, pool: &pg::Pool) -> Option<Arc<pg::Lanes>> {
+/// requests share (pipelined; see `pg::Lanes`). `None`: use `pooled_run`.
+#[cfg(feature = "postgres")]
+fn shared_lanes(it: &Interp, b: &Arc<Backend>) -> Option<Arc<crate::pg::Lanes>> {
+    let Backend::Postgres(pool) = &**b else { return None };
     let pinned = it.pg_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|t| Arc::ptr_eq(&t.backend, b));
     // Inside a SQLite transaction the lanes would pause the request, and others would run
     // inside it: the pool waits in place instead (FEEDBACK44.md, Q-579; branch feedback40-43).
     (!pinned && crate::httpd::in_task() && !crate::httpd::held() && it.sqlite_tx == 0).then(|| pool.lanes())
 }
 
+/// A statement's rows from a server database, whichever its driver: on the connections requests
+/// share where the driver has them, else on one of its pool's, or the transaction's. `scan`: the
+/// program's statement, as read (None: Quillo's own call).
+fn server_query(it: &mut Interp, b: &Arc<Backend>, scan: Option<&crate::sql::Scan>, sql: String, params: Vec<Value>, limit: Option<usize>) -> Result<Vec<Value>, String> {
+    #[cfg(feature = "postgres")]
+    if let Some(lanes) = shared_lanes(it, b) {
+        let reset = session_reset(it, b);
+        if reset && scan.is_some_and(|s| s.outside_tx()) {
+            // On a lane it would run inside its reset's transaction (`pg::after_reset`).
+            return isolated_run(it, b, move |c| c.query(&sql, &params, limit));
+        }
+        // Boxed here, so the (large) future is not moved again.
+        return awaited(crate::httpd::await_elsewhere(Box::pin(lanes.query(crate::httpd::request_number(), sql, params, limit, reset))));
+    }
+    let _ = scan;
+    pooled_run(it, b, move |c| c.query(&sql, &params, limit))
+}
+
+/// `server_query`, for a statement's `{ changes, last_id }`.
+fn server_exec(it: &mut Interp, b: &Arc<Backend>, scan: &crate::sql::Scan, sql: String, params: Vec<Value>) -> Result<Value, String> {
+    #[cfg(feature = "postgres")]
+    if let Some(lanes) = shared_lanes(it, b) {
+        let reset = session_reset(it, b);
+        if reset && scan.outside_tx() {
+            return isolated_run(it, b, move |c| c.exec(&sql, &params));
+        }
+        return awaited(crate::httpd::await_elsewhere(Box::pin(lanes.exec(crate::httpd::request_number(), sql, params, reset))));
+    }
+    let _ = scan;
+    pooled_run(it, b, move |c| c.exec(&sql, &params))
+}
+
+#[cfg(feature = "postgres")]
 fn awaited<T>(r: Option<Result<Result<T, String>, String>>) -> Result<T, String> {
     match r {
         Some(Ok(v)) => v,
@@ -5046,12 +4817,8 @@ fn tenant_exists(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         Ok(None) => return Ok(Value::Bool(false)),
         Err(e) => return Ok(db_err(e)),
     };
-    if pg::is_url(&target) {
-        return Ok(Value::Bool(it.unlocked(move || pg::Pool::open_as(&target, false).is_ok())));
-    }
-    #[cfg(feature = "mysql")]
-    if is_mysql_url(&target) {
-        return Ok(Value::Bool(it.unlocked(move || crate::my::Pool::open_as(&target, false).is_ok())));
+    if let Some(d) = driver::server_of(&target) {
+        return Ok(Value::Bool(it.unlocked(move || driver::open(d, &target, false, false).is_ok())));
     }
     let full = if Path::new(&target).is_absolute() { Path::new(&target).to_path_buf() } else { it.base_dir.join(&target) };
     Ok(Value::Bool(full.is_file()))
@@ -5068,55 +4835,12 @@ fn tenants(it: &mut Interp, _: Vec<Value>, line: u32) -> R {
     };
     let (before, after) = template.split_once("{tenant}").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
     let mut names: Vec<String> = Vec::new();
-    if is_mysql_url(&template) {
-        // Databases named around {tenant}: `app_{tenant}` in mysql://host/app_{tenant}.
-        #[cfg(feature = "mysql")]
-        {
-            let (path, query) = template.split_once('?').unwrap_or((&template, ""));
-            let (server, db) = path.rsplit_once('/').unwrap_or((path, ""));
-            let (pre, post) = db.split_once("{tenant}").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
-            // The URL's options (TLS's among them) are the server's too.
-            let server = if query.is_empty() { format!("{}/", server) } else { format!("{}/?{}", server, query) };
-            match it.unlocked(move || crate::my::Pool::open_as(&server, false).and_then(|p| p.databases())) {
-                Ok(all) => names.extend(all.iter().filter_map(|d| d.strip_prefix(&pre).and_then(|r| r.strip_suffix(&post)).map(str::to_string))),
-                Err(e) => return Ok(db_err(e)),
-            }
-        }
-    } else if pg::is_url(&template) {
-        // The schema's name around {tenant}: `t_{tenant}` in `?schema=t_{tenant}&...`.
-        let Some(q) = before.rsplit_once("schema=").map(|(_, p)| p.to_string()) else {
+    if let Some(d) = driver::server_of(&template) {
+        if d == Dialect::Postgres && !before.contains("schema=") {
             return fail(line, "`db.tenants` lists PostgreSQL schemas (?schema=t_{tenant}), not databases");
-        };
-        let suffix: String = after.chars().take_while(|c| *c != '&').collect();
-        // The URL without the schema: its other options (TLS's among them) kept.
-        let base = match template.split_once('?') {
-            Some((base, query)) => {
-                let rest: Vec<&str> = query.split('&').filter(|p| !p.starts_with("schema=")).collect();
-                if rest.is_empty() { base.to_string() } else { format!("{}?{}", base, rest.join("&")) }
-            }
-            None => template.clone(),
-        };
-        let found = it.unlocked(move || -> Result<Vec<String>, String> {
-            let pool = pg::Pool::open(&base)?;
-            let mut c = pool.checkout()?;
-            let rows = c.query("select nspname from pg_namespace order by 1", &[], None);
-            pool.give_back(c);
-            Ok(rows?
-                .iter()
-                .filter_map(|r| match r {
-                    Value::Map(m) => m.get("nspname").map(|v| v.display().to_string()),
-                    _ => None,
-                })
-                .collect())
-        });
-        match found {
-            Ok(all) => {
-                for s in all {
-                    if let Some(n) = s.strip_prefix(&q).and_then(|r| r.strip_suffix(&suffix)) {
-                        names.push(n.to_string());
-                    }
-                }
-            }
+        }
+        match it.unlocked(move || driver::tenants(d, &template)) {
+            Ok(all) => names = all,
             Err(e) => return Ok(db_err(e)),
         }
     } else {
@@ -5739,9 +5463,9 @@ fn migrate(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 /// functions statements call are, is asked again (see `isolated`; FEEDBACK75.md, Q-1060; branch
 /// feedback86-89).
 fn migrated(b: &Backend) {
-    if let Backend::Postgres(p) = b {
-        p.forget_fns();
-        p.catalog_changed();
+    if b.shared() {
+        b.forget_fns();
+        b.catalog_changed();
     }
 }
 
@@ -6128,35 +5852,10 @@ fn exec_inner(
                 v
             })
         }
-        Backend::Postgres(_) if alone => {
+        _ => {
             let sql = sql.to_string();
             let params = owned.unwrap_or_else(|| borrowed.to_vec());
-            isolated_run(it, &b, move |c| c.exec(&sql, &params))
-        }
-        Backend::Postgres(pool) => match shared_lanes(it, &b, pool) {
-            Some(lanes) => {
-                let sql = sql.to_string();
-                let params = owned.unwrap_or_else(|| borrowed.to_vec());
-                let reset = session_reset(it, &b);
-                if reset && scan.outside_tx() {
-                    // On a lane it would run inside its reset's transaction (`pg::after_reset`).
-                    isolated_run(it, &b, move |c| c.exec(&sql, &params))
-                } else {
-                    // Boxed here, so the (large) future is not moved again.
-                    awaited(crate::httpd::await_elsewhere(Box::pin(lanes.exec(crate::httpd::request_number(), sql, params, reset))))
-                }
-            }
-            None => {
-                let sql = sql.to_string();
-                let params = owned.unwrap_or_else(|| borrowed.to_vec());
-                pooled_run(it, &b, move |c| c.exec(&sql, &params))
-            }
-        },
-        #[cfg(feature = "mysql")]
-        Backend::Mysql(_) => {
-            let sql = sql.to_string();
-            let params = owned.unwrap_or_else(|| borrowed.to_vec());
-            pooled_run(it, &b, move |c| c.exec(&sql, &params))
+            if alone { isolated_run(it, &b, move |c| c.exec(&sql, &params)) } else { server_exec(it, &b, scan, sql, params) }
         }
     };
     if let Some(started) = started {
@@ -6166,11 +5865,8 @@ fn exec_inner(
     // feedback86-89).
     drop(change);
     // Functions made or dropped: what the names called are is looked up again (see `isolated`).
-    match (scan.defines, &*b) {
-        (true, Backend::Postgres(p)) => p.forget_fns(),
-        #[cfg(feature = "mysql")]
-        (true, Backend::Mysql(p)) => p.forget_fns(),
-        _ => {}
+    if scan.defines {
+        b.forget_fns();
     }
     if !own {
         committed_inside(&res, scan, "db.exec", line)?;
@@ -6396,7 +6092,7 @@ fn exec_many(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     if let Some(e) = own_tables_refused(it, on, &b, &sql) {
         return Ok(db_err(e));
     }
-    let server = !matches!(&*b, Backend::Sqlite(_));
+    let server = b.is_server();
     // Its rows are all or none, in a transaction of its own (FEEDBACK55.md, Q-728).
     if b.is_mysql() {
         if let Some(stmt) = crate::sql::scan(b.dialect(), &sql).commits_by_itself() {
@@ -6469,7 +6165,12 @@ pub(crate) fn query_on(it: &mut Interp, on: Option<usize>, args: Vec<Value>) -> 
 }
 
 pub(crate) fn kind_on(it: &mut Interp, on: Option<usize>) -> bool {
-    backend_on(it, on).map_or(false, |b| b.is_mysql())
+    system_dialect(it, on) == Dialect::Mysql
+}
+
+/// How the database that holds Quillo's own tables reads SQL.
+pub(crate) fn system_dialect(it: &mut Interp, on: Option<usize>) -> Dialect {
+    backend_on(it, on).map_or(Dialect::Sqlite, |b| b.dialect())
 }
 
 /// Whether this server runs a scheduled job's run due at `at`: with a
@@ -6492,13 +6193,9 @@ fn job_key(name: &str) -> std::borrow::Cow<'_, str> {
 pub(crate) fn claim_job(it: &mut Interp, name: &str, at: u64) -> bool {
     let Some(on) = system_on(it, true) else { return true };
     let name = &*job_key(name);
-    let mysql = kind_on(it, on);
-    let table = if mysql {
-        "create table if not exists _quillo_jobs (name varchar(255) primary key, at bigint not null)"
-    } else {
-        "create table if not exists _quillo_jobs (name text primary key, at bigint not null)"
-    };
-    if !matches!(exec_on(it, on, vec![Value::str(table)]), Ok(Value::Map(_))) {
+    let d = system_dialect(it, on);
+    let table = format!("create table if not exists _quillo_jobs (name {} primary key, at bigint not null)", d.short(255));
+    if !matches!(exec_on(it, on, vec![Value::str(&table)]), Ok(Value::Map(_))) {
         return true;
     }
     // A later run claims it. MySQL counts the rows an update matches, as the others do
@@ -6508,15 +6205,14 @@ pub(crate) fn claim_job(it: &mut Interp, name: &str, at: u64) -> bool {
         Ok(Value::Map(m)) => !matches!(m.get("changes"), Some(Value::Int(0))),
         _ => true,
     };
-    if mysql {
-        let first = exec_on(it, on, vec![Value::str("insert ignore into _quillo_jobs (name, at) values (?, ?)"), Value::str(name), Value::Int(at as i64)]);
-        if !matches!(first, Ok(Value::Map(ref m)) if matches!(m.get("changes"), Some(Value::Int(0)))) {
-            return claimed(first);
-        }
-        return claimed(exec_on(it, on, vec![Value::str("update _quillo_jobs set at = ? where name = ? and at < ?"), Value::Int(at as i64), Value::str(name), Value::Int(at as i64)]));
+    if let Some(sql) = d.upsert_later("_quillo_jobs", "name", "at") {
+        return claimed(exec_on(it, on, vec![Value::str(&sql), Value::str(name), Value::Int(at as i64)]));
     }
-    let sql = "insert into _quillo_jobs (name, at) values (?, ?) on conflict (name) do update set at = excluded.at where _quillo_jobs.at < excluded.at";
-    claimed(exec_on(it, on, vec![Value::str(sql), Value::str(name), Value::Int(at as i64)]))
+    let first = exec_on(it, on, vec![Value::str(&d.insert_new("_quillo_jobs", &["name", "at"], "name")), Value::str(name), Value::Int(at as i64)]);
+    if !matches!(first, Ok(Value::Map(ref m)) if matches!(m.get("changes"), Some(Value::Int(0)))) {
+        return claimed(first);
+    }
+    claimed(exec_on(it, on, vec![Value::str("update _quillo_jobs set at = ? where name = ? and at < ?"), Value::Int(at as i64), Value::str(name), Value::Int(at as i64)]))
 }
 
 // ---- calls made later (src/service.rs), kept with the work they go with ----
@@ -6649,19 +6345,11 @@ pub(crate) fn later_homes(it: &mut Interp) -> Vec<Option<usize>> {
 /// transaction, so a call rolled back leaves a note that comes to nothing.
 fn later_tenant_noted(it: &mut Interp, tenant: &str) -> bool {
     let Some(on) = system_on_for(it, true, true) else { return false };
-    let mysql = kind_on(it, on);
-    let make = if mysql {
-        "create table if not exists _quillo_later_tenants (tenant varchar(255) primary key, made bigint not null, at bigint not null)"
-    } else {
-        "create table if not exists _quillo_later_tenants (tenant text primary key, made bigint not null, at bigint not null)"
-    };
-    let sql = if mysql {
-        "insert into _quillo_later_tenants (tenant, made, at) values (?, ?, ?) on duplicate key update made = values(made), at = values(at)"
-    } else {
-        "insert into _quillo_later_tenants (tenant, made, at) values (?, ?, ?) on conflict (tenant) do update set made = excluded.made, at = excluded.at"
-    };
+    let d = system_dialect(it, on);
+    let make = format!("create table if not exists _quillo_later_tenants (tenant {} primary key, made bigint not null, at bigint not null)", d.short(255));
+    let sql = d.upsert("_quillo_later_tenants", &["tenant", "made", "at"], "tenant", &["made", "at"]);
     let now = now_ms();
-    on_own_table(it, on, "_quillo_later_tenants", make, vec![Value::str(sql), Value::str(tenant), Value::Int(now), Value::Int(now)])
+    on_own_table(it, on, "_quillo_later_tenants", &make, vec![Value::str(&sql), Value::str(tenant), Value::Int(now), Value::Int(now)])
 }
 
 /// Keeps a call made later; false when there is no database to keep it in.
@@ -7025,30 +6713,9 @@ fn select_read(
     let res = match &*b {
         // As `db.exec`'s (FEEDBACK49.md, Q-603; branch feedback86-89).
         Backend::Sqlite(m) => sqlite_released(it, m, |c| tx_gone(&b, c).and_then(|_| rows(c, &sql, &params, limit))),
-        Backend::Postgres(_) if alone => {
+        _ => {
             let sql = sql.clone();
-            isolated_run(it, &b, move |c| c.query(&sql, &params, limit))
-        }
-        Backend::Postgres(pool) => match shared_lanes(it, &b, pool) {
-            Some(lanes) => {
-                let reset = session_reset(it, &b);
-                if reset && scan.outside_tx() {
-                    // As `db.exec`'s: a reset's pipeline cannot hold it (the sixth review).
-                    let sql = sql.clone();
-                    isolated_run(it, &b, move |c| c.query(&sql, &params, limit))
-                } else {
-                    awaited(crate::httpd::await_elsewhere(Box::pin(lanes.query(crate::httpd::request_number(), sql.clone(), params, limit, reset))))
-                }
-            }
-            None => {
-                let sql = sql.clone();
-                pooled_run(it, &b, move |c| c.query(&sql, &params, limit))
-            }
-        },
-        #[cfg(feature = "mysql")]
-        Backend::Mysql(_) => {
-            let sql = sql.clone();
-            pooled_run(it, &b, move |c| c.query(&sql, &params, limit))
+            if alone { isolated_run(it, &b, move |c| c.query(&sql, &params, limit)) } else { server_query(it, &b, Some(scan), sql, params, limit) }
         }
     };
     crate::querystats::record(&sql, started.elapsed().as_secs_f64() * 1000.0, res.is_ok());
@@ -7066,24 +6733,7 @@ fn select_read(
 /// in `pg_proc` (`isolated`). One that cannot be looked up is taken for one (FEEDBACK55.md,
 /// Q-750; found in review, branch feedback55).
 fn calls_own_on_mysql(it: &mut Interp, b: &Arc<Backend>, scan: &crate::sql::Scan) -> bool {
-    #[cfg(feature = "mysql")]
-    if let Backend::Mysql(pool) = &**b {
-        if scan.calls.is_empty() {
-            return false;
-        }
-        if let Some(own) = pool.calls_own(&scan.calls) {
-            return own;
-        }
-        let (names, b) = (scan.calls.clone(), b.clone());
-        return it
-            .unlocked(move || match &*b {
-                Backend::Mysql(p) => p.look_up_fns(&names),
-                _ => Ok(false),
-            })
-            .unwrap_or(true);
-    }
-    let _ = (it, b, scan);
-    false
+    b.is_mysql() && !scan.calls.is_empty() && calls_own(it, b, scan)
 }
 
 /// A replica's refusal of a statement that writes: PostgreSQL's 25006 (a read-only transaction,
@@ -7388,10 +7038,7 @@ pub(crate) fn attempt(
             // feedback86-89). Asked before a connection is pinned. Sent before the `begin`, apart:
             // in one query string with it, `discard sequences` took the transaction's snapshot
             // before the `begin`'s isolation level, which PostgreSQL refused (tests/isolation.rs).
-            let known = match &*b {
-                Backend::Postgres(p) if !pinned => p.uses_session(),
-                _ => Some(false),
-            };
+            let known = if pinned { Some(false) } else { b.uses_session() };
             let me = owner_now();
             if !pinned {
                 let mut c = match checkout_for_tx(it, &b) {
@@ -7407,7 +7054,7 @@ pub(crate) fn attempt(
                 tx.depth += 1;
                 tx.depth
             };
-            let begin = if depth == 1 { crate::txn::begin_sql(b.is_mysql(), opts.isolation, opts.read_only) } else { format!("savepoint quillo_tx_{}", depth) };
+            let begin = if depth == 1 { b.dialect().begin(opts.isolation, opts.read_only) } else { format!("savepoint quillo_tx_{}", depth) };
 
             // A panic as it begins or in the body: the transaction is rolled back and its
             // connection let go, not left pinned to this program with a transaction open
@@ -7416,7 +7063,7 @@ pub(crate) fn attempt(
             // transaction on it nested, a read-only one refused (found in review).
             let mut mark = None;
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut started = { let (begin, b2) = (begin.clone(), b.clone()); pooled_run(it, &b, move |c| begin_on(&b2, c, known, me, &begin)) };
+                let mut started = { let (begin, b2) = (begin.clone(), b.clone()); pooled_run(it, &b, move |c| b2.begin(c, known, me, &begin)) };
                 // A pooled connection the server ended while it sat idle (a restart, a failover)
                 // fails its first statement: nothing has run, so another is taken and the
                 // transaction begun on it, where the program was given "internal error"
@@ -7424,10 +7071,7 @@ pub(crate) fn attempt(
                 // As many as the pool holds, each perhaps ended, and two more: three gave up while
                 // dead idle ones were left, and with eight the first two transactions failed (found
                 // in review).
-                let most = match &*b {
-                    Backend::Postgres(p) => p.size() + 2,
-                    _ => 3,
-                };
+                let most = b.idle_most() + 2;
                 let mut tries = 0;
                 while depth == 1 && tries < most && started.as_ref().err().is_some_and(|e| kind_of(e) == Some("connection")) {
                     tries += 1;
@@ -7448,7 +7092,7 @@ pub(crate) fn attempt(
                         }
                     }
                     let (begin, b2) = (begin.clone(), b.clone());
-                    started = pooled_run(it, &b, move |c| begin_on(&b2, c, known, me, &begin));
+                    started = pooled_run(it, &b, move |c| b2.begin(c, known, me, &begin));
                 }
                 mark = Some(tx_begin(it));
                 match started {
@@ -7502,7 +7146,7 @@ pub(crate) fn attempt(
             // what a function of the program's or a `do` block set in it (`set_config(...,
             // false)`, `pg_temp`) cannot all be read beforehand (FEEDBACK55.md, Q-708; branch
             // feedback55).
-            let reset = if matches!(&*b, Backend::Postgres(_)) { format!("; {}", pg::RESET) } else { String::new() };
+            let reset = b.after_tx();
             let end = match (commit, depth == 1) {
                 (true, true) => format!("commit{}", reset),
                 (false, true) => format!("rollback{}", reset),
@@ -7528,7 +7172,7 @@ pub(crate) fn attempt(
             if let Some(TxConn { conn: Some(mut c), .. }) = done {
                 c.watch_conflicts(false);
                 // Reset with its end, or now where that failed; closed where that fails too.
-                if reset.is_empty() || ended.is_ok() || reset_session(&mut c) {
+                if reset.is_empty() || ended.is_ok() || c.reset() {
                     pool.give_back(c);
                 } else {
                     pool.discard(c);
@@ -7667,20 +7311,12 @@ fn shard_all(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 /// A database taking part in `db.atomic`.
 struct Part {
     b: Arc<Backend>,
-    kind: Kind,
+    /// How it prepares, commits and rolls its part back (`dialect.rs`).
+    kind: Dialect,
     prepared: bool,
     /// Its transaction's id: the whole's, and its number (two databases on
     /// one server share the server's ids).
     gid: String,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Sqlite,
-    Pg,
-    // Not made in a build without MySQL (the phone's; branch mobile).
-    #[cfg_attr(not(feature = "mysql"), allow(dead_code))]
-    My,
 }
 
 /// How old a transaction prepared and not finished must be for recovery to
@@ -7713,11 +7349,9 @@ fn apart(it: &mut Interp, b: &Arc<Backend>, sql: String, params: Vec<Value>) -> 
             let own = if sql.to_ascii_lowercase().contains("_quillo_") { own_tables::mode(&b) } else { None };
             it.unlocked(move || {
                 let mut c = b.checkout_nested()?;
-                if let (Pinned::Pg(conn), Backend::Postgres(pool)) = (&mut c, &*b) {
-                    if let Err(e) = conn.set_back_if_used(pool.uses_session()) {
-                        b.discard(c);
-                        return Err(e);
-                    }
+                if let Err(e) = b.set_back_if_used(&mut c) {
+                    b.discard(c);
+                    return Err(e);
                 }
                 if let Some(o) = own {
                     let rows = sql.trim_start().to_ascii_lowercase().starts_with("select");
@@ -7753,12 +7387,9 @@ fn system_backend(it: &mut Interp) -> Result<Arc<Backend>, String> {
 }
 
 fn decisions_table(it: &mut Interp, b: &Arc<Backend>) -> Result<(), String> {
-    let sql = if b.is_mysql() {
-        "create table if not exists _quillo_atomic (gid varchar(64) primary key, decision varchar(8) not null, at bigint not null)"
-    } else {
-        "create table if not exists _quillo_atomic (gid text primary key, decision text not null, at bigint not null)"
-    };
-    apart(it, b, sql.into(), Vec::new()).map(|_| ())
+    let d = b.dialect();
+    let sql = format!("create table if not exists _quillo_atomic (gid {} primary key, decision {} not null, at bigint not null)", d.short(64), d.short(8));
+    apart(it, b, sql, Vec::new()).map(|_| ())
 }
 
 /// Records what became of a transaction, unless it was decided already: the
@@ -7817,15 +7448,10 @@ fn atomic(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         if parts.iter().any(|p| Arc::ptr_eq(&p.b, &b)) {
             continue;
         }
-        let kind = match &*b {
-            Backend::Sqlite(_) => Kind::Sqlite,
-            Backend::Postgres(_) => Kind::Pg,
-            #[cfg(feature = "mysql")]
-            Backend::Mysql(_) => Kind::My,
-        };
+        let kind = b.dialect();
         parts.push(Part { b, kind, prepared: false, gid: String::new() });
     }
-    if parts.iter().filter(|p| p.kind == Kind::Sqlite).count() > 1 {
+    if parts.iter().filter(|p| p.kind == Dialect::Sqlite).count() > 1 {
         return fail(line, "`db.atomic`: one SQLite database at most (it commits last; SQLite cannot prepare a transaction)");
     }
     if parts.iter().any(|p| it.pg_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|t| Arc::ptr_eq(&t.backend, &p.b))) || it.sqlite_tx > 0 {
@@ -7856,11 +7482,11 @@ fn atomic(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         // SQLite's savepoint, their SQLite writes landed in it, committed or rolled back with this
         // transaction (FEEDBACK56.md, found in review; branch feedback56).
         let mut failed = None;
-        let order: Vec<usize> = (0..parts.len()).filter(|k| parts[*k].kind != Kind::Sqlite).chain((0..parts.len()).filter(|k| parts[*k].kind == Kind::Sqlite)).collect();
+        let order: Vec<usize> = (0..parts.len()).filter(|k| parts[*k].kind != Dialect::Sqlite).chain((0..parts.len()).filter(|k| parts[*k].kind == Dialect::Sqlite)).collect();
         for k in order {
             let p = &parts[k];
             let r = match p.kind {
-                Kind::Sqlite => match &*p.b {
+                Dialect::Sqlite => match &*p.b {
                     Backend::Sqlite(m) => in_place(|| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).execute_batch("savepoint quillo_tx")).map_err(|e| e.to_string()),
                     _ => unreachable!(),
                 },
@@ -7868,16 +7494,13 @@ fn atomic(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                     match checkout_for_tx(it, &p.b) {
                         Ok(c) => {
                             it.pg_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(TxConn { backend: p.b.clone(), conn: Some(c), depth: 1, catalog: None });
-                            let begin = if p.kind == Kind::Pg { "begin".to_string() } else { format!("xa start '{}'", p.gid) };
+                            let begin = p.kind.part_begin(&p.gid);
                             // Set back first where another's statement ran on it last, as every
                             // transaction's `begin` is (FEEDBACK75.md, Q-1060, the sixth review:
                             // `db.atomic` read the role a view had left; branch feedback86-89).
-                            let known = match &*p.b {
-                                Backend::Postgres(pool) => pool.uses_session(),
-                                _ => Some(false),
-                            };
+                            let known = p.b.uses_session();
                             let (me, b2) = (owner_now(), p.b.clone());
-                            pooled_run(it, &p.b, move |c| begin_on(&b2, c, known, me, &begin))
+                            pooled_run(it, &p.b, move |c| b2.begin(c, known, me, &begin))
                         }
                         Err(e) => Err(e),
                     }
@@ -7892,7 +7515,7 @@ fn atomic(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             }
             // Held from SQLite's begin, as in `db.transaction`: no other request runs until it ends
             // (FEEDBACK56.md, found in review; branch feedback56).
-            if p.kind == Kind::Sqlite && !raised {
+            if p.kind == Dialect::Sqlite && !raised {
                 it.sqlite_tx += 1;
                 crate::httpd::hold_in_place(true);
                 raised = true;
@@ -7931,7 +7554,7 @@ fn atomic(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         };
         // Reset as any transaction's (FEEDBACK55.md, Q-708).
         if let Some(TxConn { conn: Some(mut c), .. }) = taken {
-            if !reset_session(&mut c) {
+            if !c.reset() {
                 p.b.discard(c);
             } else {
                 p.b.give_back(c);
@@ -7950,17 +7573,11 @@ fn commit_parts(it: &mut Interp, parts: &mut [Part], sys: &Arc<Backend>, gid: &s
     // 1. Every server database prepares its part.
     for k in 0..parts.len() {
         let (kind, b, pgid) = (parts[k].kind, parts[k].b.clone(), parts[k].gid.clone());
-        let r = match kind {
-            Kind::Sqlite => continue,
-            Kind::Pg => {
-                let sql = format!("prepare transaction '{}'", pgid);
-                pooled_run(it, &b, move |c| c.batch(&sql))
-            }
-            Kind::My => {
-                let (end, prep) = (format!("xa end '{}'", pgid), format!("xa prepare '{}'", pgid));
-                pooled_run(it, &b, move |c| c.batch(&end).and_then(|_| c.batch(&prep)))
-            }
-        };
+        if kind == Dialect::Sqlite {
+            continue;
+        }
+        let sqls = kind.part_prepare(&pgid);
+        let r = pooled_run(it, &b, move |c| sqls.iter().try_for_each(|sql| c.batch(sql)));
         match r {
             Ok(()) => parts[k].prepared = true,
             Err(e) => return Err(format!("a database could not prepare its part: {}", e)),
@@ -7969,12 +7586,12 @@ fn commit_parts(it: &mut Interp, parts: &mut [Part], sys: &Arc<Backend>, gid: &s
     // 2. The decision, recorded (first, or not at all: recovery may have
     // decided for a transaction it took to be abandoned). In a SQLite
     // database taking part, it is kept with that part, when it commits.
-    let sys_is_part = parts.iter().any(|p| p.kind == Kind::Sqlite && Arc::ptr_eq(&p.b, sys));
+    let sys_is_part = parts.iter().any(|p| p.kind == Dialect::Sqlite && Arc::ptr_eq(&p.b, sys));
     decide(it, sys, gid, "commit").map_err(|e| format!("the decision could not be recorded: {}", e))?;
     *decided = true;
     // 3. SQLite, last: then the decision stands.
     for p in parts.iter() {
-        if let (Kind::Sqlite, Backend::Sqlite(m)) = (p.kind, &*p.b) {
+        if let (Dialect::Sqlite, Backend::Sqlite(m)) = (p.kind, &*p.b) {
             faulted(fault());
             // In place, as a transaction's commit (FEEDBACK49.md, Q-603; branch feedback86-89).
             if let Err(e) = in_place(|| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).execute_batch("release quillo_tx")) {
@@ -7989,11 +7606,10 @@ fn commit_parts(it: &mut Interp, parts: &mut [Part], sys: &Arc<Backend>, gid: &s
     // 4. The prepared parts commit. One that cannot now is committed by
     // recovery, as decided.
     for p in parts.iter() {
-        let sql = match p.kind {
-            Kind::Sqlite => continue,
-            Kind::Pg => format!("commit prepared '{}'", p.gid),
-            Kind::My => format!("xa commit '{}'", p.gid),
-        };
+        if p.kind == Dialect::Sqlite {
+            continue;
+        }
+        let sql = p.kind.part_commit(&p.gid);
         let b = p.b.clone();
         if let Err(e) = pooled_run(it, &b, move |c| c.batch(&sql)) {
             eprintln!("quillo: db.atomic {}: a part did not commit yet ({}); recovery will commit it", gid, e);
@@ -8009,27 +7625,18 @@ fn abort_parts(it: &mut Interp, parts: &mut [Part], begun: &[usize]) {
         if !begun.contains(&k) {
             continue;
         }
-        match (p.kind, &*p.b) {
-            (Kind::Sqlite, Backend::Sqlite(m)) => {
-                let _ = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).execute_batch("rollback to quillo_tx; release quillo_tx");
-            }
-            (Kind::Pg, _) => {
-                let sql = if p.prepared { format!("rollback prepared '{}'", p.gid) } else { "rollback".to_string() };
-                let b = p.b.clone();
-                let _ = pooled_run(it, &b, move |c| c.batch(&sql));
-            }
-            (Kind::My, _) => {
-                let (prepared, g) = (p.prepared, p.gid.clone());
-                let b = p.b.clone();
-                let _ = pooled_run(it, &b, move |c| {
-                    if !prepared {
-                        let _ = c.batch(&format!("xa end '{}'", g));
-                    }
-                    c.batch(&format!("xa rollback '{}'", g))
-                });
-            }
-            _ => {}
+        if let Backend::Sqlite(m) = &*p.b {
+            let _ = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner).execute_batch("rollback to quillo_tx; release quillo_tx");
+            continue;
         }
+        let sqls = p.kind.part_rollback(&p.gid, p.prepared);
+        let b = p.b.clone();
+        let _ = pooled_run(it, &b, move |c| {
+            for sql in &sqls {
+                let _ = c.batch(sql);
+            }
+            Ok(())
+        });
     }
 }
 
@@ -8054,7 +7661,7 @@ fn atomic_panicked(it: &mut Interp, parts: &[Part], begun: &[usize], raised: boo
         .collect();
     let mut undone = false;
     for (k, p) in parts.iter().enumerate() {
-        if let (Kind::Sqlite, Backend::Sqlite(m), true) = (p.kind, &*p.b, begun.contains(&k)) {
+        if let (Dialect::Sqlite, Backend::Sqlite(m), true) = (p.kind, &*p.b, begun.contains(&k)) {
             let c = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !c.is_autocommit() {
                 let _ = c.execute_batch("rollback to quillo_tx; release quillo_tx");
@@ -8070,20 +7677,14 @@ fn atomic_panicked(it: &mut Interp, parts: &[Part], begun: &[usize], raised: boo
     if let Some(mark) = mark {
         tx_end(it, mark, stands);
     }
-    if decided && undone && !parts.iter().any(|p| p.kind == Kind::Sqlite && Arc::ptr_eq(&p.b, sys)) {
+    if decided && undone && !parts.iter().any(|p| p.kind == Dialect::Sqlite && Arc::ptr_eq(&p.b, sys)) {
         let _ = apart(it, sys, "delete from _quillo_atomic where gid = ?".into(), vec![Value::str(gid)]);
     }
     for (p, c) in parts.iter().zip(held) {
-        let g = &p.gid;
-        let sqls = match (p.kind, p.prepared, stands) {
-            (Kind::Sqlite, ..) => continue,
-            (Kind::Pg, true, true) => vec![format!("commit prepared '{}'", g)],
-            (Kind::My, true, true) => vec![format!("xa commit '{}'", g)],
-            (Kind::Pg, true, false) => vec![format!("rollback prepared '{}'", g)],
-            (Kind::My, true, false) => vec![format!("xa rollback '{}'", g)],
-            (Kind::Pg, false, _) => vec!["rollback".to_string()],
-            (Kind::My, false, _) => vec![format!("xa end '{}'", g), format!("xa rollback '{}'", g)],
-        };
+        if p.kind == Dialect::Sqlite {
+            continue;
+        }
+        let sqls = if p.prepared && stands { vec![p.kind.part_commit(&p.gid)] } else { p.kind.part_rollback(&p.gid, p.prepared) };
         if c.conn.is_some() {
             close_after(it, c, sqls);
         } else if p.prepared {
@@ -8101,11 +7702,11 @@ fn atomic_panicked(it: &mut Interp, parts: &[Part], begun: &[usize], raised: boo
 /// for recovery with its rows held. Tried again for 5 s, the interpreter let go meanwhile; then
 /// recovery ends it as before (FEEDBACK56.md, found under load in the coverage run; branch
 /// feedback56). PostgreSQL's prepared transaction belongs to no session.
-fn end_let_go(it: &mut Interp, b: &Arc<Backend>, kind: Kind, sql: String) {
+fn end_let_go(it: &mut Interp, b: &Arc<Backend>, kind: Dialect, sql: String) {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match apart(it, b, sql.clone(), Vec::new()) {
-            Err(e) if kind == Kind::My && e.contains("XAER_NOTA") && std::time::Instant::now() < until => {
+            Err(e) if kind == Dialect::Mysql && e.contains("XAER_NOTA") && std::time::Instant::now() < until => {
                 it.unlocked(|| std::thread::sleep(std::time::Duration::from_millis(20)));
             }
             _ => return,
@@ -8134,17 +7735,13 @@ pub fn recover(it: &mut Interp) {
     }
     let now = now_ms();
     for b in servers {
-        let (list, mysql) = match &*b {
-            Backend::Sqlite(_) => continue,
-            Backend::Postgres(_) => ("select gid from pg_prepared_xacts where gid like 'quillo%'", false),
-            #[cfg(feature = "mysql")]
-            Backend::Mysql(_) => ("xa recover", true),
-        };
+        let d = b.dialect();
+        let Some((list, id)) = d.parts_left() else { continue };
         let Ok(rows) = apart(it, &b, list.into(), Vec::new()) else { continue };
         for row in rows {
             let Value::Map(m) = row else { continue };
             // A part's id: quillo_<when made>_<random>_<part>.
-            let Some(part) = m.get(if mysql { "data" } else { "gid" }).map(|v| v.display()) else { continue };
+            let Some(part) = m.get(id).map(|v| v.display()) else { continue };
             let bits: Vec<&str> = part.split('_').collect();
             let (Some(born), 4) = (bits.get(1).and_then(|t| t.parse::<i64>().ok()), bits.len()) else { continue };
             if bits[0] != "quillo" || now - born < IN_DOUBT_AFTER_MS {
@@ -8161,12 +7758,8 @@ pub fn recover(it: &mut Interp) {
                     },
                 },
             };
-            let sql = match (decision.as_str(), mysql) {
-                ("commit", false) => format!("commit prepared '{}'", part),
-                ("commit", true) => format!("xa commit '{}'", part),
-                (_, false) => format!("rollback prepared '{}'", part),
-                (_, true) => format!("xa rollback '{}'", part),
-            };
+            // One statement: a prepared part.
+            let sql = if decision == "commit" { d.part_commit(&part) } else { d.part_rollback(&part, true).remove(0) };
             match apart(it, &b, sql, Vec::new()) {
                 Ok(_) => eprintln!("quillo: db.atomic {} finished by recovery: {}", part, if decision == "commit" { "committed" } else { "rolled back" }),
                 Err(e) => eprintln!("quillo: db.atomic {}: recovery could not finish it yet: {}", part, e),

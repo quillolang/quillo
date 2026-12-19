@@ -11,6 +11,8 @@
 //! The driver is async (on the runtime the Postgres pool uses); `db` calls
 //! it from a pool thread, while the server answers other requests.
 
+use crate::driver;
+use crate::sql::Dialect;
 use crate::value::*;
 use mysql_async::prelude::*;
 use mysql_async::consts::ColumnType;
@@ -231,7 +233,7 @@ fn link_of(url: &str) -> Result<(Opts, Option<Arc<Held>>), String> {
         b = b.pool_opts(opts.pool_opts().clone().with_inactive_connection_ttl(std::time::Duration::from_secs(60)));
     }
     let opts: Opts = b.into();
-    let remote = opts.socket().is_none() && !crate::pg::local_host(opts.ip_or_hostname());
+    let remote = opts.socket().is_none() && !crate::driver::local_host(opts.ip_or_hostname());
     // A link with no TLS cannot be held to one; `tls_min=1.3` asks for TLS, on this machine
     // too (FEEDBACK125.md, Q-2033; branch feedback123-130).
     if strict && opts.socket().is_some() {
@@ -373,7 +375,7 @@ fn more_than_one(e: String, scan: &crate::sql::Scan) -> String {
 }
 
 fn run<T>(f: impl std::future::Future<Output = T>) -> T {
-    crate::pg::runtime().block_on(f)
+    crate::driver::runtime().block_on(f)
 }
 
 /// Whether the server lets the URL's user in, with no database: what `/_quillo/ready` asks of a
@@ -434,7 +436,7 @@ pub struct Conn(Option<mysql_async::Conn>, Option<bool>, bool, Arc<Asked>, bool)
 impl Drop for Pool {
     fn drop(&mut self) {
         if let Some(p) = self.pool.take() {
-            crate::pg::runtime().spawn(async move {
+            crate::driver::runtime().spawn(async move {
                 let _ = p.disconnect().await;
             });
         }
@@ -445,7 +447,7 @@ impl Drop for Conn {
     fn drop(&mut self) {
         // Back to its pool, which takes the runtime to do.
         if let Some(c) = self.0.take() {
-            let _in = crate::pg::runtime().enter();
+            let _in = crate::driver::runtime().enter();
             drop(c);
         }
     }
@@ -520,12 +522,12 @@ impl Pool {
         let opts = self.opts.clone();
         let held = self.held.clone();
         async move {
-            match tokio::time::timeout(crate::pg::CHECKOUT_WAIT, pool.get_conn()).await {
+            match tokio::time::timeout(crate::driver::CHECKOUT_WAIT, pool.get_conn()).await {
                 Ok(Ok(c)) => held_to(&held, c, &opts).await.map(|c| Conn(Some(c), None, false, asked, false)),
                 Ok(Err(e)) => Err(connect_failed(&opts, &e)),
                 Err(_) => Err(format!(
                     "no MySQL connection free after {} s: all the pool's are in use (`?pool_max=N` in the URL allows more)",
-                    crate::pg::CHECKOUT_WAIT.as_secs()
+                    crate::driver::CHECKOUT_WAIT.as_secs()
                 )),
             }
         }
@@ -577,6 +579,81 @@ impl Pool {
         let mut c = self.checkout()?;
         let rows = c.query("show databases", &[], None)?;
         Ok(rows.iter().filter_map(|r| if let Value::Map(m) = r { m.values().next().map(|v| v.display()) } else { None }).collect())
+    }
+}
+
+/// MySQL and MariaDB as one of Quillo's drivers: its pool (`mysql_async`'s) sets a connection back
+/// as it is given back, so nothing of a session is left to another request (FEEDBACK43.md, Q-495;
+/// branch feedback43-drivers).
+impl driver::Pool for Pool {
+    type Conn = Conn;
+    const DIALECT: Dialect = Dialect::Mysql;
+
+    fn addrs(url: &str) -> Result<Vec<(String, u16)>, String> {
+        addrs(url)
+    }
+    fn open_as(url: &str, make: bool) -> Result<Pool, String> {
+        Pool::open_as(url, make)
+    }
+    fn claim(url: &str) -> Result<bool, String> {
+        Pool::claim(url)
+    }
+
+    /// The databases named around {tenant}: `app_{tenant}` in mysql://host/app_{tenant}.
+    fn tenants(template: &str) -> Result<Vec<String>, String> {
+        let (path, query) = template.split_once('?').unwrap_or((template, ""));
+        let (server, db) = path.rsplit_once('/').unwrap_or((path, ""));
+        let (pre, post) = db.split_once("{tenant}").unwrap_or_default();
+        // The URL's options (TLS's among them) are the server's too.
+        let server = if query.is_empty() { format!("{}/", server) } else { format!("{}/?{}", server, query) };
+        let all = Pool::open_as(&server, false)?.databases()?;
+        Ok(all.iter().filter_map(|d| d.strip_prefix(pre)?.strip_suffix(post).map(str::to_string)).collect())
+    }
+
+    fn checkout(&self) -> Result<Conn, String> {
+        self.checkout()
+    }
+    fn checkout_later(&self) -> Option<driver::Later<Conn>> {
+        Some(Box::pin(self.checkout_later()))
+    }
+    fn give_back(&self, c: Conn) {
+        self.give_back(c)
+    }
+    fn calls_own(&self, names: &[Box<str>]) -> Option<bool> {
+        self.calls_own(names)
+    }
+    fn look_up_fns(&self, names: &[Box<str>]) -> Result<bool, String> {
+        self.look_up_fns(names)
+    }
+    fn forget_fns(&self) {
+        self.forget_fns()
+    }
+}
+
+impl driver::Conn for Conn {
+    fn query(&mut self, sql: &str, params: &[Value], limit: Option<usize>) -> Result<Vec<Value>, String> {
+        self.query(sql, params, limit)
+    }
+    fn exec(&mut self, sql: &str, params: &[Value]) -> Result<Value, String> {
+        self.exec(sql, params)
+    }
+    fn batch(&mut self, sql: &str) -> Result<(), String> {
+        self.batch(sql)
+    }
+    fn watch_conflicts(&mut self, on: bool) {
+        self.watch_conflicts(on)
+    }
+    fn conflicted(&self) -> bool {
+        self.conflicted()
+    }
+
+    /// The statement that failed, where its place among the results says it (FEEDBACK108.md,
+    /// Q-1659; branch feedback108-rest).
+    fn run_file(&mut self, text: &str) -> Result<(), crate::migrate::Failed> {
+        self.batch_counted(text).map_err(|(why, at)| {
+            let stmt = at.and_then(|n| crate::sql::scan(Dialect::Mysql, text).stmts.get(n).map(|st| (st.start, st.end)));
+            crate::migrate::Failed { why, at: None, stmt }
+        })
     }
 }
 
@@ -914,7 +991,7 @@ fn from_my(v: My, col: &mysql_async::Column) -> Value {
         My::Int(n) => Value::Int(n),
         My::UInt(n) => unsigned(n),
         // -0 as 0.0, as every database is given (FEEDBACK55.md, Q-735; branch feedback55).
-        My::Float(f) => Value::Float(crate::pg::f32_wide(f) + 0.0),
+        My::Float(f) => Value::Float(crate::driver::f32_wide(f) + 0.0),
         My::Double(f) => Value::Float(f + 0.0),
         // A `BIT(n)` as PostgreSQL gives `bit(n)`: its n digits, "00000101", where its bytes were
         // passed off as text (FEEDBACK55.md, Q-741; branch feedback55).
@@ -932,7 +1009,7 @@ fn from_my(v: My, col: &mysql_async::Column) -> Value {
                     Err(_) => crate::decimal::Dec::parse(&text).map_or_else(|| Value::str(&*text), Value::Dec),
                 },
                 // Read as PostgreSQL's json is (FEEDBACK55.md, Q-732; branch feedback55).
-                ColumnType::MYSQL_TYPE_JSON => crate::pg::json_cell(&b),
+                ColumnType::MYSQL_TYPE_JSON => crate::driver::json_cell(&b),
                 _ => Value::str(text),
             }
         }

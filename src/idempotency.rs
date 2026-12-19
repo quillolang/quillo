@@ -758,12 +758,8 @@ fn changes(v: &Value) -> i64 {
 /// Claims the try's row, on the key alone: its owners go along, and decide nothing here but who
 /// sees what is found (see `judge`).
 fn claim(it: &mut Interp, a: &Attempt) -> Result<Claim, String> {
-    let columns = "(id, path, fingerprint, token, lease_until, expires_at, owners, bare) values (?, ?, ?, ?, ?, ?, ?, ?)";
-    let insert = if crate::db::kind_on(it, None) {
-        format!("insert ignore into _quillo_idempotency {}", columns)
-    } else {
-        format!("insert into _quillo_idempotency {} on conflict (id) do nothing", columns)
-    };
+    let columns = ["id", "path", "fingerprint", "token", "lease_until", "expires_at", "owners", "bare"];
+    let insert = crate::db::system_dialect(it, None).insert_new("_quillo_idempotency", &columns, "id");
     let path: String = a.path.chars().take(1000).collect();
     let owners = serde_json::to_string(a.owners).unwrap_or_else(|_| "[]".into());
     for _ in 0..4 {

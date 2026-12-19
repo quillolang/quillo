@@ -7,7 +7,7 @@
 //! through an immediate transaction.
 
 use crate::db::Backend;
-use crate::pg;
+use crate::driver::Pinned;
 use crate::sql::Dialect;
 use crate::value::Value;
 use sha2::{Digest, Sha256};
@@ -133,8 +133,6 @@ fn out_of_order(applied: &[String], told: &mut usize, name: &str) {
 fn digest(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{:02x}", b)).collect()
 }
-
-const TABLE: &str = "create table if not exists _quillo_migrations (name text primary key, sha256 text not null, applied_at text not null)";
 
 /// The folders `db.migrate` has read in this process, for `--watch` to watch: the default
 /// database's, a tenant's, a shard's, and one a load that failed read (FEEDBACK62.md, Q-919,
@@ -477,7 +475,7 @@ pub fn run_keyed(db: &Backend, dir: &Path, judge: Judge<'_>, prefix: &str, shown
             // feedback82-85).
             {
                 let _own = crate::db::OwnSql::enter();
-                c.execute_batch(TABLE).map_err(|e| e.to_string())?;
+                c.execute_batch(Dialect::Sqlite.migration_table()).map_err(|e| e.to_string())?;
             }
             let (mut applied, mut told) = (Vec::new(), 0);
             for (name, text) in &todo {
@@ -504,31 +502,23 @@ pub fn run_keyed(db: &Backend, dir: &Path, judge: Judge<'_>, prefix: &str, shown
             }
             Ok(applied)
         }
-        Backend::Postgres(pool) => {
-            let mut c = pool.checkout()?;
+        _ => {
+            let mut c = db.checkout()?;
             // Not under a role or `search_path` a request's statement left there (FEEDBACK75.md,
             // Q-1060, the sixth review; branch feedback86-89).
-            if let Err(e) = c.set_back_if_used(pool.uses_session()) {
-                pool.discard(c);
+            if let Err(e) = db.set_back_if_used(&mut c) {
+                db.discard(c);
                 return Err(e);
             }
             let own = crate::db::own_tables::mode(db);
-            let r = pg_run(&mut c, prefix, &todo, own.as_deref(), &shown);
+            let r = server_run(&mut c, db.dialect(), prefix, &todo, own.as_deref(), &shown);
             // What a migration set in the session (`set search_path`) is not the next request's
             // (FEEDBACK55.md, Q-708; branch feedback55).
-            if c.batch(pg::RESET).is_ok() {
-                pool.give_back(c);
+            if c.reset() {
+                db.give_back(c);
             } else {
-                pool.discard(c);
+                db.discard(c);
             }
-            r
-        }
-        #[cfg(feature = "mysql")]
-        Backend::Mysql(pool) => {
-            let mut c = pool.checkout()?;
-            let own = crate::db::own_tables::mode(db);
-            let r = my_run(&mut c, prefix, &todo, own.as_deref(), &shown);
-            pool.give_back(c);
             r
         }
     }
@@ -536,10 +526,10 @@ pub fn run_keyed(db: &Backend, dir: &Path, judge: Judge<'_>, prefix: &str, shown
 
 /// Why a file failed, and where in it: the byte the database points at, else the statement that
 /// failed (a range of the file's text), when known.
-struct Failed {
-    why: String,
-    at: Option<usize>,
-    stmt: Option<(usize, usize)>,
+pub struct Failed {
+    pub(crate) why: String,
+    pub(crate) at: Option<usize>,
+    pub(crate) stmt: Option<(usize, usize)>,
 }
 
 impl From<String> for Failed {
@@ -554,10 +544,7 @@ impl Failed {
     /// \"tabel\": syntax error" (FEEDBACK108.md, Q-1659; branch feedback107-109).
     fn said(self, path: &str, text: &str, d: crate::sql::Dialect) -> String {
         // What became of the file: MySQL commits a schema change as it runs.
-        let then = match d {
-            crate::sql::Dialect::Mysql => "on MySQL, its schema changes before the failure stay: they commit as they run",
-            _ => "the file was rolled back",
-        };
+        let then = d.migration_undone();
         let line_col = |b: usize| {
             let b = b.min(text.len());
             let before = &text[..b];
@@ -850,30 +837,14 @@ fn foreign_key_check(c: &rusqlite::Connection, name: &str, before: &[(String, Op
     }
 }
 
-/// PostgreSQL's failure of a file sent whole, where it says the place (", at character N" in
-/// `pg::describe`, in characters from 1 of the file's text): the place as a byte, out of the
-/// words (FEEDBACK108.md, Q-1659; branch feedback107-109).
-fn pg_failed(e: String, text: &str) -> Failed {
-    let Some((head, tail)) = e.split_once(", at character ") else {
-        // No place (a constraint, as the file ran): which statement is not known.
-        return match e.strip_suffix(']').and_then(|w| w.rsplit_once(" [")) {
-            Some((w, c)) => format!("{} (the file was rolled back) [{}]", w, c).into(),
-            None => format!("{} (the file was rolled back)", e).into(),
-        };
-    };
-    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
-    let Ok(n) = digits.parse::<usize>() else { return e.into() };
-    let at = text.char_indices().nth(n.saturating_sub(1)).map_or(text.len(), |(b, _)| b);
-    Failed { why: format!("{}{}", head, &tail[digits.len()..]), at: Some(at), stmt: None }
-}
-
-/// MySQL: one server at a time through a named lock. A statement that
-/// changes the schema commits at once there (MySQL's rule), so a migration
-/// that fails part way may leave what came before it done.
-#[cfg(feature = "mysql")]
-fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own: Option<&crate::db::own_tables::Own>, shown: &str) -> Result<Vec<String>, String> {
-    // As `pg_run`'s (`own_tables`; branch feedback86-89).
-    let record = |c: &mut crate::my::Conn, sql: &str, params: &[Value], rows: bool| -> Result<Vec<Value>, String> {
+/// The files on a server's database, one server at a time through a lock of the database's, each in
+/// a transaction of its own. A statement that changes the schema commits at once on MySQL (its
+/// rule), so a file that fails part way there may leave what came before it done. One for every
+/// driver, where each had its own (FEEDBACK43.md, Q-495; branch feedback43-drivers).
+fn server_run(c: &mut Pinned, d: Dialect, prefix: &str, todo: &[(String, String)], own: Option<&crate::db::own_tables::Own>, shown: &str) -> Result<Vec<String>, String> {
+    // Quillo's record, as its role where one holds its tables, in the migration's own transaction
+    // (`own_tables`; the user's decision of 2026-11-26, branch feedback86-89).
+    let record = |c: &mut Pinned, sql: &str, params: &[Value], rows: bool| -> Result<Vec<Value>, String> {
         match own {
             Some(o) => {
                 let (call, p) = crate::db::own_tables::call(o, sql, params, rows);
@@ -888,9 +859,10 @@ fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own:
             None => c.exec(sql, params).map(|_| Vec::new()),
         }
     };
-    c.query("select get_lock('quillo_migrations', 600) as got", &[], Some(1))?;
+    let (lock, unlock) = d.migration_lock();
+    c.batch(lock)?;
     let r = (|| {
-        record(c, "create table if not exists _quillo_migrations (name varchar(255) primary key, sha256 char(64) not null, applied_at varchar(32) not null)", &[], false)?;
+        record(c, d.migration_table(), &[], false)?;
         let (mut applied, mut told) = (Vec::new(), 0);
         for (name, text) in todo {
             let (hash, key) = (digest(text), format!("{}{}", prefix, name));
@@ -902,91 +874,26 @@ fn my_run(c: &mut crate::my::Conn, prefix: &str, todo: &[(String, String)], own:
                 out_of_order(&applied, &mut told, name);
                 continue;
             }
-            c.batch("start transaction")?;
-            // The statement that failed, where its place among the results says it (FEEDBACK108.md,
-            // Q-1659; branch feedback108-rest).
-            let mut stmt = None;
-            let done = c.batch_counted(text).map_err(|(e, at)| {
-                stmt = at.and_then(|n| crate::sql::scan(crate::sql::Dialect::Mysql, text).stmts.get(n).map(|st| (st.start, st.end)));
-                e
-            });
-            let done = done.and_then(|_| {
-                record(c, "insert into _quillo_migrations (name, sha256, applied_at) values (?, ?, cast(now() as char))", &[Value::str(&key), Value::str(&hash)], false)
-            });
+            c.batch(&d.begin(None, false))?;
+            let noted = format!("insert into _quillo_migrations (name, sha256, applied_at) values (?, ?, {})", d.now_text());
+            let done = c.run_file(text).and_then(|_| record(c, &noted, &[Value::str(&key), Value::str(&hash)], false).map_err(|e| c.file_failed(e, text)));
             match done {
                 Ok(_) => {
                     if let Err(e) = c.batch("commit") {
                         let _ = c.batch("rollback");
-                        return Err(format!("{}{}: {}", shown, name, e));
+                        return Err(format!("{}{}: {} ({})", shown, name, e, d.migration_undone()));
                     }
                     applied.push(name.clone());
                 }
                 Err(e) => {
                     let _ = c.batch("rollback");
-                    return Err(Failed { why: e, at: None, stmt }.said(&format!("{}{}", shown, name), text, crate::sql::Dialect::Mysql));
+                    return Err(e.said(&format!("{}{}", shown, name), text, d));
                 }
             }
         }
         Ok(applied)
     })();
-    let _ = c.query("select release_lock('quillo_migrations') as released", &[], Some(1));
-    r
-}
-
-fn pg_run(c: &mut pg::Conn, prefix: &str, todo: &[(String, String)], own: Option<&crate::db::own_tables::Own>, shown: &str) -> Result<Vec<String>, String> {
-    // Quillo's record, as its role where one holds its tables, in the migration's own transaction
-    // (`own_tables`; the user's decision of 2026-11-26, branch feedback86-89).
-    let record = |c: &mut pg::Conn, sql: &str, params: &[Value], rows: bool| -> Result<Vec<Value>, String> {
-        match own {
-            Some(o) => {
-                let (call, p) = crate::db::own_tables::call(o, sql, params, rows);
-                let got = c.query(&call, &p, None)?;
-                Ok(match crate::db::own_tables::result(o, got, rows) {
-                    Value::List(l) => l.to_vec(),
-                    _ => Vec::new(),
-                })
-            }
-            None if rows => c.query(sql, params, Some(1)),
-            None if params.is_empty() => c.batch(sql).map(|_| Vec::new()),
-            None => c.exec(sql, params).map(|_| Vec::new()),
-        }
-    };
-    // One server at a time, across every server sharing the database.
-    c.batch("select pg_advisory_lock(7171717171)")?;
-    let r = (|| {
-        record(c, TABLE, &[], false)?;
-        let (mut applied, mut told) = (Vec::new(), 0);
-        for (name, text) in todo {
-            let (hash, key) = (digest(text), format!("{}{}", prefix, name));
-            let had = record(c, "select sha256 from _quillo_migrations where name = $1", &[Value::str(&key)], true)?;
-            if let Some(Value::Map(row)) = had.first() {
-                if !matches!(row.get("sha256"), Some(Value::Str(s) | Value::Css(s)) if **s == *hash) {
-                    eprintln!("quillo: warning: migration {} changed after it was applied; it is not run again", name);
-                }
-                out_of_order(&applied, &mut told, name);
-                continue;
-            }
-            c.batch("begin")?;
-            let done = c.batch(text).and_then(|_| {
-                record(c, "insert into _quillo_migrations (name, sha256, applied_at) values ($1, $2, now()::text)", &[Value::str(&key), Value::str(&hash)], false)
-            });
-            match done {
-                Ok(_) => {
-                    if let Err(e) = c.batch("commit") {
-                        let _ = c.batch("rollback");
-                        return Err(format!("{}{}: {} (the file was rolled back)", shown, name, e));
-                    }
-                    applied.push(name.clone());
-                }
-                Err(e) => {
-                    let _ = c.batch("rollback");
-                    return Err(pg_failed(e, text).said(&format!("{}{}", shown, name), text, crate::sql::Dialect::Postgres));
-                }
-            }
-        }
-        Ok(applied)
-    })();
-    let _ = c.batch("select pg_advisory_unlock(7171717171)");
+    let _ = c.batch(unlock);
     r
 }
 

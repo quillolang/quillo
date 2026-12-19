@@ -1698,7 +1698,7 @@ impl Loop {
             flush_log();
             let later = crate::value::deferred_drops();
             if !later.is_empty() {
-                crate::pg::runtime().spawn(async move { drop(later) });
+                crate::driver::runtime().spawn(async move { drop(later) });
             }
             // Sleep only when there is nothing to do.
             self.pool.sleeping.store(true, SeqCst);
@@ -2321,7 +2321,7 @@ impl Loop {
             Ok(CoroutineResult::Yield(Wait::Spawn(fut))) => {
                 self.pool.out.fetch_add(1, SeqCst);
                 let done = Finish(self.pool.clone(), id);
-                crate::pg::runtime().spawn(async move {
+                crate::driver::runtime().spawn(async move {
                     let _done = done;
                     fut.await;
                 });

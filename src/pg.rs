@@ -10,6 +10,8 @@
 //! maps and lists, arrays as lists, `numeric` as decimals, and dates, times
 //! and UUIDs as strings.
 
+use crate::driver::{self, f32_wide, json_cell, local_host, Owner, CHECKOUT_WAIT};
+use crate::sql::Dialect;
 use crate::value::*;
 use bytes::{BufMut, BytesMut};
 use postgres::types::{FromSql, IsNull, Kind, ToSql, Type};
@@ -19,13 +21,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
+// Where they were, for who names them here.
+pub use crate::driver::{runtime, RUNTIME_THREADS};
+
 type BoxErr = Box<dyn Error + Sync + Send>;
 
 /// Default and largest pool size; `?pool_size=N` in the URL changes it.
 const DEFAULT_POOL: usize = 8;
-
-/// How long a transaction waits for a connection of its own.
-pub const CHECKOUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn is_url(s: &str) -> bool {
     s.starts_with("postgres://") || s.starts_with("postgresql://")
@@ -98,17 +100,6 @@ pub struct Conn {
     pub(crate) dirty: bool,
 }
 
-/// Whose statements a connection's session holds what of.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Owner {
-    /// No one's: new, or set back.
-    Nobody,
-    /// The program's own code outside any request: its start, its jobs and timers.
-    Program,
-    /// A request's, by its number.
-    Request(usize),
-}
-
 pub struct Pool {
     config: postgres::Config,
     /// The same, for the connections requests share (`Lanes`).
@@ -141,6 +132,8 @@ pub struct Pool {
 /// too, so a transaction's `lastval()` never reads the one before it on the same connection
 /// (FEEDBACK75.md, Q-1060; branch feedback86-89).
 pub const RESET: &str = "set session authorization default; reset all; close all; discard temp; discard sequences; select pg_advisory_unlock_all(); unlisten *";
+/// `RESET`, sent with a transaction's end.
+const AFTER_TX: &str = "; set session authorization default; reset all; close all; discard temp; discard sequences; select pg_advisory_unlock_all(); unlisten *";
 
 /// The built-in functions of `pg_catalog` (by oid: below 16384) a database's stored trees may call
 /// and still count as using no session state: plain value functions (text, numbers, dates, JSON, arrays), none of which runs
@@ -412,6 +405,199 @@ fn watch(st: &DbState, config: &postgres::Config, tls: Connector) {
         let (mut g, _) = cv.wait_timeout_while(g, std::time::Duration::from_millis(wait), |rung| !*rung).unwrap_or_else(std::sync::PoisonError::into_inner);
         *g = false;
     }
+}
+
+/// PostgreSQL as one of Quillo's drivers (FEEDBACK43.md, Q-495; branch feedback43-drivers).
+impl driver::Pool for Pool {
+    type Conn = Conn;
+    const DIALECT: Dialect = Dialect::Postgres;
+    const SHARED: bool = true;
+    const AFTER_TX: &'static str = AFTER_TX;
+
+    fn addrs(url: &str) -> Result<Vec<(String, u16)>, String> {
+        addrs(url)
+    }
+    fn open_as(url: &str, make: bool) -> Result<Pool, String> {
+        Pool::open_as(url, make)
+    }
+    fn claim(url: &str) -> Result<bool, String> {
+        Pool::claim(url)
+    }
+
+    /// The schemas named around {tenant}: `t_{tenant}` in `?schema=t_{tenant}&...`.
+    fn tenants(template: &str) -> Result<Vec<String>, String> {
+        let (before, after) = template.split_once("{tenant}").unwrap_or((template, ""));
+        let prefix = before.rsplit_once("schema=").map_or("", |(_, p)| p);
+        let suffix = after.split('&').next().unwrap_or("");
+        // The URL without the schema: its other options (TLS's among them) kept.
+        let base = match template.split_once('?') {
+            Some((base, query)) => {
+                let rest: Vec<&str> = query.split('&').filter(|p| !p.starts_with("schema=")).collect();
+                if rest.is_empty() { base.to_string() } else { format!("{}?{}", base, rest.join("&")) }
+            }
+            None => template.to_string(),
+        };
+        let pool = Pool::open(&base)?;
+        let mut c = pool.checkout()?;
+        let rows = c.query("select nspname from pg_namespace order by 1", &[], None);
+        pool.give_back(c);
+        let named = |r: &Value| match r {
+            Value::Map(m) => m.get("nspname").map(|v| v.display().to_string()),
+            _ => None,
+        };
+        Ok(rows?.iter().filter_map(named).filter_map(|s| s.strip_prefix(prefix)?.strip_suffix(suffix).map(str::to_string)).collect())
+    }
+
+    fn checkout(&self) -> Result<Conn, String> {
+        self.checkout()
+    }
+    fn checkout_nested(&self) -> Result<Conn, String> {
+        self.checkout_nested()
+    }
+    fn try_checkout(&self) -> Result<Option<Conn>, String> {
+        self.try_checkout()
+    }
+    fn none_free(&self) -> String {
+        self.none_free()
+    }
+    fn give_back(&self, c: Conn) {
+        self.give_back(c)
+    }
+    fn discard(&self, c: Conn) {
+        self.discard(c)
+    }
+    fn idle_most(&self) -> usize {
+        self.size()
+    }
+    fn calls_own(&self, names: &[Box<str>]) -> Option<bool> {
+        self.calls_own(names)
+    }
+    fn look_up_fns(&self, names: &[Box<str>]) -> Result<bool, String> {
+        self.look_up_fns(names)
+    }
+    fn forget_fns(&self) {
+        self.forget_fns()
+    }
+    #[inline]
+    fn uses_session(&self) -> Option<bool> {
+        self.uses_session()
+    }
+    fn watch_session(&self) -> Result<(), String> {
+        self.state().map(|_| ())
+    }
+    fn begin_change(&self) -> bool {
+        self.begin_change()
+    }
+    fn end_change(&self) {
+        self.end_change()
+    }
+    fn catalog_changed(&self) {
+        self.catalog_changed()
+    }
+
+    /// On a database whose code uses a session's state (`uses`), a connection someone else's
+    /// statement ran on last is set back before `me`'s; it is `me`'s after. A reset that fails is
+    /// the answer, and the connection is closed (`db::Taken`), never handed on (FEEDBACK75.md,
+    /// Q-1060, the third and fourth reviews; branch feedback86-89).
+    fn set_back_for(&self, conn: &mut Conn, uses: Option<bool>, me: Owner) -> Result<bool, String> {
+        let mut did = false;
+        if conn.owner != Owner::Nobody && conn.owner != me {
+            // Not known: set back, and the watcher started (a script's statements, one after
+            // another, never come here). A statement of a time the database counted as using a
+            // session's state ran here: set back too (the fifth review).
+            let used = uses.unwrap_or_else(|| {
+                let _ = self.state();
+                true
+            });
+            if used || conn.dirty {
+                conn.batch(LANE_RESET)?;
+                conn.dirty = false;
+                did = true;
+            }
+        }
+        conn.owner = me;
+        if uses != Some(false) {
+            conn.dirty = true;
+        }
+        Ok(did)
+    }
+
+    fn set_back_if_used(&self, c: &mut Conn) -> Result<(), String> {
+        c.set_back_if_used(self.uses_session())
+    }
+
+    /// A transaction's `begin`, after a reset, apart, where someone else's statement ran on its
+    /// connection last and the database uses a session's state, is not known to use none, or did
+    /// when that statement ran (`set_back_for`; FEEDBACK75.md, Q-1060, the fifth review; branch
+    /// feedback86-89).
+    fn begin(&self, c: &mut Conn, uses: Option<bool>, me: Owner, begin: &str) -> Result<(), String> {
+        let other = c.owner != Owner::Nobody && c.owner != me;
+        if driver::Pool::set_back_for(self, c, uses, me)? || !other {
+            return c.batch(begin);
+        }
+        // Someone else's statement ran here last, on a database that uses no session state: its
+        // sequences' last values are let go, in the same query, so that the transaction's first
+        // `lastval()` or `currval()` never reads another request's id. `begin; commit` ends the
+        // transaction `discard sequences` ran in (a bare `commit` warned, on every transaction), so
+        // the `begin` after it still sets its isolation level, and a `set transaction` after it is
+        // still taken (FEEDBACK75.md, Q-1060, reviewS1f's f3; branch feedback86-89).
+        c.batch(&format!("discard sequences; begin; commit; {}", begin))
+    }
+}
+
+impl driver::Conn for Conn {
+    fn query(&mut self, sql: &str, params: &[Value], limit: Option<usize>) -> Result<Vec<Value>, String> {
+        self.query(sql, params, limit)
+    }
+    fn exec(&mut self, sql: &str, params: &[Value]) -> Result<Value, String> {
+        self.exec(sql, params)
+    }
+    fn batch(&mut self, sql: &str) -> Result<(), String> {
+        self.batch(sql)
+    }
+    fn watch_conflicts(&mut self, on: bool) {
+        self.watch_conflicts(on)
+    }
+    fn conflicted(&self) -> bool {
+        self.conflicted()
+    }
+
+    fn file_failed(&self, why: String, text: &str) -> crate::migrate::Failed {
+        pg_failed(why, text)
+    }
+
+    /// What a session changed is set back, its prepared statements kept (Quillo's own among
+    /// them): whether that worked. One that did not is closed, not given back (found in review).
+    fn reset(&mut self) -> bool {
+        let ok = self.batch(RESET).is_ok();
+        // Set back: anyone's next statement needs no reset of its own (FEEDBACK75.md, Q-1060;
+        // branch feedback86-89).
+        if ok {
+            self.owner = Owner::Nobody;
+            self.dirty = false;
+        }
+        ok
+    }
+    fn ran_for(&mut self, me: Owner) {
+        self.owner = me;
+    }
+}
+
+/// PostgreSQL's failure of a file sent whole, where it says the place (", at character N" in
+/// `pg::describe`, in characters from 1 of the file's text): the place as a byte, out of the
+/// words (FEEDBACK108.md, Q-1659; branch feedback107-109).
+fn pg_failed(e: String, text: &str) -> crate::migrate::Failed {
+    let Some((head, tail)) = e.split_once(", at character ") else {
+        // No place (a constraint, as the file ran): which statement is not known.
+        return match e.strip_suffix(']').and_then(|w| w.rsplit_once(" [")) {
+            Some((w, c)) => format!("{} (the file was rolled back) [{}]", w, c).into(),
+            None => format!("{} (the file was rolled back)", e).into(),
+        };
+    };
+    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+    let Ok(n) = digits.parse::<usize>() else { return e.into() };
+    let at = text.char_indices().nth(n.saturating_sub(1)).map_or(text.len(), |(b, _)| b);
+    crate::migrate::Failed { why: format!("{}{}", head, &tail[digits.len()..]), at: Some(at), stmt: None }
 }
 
 /// Which of the names given are functions of the database's own (not in `pg_catalog`).
@@ -742,17 +928,6 @@ impl Pool {
         drop(g);
         self.freed.notify_one();
     }
-}
-
-/// Whether a database host is this machine: the password and the data then
-/// cross no network that someone else could be on.
-pub(crate) fn local_host(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.is_empty()
-        || h.starts_with('/')
-        || h.eq_ignore_ascii_case("localhost")
-        || h.to_ascii_lowercase().ends_with(".localhost")
-        || h.parse::<std::net::IpAddr>().map_or(false, |a| a.is_loopback())
 }
 
 /// The connection option that makes `schema` where tables are looked for
@@ -1772,22 +1947,6 @@ fn casts_for(sql: &str, types: &[Type]) -> Option<String> {
 
 // ---- connections shared by the server's requests --------------------------
 
-/// Threads for the shared connections' runtime (more with `--instances`).
-pub static RUNTIME_THREADS: AtomicUsize = AtomicUsize::new(2);
-
-/// The runtime the shared connections run on.
-pub fn runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(RUNTIME_THREADS.load(Relaxed).max(1))
-            .thread_name("quillo-pg")
-            .enable_all()
-            .build()
-            .expect("a runtime for Postgres")
-    })
-}
-
 /// Connections many requests use at once, in the server. What is sent to
 /// one connection is pipelined (the next query goes out before the answer
 /// to the last one comes back), so a few connections keep the database busy
@@ -2673,247 +2832,6 @@ fn decode(ty: &Type, raw: &[u8]) -> Result<Value, BoxErr> {
             _ => other_type(ty, raw),
         },
     })
-}
-
-/// A `real` (or MySQL's `FLOAT`) as the float that prints as it does, through its shortest text:
-/// 0.1 read back as 0.10000000149011612, and 3.4e38 as 3.3999999521443642e+38, where psql and
-/// Python's drivers show 0.1 (FEEDBACK55.md, Q-744; branch feedback55).
-pub(crate) fn f32_wide(f: f32) -> f64 {
-    if f.is_finite() {
-        format!("{:e}", f).parse().unwrap_or(f as f64)
-    } else {
-        f as f64
-    }
-}
-
-/// How deep JSON a database gives may nest: PostgreSQL keeps what its stack allows, past
-/// serde_json's 128, which failed the whole query. As every reader takes (FEEDBACK55.md, Q-875's
-/// second review; branch feedback55).
-const JSON_DEPTH: usize = crate::value::JSON_NESTING;
-
-/// JSON a database gives (PostgreSQL's json and jsonb, MySQL's JSON), as a value, read here
-/// rather than by serde_json, whose limits failed the whole query for one value (FEEDBACK55.md,
-/// Q-732; branch feedback55): a whole number past an int is a `dec` (2^64 - 1 and 2^64 - 2 read
-/// as one float, and matched each other's rows); a lone surrogate (`"\ud800"`, which `json`
-/// keeps) is U+FFFD; nesting goes to 1,000. What cannot be read even so (a number past a `dec`
-/// or a float, `1e400`; deeper nesting) is an error value in that row's column, the other rows
-/// and columns read.
-pub(crate) fn json_cell(raw: &[u8]) -> Value {
-    let mut r = Json { b: raw, i: 0 };
-    let v = r.value(0).and_then(|v| {
-        r.space();
-        if r.i == raw.len() {
-            Ok(v)
-        } else {
-            Err("text after its end".to_string())
-        }
-    });
-    v.unwrap_or_else(|why| Value::err(Value::str(format!("db: this JSON could not be read: {}", why))))
-}
-
-/// A number's text in a message: its first digits, and how many there are, past 24.
-fn shown(text: &str) -> String {
-    if text.len() <= 24 {
-        return text.to_string();
-    }
-    format!("{}... ({} characters)", &text[..16], text.len())
-}
-
-struct Json<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-
-impl Json<'_> {
-    fn space(&mut self) {
-        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.i += 1;
-        }
-    }
-
-    fn value(&mut self, depth: usize) -> Result<Value, String> {
-        self.space();
-        let deeper = |depth: usize| if depth >= JSON_DEPTH { Err(format!("it nests more than {} deep", JSON_DEPTH)) } else { Ok(()) };
-        match self.b.get(self.i) {
-            None => Err("it ends early".into()),
-            Some(b'{') => {
-                deeper(depth)?;
-                self.i += 1;
-                let mut m = Map::new();
-                self.space();
-                if self.b.get(self.i) == Some(&b'}') {
-                    self.i += 1;
-                    return Ok(Value::map(m));
-                }
-                loop {
-                    self.space();
-                    if self.b.get(self.i) != Some(&b'"') {
-                        return Err("a key is not a string".into());
-                    }
-                    let k = self.string()?;
-                    self.space();
-                    if self.b.get(self.i) != Some(&b':') {
-                        return Err("no `:` after a key".into());
-                    }
-                    self.i += 1;
-                    let v = self.value(depth + 1)?;
-                    m.insert(k.as_str().into(), v);
-                    self.space();
-                    match self.b.get(self.i) {
-                        Some(b',') => self.i += 1,
-                        Some(b'}') => {
-                            self.i += 1;
-                            return Ok(Value::map(m));
-                        }
-                        _ => return Err("an object is not closed".into()),
-                    }
-                }
-            }
-            Some(b'[') => {
-                deeper(depth)?;
-                self.i += 1;
-                let mut l = Vec::new();
-                self.space();
-                if self.b.get(self.i) == Some(&b']') {
-                    self.i += 1;
-                    return Ok(Value::list(l));
-                }
-                loop {
-                    l.push(self.value(depth + 1)?);
-                    self.space();
-                    match self.b.get(self.i) {
-                        Some(b',') => self.i += 1,
-                        Some(b']') => {
-                            self.i += 1;
-                            return Ok(Value::list(l));
-                        }
-                        _ => return Err("an array is not closed".into()),
-                    }
-                }
-            }
-            Some(b'"') => Ok(Value::str(self.string()?)),
-            Some(b't') => self.word("true", Value::Bool(true)),
-            Some(b'f') => self.word("false", Value::Bool(false)),
-            Some(b'n') => self.word("null", Value::Nil),
-            Some(_) => self.number(),
-        }
-    }
-
-    fn word(&mut self, w: &str, v: Value) -> Result<Value, String> {
-        if self.b[self.i..].starts_with(w.as_bytes()) {
-            self.i += w.len();
-            Ok(v)
-        } else {
-            Err("a word that is not true, false or null".into())
-        }
-    }
-
-    /// A number: an int, a `dec` past an int, a float with a fraction or an exponent.
-    fn number(&mut self) -> Result<Value, String> {
-        let start = self.i;
-        let at = |i: usize| self.b.get(i).copied();
-        let mut i = start;
-        if at(i) == Some(b'-') {
-            i += 1;
-        }
-        let digits = |mut i: usize| {
-            while at(i).map_or(false, |c| c.is_ascii_digit()) {
-                i += 1;
-            }
-            i
-        };
-        let whole = digits(i);
-        if whole == i {
-            return Err("a value that is not JSON".into());
-        }
-        let mut end = whole;
-        if at(end) == Some(b'.') {
-            end = digits(end + 1);
-        }
-        if matches!(at(end), Some(b'e' | b'E')) {
-            let mut e = end + 1;
-            if matches!(at(e), Some(b'+' | b'-')) {
-                e += 1;
-            }
-            end = digits(e);
-        }
-        self.i = end;
-        let text = std::str::from_utf8(&self.b[start..end]).unwrap_or("");
-        if end == whole {
-            if let Ok(n) = text.parse::<i64>() {
-                return Ok(Value::Int(n));
-            }
-            // Past a dec (about 7.9e28), a float, as jsonb writes a float's whole number out in
-            // digits (1.5e30 as 1500000000000000000000000000000): only one past a float is an
-            // error (found in review).
-            if let Some(d) = crate::decimal::Dec::parse(text) {
-                return Ok(Value::Dec(d));
-            }
-        }
-        let f: f64 = text.parse().map_err(|_| format!("the number {} is not one", shown(text)))?;
-        let nonzero = self.b[start..end].iter().take_while(|c| !matches!(c, b'e' | b'E')).any(|c| (b'1'..=b'9').contains(c));
-        if !f.is_finite() || (f == 0.0 && nonzero) {
-            return Err(format!("the number {} is past what a float holds", shown(text)));
-        }
-        Ok(Value::Float(f + 0.0))
-    }
-
-    /// A string: its escapes read, a lone surrogate as U+FFFD.
-    fn string(&mut self) -> Result<String, String> {
-        self.i += 1;
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            let run = self.b[self.i..].iter().position(|&c| c == b'"' || c == b'\\').ok_or("a string is not closed")?;
-            out.extend_from_slice(&self.b[self.i..self.i + run]);
-            self.i += run;
-            if self.b[self.i] == b'"' {
-                self.i += 1;
-                return Ok(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()));
-            }
-            let c = *self.b.get(self.i + 1).ok_or("a string is not closed")?;
-            self.i += 2;
-            let one = match c {
-                b'"' => '"',
-                b'\\' => '\\',
-                b'/' => '/',
-                b'b' => '\u{8}',
-                b'f' => '\u{c}',
-                b'n' => '\n',
-                b'r' => '\r',
-                b't' => '\t',
-                b'u' => {
-                    let hi = self.hex4()?;
-                    let low = (0xD800..0xDC00).contains(&hi) && self.b[self.i..].starts_with(b"\\u");
-                    let lo = if low {
-                        let save = self.i;
-                        self.i += 2;
-                        let lo = self.hex4()?;
-                        if (0xDC00..0xE000).contains(&lo) {
-                            Some(lo)
-                        } else {
-                            self.i = save;
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    match lo {
-                        Some(lo) => char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)).unwrap_or('\u{fffd}'),
-                        None => char::from_u32(hi).unwrap_or('\u{fffd}'),
-                    }
-                }
-                _ => return Err("a string has an escape JSON does not have".into()),
-            };
-            let mut buf = [0u8; 4];
-            out.extend_from_slice(one.encode_utf8(&mut buf).as_bytes());
-        }
-    }
-
-    fn hex4(&mut self) -> Result<u32, String> {
-        let h = self.b.get(self.i..self.i + 4).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u32::from_str_radix(h, 16).ok()).ok_or("a \\u escape without four hex digits")?;
-        self.i += 4;
-        Ok(h)
-    }
 }
 
 /// Postgres's binary NUMERIC: an int when it has no scale (as `sum` of

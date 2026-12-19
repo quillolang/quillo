@@ -2665,7 +2665,7 @@ fn run_instances(path: &Path, mut o: RunOptions, addr: &str) -> i32 {
     };
     let n = o.instances;
     o.client_pool = Some(Default::default());
-    quillo::pg::RUNTIME_THREADS.store(n.max(2), std::sync::atomic::Ordering::Relaxed);
+    quillo::driver::RUNTIME_THREADS.store(n.max(2), std::sync::atomic::Ordering::Relaxed);
     // The first alone: what a start does once is done before the others begin (the program
     // checked, a database made and brought up to date by its top level, the browser code they
     // all take). Then the others side by side, a thread each, where they loaded one after

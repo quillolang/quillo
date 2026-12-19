@@ -1011,7 +1011,7 @@ fn h3_call(
             None => Duration::from_secs(300),
         }
     };
-    let rt = crate::pg::runtime();
+    let rt = crate::driver::runtime();
     let res: Result<H3Resp, String> = rt.block_on(async move {
         let mut last_err = None;
         let mut connected = None;
@@ -1137,7 +1137,7 @@ fn h2_call(
         }
     };
 
-    let rt = crate::pg::runtime();
+    let rt = crate::driver::runtime();
     let res: Result<Option<H2Resp>, String> = rt.block_on(async move {
         let tokio_tcp = tokio::net::TcpStream::from_std(tcp).map_err(|e| e.to_string())?;
         let mut h2_builder = h2::client::Builder::new();
@@ -1279,7 +1279,7 @@ impl Read for H3BodyReader {
             return Ok(n);
         }
         let Some(mut rx) = self.stream_rx.take() else { return Ok(0) };
-        let rt = crate::pg::runtime();
+        let rt = crate::driver::runtime();
         let deadline = self.deadline;
         let is_stream = self.is_stream;
         let url = &self.url;
@@ -1371,7 +1371,7 @@ impl Read for H2BodyReader {
             return Ok(n);
         }
         let Some(mut recv) = self.recv.take() else { return Ok(0) };
-        let rt = crate::pg::runtime();
+        let rt = crate::driver::runtime();
         let deadline = self.deadline;
         let stream = self.stream;
         let url = &self.url;

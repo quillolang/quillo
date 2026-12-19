@@ -2794,7 +2794,7 @@ mod quic {
         F: std::future::Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        let rt = crate::pg::runtime();
+        let rt = crate::driver::runtime();
         if tokio::runtime::Handle::try_current().is_ok() {
             std::thread::Builder::new()
                 .name("quillo-wt-init".into())
@@ -2808,7 +2808,7 @@ mod quic {
     }
 
     fn start(http: u16) -> Result<Running, String> {
-        let rt = crate::pg::runtime();
+        let rt = crate::driver::runtime();
         let explicit_port = PORT.load(Relaxed);
         let h3_port = crate::h3srv::port();
         let mut port = match explicit_port {

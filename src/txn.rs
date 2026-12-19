@@ -47,7 +47,7 @@ pub enum Isolation {
 }
 
 impl Isolation {
-    fn sql(self) -> &'static str {
+    pub(crate) fn sql(self) -> &'static str {
         match self {
             Isolation::Serializable => "serializable",
             Isolation::RepeatableRead => "repeatable read",
@@ -107,24 +107,6 @@ pub fn options(v: &Value, f: &str, line: u32) -> Result<Options, Ctrl> {
         Some(other) => return fail(line, format!("`{}`'s retries is a number from 0 to {}, got {}", f, MAX_RETRIES, other.repr())),
     }
     Ok(o)
-}
-
-/// The statement that begins the outermost transaction. Read-only, PostgreSQL's `begin read
-/// only` and MySQL's and MariaDB's `start transaction read only`, whose `begin` takes no mode
-/// (FEEDBACK56.md, Q-858; branch feedback56).
-pub(crate) fn begin_sql(mysql: bool, isolation: Option<Isolation>, read_only: bool) -> String {
-    let begin = match (mysql, read_only) {
-        (_, false) => "begin",
-        (false, true) => "begin read only",
-        (true, true) => "start transaction read only",
-    };
-    match (isolation, mysql) {
-        (None, _) => begin.into(),
-        (Some(i), false) if read_only => format!("begin isolation level {}, read only", i.sql()),
-        (Some(i), false) => format!("begin isolation level {}", i.sql()),
-        // For the next transaction only.
-        (Some(i), true) => format!("set transaction isolation level {}; {}", i.sql(), begin),
-    }
 }
 
 /// Runs `body` in a transaction on connection `on` (None: the program's

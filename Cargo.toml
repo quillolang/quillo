@@ -27,7 +27,7 @@ libloading = "0.8"
 corosensei = "0.3"
 psm = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
-tokio-postgres = "0.7"
+tokio-postgres = { version = "0.7", optional = true }
 indexmap = "2"
 # A JSON map's entries read before the map is made at its size, eight in place (FEEDBACK109.md,
 # Q-1704; branch feedback107-109); already in the tree, through cranelift and others.
@@ -65,8 +65,8 @@ regex-syntax = { version = "0.8", default-features = false, features = ["std", "
 # 0.13: 0.12 was quadratic on mixed emphasis (`*a_*a_...`), a megabyte 17 s (FEEDBACK55.md,
 # Q-706; branch feedback55).
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-postgres = { version = "0.19", features = ["with-serde_json-1"] }
-tokio-postgres-rustls = "0.13"
+postgres = { version = "0.19", features = ["with-serde_json-1"], optional = true }
+tokio-postgres-rustls = { version = "0.13", optional = true }
 # aws-lc-rs for the hybrid post-quantum key exchange, X25519MLKEM768, offered first
 # (FEEDBACK117.md, Q-1870 and Q-1871; branch feedback117): src/tls.rs.
 # 0.23.49 at least: `kx::SECP384R1MLKEM1024` is read by name (FEEDBACK125.md, Q-2037). Said here
@@ -123,7 +123,7 @@ landlock = "0.4.8"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)", "cfg(coverage)"] }
 
 [features]
-default = ["mysql", "jit", "realtime"]
+default = ["postgres", "mysql", "jit", "realtime"]
 # Channels and media over WebTransport (src/wt.rs); without it pages use a WebSocket.
 realtime = ["dep:wtransport", "dep:quinn", "dep:h3", "dep:h3-quinn"]
 # Numeric functions compiled to machine code (src/jit.rs).
@@ -131,6 +131,9 @@ jit = ["dep:cranelift-codegen", "dep:cranelift-frontend", "dep:cranelift-jit", "
 app = ["dep:wry", "dep:tao", "dep:muda"]
 # Official release flag enabling embedded split QUILLO_PACKAGE_SECRET in build.rs (paired with private quillo-vault).
 vault = []
+# PostgreSQL for `db` (src/pg.rs; FEEDBACK43.md, Q-495; branch feedback43-drivers). Without it, or
+# `mysql`, a URL of that database is refused as it is opened; SQLite is always there.
+postgres = ["dep:postgres", "dep:tokio-postgres", "dep:tokio-postgres-rustls"]
 # MySQL and MariaDB for `db` (src/my.rs).
 mysql = ["dep:mysql_async"]
 
