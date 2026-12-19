@@ -138,7 +138,7 @@ jobs:
       - name: MySQL alone
         run: cargo check --no-default-features --features mysql
       - name: PostgreSQL alone
-        run: cargo test --no-default-features --features postgres --lib -- driver:: dialect::
+        run: "cargo test --no-default-features --features postgres --lib -- driver:: dialect::"
 
   # `quillo app` (the native window) builds on each desktop platform.
   app:
