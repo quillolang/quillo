@@ -146,6 +146,20 @@ pub(crate) fn keep_secret(data: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The program's own policy follows it into its phone app: its hosts, effects, variables and
+/// limits, which it ran without (FEEDBACK82.md, Q-1284; branch feedback82-85). A phone has no
+/// host's file nor a provider's environment, so only `quillo.policy` is read; one there but
+/// broken stops the start, as under `quillo run` (Q-1283). Called by both starts: only the socket
+/// start had it, which no shell calls any more, so every phone app was held to nothing
+/// (FEEDBACK111.md, Q-1750; branch phone-finish).
+pub(crate) fn hold_policy(main: &Path) -> Result<(), String> {
+    let policy = crate::policy::load_program(main)?;
+    policy.put_env();
+    policy.hold_limits();
+    crate::policy::set(policy);
+    Ok(())
+}
+
 /// Copies the program from `bundle` into `<data>/app`, loads `main` (a file of
 /// it, "main.qwe" when empty) and serves it on a thread of its own; returns
 /// once it listens. `device` is what the launcher knows of the device, as JSON,
@@ -162,16 +176,9 @@ pub fn start(bundle: &Path, data: &Path, main: &str, device: &str) -> Result<Sta
     if !path.exists() {
         return Err(format!("no {} in the app's program", main));
     }
-    // The program's own policy follows it into its phone app: its hosts, effects, variables and
-    // limits, which it ran without (FEEDBACK82.md, Q-1284; branch feedback82-85). A phone has no
-    // host's file nor a provider's environment, so only `quillo.policy` is read; one there but
-    // broken stops the start, as under `quillo run` (Q-1283).
-    let policy = crate::policy::load_program(&path)?;
-    let workers = policy.workers.map_or(8, |w| w.min(8));
-    let max_body = policy.max_body;
-    policy.put_env();
-    policy.hold_limits();
-    crate::policy::set(policy);
+    hold_policy(&path)?;
+    let policy = crate::policy::get();
+    let (workers, max_body) = (policy.workers.map_or(8, |w| w.min(8)), policy.max_body);
     let token = crate::server::launch_token()?;
     let (tx, rx) = std::sync::mpsc::channel::<Result<u16, String>>();
     let thread_token = token.clone();

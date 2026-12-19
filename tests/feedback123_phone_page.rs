@@ -319,3 +319,69 @@ fn q1993_on_ios_a_form_with_a_file_is_read_by_attribute_and_one_without_is_the_p
     left(&v, "file_made_get");
     left(&v, "no_file");
 }
+
+/// A form is sent as a browser sends it: after the page's own handlers, and not where one of them
+/// prevented it. The script listened on the document's way down, before them all, so a form whose
+/// `@submit` found a field wrong was posted anyway, in an app and not in a browser
+/// (FEEDBACK111.md, Q-1753; branch phone-finish).
+#[test]
+fn q1753_a_form_the_page_prevents_is_not_sent() {
+    let form = r#"<form method="post" action="/save"><input name="x" value="1"/><button>Go</button></form>"#;
+    let Some(v) = in_chrome(
+        "prevented",
+        "bridge",
+        &format!(
+            r#"const html = {};
+    const out = {{}};
+    // Posts made while one form is sent with `how` listening: where, and by whom it was ended.
+    const one = async (where, how) => {{
+      const n = msgs.length, host = document.createElement("div");
+      host.innerHTML = html;
+      document.body.appendChild(host);
+      const f = host.querySelector("form"), at = {{ form: f, above: host, document }}[where];
+      let ran = 0;
+      const l = (e) => {{ ran++; how(e); }};
+      at.addEventListener("submit", l);
+      // No form of the test leaves the page, sent or not, stopped or not: after the script's own.
+      f.target = "nowhere";
+      const keep = document.createElement("iframe"); keep.name = "nowhere"; document.body.appendChild(keep);
+      f.requestSubmit(f.querySelector("button"));
+      await tick(150);
+      at.removeEventListener("submit", l);
+      host.remove(); keep.remove();
+      return {{ ran, sent: msgs.slice(n).map((m) => m.op + " " + new URL(m.url).pathname + " " + atob(m.body)) }};
+    }};
+    for (const where of ["form", "above", "document"]) {{
+      out[where + " prevents"] = await one(where, (e) => e.preventDefault());
+      out[where + " looks"] = await one(where, () => {{}});
+    }}
+    // Stopped on its way, and not prevented: a browser sends it.
+    out["form stops"] = await one("form", (e) => e.stopPropagation());
+    out["form stops and prevents"] = await one("form", (e) => {{ e.stopPropagation(); e.preventDefault(); }});
+    out["above stops"] = await one("above", (e) => e.stopPropagation());
+    out["above stops and prevents"] = await one("above", (e) => {{ e.preventDefault(); e.stopPropagation(); }});
+    out["document stops"] = await one("document", (e) => e.stopPropagation());
+    // The same form twice: each is sent once.
+    const d = document.createElement("div"); d.innerHTML = html; document.body.appendChild(d);
+    const n = msgs.length, f = d.querySelector("form");
+    f.requestSubmit(); await wait(() => msgs.length > n); f.requestSubmit(); await wait(() => msgs.length > n + 1); await tick(100);
+    out.twice = msgs.length - n;
+    return out;"#,
+            serde_json::json!(form)
+        ),
+    ) else {
+        return;
+    };
+    let sent = serde_json::json!({ "ran": 1, "sent": ["post /save x=1"] });
+    let kept = serde_json::json!({ "ran": 1, "sent": [] });
+    for at in ["form", "above", "document"] {
+        assert_eq!(v[format!("{at} prevents")], kept, "{at}: {v}");
+        assert_eq!(v[format!("{at} looks")], sent, "{at}: {v}");
+    }
+    assert_eq!(v["form stops"], sent, "{v}");
+    assert_eq!(v["form stops and prevents"], kept, "{v}");
+    assert_eq!(v["above stops"], sent, "{v}");
+    assert_eq!(v["above stops and prevents"], kept, "{v}");
+    assert_eq!(v["document stops"], sent, "{v}");
+    assert_eq!(v["twice"], 2, "{v}");
+}

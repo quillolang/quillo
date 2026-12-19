@@ -60,6 +60,9 @@ struct Inner {
     posted: Mutex<Posted>,
     idle_workers: AtomicUsize,
     total_workers: AtomicUsize,
+    /// The policy's `max_body`: an app has no `--max-body`, and no limit of its own, as what it is
+    /// sent is its one person's (FEEDBACK111.md, Q-1750; branch phone-finish).
+    max_body: Option<usize>,
 }
 
 /// How many of a form's answers are kept for the page to show again, and for how many seconds.
@@ -134,6 +137,7 @@ impl Program {
         if !path.exists() {
             return Err(format!("no {} in the app's program", main));
         }
+        crate::mobile::hold_policy(&path)?;
         let (tx, rx) = std::sync::mpsc::channel::<Result<App, String>>();
         // Loaded on a thread with a server's stack, as `mobile::start` loads it.
         let loader = std::thread::Builder::new().name("quillo-load".into()).stack_size(crate::server::WORKER_STACK).spawn(move || {
@@ -182,6 +186,7 @@ impl Program {
             posted: Mutex::new(Posted::default()),
             idle_workers: AtomicUsize::new(0),
             total_workers: AtomicUsize::new(WORKERS),
+            max_body: crate::policy::get().max_body,
         });
         for i in 0..WORKERS {
             let inner = inner.clone();
@@ -228,6 +233,12 @@ impl Program {
             // (FEEDBACK123.md, Q-1990; branch feedback123-130).
             let resp = kept.unwrap_or_else(|| posted_gone(query));
             send_whole(&mut *reply, &resp);
+            return;
+        }
+        if let Some(most) = self.inner.max_body.filter(|&most| req.body.len() > most) {
+            crate::httpd::log_refused_stream(&req.method, &req.url, "app", 413, &crate::httpd::body_over(Some(req.body.len()), most, ""));
+            let mut reply = reply;
+            send_whole(&mut *reply, &crate::server::plain_response(413, "request body too large\n"));
             return;
         }
         self.inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add_to(&mut req);
@@ -462,11 +473,27 @@ impl crate::stream::Sink for ReplySink<'_> {
     }
 }
 
+thread_local! {
+    /// This thread's requests, seen by the watchdog and held to the policy's `max_compute`, as an
+    /// event loop's are: an app's were seen by nothing, so a handler that never ended froze the
+    /// app with no word of which (FEEDBACK111.md, Q-1759; branch phone-finish).
+    static WATCHED: crate::httpd::Watched = crate::httpd::watched();
+}
+
+/// `worker`'s answer, watched from when it has the program's lock: waiting for it is another's
+/// doing.
+fn watched_answer(inner: &Inner, worker: &mut Worker, req: HttpRequest, sink: Option<&mut dyn crate::stream::Sink>) -> Answer {
+    WATCHED.with(|w| {
+        let _busy = w.guard();
+        worker.answer(&inner.app, req, sink)
+    })
+}
+
 fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, mut reply: Box<dyn Reply>) {
     inner.app.shared().gil.acquire();
     let asked = req.url.clone();
     let mut sink = ReplySink { reply: &mut *reply, inner, gone: false, asked: &asked };
-    let got = worker.answer(&inner.app, req, Some(&mut sink));
+    let got = watched_answer(inner, worker, req, Some(&mut sink));
     drop(sink);
     inner.app.shared().gil.release();
     match got {
@@ -504,7 +531,7 @@ fn answer_now_with(inner: &Arc<Inner>, req: HttpRequest, stream: Option<Pipe>) -
     let mut worker = Worker::new(&inner.app);
     let asked = req.url.clone();
     inner.app.shared().gil.acquire();
-    let got = worker.answer(&inner.app, req, None);
+    let got = watched_answer(inner, &mut worker, req, None);
     inner.app.shared().gil.release();
     match got {
         Answer::Respond(resp) | Answer::Head(resp, _) => resp,
@@ -1162,7 +1189,18 @@ pub const SHELL_JS: &str = r#"(() => {
   window.fetch = (u, init) => wire.fetch(u, init);
   // A form the scheme cannot carry (every post on Android, one with a file on WebKit): sent
   // through the bridge, its answer kept for the page to go to, as after a post and redirect.
-  document.addEventListener("submit", (e) => {
+  // Last, once the page's own handlers have run: a form whose `@submit` prevented it was sent
+  // all the same, as this listened on the document's way down, before them, where nothing is
+  // prevented yet (FEEDBACK111.md, Q-1753; branch phone-finish). A handler that stops the event
+  // on its way, at the form or above it, keeps it from the window, but not the form from being
+  // sent: it is read again at each element on the way, after the handlers of that element (put
+  // there again for each submit, so as to be last).
+  const stopped = (e) => { if (e.cancelBubble) sendForm(e); };
+  window.addEventListener("submit", (e) => {
+    for (const n of e.composedPath()) if (n !== window) { n.removeEventListener("submit", stopped); n.addEventListener("submit", stopped); }
+  }, true);
+  window.addEventListener("submit", (e) => sendForm(e));
+  const sendForm = (e) => {
     const f = e.target;
     if (e.defaultPrevented || !(f instanceof HTMLFormElement)) return;
     // Where it goes, how and in what form are read by attribute, the submit button's own first
@@ -1185,7 +1223,7 @@ pub const SHELL_JS: &str = r#"(() => {
     const body = plainForm ? new URLSearchParams(fd) : fd;
     const headers = {};
     bytes(body, headers).then((buf) => post({ op: "post", id: next++, method: "POST", url: action, headers, body: b64(buf) }));
-  }, true);
+  };
 })();"#;
 
 /// What the page sent through the bridge (`SHELL_JS`'s messages, JSON), carried out; what goes

@@ -30,6 +30,9 @@
 - **`for` over what the page gives as a list reads its items** (`FEEDBACK76`, `Q-1130`): a loop over `js("document.querySelectorAll", ".row")` gave index and element pairs, so `row.classList` stopped the handler; a `Set` or a `Map` of the page's looped no times. A program that took the pairs apart itself (`p[1]`) writes `p` now; one that went through `js("Array.from", ...)` is as it was.
 - **A union's error gives the reason of the member the value says it is** (`FEEDBACK74`, `Q-1045`): `{ phase: "done" }` with no `rows` was told its `phase` must be `"idle"`. And `type Load = { ... } | { ... }` says that a record in a union is named first.
 - **Quillo's own files named by their content are gzipped once, not for each first visit** (`FEEDBACK59`, `Q-908`): they have an `ETag`, so the copy is kept, and a revalidation is a `304`.
+- **A phone app is held to its program's `quillo.policy`** (`FEEDBACK111`, `Q-1750`). Only the start that serves on a port read it, which no app calls any more, so an app ran with no policy at all: a host the policy refuses was asked, and a policy that could not be read stopped nothing. Its hosts, effects and limits now hold, and a body over its `max_body` is a 413. **Upgrading:** an app whose bundle has a `quillo.policy` is held to it from its next build on; try it with `quillo run` first.
+- **In an app, a request that computes without end is named in the log, and ended under the policy's `max_compute`** (`FEEDBACK111`, `Q-1759`), as a server's is. The watchdog looked at event loops alone, which an app has none of, so the app froze and nothing said on which route.
+- **In an app, a form whose `@submit` prevents it is not sent** (`FEEDBACK111`, `Q-1753`). The app's script took the form before the page's handlers had run, so one found wrong was posted all the same, in an app and not in a browser.
 
 ### Docs
 

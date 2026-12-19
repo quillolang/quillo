@@ -575,6 +575,14 @@ pub fn watched() -> Watched {
     Watched(busy)
 }
 
+/// The thread is ending: it is looked at no more. An app's extra threads come and go
+/// (FEEDBACK111.md, Q-1759; branch phone-finish).
+impl Drop for Watched {
+    fn drop(&mut self) {
+        lock(&LOOPS_BUSY).retain(|b| !Arc::ptr_eq(b, &self.0));
+    }
+}
+
 impl Watched {
     pub fn begin(&self) {
         self.0.request.store(request_number(), SeqCst);

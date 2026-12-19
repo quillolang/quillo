@@ -462,6 +462,7 @@ Reaching a server (Q-414):
 - `.qwer` plugins built at run time: there is no compiler on a phone. Linking plugins into
   the app at build time is planned.
 - Anything that starts a process: `--instances`, `--split`, `--with`, `--watch`.
+- A host's policy: the program's own `quillo.policy` is read, and held to, with no other.
 - MySQL and PostgreSQL clients are there, but a phone app keeps its data in SQLite.
 
 ## Not done yet

@@ -12134,6 +12134,13 @@ say `include` and `require_path = true`, which stops a start without `QUILLO_POL
 rather than run it without the provider's limits. A provider's own build of Quillo can
 compile its anchor in (`QUILLO_HOST_POLICY` at build time) in place of `/etc`.
 
+A phone app carries its program's `quillo.policy`, and is held to it as `quillo run` is
+*(since 0.9.6: it was read by no phone app)*: its hosts, effects and limits hold, a body over
+its `max_body` is a 413, and a policy that cannot be read, or says what only a host may
+(`[env] set`), stops the start. With no policy an app has no limit on a body, which is its own
+person's. A request that computes for 5 s is named in the app's log, and ended where the
+policy has a `max_compute`.
+
 Each file only narrows what the ones before it allow: a list is a condition every file
 must meet, so a later file cannot give back what an earlier one took away. A file that
 says something a policy does not say, or a word that is not an effect, stops the program
