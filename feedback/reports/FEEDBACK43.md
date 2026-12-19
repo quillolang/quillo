@@ -345,6 +345,19 @@ The cost of moving rows across it, best of 5, 100,000 rows of `{id, name, total}
 
 So a driver behind today's interface would break the rule that Quillo beats Python. Expected: a driver ABI of its own (B2) and the benchmark as the bar. Kind: limitation (design).
 
+### Q-2210. `db.system` called again leaves every connection made after the first one on the next one's database
+
+Added on 2026-12-20, found on 0.9.6 (`f5c2aed5`) while building Q-496; its number comes after FEEDBACK134's block. A connection holds its place in the program's list. A second `db.system` took the old entry out and put the new one at the end, so each connection made after the first `db.system` moved down a place: `a.query` and `a.exec` ran on `b.db`, and the last one on Quillo's own tables, with no error. Measured with the [repro](../repros/Q-2210-db-system-again-moves-every-connection.qwe). Fixed on branch `feedback43-drivers`: the new connection takes the old one's place. Kind: silent.
+
+| | Impact of the fix |
+|---|---|
+| **Functionality** | A connection stays on its own database whenever `db.system` is called |
+| **User** | No rows read from, or written to, another database |
+| **Requests** | No change |
+| **Security** | Data of one database can no longer be answered from another. A file's confirmed right to a connection is judged again after the call |
+
+**Recommendation:** ship it with the next release; it has no trade-off to decide.
+
 ## Proposed order of work
 
 1. **The six bugs, now, on any branch** (each with tests and edge tests; none needs the redesign): Q-493 (SQLSTATE into PostgreSQL's errors, `error_kind` by code), Q-492 (`conn.sql_name`; a warning for the bare one), Q-490 (`db.open` after the start announces `db:*` and drops the shared runs), Q-491 (absolute SQLite paths; labels without credentials), Q-488 (connections in the checker), Q-489 (`//! effects:` in `.qwer` headers).

@@ -357,24 +357,21 @@ fn on_sqlite_a_taken_files_virtual_table_is_judged_by_its_name_and_the_tables_it
     assert!(column(&db, "select name from sqlite_master where name like 'kit%'").is_empty());
 }
 
-// ---- a connection whose number now names another file's ------------------------------------------
+// ---- a connection that stays where it was -------------------------------------------------------
 
-/// Under a quillo.confirmed a kit's own connection (`db.connect("data/k.db")`, confirmed), whose
-/// number the main file's `db.system` again moves onto the main file's connection to a database a
-/// function works out for each tenant, is refused that connection's transactions, migrations,
-/// tenants and `tenant_exists`, each saying so: the function is the main file's, not the kit's.
-/// Its statement is refused by the tenant it runs for none. Unmoved, its transaction and query run
-/// and its migration is applied. The main file's same connection is its own (src/db.rs conn_judged,
-/// transaction, migrate, per_tenant; FEEDBACK83.md Q-1300; coverage of feedback82-85; branch
-/// feedback82-85).
+/// Under a quillo.confirmed a kit's own connection (`db.connect("data/k.db")`, confirmed) is its own
+/// after the main file's `db.system` again: its transaction and query run and its migration is
+/// applied. Its number had moved onto the main file's connection to a database a function works out
+/// for each tenant, whose calls it was refused, until the new system database took the place of the one
+/// before (FEEDBACK43.md, Q-2210; branch feedback43-drivers; FEEDBACK83.md Q-1300).
 #[test]
-fn a_connection_number_moved_onto_another_files_function_connection_is_refused_its_calls() {
+fn a_kits_connection_runs_its_own_calls_after_db_system_again() {
     let d = dir("moved");
     std::fs::create_dir_all(d.join("data")).unwrap();
     write(
         &d,
         "main.qwe",
-        "import kit/k.qwe use Badge, open_mine, use_mine\ndb.system(\"data/sys1.db\")\nlet mine = open_mine()\nlet f = db.connect((t) => \"data/t_\" + t + \".db\")\nif env(\"MOVE\") == \"yes\" {\n  db.system(\"data/sys2.db\")\n}\nprint(use_mine(mine, env(\"STEP\")))\nprint(\"main: \" + str(f.transaction(() => \"main ran\")))\n",
+        "import kit/k.qwe use Badge, open_mine, use_mine\ndb.system(\"data/sys1.db\")\nlet mine = open_mine()\nlet f = db.connect((t) => \"data/t_\" + t + \".db\")\ndb.system(\"data/sys2.db\")\nprint(use_mine(mine, env(\"STEP\")))\nprint(\"main: \" + str(f.transaction(() => \"main ran\")))\n",
     );
     write(
         &d,
@@ -384,32 +381,17 @@ fn a_connection_number_moved_onto_another_files_function_connection_is_refused_i
     write(&d, "kit/m/001_k.sql", "create table k (x text);\ninsert into k values ('caf\u{e9}');\n");
     write(&d, "quillo.confirmed", "[\"main.qwe\"]\nwrites = [\"data/\"]\n\n[\"kit/k.qwe\"]\nwrites = [\"data/k.db\"]\nfiles = [\"kit/m/\"]\n");
     checked(&d);
-    let theirs = "this connection's databases are worked out by a function of the file that opened it, and it is not kit/k.qwe's (quillo confirm)";
     let no_tenant = "db: the database is one per tenant ({tenant} in its target), and this code runs for none: see tenant_from and with_tenant";
     let clean = || {
         for e in std::fs::read_dir(d.join("data")).unwrap().flatten() {
             let _ = std::fs::remove_file(e.path());
         }
     };
-    // Moved: each refused, and the kit's own database never reached.
-    let (code, out) = run(&d, &[("MOVE", "yes"), ("STEP", "tx")]);
-    assert_eq!(code, 0, "{}", out);
-    assert!(out.contains(&format!("kit: db: {} | {}\nmain: main ran\n", theirs, no_tenant)), "{}", out);
-    for (step, line, what) in [("migrate", 10, "db.migrate: "), ("tenants", 13, "`db.tenants`: "), ("exists", 16, "`db.tenant_exists`: ")] {
-        clean();
-        let (code, out) = run(&d, &[("MOVE", "yes"), ("STEP", step)]);
-        assert_ne!(code, 0, "{}", out);
-        assert!(out.contains(&format!("kit/k.qwe:{}: {}{}\n  in use_mine, called at main.qwe:8\n", line, what, theirs)), "{}", out);
-        assert!(!out.contains("applied") && !out.contains("main: "), "{}", out);
-        assert!(!d.join("data/k.db").exists() || column(&d.join("data/k.db"), "select name from sqlite_master where name = 'k'").is_empty(), "{}", out);
-    }
-    // Unmoved: the kit's own connection, its own.
-    clean();
-    let (code, out) = run(&d, &[("MOVE", "no"), ("STEP", "tx")]);
+    let (code, out) = run(&d, &[("STEP", "tx")]);
     assert_eq!(code, 0, "{}", out);
     assert!(out.contains(&format!("kit: kit ran | [{{ one: 1 }}]\nmain: err({:?})\n", no_tenant)), "{}", out);
     clean();
-    let (code, out) = run(&d, &[("MOVE", "no"), ("STEP", "migrate")]);
+    let (code, out) = run(&d, &[("STEP", "migrate")]);
     assert_eq!(code, 0, "{}", out);
     assert!(out.contains("applied: [\"001_k.sql\"]\n"), "{}", out);
     assert_eq!(column(&d.join("data/k.db"), "select x from k"), ["caf\u{e9}"]);

@@ -1,0 +1,18 @@
+// Q-2210 `db.system` called again leaves every connection made after the first one on the next one's database
+// mode: run
+// open-when: a reads: from b
+// fixed-when: a reads: from a
+//
+// FEEDBACK43.md, Q-2210 (found on 0.9.6, f5c2aed5, while building Q-496). `a.query` and `a.exec` run on
+// b.db after the second `db.system`, with no error; `b`, the last one, runs on Quillo's own tables.
+
+db.system("q2210-system.db")
+let a = db.connect("q2210-a.db")
+let b = db.connect("q2210-b.db")
+for [c, x] in [[a, "from a"], [b, "from b"]] {
+    c.exec("drop table if exists t")
+    c.exec("create table t (x text)")
+    c.exec("insert into t values (?)", x)
+}
+db.system("q2210-system.db")
+print("a reads:", a.one("select x from t").x)

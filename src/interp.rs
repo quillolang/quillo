@@ -591,6 +591,8 @@ pub struct Interp {
     /// Databases besides `db` (`db.connect`): each with its label for live
     /// updates, shared by the program's forks.
     pub(crate) db_conns: Arc<std::sync::Mutex<Vec<(String, crate::db::DbSlot)>>>,
+    /// The ones of them the program declares (`database analytics = ...`), shared as they are.
+    pub(crate) declared: Arc<crate::db::Declared>,
     /// The connection a `db` function was just called on (`analytics.query`),
     /// taken by the function as it starts.
     pub(crate) db_on: Option<usize>,
@@ -4278,6 +4280,7 @@ impl Interp {
             scan_fast: None,
             db_default_ptr,
             db_conns: Arc::new(std::sync::Mutex::new(Vec::new())),
+            declared: Default::default(),
             db_on: None,
             wrote_req: None,
             prefetching: None,
@@ -4443,6 +4446,7 @@ impl Interp {
             scan_fast: None,
             db_default_ptr: self.db_default_ptr,
             db_conns: self.db_conns.clone(),
+            declared: self.declared.clone(),
             db_on: None,
             wrote_req: None,
             prefetching: None,

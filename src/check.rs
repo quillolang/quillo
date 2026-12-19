@@ -5231,6 +5231,11 @@ struct Checker {
     /// Whether the program calls `db.open`, and whether any of its calls may open a server's
     /// database (`db_opened`).
     db_opens: (bool, bool),
+    /// The databases the program declares (`database analytics = ...`): the name, and whether it may
+    /// be a server's (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+    databases: Vec<(String, bool)>,
+    /// Where `db` is first asked something: the file, the line, and what is called.
+    db_used: Option<(Arc<str>, u32, String)>,
     /// Checking top-level code as it runs (not a function or route body).
     sequential: bool,
     assigned: HashSet<String>,
@@ -5651,6 +5656,8 @@ impl Checker {
             in_tx: 0,
             tx_facts: Vec::new(),
             db_opens: (false, false),
+            databases: Vec::new(),
+            db_used: None,
             sequential: true,
             assigned: HashSet::new(),
             first_t: HashMap::new(),
@@ -7036,6 +7043,15 @@ impl Checker {
                 _ => {}
             }
         }
+        // Every database of the program, known before what calls `db` is read (`db_used`).
+        for it in &order {
+            if let Stmt::Let(_, e, _) = &it.stmt {
+                if let (Some(n), Expr::Call(_, args, _)) = (crate::db::declared_by(e), e) {
+                    let here = matches!(args.first(), Some(Expr::Lit(Lit::Str(at))) if !crate::db::is_server_url(at));
+                    self.databases.push((n.to_string(), !here));
+                }
+            }
+        }
         for it in &order {
             self.file = it.file.clone();
             match &it.stmt {
@@ -7099,7 +7115,12 @@ impl Checker {
                     // A map written with `=` or `=>` (FEEDBACK108.md, Q-1616; branch feedback107-109).
                     let eq_names = self.map_written_as_block(e);
                     self.map_with_eq.extend(eq_names);
-                    let t = self.expr(e);
+                    let mut t = self.expr(e);
+                    // A declared database is never an error: one that cannot be opened stops the
+                    // program as it starts (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+                    if crate::db::declared_by(e).is_some() {
+                        t.bits &= !ERR;
+                    }
                     self.map_with_eq.clear();
                     let mut binds = Vec::new();
                     self.bind_pattern(p, t, &mut binds);
@@ -7286,6 +7307,15 @@ impl Checker {
             self.diag_at(file, line, Severity::Error, msg);
         }
         self.read_then_write_said();
+        // `db` with several databases declared and none `main`: the run says so at the first
+        // statement, unless `$QUILLO_DB` or a `db.open` says which it is (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+        if let Some((file, line, called)) = self.db_used.take() {
+            if !self.db_opens.0 && !self.databases.iter().any(|(n, _)| n == "main") {
+                let names: Vec<String> = self.databases.iter().map(|(n, _)| format!("`{}`", n)).collect();
+                let msg = format!("`{}` is asked of the program's `db`, and none of the databases it declares ({}) is `main`: name one so, `database main = ...`, or call the one you mean, `{}.{}` (`$QUILLO_DB` says which too, where it is set)", called, names.join(", "), self.databases[0].0, called.trim_start_matches("db."));
+                self.diag_at(file, line, Severity::Warning, msg);
+            }
+        }
         self.out.walked = self.walked.get();
         // `order` ends here (`is_private`).
         self.private_from = None;
@@ -10501,7 +10531,15 @@ impl Checker {
     /// What `read_then_write` kept, said once the whole program is read, as only then is every
     /// `db.open` known.
     fn read_then_write_said(&mut self) {
-        let (opened, elsewhere) = self.db_opens;
+        // The database that is `db`, where the program declares it.
+        let declared = match self.databases.as_slice() {
+            [(_, server)] => Some(*server),
+            all => all.iter().find(|(n, _)| n == "main").map(|(_, server)| *server),
+        };
+        let (opened, elsewhere) = match declared {
+            Some(server) => (true, server || self.db_opens.1),
+            None => self.db_opens,
+        };
         if opened && !elsewhere {
             return;
         }
@@ -18153,6 +18191,9 @@ impl Checker {
         }
         if m == "db" && f == "open" {
             self.db_opened(args, piped);
+        }
+        if m == "db" && self.databases.len() > 1 && self.db_used.is_none() && matches!(f, "query" | "one" | "exec" | "exec_many" | "transaction" | "migrate") {
+            self.db_used = Some((self.file.clone(), self.line, full.clone()));
         }
         if m == "money" && !piped {
             self.money_literals(f, args);

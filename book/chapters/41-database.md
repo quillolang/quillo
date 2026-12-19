@@ -460,15 +460,31 @@ its own. See [Live data](#live-data), and
 
 ## Several databases
 
-`db` is the program's database; `db.connect(target)` opens another, of any kind, with
-the same functions and its own transactions, migrations and live updates:
+A program names each of its databases at the top level of a file *(since 0.9.7)*:
 
 ```quillo
-db.open("app.db")
-let analytics = db.connect(env("ANALYTICS_URL"))
-analytics.migrate("migrations/analytics")
+database main = env("DATABASE_URL")              // `db` is this one
+database analytics = env("ANALYTICS_URL")        // any kind: SQLite, PostgreSQL, MySQL
 
+db.migrate()
+analytics.migrate("migrations/analytics")
 let sales = analytics.query("select day, sum(total) as total from sales group by day")
+```
+
+- `db` is the one named `main`; else what `db.open` or `$QUILLO_DB` says; else the only one
+  declared. With several and none of these, `db.query(...)` is an error that names them.
+  `db` and `main` are one connection, so one transaction.
+- One that cannot be opened, or whose environment variable is not set, stops the program as
+  it starts.
+- Live pages follow the name, `db@analytics:sales`, not the address: a new host or password
+  changes nothing they follow. `main`'s tables are `db:orders`.
+- Another file takes it as it takes a function, `import "data.qwe" use analytics`, and
+  `private database cache = "cache.db"` keeps it.
+
+`db.connect(target)` opens a database only known as the program runs:
+
+```quillo
+let archive = db.connect(env("ARCHIVE_URL"))
 ```
 
 - Call its functions on it (`analytics.query(...)`): that is how they know which
@@ -751,6 +767,7 @@ seconds before a write fails as a conflict.
 | Function | Does |
 |---|---|
 | `db.open(target)` | Opens the program's database: a path, `:memory:`, a URL, a template with `{tenant}`, or a function of the tenant |
+| `database name = target` | Names a database of the program, at the top level of a file; `main` is `db` |
 | `db.connect(target)` | Opens another database, with these same functions |
 | `db.query(sql, ...values)` | Every row, as a list of maps |
 | `db.one(sql, ...values)` | The first row, or `null` |

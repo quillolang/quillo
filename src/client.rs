@@ -4380,7 +4380,8 @@ fn private_use(e: &Expr, fns: bool, private: &mut dyn FnMut(&str) -> bool) -> Op
                     _ => false,
                 };
                 if hit {
-                    found = Some(PrivateAt::Made(call_text(x), *l));
+                    let made = crate::db::declared_by(x).map_or_else(|| call_text(x), |n| format!("database {}", n));
+                    found = Some(PrivateAt::Made(made, *l));
                 }
             }
             Expr::Ident(n, l) if !public.contains(&(x as *const Expr)) && private(n) => found = Some(PrivateAt::From(n.to_string(), *l)),
@@ -4491,6 +4492,7 @@ pub(crate) fn private_reason(name: &str, at: &PrivateAt, file: Option<&str>) -> 
     match at {
         // A table, as its declaration is written and not as the parser passes it on
         // (FEEDBACK114.md, the `table` layer; branch feedback114-table).
+        PrivateAt::Made(what, l) if what.starts_with("database ") => format!("`{}` is a database, declared on the server ({}), which would be sent to every browser", name, place(*l)),
         PrivateAt::Made(what, l) if what.starts_with("__table(") => format!("`{}` is a table of the database, declared on the server ({}), which would be sent to every browser", name, place(*l)),
         PrivateAt::Made(what, l) => format!("`{}` is made by `{}` on the server ({}), which would be sent to every browser", name, what, place(*l)),
         PrivateAt::From(what, l) => format!("`{}` comes from `{}` on the server ({}), which would be sent to every browser", name, what, place(*l)),

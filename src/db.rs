@@ -107,7 +107,7 @@ pub(crate) fn dialect_on(it: &Interp, on: Option<usize>) -> Dialect {
 /// `analytics.sql_name(col)`: a name quoted for the database it is called on, not the
 /// program's: MySQL reads "x" as text (FEEDBACK43.md, Q-492; branch feedback40-43).
 fn sql_name_on(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
-    let on = it.db_on.take();
+    let on = take_on(it);
     let d = dialect_on(it, on);
     crate::builtins::sql_idents(&args, "sql_name", line, |s| d.quote(&s))
 }
@@ -228,6 +228,64 @@ impl TenantDbs {
 
 /// The key of a connection's number in the map `db.connect` gives.
 pub const CONN_KEY: &str = "$db";
+
+// ---- the databases a program declares (`database analytics = env("ANALYTICS_URL")`) ---------------
+
+/// The databases a program's files declare, shared by its forks (FEEDBACK43.md, Q-496; branch feedback43-drivers). Each is a
+/// connection, as `db.connect`'s are, whose label is its name: `db@analytics:orders` names its topics,
+/// the same on every server and whatever its address is.
+#[derive(Default)]
+pub struct Declared {
+    list: Mutex<Vec<DeclaredDb>>,
+    /// The number, plus one, of the connection that is the program's `db` too (0: none): a call on it
+    /// is a call on `db` (`take_on`), one transaction, one set of topics.
+    main: std::sync::atomic::AtomicUsize,
+    /// `db` was used while it was the only database declared: one declared after would have moved it.
+    used: std::sync::atomic::AtomicBool,
+}
+
+struct DeclaredDb {
+    name: Arc<str>,
+    /// Its connection's number.
+    at: usize,
+    /// `target_key` of its target; None for a function's, one for each tenant.
+    key: Option<String>,
+    /// Where it is declared: `data.qwe:3`.
+    place: String,
+}
+
+impl Declared {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<DeclaredDb>> {
+        self.list.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The connection that is `db` too.
+    #[inline]
+    fn main(&self) -> Option<usize> {
+        self.main.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+    }
+
+    fn set_main(&self, at: Option<usize>) {
+        self.main.store(at.map_or(0, |i| i + 1), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether `db` is a database declared by the name `main`.
+    fn named_main(&self) -> bool {
+        self.main().is_some_and(|i| self.list().iter().any(|d| d.at == i && &*d.name == "main"))
+    }
+}
+
+/// The connection the `db` function starting now was called on, taken; None for the program's
+/// database, by `db` or by the name it is declared with.
+#[inline]
+fn take_on(it: &mut Interp) -> Option<usize> {
+    match it.db_on.take() {
+        // As the program starts, the only one declared keeps its own name: it is `db` for now, and a
+        // `main` declared after it may be `db` yet (`Declared::used`).
+        Some(i) if it.declared.main() == Some(i) && !(crate::value::loading() && !it.declared.named_main()) => None,
+        on => on,
+    }
+}
 
 /// The connection `m.name(...)` is a `db` function of, if `m` is one (`CONN_KEY`), given the
 /// already looked-up method (`db.*`).
@@ -1056,7 +1114,7 @@ fn own_routed(it: &mut Interp, b: &Arc<Backend>, own: &own_tables::Own, sql: &st
 /// then on the role holds them, in this run too. The main file's only (the user's decision of
 /// 2026-11-26; branch feedback86-89).
 fn own_setup(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
-    let on = it.db_on.take();
+    let on = take_on(it);
     #[cfg_attr(not(any(feature = "postgres", feature = "mysql")), allow(unused_variables))]
     let q = match args.first() {
         Some(Value::Str(s) | Value::Css(s)) => s.to_string(),
@@ -3643,11 +3701,17 @@ fn backend(it: &mut Interp) -> Result<Arc<Backend>, String> {
     }
     let slot = it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if let Some(slot) = slot {
+        if crate::value::loading() && it.declared.main().is_some() {
+            it.declared.used.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let DbSlot::One(ref b) = slot {
             it.db_fast = (g, Some(b.clone()));
             return Ok(b.clone());
         }
         return backend_in(it, slot);
+    }
+    if let Some(e) = none_is_db(it) {
+        return Err(e);
     }
     let target = if it.test_mode { ":memory:".into() } else { std::env::var("QUILLO_DB").unwrap_or_else(|_| ":memory:".into()) };
     if target.contains("{tenant}") {
@@ -4800,7 +4864,7 @@ fn per_tenant(it: &Interp, on: Option<usize>, f: &str, line: u32) -> Result<Arc<
 /// `db.tenant_exists(name)`: whether the tenant has a database (made by
 /// `with_tenant`), without making one.
 fn tenant_exists(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
-    let on = it.db_on.take();
+    let on = take_on(it);
     let dbs = per_tenant(it, on, "db.tenant_exists", line)?;
     let name = match args.first() {
         Some(Value::Str(s) | Value::Css(s)) => s.clone(),
@@ -4828,7 +4892,7 @@ fn tenant_exists(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 /// (for a job that does something for each). SQLite files, and PostgreSQL
 /// schemas (`?schema=t_{tenant}`).
 fn tenants(it: &mut Interp, _: Vec<Value>, line: u32) -> R {
-    let on = it.db_on.take();
+    let on = take_on(it);
     let dbs = per_tenant(it, on, "db.tenants", line)?;
     let Some(template) = dbs.template().map(str::to_string) else {
         return fail(line, "`db.tenants` lists the databases a template names (data/{tenant}.db); where a function says where they are, keep the list of tenants yourself");
@@ -4887,11 +4951,12 @@ fn slot_for(it: &mut Interp, args: &[Value], f: &str, line: u32) -> Result<Resul
     // found in review 2; branch feedback82-85).
     let held = crate::confirm::held_id(it.cur_file.as_deref());
     // `{ replicas: [...] }`: read replicas of a database (one, not one per tenant).
-    if let Some(opts) = args.get(1) {
+    // What a `database` declaration says with no options is its name alone (`declared_name`).
+    if let Some(opts) = args.get(1).filter(|o| !matches!(o, Value::Map(m) if m.len() == 1 && m.contains_key(AS_KEY))) {
         let Value::Map(o) = opts else {
             return fail(line, format!("`{}`'s options are a map, like {{ replicas: [url, ...] }}", f));
         };
-        if let Some(k) = o.keys().find(|k| k.as_str() != "replicas") {
+        if let Some(k) = o.keys().find(|k| k.as_str() != "replicas" && k.as_str() != AS_KEY) {
             return fail(line, format!("`{}` has no option `{}` (replicas)", f, k.as_str()));
         }
         let urls: Vec<String> = match o.get("replicas") {
@@ -4951,6 +5016,14 @@ fn slot_for(it: &mut Interp, args: &[Value], f: &str, line: u32) -> Result<Resul
 /// it is: `db.open("app.db")` is next to the program, wherever Quillo runs.
 pub static OPENED: Mutex<Option<String>> = Mutex::new(None);
 
+fn note_opened(it: &Interp, t: &str) {
+    if !it.test_mode && !is_server_url(t) && t != ":memory:" && !t.contains("{tenant}") {
+        let full = if Path::new(t).is_absolute() { Path::new(t).to_path_buf() } else { it.base_dir.join(t) };
+        let full = std::fs::canonicalize(&full).unwrap_or(full);
+        *OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(full.display().to_string());
+    }
+}
+
 fn open(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // Every file's database: a taken file's `db.open`, only where it was confirmed, refused as a
     // database it may not open is, with an error value (`site_refused`).
@@ -4960,11 +5033,17 @@ fn open(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     };
     match slot? {
         Ok(slot) => {
-            let before = it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(slot);
-            it.db_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
-            it.db_fast = (0, None);
-            it.db_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
-            it.db_fast = (0, None);
+            // `database main = ...` is still `db`, at its new database; one that was `db` for being
+            // the only one is itself again (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+            if it.declared.named_main() {
+                let mut conns = it.db_conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((_, s)) = it.declared.main().and_then(|i| conns.get_mut(i)) {
+                    *s = slot.clone();
+                }
+            } else {
+                it.declared.set_main(None);
+            }
+            let before = set_db(it, Some(slot));
             // Another database: pages showing the old one's rows ask again, and what was shared
             // from it is not given out (FEEDBACK43.md, Q-490; branch feedback40-43).
             if before.is_some() {
@@ -4974,14 +5053,8 @@ fn open(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
                 // At once: a transaction rolled back does not undo the switch.
                 it.shared.publish(&topics);
             }
-            if !it.test_mode {
-                if let Some(Value::Str(t) | Value::Css(t)) = args.first() {
-                    if !is_server_url(t) && &**t != ":memory:" && !t.contains("{tenant}") {
-                        let full = if Path::new(&**t).is_absolute() { Path::new(&**t).to_path_buf() } else { it.base_dir.join(&**t) };
-                        let full = std::fs::canonicalize(&full).unwrap_or(full);
-                        *OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(full.display().to_string());
-                    }
-                }
+            if let Some(Value::Str(t) | Value::Css(t)) = args.first() {
+                note_opened(it, t);
             }
             Ok(Value::Nil)
         }
@@ -5011,24 +5084,145 @@ pub fn open_failed(inner: &Arc<crate::value::Inner>) -> bool {
     OPEN_FAILED.with(|f| f.borrow().upgrade().is_some_and(|e| Arc::ptr_eq(&e, inner)))
 }
 
+/// Makes `slot` the program's database, for every fork of it; the one it was before.
+fn set_db(it: &mut Interp, slot: Option<DbSlot>) -> Option<DbSlot> {
+    let before = std::mem::replace(&mut *it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner), slot);
+    it.db_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+    it.db_fast = (0, None);
+    before
+}
+
+/// The option of `db.connect` that the parser writes for `database analytics = ...`: its name.
+pub(crate) const AS_KEY: &str = "$as";
+
+/// The name of the database `e` declares, where the parser wrote it for `database name = ...`.
+pub(crate) fn declared_by(e: &crate::ast::Expr) -> Option<&str> {
+    use crate::ast::{Expr, Lit};
+    let Expr::Call(f, args, _) = e else { return None };
+    let (Expr::Field(o, m, _), [_, Expr::Map(opts)]) = (&**f, args.as_slice()) else { return None };
+    match opts.first() {
+        Some((k, Expr::Lit(Lit::Str(n)))) if k == AS_KEY && m == "connect" && matches!(&**o, Expr::Ident(d, _) if d == "db") => Some(n),
+        _ => None,
+    }
+}
+
+/// The name `db.connect`'s options give the database, where a `database` declaration made the call.
+fn declared_name(args: &[Value]) -> Option<Arc<str>> {
+    match args.get(1) {
+        Some(Value::Map(o)) => match o.get(AS_KEY) {
+            Some(Value::Str(n) | Value::Css(n)) => Some(n.to_string().into()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Why `db` is no database here: the program declares some, none is `main`, and nothing else says
+/// which is meant. It was an empty one in memory, which took the writes and lost them.
+#[cold]
+fn none_is_db(it: &Interp) -> Option<String> {
+    let names: Vec<String> = it.declared.list().iter().map(|d| format!("`{}`", d.name)).collect();
+    if names.is_empty() || quillo_db_given() {
+        return None;
+    }
+    let said = match names.as_slice() {
+        [one] => one.clone(),
+        [first @ .., last] => format!("{} and {}", first.join(", "), last),
+        [] => String::new(),
+    };
+    Some(format!("`db` is none of the databases this program declares ({}): name the one that is `main`, `database main = ...`, or call the one you mean", said))
+}
+
+/// Whether `$QUILLO_DB` says which database `db` is.
+fn quillo_db_given() -> bool {
+    std::env::var("QUILLO_DB").is_ok_and(|v| !v.is_empty())
+}
+
+/// `database name = target`, which the parser writes `let name = db.connect(target, { "$as": "name" })`:
+/// a connection with that name for its topics. The one named `main` is `db` too, and so is the only
+/// one, where nothing else says what `db` is (`db.open`, `$QUILLO_DB`) (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+/// One that cannot be opened stops the program as it starts, as `db.open`'s does (Q-602): nothing
+/// can take its error.
+fn declare(it: &mut Interp, args: Vec<Value>, name: Arc<str>, line: u32) -> R {
+    let f = format!("database {}", name);
+    if !crate::value::loading() {
+        return fail(line, format!("`{}` is written at the top level of a file", f));
+    }
+    if &*name == "db" {
+        return fail(line, "`db` is always the program's database: declare it as `database main = ...`");
+    }
+    if let Some(place) = it.declared.list().iter().find(|d| d.name == name).map(|d| d.place.clone()) {
+        return fail(line, format!("`{}` is declared twice: {} has it too (a name is one database in the whole program: take it from that file with `import`)", f, place));
+    }
+    let is_main = &*name == "main";
+    // The program's `db` is every file's: a taken file says which only where it was confirmed to
+    // (`site_refused`), and is never `db` for being the only one.
+    if is_main {
+        if let Some(e) = site_refused(it, &args, "database main") {
+            return fail(line, e);
+        }
+    }
+    let alone = it.declared.list().is_empty() && it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none() && !quillo_db_given() && crate::builtins::site_wide(it, || "db.open".to_string());
+    // The one before was `db` for being the only one, and something ran on it: that work was meant
+    // for another database, or will be once this one is there.
+    if let Some(was) = it.declared.main().filter(|_| !it.declared.named_main()) {
+        let was = it.declared.list().iter().find(|d| d.at == was).map(|d| d.name.clone()).unwrap_or_default();
+        if it.declared.used.load(std::sync::atomic::Ordering::Acquire) {
+            return fail(line, format!("`{}` comes after `db` was used, when `{}` was the only database declared and so was `db`: declare every database before the first use of `db`", f, was));
+        }
+        it.declared.set_main(None);
+        set_db(it, None);
+    }
+    if matches!(args.first(), None | Some(Value::Nil)) {
+        return fail(line, format!("`{}` is given null, not a path or a URL: is the environment variable it reads set?", f));
+    }
+    let slot = match slot_for(it, &args, &f, line)? {
+        Ok(s) => s,
+        Err(e) => return fail(line, format!("{}: {}: it cannot be opened, so the program does not start", f, e.trim_start_matches("db: "))),
+    };
+    let target = match args.first() {
+        Some(Value::Str(t) | Value::Css(t)) => Some(t.to_string()),
+        _ => None,
+    };
+    let at = {
+        let mut conns = it.db_conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        conns.push((name.to_string(), slot.clone()));
+        conns.len() - 1
+    };
+    opened_as(it, at, target.as_deref(), None);
+    let place = match it.cur_file.as_deref() {
+        Some(p) => format!("{}:{}", p, line),
+        None => format!("line {}", line),
+    };
+    let key = target.as_deref().map(|t| target_key(&it.base_dir, t));
+    it.declared.list().push(DeclaredDb { name, at, key, place });
+    if is_main || alone {
+        it.declared.set_main(Some(at));
+        set_db(it, Some(slot));
+        if let Some(t) = &target {
+            note_opened(it, t);
+        }
+    }
+    Ok(connection(at))
+}
+
 /// `db.connect(target)`: another database, as a map of the same functions
 /// as `db` (`analytics.query(...)`). The same target again (from a route,
 /// say) is the same connection, not a new pool.
 fn db_connect(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    if let Some(name) = declared_name(&args) {
+        return declare(it, args, name, line);
+    }
     let label = match args.first() {
         // A label for its live updates' topics, the same on every server (and no secret in it).
-        Some(Value::Str(t) | Value::Css(t)) => {
-            let hash = |x: &str| crate::crypto::hex(&<sha2::Sha256 as sha2::Digest>::digest(x.as_bytes()))[..12].to_string();
-            let topics = hash(&target_label(&it.base_dir, t));
-            // A server's connection is the same one only for the same URL: another user or other
-            // options is another pool, though its tables are the same topics. What follows `#`
-            // is not part of the topics (see `announce_as`).
-            if is_server_url(t) { format!("{}#{}", topics, hash(t)) } else { topics }
-        }
+        Some(Value::Str(t) | Value::Css(t)) => target_key(&it.base_dir, t),
         _ => format!("fn{}", it.db_conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()),
     };
     if matches!(args.first(), Some(Value::Str(_) | Value::Css(_))) {
-        let found = it.db_conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().position(|(l, _)| *l == label);
+        // The target of a declared database is that database, with its topics: pages that read it
+        // by its name hear what is written by this (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+        let declared = it.declared.list().iter().find(|d| d.key.as_ref() == Some(&label)).map(|d| d.at);
+        let found = declared.or_else(|| it.db_conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().position(|(l, _)| *l == label));
         if let Some(i) = found {
             // Judged for this file, as each statement on it is (`conn_ok`).
             statements_of(it);
@@ -5053,6 +5247,17 @@ fn db_connect(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     };
     opened_as(it, at, target.as_deref(), None);
     Ok(connection(at))
+}
+
+/// What tells a target's connection from another's: the label of its topics, and for a server's, what
+/// follows `#`, the URL whole.
+fn target_key(base: &Path, t: &str) -> String {
+    let hash = |x: &str| crate::crypto::hex(&<sha2::Sha256 as sha2::Digest>::digest(x.as_bytes()))[..12].to_string();
+    let topics = hash(&target_label(base, t));
+    // A server's connection is the same one only for the same URL: another user or other
+    // options is another pool, though its tables are the same topics. What follows `#`
+    // is not part of the topics (see `announce_as`).
+    if is_server_url(t) { format!("{}#{}", topics, hash(t)) } else { topics }
 }
 
 /// The connections of a program (`Interp::db_conns`), held weakly: the list's place is never another
@@ -5086,8 +5291,8 @@ fn opened_as(it: &Interp, at: usize, target: Option<&str>, by: Option<u32>) {
     CONNS_OF.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(c);
 }
 
-/// The connection at `at` of `it`'s program is gone from its list (`db.system` again): the ones
-/// after it are a place nearer.
+/// The connection that was at `at` of `it`'s program is gone, and another is in its place
+/// (`db.system` again): no file was judged to have the new one.
 fn closed_at(it: &Interp, at: usize) {
     if !crate::confirm::held() {
         return;
@@ -5095,9 +5300,6 @@ fn closed_at(it: &Interp, at: usize) {
     let mine = Arc::downgrade(&it.db_conns);
     let mut all = CONNS_OF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     all.retain(|c| !(c.conns.ptr_eq(&mine) && c.at == at));
-    for c in all.iter_mut().filter(|c| c.conns.ptr_eq(&mine) && c.at > at) {
-        c.at -= 1;
-    }
     // Every thread's last verdict (`CONN_OK`) is of a number that may now be another connection's:
     // kept, a verdict for connection N passed for the one that moved to N (FEEDBACK83.md, Q-1300,
     // found by review 6 of aebe60e; branch feedback82-85).
@@ -5368,7 +5570,7 @@ fn migrate(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // Taken first, before a refusal can return: left set, the next request's `db.exec` on this
     // thread ran on this connection (FEEDBACK109.md, Q-1710, found in review; branch
     // feedback107-109).
-    let on = it.db_on.take();
+    let on = take_on(it);
     let dir = match args.first() {
         None => "migrations".to_string(),
         Some(Value::Str(s) | Value::Css(s)) => s.to_string(),
@@ -5745,7 +5947,7 @@ pub(crate) fn exec_fast(it: &mut Interp, args: &[Value], line: u32, discard: boo
 /// transaction.
 fn exec_as(it: &mut Interp, args: Vec<Value>, line: u32, own: bool) -> R {
     let discard = std::mem::take(&mut it.exec_discard);
-    let on = it.db_on.take();
+    let on = take_on(it);
     let sql = sql_arg_arc(&args, "db.exec", line)?;
     let b = match backend_on(it, on) {
         Ok(b) => b,
@@ -6011,7 +6213,8 @@ pub fn uses_atomic(it: &Interp) -> bool {
 /// nothing is held. A database the file may not open at all (its path or host not confirmed) is
 /// said first, as it was, nothing opened.
 fn site_refused(it: &Interp, args: &[Value], what: &str) -> Option<String> {
-    if crate::builtins::site_wide(it, || what.to_string()) {
+    // `database main = ...` is confirmed as `db.open` is: either sets `db`.
+    if crate::builtins::site_wide(it, || if what == "database main" { "db.open".to_string() } else { what.to_string() }) {
         return None;
     }
     if let Some(Value::Str(t) | Value::Css(t)) = args.first().filter(|t| !matches!(t, Value::Str(t) | Value::Css(t) if t.contains("{tenant}"))) {
@@ -6039,16 +6242,23 @@ fn system(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         Ok(b) => b,
         Err(e) => return Ok(db_err(e)),
     };
-    let (was, at) = {
+    // In the place of the one before: taken out of the list and added at its end, every connection
+    // after it was a place nearer than the number its functions hold, so `a.query` ran on the
+    // database opened after `a`, in silence (FEEDBACK43.md, Q-2210; branch feedback43-drivers).
+    let at = {
         let mut conns = it.db_conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let was = conns.iter().position(|(l, _)| l == SYSTEM);
-        conns.retain(|(l, _)| l != SYSTEM);
-        conns.push((SYSTEM.to_string(), DbSlot::One(b)));
-        (was, conns.len() - 1)
+        match conns.iter().position(|(l, _)| l == SYSTEM) {
+            Some(i) => {
+                conns[i].1 = DbSlot::One(b);
+                i
+            }
+            None => {
+                conns.push((SYSTEM.to_string(), DbSlot::One(b)));
+                conns.len() - 1
+            }
+        }
     };
-    if let Some(was) = was {
-        closed_at(it, was);
-    }
+    closed_at(it, at);
     opened_as(it, at, Some(t), Some(u32::MAX));
     Ok(Value::Nil)
 }
@@ -6059,7 +6269,7 @@ fn system(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 /// into t (...) values (?, ...)` goes to PostgreSQL and MySQL as inserts of many rows each, not
 /// a round trip a row (branch feedback40-43).
 fn exec_many(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
-    let on = it.db_on.take();
+    let on = take_on(it);
     let sql = sql_arg(&args, "db.exec_many", line)?;
     let rows: Vec<Vec<Value>> = match args.get(1) {
         Some(Value::List(l)) if args.len() == 2 => {
@@ -6761,7 +6971,7 @@ pub(crate) fn one(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 
 /// `db.query`, or `db.one` (`limit` 1), or Quillo's own (`own`).
 fn query_as(it: &mut Interp, args: Vec<Value>, line: u32, limit: Option<usize>, own: bool) -> R {
-    let on = it.db_on.take();
+    let on = take_on(it);
     let f = if limit.is_some() { "db.one" } else { "db.query" };
     let sql = sql_arg_arc(&args, f, line)?;
     let b = match backend_on(it, on) {
@@ -6815,7 +7025,7 @@ fn query_as(it: &mut Interp, args: Vec<Value>, line: u32, limit: Option<usize>, 
 /// Transactions nest (as savepoints). `db.transaction({ isolation, retries },
 /// f)` sets the isolation level and runs `f` again on a conflict (see `txn`).
 fn transaction(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
-    let on = it.db_on.take();
+    let on = take_on(it);
     let (opts, f) = match args.as_slice() {
         [f @ (Value::Func(_) | Value::Builtin(..))] => (crate::txn::Options::default(), f.clone()),
         [o @ Value::Map(_), f @ (Value::Func(_) | Value::Builtin(..))] => (crate::txn::options(o, "db.transaction", line)?, f.clone()),
@@ -7238,7 +7448,7 @@ fn shards(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
 }
 
 fn shard_list(it: &mut Interp, f: &str, line: u32) -> Result<Arc<Vec<usize>>, Ctrl> {
-    let on = it.db_on.take();
+    let on = take_on(it);
     match slot_on(it, on) {
         Some(DbSlot::Shards(list)) => Ok(list),
         _ => fail(line, format!("`{}` is a function of shards (`db.shards([...])`)", f)),

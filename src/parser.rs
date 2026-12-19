@@ -2036,7 +2036,7 @@ impl Parser {
                     let saved = self.save();
                     self.next()?;
                     let what = match self.peek()? {
-                        Tok::Ident(w) if self.line()? == line && ["fn", "view", "component", "let", "server", "type", "test"].contains(&w.as_str()) => Some(w),
+                        Tok::Ident(w) if self.line()? == line && ["fn", "view", "component", "let", "server", "type", "test", "database"].contains(&w.as_str()) => Some(w),
                         _ => None,
                     };
                     if let Some(what) = what {
@@ -2331,6 +2331,44 @@ impl Parser {
                             self.next()?;
                             let url = self.parse_expr()?;
                             let call = Expr::Call(Box::new(Expr::Ident("__site".into(), line)), vec![Expr::Lit(Lit::Str(name.as_str().into())), url], line);
+                            return Ok(Stmt::Let(Pattern::Bind(name.as_str().into()), call, line));
+                        }
+                    }
+                    self.restore(saved);
+                }
+                // `database analytics = env("ANALYTICS_URL")`: a database of the program, by name. A
+                // name, another and `=` are nothing else at the start of a statement, so `database`
+                // stays a name. It is `let analytics = db.connect(..., { "$as": "analytics" })`, so all
+                // that reads a program for the databases it opens (`quillo confirm`, the sandbox, the
+                // checker, what never goes to a browser) reads these too (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+                "database" => {
+                    let saved = self.save();
+                    self.next()?;
+                    let name = match self.peek()? {
+                        Tok::Ident(n) if self.line()? == line && !KEYWORDS.contains(&n.as_str()) => Some(n),
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        self.next()?;
+                        if self.at(&Tok::Assign)? && self.line()? == line {
+                            if !top {
+                                return Err(QuilloError::new(format!("`database {}` is written at the top level of a file: a database opened as the program runs is `db.connect(...)`", name), line));
+                            }
+                            if name == "db" {
+                                return Err(QuilloError::new("`db` is always the program's database: declare it as `database main = ...`", line));
+                            }
+                            self.next()?;
+                            let target = self.parse_expr()?;
+                            let mut opts = vec![(crate::db::AS_KEY.to_string(), Expr::Lit(Lit::Str(name.as_str().into())))];
+                            if self.eat(&Tok::Comma)? {
+                                let at = self.line()?;
+                                match self.parse_expr()? {
+                                    Expr::Map(given) if !given.iter().any(|(k, _)| k == crate::db::AS_KEY || k.starts_with("...")) => opts.extend(given),
+                                    _ => return Err(QuilloError::new(format!("`database {}`'s options are written as a map: `database {} = url, {{ replicas: [...] }}`", name, name), at)),
+                                }
+                            }
+                            let connect = Expr::Field(Box::new(Expr::Ident("db".into(), line)), "connect".into(), line);
+                            let call = Expr::Call(Box::new(connect), vec![target, Expr::Map(opts)], line);
                             return Ok(Stmt::Let(Pattern::Bind(name.as_str().into()), call, line));
                         }
                     }

@@ -571,6 +571,10 @@ pub fn site_prefix(p: &str) -> String {
 /// `SITE_CALLS`: its word, and its path or name where that is written out, else `*` (any), which a
 /// developer confirms knowing that the file works it out.
 fn site_item(name: &str, args: &[&Expr]) -> Option<(&'static str, String)> {
+    // `database main = ...` sets every file's database, as `db.open` does (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+    if name == "db.connect" && matches!(args.get(1), Some(Expr::Map(o)) if o.iter().any(|(k, v)| k == crate::db::AS_KEY && matches!(v, Expr::Lit(Lit::Str(n)) if &**n == "main"))) {
+        return Some(("site", "db.open".to_string()));
+    }
     let (_, word, named, kind) = SITE_CALLS.iter().find(|(n, _, _, _)| *n == name)?;
     if !named {
         return Some((kind, word.to_string()));

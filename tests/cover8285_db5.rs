@@ -1116,14 +1116,13 @@ fn a_stand_in_runs_on_the_connection_it_was_made_for() {
     assert!(out.contains("kit:\n[{ n: 0 }]\n[{ x: \"top-secret\" }]\n[{ x: \"top-secret\" }]\n"), "{}", out);
 }
 
-/// Under a quillo.confirmed a connection's number that `db.system` moves is judged again: a kit
-/// confirmed to write `data/a.db` reads it by its own `db.connect`, the main file's `db.system`
-/// again takes the system database's place away, and the kit's same map, whose number is now the
-/// main file's `data/b.db`'s, is refused there, where the verdict kept for the number let it read
-/// `b secret` (src/db.rs closed_at, CONN_GEN; FEEDBACK83.md Q-1300, found by review 6 of aebe60e;
-/// branch feedback82-85).
+/// Under a quillo.confirmed a kit confirmed to write `data/a.db` reads it by its own `db.connect`
+/// after the main file's `db.system` again, which moved the kit's number onto the main file's
+/// `data/b.db` until it took the place of the one before (FEEDBACK43.md, Q-2210; branch
+/// feedback43-drivers), where the verdict kept for the number let it read `b secret`
+/// (FEEDBACK83.md Q-1300, found by review 6 of aebe60e; branch feedback82-85).
 #[test]
-fn a_connections_number_moved_by_db_system_is_judged_again() {
+fn a_kits_connection_stays_its_own_after_db_system_again() {
     let d = dir("moved");
     std::fs::create_dir_all(d.join("data")).unwrap();
     write(
@@ -1141,7 +1140,7 @@ fn a_connections_number_moved_by_db_system_is_judged_again() {
     let (code, out) = run(&d, &[]);
     assert_eq!(code, 0, "{}", out);
     assert!(out.contains("first: [{ v: \"a row\" }]\n"), "{}", out);
-    assert!(out.contains("again: db: data/b.db is not confirmed for kit/k.qwe (quillo confirm)\n"), "{}", out);
+    assert!(out.contains("again: [{ v: \"a row\" }]\n"), "{}", out);
     assert!(!out.contains("b secret"), "{}", out);
 }
 
