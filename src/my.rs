@@ -425,6 +425,11 @@ struct Asked {
     columns: Mutex<HashMap<String, Vec<(String, String)>>>,
     /// Names called as functions, and whether each is one of the database's own (`calls_own`).
     fns: Mutex<HashMap<String, bool>>,
+    /// Each table's `json` columns, by its database and name (`Conn::read_json`); let go as
+    /// `columns` is.
+    json: Mutex<HashMap<(String, String), Arc<[String]>>>,
+    /// `{ raw: true }`: MariaDB's `json` columns stay text (`Backend::keep_raw`).
+    raw: std::sync::atomic::AtomicBool,
 }
 
 /// A connection; in a transaction that retries, whether a statement failed because of another
@@ -610,6 +615,13 @@ impl driver::Pool for Pool {
         Ok(all.iter().filter_map(|d| d.strip_prefix(pre)?.strip_suffix(post).map(str::to_string)).collect())
     }
 
+    fn keep_raw(&self) {
+        self.asked.raw.store(true, Relaxed);
+    }
+    fn is_raw(&self) -> bool {
+        self.asked.raw.load(Relaxed)
+    }
+
     fn checkout(&self) -> Result<Conn, String> {
         self.checkout()
     }
@@ -668,6 +680,7 @@ impl Conn {
         self.fits(&sql, &params)?;
         self.bars(&scan)?;
         self.by_columns(&scan, &mut params)?;
+        let raw = self.3.raw.load(Relaxed);
         let c = self.conn();
         let r = run(async move {
             let mut result = c.exec_iter(sql, params).await?;
@@ -685,7 +698,11 @@ impl Conn {
                         over = true;
                         break 'rows;
                     }
-                    m.insert(col.name_str().as_ref().into(), from_my(v, col));
+                    let Ok(v) = from_my(v, col) else {
+                        over = true;
+                        break 'rows;
+                    };
+                    m.insert(col.name_str().as_ref().into(), v);
                 }
                 if crate::value::push_held(&mut out, Value::map(m)).is_err() {
                     over = true;
@@ -696,11 +713,66 @@ impl Conn {
                 }
             }
             result.drop_result().await?;
-            Ok::<_, mysql_async::Error>(if over { Err(()) } else { Ok(out) })
+            let cols = (!raw && cols.iter().any(may_be_json) && !out.is_empty()).then_some(cols);
+            Ok::<_, mysql_async::Error>(if over { Err(()) } else { Ok((out, cols)) })
         });
-        let rows = r.map_err(|e| more_than_one(self.failed(e), &scan))?.map_err(|_| crate::db::ROWS_OVER.to_string())?;
+        let (mut rows, cols) = r.map_err(|e| more_than_one(self.failed(e), &scan))?.map_err(|_| crate::db::ROWS_OVER.to_string())?;
         self.still_in_tx()?;
+        if let Some(cols) = cols {
+            self.read_json(&cols, &mut rows)?;
+        }
         Ok(rows)
+    }
+
+    /// MariaDB's `json` is a text column with a check that it is JSON, and is sent as any text: its
+    /// value is read as MySQL's and PostgreSQL's are, where the result says the column is a table's
+    /// own. Which columns are is asked of the server once a table
+    /// (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+    fn read_json(&mut self, cols: &[mysql_async::Column], rows: &mut [Value]) -> Result<(), String> {
+        for (i, col) in cols.iter().enumerate().filter(|(_, c)| may_be_json(c)) {
+            // Of two columns by one name a row has the last.
+            if cols[i + 1..].iter().any(|c| c.name_ref() == col.name_ref()) {
+                continue;
+            }
+            let json = self.json_columns(&col.schema_str(), &col.org_table_str())?;
+            if !json.iter().any(|c| *c == col.org_name_str()) {
+                continue;
+            }
+            let name = col.name_str();
+            for row in rows.iter_mut() {
+                if let Value::Map(m) = row {
+                    if let Some(v) = Arc::make_mut(m).get_mut(&*name) {
+                        *v = crate::driver::json_text_cell(std::mem::replace(v, Value::Nil))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The columns of a table MariaDB holds to JSON. MySQL, whose `json` says so by itself, has no
+    /// table named in that view, and answers with an error: none.
+    fn json_columns(&mut self, schema: &str, table: &str) -> Result<Arc<[String]>, String> {
+        let key = (schema.to_string(), table.to_string());
+        let asked = self.3.clone();
+        if let Some(known) = asked.json.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+            return Ok(known.clone());
+        }
+        let sql = "select check_clause from information_schema.check_constraints where constraint_schema = ? and table_name = ? and check_clause like 'json_valid(`%`)'";
+        let said: Result<Vec<String>, _> = run(self.conn().exec(sql, (schema, table)));
+        let clauses = match said {
+            Ok(c) => c,
+            Err(mysql_async::Error::Server(_)) => Vec::new(),
+            Err(e) => return Err(self.failed(e)),
+        };
+        let names = |c: &String| Some(c.strip_prefix("json_valid(`")?.strip_suffix("`)")?.replace("``", "`"));
+        let json: Arc<[String]> = clauses.iter().filter_map(names).collect();
+        let mut known = asked.json.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known.len() >= 4096 {
+            known.clear();
+        }
+        known.insert(key, json.clone());
+        Ok(json)
     }
 
     /// After a statement in a transaction Quillo began: whether the server is still in it, by
@@ -807,6 +879,7 @@ impl Conn {
     fn changed(&self, scan: &crate::sql::Scan) {
         if scan.heads().any(|(a, _)| ["create", "alter", "drop", "rename"].iter().any(|w| a.eq_ignore_ascii_case(w))) {
             self.3.columns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            self.3.json.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         }
     }
 
@@ -981,9 +1054,16 @@ fn unsigned(n: u64) -> Value {
     i64::try_from(n).map(Value::Int).unwrap_or_else(|_| Value::Dec(crate::decimal::Dec::new(n as i128, 0).expect("a u64 fits a dec")))
 }
 
-fn from_my(v: My, col: &mysql_async::Column) -> Value {
+/// Whether a result's column is one MariaDB may hold to JSON: a table's own long text, compared by
+/// its bytes, as `json` is there.
+fn may_be_json(c: &mysql_async::Column) -> bool {
+    use mysql_async::consts::ColumnFlags;
+    matches!(c.column_type(), ColumnType::MYSQL_TYPE_BLOB | ColumnType::MYSQL_TYPE_LONG_BLOB) && c.character_set() != 63 && c.flags().contains(ColumnFlags::BINARY_FLAG) && !c.org_table_ref().is_empty()
+}
+
+fn from_my(v: My, col: &mysql_async::Column) -> Result<Value, String> {
     let ty = col.column_type();
-    match v {
+    Ok(match v {
         My::NULL => Value::Nil,
         // `tinyint(1)` is MySQL's boolean, but holds any byte: 2 or -1 read `true` (FEEDBACK55.md,
         // Q-756; branch feedback55).
@@ -1009,7 +1089,7 @@ fn from_my(v: My, col: &mysql_async::Column) -> Value {
                     Err(_) => crate::decimal::Dec::parse(&text).map_or_else(|| Value::str(&*text), Value::Dec),
                 },
                 // Read as PostgreSQL's json is (FEEDBACK55.md, Q-732; branch feedback55).
-                ColumnType::MYSQL_TYPE_JSON => crate::driver::json_cell(&b),
+                ColumnType::MYSQL_TYPE_JSON => crate::driver::json_cell(&b)?,
                 _ => Value::str(text),
             }
         }
@@ -1031,7 +1111,7 @@ fn from_my(v: My, col: &mysql_async::Column) -> Value {
                 Value::str(format!("{}{:02}:{:02}:{:02}", sign, hours, mi, s))
             }
         }
-    }
+    })
 }
 
 /// `:name` and `?NNN` placeholders to MySQL's `?`, and the values in that order, read by the

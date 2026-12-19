@@ -12,6 +12,7 @@
 // What only the drivers left out would call.
 #![cfg_attr(not(all(feature = "postgres", feature = "mysql")), allow(dead_code, unused_variables))]
 
+use crate::db::ROWS_OVER;
 use crate::migrate::Failed;
 use crate::sql::Dialect;
 use crate::value::*;
@@ -66,6 +67,12 @@ pub trait Pool: Send + Sync + Sized {
     /// A connection not to use again.
     fn discard(&self, c: Self::Conn) {
         self.give_back(c)
+    }
+    /// Values in the database's own forms from now on (`Backend::keep_raw`), where this driver's
+    /// differ from every database's.
+    fn keep_raw(&self) {}
+    fn is_raw(&self) -> bool {
+        false
     }
     /// How many idle connections a server's restart may have ended, each to be tried.
     fn idle_most(&self) -> usize {
@@ -137,9 +144,35 @@ pub trait Conn: Send {
     fn ran_for(&mut self, _me: Owner) {}
 }
 
+/// A SQLite database's connection, and whether its rows are given as SQLite keeps them.
+pub struct Lite {
+    c: Mutex<Connection>,
+    raw: std::sync::atomic::AtomicBool,
+}
+
+impl Lite {
+    pub fn new(c: Connection) -> Lite {
+        Lite { c: Mutex::new(c), raw: Default::default() }
+    }
+}
+
+impl std::ops::Deref for Lite {
+    type Target = Mutex<Connection>;
+    #[inline]
+    fn deref(&self) -> &Mutex<Connection> {
+        &self.c
+    }
+}
+
+impl std::ops::DerefMut for Lite {
+    fn deref_mut(&mut self) -> &mut Mutex<Connection> {
+        &mut self.c
+    }
+}
+
 /// The database a program uses.
 pub enum Backend {
-    Sqlite(Mutex<Connection>),
+    Sqlite(Lite),
     #[cfg(feature = "postgres")]
     Postgres(crate::pg::Pool),
     #[cfg(feature = "mysql")]
@@ -303,6 +336,23 @@ impl Backend {
 
     pub(crate) fn idle_most(&self) -> usize {
         on_pool!(self, p => Pool::idle_most(p), 1)
+    }
+
+    /// `{ raw: true }`: values in the forms the database itself gives, where Quillo gives one form
+    /// for every database. Said as it is opened, before a query runs on it
+    /// (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+    pub(crate) fn keep_raw(&self) {
+        if let Backend::Sqlite(l) = self {
+            l.raw.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        on_pool!(self, p => Pool::keep_raw(p), {})
+    }
+
+    pub(crate) fn is_raw(&self) -> bool {
+        if let Backend::Sqlite(l) = self {
+            return l.raw.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        on_pool!(self, p => Pool::is_raw(p), false)
     }
 
     /// A database on a server: it has a pool.
@@ -528,17 +578,45 @@ const JSON_DEPTH: usize = crate::value::JSON_NESTING;
 /// keeps) is U+FFFD; nesting goes to 1,000. What cannot be read even so (a number past a `dec`
 /// or a float, `1e400`; deeper nesting) is an error value in that row's column, the other rows
 /// and columns read.
-pub(crate) fn json_cell(raw: &[u8]) -> Value {
+///
+/// Each list, map and text it makes is held to `--max-memory` as it is made, as `json.parse`'s are:
+/// `ROWS_OVER` past it. A value takes many times its text (`[0,0,...]`), and only the text was
+/// compared (found with FEEDBACK43.md, Q-494; branch feedback43-drivers).
+pub(crate) fn json_cell(raw: &[u8]) -> Result<Value, String> {
+    match json_value(raw) {
+        Err(why) if why != ROWS_OVER => Ok(Value::err(Value::str(format!("db: this JSON could not be read: {}", why)))),
+        r => r,
+    }
+}
+
+/// A text a `json` column holds where the database keeps it as any text (SQLite, MariaDB): its
+/// value, as PostgreSQL gives it, or the text as it is where it is not JSON, which SQLite takes
+/// (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+pub(crate) fn json_text_cell(text: Value) -> Result<Value, String> {
+    match &text {
+        Value::Str(s) => match json_value(s.as_bytes()) {
+            Err(why) if why != ROWS_OVER => Ok(text),
+            r => r,
+        },
+        _ => Ok(text),
+    }
+}
+
+/// What growing a list, a map or a text says where `--max-memory` stopped it.
+#[cold]
+fn over(_: crate::httpd::OverMemory) -> String {
+    ROWS_OVER.to_string()
+}
+
+fn json_value(raw: &[u8]) -> Result<Value, String> {
     let mut r = Json { b: raw, i: 0 };
-    let v = r.value(0).and_then(|v| {
-        r.space();
-        if r.i == raw.len() {
-            Ok(v)
-        } else {
-            Err("text after its end".to_string())
-        }
-    });
-    v.unwrap_or_else(|why| Value::err(Value::str(format!("db: this JSON could not be read: {}", why))))
+    let v = r.value(0)?;
+    r.space();
+    if r.i == raw.len() {
+        Ok(v)
+    } else {
+        Err("text after its end".to_string())
+    }
 }
 
 /// A number's text in a message: its first digits, and how many there are, past 24.
@@ -587,7 +665,7 @@ impl Json<'_> {
                     }
                     self.i += 1;
                     let v = self.value(depth + 1)?;
-                    m.insert(k.as_str().into(), v);
+                    crate::value::insert_held(&mut m, k.as_str().into(), v).map_err(over)?;
                     self.space();
                     match self.b.get(self.i) {
                         Some(b',') => self.i += 1,
@@ -609,7 +687,8 @@ impl Json<'_> {
                     return Ok(Value::list(l));
                 }
                 loop {
-                    l.push(self.value(depth + 1)?);
+                    let v = self.value(depth + 1)?;
+                    crate::value::push_held(&mut l, v).map_err(over)?;
                     self.space();
                     match self.b.get(self.i) {
                         Some(b',') => self.i += 1,

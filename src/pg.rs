@@ -1923,7 +1923,11 @@ fn values(rows: &[postgres::Row], limit: Option<usize>, digits: u32) -> Result<V
     for row in rows.iter().take(limit.unwrap_or(usize::MAX)) {
         let mut m = Map::with_capacity(row.len());
         for (i, col) in row.columns().iter().enumerate() {
-            let v: PgValue = row.try_get(i).map_err(|e| describe(&e))?;
+            let v: PgValue = row.try_get(i).map_err(|e| match e.source() {
+                // A JSON value past the limit (`json_cell`).
+                Some(why) if why.to_string() == crate::db::ROWS_OVER => crate::db::ROWS_OVER.to_string(),
+                _ => describe(&e),
+            })?;
             if let Value::Str(t) | Value::Css(t) = &v.0 {
                 crate::httpd::making(t.len()).map_err(|_| crate::db::ROWS_OVER.to_string())?;
             }
@@ -2775,8 +2779,8 @@ fn decode(ty: &Type, raw: &[u8]) -> Result<Value, BoxErr> {
         Type::FLOAT4 => Value::Float(f32_wide(f32::from_be_bytes(take(raw, &mut at)?)) + 0.0),
         Type::FLOAT8 => Value::Float(f64::from_be_bytes(take(raw, &mut at)?) + 0.0),
         Type::NUMERIC => numeric(raw)?,
-        Type::JSON => json_cell(raw),
-        Type::JSONB => json_cell(raw.get(1..).unwrap_or_default()),
+        Type::JSON => json_cell(raw)?,
+        Type::JSONB => json_cell(raw.get(1..).unwrap_or_default())?,
         Type::UUID => {
             let h: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
             if h.len() != 32 {
@@ -3132,7 +3136,7 @@ mod tests {
     #[test]
     fn json_a_database_gives_is_read_cell_by_cell() {
         // An error's own words (another test may have errors hidden as the server hides them).
-        let j = |t: &str| match json_cell(t.as_bytes()) {
+        let j = |t: &str| match json_cell(t.as_bytes()).unwrap() {
             Value::Err(e, _, _) => format!("err(\"{}\")", e.display()),
             v => v.repr(),
         };
@@ -3142,10 +3146,10 @@ mod tests {
         assert_eq!(j("-9223372036854775809"), "-9223372036854775809m");
         assert_eq!(j("79228162514264337593543950335"), "79228162514264337593543950335m");
         // Past a dec, a float; past a float, an error.
-        assert_eq!(json_cell(b"79228162514264337593543950336").repr(), Value::Float(79228162514264337593543950336.0).repr());
-        assert_eq!(json_cell(format!("1{}", "0".repeat(308)).as_bytes()).repr(), Value::Float(1e308).repr());
+        assert_eq!(json_cell(b"79228162514264337593543950336").unwrap().repr(), Value::Float(79228162514264337593543950336.0).repr());
+        assert_eq!(json_cell(format!("1{}", "0".repeat(308)).as_bytes()).unwrap().repr(), Value::Float(1e308).repr());
         assert!(j(&format!("1{}", "0".repeat(309))).contains("past what a float holds"));
-        assert_eq!(json_cell(b"1e20").repr(), Value::Float(1e20).repr());
+        assert_eq!(json_cell(b"1e20").unwrap().repr(), Value::Float(1e20).repr());
         assert!(j("1e400").contains("the number 1e400 is past what a float holds"));
         assert!(j("-1e-400").contains("past what a float holds"));
         assert_eq!(j("0e-400"), "0.0");

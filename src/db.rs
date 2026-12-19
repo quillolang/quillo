@@ -128,6 +128,17 @@ pub enum DbSlot {
     Shards(Arc<Vec<usize>>),
 }
 
+impl DbSlot {
+    /// Whether it was opened with `{ raw: true }` (`Backend::keep_raw`); each shard says so itself.
+    fn is_raw(&self) -> bool {
+        match self {
+            DbSlot::One(b) => b.is_raw(),
+            DbSlot::PerTenant(t) => t.raw,
+            DbSlot::Shards(_) => false,
+        }
+    }
+}
+
 // ---- replicas -------------------------------------------------------------------------------
 
 /// A database's read replicas (`db.open(primary, { replicas: [...] })`):
@@ -197,6 +208,8 @@ pub struct TenantDbs {
     /// tenant's connection is held to that file's confirmed hosts and paths (FEEDBACK83.md, Q-1300,
     /// found in review 2; branch feedback82-85).
     held: u32,
+    /// `{ raw: true }`: each tenant's is opened so (`Backend::keep_raw`).
+    raw: bool,
     /// In `quillo test`, the tenants `new_tenant` made, whose databases are in memory: a second
     /// claim of a name is refused as on disk, and no file is made (FEEDBACK107.md, Q-1581, found in
     /// the third review; branch feedback107-109).
@@ -216,7 +229,7 @@ impl TenantDbs {
             Target::Text(t) => t.split_once('?').and_then(|(_, q)| q.split('&').find_map(|p| p.strip_prefix("open_tenants=")?.parse().ok())),
             Target::Fn(_) => None,
         };
-        TenantDbs { target, open: Mutex::new(Default::default()), migrations: Mutex::new(None), most_open, held: 0, claimed: Mutex::new(Default::default()) }
+        TenantDbs { target, open: Mutex::new(Default::default()), migrations: Mutex::new(None), most_open, held: 0, raw: false, claimed: Mutex::new(Default::default()) }
     }
 
     fn template(&self) -> Option<&str> {
@@ -3744,7 +3757,7 @@ fn open_backend_as(it: &mut Interp, target: &str, make: bool, tenant: bool) -> R
                 return Err(why);
             }
         }
-        return connect(":memory:").map(|c| Arc::new(Backend::Sqlite(Mutex::new(c)))).map_err(|e| e.to_string());
+        return connect(":memory:").map(|c| Arc::new(Backend::Sqlite(driver::Lite::new(c)))).map_err(|e| e.to_string());
     }
     if let Some(d) = driver::server_of(target) {
         let url = target.to_string();
@@ -3780,7 +3793,7 @@ static SQLITE_OPEN: Mutex<Vec<std::sync::Weak<Backend>>> = Mutex::new(Vec::new()
 /// A SQLite connection as the program's database, noted for `close_all`. Opening only: no query
 /// pays for it.
 fn kept(c: Connection) -> Arc<Backend> {
-    let b = Arc::new(Backend::Sqlite(Mutex::new(c)));
+    let b = Arc::new(Backend::Sqlite(driver::Lite::new(c)));
     let mut open = SQLITE_OPEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     open.retain(|w| w.strong_count() > 0);
     open.push(Arc::downgrade(&b));
@@ -4059,6 +4072,9 @@ fn tenant_backend(it: &mut Interp, dbs: &Arc<TenantDbs>) -> Result<Arc<Backend>,
         }
         b => b.map_err(|e| format!("tenant {}: {}", name, e))?,
     };
+    if dbs.raw {
+        b.keep_raw();
+    }
     let is_default = matches!(&*it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner), Some(DbSlot::PerTenant(t)) if Arc::ptr_eq(t, dbs));
     let dir = dbs.migrations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().or_else(|| if is_default { it.site.migrations.clone().map(|d| (d, None)) } else { None });
     if let Some((dir, by)) = dir {
@@ -4715,26 +4731,51 @@ fn to_sql(v: &Value) -> rusqlite::types::ToSqlOutput<'_> {
 }
 
 /// What a SQLite column's declared type says about reading it.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Col {
     Plain,
     /// `boolean` or `bool`.
     Bool,
     /// `decimal(12,2)`, `decimal_text`, `money`, `numeric(12,2)`: read as
     /// decimals. A bare `numeric` is SQLite's name for any number, and
-    /// stays one.
-    Dec,
+    /// stays one. With the scale it declares, 0 for none.
+    Dec(u8),
+    /// `json` or `jsonb`: the value its text is, as PostgreSQL gives it (read by `rows`).
+    Json,
 }
 
-fn col_kind(decl: Option<&str>) -> Col {
+/// `raw`: the forms SQLite keeps, of a database opened with `{ raw: true }`: no scale, and JSON as
+/// its text (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+fn col_kind(decl: Option<&str>, raw: bool) -> Col {
     let t = decl.unwrap_or("").trim().to_ascii_lowercase();
     if t.starts_with("bool") {
         Col::Bool
     } else if ["decimal", "money", "dec(", "numeric("].iter().any(|p| t.starts_with(p)) || t == "dec" {
-        Col::Dec
+        Col::Dec(if raw { 0 } else { declared_scale(&t) })
+    } else if !raw && (t == "json" || t == "jsonb") {
+        Col::Json
     } else {
         Col::Plain
     }
+}
+
+/// The 2 of `decimal(10, 2)`: 0 where none is written, or none a decimal can have.
+fn declared_scale(t: &str) -> u8 {
+    let scale = t.split_once('(').and_then(|(_, r)| r.split_once(')')).and_then(|(r, _)| r.split_once(',')).map(|(_, s)| s.trim());
+    scale.and_then(|s| s.parse().ok()).filter(|n| *n <= 28).unwrap_or(0)
+}
+
+/// A decimal with its column's scale, as the other databases give it: SQLite keeps 9.90 as the real
+/// 9.9. One with more digits than declared, which the others round as they store it, stays as SQLite
+/// kept it, and so does one with no room for the zeros.
+#[inline]
+fn at_scale(d: crate::decimal::Dec, scale: u8) -> Value {
+    let more = u32::from(scale).saturating_sub(d.scale());
+    if more == 0 {
+        return Value::Dec(d);
+    }
+    let wide = 10i128.checked_pow(more).and_then(|p| d.mantissa().checked_mul(p)).and_then(|m| crate::decimal::Dec::new(m, u32::from(scale)));
+    Value::Dec(wide.unwrap_or(d))
 }
 
 /// SQLite has no booleans: `true` is stored as 1. In a column declared
@@ -4743,7 +4784,7 @@ fn col_kind(decl: Option<&str>) -> Col {
 ///
 /// Nor has it decimals. A column declared `decimal(12,2)` (or
 /// `numeric(12,2)`, `money`) comes back as decimals, from what SQLite kept: text exactly, an
-/// integer, or a real through its shortest text. Such a column has NUMERIC
+/// integer, or a real through its shortest text, with the scale it declares. Such a column has NUMERIC
 /// affinity, so SQLite turns "0.10" into the real 0.1 (and more than 15
 /// digits are rounded); one declared `decimal_text` has TEXT affinity and
 /// keeps the digits as written.
@@ -4751,15 +4792,22 @@ fn from_sql(v: ValueRef, kind: Col) -> Value {
     match v {
         ValueRef::Null => Value::Nil,
         ValueRef::Integer(n @ (0 | 1)) if kind == Col::Bool => Value::Bool(n == 1),
-        ValueRef::Integer(n) if kind == Col::Dec => Value::Dec(crate::decimal::Dec::from_i64(n)),
-        ValueRef::Real(f) if kind == Col::Dec => crate::decimal::Dec::from_f64(f).map_or(Value::Float(f), Value::Dec),
-        ValueRef::Text(t) if kind == Col::Dec => {
-            let s = String::from_utf8_lossy(t);
-            crate::decimal::Dec::parse(s.trim()).map_or_else(|| Value::str(&*s), Value::Dec)
-        }
-        ValueRef::Integer(n) => Value::Int(n),
+        ValueRef::Integer(n) => match kind {
+            Col::Dec(scale) => at_scale(crate::decimal::Dec::from_i64(n), scale),
+            _ => Value::Int(n),
+        },
         // -0 as 0.0, as every database is given (FEEDBACK55.md, Q-735; branch feedback55).
-        ValueRef::Real(f) => Value::Float(f + 0.0),
+        ValueRef::Real(f) => match kind {
+            Col::Dec(scale) => crate::decimal::Dec::from_f64(f).map_or(Value::Float(f), |d| at_scale(d, scale)),
+            _ => Value::Float(f + 0.0),
+        },
+        ValueRef::Text(t) if matches!(kind, Col::Dec(_)) => {
+            let s = String::from_utf8_lossy(t);
+            match (crate::decimal::Dec::parse(s.trim()), kind) {
+                (Some(d), Col::Dec(scale)) => at_scale(d, scale),
+                _ => Value::str(&*s),
+            }
+        }
         // Checked as UTF-8 first: what is valid needs no copy by the lossy way (2026-11-09).
         ValueRef::Text(t) => match std::str::from_utf8(t) {
             Ok(s) => Value::str(s),
@@ -4948,7 +4996,7 @@ fn cell_room(v: &ValueRef) -> Result<(), String> {
     crate::httpd::making(n).map_err(|_| ROWS_OVER.to_string())
 }
 
-pub(crate) fn rows(conn: &Connection, sql: &str, params: &[Value], limit: Option<usize>) -> Result<Vec<Value>, String> {
+pub(crate) fn rows(conn: &Connection, sql: &str, params: &[Value], limit: Option<usize>, raw: bool) -> Result<Vec<Value>, String> {
     // Compiled once and kept, as a statement made again and again is (a row read by its key per
     // request, an insert in a loop): faster than Python's sqlite3 there too (branch
     // feedback40-43). Kept for the code that runs it (`compiled_as`).
@@ -4963,13 +5011,14 @@ pub(crate) fn rows(conn: &Connection, sql: &str, params: &[Value], limit: Option
     while let Some(row) = rows.next().map_err(|e| sqlite_failed(conn, sql, params, e))? {
         let cols = cols.get_or_insert_with(|| {
             let st: &rusqlite::Statement = row.as_ref();
-            st.columns().map(|c| (Key::new(c.name()), col_kind(c.decl_type()))).collect()
+            st.columns().map(|c| (Key::new(c.name()), col_kind(c.decl_type(), raw))).collect()
         });
         let mut m = Map::with_capacity_and_hasher(cols.len(), Default::default());
         for (i, (c, kind)) in cols.iter().enumerate() {
             let cell = row.get_ref(i).map_err(|e| e.to_string())?;
             cell_room(&cell)?;
-            m.insert(c.clone(), from_sql(cell, *kind));
+            let v = from_sql(cell, *kind);
+            m.insert(c.clone(), if *kind == Col::Json { driver::json_text_cell(v)? } else { v });
         }
         // The rows' list held as it grows: a recursive query of 300,000 rows made them all under a
         // 1 MB limit (Q-977, found in review).
@@ -5188,13 +5237,27 @@ fn slot_for(it: &mut Interp, args: &[Value], f: &str, line: u32) -> Result<Resul
     let held = crate::confirm::held_id(it.cur_file.as_deref());
     // `{ replicas: [...] }`: read replicas of a database (one, not one per tenant).
     // What a `database` declaration says with no options is its name alone (`declared_name`).
+    let mut raw = false;
     if let Some(opts) = args.get(1).filter(|o| !matches!(o, Value::Map(m) if m.len() == 1 && m.contains_key(AS_KEY))) {
         let Value::Map(o) = opts else {
             return fail(line, format!("`{}`'s options are a map, like {{ replicas: [url, ...] }}", f));
         };
-        if let Some(k) = o.keys().find(|k| k.as_str() != "replicas" && k.as_str() != AS_KEY) {
-            return fail(line, format!("`{}` has no option `{}` (replicas)", f, k.as_str()));
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "replicas" | "raw" | AS_KEY)) {
+            return fail(line, format!("`{}` has no option `{}` (replicas, raw)", f, k.as_str()));
         }
+        raw = match o.get("raw") {
+            None | Some(Value::Nil) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => return fail(line, format!("`raw` is true or false, got {}", other.type_name())),
+        };
+    }
+    let as_it_is = |b: Arc<Backend>| {
+        if raw {
+            b.keep_raw();
+        }
+        b
+    };
+    if let Some(Value::Map(o)) = args.get(1).filter(|o| matches!(o, Value::Map(m) if m.contains_key("replicas"))) {
         let urls: Vec<String> = match o.get("replicas") {
             Some(Value::List(l)) if l.iter().all(|u| matches!(u, Value::Str(_) | Value::Css(_))) => l.iter().map(|u| u.display()).collect(),
             Some(Value::Nil) | None => Vec::new(),
@@ -5208,13 +5271,13 @@ fn slot_for(it: &mut Interp, args: &[Value], f: &str, line: u32) -> Result<Resul
             return fail(line, format!("`{}`: replicas are of a PostgreSQL or MySQL database, not SQLite", f));
         }
         let b = match open_held(it, &primary, held) {
-            Ok(b) => b,
+            Ok(b) => as_it_is(b),
             Err(e) => return Ok(Err(e)),
         };
         let mut list = Vec::new();
         for u in &urls {
             match open_held(it, u, held) {
-                Ok(r) => list.push(r),
+                Ok(r) => list.push(as_it_is(r)),
                 // Named without its user and password, as `db.connect`'s errors are: the URL
                 // went to the log whole (FEEDBACK51.md, Q-659; branch feedback51-fixes).
                 Err(e) => return Ok(Err(format!("replica {}: {}", target_label(&it.base_dir, u), e))),
@@ -5232,15 +5295,15 @@ fn slot_for(it: &mut Interp, args: &[Value], f: &str, line: u32) -> Result<Resul
             if is_server_url(t) {
                 return Ok(Err("tests cannot connect to a live database by default (postgres/mysql disabled in `quillo test`)".into()));
             }
-            Ok(open_held(it, ":memory:", held).map(DbSlot::One))
+            Ok(open_held(it, ":memory:", held).map(as_it_is).map(DbSlot::One))
         }
         Some(Value::Str(t) | Value::Css(t)) if t.contains("{tenant}") => {
             tenant_template(&it.base_dir, t);
-            Ok(Ok(DbSlot::PerTenant(Arc::new(TenantDbs { held, ..TenantDbs::new(Target::Text(t.to_string())) }))))
+            Ok(Ok(DbSlot::PerTenant(Arc::new(TenantDbs { held, raw, ..TenantDbs::new(Target::Text(t.to_string())) }))))
         }
-        Some(Value::Str(t) | Value::Css(t)) => Ok(open_held(it, t, held).map(DbSlot::One)),
+        Some(Value::Str(t) | Value::Css(t)) => Ok(open_held(it, t, held).map(as_it_is).map(DbSlot::One)),
         // Where each tenant's database is, opened when its tenant first uses it.
-        Some(fv @ (Value::Func(_) | Value::Builtin(..))) => Ok(Ok(DbSlot::PerTenant(Arc::new(TenantDbs { held, ..TenantDbs::new(Target::Fn(fv.clone())) })))),
+        Some(fv @ (Value::Func(_) | Value::Builtin(..))) => Ok(Ok(DbSlot::PerTenant(Arc::new(TenantDbs { held, raw, ..TenantDbs::new(Target::Fn(fv.clone())) })))),
         other => fail(
             line,
             format!("`{}` expects a path, a URL, or a function giving one for each tenant, got {}", f, other.map_or("nothing", |v| v.type_name())),
@@ -5470,6 +5533,13 @@ fn db_connect(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             statements_of(it);
             if let Err(e) = conn_ok(it, Some(i)) {
                 return Ok(db_err(e));
+            }
+            // One connection gives one form (Q-494): the other asked of it was left out in silence.
+            let is_raw = it.db_conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(i).is_some_and(|(_, s)| s.is_raw());
+            if let Some(Value::Map(o)) = args.get(1) {
+                if matches!(o.get("raw"), Some(Value::Bool(b)) if *b != is_raw) {
+                    return fail(line, format!("`db.connect`: this database is open already, {} `raw: true`: every use of it gives the same forms", if is_raw { "with" } else { "without" }));
+                }
             }
             return Ok(connection(i));
         }
@@ -7190,7 +7260,7 @@ fn select_read(
     let change = catalog_changing(it, &b, scan);
     let res = match &*b {
         // As `db.exec`'s (FEEDBACK49.md, Q-603; branch feedback86-89).
-        Backend::Sqlite(m) => sqlite_released(it, m, |c| tx_gone(&b, c).and_then(|_| rows(c, &sql, &params, limit))),
+        Backend::Sqlite(m) => sqlite_released(it, m, |c| tx_gone(&b, c).and_then(|_| rows(c, &sql, &params, limit, b.is_raw()))),
         _ => {
             let sql = sql.clone();
             if alone { isolated_run(it, &b, move |c| c.query(&sql, &params, limit)) } else { server_query(it, &b, Some(scan), sql, params, limit) }
@@ -7825,7 +7895,7 @@ fn apart(it: &mut Interp, b: &Arc<Backend>, sql: String, params: Vec<Value>) -> 
             let c = m.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let _own = OwnSql::enter();
             if sql.trim_start().to_ascii_lowercase().starts_with("select") {
-                rows(&c, &sql, &params, None)
+                rows(&c, &sql, &params, None, true)
             } else {
                 let mut stmt = c.prepare(&sql).map_err(|e| e.to_string())?;
                 bind(&mut stmt, &sql, &params)?;

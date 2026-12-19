@@ -6637,9 +6637,9 @@ fn json_text_given_for_a_json_column_is_stored_as_json() {
         assert_eq!(ev(&mut it, r#"db.exec("insert into items (id, doc) values (3, ?)", "[1, \"é\"]").changes"#), "1", "{}", kind);
         assert_eq!(back(&mut it, 3), r#"[1, "é"]"#, "{}", kind);
         assert_eq!(ev(&mut it, r#"db.exec("insert into items (id, doc) values (4, ?)", "\"just text\"").changes"#), "1", "{}", kind);
-        // PostgreSQL's jsonb gives the string; the others the JSON text, quotes and all.
-        let text = if *kind == "postgres" { r#""just text""# } else { r#"""just text"""# };
-        assert_eq!(ev(&mut it, "db.one(\"select doc from items where id = 4\").doc"), text, "{}: a JSON string", kind);
+        // The string, from each: SQLite and MariaDB gave the JSON text, quotes and all, until
+        // FEEDBACK43.md, Q-494 (decided 2026-11-02; branch feedback43-drivers).
+        assert_eq!(ev(&mut it, "db.one(\"select doc from items where id = 4\").doc"), r#""just text""#, "{}: a JSON string", kind);
         if *kind == "postgres" {
             assert_eq!(ev(&mut it, r#"db.exec("insert into items (id, doc) values (5, ?::jsonb)", json.stringify({ sku: "c3" })).changes"#), "1");
             assert_eq!(ev(&mut it, r#"db.query("select jsonb_typeof(doc) as t, doc->>'sku' as sku from items where id in (1, 4, 5) order by id")"#), r#"[{ t: "object", sku: "a1" }, { t: "string", sku: null }, { t: "object", sku: "c3" }]"#);
@@ -6692,13 +6692,12 @@ fn a_whole_dec_inside_json_is_a_number() {
         let mut it = on_db(url, &format!("db.exec(\"create table jd (id int, j {})\")\n", col));
         assert_eq!(ev(&mut it, "db.exec(\"insert into jd values (1, ?)\", { d: 18446744073709551615m, m: 12.50m, n: [5m, -7m] }).changes"), "1", "{}", kind);
         let j = ev(&mut it, "let j = db.one(\"select j from jd\").j\nlet m = type_of(j) == \"str\" ? json.parse(j) : j\n[m.d, m.m, m.n]");
+        // From each, since a `json` column is its value on SQLite and MariaDB too (FEEDBACK43.md, Q-494,
+        // decided 2026-11-02; branch feedback43-drivers): json.parse of its text gave a float.
+        assert_eq!(j, r#"[18446744073709551615m, "12.50", [5, -7]]"#, "{}", kind);
         if *kind == "postgres" {
-            assert_eq!(j, r#"[18446744073709551615m, "12.50", [5, -7]]"#);
             // Written back, it finds its row.
             assert_eq!(ev(&mut it, "let j = db.one(\"select j from jd\").j\ndb.one(\"select count(*) as n from jd where j = ?\", j).n"), "1");
-        } else {
-            // json.parse reads a number past an int as a float; the text holds the number.
-            assert_eq!(ev(&mut it, "let j = db.one(\"select j from jd\").j\ntype_of(j) == \"str\" ? (j | contains(\"18446744073709551615\")) : j"), "true", "{}", kind);
         }
     }
 }

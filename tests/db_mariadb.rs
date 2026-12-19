@@ -135,8 +135,8 @@ fn every_type_comes_back_as_a_value() {
     eval(&mut it, "db.exec(\"create table b (f tinyint(1), n tinyint(2), r float, j json)\")");
     eval(&mut it, "db.exec(\"insert into b values (1, 1, 1.5, '{}')\")");
     assert_eq!(eval(&mut it, "db.one(\"select f, n, r from b\")"), "{ f: true, n: 1, r: 1.5 }");
-    // MariaDB's JSON is text.
-    assert_eq!(eval(&mut it, "db.one(\"select j from b\").j"), "\"{}\"");
+    // MariaDB's JSON, text there, is its value (FEEDBACK43.md, Q-494, decided 2026-11-02; branch feedback43-drivers).
+    assert_eq!(eval(&mut it, "db.one(\"select j from b\").j"), "{}");
 }
 
 #[test]

@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-**Upgrading:** a Quillo built from source with `--no-default-features` now has PostgreSQL only with `--features postgres`, as it has MySQL only with `--features mysql`; it was always in. The released builds have both.
+**Upgrading:** a column declared `json` on SQLite and MariaDB now reads as the map or list it holds, not its text. Take out `json.parse(row.meta)`, which is refused for a value already read, or open the database with `{ raw: true }` to keep the text (`db.open("app.db", { raw: true })`). A table field declared `str` over such a column needs its type changed too. A column declared `decimal(10, 2)` on SQLite reads `9.90m`, not `9.9m`.
+
+A Quillo built from source with `--no-default-features` now has PostgreSQL only with `--features postgres`, as it has MySQL only with `--features mysql`; it was always in. The released builds have both.
 
 ### Added
 
@@ -11,9 +13,12 @@
 - **A database moves while the program runs** (`FEEDBACK43`, `Q-494`): `db.switch("analytics", url)`, or a changed `ANALYTICS_URL` in the program's `.env` under `--reload`. The new one is opened and migrated first, and a failure leaves the old one in place. Every instance moves, open pages ask again, and an open transaction ends where it began.
 - **A reload reads the program's `.env` again** (`FEEDBACK43`, `Q-494`), and the file's change makes one, under `--reload` and `--watch`. What the environment sets still wins.
 
+- **A row reads the same from every database** (`FEEDBACK43`, `Q-494`). A `json` column is the value it holds on SQLite and MariaDB too, where it was text, and a `decimal(10, 2)` column of SQLite keeps its two decimals. `{ raw: true }`, given to `db.open`, `db.connect`, `database` or `db.switch`, gives each database's own forms as before.
+
 ### Fixed
 
 - **Connections stay on their own databases when `db.system` is called again** (`FEEDBACK43`, `Q-2210`). With `let a = db.connect("a.db")` and `let b = db.connect("b.db")` made after a first `db.system(...)`, a second one left `a.query` asking `b.db`, and writing to it, with no error.
+- **A JSON column's value is held to `--max-memory`** (found with `FEEDBACK43`, `Q-494`). On PostgreSQL and MySQL only its text was compared with the limit, and a list of 200,000 numbers takes eight times its text; now each list and map is, as it is made, on every database.
 - **A transaction ends on the database it began on** (`FEEDBACK43`, `Q-494`). On PostgreSQL and MySQL, where another request called `db.open` meanwhile, its later statements ran on the new database, outside any transaction.
 
 ### Changed

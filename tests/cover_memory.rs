@@ -666,6 +666,32 @@ fn sqlite_blobs_are_held_by_the_text_they_make() {
     }
 }
 
+/// A `json` column's value is held as it is made, not as its text alone: 400 KB of `[0,0,...]` makes
+/// a list of 3 MB, which ends the script under 1 MB on each database, and so do maps; under 16 MB
+/// they are made, and a small one is under both (src/driver.rs `json_cell`, `json_text_cell`;
+/// found with FEEDBACK43.md, Q-494; branch feedback43-drivers).
+#[test]
+fn a_json_columns_value_is_held_as_it_is_made() {
+    let d = dir("jsoncol", &[]);
+    let _gone = Gone(d.clone());
+    let (pg, my) = (support::postgres("cover-json"), support::mariadb("cover-json"));
+    let mut urls = vec![("lite", "j.db".to_string())];
+    urls.extend(pg.as_ref().map(|p| ("pg", p.url.clone())));
+    urls.extend(my.as_ref().map(|m| ("my", m.url("cover_json"))));
+    for (name, url) in &urls {
+        let made = format!("db.open(\"{}\")\nlet fill = (s) => {{ db.exec(\"drop table if exists t\"); db.exec(\"create table t (a json)\"); db.exec(\"insert into t values (?)\", s); null }}\n", url);
+        for (kind, text) in [("list", "\"[0\" + \",0\".repeat(200000) + \"]\""), ("maps", "\"[{}\" + \",{}\".repeat(100000) + \"]\"")] {
+            let (code, _, err) = script(&d, "fill.qwe", &format!("{}fill({})\n", made, text), &[]);
+            assert_eq!(code, Some(0), "{} {}: {}", name, kind, err);
+            let src = format!("db.open(\"{}\")\nlet a = db.one(\"select a from t\").a\nprint(len(a))\n", url);
+            let n = if kind == "list" { "200001" } else { "100001" };
+            refused_then_given(&d, &[(&format!("{}-{}", name, kind), &src, 2, n)]);
+        }
+        let (code, out, err) = script(&d, "small.qwe", &format!("{}fill(\"[0\" + \",0\".repeat(1000) + \"]\")\nprint(len(db.one(\"select a from t\").a))\n", made), &["--max-memory", "1MB"]);
+        assert_eq!((code, out.trim()), (Some(0), "1001"), "{}: {}", name, err);
+    }
+}
+
 /// MariaDB's rows are held as they are read: a text of 2 MB and 40,000 rows each end the script
 /// under 1 MB, and under 16 MB both are made; on a server of one connection, the rest of a refused
 /// result is read and dropped, and the next request's query on it answers (src/my.rs `query`;

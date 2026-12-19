@@ -8985,7 +8985,9 @@ SQLite has no decimals. A decimal is stored as its text, and a column declared
 `decimal(12, 2)`, `numeric(12, 2)` or `money` is read back as decimals (a bare `numeric`,
 SQLite's name for any number, gives numbers as before). But such a column has
 NUMERIC affinity: SQLite turns "0.10" into the real 0.1 (and rounds past 15 digits), so
-the scale is lost and large amounts are not exact. For exact amounts, declare the
+large amounts are not exact. The scale the column declares is put back as it is read:
+`9.90` in a `decimal(12, 2)` reads `9.90m`, as on the others *(since 0.9.7: it was `9.9m`)*;
+one with more digits than declared is not rounded. For exact amounts, declare the
 column `decimal_text` (TEXT affinity: SQLite keeps the digits as written, and Quillo
 still reads them as decimals), or keep whole minor units (`amount_cents integer`; see
 `money.to_minor`). SQL's own sums and ordering do not work on text: `max` of a
@@ -9723,6 +9725,22 @@ puts the copy beside it from any folder. SQLite `attach` and `vacuum into` are c
 program's folder (and [`--allow-path`](#options-of-quillo-run)), cannot attach another tenant's
 database, and are additionally held per file when a `quillo.confirmed` *(since 0.8.11)* is in force (see [What a program reaches](#what-a-program-reaches)).
 
+**One form for each value** *(since 0.9.7)*. A row reads the same from SQLite, PostgreSQL, MySQL
+and MariaDB, so moving a database changes nothing a page shows:
+
+- a column declared `json` (or `jsonb`) is the value it holds, a map, a list or any other:
+  `db.one("select meta from events").meta.tags`. On SQLite, which takes any text there, text
+  that is not JSON stays text. Do not `json.parse` it: that is refused, as it is read already.
+- a column declared `decimal(10, 2)` has its two decimals, `9.90m`.
+- Two things a database does not say of a column, so they differ still: what SQL works out
+  (`max(price)`, `(select meta from ...)`) is a plain number or text on SQLite, and JSON worked
+  out, or read through a view, is text on MariaDB; and a whole number in `decimal(10, 0)` is `9m` on SQLite, `9` on the
+  others. A `timestamp` reads `2026-11-02T15:00:00` from PostgreSQL, and with a space from the
+  others. MariaDB before 10.4.3 does not say which columns are `json`: they are text.
+- `{ raw: true }` gives what the database itself does, as before 0.9.7: `db.open(url, { raw: true
+  })`, `database old = url, { raw: true }`, and `db.connect` and `db.switch` too. It holds for
+  every query on that database.
+
 **PostgreSQL:**
 
 - Placeholders can be `?`, `:name` (with a map) or Postgres's own `$1`; the first two
@@ -9851,7 +9869,7 @@ PostgreSQL (cargo build --features postgres)`.
   read as SQL). Statements are prepared, so values never become SQL text.
 - Values convert both ways: numbers, text, `tinyint(1)` as booleans when it holds 0 or 1
   (another value is an int), `decimal` as [decimals](#decimals), MySQL's `json` as maps
-  and lists (MariaDB's JSON is text: `json.parse` it), `BIT(n)` as its digits
+  and lists (MariaDB's too), `BIT(n)` as its digits
   (`"00000101"`, as PostgreSQL's `bit`), which it takes back, and dates and times as
   text (`2026-10-27 14:30:00`, with a space and no zone; `TIME` as `HH:MM:SS`, hours past
   24 too). A `FLOAT` reads as the shortest float that prints the same, and a value a

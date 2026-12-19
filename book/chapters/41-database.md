@@ -679,6 +679,12 @@ prefixes, and how many databases stay open at once.
 
 ## Engines
 
+A row reads the same from each *(since 0.9.7)*: a column declared `json` is the map or list it
+holds, and one declared `decimal(10, 2)` has its two decimals, `9.90m`, on SQLite too. What SQL
+works out (`max(price)`) is a plain number or text on SQLite, and a `timestamp` has a `T` from
+PostgreSQL and a space from the others. `db.open(url, { raw: true })` gives each database's own
+forms; `database` and `db.connect` take it too.
+
 ### SQLite
 
 Built in, nothing to install: the database runs inside the server process, in a file
@@ -741,7 +747,7 @@ seconds before a write fails as a conflict.
   comments; `/*! */` and MariaDB's `/*M! */`, which the server runs, are read as SQL).
 - Values convert both ways: numbers, text, `tinyint(1)` as booleans when it holds 0 or 1
   (another value is an int), `decimal` as decimals, MySQL's `json` as maps and lists
-  (MariaDB's JSON is text: `json.parse` it), `BIT(n)` as its digits (`"00000101"`),
+  (MariaDB's too), `BIT(n)` as its digits (`"00000101"`),
   which it takes back, dates and times as text (`2026-10-27 14:30:00`). An unsigned
   value or an id past 2^63 is a decimal (`9223372036854775808m`), and a `FLOAT` reads
   as the shortest float that prints the same. `last_id` is the new row's

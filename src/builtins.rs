@@ -3684,6 +3684,11 @@ pub(crate) fn content_type(t: &str, f: &str, line: u32) -> Result<String, Ctrl> 
 }
 
 fn json_parse(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    // A `json` column of SQLite and MariaDB was text to parse, and is its value now
+    // (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+    if let Some(v @ (Value::List(_) | Value::Map(_))) = args.first() {
+        return fail(line, format!("{}: a `json` column is read already, so use it as it is", arg_refused("json.parse", 0, "a str", Some(v))));
+    }
     let s = s_arg(&args, 0, "json.parse", line)?;
     // Each list, map and text it makes held to `--max-memory` as it is made (FEEDBACK71.md,
     // Q-977; branch security).

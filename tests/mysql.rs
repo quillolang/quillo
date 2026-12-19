@@ -322,11 +322,9 @@ fn mysql() {
         eval(&mut it, "[db.query(\"select amount from money order by id\") | map((r) => r.amount), db.one(\"select sum(amount) as s, sum(n) as n from money\"), db.one(\"select cast(? as decimal(10,2)) * 3 as t\", 0.10m).t]"),
         "[[0.1000m, 12345678901234567890.1234m], { s: 12345678901234567890.2234m, n: -1 }, 0.30m]"
     );
-    // MariaDB keeps JSON as text; MySQL gives it back as a value.
-    let data = eval(&mut it, "db.one(\"select data from things\").data");
-    let is_mariadb = eval(&mut it, r#"db.one("select version() as v").v"#).to_ascii_lowercase().contains("mariadb");
-    let want_data = if is_mariadb { r#""{\"tags\":[\"x\"]}""# } else { r#"{ tags: ["x"] }"# };
-    assert_eq!(data, want_data, "{}", data);
+    // Its value, from MySQL and from MariaDB, which keeps JSON as text and gave that until
+    // FEEDBACK43.md, Q-494 (decided 2026-11-02; branch feedback43-drivers).
+    assert_eq!(eval(&mut it, "db.one(\"select data from things\").data"), r#"{ tags: ["x"] }"#);
     // Placeholders: `?`, and `:name` with a map.
     assert_eq!(eval(&mut it, r#"db.one("select name from things where id = :id and name = :name", { id: 1, name: "Ada" }).name"#), r#""Ada""#);
     assert_eq!(eval(&mut it, r#"db.one("select ':no' as s, ? + ? as sum", 2, 3)"#), r#"{ s: ":no", sum: 5 }"#);
