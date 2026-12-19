@@ -385,3 +385,40 @@ fn q1753_a_form_the_page_prevents_is_not_sent() {
     assert_eq!(v["document stops"], sent, "{v}");
     assert_eq!(v["twice"], 2, "{v}");
 }
+
+/// The script says which page the window has, as it starts and as the page is shown again as it
+/// was: what the page before it left open is closed by that (tests/feedback111_bridge.rs). Its
+/// number is the part its connections' numbers begin with; a frame says nothing, as its page is
+/// still there (FEEDBACK111.md, Q-1754; branch phone-finish).
+#[test]
+fn q1754_a_page_says_it_is_there_and_a_frame_does_not() {
+    let Some(v) = in_chrome(
+        "page",
+        "bridge",
+        &format!(
+            r#"const first = msgs.slice();
+    window.dispatchEvent(new PageTransitionEvent("pageshow", {{ persisted: false }}));
+    const fresh = msgs.length;
+    window.dispatchEvent(new PageTransitionEvent("pageshow", {{ persisted: true }}));
+    const back = msgs.slice(fresh);
+    let wire;
+    document.dispatchEvent(new CustomEvent("quillo-wire", {{ detail: (w) => {{ wire = w; }} }}));
+    wire.socket("/_quillo/live");
+    const opened = msgs[msgs.length - 1];
+    const f = document.createElement("iframe"); document.body.appendChild(f);
+    const framed = []; f.contentWindow.__post = (m) => framed.push(m);
+    f.contentWindow.eval({});
+    return {{ first, fresh, back, opened, framed }};"#,
+            serde_json::json!(quillo::embed::shell_js("window.__post", "bridge"))
+        ),
+    ) else {
+        return;
+    };
+    let id = v["first"][0]["id"].as_u64().unwrap();
+    assert_eq!(v["first"], serde_json::json!([{ "op": "page", "id": id }]), "{v}");
+    assert_eq!(id % (1 << 20), 0, "{v}");
+    assert_eq!(v["fresh"], 1, "{v}");
+    assert_eq!(v["back"], v["first"], "{v}");
+    assert_eq!((v["opened"]["op"].as_str(), v["opened"]["id"].as_u64().map(|n| n >> 20)), (Some("open"), Some(id >> 20)), "{v}");
+    assert_eq!(v["framed"], serde_json::json!([]), "{v}");
+}

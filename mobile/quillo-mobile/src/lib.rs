@@ -63,12 +63,10 @@ pub extern "system" fn Java_org_quillolang_app_Quillo_start<'l>(
 // connections, and bodies the scheme cannot carry) to `quillo_bridge`; what the program sends
 // back through the bridge is taken, one message at a time, with `quillo_bridge_next`.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 static PROGRAM: OnceLock<quillo::embed::Program> = OnceLock::new();
-static OUTBOX: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-static ARRIVED: Condvar = Condvar::new();
+static OUTBOX: quillo::embed::Outbox = quillo::embed::Outbox::new();
 
 fn open(bundle: &str, data: &str, main: &str, device: &str) -> Result<(), String> {
     if PROGRAM.get().is_some() {
@@ -80,18 +78,11 @@ fn open(bundle: &str, data: &str, main: &str, device: &str) -> Result<(), String
 }
 
 fn to_page() -> Arc<dyn Fn(String) + Send + Sync> {
-    Arc::new(|json: String| {
-        OUTBOX.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(json);
-        ARRIVED.notify_one();
-    })
+    Arc::new(|json: String| OUTBOX.put(json))
 }
 
 fn next_message(timeout_ms: u64) -> Option<String> {
-    let mut q = OUTBOX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if q.is_empty() {
-        q = ARRIVED.wait_timeout(q, std::time::Duration::from_millis(timeout_ms)).unwrap_or_else(std::sync::PoisonError::into_inner).0;
-    }
-    q.pop_front()
+    OUTBOX.take(std::time::Duration::from_millis(timeout_ms))
 }
 
 fn headers_of(json: &str) -> Vec<(String, String)> {

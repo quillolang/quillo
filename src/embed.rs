@@ -1049,6 +1049,13 @@ pub const SHELL_JS: &str = r#"(() => {
   const waiting = new Map(), sockets = new Map();
   const base = ((typeof crypto !== "undefined" && crypto.getRandomValues ? crypto.getRandomValues(new Uint32Array(1))[0] : Math.floor(Math.random() * 0x100000000)) & 0x7fffffff) * 0x100000;
   let next = base + 1;
+  // Which page the window has now, by the part of its numbers no other page's have: what the page
+  // before it left open is closed, where that page ended with no `pagehide` (its process ended by
+  // the system). Said again by a page shown again as it was (Back). Not by a frame, which is
+  // beside its page and not after it (FEEDBACK111.md, Q-1754; branch phone-finish).
+  const here = () => { try { if (window.top === window) post({ op: "page", id: base }); } catch (_) {} };
+  here();
+  window.addEventListener("pageshow", (e) => { if (e.persisted) here(); });
   window.addEventListener("pagehide", () => {
     for (const [id, s] of sockets) {
       if (s.readyState <= 1) { s.readyState = 2; post({ op: "close", id }); }
@@ -1301,7 +1308,16 @@ pub fn bridge_message(p: &Program, message: &str, to_page: Arc<dyn Fn(String) + 
                                 }
                             }
                         });
-                        let prev = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, BridgedConn { conn, tx: wtx, tag });
+                        let entry = BridgedConn { conn, tx: wtx, tag };
+                        let prev = {
+                            let mut map = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            // Its page ended while it was being made (Q-1754).
+                            if PAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 == Some(page_of(id)) {
+                                Some(entry)
+                            } else {
+                                map.insert(id, entry)
+                            }
+                        };
                         if let Some(old) = prev {
                             close_bridged(&p, old);
                         }
@@ -1325,6 +1341,7 @@ pub fn bridge_message(p: &Program, message: &str, to_page: Arc<dyn Fn(String) + 
                 }
             }
         }
+        "page" => page_is_here(p, id),
         "close" => {
             if let Some(removed) = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id) {
                 close_bridged(&p, removed);
@@ -1357,6 +1374,79 @@ struct BridgedConn {
 }
 
 static BRIDGED_TAG: AtomicU64 = AtomicU64::new(1);
+
+/// The page in the window, and the one before it, each by its part of its connections' numbers
+/// (`SHELL_JS`'s `base`).
+static PAGES: Mutex<(Option<u64>, Option<u64>)> = Mutex::new((None, None));
+
+/// The page a connection's number is of.
+fn page_of(id: u64) -> u64 {
+    id >> 20
+}
+
+/// A page begins in the window: every connection of another is closed, as its page's `pagehide`
+/// closes them. One whose process the system ended ran none, so its connections stayed until the
+/// app ended, each with two threads, and the program went on counting it in a channel and making
+/// live data for it (FEEDBACK111.md, Q-1754; branch phone-finish).
+fn page_is_here(p: &Program, id: u64) {
+    let page = page_of(id);
+    let gone: Vec<BridgedConn> = {
+        let mut map = BRIDGED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut pages = PAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pages.0 == Some(page) {
+            return;
+        }
+        *pages = (Some(page), pages.0);
+        let of_others: Vec<u64> = map.keys().copied().filter(|k| page_of(*k) != page).collect();
+        of_others.into_iter().filter_map(|k| map.remove(&k)).collect()
+    };
+    for c in gone {
+        close_bridged(p, c);
+    }
+}
+
+/// What waits to go to the page, for a shell that takes it a message at a time. Held to so many
+/// messages and bytes: one more waits for room on the thread that has it, so a connection whose
+/// page takes nothing stops being read, and is ended as any slow reader's is, where the queue grew
+/// for as long as the program had something to say (FEEDBACK111.md, Q-1757; branch phone-finish).
+#[derive(Default)]
+pub struct Outbox {
+    waiting: Mutex<(VecDeque<String>, usize)>,
+    arrived: Condvar,
+    room: Condvar,
+}
+
+/// An `Outbox`'s most messages, and bytes; one message larger than that goes alone.
+const OUTBOX_MESSAGES: usize = 1024;
+const OUTBOX_BYTES: usize = 16 << 20;
+
+impl Outbox {
+    pub const fn new() -> Outbox {
+        Outbox { waiting: Mutex::new((VecDeque::new(), 0)), arrived: Condvar::new(), room: Condvar::new() }
+    }
+
+    /// Puts a message last, once there is room for it.
+    pub fn put(&self, message: String) {
+        let full = |w: &mut (VecDeque<String>, usize)| !w.0.is_empty() && (w.0.len() >= OUTBOX_MESSAGES || w.1 + message.len() > OUTBOX_BYTES);
+        let mut w = self.room.wait_while(self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner), full).unwrap_or_else(std::sync::PoisonError::into_inner);
+        w.1 += message.len();
+        w.0.push_back(message);
+        drop(w);
+        self.arrived.notify_one();
+    }
+
+    /// The first message, waiting up to `within` for one.
+    pub fn take(&self, within: std::time::Duration) -> Option<String> {
+        let w = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut w = self.arrived.wait_timeout_while(w, within, |w| w.0.is_empty()).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        let m = w.0.pop_front()?;
+        w.1 -= m.len();
+        drop(w);
+        // Each that waits looks for itself: they wait for rooms of different sizes.
+        self.room.notify_all();
+        Some(m)
+    }
+}
 
 /// Closes a bridged connection without blocking the caller if its writer queue is full.
 fn close_bridged(p: &Program, entry: BridgedConn) {
