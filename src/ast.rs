@@ -123,21 +123,84 @@ impl Ty {
 /// another program, is a Rust file's to declare: no builtin needs it, and a policy can refuse it
 /// (FEEDBACK83.md, Q-1308; branch feedback82-85).
 pub const EFFECTS: &[&str] = &["db", "http", "fs", "env", "time", "random", "net", "run"];
-/// A set of effects, one bit each: sixteen, with room for more than the eight there are
-/// (FEEDBACK83.md, Q-1308, found in review; branch feedback82-85).
-pub type Effects = u16;
-pub const ALL_EFFECTS: Effects = ((1u32 << EFFECTS.len()) - 1) as Effects;
+/// A set of effects, one bit each, and one for each database there may be: the program's own (`db`'s
+/// bit), each one it declares (`database_bit`), and every other connection (`DB_OTHER`). `with db` is
+/// all of them and `with db.analytics` is one, so what narrows a call is one AND, as it was
+/// (FEEDBACK43.md, Q-496; branch feedback43-drivers). It was sixteen bits (FEEDBACK83.md, Q-1308).
+pub type Effects = u64;
+pub const ALL_EFFECTS: Effects = !0;
+/// The program's own database: what `db.query(...)` needs.
+pub const DB_MAIN: Effects = 1;
+/// Any database: `with db`.
+pub const DB_ANY: Effects = DB_MAIN | !((1 << EFFECTS.len()) - 1);
+/// A connection the program does not declare (`db.connect(url)`): only `with db` reaches it.
+pub const DB_OTHER: Effects = 1 << EFFECTS.len();
+/// How many databases a program may declare: a bit each.
+pub const MOST_DATABASES: usize = 63 - EFFECTS.len();
 
-pub fn effect_bit(name: &str) -> Effects {
-    EFFECTS.iter().position(|e| *e == name).map_or(0, |i| 1 << i)
+/// The bit of the database a program declares, by its place among them.
+pub fn database_bit(i: usize) -> Effects {
+    if i < MOST_DATABASES { DB_OTHER << (i + 1) } else { DB_OTHER }
 }
 
-pub fn effect_mask(names: &[String]) -> Effects {
-    names.iter().fold(0, |m, n| m | effect_bit(n))
+/// An effect by its name, `db` being every database.
+pub fn effect_bit(name: &str) -> Effects {
+    match EFFECTS.iter().position(|e| *e == name) {
+        Some(0) => DB_ANY,
+        Some(i) => 1 << i,
+        None => 0,
+    }
+}
+
+/// What a `with` allows: each effect by its name, and for `db.analytics`, what `database` says of it.
+#[inline]
+pub fn allowed_by(names: &[String], database: impl Fn(&str) -> Effects) -> Effects {
+    names.iter().fold(0, |m, n| {
+        m | match n.strip_prefix("db.") {
+            Some(d) => database(d),
+            None => effect_bit(n),
+        }
+    })
+}
+
+/// The effects of `missing` as a message names them, after a `with` of `decl` (none for one that has
+/// no say): a database by its name (`database`, by its place) where it is one of the program's, and
+/// the program's own as `db.main` where the `with` names databases one by one.
+pub fn missing_names(missing: Effects, decl: &[String], database: impl Fn(usize) -> Option<String>) -> Vec<String> {
+    let dbs = missing & DB_ANY;
+    let mut out = Vec::new();
+    if dbs & DB_OTHER != 0 {
+        out.push("db".to_string());
+    } else if dbs != 0 {
+        if dbs & DB_MAIN != 0 {
+            out.push(if decl.iter().any(|d| d.starts_with("db.")) { "db.main" } else { "db" }.to_string());
+        }
+        for i in (0..MOST_DATABASES).filter(|i| dbs & database_bit(*i) != 0) {
+            out.push(database(i).map_or_else(|| "db".to_string(), |n| format!("db.{}", n)));
+        }
+    }
+    out.extend(effect_names(missing & !DB_ANY).into_iter().map(str::to_string));
+    out
+}
+
+/// Whether a `with` that allows `mask` is why `missing` is missing, and not a policy that took away
+/// what the `with` names: it names none of them, or not the database asked for.
+pub fn says_not(mask: Effects, missing: Effects) -> bool {
+    let of_db = missing & DB_ANY & !mask != 0;
+    mask & if of_db { missing & !DB_ANY } else { missing } == 0
+}
+
+/// The effects as a catalog's record keeps them, one bit for each of `EFFECTS`; and back.
+pub fn effects_packed(m: Effects) -> u32 {
+    EFFECTS.iter().enumerate().filter(|(_, e)| m & effect_bit(e) != 0).fold(0, |p, (i, _)| p | 1 << i)
+}
+
+pub fn effects_unpacked(p: u32) -> Effects {
+    EFFECTS.iter().enumerate().filter(|(i, _)| p & (1 << i) != 0).fold(0, |m, (_, e)| m | effect_bit(e))
 }
 
 pub fn effect_names(mask: Effects) -> Vec<&'static str> {
-    EFFECTS.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, e)| *e).collect()
+    EFFECTS.iter().filter(|e| mask & effect_bit(e) != 0).copied().collect()
 }
 
 /// A short expression as it is written, for a message that says what to write instead: a name,
@@ -260,7 +323,13 @@ pub fn builtin_effect(name: &str) -> Effects {
     if name.starts_with("native:") {
         return crate::native::effects_of(name);
     }
-    let e = if name.starts_with("db.") || name == "idempotent" || name == "later.status" {
+    // Asked of `db`: the program's own. A connection's is told by the connection (`Declared::need`,
+    // `Checker::conn_need`).
+    if (name.starts_with("db.") && !matches!(name, "db.open" | "db.connect" | "db.shards" | "db.system")) || name == "idempotent" || name == "later.status" {
+        return DB_MAIN;
+    }
+    // One opened may be any.
+    let e = if name.starts_with("db.") {
         "db"
     // A site's function is a request to it (FEEDBACK51.md, Q-640; branch feedback51-fixes).
     // A push is an outbound POST to the endpoint a subscription names (FEEDBACK107.md, Q-1579;

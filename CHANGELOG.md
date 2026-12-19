@@ -7,6 +7,7 @@
 ### Added
 
 - **A program names its databases** (`FEEDBACK43`, `Q-496`): `database analytics = env("ANALYTICS_URL")`, at the top level of a file, then `analytics.query(...)`. The one named `main` is `db`, and so is the only one. Its live updates follow the name, `db@analytics:sales`, so every server agrees on them and a new host or password changes none. One that cannot be opened stops the program as it starts. `private`, `import` and `quillo confirm` treat it as any name and any connection, and `db.connect` of the same target is that database.
+- **`with db.analytics`** (`FEEDBACK43`, `Q-496`) lets a function, a route or a group of routes ask one declared database and no other, in the check and in the run; `with db.main` is the program's own. `with db` is still all of them. A program may declare 55 databases.
 
 ### Fixed
 

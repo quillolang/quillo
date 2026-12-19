@@ -1647,12 +1647,14 @@ fn a_comment_after_a_list_does_not_take_the_next_block() {
 
 // Fix 9: room for more effects than eight; `run` is one of them.
 #[test]
-fn effects_are_sixteen_bits() {
-    assert_eq!(std::mem::size_of::<quillo::ast::Effects>(), 2);
-    assert_eq!(
-        quillo::ast::ALL_EFFECTS,
-        (1 << quillo::ast::EFFECTS.len()) - 1
-    );
+fn effects_have_a_bit_each_and_room_for_the_databases() {
+    // Sixty-four since `with db.analytics` (FEEDBACK43.md, Q-496, decided 2026-11-02): `db` is every
+    // database's bit.
+    assert_eq!(std::mem::size_of::<quillo::ast::Effects>(), 8);
+    assert_eq!(quillo::ast::ALL_EFFECTS, !0);
+    for e in &quillo::ast::EFFECTS[1..] {
+        assert_eq!(quillo::ast::effect_bit(e).count_ones(), 1, "{}", e);
+    }
     assert_eq!(
         quillo::ast::effect_names(quillo::ast::effect_bit("run")),
         vec!["run"]

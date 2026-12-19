@@ -1398,9 +1398,7 @@ fn build_component_schemas(src: &str) -> Result<Vec<ComponentSchema>, String> {
                 continue;
             }
             let eff_mask = f.effects.as_ref().map(|es| {
-                es.iter()
-                    .map(|e| crate::ast::effect_bit(e) as u32)
-                    .fold(0u32, |a, b| a | b)
+                crate::ast::effects_packed(crate::ast::allowed_by(es, |_| crate::ast::effect_bit("db")))
             });
             let kind = if f.component {
                 "component"
@@ -1506,11 +1504,11 @@ pub fn pack_main(args: &[String]) -> i32 {
                 params: e.params,
                 ret: e.ret.unwrap_or_default(),
                 fails: false,
-                effects: Some(e.effects as u32),
+                effects: Some(crate::ast::effects_packed(e.effects)),
                 line: e.line,
             })
             .collect();
-        (ex, Vec::new(), parsed.effects.map(|m| m as u32))
+        (ex, Vec::new(), parsed.effects.map(crate::ast::effects_packed))
     } else {
         match build_component_schemas(&src) {
             Ok(c) => (Vec::new(), c, None),

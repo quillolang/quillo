@@ -1587,6 +1587,7 @@ The effects, and the builtins behind each:
 | Effect | Builtins |
 |---|---|
 | `db` | every `db.*` but `db.error_kind` and `db.sql_name`, and the same on a connection from `db.connect` (`analytics.query`); `idempotent`, `later.status` |
+| `db.analytics` *(since 0.9.7)* | the calls of that one database, of those the program declares (`database analytics = ...`); `db.main` is the program's own |
 | `http` | `http.*`, and calls to services |
 | `fs` | `file`, `files`, `read_file`, `write_file`, `delete_file`, `save_upload`, `check_program`, `image.info`, `image.convert`; an `http.*` call with `save:` too |
 | `env` | `env`, `args`, `stdin`, `read_line`, `exit` |
@@ -1626,6 +1627,13 @@ GET /report/day:str` is declared `with db` ``. A route without `with` may do any
 a function without it may. A job is a function given to `schedule`, so it takes `with`
 as a function does (see [Scheduled jobs](#scheduled-jobs)).
 
+- **One database of several** *(since 0.9.7)*: `with db.analytics` lets a function ask the
+  database declared as `analytics` and no other, `with db.main` the program's own (`db`, and
+  `idempotent` and tables, which use it), `with db.main, db.analytics` both. `with db` is
+  still every database, and only it allows `db.open`, `db.connect` and what they give. It
+  holds for what the function calls, as any effect does: `` `stats.query` needs the db.stats
+  effect, but `report` is declared `with db.main` ``. A name the program declares no
+  database by is an error of `quillo check`, which says the nearest one.
 - **A connection's calls** need `db` as `db`'s do: `analytics.query(...)` in a `with
   http` function is an error. On a parameter with no type, `c.query(...)` (or `.one`,
   `.exec`, `.transaction`) is a warning, since `c` may be a connection: `` `c.query` reads
@@ -10270,7 +10278,8 @@ db.transaction(() => {
   are one connection. One of its functions taken as a value stays on it wherever it is
   called: `let save = analytics.exec` then `save("insert ...")` writes to `analytics`,
   as do a shard's and a tenant's *(since 0.8.24: it ran on `db`)*.
-- Its calls need the `db` effect, as `db`'s do (see [Effects](#effects)).
+- Its calls need the `db` effect, as `db`'s do (see [Effects](#effects)); a declared
+  database may be named alone, `with db.analytics`.
 - A transaction is its own database's: one inside another on a different database
   commits or rolls back on its own.
 - Live data tells them apart: a page showing `analytics`' `orders` does not refresh

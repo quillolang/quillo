@@ -341,7 +341,12 @@ impl Parts {
             // What it may do, as its `with` says: at the end of its contract, and as a list. The
             // contract services compare (`contract`) stays without it, so that a caller's copy
             // made before is not refused (FEEDBACK56.md, Q-857; branch feedback56).
-            let effects = d.effects.as_deref().map(|e| effect_names(effect_mask(e)));
+            let effects = d.effects.as_deref().map(|e| {
+                // Each database as it is written, unless `db` names them all.
+                let all = crate::ast::allowed_by(e, |_| 0);
+                let some = e.iter().filter(|n| n.starts_with("db.") && all & crate::ast::DB_ANY == 0).map(|n| n.as_str());
+                some.chain(effect_names(all)).collect::<Vec<_>>()
+            });
             let mut f = Map::new();
             f.insert("contract".into(), json!(match &effects {
                 Some(e) => format!("{} with {}", contract(d), e.join(", ")),

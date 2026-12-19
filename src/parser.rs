@@ -3294,6 +3294,16 @@ impl Parser {
         loop {
             let t = self.next()?;
             match t.tok {
+                // `with db.analytics`: that database and no other; which there are, the whole program
+                // says (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+                Tok::Ident(e) if e == "db" && self.at(&Tok::Dot)? => {
+                    self.next()?;
+                    let t = self.next()?;
+                    match t.tok {
+                        Tok::Ident(n) if !KEYWORDS.contains(&n.as_str()) => effs.push(format!("db.{}", n)),
+                        other => return Err(QuilloError::new(format!("`with db.` is followed by the name of a database, `with db.main`, found {}", other.describe()), t.line)),
+                    }
+                }
                 Tok::Ident(e) if EFFECTS.contains(&e.as_str()) => effs.push(e),
                 other => {
                     // `with dbx`: the effect it is close to (FEEDBACK108.md, Q-008; branch
@@ -4104,7 +4114,7 @@ impl Parser {
                     if let Some(g) = &effects {
                         match &r.effects {
                             Some(own) => {
-                                if let Some(e) = own.iter().find(|e| !g.contains(e)) {
+                                if let Some(e) = own.iter().find(|e| !g.contains(e) && !(e.starts_with("db.") && g.iter().any(|g| g == "db"))) {
                                     return Err(QuilloError::new(format!("this route asks for `{}`, which its group does not allow (`with {}`)", e, g.join(", ")), at));
                                 }
                             }

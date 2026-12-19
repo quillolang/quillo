@@ -417,3 +417,162 @@ route GET /again = { db.system("s2.db"); "" }
     get(&mut it, "/again");
     assert_eq!(get(&mut it, "/"), "a b a");
 }
+
+// ---- `with db.analytics` ---------------------------------------------------------------------------
+
+const TWO: &str = "database main = \"m.db\"\ndatabase stats = \"s.db\"\nlet other = db.connect(\"o.db\")?\n";
+
+/// The check: each way to reach a database, against each `with` (`db`: all; `db.main`: `db` and `main`;
+/// `db.stats`: that one; another effect: none).
+#[test]
+fn a_with_names_one_database_in_the_check() {
+    let calls = [("db.query(\"select 1\")", "main"), ("main.query(\"select 1\")", "main"), ("stats.query(\"select 1\")", "stats"), ("other.query(\"select 1\")", "other")];
+    for (with, allows) in [("db", &["main", "stats", "other"][..]), ("db.main", &["main"]), ("db.stats", &["stats"]), ("db.main, db.stats", &["main", "stats"]), ("http", &[])] {
+        for (call, of) in calls {
+            let d = diags(&format!("{}fn f() with {} = {}\nroute GET / = f()\n", TWO, with, call));
+            if allows.contains(&of) {
+                assert_eq!(d, [""; 0], "with {}: {}", with, call);
+            } else {
+                assert!(d.len() == 1 && d[0].starts_with("4 `") && d[0].contains(&format!("but `f` is declared `with {}`", with)), "with {}: {}: {:?}", with, call, d);
+            }
+        }
+    }
+    let said = |with: &str, call: &str| diags(&format!("{}fn f() with {} = {}\nroute GET / = f()\n", TWO, with, call)).join("|");
+    assert_eq!(said("db.main", "stats.query(\"select 1\")"), "4 `stats.query` needs the db.stats effect, but `f` is declared `with db.main`");
+    assert_eq!(said("db.stats", "db.query(\"select 1\")"), "4 `db.query` needs the db.main effect, but `f` is declared `with db.stats`");
+    assert_eq!(said("db.stats", "other.query(\"select 1\")"), "4 `other.query` needs the db effect, but `f` is declared `with db.stats`");
+    assert_eq!(said("http", "db.query(\"select 1\")"), "4 `db.query` needs the db effect, but `f` is declared `with http`");
+}
+
+#[test]
+fn a_call_through_a_function_needs_its_database() {
+    let d = diags(&format!("{}fn helper() = stats.query(\"select 1\")\nfn f() with db.main = helper()\nfn g() with db.stats = helper()\nfn h() with db = g()\nfn k() with db.main = g()\nroute GET / = [f(), g(), h(), k()]\n", TWO));
+    assert_eq!(
+        d,
+        ["5 warning: `helper` may use the db.stats effect, but `f` is declared `with db.main`", "8 `g` needs the db.stats effect, but `k` is declared `with db.main`"]
+    );
+    // One opened with `db.connect` is seen through a function too, and a parameter of its name is not it.
+    let d = diags("let there = db.connect(\"o.db\")?\nfn helper() = there.query(\"select 1\")\nfn other(there) = there.len\nfn f() with http = helper()\nfn g() with http = other([1])\nroute GET / = [f(), g()]\n");
+    assert_eq!(d, ["4 warning: `helper` may use the db effect, but `f` is declared `with http`"]);
+    // A route's and a group's.
+    let d = diags(&format!("{}route GET / with db.stats = db.query(\"select 1\")\n", TWO));
+    assert_eq!(d, ["4 `db.query` needs the db.main effect, but `route GET /` is declared `with db.stats`"]);
+}
+
+#[test]
+fn a_database_the_program_does_not_declare_is_said() {
+    let d = diags(&format!("{}fn f() with db.stat = 1\nroute GET / = f()\n", TWO));
+    assert_eq!(d, ["4 `with db.stat`: the program declares no database `stat` (did you mean `db.stats`?)"]);
+    let d = diags(&format!("{}fn f() with db.zebra = 1\nroute GET / = f()\n", TWO));
+    assert_eq!(d, ["4 `with db.zebra`: the program declares no database `zebra` (it has `db.main`, `db.stats`)"]);
+    let d = diags("fn f() with db.zebra = 1\nroute GET / = f()\n");
+    assert!(d.len() == 1 && d[0].starts_with("1 warning: `with db.zebra`: this program declares no database"), "{:?}", d);
+    // `db.main` is the program's own, declared or not.
+    assert_eq!(diags("fn f() with db.main = db.query(\"select 1\")\nroute GET / = f()\n"), [""; 0]);
+    for (src, said) in [("fn f() with db. = 1\n", "followed by the name of a database"), ("fn f() with http.x = 1\n", "expected"), ("fn f() with db.main, = 1\n", "expected an effect")] {
+        let e = quillo::parser::Parser::new(src).parse_program().map(|_| ()).unwrap_err();
+        assert!(e.msg.contains(said), "{}: {}", src, e.msg);
+    }
+}
+
+/// The run holds it too, however the connection's function is reached: kept in a variable, given to
+/// another function, piped to, or called in one with no `with` of its own.
+#[test]
+fn a_with_names_one_database_in_the_run() {
+    let src = format!(
+        r#"{}for c in [main, stats, other] {{ c.exec("create table t (x text)") }}
+let kept = stats.one
+let own = {{ q: db.one }}
+fn call(f) with db.main = f("select count(*) as n from t")
+fn through(c) = c.one("select count(*) as n from t")
+fn only_main(c) with db.main = through(c)
+fn only_stats(c) with db.stats = through(c)
+fn all(c) with db = through(c)
+fn piped() with db.main = "select count(*) as n from t" | stats.one
+fn connects() with db.main = db.connect("o.db")
+fn tx() with db.stats = stats.transaction(() => stats.exec("insert into t values ('a')"))
+fn tx_other() with db.stats = stats.transaction(() => main.exec("insert into t values ('a')"))
+route GET /kept = `${{call(kept)}}`
+route GET /own = `${{call(own.q).n}}`
+route GET /main/main = `${{only_main(main).n}}`
+route GET /main/stats = `${{only_main(stats).n}}`
+route GET /main/other = `${{only_main(other).n}}`
+route GET /stats/main = `${{only_stats(main).n}}`
+route GET /stats/stats = `${{only_stats(stats).n}}`
+route GET /stats/other = `${{only_stats(other).n}}`
+route GET /all/main = `${{all(main).n}}`
+route GET /all/stats = `${{all(stats).n}}`
+route GET /all/other = `${{all(other).n}}`
+route GET /piped = `${{piped()}}`
+route GET /connects = `${{connects()}}`
+route GET /tx = `${{tx().changes}}`
+route GET /tx_other = `${{tx_other()}}`
+route GET /count = `${{all(main).n}} ${{all(stats).n}}`
+"#,
+        TWO
+    );
+    let (_d, mut it) = started("with", &src);
+    for (path, ok) in [
+        ("/kept", false),
+        ("/own", true),
+        ("/main/main", true),
+        ("/main/stats", false),
+        ("/main/other", false),
+        ("/stats/main", false),
+        ("/stats/stats", true),
+        ("/stats/other", false),
+        ("/all/main", true),
+        ("/all/stats", true),
+        ("/all/other", true),
+        ("/piped", false),
+        ("/connects", false),
+        ("/tx_other", false),
+        ("/tx", true),
+    ] {
+        let r = send(&mut it, "GET", path, &[], "");
+        assert_eq!(r.status, if ok { 200 } else { 500 }, "{}: {}", path, String::from_utf8_lossy(&r.body));
+    }
+    assert_eq!(get(&mut it, "/count"), "0 1");
+}
+
+/// The only database declared is `db`, by its name too.
+#[test]
+fn the_only_one_is_db_in_a_with() {
+    let src = "database shop = \"shop.db\"\nfn a() with db.shop = db.one(\"select 1 as x\").x\nfn b() with db.main = shop.one(\"select 1 as x\").x\nroute GET / = `${a()} ${b()}`\n";
+    let (_d, mut it) = started("with-only", src);
+    assert_eq!(get(&mut it, "/"), "1 1");
+    let d = diags(src);
+    assert!(d.iter().all(|m| !m.contains("effect")), "{:?}", d);
+}
+
+/// 55 databases, the most there may be, each held apart from the next; one more is refused.
+#[test]
+fn as_many_databases_as_there_are_bits() {
+    let most = quillo::ast::MOST_DATABASES;
+    let decl = |n: usize| (0..n).map(|i| format!("database {} = \":memory:\"\n", if i == 0 { "main".to_string() } else { format!("d{}", i) })).collect::<String>();
+    let src = format!("{}fn last() with db.d{l} = d{l}.one(\"select 1 as x\").x\nfn near(c) with db.d{l} = c.one(\"select 1 as x\").x\nroute GET /last = `${{last()}}`\nroute GET /near = `${{near(d{})}}`\n", decl(most), most - 2, l = most - 1);
+    let (_d, mut it) = started("most", &src);
+    assert_eq!(get(&mut it, "/last"), "1");
+    assert_eq!(send(&mut it, "GET", "/near", &[], "").status, 500);
+    let e = refused("too-many", &[("main.qwe", &decl(most + 1))]);
+    assert!(e.contains(&format!("a program declares {} databases at most", most)), "{}", e);
+}
+
+#[test]
+fn a_mask_keeps_its_parts_apart() {
+    use quillo::ast::*;
+    assert_eq!(EFFECTS.iter().fold(0, |m, e| m | effect_bit(e)), ALL_EFFECTS);
+    let mut seen = DB_MAIN | DB_OTHER;
+    for i in 0..MOST_DATABASES {
+        let b = database_bit(i);
+        assert!(b.count_ones() == 1 && seen & b == 0 && DB_ANY & b != 0, "{}", i);
+        seen |= b;
+    }
+    assert_eq!(seen, DB_ANY);
+    assert_eq!(effect_names(DB_ANY), ["db"]);
+    assert_eq!(effect_names(database_bit(3) | effect_bit("fs")), ["db", "fs"]);
+    // As a catalog keeps them: the bits they were in 0.9.6.
+    for (m, packed) in [(0, 0), (ALL_EFFECTS, 255), (effect_bit("db"), 1), (effect_bit("http") | effect_bit("run"), 2 | 128)] {
+        assert_eq!((effects_packed(m), effects_unpacked(packed)), (packed, m));
+    }
+}

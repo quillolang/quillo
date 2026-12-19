@@ -16,6 +16,13 @@ const KEYWORDS: &[&str] = &[
     "let", "fn", "view", "component", "server", "route", "use", "mount", "return", "if", "else", "match", "for", "while", "in",
     "true", "false", "null", "reply", "as", "with", "state", "type", "service", "private", "public", "database",
 ];
+/// The name in `database analytics = ...` (or `private database ...`), at the start of a line.
+fn database_declared(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("private ").or_else(|| line.strip_prefix("public ")).unwrap_or(line).strip_prefix("database ")?;
+    let name = rest.split('=').next()?.trim();
+    (rest.contains('=') && !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')).then_some(name)
+}
+
 const TYPES: &[&str] = &["int", "float", "dec", "num", "str", "money", "bool", "list", "map", "html", "fn", "any", "response", "null"];
 const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "ANY"];
 /// HTML's elements, offered after `<` with the program's views and components.
@@ -1842,6 +1849,10 @@ impl Server {
         if before.contains(" with ") {
             for e in crate::ast::EFFECTS {
                 items.push(json!({ "label": e, "kind": 14, "detail": "effect" }));
+            }
+            // Each database the file declares (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+            for n in lines_of(&doc.text).filter_map(database_declared) {
+                items.push(json!({ "label": format!("db.{}", n), "kind": 14, "detail": "one database" }));
             }
         }
         json!(items)

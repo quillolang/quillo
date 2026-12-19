@@ -269,6 +269,31 @@ impl Declared {
         self.main.store(at.map_or(0, |i| i + 1), std::sync::atomic::Ordering::Release);
     }
 
+    /// What a `with db.name` allows: the database of that name, and the program's own where it is that
+    /// one, `main` always; none where the program declares none of that name.
+    pub(crate) fn allows(&self, name: &str) -> crate::ast::Effects {
+        use crate::ast::{database_bit, DB_MAIN};
+        let main = if name == "main" { DB_MAIN } else { 0 };
+        let list = self.list();
+        let Some(i) = list.iter().position(|d| &*d.name == name) else { return main };
+        main | database_bit(i) | if self.main() == Some(list[i].at) { DB_MAIN } else { 0 }
+    }
+
+    /// What a `db` function asked of the connection `on` needs (`builtin_effect` says it of `db`).
+    pub(crate) fn need(&self, on: Option<usize>) -> crate::ast::Effects {
+        use crate::ast::{database_bit, DB_MAIN, DB_OTHER};
+        match on {
+            None => DB_MAIN,
+            Some(at) if self.main() == Some(at) => DB_MAIN,
+            Some(at) => self.list().iter().position(|d| d.at == at).map_or(DB_OTHER, database_bit),
+        }
+    }
+
+    /// The name of the database declared `i`th.
+    pub(crate) fn name(&self, i: usize) -> Option<String> {
+        self.list().get(i).map(|d| d.name.to_string())
+    }
+
     /// Whether `db` is a database declared by the name `main`.
     fn named_main(&self) -> bool {
         self.main().is_some_and(|i| self.list().iter().any(|d| d.at == i && &*d.name == "main"))
@@ -5153,6 +5178,9 @@ fn declare(it: &mut Interp, args: Vec<Value>, name: Arc<str>, line: u32) -> R {
     }
     if let Some(place) = it.declared.list().iter().find(|d| d.name == name).map(|d| d.place.clone()) {
         return fail(line, format!("`{}` is declared twice: {} has it too (a name is one database in the whole program: take it from that file with `import`)", f, place));
+    }
+    if it.declared.list().len() >= crate::ast::MOST_DATABASES {
+        return fail(line, format!("`{}`: a program declares {} databases at most (more are opened with `db.connect`)", f, crate::ast::MOST_DATABASES));
     }
     let is_main = &*name == "main";
     // The program's `db` is every file's: a taken file says which only where it was confirmed to

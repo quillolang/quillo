@@ -8553,7 +8553,7 @@ impl Interp {
             }
         }
         if self.allowed != ALL_EFFECTS {
-            self.check_builtin_effect(name, &args, line)?;
+            self.check_builtin_effect(name, func, &args, line)?;
         }
         // In a chain (a keyed `idempotent` run), what reaches past the program's own
         // database marks the run, and its end is kept (FEEDBACK89.md, Q-1391; branch
@@ -8885,7 +8885,7 @@ impl Interp {
         // `with` narrows what the call may do; it cannot widen it.
         let saved = match &def.effects {
             Some(effs) => {
-                let mask = effect_mask(effs);
+                let mask = self.allows(effs);
                 if mask & !self.allowed != 0 {
                     return fail(line, self.effect_denied(&def.name, mask & !self.allowed));
                 }
@@ -8999,7 +8999,7 @@ impl Interp {
     /// feedback40-43).
     pub(crate) fn under_route<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let Some(def) = self.route_limit.clone() else { return f(self) };
-        let mask = effect_mask(def.effects.as_deref().unwrap_or_default()) & self.allowed;
+        let mask = self.allows(def.effects.as_deref().unwrap_or_default()) & self.allowed;
         let allowed = std::mem::replace(&mut self.allowed, mask);
         let who = std::mem::replace(&mut self.restrictor, Some(def));
         let r = f(self);
@@ -9008,12 +9008,20 @@ impl Interp {
         r
     }
 
+    /// What a `with` allows in this program: `db.analytics` is its database of that name
+    /// (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+    #[inline]
+    pub(crate) fn allows(&self, names: &[String]) -> crate::ast::Effects {
+        crate::ast::allowed_by(names, |d| self.declared.allows(d))
+    }
+
     fn effect_denied(&self, what: &str, missing: crate::ast::Effects) -> String {
-        let names = effect_names(missing);
+        let decl = self.restrictor.as_ref().and_then(|f| f.effects.as_deref()).unwrap_or_default();
+        let names = crate::ast::missing_names(missing, decl, |i| self.declared.name(i));
         let need = format!("the {} effect{}", names.join(", "), if names.len() == 1 { "" } else { "s" });
         // An effect the `with` names but the policy took away (a route's, narrowed by the
         // policy rather than refused) is the policy's to explain (branch feedback40-43).
-        match self.restrictor.as_ref().filter(|f| effect_mask(f.effects.as_deref().unwrap_or_default()) & missing == 0) {
+        match self.restrictor.as_ref().filter(|_| crate::ast::says_not(self.allows(decl), missing)) {
             Some(f) => format!(
                 "`{}` needs {}, but `{}` is declared `with {}`",
                 what,
@@ -9118,8 +9126,14 @@ impl Interp {
     }
 
     #[cold]
-    fn check_builtin_effect(&self, name: &str, args: &[Value], line: u32) -> Result<(), Ctrl> {
+    fn check_builtin_effect(&self, name: &str, func: BuiltinFn, args: &[Value], line: u32) -> Result<(), Ctrl> {
         let mut need = builtin_effect(name);
+        // The database it is asked of: the connection's it is called on, a stand-in's own first (as
+        // `conn_of_method`) (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+        if need == crate::ast::DB_MAIN && name.starts_with("db.") {
+            let on = if crate::confirm::held() { stand_in_conn(func).unwrap_or(self.db_on) } else { self.db_on };
+            need = self.declared.need(on);
+        }
         // In `quillo test`, local in-process services run without HTTP while remote services are
         // refused cleanly inside `service::remote_hop` (FEEDBACK106, Q-1574).
         if self.test_mode && self.restrictor.is_none() && matches!(name, "__service" | "__service_later") {

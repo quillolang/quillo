@@ -20,7 +20,7 @@
 //! true, "openWorldHint": false } }`: a result that is not an object is held as `result`, in
 //! `structuredContent` too (`Tool::structured`).
 
-use crate::ast::{effect_bit, effect_mask, FnDef};
+use crate::ast::{effect_bit, FnDef};
 use crate::check::{Analysis, ToolFacts};
 use crate::describe::{literal, Schemas};
 use crate::interp::{Ctrl, Interp};
@@ -188,7 +188,8 @@ fn tool(f: &ToolFacts, types: &HashMap<String, Types>) -> Tool {
         }
         s
     });
-    let declared = d.effects.as_deref().map(effect_mask);
+    // Any database is `db` to a client's hints.
+    let declared = d.effects.as_deref().map(|e| crate::ast::allowed_by(e, |_| effect_bit("db")));
     let (read_only, closed) = hints(declared, f);
     let mut annotations = Map::new();
     if read_only {
@@ -270,7 +271,7 @@ pub fn call_given(it: &mut Interp, tool: &Tool, args: Vec<Option<Value>>, line: 
         // What the `with` allows, as the call narrows it (`Interp::call_def`), while the
         // arguments are made (found in review).
         let narrowed = def.effects.as_deref().map(|e| {
-            let mask = effect_mask(e) & it.allowed;
+            let mask = it.allows(e) & it.allowed;
             (std::mem::replace(&mut it.allowed, mask), std::mem::replace(&mut it.restrictor, Some(def.clone())))
         });
         let made = made_args(it, &def, args.take().unwrap_or_default());

@@ -3655,7 +3655,7 @@ impl Sig {
             variadic: false,
             ret: def.ret.as_ref().map(ty_t),
             err: def.err.as_ref().map(ty_bits),
-            effects: def.effects.as_ref().map(|e| effect_mask(e)),
+            effects: def.effects.as_ref().map(|e| with_allows(e)),
             server: def.server,
             component: def.component,
             builtin: false,
@@ -4419,6 +4419,7 @@ fn check_source_budgeted(src: &str, file: &str, base_dir: &Path, overrides: Hash
     }
     // A mounted program's types are its own.
     let outer_records = RECORDS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let outer_databases = DATABASES.take();
     // The outermost check notes every file it reads or tries, its mounted programs' and services'
     // too, which their own checks read (`NAMES_READ`).
     let (mut a, tried) = if outermost { crate::error::noting_reads(|| check_source_in(src, file, base_dir, overrides, opts)) } else { (check_source_in(src, file, base_dir, overrides, opts), Vec::new()) };
@@ -4484,6 +4485,7 @@ fn check_source_budgeted(src: &str, file: &str, base_dir: &Path, overrides: Hash
         a.records = RECORDS.with(|r| r.borrow().clone());
     }
     RECORDS.with(|r| *r.borrow_mut() = outer_records);
+    DATABASES.set(outer_databases);
     DEPTH.with(|d| d.set(d.get() - 1));
     a
 }
@@ -4552,6 +4554,8 @@ fn check_source_in(src: &str, file: &str, base_dir: &Path, overrides: HashMap<Pa
             }
             let mut order = Vec::new();
             c.expand(stmts, main, &src_dir, &mut seen, &mut order);
+            DATABASES.set(databases_of(&order));
+            c.conns = conns_of(&order);
             c.may_money = may_take_money(&order);
             c.services_read(c.may_money);
             // A script beside an app is not the app (FEEDBACK72.md, Q-1012; branch feedback72-81).
@@ -5231,9 +5235,14 @@ struct Checker {
     /// Whether the program calls `db.open`, and whether any of its calls may open a server's
     /// database (`db_opened`).
     db_opens: (bool, bool),
-    /// The databases the program declares (`database analytics = ...`): the name, and whether it may
+    /// The databases the program declares (`DATABASES` has their names): the name, and whether it may
     /// be a server's (FEEDBACK43.md, Q-496; branch feedback43-drivers).
     databases: Vec<(String, bool)>,
+    /// The globals that hold a connection (`database x = ...`, `let x = db.connect(...)`), known before
+    /// any body is read: what a function may do is asked, and kept, before the walk has met them, and a
+    /// helper's `x.query` was said to need no effect (FEEDBACK43.md, Q-488 and Q-496; branch
+    /// feedback43-drivers).
+    conns: HashSet<String>,
     /// Where `db` is first asked something: the file, the line, and what is called.
     db_used: Option<(Arc<str>, u32, String)>,
     /// Checking top-level code as it runs (not a function or route body).
@@ -5657,6 +5666,7 @@ impl Checker {
             tx_facts: Vec::new(),
             db_opens: (false, false),
             databases: Vec::new(),
+            conns: HashSet::new(),
             db_used: None,
             sequential: true,
             assigned: HashSet::new(),
@@ -6213,7 +6223,7 @@ impl Checker {
                                         doc: hdr.summary.clone(),
                                         params: ex.params,
                                         ret: (!ex.ret.is_empty()).then_some(ex.ret),
-                                        effects: ex.effects.map(|m| m as crate::ast::Effects).unwrap_or(crate::ast::ALL_EFFECTS),
+                                        effects: ex.effects.map_or(crate::ast::ALL_EFFECTS, crate::ast::effects_unpacked),
                                         line: ex.line,
                                         cfg: Vec::new(),
                                     };
@@ -6246,7 +6256,7 @@ impl Checker {
                                         params,
                                         ret,
                                         err: None,
-                                        effects: comp.effects.map(|m| crate::ast::effect_names(m as crate::ast::Effects).into_iter().map(str::to_string).collect()),
+                                        effects: comp.effects.map(|m| crate::ast::effect_names(crate::ast::effects_unpacked(m)).into_iter().map(str::to_string).collect()),
                                         server: comp.kind == "server_fn",
                                         mcp: false,
                                         component: comp.kind == "component",
@@ -11058,7 +11068,10 @@ impl Checker {
 
     fn fn_body(&mut self, d: &Arc<FnDef>) {
         self.line = d.line;
-        let effects = d.effects.as_ref().map(|e| effect_mask(e));
+        if let Some(e) = &d.effects {
+            self.with_said(e);
+        }
+        let effects = d.effects.as_ref().map(|e| with_allows(e));
         let tool = d.mcp && self.tool_rules(d);
         // A tool's parameters are said of the tool, whose JSON the browser sends too (FEEDBACK56.md,
         // Q-853; branch feedback56).
@@ -11181,7 +11194,7 @@ impl Checker {
         // suggested, which would tell the client it may (FEEDBACK56.md, Q-853, found in review;
         // branch feedback56).
         if d.effects.is_none() {
-            let seen = effect_names(self.fn_effects(&Sig::of_def(d)));
+            let seen = with_names(self.fn_effects(&Sig::of_def(d)), &[]);
             if !seen.is_empty() {
                 self.warn(format!(
                     "tool `{}` has no `with`, so an AI client is told it may change anything and reach anywhere; it uses {}: `with {}`",
@@ -11982,6 +11995,9 @@ impl Checker {
 
     fn route(&mut self, r: &Arc<RouteDef>) {
         self.line = r.line;
+        if let Some(e) = &r.effects {
+            self.with_said(e);
+        }
         // `? { page: itn }` binds `itn` and tests nothing; `{ json: Usr }` never matches
         // (FEEDBACK45.md, Q-504; branch feedback40-43).
         for p in r.query.iter().chain(r.body_pat.iter()).chain(r.guards.iter()) {
@@ -11994,7 +12010,7 @@ impl Checker {
             ret: None,
             err: None,
             // `route ... with db` (branch feedback40-43).
-            allowed: r.effects.as_ref().map_or(ALL_EFFECTS, |e| effect_mask(e)) & crate::policy::ceiling(),
+            allowed: r.effects.as_ref().map_or(ALL_EFFECTS, |e| with_allows(e)) & crate::policy::ceiling(),
             restrictor: r.effects.as_ref().map(|e| (format!("route {}", r.shown()), e.clone())),
             component: None,
             nested: false,
@@ -12859,13 +12875,14 @@ impl Checker {
             Some(f) => (f.allowed, f.restrictor.clone(), f.component.clone()),
             None => (crate::policy::ceiling(), None, None),
         };
-        let allowed = d.effects.as_ref().map_or(outer_allowed, |e| effect_mask(e));
+        let allowed = d.effects.as_ref().map_or(outer_allowed, |e| with_allows(e));
         let restrictor = match &d.effects {
             Some(e) => Some((d.name.clone(), e.clone())),
             None => outer_restrictor.clone(),
         };
         if let Some(e) = &d.effects {
-            let mask = effect_mask(e);
+            self.with_said(e);
+            let mask = with_allows(e);
             if mask & !outer_allowed != 0 {
                 self.effect_error(&d.name, mask & !outer_allowed, outer_restrictor.as_ref());
             }
@@ -13113,7 +13130,10 @@ impl Checker {
                     mask |= builtin_effect(&n);
                 }
             } else if let Some((m, f)) = n.split_once('.') {
-                if MODULES.contains(&m) {
+                // One named as a builtin module is (`stats`) is the program's.
+                if self.conns.contains(m) && !d.params.iter().any(|p| p.name == m) {
+                    mask |= conn_need(m, f);
+                } else if MODULES.contains(&m) {
                     mask |= builtin_effect(&format!("{}.{}", m, f));
                 // A site's function too: a request to it (FEEDBACK51.md, Q-640; branch
                 // feedback51-fixes).
@@ -13121,10 +13141,10 @@ impl Checker {
                     mask |= crate::ast::effect_bit("http");
                 } else if self.tables.contains_key(m) && !d.params.iter().any(|p| p.name == m) {
                     // A table's call, as the database's (FEEDBACK114.md; branch feedback114-table).
-                    mask |= crate::ast::effect_bit("db");
+                    mask |= crate::ast::DB_MAIN;
                 } else if self.sql_var(m) == SqlVar::Conn && !d.params.iter().any(|p| p.name == m) {
                     // A connection's call, as `db`'s (Q-488).
-                    mask |= builtin_effect(&format!("db.{}", f));
+                    mask |= conn_need(m, f);
                 }
             }
         }
@@ -13160,7 +13180,7 @@ impl Checker {
         let mut said: Vec<((Arc<str>, Effects, bool, u8), Said)> = Vec::new();
         for (file, r) in routes {
             let decl = r.effects.clone().unwrap_or_default();
-            let allowed = effect_mask(&decl);
+            let allowed = with_allows(&decl);
             if !self.render_effects_possible(allowed) {
                 continue;
             }
@@ -13185,7 +13205,7 @@ impl Checker {
                             } else if self.services.contains_key(m) || self.sites.contains(m) {
                                 crate::ast::effect_bit("http")
                             } else if self.tables.contains_key(m) {
-                                crate::ast::effect_bit("db")
+                                crate::ast::DB_MAIN
                             } else {
                                 0
                             };
@@ -13225,7 +13245,7 @@ impl Checker {
                     let missing = needs & !allowed;
                     let mut through: Vec<String> = Vec::new();
                     if let (Some(d), false) = (&def, declared || missing == 0) {
-                        for bit in (0..EFFECTS.len()).map(|i| (1 as Effects) << i).filter(|b| missing & b != 0) {
+                        for bit in EFFECTS.iter().map(|e| crate::ast::effect_bit(e) & missing).filter(|b| *b != 0) {
                             if let Some(n) = self.effect_source(d, bit).filter(|n| !through.contains(n)) {
                                 through.push(n);
                             }
@@ -13296,7 +13316,7 @@ impl Checker {
                 return;
             }
         }
-        let names = effect_names(missing);
+        let names = with_names(missing, &[]);
         let what = format!("`{}` needs the {} effect{}", rf.name, names.join(", "), if names.len() == 1 { "" } else { "s" });
         let calls = if through.is_empty() {
             String::new()
@@ -13360,7 +13380,7 @@ impl Checker {
                     None => match rf.name.split_once('.') {
                         Some((m, _)) if MODULES.contains(&m) => builtin_effect(&rf.name),
                         Some((m, _)) if self.services.contains_key(m) || self.sites.contains(m) => crate::ast::effect_bit("http"),
-                        Some((m, _)) if self.tables.contains_key(m) => crate::ast::effect_bit("db"),
+                        Some((m, _)) if self.tables.contains_key(m) => crate::ast::DB_MAIN,
                         _ => 0,
                     },
                 };
@@ -13399,17 +13419,19 @@ impl Checker {
                 } else if MODULES.contains(&n.as_str()) && builtin_effect(&n) & missing != 0 {
                     return Some(n);
                 } else if let Some((m, f)) = n.split_once('.') {
-                    let bit = if MODULES.contains(&m) {
+                    let bit = if self.conns.contains(m) && !d.params.iter().any(|p| p.name == m) {
+                        conn_need(m, f)
+                    } else if MODULES.contains(&m) {
                         builtin_effect(&n)
                     } else if (self.services.contains_key(m) || self.sites.contains(m)) && !d.params.iter().any(|p| p.name == m) {
                         crate::ast::effect_bit("http")
                     } else if self.tables.contains_key(m) && !d.params.iter().any(|p| p.name == m) {
-                        crate::ast::effect_bit("db")
+                        crate::ast::DB_MAIN
                     } else if self.sql_var(m) == SqlVar::Conn && !d.params.iter().any(|p| p.name == m) {
                         // A connection's call, named as `db`'s is, as `fn_effects` reads it
                         // (FEEDBACK80.md, Q-1261, found by the coverage tests of feedback72-81;
                         // branch feedback72-81).
-                        builtin_effect(&format!("db.{}", f))
+                        conn_need(m, f)
                     } else {
                         0
                     };
@@ -14020,7 +14042,10 @@ impl Checker {
     /// on an untyped parameter that may be one, a warning (FEEDBACK43.md, Q-488; branch
     /// feedback40-43).
     fn connection_effects(&mut self, obj: &Expr, name: &str, recv: T) {
-        let needs = builtin_effect(&format!("db.{}", name));
+        let needs = match obj {
+            Expr::Ident(m, _) => conn_need(m, name),
+            _ => builtin_effect(&format!("db.{}", name)),
+        };
         if needs == 0 {
             return;
         }
@@ -14045,12 +14070,28 @@ impl Checker {
         }
     }
 
+    /// Each database a `with` names, said where the program declares none of that name, with the near
+    /// one; a warning where it declares none at all, as a file checked alone may be a part of one that
+    /// does (FEEDBACK43.md, Q-496; branch feedback43-drivers).
+    fn with_said(&mut self, names: &[String]) {
+        for d in names.iter().filter_map(|n| n.strip_prefix("db.")).filter(|d| *d != "main") {
+            let all: Vec<String> = DATABASES.with(|all| all.borrow().iter().map(|(_, n)| n.clone()).collect());
+            if all.is_empty() {
+                self.warn(format!("`with db.{d}`: this program declares no database, so what it guards may ask none: `database {d} = env(\"...\")` declares it"));
+            } else if !all.iter().any(|n| n == d) {
+                let near = all.iter().filter(|n| edit_distance(d, n) <= if d.chars().count() <= 4 { 1 } else { 2 }).min_by_key(|n| edit_distance(d, n));
+                let hint = near.map_or_else(|| format!(" (it has {})", all.iter().map(|n| format!("`db.{n}`")).collect::<Vec<_>>().join(", ")), |n| format!(" (did you mean `db.{n}`?)"));
+                self.error(format!("`with db.{d}`: the program declares no database `{d}`{hint}"));
+            }
+        }
+    }
+
     fn effect_error(&mut self, what: &str, missing: Effects, restrictor: Option<&(String, Vec<String>)>) {
-        let names = effect_names(missing);
+        let names = with_names(missing, restrictor.map_or(&[], |(_, decl)| decl));
         let need = format!("the {} effect{}", names.join(", "), if names.len() == 1 { "" } else { "s" });
         // An effect the `with` names but the policy took away is the policy's to explain
         // (branch feedback40-43).
-        match restrictor.filter(|(_, decl)| effect_mask(decl) & missing == 0) {
+        match restrictor.filter(|(_, decl)| crate::ast::says_not(with_allows(decl), missing)) {
             Some((f, decl)) => self.error(format!("`{}` needs {}, but `{}` is declared `with {}`", what, need, f, decl.join(", "))),
             None if crate::policy::ceiling() != ALL_EFFECTS => self.error(format!("`{}` needs {}, which {} does not allow", what, need, crate::policy::get().effects_source())),
             None => self.error(format!("`{}` needs {}, which is not allowed here", what, need)),
@@ -14163,7 +14204,7 @@ impl Checker {
                 self.error(format!("`{s}.{f}()` asks the database on the server, and <{c}> also runs in the browser: a component calls a table its file declares or takes from another file (`table {s}` with its rule), or a `server fn`"));
             }
         }
-        let db = crate::ast::effect_bit("db");
+        let db = crate::ast::DB_MAIN;
         if let Some((allowed, restrictor)) = self.fns.last().map(|x| (x.allowed, x.restrictor.clone())) {
             if db & !allowed != 0 {
                 self.effect_error(&format!("{}.{}", s, f), db, restrictor.as_ref());
@@ -19746,8 +19787,8 @@ impl Checker {
         } else if allowed != ALL_EFFECTS && !sig.builtin && sig.effects.is_none() {
             let inferred = self.fn_effects(&sig);
             if inferred & !allowed != 0 {
-                let names = effect_names(inferred & !allowed);
                 if let Some((f, decl)) = &restrictor {
+                    let names = with_names(inferred & !allowed, decl);
                     self.warn(format!(
                         "`{}` may use the {} effect{}, but `{}` is declared `with {}`",
                         name,
@@ -26855,6 +26896,69 @@ fn assigned_in(e: &Expr, out: &mut HashSet<String>) {
             }
         }
     });
+}
+
+thread_local! {
+    /// The databases of the program being checked, in the order it declares them: the global that holds
+    /// each (its name, or what `private` makes of it), and its name.
+    static DATABASES: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The databases the program of `order` declares, for `with_allows` and `conn_need`,
+/// each with the global that holds it.
+fn databases_of(order: &[Item]) -> Vec<(String, String)> {
+    order
+        .iter()
+        .filter_map(|it| match &it.stmt {
+            Stmt::Let(Pattern::Bind(n), e, _) => crate::db::declared_by(e).map(|d| (n.to_string(), d.to_string())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The globals of `order` that hold a connection.
+fn conns_of(order: &[Item]) -> HashSet<String> {
+    order
+        .iter()
+        .filter_map(|it| match &it.stmt {
+            Stmt::Let(Pattern::Bind(n), e, _) if is_connect(e) => Some(n.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What a `with` allows in the program being checked, as `Interp::allows` does in a run. The only
+/// database declared is the program's own too.
+fn with_allows(names: &[String]) -> Effects {
+    use crate::ast::{allowed_by, database_bit, DB_MAIN};
+    allowed_by(names, |d| {
+        DATABASES.with(|all| {
+            let all = all.borrow();
+            let i = all.iter().position(|(_, n)| n == d);
+            let main = d == "main" || (i.is_some() && all.len() == 1);
+            i.map_or(0, database_bit) | if main { DB_MAIN } else { 0 }
+        })
+    })
+}
+
+/// What `name.f(...)` needs, `name` a connection: its database, where the program declares it, the
+/// program's own for `main` and for the only one; any other's is `with db`'s alone.
+fn conn_need(name: &str, f: &str) -> Effects {
+    use crate::ast::{database_bit, DB_MAIN, DB_OTHER};
+    let need = builtin_effect(&format!("db.{}", f));
+    if need != DB_MAIN {
+        return need;
+    }
+    DATABASES.with(|all| match all.borrow().iter().position(|(v, _)| v == name) {
+        Some(i) if all.borrow()[i].1 == "main" || all.borrow().len() == 1 => DB_MAIN,
+        Some(i) => database_bit(i),
+        None => DB_OTHER,
+    })
+}
+
+/// The effects of `missing` as a message names them (`ast::missing_names`).
+fn with_names(missing: Effects, decl: &[String]) -> Vec<String> {
+    crate::ast::missing_names(missing, decl, |i| DATABASES.with(|all| all.borrow().get(i).map(|(_, n)| n.clone())))
 }
 
 /// `db.connect(...)`, or that with `?`.

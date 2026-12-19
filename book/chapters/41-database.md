@@ -480,6 +480,8 @@ let sales = analytics.query("select day, sum(total) as total from sales group by
   changes nothing they follow. `main`'s tables are `db:orders`.
 - Another file takes it as it takes a function, `import "data.qwe" use analytics`, and
   `private database cache = "cache.db"` keeps it.
+- `with db.analytics` lets a function or a route ask that database and no other, `with
+  db.main` the program's own; `with db` is every one (see [Effects](#effects)).
 
 `db.connect(target)` opens a database only known as the program runs:
 
