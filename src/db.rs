@@ -58,6 +58,7 @@ pub fn install(m: &mut Map) {
         ("db.tenant_exists", tenant_exists),
         ("db.connect", db_connect),
         ("db.system", system),
+        ("db.switch", switch),
         ("db.shards", shards),
         ("db.atomic", atomic),
         ("db.error_kind", error_kind),
@@ -244,8 +245,14 @@ pub struct Declared {
     used: std::sync::atomic::AtomicBool,
 }
 
+/// What `db.migrate` ran on a declared database: the folder as it really is and as it is said, and the
+/// file whose code ran it.
+type Migrations = (std::path::PathBuf, String, Option<Arc<str>>);
+
 struct DeclaredDb {
     name: Arc<str>,
+    /// Its migrations, which one it is switched to is brought up to first.
+    migrations: Option<Migrations>,
     /// Its connection's number.
     at: usize,
     /// `target_key` of its target; None for a function's, one for each tenant.
@@ -294,10 +301,177 @@ impl Declared {
         self.list().get(i).map(|d| d.name.to_string())
     }
 
+    /// Notes the migrations run on the connection `on` (the program's own for None).
+    fn migrated(&self, on: Option<usize>, m: Migrations) {
+        let Some(at) = on.or(self.main()) else { return };
+        if let Some(d) = self.list().iter_mut().find(|d| d.at == at) {
+            d.migrations = Some(m);
+        }
+    }
+
+    /// What pages follow of the databases that `new`, the program loaded again, declares at another
+    /// target than this one did: they ask again (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+    pub(crate) fn moved(&self, new: &Declared, base: &str) -> Vec<String> {
+        let was: Vec<(Arc<str>, Option<String>, bool)> = self.list().iter().map(|d| (d.name.clone(), d.key.clone(), self.main() == Some(d.at))).collect();
+        let mut topics = Vec::new();
+        for d in new.list().iter() {
+            let main = new.main() == Some(d.at);
+            if was.iter().any(|(n, k, m)| *n == d.name && (*k != d.key || *m != main)) {
+                topics.extend(switched_topics(base, &d.name, main));
+            }
+        }
+        topics
+    }
+
     /// Whether `db` is a database declared by the name `main`.
     fn named_main(&self) -> bool {
         self.main().is_some_and(|i| self.list().iter().any(|d| d.at == i && &*d.name == "main"))
     }
+}
+
+/// The topics under a database's, every tenant's too: its pages ask again when it is another.
+fn switched_topics(base: &str, name: &str, main: bool) -> [String; 2] {
+    let base = if base.is_empty() { String::new() } else { format!("{}|", base) };
+    let of = if main { "db:".to_string() } else { format!("db@{}:", name) };
+    [format!("{}{}*", base, of), format!("{}*@{}*", base, of)]
+}
+
+/// A loaded program's databases, for `db.switch` to reach them in each instance of `--instances`,
+/// which has its own: its program, as `Shared` and the path it is mounted at, and what its forks share.
+struct Program {
+    shared: std::sync::Weak<crate::shared::Shared>,
+    base: String,
+    retired: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    of: std::sync::Weak<Declared>,
+    conns: ConnList,
+    db: std::sync::Weak<Mutex<Option<DbSlot>>>,
+    gen: std::sync::Weak<std::sync::atomic::AtomicU64>,
+}
+
+/// Every program that declares a database, from its first declaration.
+static PROGRAMS: Mutex<Vec<Program>> = Mutex::new(Vec::new());
+
+fn note_program(it: &Interp) {
+    let mut all = PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.retain(|p| p.of.strong_count() > 0);
+    all.push(Program {
+        shared: Arc::downgrade(&it.shared),
+        base: it.base.clone(),
+        retired: Arc::downgrade(&it.retired),
+        of: Arc::downgrade(&it.declared),
+        conns: Arc::downgrade(&it.db_conns),
+        db: Arc::downgrade(&it.db),
+        gen: Arc::downgrade(&it.db_gen),
+    });
+}
+
+/// One program's databases, held while one of them is switched.
+struct Switched {
+    of: Arc<Declared>,
+    conns: Arc<Mutex<Vec<(String, DbSlot)>>>,
+    db: Arc<Mutex<Option<DbSlot>>>,
+    gen: Arc<std::sync::atomic::AtomicU64>,
+    at: usize,
+}
+
+/// `it`'s program first, then its other instances' that declare `name`.
+fn instances_of(it: &Interp, name: &str, at: usize) -> Vec<Switched> {
+    let mut out = vec![Switched { of: it.declared.clone(), conns: it.db_conns.clone(), db: it.db.clone(), gen: it.db_gen.clone(), at }];
+    let peers = it.shared.peers();
+    if peers.is_empty() {
+        return out;
+    }
+    for p in PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        let (Some(shared), Some(of), Some(conns), Some(db), Some(gen)) = (p.shared.upgrade(), p.of.upgrade(), p.conns.upgrade(), p.db.upgrade(), p.gen.upgrade()) else { continue };
+        let gone = p.retired.upgrade().is_none_or(|r| r.load(std::sync::atomic::Ordering::Relaxed));
+        if gone || p.base != it.base || !peers.iter().any(|s| Arc::ptr_eq(s, &shared)) {
+            continue;
+        }
+        let found = of.list().iter().find(|d| &*d.name == name).map(|d| d.at);
+        if let Some(at) = found {
+            out.push(Switched { of, conns, db, gen, at });
+        }
+    }
+    out
+}
+
+/// `db.switch("analytics", target)`: the database declared by that name is another from now on, at
+/// `target` (a new host after a failover, a rotated password, a move to a bigger server), in every
+/// instance of the program. The new one is opened and brought up to the migrations the old one had
+/// first, and a failure is an error value with the old one left in place. Transactions already open
+/// end on the old one (`pinned_at`), whose connections close as the last of them does; its shared runs
+/// are dropped, and the pages that follow it ask again (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+fn switch(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
+    let name: Arc<str> = match args.first() {
+        Some(Value::Str(n) | Value::Css(n)) => n.to_string().into(),
+        other => return fail(line, format!("`db.switch` expects the name of a database the program declares, then its new target, got {}", other.map_or("nothing", |v| v.type_name()))),
+    };
+    let found = it.declared.list().iter().find(|d| d.name == name).map(|d| (d.at, d.migrations.clone()));
+    let Some((at, migrations)) = found else {
+        let names: Vec<String> = it.declared.list().iter().map(|d| format!("`{}`", d.name)).collect();
+        let has = if names.is_empty() { "it declares none".to_string() } else { format!("it declares {}", names.join(", ")) };
+        return fail(line, format!("`db.switch`: the program declares no database `{}` ({}): `database {} = ...`", name, has, name));
+    };
+    if it.tx_depth > 0 || it.sqlite_tx > 0 {
+        return fail(line, "`db.switch` is called outside a transaction: the rest of this one would run on another database");
+    }
+    let rest = &args[1..];
+    if matches!(rest.first(), None | Some(Value::Nil)) {
+        return Ok(db_err(format!("db.switch: `{}` is given {}, not a path or a URL: it stays where it is", name, if rest.is_empty() { "no target" } else { "null" })));
+    }
+    if let Some(e) = site_refused(it, rest, "db.switch") {
+        return Ok(db_err(e));
+    }
+    let all = instances_of(it, &name, at);
+    let target = match rest.first() {
+        Some(Value::Str(t) | Value::Css(t)) => Some(t.to_string()),
+        _ => None,
+    };
+    if target.is_none() && all.len() > 1 {
+        return fail(line, "`db.switch` takes a path or a URL where the program runs as several instances: a function belongs to the one it was made in");
+    }
+    // Every instance's is opened, and migrated, before any is switched.
+    let mut slots = Vec::with_capacity(all.len());
+    for _ in &all {
+        let slot = match slot_for(it, rest, "db.switch", line)? {
+            Ok(s) => s,
+            Err(e) => return Ok(db_err(e)),
+        };
+        if let Some((full, folder, file)) = &migrations {
+            match &slot {
+                DbSlot::One(b) => {
+                    if let Err(e) = migrate_on(it, b, file.clone(), full, folder) {
+                        return Ok(db_err(format!("db.switch: {}", e)));
+                    }
+                }
+                DbSlot::PerTenant(t) => *t.migrations.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((full.to_path_buf(), file.clone())),
+                DbSlot::Shards(_) => {}
+            }
+        }
+        slots.push(slot);
+    }
+    let key = target.as_deref().map(|t| target_key(&it.base_dir, t));
+    let by = crate::confirm::held_id(it.cur_file.as_deref());
+    let is_main = it.declared.main() == Some(at);
+    for (p, slot) in all.iter().zip(slots) {
+        if let Some((_, s)) = p.conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(p.at) {
+            *s = slot.clone();
+        }
+        if p.of.main() == Some(p.at) {
+            *p.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(slot);
+            p.gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(d) = p.of.list().iter_mut().find(|d| d.at == p.at) {
+            d.key = key.clone();
+        }
+        moved_to(&p.conns, p.at, target.as_deref(), by);
+    }
+    it.db_fast = (0, None);
+    if let (true, Some(t)) = (is_main, &target) {
+        note_opened(it, t);
+    }
+    it.shared.publish(&switched_topics(&it.base, &name, is_main));
+    Ok(Value::Nil)
 }
 
 /// The connection the `db` function starting now was called on, taken; None for the program's
@@ -3655,10 +3829,42 @@ pub fn close_all(wait: std::time::Duration) {
     }
 }
 
+/// A transaction open in this request: the connection it was begun on, the tenant it is of (where there
+/// is a database for each), and its database. Another request may switch that connection meanwhile
+/// (`db.switch`, `db.open`), and the rest of the transaction runs where it began: its statements after
+/// the switch ran on the new database, outside any transaction (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+pub(crate) struct TxOn {
+    on: Option<usize>,
+    tenant: Option<Arc<str>>,
+    b: Arc<Backend>,
+}
+
+/// The database of the transaction open on `on`, if one is.
+#[cold]
+fn pinned_at(it: &Interp, on: Option<usize>) -> Option<Arc<Backend>> {
+    let of = |t: &TxOn| t.on == on && (t.tenant.is_none() || it.tenant.as_ref().is_some_and(|now| *now == t.tenant));
+    it.tx_on.iter().rev().find(|t| of(t)).map(|t| t.b.clone())
+}
+
+/// Notes a transaction that begins on `on`, whose database is `b`.
+fn pin_at(it: &mut Interp, on: Option<usize>, b: &Arc<Backend>) {
+    let one = match on {
+        None => it.db_fast.1.is_some(),
+        Some(_) => !matches!(slot_on(it, on), Some(DbSlot::PerTenant(_))),
+    };
+    let tenant = if one { None } else { it.tenant.clone().flatten() };
+    it.tx_on.push(TxOn { on, tenant, b: b.clone() });
+}
+
 /// The database a call is on: a connection's (`db.connect`), or the program's.
 pub(crate) fn backend_on(it: &mut Interp, on: Option<usize>) -> Result<Arc<Backend>, String> {
     let Some(i) = on else { return backend(it) };
     statements_of(it);
+    if !it.tx_on.is_empty() {
+        if let Some(b) = pinned_at(it, on) {
+            return Ok(b);
+        }
+    }
     let slot = it.db_conns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(i).map(|(_, s)| s.clone());
     match slot {
         Some(DbSlot::One(b)) => Ok(b),
@@ -3722,6 +3928,11 @@ fn backend(it: &mut Interp) -> Result<Arc<Backend>, String> {
     if it.db_fast.0 == g {
         if let Some(b) = &it.db_fast.1 {
             return Ok(b.clone());
+        }
+    }
+    if !it.tx_on.is_empty() {
+        if let Some(b) = pinned_at(it, None) {
+            return Ok(b);
         }
     }
     let slot = it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -5068,15 +5279,15 @@ fn open(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             } else {
                 it.declared.set_main(None);
             }
+            // The rest of a transaction this is called in runs on the new one, as it always has.
+            it.tx_on.retain(|t| t.on.is_some());
             let before = set_db(it, Some(slot));
             // Another database: pages showing the old one's rows ask again, and what was shared
             // from it is not given out (FEEDBACK43.md, Q-490; branch feedback40-43).
             if before.is_some() {
                 // Every tenant's: the slot is the program's, whichever tenant's request opened it.
-                let base = if it.base.is_empty() { String::new() } else { format!("{}|", it.base) };
-                let topics = vec![format!("{}db:*", base), format!("{}*@db:*", base)];
                 // At once: a transaction rolled back does not undo the switch.
-                it.shared.publish(&topics);
+                it.shared.publish(&switched_topics(&it.base, "main", true));
             }
             if let Some(Value::Str(t) | Value::Css(t)) = args.first() {
                 note_opened(it, t);
@@ -5223,7 +5434,10 @@ fn declare(it: &mut Interp, args: Vec<Value>, name: Arc<str>, line: u32) -> R {
         None => format!("line {}", line),
     };
     let key = target.as_deref().map(|t| target_key(&it.base_dir, t));
-    it.declared.list().push(DeclaredDb { name, at, key, place });
+    if it.declared.list().is_empty() {
+        note_program(it);
+    }
+    it.declared.list().push(DeclaredDb { name, migrations: None, at, key, place });
     if is_main || alone {
         it.declared.set_main(Some(at));
         set_db(it, Some(slot));
@@ -5317,6 +5531,22 @@ fn opened_as(it: &Interp, at: usize, target: Option<&str>, by: Option<u32>) {
     let by = by.unwrap_or_else(|| crate::confirm::held_id(it.cur_file.as_deref()));
     let c = ConnOf { conns: Arc::downgrade(&it.db_conns), at, target: target.map(str::to_string), base: it.base_dir.clone(), by, ok: Vec::new() };
     CONNS_OF.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(c);
+}
+
+/// The database at `at` of `conns` is another, at `target` (`db.switch`): the file that opened it has it
+/// still, as it is its by its name, and so has the one that switched it, confirmed to for every file;
+/// another file is judged by the new target.
+fn moved_to(conns: &Arc<Mutex<Vec<(String, DbSlot)>>>, at: usize, target: Option<&str>, by: u32) {
+    if !crate::confirm::held() {
+        return;
+    }
+    let mine = Arc::downgrade(conns);
+    let mut all = CONNS_OF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(c) = all.iter_mut().find(|c| c.at == at && c.conns.ptr_eq(&mine)) {
+        c.target = target.map(str::to_string);
+        c.ok = vec![by];
+    }
+    CONN_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
 /// The connection that was at `at` of `it`'s program is gone, and another is in its place
@@ -5662,6 +5892,7 @@ fn migrate(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     // One database per tenant: each is migrated when first opened.
     if let Some(DbSlot::PerTenant(t)) = slot_on(it, on) {
         *t.migrations.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((full.clone(), it.cur_file.clone()));
+        it.declared.migrated(on, (full.clone(), folder.clone(), it.cur_file.clone()));
         if it.tenant().is_none() {
             return Ok(Value::list(Vec::new()));
         }
@@ -5670,23 +5901,32 @@ fn migrate(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         Ok(b) => b,
         Err(e) => return fail(line, format!("db.migrate: {}", e)),
     };
-    let to = full.clone();
-    let prefix = migration_prefix(it.cur_file.as_deref(), &it.base_dir, &full);
-    let code = (it.cur_file.clone(), it.base_dir.clone());
-    let judge = migration_judge(code.clone(), b.dialect(), folder.clone());
-    let ran = b.clone();
-    let shown = folder.clone();
-    let r = it.unlocked(move || migrate_as(code, || crate::migrate::run_keyed(&b, &to, &judge, &prefix, &shown)));
-    migrated(&ran);
-    match r {
+    let file = it.cur_file.clone();
+    match migrate_on(it, &b, file.clone(), &full, &folder) {
         Ok(applied) => {
-            for name in &applied {
-                eprintln!("quillo: applied migration {}", name);
-            }
+            it.declared.migrated(on, (full, folder, file));
             Ok(Value::list(applied.into_iter().map(Value::str).collect()))
         }
         Err(e) => fail(line, format!("db.migrate: {}", e)),
     }
+}
+
+/// Brings `b` up to the files of `full`, said as `folder`, as the code of `file` does; the ones applied.
+fn migrate_on(it: &mut Interp, b: &Arc<Backend>, file: Option<Arc<str>>, full: &Path, folder: &str) -> Result<Vec<String>, String> {
+    let to = full.to_path_buf();
+    let prefix = migration_prefix(file.as_deref(), &it.base_dir, full);
+    let code = (file, it.base_dir.clone());
+    let judge = migration_judge(code.clone(), b.dialect(), folder.to_string());
+    let on = b.clone();
+    let shown = folder.to_string();
+    let r = it.unlocked(move || migrate_as(code, || crate::migrate::run_keyed(&on, &to, &judge, &prefix, &shown)));
+    migrated(b);
+    if let Ok(applied) = &r {
+        for name in applied {
+            eprintln!("quillo: applied migration {}", name);
+        }
+    }
+    r
 }
 
 /// The program's migrations ran on `b`: whether its code uses a session's state, and what the
@@ -7137,6 +7377,18 @@ pub(crate) fn attempt(
         Ok(b) => b,
         Err(e) => return (Ok(db_err(e)), false),
     };
+    // What a panic in an earlier one left is not of this one.
+    if it.tx_depth == 0 {
+        it.tx_on.clear();
+    }
+    let open = it.tx_on.len();
+    pin_at(it, on, &b);
+    let r = attempt_on(it, b, opts, line, body);
+    it.tx_on.truncate(open);
+    r
+}
+
+fn attempt_on(it: &mut Interp, b: Arc<Backend>, opts: &crate::txn::Options, line: u32, body: &mut dyn FnMut(&mut Interp) -> R) -> (R, bool) {
     let ok = |r: &R| matches!(r, Ok(v) if !matches!(v, Value::Err(..)));
     let nested_isolation = || fail(line, "a transaction inside another cannot change its isolation: give it to the outermost one");
     // A read-only transaction is the outermost: one inside another would end with it, and leave
@@ -7678,11 +7930,17 @@ fn atomic(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         }
     }
     let mut parts: Vec<Part> = Vec::new();
+    if it.tx_depth == 0 {
+        it.tx_on.clear();
+    }
+    let open = it.tx_on.len();
+    let mut pins: Vec<(Option<usize>, Arc<Backend>)> = Vec::new();
     for on in ons {
         let b = match backend_on(it, on).and_then(|b| conn_ok(it, on).map(|_| b)) {
             Ok(b) => b,
             Err(e) => return Ok(db_err(e)),
         };
+        pins.push((on, b.clone()));
         if parts.iter().any(|p| Arc::ptr_eq(&p.b, &b)) {
             continue;
         }
@@ -7760,6 +8018,9 @@ fn atomic(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
             }
         }
         mark = Some(tx_begin(it));
+        for (on, b) in &pins {
+            pin_at(it, *on, b);
+        }
         it.wrote_req = Some(crate::httpd::request_number());
         let r = match &failed {
             None => it.call(&f, Vec::new(), line),
@@ -7772,6 +8033,7 @@ fn atomic(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         }
         (r, ok, outcome)
     }));
+    it.tx_on.truncate(open);
     let (r, ok, outcome) = match ran {
         Ok(ran) => ran,
         Err(panic) => {

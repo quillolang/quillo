@@ -8,10 +8,13 @@
 
 - **A program names its databases** (`FEEDBACK43`, `Q-496`): `database analytics = env("ANALYTICS_URL")`, at the top level of a file, then `analytics.query(...)`. The one named `main` is `db`, and so is the only one. Its live updates follow the name, `db@analytics:sales`, so every server agrees on them and a new host or password changes none. One that cannot be opened stops the program as it starts. `private`, `import` and `quillo confirm` treat it as any name and any connection, and `db.connect` of the same target is that database.
 - **`with db.analytics`** (`FEEDBACK43`, `Q-496`) lets a function, a route or a group of routes ask one declared database and no other, in the check and in the run; `with db.main` is the program's own. `with db` is still all of them. A program may declare 55 databases.
+- **A database moves while the program runs** (`FEEDBACK43`, `Q-494`): `db.switch("analytics", url)`, or a changed `ANALYTICS_URL` in the program's `.env` under `--reload`. The new one is opened and migrated first, and a failure leaves the old one in place. Every instance moves, open pages ask again, and an open transaction ends where it began.
+- **A reload reads the program's `.env` again** (`FEEDBACK43`, `Q-494`), and the file's change makes one, under `--reload` and `--watch`. What the environment sets still wins.
 
 ### Fixed
 
 - **Connections stay on their own databases when `db.system` is called again** (`FEEDBACK43`, `Q-2210`). With `let a = db.connect("a.db")` and `let b = db.connect("b.db")` made after a first `db.system(...)`, a second one left `a.query` asking `b.db`, and writing to it, with no error.
+- **A transaction ends on the database it began on** (`FEEDBACK43`, `Q-494`). On PostgreSQL and MySQL, where another request called `db.open` meanwhile, its later statements ran on the new database, outside any transaction.
 
 ### Changed
 

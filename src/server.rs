@@ -5462,6 +5462,10 @@ pub struct App {
     /// A desktop app (`quillo app`): only requests that carry this token
     /// are answered (see `launch_gate`).
     pub launch_token: Option<String>,
+    /// The file its settings come from (`.env` beside it, or `--env-file`'s): read again, for `env(...)`,
+    /// as the program is loaded again, so a new `ANALYTICS_URL` there is taken up with no restart
+    /// (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+    pub env_file: Option<PathBuf>,
     /// `--reload`: load the program again when its files change, without
     /// `--watch`'s development aids (errors on pages, page refreshes).
     pub reload: bool,
@@ -5514,6 +5518,7 @@ impl App {
             base: String::new(),
             is_service: false,
             launch_token: None,
+            env_file: None,
             reload: false,
             addr: Mutex::new(None),
             css: Mutex::new((0, Vec::new())),
@@ -5623,6 +5628,13 @@ impl App {
         let mut it = Interp::with_shared(&self.base_dir, self.shared.clone());
         it.base = self.base.clone();
         it.is_service = self.is_service;
+        // Its settings as the file has them now; one that cannot be read keeps the version served.
+        if let Some(f) = self.env_file.as_ref().filter(|_| problems.is_empty()) {
+            match crate::dotenv::read_saying(f, say) {
+                Ok(now) => it.env_file = Arc::new(now),
+                Err(e) => problems = e,
+            }
+        }
         // One of several instances still, after its reload (`client::Pool`; FEEDBACK130.md,
         // Q-2131 and Q-2135; branch feedback123-130).
         if let Loaded::Ready(old) = &*self.current().1 {
@@ -5662,6 +5674,8 @@ impl App {
         self.tried(if res.is_ok() { Vec::new() } else { tried });
         let mut slot = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let loaded = res.is_ok();
+        // What pages follow of a database declared at another target now.
+        let mut moved = Vec::new();
         match res {
             Ok(_) => {
                 // "1 route", as when it starts (FEEDBACK55.md, Q-852; branch feedback55).
@@ -5686,6 +5700,7 @@ impl App {
                 // at their next `sleep` (FEEDBACK12.md, Q-082; branch feedback12-fixes).
                 if let Loaded::Ready(old) = &*slot.1 {
                     retire(old);
+                    moved = old.declared.moved(&it.declared, &it.base);
                 }
                 if self.watch {
                     *self.replaced.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(slot.clone());
@@ -5722,7 +5737,10 @@ impl App {
                 }
             }
         }
+        drop(slot);
         self.changed.notify_all();
+        // Once the new version answers: the pages ask it (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+        self.shared.publish(&moved);
         loaded
     }
 
@@ -5757,6 +5775,8 @@ impl App {
             let icon = it.site.pwa.as_ref().and_then(|w| w.icon_file()).filter(|f| f.parent().is_none_or(|d| d.as_os_str().is_empty() || d.is_dir()));
             app.extend(icon.map(Path::to_path_buf));
         }
+        // The file of its settings, there or not (FEEDBACK43.md, Q-494; branch feedback43-drivers); not `/dev/null`, named for none.
+        app.extend(self.env_file.iter().filter(|f| (f.is_file() || !f.exists()) && f.parent().is_none_or(|d| d.as_os_str().is_empty() || d.is_dir())).cloned());
         for f in app {
             if !files.contains(&f) {
                 files.push(f);

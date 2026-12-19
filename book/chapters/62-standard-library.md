@@ -219,7 +219,7 @@ What is not in the standard library, and what to do instead:
   another server's answer as it arrives, and `listen` and `receive` read streams in a
   page (see [Streaming](#streaming)).
 - **Database:** `db.open db.exec db.query db.one db.transaction db.migrate db.connect
-  db.tenants db.tenant_exists db.shards db.atomic db.system` (see [Database](#standard-library-database)).
+  db.tenants db.tenant_exists db.shards db.atomic db.system db.switch` (see [Database](#standard-library-database)).
 - **Crypto:** `crypto.sha256(text)` and `crypto.hmac(key, text)` (HMAC-SHA256, hex; in
   base64, as Shopify and WooCommerce sign webhooks, `hex_to_base64(crypto.hmac(key, body))`
   with the `encoding` plugin, or the `webhooks` plugin checks the whole webhook),
@@ -506,7 +506,7 @@ path is judged where it really leads, with its links followed:
 Under `--split` an app and the services it starts keep each
   other's own files as one process keeps them: each reads the other's code at its start, and
   its sources, its `.quillo` folders, the databases its code names as written
-  (`db.open("data/s.db")`, `db.connect`, `db.system`, `quillo-system.db`, `$QUILLO_DB`,
+  (`db.open("data/s.db")`, `db.connect`, `db.switch`, `db.system`, `quillo-system.db`, `$QUILLO_DB`,
   `$QUILLO_SYSTEM_DB`, with their `-wal`, `-shm` and `-journal`) and its migrations folders
   are refused to the other's writes, deletes and uploads (not known: a database path the
   other works out as it runs, or a file it starts using after the start: keep those in a

@@ -478,6 +478,10 @@ let sales = analytics.query("select day, sum(total) as total from sales group by
   it starts.
 - Live pages follow the name, `db@analytics:sales`, not the address: a new host or password
   changes nothing they follow. `main`'s tables are `db:orders`.
+- `db.switch("analytics", url)` moves one while the program runs, and so does a changed
+  variable in `.env` under `--reload`. The new database is opened and migrated first; if that
+  fails, the old one stays. Open pages ask again, and an open transaction ends where it began.
+  The data is not copied, and a restart starts from the declaration again.
 - Another file takes it as it takes a function, `import "data.qwe" use analytics`, and
   `private database cache = "cache.db"` keeps it.
 - `with db.analytics` lets a function or a route ask that database and no other, `with
@@ -782,6 +786,7 @@ seconds before a write fails as a conflict.
 | `db.shards([target, ...])` | Data split by key: `.on(key)`, `.all(sql, ...)`, `.migrate()`, `.count` |
 | `db.atomic([db, ...], f)` | Runs `f` as one transaction over several databases |
 | `db.system(target)` | Where Quillo keeps its own tables |
+| `db.switch(name, target, options?)` | Moves a declared database to another target while the program runs |
 | `db.tenants()` | The tenants that have a database |
 | `db.tenant_exists(name)` | Whether a tenant has a database, without making one |
 | `sql_name(name)` | A table or column name, safe to put into SQL |

@@ -538,6 +538,7 @@ pub const SITE_CALLS: &[(&str, &str, bool, &str)] = &[
     ("media.on", "media", true, "site"),
     ("db.open", "db.open", false, "site"),
     ("db.system", "db.system", false, "site"),
+    ("db.switch", "db.switch", false, "site"),
     ("db.migrate", "db.migrate", false, "site"),
     ("set_session", "set_session", false, "session"),
     ("end_session", "end_session", false, "session"),
@@ -949,8 +950,10 @@ fn read_call(name: &str, args: &[&Expr], line: u32, b: &mut Block) {
         }
         // A database: each host its driver connects to, a replica's too, or a file it writes; a
         // target worked out is not listed, and refused where it is used (found in review 2).
-        "db.open" | "db.connect" | "db.system" => {
-            match args.first() {
+        "db.open" | "db.connect" | "db.system" | "db.switch" => {
+            // `db.switch("analytics", target)`: its target comes second.
+            let at = usize::from(name == "db.switch");
+            match args.get(at) {
                 Some(e) if written_start(e).is_some_and(|(s, _)| crate::db::server_hosts(&s).is_some() || s.contains("://")) => {
                     if let Some(Ok(hosts)) = written_start(e).filter(|(_, whole)| *whole).map(|(s, _)| db_reached(&s)) {
                         for h in hosts {
@@ -959,9 +962,9 @@ fn read_call(name: &str, args: &[&Expr], line: u32, b: &mut Block) {
                     }
                 }
                 Some(Expr::Lit(Lit::Str(f))) if &**f == ":memory:" => {}
-                _ => path(0, true, b),
+                _ => path(at, true, b),
             }
-            if let Some(Expr::Map(fields)) = args.get(1) {
+            if let Some(Expr::Map(fields)) = args.get(at + 1) {
                 if let Some((_, Expr::List(urls))) = fields.iter().find(|(k, _)| k == "replicas") {
                     for u in urls {
                         if let Some(Ok(hosts)) = written_start(u).filter(|(_, whole)| *whole).map(|(s, _)| db_reached(&s)) {

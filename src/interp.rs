@@ -593,6 +593,8 @@ pub struct Interp {
     pub(crate) db_conns: Arc<std::sync::Mutex<Vec<(String, crate::db::DbSlot)>>>,
     /// The ones of them the program declares (`database analytics = ...`), shared as they are.
     pub(crate) declared: Arc<crate::db::Declared>,
+    /// The databases of the transactions open in this request (`db::TxOn`).
+    pub(crate) tx_on: Vec<crate::db::TxOn>,
     /// The connection a `db` function was just called on (`analytics.query`),
     /// taken by the function as it starts.
     pub(crate) db_on: Option<usize>,
@@ -4282,6 +4284,7 @@ impl Interp {
             db_conns: Arc::new(std::sync::Mutex::new(Vec::new())),
             declared: Default::default(),
             db_on: None,
+            tx_on: Vec::new(),
             wrote_req: None,
             prefetching: None,
             read_only: false,
@@ -4448,6 +4451,7 @@ impl Interp {
             db_conns: self.db_conns.clone(),
             declared: self.declared.clone(),
             db_on: None,
+            tx_on: Vec::new(),
             wrote_req: None,
             prefetching: None,
             read_only: false,
@@ -5551,6 +5555,10 @@ impl Interp {
                 let full = self.src_dir().join(file);
                 let dir = full.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.base_dir.to_path_buf());
                 let mut sub = Interp::with_shared(dir, self.shared.clone());
+                // As a reload read them again (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+                if !self.is_service {
+                    sub.env_file = self.env_file.clone();
+                }
                 sub.test_mode = self.test_mode;
                 sub.allowed = self.allowed;
                 sub.services = self.services.clone();

@@ -209,8 +209,12 @@ the start with exit 2, saying where and the ways out (``quillo: cannot read .env
 UTF-8 text: byte 0xE9 at line 1, column 9 (save it as UTF-8); to start without it, remove
 it or give `--env-file /dev/null` ``), as a missing `--env-file` does, and a service's own
 `.env` stops its load the same way. A variable the environment already has wins, so a
-`.env` left on a server cannot override what production sets. It is read once: a program
-started with [`--reload`](#options-of-quillo-run) does not read it again when its files change. Another file is
+`.env` left on a server cannot override what production sets. A program started with
+[`--reload`](#options-of-quillo-run) or [`--watch`](#options-of-quillo-run) is loaded again when this file
+changes *(since 0.9.7)*, and `env(...)` gives what it says now, so a database declared as `database
+analytics = env("ANALYTICS_URL")` moves with its URL (see [Several databases](#several-databases)); one that
+cannot be read keeps the version served. A line taken out keeps the value it had, and Quillo's own
+settings (`PORT`, `QUILLO_SECRET`) are read as it starts only. Another file is
 named when the program starts: `quillo run main.qwe --env-file /etc/shop/prod.env`. A service reads the `.env` beside its own file as
 well, in one process and under [`--split`](#options-of-quillo-run) alike: its values come before the app's file's
 (the app's reach it too), and after the environment's. Keep `.env` out of version
@@ -8394,7 +8398,7 @@ What is not in the standard library, and what to do instead:
   another server's answer as it arrives, and `listen` and `receive` read streams in a
   page (see [Streaming](#streaming)).
 - **Database:** `db.open db.exec db.query db.one db.transaction db.migrate db.connect
-  db.tenants db.tenant_exists db.shards db.atomic db.system` (see [Database](#database)).
+  db.tenants db.tenant_exists db.shards db.atomic db.system db.switch` (see [Database](#database)).
 - **Crypto:** `crypto.sha256(text)` and `crypto.hmac(key, text)` (HMAC-SHA256, hex; in
   base64, as Shopify and WooCommerce sign webhooks, `hex_to_base64(crypto.hmac(key, body))`
   with the `encoding` plugin, or the `webhooks` plugin checks the whole webhook),
@@ -8681,7 +8685,7 @@ path is judged where it really leads, with its links followed:
 Under `--split` an app and the services it starts keep each
   other's own files as one process keeps them: each reads the other's code at its start, and
   its sources, its `.quillo` folders, the databases its code names as written
-  (`db.open("data/s.db")`, `db.connect`, `db.system`, `quillo-system.db`, `$QUILLO_DB`,
+  (`db.open("data/s.db")`, `db.connect`, `db.switch`, `db.system`, `quillo-system.db`, `$QUILLO_DB`,
   `$QUILLO_SYSTEM_DB`, with their `-wal`, `-shm` and `-journal`) and its migrations folders
   are refused to the other's writes, deletes and uploads (not known: a database path the
   other works out as it runs, or a file it starts using after the start: keep those in a
@@ -10254,6 +10258,15 @@ server fn sales() = analytics.query("select day, sum(total) as total from sales 
   It never goes to a browser.
 - The target is what `db.open` takes: a path, a URL, `data/{tenant}.db` for one per
   tenant, or a function. `database` is otherwise a name like any other.
+- **Moving a database** *(since 0.9.7)*. `db.switch("analytics", url)` gives a declared database another
+  target while the program runs (a failover, a rotated password, a bigger server), and so does a
+  changed `ANALYTICS_URL` in the program's `.env` under `--reload`. The new one is opened and given the
+  migrations the old one had first; if that fails, `db.switch` gives an error value and the database
+  stays where it was. Then every instance asks the new one, and the pages that show the database ask
+  again by themselves: what they follow has the same name. A transaction already open ends on the
+  old one. The data is not copied, and a restart starts from the declaration again, so change the
+  variable too. Other servers move when they are told: call it on each, or change each one's
+  variable.
 
 `db.connect(target)` opens one only known as the program runs, with the same functions, and
 its own transactions, migrations and live updates:
@@ -12453,7 +12466,7 @@ build`, and a `--split` service, by its app's `quillo.confirmed`):
 - A site-wide call of such a file that was not confirmed is not applied, said once: `quillo:
   kit/k.qwe: allow_cross_site / is not applied: it is not confirmed for this file`. A kit
   taken for `Badge` could otherwise let other sites post to every route, or drop the
-  site's headers. Its `db.open` or `db.system`, which would replace every file's database,
+  site's headers. Its `db.open`, `db.switch` or `db.system`, which would replace every file's database,
   is an error value: ``db: db.open sets every file's database, and is not confirmed for
   kit/k.qwe (quillo confirm)``. The main file's calls, a file it takes whole and a mounted
   program's are the program's own.

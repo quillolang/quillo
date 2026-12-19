@@ -4641,7 +4641,7 @@ fn apart_databases(stmts: &[crate::ast::Stmt]) -> Vec<(String, bool)> {
             _ => None,
         };
         let item = match n {
-            "db.open" | "db.connect" | "db.system" => match (n, text) {
+            "db.open" | "db.connect" | "db.system" | "db.switch" => match (n, text) {
                 ("db.system", None) if first.is_none() => Some(("quillo-system.db".to_string(), false)),
                 (_, Some(t)) if !t.is_empty() && t != ":memory:" && !t.contains("://") && !t.starts_with("file:") && crate::db::server_hosts(&t).is_none() => Some((t, false)),
                 _ => None,
@@ -4662,12 +4662,17 @@ fn apart_databases(stmts: &[crate::ast::Stmt]) -> Vec<(String, bool)> {
     let mut piped: std::collections::HashSet<*const Expr> = std::collections::HashSet::new();
     crate::check::each_expr_of(stmts, &mut |e| match e {
         Expr::Pipe(lhs, rhs, _) => {
-            if let Expr::Call(c, _, _) = &**rhs {
+            if let Expr::Call(c, args, _) = &**rhs {
                 piped.insert(&**rhs as *const Expr);
-                seen(&name(c), Some(&**lhs), &mut out);
+                // `db.switch`'s target comes after the name it is given.
+                let n = name(c);
+                seen(&n, if n == "db.switch" { args.first() } else { Some(&**lhs) }, &mut out);
             }
         }
-        Expr::Call(c, args, _) if !piped.contains(&(e as *const Expr)) => seen(&name(c), args.first(), &mut out),
+        Expr::Call(c, args, _) if !piped.contains(&(e as *const Expr)) => {
+            let n = name(c);
+            seen(&n, args.get(usize::from(n == "db.switch")), &mut out)
+        }
         _ => {}
     });
     out

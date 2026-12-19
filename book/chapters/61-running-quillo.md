@@ -204,8 +204,12 @@ the start with exit 2, saying where and the ways out (``quillo: cannot read .env
 UTF-8 text: byte 0xE9 at line 1, column 9 (save it as UTF-8); to start without it, remove
 it or give `--env-file /dev/null` ``), as a missing `--env-file` does, and a service's own
 `.env` stops its load the same way. A variable the environment already has wins, so a
-`.env` left on a server cannot override what production sets. It is read once: a program
-started with [`--reload`](#options-of-quillo-run) does not read it again when its files change. Another file is
+`.env` left on a server cannot override what production sets. A program started with
+[`--reload`](#options-of-quillo-run) or [`--watch`](#options-of-quillo-run) is loaded again when this file
+changes *(since 0.9.7)*, and `env(...)` gives what it says now, so a database declared as `database
+analytics = env("ANALYTICS_URL")` moves with its URL (see [Several databases](#several-databases)); one that
+cannot be read keeps the version served. A line taken out keeps the value it had, and Quillo's own
+settings (`PORT`, `QUILLO_SECRET`) are read as it starts only. Another file is
 named when the program starts: `quillo run main.qwe --env-file /etc/shop/prod.env`. A service reads the `.env` beside its own file as
 well, in one process and under [`--split`](#options-of-quillo-run) alike: its values come before the app's file's
 (the app's reach it too), and after the environment's. Keep `.env` out of version

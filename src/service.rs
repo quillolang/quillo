@@ -4094,7 +4094,14 @@ pub fn declare(it: &mut Interp, name: &str, prefix: Option<&str>, file: &str, op
                 // One of several instances loads it: the parse is that instance's (FEEDBACK130.md,
                 // Q-2136; branch feedback123-130).
                 sub.of_several = it.parse_owner() != 0;
-                sub.env_file = std::sync::Arc::new(own);
+                // Its app's, as a reload read them again, under its own (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+                sub.env_file = std::sync::Arc::new(if it.is_service || it.env_file.is_empty() {
+                    own
+                } else {
+                    let mut all = (*it.env_file).clone();
+                    all.extend(own);
+                    all
+                });
                 let loaded = sub.load_file(&full).map_err(|e| Ctrl::Error(Box::new(e.in_file(&full.display().to_string()))));
                 it.services.loading.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
                 loaded?;

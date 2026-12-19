@@ -2510,6 +2510,7 @@ const BUILTINS: &[(&str, &str, &str)] = &[
     ("db.open", "str | fn, map=", "null | error(str)"),
     ("db.connect", "str | fn, map=", "map | error(str)"),
     ("db.system", "str", "null | error(str)"),
+    ("db.switch", "str, str | fn, map=", "null | error(str)"),
     ("later.status", "str", "map | null"),
     ("db.shards", "list", "map | error(str)"),
     ("db.atomic", "list, fn", "any"),
@@ -7850,7 +7851,7 @@ impl Checker {
             r.db = true;
         }
         // Another database is another place (found in review).
-        if matches!(name, "db.connect" | "db.shards") {
+        if matches!(name, "db.connect" | "db.shards" | "db.switch") {
             note(&mut r.open, format!("`{}` reaches another database", name));
         }
         // It asks the user: a read, of the user (FEEDBACK56.md, Part E; branch feedback56). `about`
@@ -14075,12 +14076,9 @@ impl Checker {
     /// does (FEEDBACK43.md, Q-496; branch feedback43-drivers).
     fn with_said(&mut self, names: &[String]) {
         for d in names.iter().filter_map(|n| n.strip_prefix("db.")).filter(|d| *d != "main") {
-            let all: Vec<String> = DATABASES.with(|all| all.borrow().iter().map(|(_, n)| n.clone()).collect());
-            if all.is_empty() {
+            if DATABASES.with(|all| all.borrow().is_empty()) {
                 self.warn(format!("`with db.{d}`: this program declares no database, so what it guards may ask none: `database {d} = env(\"...\")` declares it"));
-            } else if !all.iter().any(|n| n == d) {
-                let near = all.iter().filter(|n| edit_distance(d, n) <= if d.chars().count() <= 4 { 1 } else { 2 }).min_by_key(|n| edit_distance(d, n));
-                let hint = near.map_or_else(|| format!(" (it has {})", all.iter().map(|n| format!("`db.{n}`")).collect::<Vec<_>>().join(", ")), |n| format!(" (did you mean `db.{n}`?)"));
+            } else if let Some(hint) = undeclared(d, "db.") {
                 self.error(format!("`with db.{d}`: the program declares no database `{d}`{hint}"));
             }
         }
@@ -18232,6 +18230,17 @@ impl Checker {
         }
         if m == "db" && f == "open" {
             self.db_opened(args, piped);
+        }
+        // The database it names is one the program declares; moved, it may be a server's
+        // (FEEDBACK43.md, Q-494; branch feedback43-drivers).
+        if m == "db" && f == "switch" {
+            self.db_opens.1 |= !matches!(args.get(usize::from(!piped)), Some(Expr::Lit(Lit::Str(at))) if !crate::db::is_server_url(at));
+            if let (false, Some(Expr::Lit(Lit::Str(d)))) = (piped, args.first()) {
+                let d = d.to_string();
+                if let Some(hint) = undeclared(&d, "") {
+                    self.error(format!("`db.switch`: the program declares no database `{d}`{hint}"));
+                }
+            }
         }
         if m == "db" && self.databases.len() > 1 && self.db_used.is_none() && matches!(f, "query" | "one" | "exec" | "exec_many" | "transaction" | "migrate") {
             self.db_used = Some((self.file.clone(), self.line, full.clone()));
@@ -26939,6 +26948,20 @@ fn with_allows(names: &[String]) -> Effects {
             i.map_or(0, database_bit) | if main { DB_MAIN } else { 0 }
         })
     })
+}
+
+/// Where the program being checked declares no database `d`: the near one it has, or all of them, each
+/// after `pre`; None where it declares it.
+fn undeclared(d: &str, pre: &str) -> Option<String> {
+    let all: Vec<String> = DATABASES.with(|all| all.borrow().iter().map(|(_, n)| n.clone()).collect());
+    if all.iter().any(|n| n == d) {
+        return None;
+    }
+    if all.is_empty() {
+        return Some(format!(": `database {d} = env(\"...\")` declares it"));
+    }
+    let near = all.iter().filter(|n| edit_distance(d, n) <= if d.chars().count() <= 4 { 1 } else { 2 }).min_by_key(|n| edit_distance(d, n));
+    Some(near.map_or_else(|| format!(" (it has {})", all.iter().map(|n| format!("`{pre}{n}`")).collect::<Vec<_>>().join(", ")), |n| format!(" (did you mean `{pre}{n}`?)")))
 }
 
 /// What `name.f(...)` needs, `name` a connection: its database, where the program declares it, the

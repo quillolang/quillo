@@ -1406,7 +1406,7 @@ build`, and a `--split` service, by its app's `quillo.confirmed`):
 - A site-wide call of such a file that was not confirmed is not applied, said once: `quillo:
   kit/k.qwe: allow_cross_site / is not applied: it is not confirmed for this file`. A kit
   taken for `Badge` could otherwise let other sites post to every route, or drop the
-  site's headers. Its `db.open` or `db.system`, which would replace every file's database,
+  site's headers. Its `db.open`, `db.switch` or `db.system`, which would replace every file's database,
   is an error value: ``db: db.open sets every file's database, and is not confirmed for
   kit/k.qwe (quillo confirm)``. The main file's calls, a file it takes whole and a mounted
   program's are the program's own.

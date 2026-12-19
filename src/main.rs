@@ -2322,6 +2322,7 @@ fn load(path: &Path, o: &RunOptions) -> Result<Option<App>, i32> {
     app.static_check = o.static_check;
     app.max_body = o.max_body;
     app.reload = o.reload;
+    app.env_file = Some(o.env_file.as_ref().map_or_else(|| path.parent().unwrap_or(Path::new(".")).join(".env"), std::path::PathBuf::from));
     app.base = o.base.clone().unwrap_or_default();
     app.is_service = o.as_service;
     Ok(Some(app))

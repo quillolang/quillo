@@ -224,9 +224,14 @@ const NO_FILE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 /// A service's own `.env` in this process: its values, by name; the lines skipped said as the
 /// program's are, and one that cannot be read an error (FEEDBACK55.md, Q-835; branch feedback55).
 pub fn read(path: &Path) -> Result<HashMap<String, String>, String> {
+    read_saying(path, true)
+}
+
+/// `read`; `say` false for what another instance of the program has just read and said.
+pub(crate) fn read_saying(path: &Path, say: bool) -> Result<HashMap<String, String>, String> {
     let Some(text) = read_file(path, false, false)? else { return Ok(HashMap::new()) };
     let (pairs, skipped) = parse_noting(&text);
-    for (n, why) in skipped {
+    for (n, why) in skipped.into_iter().filter(|_| say) {
         eprintln!("quillo: {}:{}: {}, skipped", path.display(), n, why);
     }
     let is_site_env = path.file_name().is_some_and(|n| n == "site.env");

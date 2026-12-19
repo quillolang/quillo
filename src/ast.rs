@@ -325,7 +325,7 @@ pub fn builtin_effect(name: &str) -> Effects {
     }
     // Asked of `db`: the program's own. A connection's is told by the connection (`Declared::need`,
     // `Checker::conn_need`).
-    if (name.starts_with("db.") && !matches!(name, "db.open" | "db.connect" | "db.shards" | "db.system")) || name == "idempotent" || name == "later.status" {
+    if (name.starts_with("db.") && !matches!(name, "db.open" | "db.connect" | "db.shards" | "db.system" | "db.switch")) || name == "idempotent" || name == "later.status" {
         return DB_MAIN;
     }
     // One opened may be any.

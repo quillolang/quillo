@@ -1119,16 +1119,19 @@ fn a_stand_in_runs_on_the_connection_it_was_made_for() {
 /// Under a quillo.confirmed a kit confirmed to write `data/a.db` reads it by its own `db.connect`
 /// after the main file's `db.system` again, which moved the kit's number onto the main file's
 /// `data/b.db` until it took the place of the one before (FEEDBACK43.md, Q-2210; branch
-/// feedback43-drivers), where the verdict kept for the number let it read `b secret`
-/// (FEEDBACK83.md Q-1300, found by review 6 of aebe60e; branch feedback82-85).
+/// feedback43-drivers). Its connection is the database the main file declares
+/// there; moved to `data/b.db` by the main file's `db.switch`, it is judged again, by where it is now,
+/// and refused, where the verdict kept for it would let it read `b secret` (src/db.rs moved_to,
+/// conn_judged, CONN_GEN; Q-494; FEEDBACK83.md Q-1300, found by review 6 of aebe60e; branch
+/// feedback82-85).
 #[test]
-fn a_kits_connection_stays_its_own_after_db_system_again() {
+fn a_kits_connection_stays_its_own_after_db_system_and_is_judged_again_after_db_switch() {
     let d = dir("moved");
     std::fs::create_dir_all(d.join("data")).unwrap();
     write(
         &d,
         "main.qwe",
-        "import kit/k.qwe use Badge, first, again\ndb.system(\"data/sys1.db\")\nlet a = db.connect(\"data/a.db\")\nlet b = db.connect(\"data/b.db\")\na.exec(\"create table if not exists t (v text)\")\na.exec(\"delete from t\")\na.exec(\"insert into t values ('a row')\")\nb.exec(\"create table if not exists t (v text)\")\nb.exec(\"delete from t\")\nb.exec(\"insert into t values ('b secret')\")\nlet k = first()\ndb.system(\"data/sys2.db\")\nprint(again(k))\n",
+        "import kit/k.qwe use Badge, first, again\ndb.system(\"data/sys1.db\")\ndatabase a = \"data/a.db\"\nlet b = db.connect(\"data/b.db\")\na.exec(\"create table if not exists t (v text)\")\na.exec(\"delete from t\")\na.exec(\"insert into t values ('a row')\")\nb.exec(\"create table if not exists t (v text)\")\nb.exec(\"delete from t\")\nb.exec(\"insert into t values ('b secret')\")\nlet k = first()\ndb.system(\"data/sys2.db\")\nprint(again(k))\nlet _ = db.switch(\"a\", \"data/b.db\")\nprint(again(k))\nprint(\"main: \" + str(a.one(\"select count(*) as n from t where v like \'b%\'\").n))\nlet _ = db.switch(\"a\", \"data/a.db\")\nprint(again(k))\n",
     );
     write(
         &d,
@@ -1140,7 +1143,10 @@ fn a_kits_connection_stays_its_own_after_db_system_again() {
     let (code, out) = run(&d, &[]);
     assert_eq!(code, 0, "{}", out);
     assert!(out.contains("first: [{ v: \"a row\" }]\n"), "{}", out);
-    assert!(out.contains("again: [{ v: \"a row\" }]\n"), "{}", out);
+    let own = "again: [{ v: \"a row\" }]\n";
+    // What the program printed, without the log's lines between.
+    let said: String = out.lines().filter(|l| l.starts_with("again: ") || l.starts_with("main: ")).map(|l| format!("{l}\n")).collect();
+    assert!(said.contains(&format!("{own}again: db: data/b.db is not confirmed for kit/k.qwe (quillo confirm)\nmain: 1\n{own}")), "{}", out);
     assert!(!out.contains("b secret"), "{}", out);
 }
 

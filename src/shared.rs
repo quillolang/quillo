@@ -453,6 +453,11 @@ impl Shared {
         made
     }
 
+    /// The other instances of this program.
+    pub(crate) fn peers(&self) -> Vec<std::sync::Arc<Shared>> {
+        self.peers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter_map(std::sync::Weak::upgrade).collect()
+    }
+
     /// Makes instances of one program tell each other about changes to
     /// shared data (the database, `publish`), as servers in a cluster do.
     pub fn link(all: &[std::sync::Arc<Shared>]) {

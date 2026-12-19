@@ -1655,6 +1655,12 @@ fn effects_have_a_bit_each_and_room_for_the_databases() {
     for e in &quillo::ast::EFFECTS[1..] {
         assert_eq!(quillo::ast::effect_bit(e).count_ones(), 1, "{}", e);
     }
+    // No two share one, nor does any have one of `db`'s.
+    let all = quillo::ast::EFFECTS.iter().fold(0, |m, e| {
+        assert_eq!(m & quillo::ast::effect_bit(e), 0, "{}", e);
+        m | quillo::ast::effect_bit(e)
+    });
+    assert_eq!(all, !0);
     assert_eq!(
         quillo::ast::effect_names(quillo::ast::effect_bit("run")),
         vec!["run"]
