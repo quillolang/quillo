@@ -178,12 +178,17 @@ route GET /hello = "hello"
         // the shallow ones' stacks are still mapped, kept for the next requests: a look that took
         // every stack for a deep one (macOS marks untouched pages too) dropped them all
         // (FEEDBACK109.md, Q-1700, found in review; branch feedback107-109).
+        // A debug build's frames take some 20 KB a call, so that 10 calls reach 320 KB, past the
+        // 128 KB a spare stack may have used (48 KB in release): there, they make none.
+        let few = if cfg!(debug_assertions) { "/deepwait/0" } else { "/deepwait/10" };
         let s = served("q1700-shallow", DEEP);
-        let idle = settled(&s, &["/hello"]);
+        // The route once first: the first request to end runs what is run once, and in a debug
+        // build that takes its stack to 160 KB.
+        let idle = settled(&s, &["/hello", "/deepwait/0"]);
         let before = stack_regions(s.child.id());
         std::thread::scope(|t| {
             t.spawn(|| at_once(s.port, "/deepwait/0", 16));
-            t.spawn(|| at_once(s.port, "/deepwait/10", 16));
+            t.spawn(|| at_once(s.port, few, 16));
             t.spawn(|| at_once(s.port, "/deepwait/3000", 8));
         });
         let mapped = stack_regions(s.child.id());
