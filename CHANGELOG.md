@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.9.6 (2026-12-19)
+
+**Upgrading:** this release matters most to a program with few features: since 0.9.1 a page whose components use `notify`, a decimal or `highlight` and little else did not start in the browser, though it worked under `--watch` (see Fixed). Build or run it again with 0.9.6; nothing in it changes. A loop over a list the page gives (`for el in js("document.querySelectorAll", ".row")`) reads its items, where it gave index and element pairs: a program that took the pairs apart (`p[1]`) writes `p`. `quillo check` refuses what each request of a page already failed on: what `js(...)` gives, used in a component's own body, and `markdown(...)` in a component's markup. A phone app is held to its program's `quillo.policy` from its next build on: try it with `quillo run` first.
 
 ### Added
 
