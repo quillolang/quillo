@@ -40,8 +40,15 @@ def builtins():
     entry = re.compile(r"\(\s*" + lit + r",\s*" + lit + r",\s*" + lit + r",?\s*\)", re.S)
     unescape = lambda s: re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), s)
     out, count = [], 0
+    # A comment that names a report is a note for Quillo's developers, to the end of its brackets,
+    # on the lines after it too: no heading (FEEDBACK138.md, Q-2268, GitHub issue 25; branch
+    # feedback136).
+    note = 0
     for m in re.finditer(r"^[ \t]*// ([^\n]*)$|" + entry.pattern, body, re.M | re.S):
         if m.group(1) is not None:
+            if note > 0 or re.search(r"FEEDBACK\d|\bQ-\d", m.group(1)):
+                note = max(0, note + m.group(1).count("(") - m.group(1).count(")"))
+                continue
             out += ["", f"### {m.group(1)}", ""]
             continue
         name, params, what = (unescape(m.group(i)) for i in (2, 3, 4))

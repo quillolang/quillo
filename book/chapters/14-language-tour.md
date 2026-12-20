@@ -419,8 +419,10 @@ orders.filter(o => o.paid).map(o => o.id)
 [3, 1, 2].sort().first()
 ```
 
-A line starting with `|`, `??`, `&&`, `||`, `?`, `:`, `.method` or `else` continues
-the previous line.
+A line starting with `|`, `??`, `&&`, `||`, `?`, `:`, `.method`, `else`, `*`, `%`, `==` or `!=`
+continues the previous line, and so does one starting with `+` or `-` and a space: `- 2` takes 2
+from the line above, where `-2` is a statement of its own. To break a line at `/`, `<`, `>`, `<=` or
+`>=`, end it with the operator: a line that starts with one is an error.
 
 ## Control flow
 

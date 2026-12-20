@@ -1,0 +1,49 @@
+// Q-2265 A view's parameter with a default and a name of Quillo's runtime (order, live, link, meta) makes every lazily loaded component of the page answer 404
+// mode: script
+// script: steps.sh
+// open-when: a lazy component's file answers: 404
+// fixed-when: every file the page names answers 200
+// From FEEDBACK138.md §Q-2265 (GitHub issue 24; found on 0.9.1, the same on 0.9.8).
+
+view Head(title, order = null) {
+  <h2>{title} {order ?? "none"}</h2>
+}
+
+component Report() {
+  state n = 0
+  <div>
+    <p onclick={() => n = n + 0}>row 0: {n + 0}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 1}>row 1: {n + 1}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 2}>row 2: {n + 2}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 3}>row 3: {n + 3}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 4}>row 4: {n + 4}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 5}>row 5: {n + 5}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 6}>row 6: {n + 6}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 7}>row 7: {n + 7}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 8}>row 8: {n + 8}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 9}>row 9: {n + 9}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 10}>row 10: {n + 10}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 11}>row 11: {n + 11}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 12}>row 12: {n + 12}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 13}>row 13: {n + 13}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 14}>row 14: {n + 14}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 15}>row 15: {n + 15}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 16}>row 16: {n + 16}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 17}>row 17: {n + 17}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 18}>row 18: {n + 18}, with text enough that this component is loaded when it is first shown</p>
+    <p onclick={() => n = n + 19}>row 19: {n + 19}, with text enough that this component is loaded when it is first shown</p>
+  </div>
+}
+
+component Shell() {
+  state tab = 0
+  <main>
+    <Head title="Orders" order="newest"/>
+    <button onclick={() => tab = tab + 1}>next</button>
+    {if tab == 1 { <Report/> }}
+  </main>
+}
+
+route GET / {
+  <!doctype html><html><head><title>t</title></head><body><Shell/></body></html>
+}

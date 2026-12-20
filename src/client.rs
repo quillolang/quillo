@@ -743,7 +743,10 @@ pub(crate) fn bundle_for_states_with_chunks(
                 return Ok((PageBundle { js, set, split: true, rt_parts: merge_parts(rt_parts), styles, libs, hints, t_keys }, states, chunks, lazy_key));
             }
         }
-        return Ok((PageBundle { js: assemble("(function () {", &program_text(it, &full, boots, true), "})();"), set, split: false, rt_parts: Vec::new(), styles, libs, hints, t_keys }, states, Vec::new(), String::new()));
+        // A bundle with its own runtime holds every component: compiled as it was with the later
+        // ones in files of their own (`full`), it named files nothing had kept, and each answered
+        // 404 (FEEDBACK138.md, Q-2265, GitHub issue 24; branch feedback136).
+        return Ok((PageBundle { js: assemble("(function () {", &program_text(it, &m.0, m.1, true), "})();"), set, split: false, rt_parts: Vec::new(), styles, libs, hints, t_keys }, states, Vec::new(), String::new()));
     };
     let (c, boots) = (meta_c, boots);
     let styles = styles_of(it, &c);
@@ -1218,8 +1221,13 @@ impl RuntimeFile {
         used.sort();
         used.dedup();
         // A name it does not have, or one the program assigns (which a copy
-        // would not pass on), and the bundle carries its own runtime.
-        if used.iter().any(|n| !self.exported.contains(n) || assigns(program, n)) {
+        // would not pass on), and the bundle carries its own runtime. Only a variable of the
+        // runtime can be meant: its functions and constants are assigned by no one, and a `order =`
+        // in the program is a name of its own, a parameter with its default. `view Head(order =
+        // null)` made its page carry 75 KB it shares with the others (FEEDBACK138.md, Q-2266;
+        // branch feedback136).
+        let variable = |n: &str| rt.by_name.get(n).is_some_and(|&i| rt.units[i].1.starts_with("let "));
+        if used.iter().any(|n| !self.exported.contains(n) || (variable(n) && assigns(program, n))) {
             return None;
         }
         let rt_parts: Vec<String> = self

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A program built with `--binary` is not checked again at each start** (`FEEDBACK136`, `Q-2236`). It was checked as it was built, and its files are held to their SHA-256 at every start, so the second check could find nothing new: it took time and printed the author's warnings in a server's log. A start under `--secure` or a `quillo.policy` checks as before, and so does one whose `quillo.confirmed` was not there at the build. Build the binary again to have it.
+- **Smaller release binaries** (`FEEDBACK136`, `Q-2239`): built with `lto = "thin"` and one codegen unit, 33.7 MB instead of 38.0 on a Mac with Apple silicon, with every feature. A build of your own from source is as before; set `CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` for the same.
+
+### Fixed
+
+- **A parameter such as `order = null` no longer loses parts of the page** (`FEEDBACK138`, `Q-2265`, [issue 24](https://github.com/quillolang/quillo/issues/24)). Where a view or a function had a parameter with a default, named as one of some 150 names of Quillo's browser code (`meta`, `order`, `link`, `live`, `display`), every component the page loads when it is first shown answered 404 and never appeared, with nothing said, and under `--watch` it worked.
+- **Such a page shares the runtime again** (`FEEDBACK138`, `Q-2266`): it carried a copy of its own, about 75 KB.
+
+### Docs
+
+- What continues a line is said whole, in the guide, the book and `llms.txt`: `*`, `%`, `==` and `!=` too, and `+` and `-` with a space after them (`FEEDBACK138`, `Q-2267`, [issue 25](https://github.com/quillolang/quillo/issues/25)). `llms.txt` has no heading that is a note for Quillo's developers (`Q-2268`), and the guide says which components are loaded when they are first shown (`Q-2269`).
+
 ## 0.9.8 (2026-12-20)
 
 **Upgrading:** `quillo run` refuses a program that `quillo check` finds an error in, and two mistakes it let pass are errors now: a field no record of a union has (`p.nmae` on a `Cat | Dog`), and a component whose table call the page's `with` does not allow, which was a 500 at every request of the page. Run `quillo check` before you deploy.
