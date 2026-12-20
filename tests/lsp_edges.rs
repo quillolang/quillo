@@ -439,6 +439,13 @@ fn completions_where_they_mean_something() {
     let t = format!("{}let y = total /", body);
     change(&mut s, &t, 7);
     assert_eq!(s.labels(&uri, 6, 15, json!({ "context": { "triggerCharacter": "/" } })), Vec::<String>::new());
+    // After `with`, each database the file declares too, and nothing that only reads like one
+    // (FEEDBACK43.md, Q-496; branch release-097).
+    let t = format!("{}fn z() with \ndatabase analytics = \"a.db\"\nprivate database été = \"b.db\"\npublic database p1 = \"c.db\"\ndatabase\ndatabase = 3\ndatabase a b = 1\ndatabase none\nlet database x = 1\n", body);
+    change(&mut s, &t, 8);
+    let got = s.labels(&uri, 6, 12, json!({}));
+    let of: Vec<&String> = got.iter().filter(|g| g.starts_with("db.")).collect();
+    assert_eq!(of, ["db.analytics", "db.été", "db.p1"], "{:?}", got);
 }
 
 #[test]

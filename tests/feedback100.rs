@@ -97,6 +97,20 @@ fn q1511_open_stub_reads_header_but_refuses_unlock_add_and_pack() {
         ]),
         1
     );
+    // A plugin is read for what it offers first, and refused the same (FEEDBACK43.md, Q-496; branch
+    // release-097).
+    let plugin = dir.join("put.qwer");
+    std::fs::write(&plugin, "//! effects: fs\npub fn put(v: String) -> bool { !v.is_empty() }\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo"))
+        .arg("pack")
+        .arg(&plugin)
+        .args(["--vendor", "acme", "--product", "put", "--version", "1.0.0", "--out"])
+        .arg(dir.join("put.qwep"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("acme/put: packing paid .qwep packages requires an official Quillo build"), "{:?}", out);
+    assert!(!dir.join("put.qwep").exists());
     assert_eq!(
         quillo::packages::add_main(&[
             "acme".into(),
@@ -185,6 +199,30 @@ fn q1514_q1518_check_reads_qwep_headers_and_enforces_package_policy() {
     assert!(no_paid.summary().contains("no paid packages"));
     assert!(no_paid.report().contains("packages.paid = false"));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A packed plugin's functions do what its header says, one bit for each effect as they were written
+/// before a program's databases had bits of their own; one that does not say may do anything
+/// (FEEDBACK43.md, Q-496; branch release-097).
+#[test]
+fn a_packed_plugins_effects_are_read_from_its_header() {
+    let dir = temp_dir("plugin-effects");
+    let export = |name: &str, effects| quillo_vault::ExportSchema { name: name.into(), params: vec![("v".into(), "str".into())], ret: "str".into(), fails: false, effects, line: 1 };
+    let bits = |e: &[&str]| Some(quillo::ast::effects_packed(e.iter().fold(0, |m, e| m | quillo::ast::effect_bit(e))));
+    let exports = vec![export("put", bits(&["fs"])), export("keep", bits(&["db", "http"])), export("pure", bits(&[])), export("any", None)];
+    std::fs::write(dir.join("kit.qwep"), make_sample_qwep("acme", "kit", "plugin", vec![], exports)).unwrap();
+    let said = |main: &str| -> Vec<String> {
+        std::fs::write(dir.join("main.qwe"), format!("use \"kit.qwep\"\n{}", main)).unwrap();
+        quillo::check::check_file(&dir.join("main.qwe")).diagnostics.iter().filter(|d| d.severity == quillo::check::Severity::Error).map(|d| format!("{} {}", d.line, d.message)).collect()
+    };
+    assert_eq!(said("fn a() with fs = put(\"x\")\nfn b() with db, http = keep(\"x\")\nfn c() with time = pure(\"x\")\nfn d() = any(\"x\")\n"), [] as [&str; 0]);
+    let e = said("fn a() with time = put(\"x\")\nfn b() with db = keep(\"x\")\nfn c() with db.main = keep(\"x\")\nfn d() with time = any(\"x\")\n");
+    assert_eq!(e.len(), 4, "{:?}", e);
+    assert!(e[0].starts_with("2 `put` needs the fs effect, but `a` is declared `with time`"), "{:?}", e);
+    assert!(e[1].starts_with("3 `keep` needs the http effect, but `b` is declared `with db`"), "{:?}", e);
+    assert!(e[2].starts_with("4 `keep` needs the ") && e[2].contains("http"), "{:?}", e);
+    assert!(e[3].starts_with("5 `any` ") && e[3].contains("`d`"), "{:?}", e);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

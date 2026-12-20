@@ -3049,6 +3049,24 @@ fn time_text(us: u64) -> String {
 mod tests {
     use super::*;
 
+    /// Where a file failed, as far as PostgreSQL's words say it: a character of the file's text, which
+    /// is a byte further where it is not ASCII; and with none, that the file was rolled back, before
+    /// the code where there is one (FEEDBACK108.md, Q-1659; FEEDBACK43.md, Q-495; branch release-097).
+    #[test]
+    fn a_files_failure_is_placed_by_postgresqls_words() {
+        let said = |e: &str| {
+            let f = pg_failed(e.to_string(), "-- é\nselect x");
+            (f.why, f.at)
+        };
+        assert_eq!(said("no column x, at character 13 [42703]"), ("no column x [42703]".to_string(), Some(13)));
+        // Past the end: the end.
+        assert_eq!(said("odd, at character 99"), ("odd".to_string(), Some(14)));
+        assert_eq!(said("duplicate key [23505]"), ("duplicate key (the file was rolled back) [23505]".to_string(), None));
+        assert_eq!(said("connection closed"), ("connection closed (the file was rolled back)".to_string(), None));
+        assert_eq!(said("a ] alone]"), ("a ] alone] (the file was rolled back)".to_string(), None));
+        assert_eq!(said("no number, at character x"), ("no number, at character x".to_string(), None));
+    }
+
     // (FEEDBACK114.md, Q-1814; branch feedback114)
     #[test]
     fn what_is_kept_is_let_go_by_count_and_by_bytes() {

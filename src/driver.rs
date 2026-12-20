@@ -864,6 +864,109 @@ mod tests {
             }
         }
         // SQLite has no server, whatever is built.
+        assert_eq!(open(Dialect::Sqlite, "app.db", true, true).err().as_deref(), Some("a SQLite file has no server"));
         assert_eq!(addrs(Dialect::Sqlite, "app.db").err().as_deref(), Some("a SQLite file has no server"));
+    }
+
+    /// Text a `json` column holds is the value it is, or itself where it is none: one cut short at each
+    /// of its bytes is never a value (FEEDBACK43.md, Q-494; branch release-097).
+    #[test]
+    fn json_cut_short_is_its_text() {
+        let whole = r#"[1, {"a": [true, null], "é": "x"}]"#;
+        assert_eq!(json_text_cell(Value::str(whole)).unwrap().repr(), r#"[1, { a: [true, null], é: "x" }]"#);
+        for (i, _) in whole.char_indices() {
+            assert_eq!(json_text_cell(Value::str(&whole[..i])).unwrap().repr(), Value::str(&whole[..i]).repr());
+        }
+        for odd in ["[1 2]", "[1", "[1,]", "[,]", "{\"a\" 1}", "[1]]"] {
+            assert_eq!(json_text_cell(Value::str(odd)).unwrap().repr(), Value::str(odd).repr(), "{}", odd);
+        }
+        assert_eq!(json_text_cell(Value::Int(3)).unwrap().repr(), "3");
+    }
+
+    /// A driver of only what each must say, with the interface's own answers for the rest: what a
+    /// fourth database begins as (FEEDBACK43.md, Q-495; branch release-097).
+    struct Plain(Mutex<Vec<String>>);
+    struct PlainConn(Vec<String>);
+
+    impl Pool for Plain {
+        type Conn = PlainConn;
+        const DIALECT: Dialect = Dialect::Postgres;
+        fn addrs(_: &str) -> Result<Vec<(String, u16)>, String> {
+            Ok(Vec::new())
+        }
+        fn open_as(_: &str, _: bool) -> Result<Plain, String> {
+            Ok(Plain(Mutex::new(Vec::new())))
+        }
+        fn claim(_: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn tenants(_: &str) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn checkout(&self) -> Result<PlainConn, String> {
+            Ok(PlainConn(Vec::new()))
+        }
+        fn give_back(&self, c: PlainConn) {
+            self.0.lock().unwrap().extend(c.0);
+        }
+        fn calls_own(&self, _: &[Box<str>]) -> Option<bool> {
+            Some(false)
+        }
+        fn look_up_fns(&self, _: &[Box<str>]) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn forget_fns(&self) {}
+    }
+
+    impl Conn for PlainConn {
+        fn query(&mut self, sql: &str, _: &[Value], _: Option<usize>) -> Result<Vec<Value>, String> {
+            self.batch(sql).map(|_| Vec::new())
+        }
+        fn exec(&mut self, sql: &str, _: &[Value]) -> Result<Value, String> {
+            self.batch(sql).map(|_| Value::Nil)
+        }
+        fn batch(&mut self, sql: &str) -> Result<(), String> {
+            if sql == "bad" {
+                return Err("no such statement".into());
+            }
+            self.0.push(sql.to_string());
+            Ok(())
+        }
+        fn watch_conflicts(&mut self, _: bool) {}
+        fn conflicted(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_driver_of_the_least_takes_the_interfaces_answers() {
+        let p = Plain::open_as("plain://", false).unwrap();
+        // Connections it does not keep apart: each way to one is the plain way, and one not to use
+        // again is given back.
+        let mut c = p.checkout_nested().unwrap();
+        c.batch("a").unwrap();
+        p.discard(c);
+        let mut c = p.try_checkout().unwrap().expect("one");
+        assert!(p.checkout_later().is_none());
+        assert_eq!((p.none_free().as_str(), p.idle_most()), ("no database connection is free", 1));
+        // Its values have no form of their own, and its sessions nothing to set back.
+        p.keep_raw();
+        assert!(!p.is_raw() && !Plain::SHARED && Plain::AFTER_TX.is_empty());
+        assert_eq!(p.uses_session(), Some(false));
+        p.watch_session().unwrap();
+        assert!(!p.begin_change());
+        p.end_change();
+        p.catalog_changed();
+        assert_eq!(p.set_back_for(&mut c, None, Owner::Program), Ok(false));
+        p.set_back_if_used(&mut c).unwrap();
+        p.begin(&mut c, None, Owner::Request(1), "begin").unwrap();
+        c.ran_for(Owner::Request(1));
+        // A file is its statements sent whole; a failure is the database's words, with no place.
+        assert!(c.run_file("b; c").is_ok());
+        let Err(f) = c.run_file("bad") else { panic!("taken") };
+        assert_eq!((f.why.as_str(), f.at, f.stmt), ("no such statement", None, None));
+        assert!(c.reset());
+        p.give_back(c);
+        assert_eq!(*p.0.lock().unwrap(), ["a", "begin", "b; c"]);
     }
 }

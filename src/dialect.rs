@@ -171,6 +171,13 @@ mod tests {
         assert_eq!(all(Mysql), ["begin", "start transaction read only", "set transaction isolation level serializable; begin", "set transaction isolation level serializable; start transaction read only"]);
     }
 
+    /// The time `_quillo_migrations` keeps, asked of each database as text (FEEDBACK43.md, Q-495;
+    /// branch release-097).
+    #[test]
+    fn each_database_gives_the_time_as_text() {
+        assert_eq!([Sqlite, Postgres, Mysql].map(Dialect::now_text), ["datetime('now')", "now()::text", "cast(now() as char)"]);
+    }
+
     /// Each end of a part of `db.atomic`, prepared or not.
     #[test]
     fn a_part_of_atomic_ends_as_each_database_takes_it() {

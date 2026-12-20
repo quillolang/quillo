@@ -2084,3 +2084,20 @@ mod feedback121_tests {
         assert_eq!(quillo_vault::machine_id(), id);
     }
 }
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    use crate::ast::{effect_bit, effects_unpacked};
+
+    /// What a packed component's header says it may do is what its `with` says: the database by any of
+    /// the program's names is the db effect, as the one who takes it has databases of their own; none
+    /// said is none said (FEEDBACK43.md, Q-496; branch release-097).
+    #[test]
+    fn a_packed_components_effects_are_its_withs() {
+        let src = "fn a() with http, db.stats = 1\nfn b() with db = 1\nfn c() = 1\nfn d() with db.main, db.stats, time = 1\nfn _own() with env = 1\nlet x = 1\n";
+        let got: Vec<(String, Option<crate::ast::Effects>)> = build_component_schemas(src).unwrap().into_iter().map(|c| (c.name, c.effects.map(effects_unpacked))).collect();
+        let (db, http, time) = (effect_bit("db"), effect_bit("http"), effect_bit("time"));
+        assert_eq!(got, [("a".to_string(), Some(db | http)), ("b".to_string(), Some(db)), ("c".to_string(), None), ("d".to_string(), Some(db | time))]);
+    }
+}

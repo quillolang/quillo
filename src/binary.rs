@@ -2779,6 +2779,10 @@ mod tests {
         // The first of its sections in the file counts, in any order; one with no contents does not.
         assert_eq!(macho_room(&macho(ARM64, &[end + 900, end + 152])), Some(152));
         assert_eq!(macho_room(&macho(ARM64, &[0, end + 151])), Some(151));
+        // No such file: a 32-bit one, one for several processors, another system's, none.
+        for other in [&[0xce, 0xfa, 0xed, 0xfe][..], &[0xca, 0xfe, 0xba, 0xbe], b"\x7fELF", b"MZ", b""] {
+            assert_eq!(macho_room(other), None, "{:?}", other);
+        }
         // The room at the limit, one under it, what every Quillo to 0.9.6 had, and none.
         assert_eq!(room_for_the_section(&macho(ARM64, &[end + 900, end + 152])), Ok(()));
         for room in [151, 80, 0] {
