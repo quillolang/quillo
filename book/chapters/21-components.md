@@ -53,7 +53,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   written between two comments, which the HTML parser leaves in place: `<!--q
   data-c="Rows" ...-->` and `<!--/q-->`, the component around it saying `data-qm`. The
   browser takes it up as written and removes the comments, so what was typed before the
-  code came stays (FEEDBACK61.md, Q-892). Placed straight in a route's page, such a
+  code came stays. Placed straight in a route's page, such a
   component is taken up only when its root is one element; otherwise the browser makes it
   again as the page loads. In the browser, a component made inside a table part, a
   `<select>`, an `<optgroup>`, a `<datalist>` or an `<svg>` has no island element either:
@@ -62,7 +62,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
 
   Rows written straight into a `<table>`, with no `<tbody>`, are taken up too, and so are a
   `<thead>` before them, a `<tfoot>` after them, bare `<col>`s and a component that wraps a
-  row component (Q-940). The HTML parser puts such rows in a `<tbody>` of its own, which
+  row component. The HTML parser puts such rows in a `<tbody>` of its own, which
   the page keeps; a table the browser makes has none, so write the `<tbody>` when a
   selector must find it either way. A list whose items mix `<tbody>` or `<thead>` items
   with `<tr>` rows is made again, with its component, as the page loads.
@@ -102,15 +102,15 @@ route GET / = <html><body><Counter start={5}/></body></html>
   A branch that shows nothing needs none (an `if` with no `else`, `null`, `false`, `true`,
   `{ }`, `cond && <li key=...>`), and the row is keyed by the others, so an `if` that
   filters the list (`for x in xs { if x.on { <li key={x.id}>...</li> } }`) keeps each row's
-  typing and focus through a reorder (Q-897). With a branch that shows something and has
+  typing and focus through a reorder. With a branch that shows something and has
   no `key`, the rows are kept by place. A `key` that reads other state
   (`` key={`${ver}:${x.id}`} ``) makes its rows again when that state changes, as a `key`
-  outside a loop does (Q-895).
+  outside a loop does.
   A row whose item changed is updated where it shows what changed, and moved rows keep
   their DOM, focus, the selection in a field and the scroll of what scrolls in them, a
   row of several elements too (in browsers without `Element.moveBefore`, Safari, the
   focus, selection and scroll are put back after the move, and a frame in a moved row
-  loads again) (Q-894).
+  loads again).
   `if`, `? :`, `match` and `cond && <markup>` in markup make a
   branch again only when another one is chosen: an input in one keeps its focus and
   what was typed while the page updates. Nested components keep their own state.
@@ -140,7 +140,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   An element Quillo takes off the page runs no handler as it goes: an input that its own
   Enter handler hides hears no `blur` from leaving (Chrome sent one, and an inline edit
   saved twice), while what comes later, such as a dropped card's `dragend`, still reaches
-  its handler (Q-896).
+  its handler.
   The function may take the event `e` (it gets it only if it declares a parameter):
   - `e.value` and `e.checked` of the input (`null` and `false` when it has none), `e.key`
     of a key press, `e.type`;
@@ -277,11 +277,11 @@ route GET / = <html><body><Counter start={5}/></body></html>
   A field that its handler rewrites as it is typed (capitals, a refused key, a card or
   phone mask, a trim) keeps the caret in the text that did not change: in what comes
   before the change it keeps its place, in what comes after it keeps its distance from
-  the end, and in the part that changed it goes after the new text (Q-891). While a
+  the end, and in the part that changed it goes after the new text. While a
   person composes with an input method (Japanese, Chinese, an accent from a dead key),
   the field is not written: the program's value goes in when the composition ends, and a
   field the program did not set meanwhile keeps what was composed. A field that loses the
-  focus is written at once (Q-939).
+  focus is written at once.
 - `style={...}` takes text or a map of properties *(since 0.7)*: `style={{ color: tone, font_size:
   "2rem", marginTop: "3px", "--gap": "4px" }}`, where `_` and camelCase are written as
   `-` (`font-size`, `margin-top`), a custom property is kept as it is, and a `null` or
@@ -294,7 +294,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   written as CSS's escapes (`\7b `, `\7d `, `\3b `, `\5c `), so a value from data is one value
   and adds no declaration: `{ color: "red;background:url(//evil)" }` is one colour the
   browser does not take. A key is a property's name (letters, digits, `-` and `_`) or a
-  custom property's; another key is left out *(since 0.7, FEEDBACK51.md, Q-668)*.
+  custom property's; another key is left out *(since 0.7)*.
 - `class={...}` takes text, a map (the keys whose values are true) or a list (its texts,
   lists inside it flattened, `null`, `false`, `true` and `""` skipped, a map in it giving
   its true keys), as `clsx` does: `class={{ active: on, off: !on }}`, `class={["card", big
@@ -304,7 +304,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   `style={...}` and `class={...}` change only what they name when what they read
   changes: a `transform` or a class a handler set by hand stays, so a drag does not jump
   home. `<details open={x}>` and `<dialog open={x}>` follow `x` when `x` changes, and
-  leave what a person opened or closed alone otherwise (FEEDBACK28.md, Q-337, Q-338).
+  leave what a person opened or closed alone otherwise.
 
   ```quillo
   component Badge(tone: str, big: bool) {
@@ -314,8 +314,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
 
   `<Badge tone="teal" big={false}/>` writes `style="color: teal; font-size: 2rem; --gap:
   4px"`: `margin-top` is left out.
-- `==` on two of the page's objects (elements, events) asks whether they are the same one
-  (Q-334).
+- `==` on two of the page's objects (elements, events) asks whether they are the same one.
 
   ```quillo
   component Modal() {
@@ -361,8 +360,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   after 30 seconds (or two gaps, if that is longer) is given up on, and the next tick
   starts anew. A clock's tick should not share an `every` with a call that waits: give
   it its own. The time may be of any length, as `run_after`'s may: a browser's own timer
-  takes one over 2,147,483,647 ms (24.8 days) as none, and so did both before 0.9.6
-  (FEEDBACK134.md, Q-2190).
+  takes one over 2,147,483,647 ms (24.8 days) as none, and so did both before 0.9.6.
 
   ```quillo
   component Stopwatch() {
@@ -380,7 +378,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   or branch whose code started it (see [Whose a timer is](#whose-a-timer-is)). There is no
   `setTimeout`; a debounce or a throttle is an `every` under a state flag that the tick
   turns off. `page_updated()` *(since 0.7)* in a handler waits until the page shows what the handler
-  has set so far, to read or focus what that made appear (FEEDBACK28.md, Q-349).
+  has set so far, to read or focus what that made appear.
   `listen(url, f)` follows a stream the same way (see [Streaming](#streaming)), and opens
   it again when the connection drops (after a second, doubling up to 30 s), not when the
   stream ends.
@@ -530,8 +528,8 @@ route GET / = <html><body><Counter start={5}/></body></html>
   as the state changes: after a click that makes `count` 6, it still says 5, so a test
   or a tool reads the page, not `data-s`. A component inside another is written with
   `data-p="{}"`, as the one around it passes its props when it runs; one made in the
-  browser (`{open && <Detail/>}` after a click) carries `data-c` alone (FEEDBACK42.md,
-  Q-487). Values cross as JSON, with these marked so they come back as they were: a
+  browser (`{open && <Detail/>}` after a click) carries `data-c` alone.
+  Values cross as JSON, with these marked so they come back as they were: a
   decimal (`{"$dec": "12.50"}`), an int past 2^53 (`{"$int": "..."}`, a BigInt in the
   browser), an error value (`{"$quillo_err": ...}`); a whole float is written `2.0`, and
   read back as a float. NaN and infinities become `null`; dates are their text, as
@@ -619,7 +617,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   (see [Layers](#layers)): the question is a modal `<dialog>` and the notes are a
   popover, so no `z-index` of the page's covers them, and they work from inside a modal of
   the page's own, where the notes are put so that they can be clicked. A `<div>` at a
-  `z-index` was under both, and its OK took no click *(since 0.9.1)* (FEEDBACK118.md, Q-1890 to Q-1892).
+  `z-index` was under both, and its OK took no click *(since 0.9.1)*.
   What the page gives no CSS gets a plain look: the question in a box at the centre of a
   dim, the notes in the corner the host's place names. Quillo's own rules for them weigh
   nothing (they are inside `:where()`), so any rule of the page's wins, with no
@@ -720,8 +718,8 @@ route GET / = <html><body><Counter start={5}/></body></html>
 Views and components nest like HTML: a capitalized tag renders another view or
 component, its attributes are the props, and what is between the tags arrives as the
 `children` parameter, or `null` for a tag with nothing between *(since 0.7)* (`<Card title="x"/>`),
-on the server as in the browser, so `children == null` tells the two apart (FEEDBACK28.md,
-Q-345), and `quillo check` warns on `str(children)`, which is `"null"` then. A component is used by its tag: called as a function (`let make = Dead`, then
+on the server as in the browser, so `children == null` tells the two apart,
+and `quillo check` warns on `str(children)`, which is `"null"` then. A component is used by its tag: called as a function (`let make = Dead`, then
 `make()`, or given to `map`) it would show and never answer, so it is an error, and `quillo
 check` says so.
 
@@ -793,8 +791,8 @@ component Dashboard() {
   it keeps its focus and what was typed. What a person changes (a field's `value`, a box's
   `checked` or `indeterminate`, an option's `selected`, `open`, a player's `muted`) is
   written only when the markup writes it and says something new: a field with
-  `value={v}` follows `v`, and one without keeps what was typed, ticked, picked or opened
-  (Q-890). To start the markup afresh, give its root a `key` that changes. A function
+  `value={v}` follows `v`, and one without keeps what was typed, ticked, picked or opened.
+  To start the markup afresh, give its root a `key` that changes. A function
   whose markup changes shape is made
   anew, and its input loses the focus: there, use a `view`, whose props are live.
 - A plain function used as a tag (`<Row item={x}/>` where `Row` is neither a view nor a
@@ -819,7 +817,7 @@ What is drawn over the rest of the page (a menu, a tip, a picker, a modal, a not
 in the browser's *top layer*. An element there is above every `z-index`, wherever it is
 written in the markup, and the one opened last is on top. Nothing is moved and no number
 is chosen: Quillo keeps no z-index counter and no scale of its own, because the browser
-already orders these *(since 0.9.1)* (FEEDBACK118.md, Q-1896). Two things put an element there:
+already orders these *(since 0.9.1)*. Two things put an element there:
 
 - **`popover`**, for menus, tips and pickers. A button opens and closes it with
   `popovertarget`, with no handler. It stays open while the component's state changes,
@@ -1232,7 +1230,7 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   asks about a first name that is near a browser's own and is not one (``` `AudioContex` is not
   a standard browser global (did you mean `AudioContext`?) ```); the typed arrays
   (`Float32Array`, `Uint16Array`), the graphics and audio classes and the window's own
-  values are known to it *(since 0.9.4, FEEDBACK128: `js_new("Float32Array", xs)` was asked
+  values are known to it *(since 0.9.4: `js_new("Float32Array", xs)` was asked
   whether it meant `Float64Array`)*. The name may be written without its quotes,
   `js(navigator.clipboard.writeText, text)`. A library's name from `use`, and one of
   the browser's own written bare (`localStorage.setItem(k, v)`, above), is the same call
@@ -1277,7 +1275,7 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   `js_new` makes (`js_new("Promise", ...)`, kept to be used later), it stays a Promise:
   `js("load").then((x) => { data = x })`. `type_of` calls one `promise`. A function of the
   program's that the page calls with `undefined`, as `.then` does for a Promise of
-  nothing, is given `null` (FEEDBACK28.md, Q-336). To wait for what `js_new` makes, and
+  nothing, is given `null`. To wait for what `js_new` makes, and
   catch its failure, wrap it: `js("Promise.resolve", js_new("Promise", ...))`.
 - A handler pauses only where something waits. A block in it (`match`, `if`, `for`) is
   made to wait only when something inside it waits; a call of a module's function
@@ -1292,8 +1290,8 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   Quillo's table of the browser's interfaces says what each member gives, and where
   that is text, a number, a boolean, nothing, a list or one of the browser's objects
   the call is made and its value used at once, with no test for a Promise. A handler
-  or a loop of such calls does not pause, and a call costs about half of what it did
-  (FEEDBACK124.md, Q-2017; branch feedback123-130). A call the table says gives a
+  or a loop of such calls does not pause, and a call costs about half of what it did.
+  A call the table says gives a
   Promise (`window.fetch`, `navigator.clipboard.writeText`), one it does not say of
   (anything, one of several, a member it has not), a `client` library's and a method of
   a value the page gave are tested and waited for as before. Should a page's own
@@ -1315,16 +1313,16 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   function leaves for the browser is not counted: an element's handler, what it gives a
   component, a lambda it only returns.
 - `js_has("navigator.vibrate")` *(since 0.7)* says whether the page has a feature without calling it,
-  as `js(...)` would; `false` on the server (Q-341). A field's `selectionStart` counts
+  as `js(...)` would; `false` on the server. A field's `selectionStart` counts
   UTF-16 units, as JavaScript does, and `slice`, `len` and `s[i]` count characters:
-  `cursor_index(text, el.selectionStart)` *(since 0.7)* turns the one into the other (Q-344).
+  `cursor_index(text, el.selectionStart)` *(since 0.7)* turns the one into the other.
 - A `state` initializer that reads the page (`state wide = js("window.innerWidth") > 800`)
   gives null while the server renders the component, and runs again in the browser
   once the component is on the page, which sets the state from what it gives. An
   image's `@load` that came before the code is sent to the image once the code runs
   (its `e.target` is the image), and runs once. A frame or a player with `src={...}` is
   asked for once, unless it has a listener other than a click: that one starts over when
-  the code runs, so that it hears its `@load` (FEEDBACK61.md, Q-893).
+  the code runs, so that it hears its `@load`.
 - A name the page does not have (a library's `<script>` left out) gives an error value,
   `js: L.map is not defined on this page`, so a component can say so instead of stopping.
 - On the server, `@mount` does nothing and `js` gives null.
@@ -1359,7 +1357,7 @@ searches, the page ends on the second's). Otherwise it goes, even when the compo
 asked has gone, as a modal does whose Save closes it. A change of the hash alone is no
 move. A link or a form the browser follows itself counts as one, so the page the person
 asked for is not taken from them, even when the page stays: an answer of 204, or a file
-sent as a download (FEEDBACK61.md, Q-902).
+sent as a download.
 
 ```quillo
 component App() {
@@ -1646,8 +1644,7 @@ grows on each. A note added from anywhere else (another tab, another visitor, a
   whether and when a topic changes is not secret from anyone who once loaded that page:
   keep emails, tokens and other private text out of topic names.
 - A loader that gives an error value makes the state that error value, sent whole. A load
-  that fails leaves the page's state as it was, and the console says so once
-  (FEEDBACK61.md, Q-899):
+  that fails leaves the page's state as it was, and the console says so once:
   - for want of a connection, or with a 408, a 429 or any 5xx (the program's own `reply
     500 {...}`, a proxy's 502, 503 or 504), it is tried again after a second, then two,
     doubling up to 8 s and spread out (4 to 12 s), and never before the server's `Retry-After` (up to
@@ -1733,8 +1730,7 @@ grows on each. A note added from anywhere else (another tab, another visitor, a
   waiting would hold them, and server calls would queue behind them. When the page's
   topics change, as when it moves to another page of a single-page app, it keeps its
   socket and sends the new topics down it, which the server follows at once; a page's
-  close is answered at once too, so the browser opens the next socket without waiting
-  (FEEDBACK61.md, Q-900).
+  close is answered at once too, so the browser opens the next socket without waiting.
   A socket that has not opened within 3 s goes on trying while the page asks the same
   URL as plain requests, each answered at the first change or after 25 s; when the socket
   opens it takes over, no change missed or shown twice. Where no socket can be had, the
@@ -1845,7 +1841,7 @@ quillo run shop.qwe --port 8081 --register http://10.0.0.1:2019   # on each serv
 - The secret is sent to limer with each registration, every few seconds. To an
   `https://` address the call offers the post-quantum hybrid key exchange
   (`X25519MLKEM768`) first, as every other call of Quillo's does *(since 0.9.4: this one
-  call offered the classical groups alone, FEEDBACK125.md, Q-2031)*. To a plain `http://`
+  call offered the classical groups alone)*. To a plain `http://`
   address on another machine it crosses the network in the clear, and the start says so
   once (`--register http://10.0.0.1:2019 sends limer's admin secret over plain HTTP to
   another machine ...`): keep that network to these servers alone, or register at an
@@ -2005,7 +2001,7 @@ says nothing, and neither does a plain set made since.
 
 The same for the loop (`fn heard(g, r)` with the guard and the sets, `poll` calling
 `heard(g, log(session, next))`): then no call takes a state from another, and the guards
-decide (FEEDBACK132.md, Q-2171; branch feedback132).
+decide.
 
 In a function that waits, a hole of markup may wait too: `let el = <b>{load()}</b>`. It is
 worked out first, before the markup is made and before the holes around it, once, and does
@@ -2193,8 +2189,7 @@ fn mcp orders_today(limit: int = 20) -> list with db {
   and calls `db`) runs inside a read-only transaction, so a write Quillo did not see is
   refused by the database (`db.error_kind` gives `"read_only"`); one that reaches none runs
   with none. Its arguments are made inside that transaction and under its `with`, so a
-  record's default that needs an effect the `with` lacks fails as the body would
-  (FEEDBACK56.md, Q-858).
+  record's default that needs an effect the `with` lacks fails as the body would.
 
 **`quillo mcp app.qwe`** serves the tools to a client on the same machine, which starts it:
 
@@ -2300,8 +2295,7 @@ per session or token) ([`--max-tool-calls`](#options-of-quillo-run), and a polic
 `--watch` on 127.0.0.1, `quillo run` prints a token for the door (one with no one signed in:
 `session().user` is null in a call made with it), at
 `http://127.0.0.1:PORT/_quillo/mcp` (without `--base`), and the line that adds it to Claude
-Code, when it starts or once the first version that loads has tools (FEEDBACK56.md, Q-853,
-Q-859, Q-860).
+Code, when it starts or once the first version that loads has tools.
 
 **Asking the person: `confirm` and `about`.** A tool can ask the person at the AI client
 before it acts. `confirm(question)` gives their yes or no, and `about(question, choices,
@@ -2363,7 +2357,7 @@ fn mcp publish_post(title: str, body: str) -> int with db {
   function named `about` is warned of, as any that hides a builtin, and its own is used.
 
 The instructions then say which tools ask the person themselves, so the model does not ask
-again (FEEDBACK56.md, Part E).
+again.
 
 **What the model is told.** `server/discover` carries `instructions`: a few lines Quillo
 writes, of facts about this server that no tool says (who a call acts as on that door, what an
@@ -2402,7 +2396,7 @@ given one), saying by how much: clients cut long instructions short. `quillo doc
 main.qwe` (with `--policy FILE` and `--service-name N` as `quillo run` takes them, and the
 policy beside the program) prints what each door sends, `server/discover` on stdio and over HTTP and
 `tools/list`, as JSON, so the developer reads what the model reads; it says as much as
-`/_quillo/describe` does, so keep it private (FEEDBACK56.md, Part D).
+`/_quillo/describe` does, so keep it private.
 
 Limits: the count of tool calls is kept by each server process, so under `--instances` or on
 several machines each counts its own; and a program with no database keeps its tokens in that

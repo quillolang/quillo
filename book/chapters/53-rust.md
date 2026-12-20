@@ -105,7 +105,7 @@ route GET /photos/name:str = { brightness: brightness(`photos/${name}.jpg`)? }
   warning suggests (`import x.qwer use len as x_len`) parses.
 - A `pub fn` named like a builtin (`len`, `get`) hides the builtin in the files that
   take it, and `quillo check` warns of it at the `.qwer` file's line, with how to take it
-  under another name: `import x.qwer use len as x_len` (FEEDBACK27.md, Q-326).
+  under another name: `import x.qwer use len as x_len`.
 - `quillo check` reads the functions' types from the Rust, without building anything:
   calls are checked, and editors show them on hover. The language server also runs
   `cargo check` on each save of a `.qwer` file, and shows Rust's errors in the editor, in
@@ -204,7 +204,7 @@ How it runs:
   value: `??` does not catch it), and the server goes on. `std::process::exit`, an
   abort, or a stack overflow ends the whole server. Running out of memory is such an
   abort: Rust does not unwind when room cannot be had, so check a size that comes from the
-  caller before making room for it (FEEDBACK120.md, Q-1933; branch main). Arguments of the wrong type are
+  caller before making room for it. Arguments of the wrong type are
   refused before the function runs. A stop (`SIGTERM`) waits for a request in a call; one
   that [`--drain`](#options-of-quillo-run)'s time cuts off is logged as a stop, `quillo: stopped with GET
   /slow?ms=14000 still running`, not as a bug in Quillo.

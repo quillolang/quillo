@@ -7,7 +7,7 @@ assignment, `if`, `&&`, `||`, `return`, `for` over `range(...)` or `a..b`, `whil
 calls of other such functions, itself included. `return` may give the result at the end,
 early, in both arms of an `if` (`c ? x : return -1` too), from inside a loop, or in a
 recursive function, and a function that calls one is compiled too, also when the one it
-calls was compiled first (FEEDBACK52.md, Q-677). So is a lambda of that kind given a
+calls was compiled first. So is a lambda of that kind given a
 number, as `map` and `filter` give one: `xs | filter((x) => x % 3 == 0)`.
 It then runs as it would have, only faster: `fib(32)` takes 11 ms (Node 11, Bun 21),
 and a loop of ten million steps 29 ms (Node and Bun take about 280 ms for the same
@@ -48,7 +48,7 @@ set(g, y, set(g[y], x, v))` and `xs = xs | push(v)` in any of their forms; texts
 with a quoted text, another character or `null`, and `s += x` or `s = s + x`; counting into a
 map by an int key, `m = m | set(k, get(m, k, d) + e)` (also `-`, `*` and `set(m, ...)`, with a
 number for `d`); `let`, assignment, `if`, `for` over a range and `while`. A list read in a
-loop costs about 4 ns a round, written about 5, where the interpreter takes 45 (FEEDBACK29.md);
+loop costs about 4 ns a round, written about 5, where the interpreter takes 45;
 a text read by index about 1. A loop that appends to a text and reads it by index in the
 same loop is not compiled.
 

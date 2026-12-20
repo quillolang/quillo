@@ -287,7 +287,7 @@ is sent whole, as nothing is on a network for a `304` to save and an Android app
 handed one (it stopped on the second page that linked a stylesheet); `If-None-Match` and
 `If-Modified-Since` do not reach the program there. A route's own `3xx` with no `Location`
 (`respond(304, "")`) is answered as a `500`, its reason in the log and, under `--watch`, on
-the page *(since 0.9.0)* (FEEDBACK122.md, Q-1970). The origin is the same at every launch, so what a page keeps in
+the page *(since 0.9.0)*. The origin is the same at every launch, so what a page keeps in
 `localStorage` and IndexedDB is there at the next one. The web view
 keeps no cookies for the scheme, so the program's are kept for it in
 `.quillo/app-cookies.json` beside the program, and its session key in
@@ -371,8 +371,8 @@ app puts `window.quilloNative` on the program's pages for what a web view cannot
 `js("quilloNative.location")`, `.haptic`, `.battery`, `.notify`, `.cancel`, `.keepAwake`,
 `.brightness`, `.share`, `.openSettings`, `.wait`. Both apps answer `.share` as `{ shared,
 to }` (on Android both `null`, as it cannot tell), on Android `.brightness(null)` gives the
-screen back to the system (iOS does when the app leaves the screen), and a `tel:`, `sms:`, `mailto:` or maps link opens what the phone opens it with
-(FEEDBACK28.md, Q-346). It has run on a real iPhone, served on 127.0.0.1 as it was then;
+screen back to the system (iOS does when the app leaves the screen), and a `tel:`, `sms:`, `mailto:` or maps link opens what the phone opens it with.
+It has run on a real iPhone, served on 127.0.0.1 as it was then;
 the scheme below has run on the iOS simulator and the Android emulator (pages, a server fn,
 live data, a form with a file, and storage and a session kept from one launch to the next),
 not yet on a real phone. Uploads to the stores are not
@@ -1020,8 +1020,8 @@ a float divided by zero is `inf` or `NaN`, written so, and ordering either is an
 There is no `**`, no bitwise `& | ^ << >>`, no `++`, no `*=` or `/=` (only `=`, `+=`,
 `-=`), no `?.`, no `===`, no `in`; `pow(a, b)` and `math.*` do the arithmetic, and
 [`bit.*`](#numbers-and-data) the bits (`|` is the pipe; `a | b` with two numbers is said as one,
-by `quillo check` where it knows them and at the run where it does not *(since 0.9.4,
-FEEDBACK128: a page object's fields, WebGL's `gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT`, said
+by `quillo check` where it knows them and at the run where it does not *(since 0.9.4:
+a page object's fields, WebGL's `gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT`, said
 only "cannot call int 256")*: ``` `|` passes a value into a function, `x | f`, and `gl.DEPTH` is
 int 256: for bits, `bit.or(a, b)`; for or, `||` ```).
 Comparisons do not chain: `1 < x < 3` is a syntax error.
@@ -1096,8 +1096,8 @@ Most expressions read as they would in JavaScript. The differences:
   this where nothing defines it): `return` leaves the function, from a loop too, and
   from a `for … =>` that makes a list; to skip items, `filter` first. `return` is
   also an expression, like `reply`: `let m = find(xs) ?? return null`, `"a" => return 1`.
-- `quillo check` warns of three mistakes `return` makes easy (FEEDBACK52.md, Q-678 to
-  Q-680). The first is a `return` in a value that is kept, given to a `let`, an argument
+- `quillo check` warns of three mistakes `return` makes easy.
+  The first is a `return` in a value that is kept, given to a `let`, an argument
   or an operator. In a block or a `for` body it is always said: `let ys = for x in xs {
   return x }` leaves in the first round and makes no list. In an `if` or a `match` it is
   said when every way leaves: in `let x = if c {
@@ -1176,7 +1176,7 @@ lambda kept in a variable is freed with them: when its block, call, loop step, v
 ends, or once whatever it was given to lets it go. Kept, as in 0.8.2, are a scope whose
 lambdas form a ring of more than 8 functions, scopes or lists, a list past 128 items holding
 one, a list of lambdas also given out, a loop step's lambda that something outside holds, and
-a failing call's default-parameter lambda (FEEDBACK65.md, Q-941).
+a failing call's default-parameter lambda.
 
 Type annotations are checked when the function is called and when it returns, and
 `quillo check` checks them before the program runs: `int float dec num str date bool list map
@@ -1196,16 +1196,15 @@ rounds it. Only the value itself: a list's items and a map's fields are not gone
 a call (`list<float>` given `[1, 2]` is said by `quillo check`), where a value made into a
 type (`Reading({ at: 1 })`, a request's) has them made floats *(since 0.9.4: a call refused
 the int, "argument `x` of `half` must be float, got int 3", and `quillo check` refused
-`Reading({ at: 1 })` and a field's default `at: float = 0`, which the run made;
-FEEDBACK128.md, Q-2091)*.
+`Reading({ at: 1 })` and a field's default `at: float = 0`, which the run made)*.
 A capitalised name in an annotation is a record's (below); one that no `type` declares
 is an error in `quillo check`, with the nearest declared name *(since 0.8.24)*.
 A function with a capital first letter (`fn Card()`) is taken for a view. A list's item
 type goes in `<>` in a map's or a record's fields too: `quillo check` says so for
-`tags: list[str]?`, with the fix `` `tags: list<str>?` `` (FEEDBACK56.md, Q-861).
+`tags: list[str]?`, with the fix `` `tags: list<str>?` ``.
 
 A function that returns a value on one path and reaches its end on another gives null
-there, and `quillo check` warns (FEEDBACK52.md, Q-679):
+there, and `quillo check` warns:
 
 ```quillo
 fn sign(n) {
@@ -1229,7 +1228,7 @@ print(x) }`: a call may give a value).
 editor shows them on hover, and the program keeps them, so `quillo docs` writes them as the
 function's `description` ([The program's API](#the-programs-api-openapi)). A `//` line is a
 comment only, `////` is not a description, a `//` line among `///` lines is skipped, and a
-blank line ends one (FEEDBACK56.md, Q-854).
+blank line ends one.
 
 ```quillo
 /// Adds a note and gives back all notes.
@@ -1465,7 +1464,7 @@ a total that overflows cannot go on as a value and reach the database unseen; wi
 you have said what to do. An element is never null, whatever its view gives, so
 `<AccountPage id={id}/> ?? reply 404 "no such account"` never runs its right side and
 `quillo check` warns of it: check before the element, `let a = find(id) ?? reply 404 "no
-such account"` *(since 0.9.0)* (FEEDBACK122.md, Q-1971). `is_err(r)` asks whether a value failed and `error(r)` (or
+such account"` *(since 0.9.0)*. `is_err(r)` asks whether a value failed and `error(r)` (or
 `r.error`, `r.message`) what it says, and on any other value that is null. Field access
 on null gives null (so there is no need for `?.`):
 
@@ -1481,7 +1480,7 @@ let age = int(request.query.age) ?? 18
 
 At the top of a program, or of a file it uses, an error that `?` passes on has no one to
 take it: the program stops, saying what it was, with status 1, and a server does not start
-half made (FEEDBACK29.md, Q-350).
+half made.
 
 An error value a statement gives and nothing takes, as a call alone on a line whose value
 is an error, is not lost: the log says where it was dropped, where it was made and the
@@ -1497,7 +1496,7 @@ gives a value in its place, and `let _ = f()` takes it and says it is not wanted
 [Database](#database)). `quillo check` warns when a call of one of the program's own
 functions that can fail is dropped: one that declares `! T`, or whose body calls `err(`
 or uses `?`. A builtin's dropped error (`db.exec(...)` alone on a line) is not warned of;
-it is logged when it happens (FEEDBACK27.md, Q-332, Q-333).
+it is logged when it happens.
 
 A builtin given an error where it wants something else says what the error was:
 
@@ -1925,7 +1924,7 @@ expressions go in `{...}`, and everything is escaped unless it is already HTML:
   `ui-...`), whose rules may reach into what the caller passes in (`.ui-card-body >
   :first-child`). It is still sent only to pages that show the component, and companions
   that share one stylesheet (`Tabs` and `Tab`, each `style global tabs_css`) send it once,
-  also from a view whose body is only another component's tag (FEEDBACK28.md, Q-345).
+  also from a view whose body is only another component's tag.
 - A page is sent the styles of the components and views on it, and of those its bundle can
   show, as a sheet of its own in its `<head>`, `/_quillo/s/<hash>.css`, which the browser
   keeps for good. A `<style>` the page writes is for what is not a component's.
@@ -2128,7 +2127,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   written between two comments, which the HTML parser leaves in place: `<!--q
   data-c="Rows" ...-->` and `<!--/q-->`, the component around it saying `data-qm`. The
   browser takes it up as written and removes the comments, so what was typed before the
-  code came stays (FEEDBACK61.md, Q-892). Placed straight in a route's page, such a
+  code came stays. Placed straight in a route's page, such a
   component is taken up only when its root is one element; otherwise the browser makes it
   again as the page loads. In the browser, a component made inside a table part, a
   `<select>`, an `<optgroup>`, a `<datalist>` or an `<svg>` has no island element either:
@@ -2137,7 +2136,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
 
   Rows written straight into a `<table>`, with no `<tbody>`, are taken up too, and so are a
   `<thead>` before them, a `<tfoot>` after them, bare `<col>`s and a component that wraps a
-  row component (Q-940). The HTML parser puts such rows in a `<tbody>` of its own, which
+  row component. The HTML parser puts such rows in a `<tbody>` of its own, which
   the page keeps; a table the browser makes has none, so write the `<tbody>` when a
   selector must find it either way. A list whose items mix `<tbody>` or `<thead>` items
   with `<tr>` rows is made again, with its component, as the page loads.
@@ -2177,15 +2176,15 @@ route GET / = <html><body><Counter start={5}/></body></html>
   A branch that shows nothing needs none (an `if` with no `else`, `null`, `false`, `true`,
   `{ }`, `cond && <li key=...>`), and the row is keyed by the others, so an `if` that
   filters the list (`for x in xs { if x.on { <li key={x.id}>...</li> } }`) keeps each row's
-  typing and focus through a reorder (Q-897). With a branch that shows something and has
+  typing and focus through a reorder. With a branch that shows something and has
   no `key`, the rows are kept by place. A `key` that reads other state
   (`` key={`${ver}:${x.id}`} ``) makes its rows again when that state changes, as a `key`
-  outside a loop does (Q-895).
+  outside a loop does.
   A row whose item changed is updated where it shows what changed, and moved rows keep
   their DOM, focus, the selection in a field and the scroll of what scrolls in them, a
   row of several elements too (in browsers without `Element.moveBefore`, Safari, the
   focus, selection and scroll are put back after the move, and a frame in a moved row
-  loads again) (Q-894).
+  loads again).
   `if`, `? :`, `match` and `cond && <markup>` in markup make a
   branch again only when another one is chosen: an input in one keeps its focus and
   what was typed while the page updates. Nested components keep their own state.
@@ -2215,7 +2214,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   An element Quillo takes off the page runs no handler as it goes: an input that its own
   Enter handler hides hears no `blur` from leaving (Chrome sent one, and an inline edit
   saved twice), while what comes later, such as a dropped card's `dragend`, still reaches
-  its handler (Q-896).
+  its handler.
   The function may take the event `e` (it gets it only if it declares a parameter):
   - `e.value` and `e.checked` of the input (`null` and `false` when it has none), `e.key`
     of a key press, `e.type`;
@@ -2352,11 +2351,11 @@ route GET / = <html><body><Counter start={5}/></body></html>
   A field that its handler rewrites as it is typed (capitals, a refused key, a card or
   phone mask, a trim) keeps the caret in the text that did not change: in what comes
   before the change it keeps its place, in what comes after it keeps its distance from
-  the end, and in the part that changed it goes after the new text (Q-891). While a
+  the end, and in the part that changed it goes after the new text. While a
   person composes with an input method (Japanese, Chinese, an accent from a dead key),
   the field is not written: the program's value goes in when the composition ends, and a
   field the program did not set meanwhile keeps what was composed. A field that loses the
-  focus is written at once (Q-939).
+  focus is written at once.
 - `style={...}` takes text or a map of properties *(since 0.7)*: `style={{ color: tone, font_size:
   "2rem", marginTop: "3px", "--gap": "4px" }}`, where `_` and camelCase are written as
   `-` (`font-size`, `margin-top`), a custom property is kept as it is, and a `null` or
@@ -2369,7 +2368,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   written as CSS's escapes (`\7b `, `\7d `, `\3b `, `\5c `), so a value from data is one value
   and adds no declaration: `{ color: "red;background:url(//evil)" }` is one colour the
   browser does not take. A key is a property's name (letters, digits, `-` and `_`) or a
-  custom property's; another key is left out *(since 0.7, FEEDBACK51.md, Q-668)*.
+  custom property's; another key is left out *(since 0.7)*.
 - `class={...}` takes text, a map (the keys whose values are true) or a list (its texts,
   lists inside it flattened, `null`, `false`, `true` and `""` skipped, a map in it giving
   its true keys), as `clsx` does: `class={{ active: on, off: !on }}`, `class={["card", big
@@ -2379,7 +2378,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   `style={...}` and `class={...}` change only what they name when what they read
   changes: a `transform` or a class a handler set by hand stays, so a drag does not jump
   home. `<details open={x}>` and `<dialog open={x}>` follow `x` when `x` changes, and
-  leave what a person opened or closed alone otherwise (FEEDBACK28.md, Q-337, Q-338).
+  leave what a person opened or closed alone otherwise.
 
   ```quillo
   component Badge(tone: str, big: bool) {
@@ -2389,8 +2388,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
 
   `<Badge tone="teal" big={false}/>` writes `style="color: teal; font-size: 2rem; --gap:
   4px"`: `margin-top` is left out.
-- `==` on two of the page's objects (elements, events) asks whether they are the same one
-  (Q-334).
+- `==` on two of the page's objects (elements, events) asks whether they are the same one.
 
   ```quillo
   component Modal() {
@@ -2436,8 +2434,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   after 30 seconds (or two gaps, if that is longer) is given up on, and the next tick
   starts anew. A clock's tick should not share an `every` with a call that waits: give
   it its own. The time may be of any length, as `run_after`'s may: a browser's own timer
-  takes one over 2,147,483,647 ms (24.8 days) as none, and so did both before 0.9.6
-  (FEEDBACK134.md, Q-2190).
+  takes one over 2,147,483,647 ms (24.8 days) as none, and so did both before 0.9.6.
 
   ```quillo
   component Stopwatch() {
@@ -2455,7 +2452,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   or branch whose code started it (see [Whose a timer is](#whose-a-timer-is)). There is no
   `setTimeout`; a debounce or a throttle is an `every` under a state flag that the tick
   turns off. `page_updated()` *(since 0.7)* in a handler waits until the page shows what the handler
-  has set so far, to read or focus what that made appear (FEEDBACK28.md, Q-349).
+  has set so far, to read or focus what that made appear.
   `listen(url, f)` follows a stream the same way (see [Streaming](#streaming)), and opens
   it again when the connection drops (after a second, doubling up to 30 s), not when the
   stream ends.
@@ -2605,8 +2602,8 @@ route GET / = <html><body><Counter start={5}/></body></html>
   as the state changes: after a click that makes `count` 6, it still says 5, so a test
   or a tool reads the page, not `data-s`. A component inside another is written with
   `data-p="{}"`, as the one around it passes its props when it runs; one made in the
-  browser (`{open && <Detail/>}` after a click) carries `data-c` alone (FEEDBACK42.md,
-  Q-487). Values cross as JSON, with these marked so they come back as they were: a
+  browser (`{open && <Detail/>}` after a click) carries `data-c` alone.
+  Values cross as JSON, with these marked so they come back as they were: a
   decimal (`{"$dec": "12.50"}`), an int past 2^53 (`{"$int": "..."}`, a BigInt in the
   browser), an error value (`{"$quillo_err": ...}`); a whole float is written `2.0`, and
   read back as a float. NaN and infinities become `null`; dates are their text, as
@@ -2694,7 +2691,7 @@ route GET / = <html><body><Counter start={5}/></body></html>
   (see [Layers](#layers)): the question is a modal `<dialog>` and the notes are a
   popover, so no `z-index` of the page's covers them, and they work from inside a modal of
   the page's own, where the notes are put so that they can be clicked. A `<div>` at a
-  `z-index` was under both, and its OK took no click *(since 0.9.1)* (FEEDBACK118.md, Q-1890 to Q-1892).
+  `z-index` was under both, and its OK took no click *(since 0.9.1)*.
   What the page gives no CSS gets a plain look: the question in a box at the centre of a
   dim, the notes in the corner the host's place names. Quillo's own rules for them weigh
   nothing (they are inside `:where()`), so any rule of the page's wins, with no
@@ -2795,8 +2792,8 @@ route GET / = <html><body><Counter start={5}/></body></html>
 Views and components nest like HTML: a capitalized tag renders another view or
 component, its attributes are the props, and what is between the tags arrives as the
 `children` parameter, or `null` for a tag with nothing between *(since 0.7)* (`<Card title="x"/>`),
-on the server as in the browser, so `children == null` tells the two apart (FEEDBACK28.md,
-Q-345), and `quillo check` warns on `str(children)`, which is `"null"` then. A component is used by its tag: called as a function (`let make = Dead`, then
+on the server as in the browser, so `children == null` tells the two apart,
+and `quillo check` warns on `str(children)`, which is `"null"` then. A component is used by its tag: called as a function (`let make = Dead`, then
 `make()`, or given to `map`) it would show and never answer, so it is an error, and `quillo
 check` says so.
 
@@ -2868,8 +2865,8 @@ component Dashboard() {
   it keeps its focus and what was typed. What a person changes (a field's `value`, a box's
   `checked` or `indeterminate`, an option's `selected`, `open`, a player's `muted`) is
   written only when the markup writes it and says something new: a field with
-  `value={v}` follows `v`, and one without keeps what was typed, ticked, picked or opened
-  (Q-890). To start the markup afresh, give its root a `key` that changes. A function
+  `value={v}` follows `v`, and one without keeps what was typed, ticked, picked or opened.
+  To start the markup afresh, give its root a `key` that changes. A function
   whose markup changes shape is made
   anew, and its input loses the focus: there, use a `view`, whose props are live.
 - A plain function used as a tag (`<Row item={x}/>` where `Row` is neither a view nor a
@@ -2894,7 +2891,7 @@ What is drawn over the rest of the page (a menu, a tip, a picker, a modal, a not
 in the browser's *top layer*. An element there is above every `z-index`, wherever it is
 written in the markup, and the one opened last is on top. Nothing is moved and no number
 is chosen: Quillo keeps no z-index counter and no scale of its own, because the browser
-already orders these *(since 0.9.1)* (FEEDBACK118.md, Q-1896). Two things put an element there:
+already orders these *(since 0.9.1)*. Two things put an element there:
 
 - **`popover`**, for menus, tips and pickers. A button opens and closes it with
   `popovertarget`, with no handler. It stays open while the component's state changes,
@@ -3307,7 +3304,7 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   asks about a first name that is near a browser's own and is not one (``` `AudioContex` is not
   a standard browser global (did you mean `AudioContext`?) ```); the typed arrays
   (`Float32Array`, `Uint16Array`), the graphics and audio classes and the window's own
-  values are known to it *(since 0.9.4, FEEDBACK128: `js_new("Float32Array", xs)` was asked
+  values are known to it *(since 0.9.4: `js_new("Float32Array", xs)` was asked
   whether it meant `Float64Array`)*. The name may be written without its quotes,
   `js(navigator.clipboard.writeText, text)`. A library's name from `use`, and one of
   the browser's own written bare (`localStorage.setItem(k, v)`, above), is the same call
@@ -3352,7 +3349,7 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   `js_new` makes (`js_new("Promise", ...)`, kept to be used later), it stays a Promise:
   `js("load").then((x) => { data = x })`. `type_of` calls one `promise`. A function of the
   program's that the page calls with `undefined`, as `.then` does for a Promise of
-  nothing, is given `null` (FEEDBACK28.md, Q-336). To wait for what `js_new` makes, and
+  nothing, is given `null`. To wait for what `js_new` makes, and
   catch its failure, wrap it: `js("Promise.resolve", js_new("Promise", ...))`.
 - A handler pauses only where something waits. A block in it (`match`, `if`, `for`) is
   made to wait only when something inside it waits; a call of a module's function
@@ -3367,8 +3364,8 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   Quillo's table of the browser's interfaces says what each member gives, and where
   that is text, a number, a boolean, nothing, a list or one of the browser's objects
   the call is made and its value used at once, with no test for a Promise. A handler
-  or a loop of such calls does not pause, and a call costs about half of what it did
-  (FEEDBACK124.md, Q-2017; branch feedback123-130). A call the table says gives a
+  or a loop of such calls does not pause, and a call costs about half of what it did.
+  A call the table says gives a
   Promise (`window.fetch`, `navigator.clipboard.writeText`), one it does not say of
   (anything, one of several, a member it has not), a `client` library's and a method of
   a value the page gave are tested and waited for as before. Should a page's own
@@ -3390,16 +3387,16 @@ route GET / = <html><head><script src="/assets/chart.js"></script></head>
   function leaves for the browser is not counted: an element's handler, what it gives a
   component, a lambda it only returns.
 - `js_has("navigator.vibrate")` *(since 0.7)* says whether the page has a feature without calling it,
-  as `js(...)` would; `false` on the server (Q-341). A field's `selectionStart` counts
+  as `js(...)` would; `false` on the server. A field's `selectionStart` counts
   UTF-16 units, as JavaScript does, and `slice`, `len` and `s[i]` count characters:
-  `cursor_index(text, el.selectionStart)` *(since 0.7)* turns the one into the other (Q-344).
+  `cursor_index(text, el.selectionStart)` *(since 0.7)* turns the one into the other.
 - A `state` initializer that reads the page (`state wide = js("window.innerWidth") > 800`)
   gives null while the server renders the component, and runs again in the browser
   once the component is on the page, which sets the state from what it gives. An
   image's `@load` that came before the code is sent to the image once the code runs
   (its `e.target` is the image), and runs once. A frame or a player with `src={...}` is
   asked for once, unless it has a listener other than a click: that one starts over when
-  the code runs, so that it hears its `@load` (FEEDBACK61.md, Q-893).
+  the code runs, so that it hears its `@load`.
 - A name the page does not have (a library's `<script>` left out) gives an error value,
   `js: L.map is not defined on this page`, so a component can say so instead of stopping.
 - On the server, `@mount` does nothing and `js` gives null.
@@ -3434,7 +3431,7 @@ searches, the page ends on the second's). Otherwise it goes, even when the compo
 asked has gone, as a modal does whose Save closes it. A change of the hash alone is no
 move. A link or a form the browser follows itself counts as one, so the page the person
 asked for is not taken from them, even when the page stays: an answer of 204, or a file
-sent as a download (FEEDBACK61.md, Q-902).
+sent as a download.
 
 ```quillo
 component App() {
@@ -3721,8 +3718,7 @@ grows on each. A note added from anywhere else (another tab, another visitor, a
   whether and when a topic changes is not secret from anyone who once loaded that page:
   keep emails, tokens and other private text out of topic names.
 - A loader that gives an error value makes the state that error value, sent whole. A load
-  that fails leaves the page's state as it was, and the console says so once
-  (FEEDBACK61.md, Q-899):
+  that fails leaves the page's state as it was, and the console says so once:
   - for want of a connection, or with a 408, a 429 or any 5xx (the program's own `reply
     500 {...}`, a proxy's 502, 503 or 504), it is tried again after a second, then two,
     doubling up to 8 s and spread out (4 to 12 s), and never before the server's `Retry-After` (up to
@@ -3808,8 +3804,7 @@ grows on each. A note added from anywhere else (another tab, another visitor, a
   waiting would hold them, and server calls would queue behind them. When the page's
   topics change, as when it moves to another page of a single-page app, it keeps its
   socket and sends the new topics down it, which the server follows at once; a page's
-  close is answered at once too, so the browser opens the next socket without waiting
-  (FEEDBACK61.md, Q-900).
+  close is answered at once too, so the browser opens the next socket without waiting.
   A socket that has not opened within 3 s goes on trying while the page asks the same
   URL as plain requests, each answered at the first change or after 25 s; when the socket
   opens it takes over, no change missed or shown twice. Where no socket can be had, the
@@ -3920,7 +3915,7 @@ quillo run shop.qwe --port 8081 --register http://10.0.0.1:2019   # on each serv
 - The secret is sent to limer with each registration, every few seconds. To an
   `https://` address the call offers the post-quantum hybrid key exchange
   (`X25519MLKEM768`) first, as every other call of Quillo's does *(since 0.9.4: this one
-  call offered the classical groups alone, FEEDBACK125.md, Q-2031)*. To a plain `http://`
+  call offered the classical groups alone)*. To a plain `http://`
   address on another machine it crosses the network in the clear, and the start says so
   once (`--register http://10.0.0.1:2019 sends limer's admin secret over plain HTTP to
   another machine ...`): keep that network to these servers alone, or register at an
@@ -4080,7 +4075,7 @@ says nothing, and neither does a plain set made since.
 
 The same for the loop (`fn heard(g, r)` with the guard and the sets, `poll` calling
 `heard(g, log(session, next))`): then no call takes a state from another, and the guards
-decide (FEEDBACK132.md, Q-2171; branch feedback132).
+decide.
 
 In a function that waits, a hole of markup may wait too: `let el = <b>{load()}</b>`. It is
 worked out first, before the markup is made and before the holes around it, once, and does
@@ -4268,8 +4263,7 @@ fn mcp orders_today(limit: int = 20) -> list with db {
   and calls `db`) runs inside a read-only transaction, so a write Quillo did not see is
   refused by the database (`db.error_kind` gives `"read_only"`); one that reaches none runs
   with none. Its arguments are made inside that transaction and under its `with`, so a
-  record's default that needs an effect the `with` lacks fails as the body would
-  (FEEDBACK56.md, Q-858).
+  record's default that needs an effect the `with` lacks fails as the body would.
 
 **`quillo mcp app.qwe`** serves the tools to a client on the same machine, which starts it:
 
@@ -4375,8 +4369,7 @@ per session or token) ([`--max-tool-calls`](#options-of-quillo-run), and a polic
 `--watch` on 127.0.0.1, `quillo run` prints a token for the door (one with no one signed in:
 `session().user` is null in a call made with it), at
 `http://127.0.0.1:PORT/_quillo/mcp` (without `--base`), and the line that adds it to Claude
-Code, when it starts or once the first version that loads has tools (FEEDBACK56.md, Q-853,
-Q-859, Q-860).
+Code, when it starts or once the first version that loads has tools.
 
 **Asking the person: `confirm` and `about`.** A tool can ask the person at the AI client
 before it acts. `confirm(question)` gives their yes or no, and `about(question, choices,
@@ -4438,7 +4431,7 @@ fn mcp publish_post(title: str, body: str) -> int with db {
   function named `about` is warned of, as any that hides a builtin, and its own is used.
 
 The instructions then say which tools ask the person themselves, so the model does not ask
-again (FEEDBACK56.md, Part E).
+again.
 
 **What the model is told.** `server/discover` carries `instructions`: a few lines Quillo
 writes, of facts about this server that no tool says (who a call acts as on that door, what an
@@ -4477,7 +4470,7 @@ given one), saying by how much: clients cut long instructions short. `quillo doc
 main.qwe` (with `--policy FILE` and `--service-name N` as `quillo run` takes them, and the
 policy beside the program) prints what each door sends, `server/discover` on stdio and over HTTP and
 `tools/list`, as JSON, so the developer reads what the model reads; it says as much as
-`/_quillo/describe` does, so keep it private (FEEDBACK56.md, Part D).
+`/_quillo/describe` does, so keep it private.
 
 Limits: the count of tool calls is kept by each server process, so under `--instances` or on
 several machines each counts its own; and a program with no database keeps its tokens in that
@@ -4691,8 +4684,7 @@ a state flag that its tick turns off.
 ### Whose a timer is
 
 A timer or a stream (`every`, `run_after`, `listen`) belongs to a part of the page, and
-stops when that part leaves it. Which part depends on the code that starts it
-(FEEDBACK61.md, Q-901):
+stops when that part leaves it. Which part depends on the code that starts it:
 
 - **An event handler's** belongs to the handler's component, before and after the
   handler's waits. It outlives the row or the `if` branch that held the button, so a
@@ -4955,7 +4947,7 @@ as can be *(since 0.8.5: every save reloaded every page, and the server's data s
   read only when the server's input is a terminal, and the start line says so.
 - A save that does not load is said over the page, which keeps showing the version before it.
   The box is in the browser's top layer, so a modal `<dialog>` the page has open does not
-  cover it *(since 0.9.1)* (FEEDBACK118.md, Q-1894).
+  cover it *(since 0.9.1)*.
 
 `--watch=reload` (or `<html data-reload>` on a page) reloads at every save, keeping nothing.
 `--reload`, for production, carries nothing either.
@@ -5024,7 +5016,7 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   ```
 - **Path params** become variables. A parameter is its name, `:` and its type, with no
   space, and a piece of its own: `/users/id:int`. It is written in no other way *(since
-  0.9.4, FEEDBACK127: `:id(int)` and `:id` before, which are now errors that name the
+  0.9.4: `:id(int)` and `:id` before, which are now errors that name the
   rewrite; `quillo fix` rewrites a program's paths, `:id(int)` as `id:int`, `:id` as
   `id:str` and `*rest` as `rest:path`, in every file of it, and leaves texts and comments
   alone)*. Every parameter has a type, so a piece with no `:` is text: `/users/id` takes
@@ -6793,8 +6785,7 @@ How messages travel:
   port to the server itself, or pages use the WebSocket. [`--no-wt`](#options-of-quillo-run) turns WebTransport
   off, as does a build without the `realtime` feature. The browser's Network panel shows
   a WebTransport session open but none of its messages, so to watch a channel's messages
-  there, run with `--no-wt`: each one is then a WebSocket frame (`["m","room",{...}]`)
-  (FEEDBACK42.md, Q-485).
+  there, run with `--no-wt`: each one is then a WebSocket frame (`["m","room",{...}]`).
 - Broadcasts reach the pages connected to this server (its [`--instances`](#options-of-quillo-run) share them;
   servers behind limer do not relay them, see [Several servers](#several-servers)).
   With [`--metrics`](#options-of-quillo-run), `quillo_channel_pages` counts them and `quillo_channel_dropped_total`
@@ -6944,7 +6935,7 @@ route GET /report = file("exports/report.pdf")
   `.env`, `.git/` or the program's own files. `file()` serves the one file it is given,
   whatever its name: `file("public/" + path)` gives `/assets/.env` and `/assets/main.qwe`
   away *(the guide's example until 0.7)*, and `quillo check` warns about a `file()` whose
-  path is made from text (FEEDBACK51.md, Q-657).
+  path is made from text.
 
 - `file(path, options)` takes three options and refuses any other, naming those it takes:
   `cache` (below), `download`, a name, which sends `Content-Disposition: attachment` with
@@ -7016,8 +7007,7 @@ route GET /docs/p:path = files("manual", p, { index: "home.htm", extensions: ["h
   has one; else the plain 404. The page of a miss is `no-cache`, with `cache` or without
   (a file asked for before it was deployed is not missing in caches for a year), and is
   sent whole whatever `Range` or conditional the request had, and as written: no script is
-  added to it *(until 0.8.5 it was given the prefetching script and `--watch`'s,
-  FEEDBACK69.md, Q-964)*. Given another status (`reply 200 files(...)`), it is the program's
+  added to it *(until 0.8.5 it was given the prefetching script and `--watch`'s)*. Given another status (`reply 200 files(...)`), it is the program's
   page, and gets what a route's page gets. A route's URLs are the
   program's: `files()` serves what it is asked for, `/build/a.txt/` as `a.txt`, so a
   site whose URLs end in `/` keeps them.
@@ -7971,16 +7961,16 @@ What the document holds:
   default, which a call is refused without), a union of texts is an `enum`, and a written
   default is its `default`. A union that one value could fit twice (two records,
   `int | float`) is an `anyOf`, others a `oneOf`. A nullable or defaulted `$ref` is wrapped in
-  `allOf`, since OpenAPI 3.0 ignores what stands beside a `$ref` (FEEDBACK56.md, Q-855).
+  `allOf`, since OpenAPI 3.0 ignores what stands beside a `$ref`.
 - A map type's fields are `required` the same way, in what a call sends. A result's or an
   error's map type lists none, since the server does not check those fields of what a function
-  gives back; a record does, as it is checked (FEEDBACK56.md, Q-856).
+  gives back; a record does, as it is checked.
 - A mount's or a service's routes and `server fn`s include those of a file it shares with the
   program (a `use`d models file), as the running server has them.
 - A `server fn`'s entry has its `///` as `description`, and says what it may do: its
   `contract` ends with its `with` (`add_note(text: str) -> list ! str with db`) and
   `x-quillo-effects` lists the same, in Quillo's order. Services compare contracts without the
-  `with`, so one built against an older document still matches (FEEDBACK56.md, Q-854, Q-857).
+  `with`, so one built against an older document still matches.
 
 `/_quillo/describe`, when on, is public: it lists every route, those no page links to as
 well, each `server fn`'s signature, the file and line of every route, and the version of
@@ -8429,7 +8419,7 @@ What is not in the standard library, and what to do instead:
   cost without saying what it was. For a higher cost, and to learn at a sign-in that a
   stored hash was made with less, use the catalog's Argon2 passwords plugin
   (`argon2_hash(pw, memory_kib, passes, lanes)`, `argon2_needs_rehash`, `argon2_tune`):
-  its hashes and the builtin's verify with either (FEEDBACK125.md, Q-2039).
+  its hashes and the builtin's verify with either.
 - **Effects:** `sleep(ms)`, `random()`, `random_int(lo, hi)`, `uuid()`, `read_file(path)`,
   `write_file(path, text)` (paths stay inside the program's folder, links followed: see
   [Paths and links](#paths-and-links)). `uuid()` takes its
@@ -8606,7 +8596,7 @@ Safety built in:
   (`` keys(data) | map((c) => `${c} = 1`) ``) is warned of. Take the columns from
   the program, never from what the visitor sent: `keys(request.form)` names `is_admin`
   and `id` as well as `email`, which `sql_name` takes, as they are names, so a sign-up form
-  with `is_admin=1` made an admin (FEEDBACK51.md, Q-662). A record type, `{ form: Signup }`,
+  with `is_admin=1` made an admin. A record type, `{ form: Signup }`,
   keeps its fields only.
   It is a warning, not a proof.
 - **A door whose caller chooses the table.** `sql_name` makes a name safe to write; it does
@@ -8830,11 +8820,11 @@ turns it around. A later release removes it.
   (`ui/slug.qwe` writes `import ./theme.qwe use cls`) and be checked alone, `quillo check
   ui/slug.qwe`. A path outside the folder works (`use "../shared/auth.qwe"` in the main
   file); there are no globs, and a `.qwer` file is `use`d the same way (see
-  [Rust](#rust)) (FEEDBACK25.md, Q-325). A `use` that finds no file says how its path
+  [Rust](#rust)). A `use` that finds no file says how its path
   was counted, and where the file is beside the one that writes it, what to write: ``there
   is no file page.qwe in the program's folder; ui/page.qwe is beside this file: write
   `use "./page.qwe"` ``; the names of that file are not then each said to be untaken
-  *(since 0.9.0)* (FEEDBACK122.md, Q-1972).
+  *(since 0.9.0)*.
 - A path may be written without quotes: `use lib/auth.qwe`, `use ../shared/auth.qwe`,
   and `use lib\auth.qwe`, its backslash read as `/`. Without an extension it is the
   `.qwe`, `.qwer` or `.rs` file there (`use lib/auth`), and an error when two are
@@ -9280,8 +9270,7 @@ date.parse("27/10/2026", "DD/MM/YYYY")                     // "2026-10-27", or a
   choose: keep `now()` in a `bigint`, as `table` does for an `int` field. Seconds in a
   32-bit `int` (PostgreSQL, MySQL, MariaDB) are refused from that day, as `now()` already
   is. MySQL's `timestamp` ends on it too, and MariaDB's, since 11.5, in 2106: use
-  `datetime` there. PostgreSQL's `timestamptz` and SQLite's `integer` have no such end
-  (FEEDBACK134.md, Q-2192).
+  `datetime` there. PostgreSQL's `timestamptz` and SQLite's `integer` have no such end.
 - **Comparing:** `date.compare(a, b)` *(since 0.7)* is -1, 0 or 1 by the instants, fractions of a
   second included, a date counting as its midnight in UTC: the safe way to order or
   compare date-times written differently, `sort_by(xs, (x) => date.ms(x.at))` the way
@@ -9424,8 +9413,8 @@ is over: each statement after it in the function is an error, and the transactio
 *(since 0.7: what ran after it was committed statement by statement)*.
 An inner transaction whose error is dropped rolls the outer one back too; `let _ =
 db.transaction(...)` for the inner one says its failure is not wanted, and the outer one
-goes on. `quillo check` warns when a `db.transaction(...)` call's value is dropped
-(FEEDBACK27.md, Q-332). A SQLite path is from the program's folder, not the one Quillo
+goes on. `quillo check` warns when a `db.transaction(...)` call's value is dropped.
+A SQLite path is from the program's folder, not the one Quillo
 runs in, and `quillo run` says which file it opened when it starts
 (`quillo: database /srv/app/app.db`). Only `postgres://`, `postgresql://`, `mysql://` and
 `mariadb://` are servers: any other text, `sqlserver://...` included, is taken for a
@@ -9527,8 +9516,7 @@ or a statement that numbers its values (`$1`, `?2`). By name the items are given
 Mind what may be a list: a `server fn` parameter with a type (`code: str`) refuses a
 list sent in its place, but one with no type, and a field of a JSON body, is whatever
 the caller sent, and `where code in (?)` then matches each item of a list the caller
-chose. Give request values their types, or check `type_of` first, as before any query
-(FEEDBACK114.md, Q-1814; branch feedback114).
+chose. Give request values their types, or check `type_of` first, as before any query.
 
 A value is what it is on every database: an error value given as a parameter is not
 stored, but given back as the error it was (`value 2 cannot be stored: got error (it
@@ -9550,7 +9538,7 @@ or unique column has the value already), `"foreign_key"`, `"not_null"`, `"check"
 failure), `"connection"` (the server ended the connection, or it could not be made:
 `57P01` and class `08`) *(since 0.7)*, `"read_only"` (a write the database refused because
 the transaction only reads, as a tool's that only reads is: `25006`, SQLite's "attempt to
-write a readonly database", MySQL's 1792; FEEDBACK56.md, Q-858), or null for any other
+write a readonly database", MySQL's 1792), or null for any other
 failure and for anything else.
 A transaction whose first statement finds that the server ended its pooled connection
 while it sat idle, as after a restart or a failover, is begun again on another one: nothing
@@ -9650,8 +9638,7 @@ fn withdraw(account: int, cents: int) -> map with db =
   connection's own `transaction` are not seen; and it is not said in a program whose
   every `db.open` is written out as a SQLite file (`db.open("app.db")`), where the code
   is right. A program with no `db.open` is warned: its database is `$QUILLO_DB`, which
-  a deploy may point at PostgreSQL (FEEDBACK115.md, Q-1830 to Q-1832; branch
-  feedback115).
+  a deploy may point at PostgreSQL.
 
 **Migrations.** `db.migrate("migrations")` (the folder is optional; that is its default)
 brings the schema up to date from SQL files applied in name order: `001_todos.sql`,
@@ -10454,7 +10441,7 @@ db.atomic([db, ledger], () => {
 - PostgreSQL needs `max_prepared_transactions` set above 0 (it is 0 by default).
 - A SQLite database taking part begins last, once every server database's part has begun;
   from then until the end no other request runs, as in a SQLite `db.transaction`, so no other
-  request's write lands in it (FEEDBACK56.md, found in review).
+  request's write lands in it.
 - `db.transaction` inside it nests as usual; `db.atomic` cannot begin inside a
   transaction on one of its databases.
 
@@ -10791,12 +10778,12 @@ unknown names (with suggestions), names used before they are
 defined (the `fn`s of a component, or of a function, may use each other whatever their
 order, as the top level's do, but the body's own lines, and a lambda written in them, use a
 `fn` only below it: a call above says which line the `fn` is on, *since 0.9.5*;
-FEEDBACK132.md, Q-2172; branch feedback132; and inside a function or a component a name exists from its line down for a
+and inside a function or a component a name exists from its line down for a
 closure too: a lambda or a local `fn` that reads or sets a `let` or a `state` written
 below it is refused, and so is a `let`, written below such a function, of a name the
 function already uses from outside, which the server would read as the new one and the
 browser as the old one (a function in that `let`'s own value too, unless `map` and the like
-run it there and then), *since 0.9.5*; FEEDBACK132.md, Q-2173; branch feedback132), names defined twice, names a file did not take, wrong argument counts and types (for builtins too), operators that can never
+run it there and then), *since 0.9.5*), names defined twice, names a file did not take, wrong argument counts and types (for builtins too), operators that can never
 work, division by a written zero, return and error types, effects, view and component props,
 component code that cannot run in a browser, route mistakes, and calls like `last(xs)`
 where a variable of yours named `last`, known not to be a function, hides the builtin.
@@ -10841,7 +10828,7 @@ Its warnings: an unused variable (name it `_x` to keep it); a function named lik
 builtin, or a variable named like a module; a line starting `-x` that does nothing;
 `||`, `&&`, `!`, `if` or `? :` on a value known to be a string or a number; text compared with a number
 by `==` or `!=`, looked for with `contains` or `index_of` in a list of numbers, or given a
-`match` arm of numbers, which is never equal *(since 0.9.4, FEEDBACK127: nothing was said,
+`match` arm of numbers, which is never equal *(since 0.9.4: nothing was said,
 so `id == 5` on a path's `id:str` was false for every request; the warning says how to have a
 number, `` `id` is text from the path, write `id:int` in the path to have a number ``, or
 `int(s)` for another text; a value that may be either, or null on both sides, is not
@@ -11341,11 +11328,11 @@ pool with [`--register`](#options-of-quillo-run) (see [Several servers](#several
 goes into a pipe that has closed (a `tee` or a log shipper that ended): Quillo's own
 messages are then dropped, and never keep it from stopping.
 
-**A restart that refuses no connection** *(since 0.9.4, FEEDBACK130)*. Between a stop and the
+**A restart that refuses no connection** *(since 0.9.4)*. Between a stop and the
 next start nothing listens on the port, so a proxy in front answers 503 for as long as the
 program takes to start. Under systemd a socket unit beside the service's holds the port
 across the restart: connections made meanwhile wait in the socket's queue, and the new start
-answers them (FEEDBACK130's measurement behind limer with its defaults: 176 answers of 503
+answers them (measured behind limer with its defaults: 176 answers of 503
 and 502 for one restart without it, none with it, the slowest request as long as the start). `/etc/systemd/system/app.socket`:
 
 ```
@@ -11623,7 +11610,7 @@ that ends by itself ends with 0, and one that fails (a stop, or an error a `?` a
 passes on) with 1, saying what it was. Files are the program's folder's, as for a server;
 [`--allow-path DIR`](#options-of-quillo-run), given when the script is started
 (`quillo run tool.qwe --allow-path ../data -- x`), names another folder that `read_file` and `write_file` may use, by its
-own path or through `..`, where a link leads being what counts (FEEDBACK29.md, Q-357);
+own path or through `..`, where a link leads being what counts;
 without it, a link out of the folder is refused too (see [Paths and
 links](#paths-and-links)). It is named, never assumed: the same program may serve strangers later, and in a program that
 serves, `stdin`, `read_line` and `exit` are errors. A script whose output pipe closes
@@ -11732,7 +11719,7 @@ with the `.qwe` source beside them, and a variable a statement declares carries 
 value in `.v`. Values are JavaScript's: the debug console takes JavaScript, not Quillo. In
 production a page's bundle is one file, without comments or indentation, as before. In both, the runtime keeps its
 names to itself: none of its functions is the page's, so a page's own `function report()`
-or a widget's `function run()` and Quillo's leave each other alone (FEEDBACK42.md, Q-481).
+or a widget's `function run()` and Quillo's leave each other alone.
 
 #### For developer tools
 
@@ -11773,12 +11760,12 @@ A tool asks with a `quillo:devtools-ask` event, its `detail` a JSON string
 | `set`, `target`, `name`, `value` | sets a state; under `--watch` only. The JSON is read as the server reads it: `2.0` is a float, an int past 2^53 exact, a map's keys in the order written |
 
 Reading is open in production, as the page can be read with the browser's debugger anyway;
-setting is not (FEEDBACK42.md, Part C).
+setting is not.
 
 Quillo's only names on `window` are `quillo` (the server fns, above) and `__quilloErrors`
 when a page made it. What its own scripts hand each other is under one key,
 `window[Symbol.for("quillo")]`: not an interface, but a test may wait on its `booted`
-before driving a page (Q-486).
+before driving a page.
 
 #### Other editors
 
@@ -11999,8 +11986,8 @@ and no `quillo.confirmed` stay allowed there, so a program held to `--secure` is
 as any other. Without `--secure`, a start beyond loopback over plain HTTP, or with no
 `QUILLO_SECRET` in a program that needs one, says so once and starts.
 
-A private key or an env file that other users of the machine can read *(since 0.9.4;
-FEEDBACK125.md, Q-2035: such a start said nothing)* is said by its name and mode, with the
+A private key or an env file that other users of the machine can read *(since 0.9.4:
+such a start said nothing)* is said by its name and mode, with the
 command that ends it: ``--tls-key key.pem: other users of this machine can read it (mode
 644); `chmod 600 key.pem` keeps it to its owner``. The key is said at every start, on your
 own machine too; the env file where others can reach the start, as an editor makes a `.env`
@@ -12212,8 +12199,7 @@ What to do meanwhile, in the order it matters:
   post-quantum forms as plugins too: Post-quantum HPKE (on X-Wing, which is X25519 with
   ML-KEM-768), ML-KEM, ML-DSA, SLH-DSA and Hybrid signatures (Ed25519 with ML-DSA-65, both
   required). Start with the hybrid ones: none of the post-quantum crates under them has
-  had an independent audit yet, and each plugin's page says so (FEEDBACK120.md, Q-1930;
-  branch main).
+  had an independent audit yet, and each plugin's page says so.
 
 ### The policy
 
@@ -12510,7 +12496,7 @@ build`, and a `--split` service, by its app's `quillo.confirmed`):
   `use` names (`import lib/notes.qwe use load_notes`). A route is confirmed by its method
   and its path as written, `GET /export/id:int`; one confirmed before 0.9.4, as
   `GET /export/:id(int)`, is the same route and stays served, and the next `quillo confirm`
-  writes it the new way *(since 0.9.4, FEEDBACK127)*.
+  writes it the new way *(since 0.9.4)*.
 - A site-wide call of such a file that was not confirmed is not applied, said once: `quillo:
   kit/k.qwe: allow_cross_site / is not applied: it is not confirmed for this file`. A kit
   taken for `Badge` could otherwise let other sites post to every route, or drop the
@@ -12942,7 +12928,7 @@ assignment, `if`, `&&`, `||`, `return`, `for` over `range(...)` or `a..b`, `whil
 calls of other such functions, itself included. `return` may give the result at the end,
 early, in both arms of an `if` (`c ? x : return -1` too), from inside a loop, or in a
 recursive function, and a function that calls one is compiled too, also when the one it
-calls was compiled first (FEEDBACK52.md, Q-677). So is a lambda of that kind given a
+calls was compiled first. So is a lambda of that kind given a
 number, as `map` and `filter` give one: `xs | filter((x) => x % 3 == 0)`.
 It then runs as it would have, only faster: `fib(32)` takes 11 ms (Node 11, Bun 21),
 and a loop of ten million steps 29 ms (Node and Bun take about 280 ms for the same
@@ -12983,7 +12969,7 @@ set(g, y, set(g[y], x, v))` and `xs = xs | push(v)` in any of their forms; texts
 with a quoted text, another character or `null`, and `s += x` or `s = s + x`; counting into a
 map by an int key, `m = m | set(k, get(m, k, d) + e)` (also `-`, `*` and `set(m, ...)`, with a
 number for `d`); `let`, assignment, `if`, `for` over a range and `while`. A list read in a
-loop costs about 4 ns a round, written about 5, where the interpreter takes 45 (FEEDBACK29.md);
+loop costs about 4 ns a round, written about 5, where the interpreter takes 45;
 a text read by index about 1. A loop that appends to a text and reads it by index in the
 same loop is not compiled.
 
@@ -13105,7 +13091,7 @@ route GET /photos/name:str = { brightness: brightness(`photos/${name}.jpg`)? }
   warning suggests (`import x.qwer use len as x_len`) parses.
 - A `pub fn` named like a builtin (`len`, `get`) hides the builtin in the files that
   take it, and `quillo check` warns of it at the `.qwer` file's line, with how to take it
-  under another name: `import x.qwer use len as x_len` (FEEDBACK27.md, Q-326).
+  under another name: `import x.qwer use len as x_len`.
 - `quillo check` reads the functions' types from the Rust, without building anything:
   calls are checked, and editors show them on hover. The language server also runs
   `cargo check` on each save of a `.qwer` file, and shows Rust's errors in the editor, in
@@ -13204,7 +13190,7 @@ How it runs:
   value: `??` does not catch it), and the server goes on. `std::process::exit`, an
   abort, or a stack overflow ends the whole server. Running out of memory is such an
   abort: Rust does not unwind when room cannot be had, so check a size that comes from the
-  caller before making room for it (FEEDBACK120.md, Q-1933; branch main). Arguments of the wrong type are
+  caller before making room for it. Arguments of the wrong type are
   refused before the function runs. A stop (`SIGTERM`) waits for a request in a call; one
   that [`--drain`](#options-of-quillo-run)'s time cuts off is logged as a stop, `quillo: stopped with GET
   /slow?ms=14000 still running`, not as a bug in Quillo.

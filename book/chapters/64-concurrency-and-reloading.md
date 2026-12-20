@@ -233,11 +233,11 @@ pool with [`--register`](#options-of-quillo-run) (see [Several servers](#several
 goes into a pipe that has closed (a `tee` or a log shipper that ended): Quillo's own
 messages are then dropped, and never keep it from stopping.
 
-**A restart that refuses no connection** *(since 0.9.4, FEEDBACK130)*. Between a stop and the
+**A restart that refuses no connection** *(since 0.9.4)*. Between a stop and the
 next start nothing listens on the port, so a proxy in front answers 503 for as long as the
 program takes to start. Under systemd a socket unit beside the service's holds the port
 across the restart: connections made meanwhile wait in the socket's queue, and the new start
-answers them (FEEDBACK130's measurement behind limer with its defaults: 176 answers of 503
+answers them (measured behind limer with its defaults: 176 answers of 503
 and 502 for one restart without it, none with it, the slowest request as long as the start). `/etc/systemd/system/app.socket`:
 
 ```
@@ -515,7 +515,7 @@ that ends by itself ends with 0, and one that fails (a stop, or an error a `?` a
 passes on) with 1, saying what it was. Files are the program's folder's, as for a server;
 [`--allow-path DIR`](#options-of-quillo-run), given when the script is started
 (`quillo run tool.qwe --allow-path ../data -- x`), names another folder that `read_file` and `write_file` may use, by its
-own path or through `..`, where a link leads being what counts (FEEDBACK29.md, Q-357);
+own path or through `..`, where a link leads being what counts;
 without it, a link out of the folder is refused too (see [Paths and
 links](#paths-and-links)). It is named, never assumed: the same program may serve strangers later, and in a program that
 serves, `stdin`, `read_line` and `exit` are errors. A script whose output pipe closes
@@ -624,7 +624,7 @@ with the `.qwe` source beside them, and a variable a statement declares carries 
 value in `.v`. Values are JavaScript's: the debug console takes JavaScript, not Quillo. In
 production a page's bundle is one file, without comments or indentation, as before. In both, the runtime keeps its
 names to itself: none of its functions is the page's, so a page's own `function report()`
-or a widget's `function run()` and Quillo's leave each other alone (FEEDBACK42.md, Q-481).
+or a widget's `function run()` and Quillo's leave each other alone.
 
 ### For developer tools
 
@@ -665,12 +665,12 @@ A tool asks with a `quillo:devtools-ask` event, its `detail` a JSON string
 | `set`, `target`, `name`, `value` | sets a state; under `--watch` only. The JSON is read as the server reads it: `2.0` is a float, an int past 2^53 exact, a map's keys in the order written |
 
 Reading is open in production, as the page can be read with the browser's debugger anyway;
-setting is not (FEEDBACK42.md, Part C).
+setting is not.
 
 Quillo's only names on `window` are `quillo` (the server fns, above) and `__quilloErrors`
 when a page made it. What its own scripts hand each other is under one key,
 `window[Symbol.for("quillo")]`: not an interface, but a test may wait on its `booted`
-before driving a page (Q-486).
+before driving a page.
 
 ### Other editors
 
@@ -891,8 +891,8 @@ and no `quillo.confirmed` stay allowed there, so a program held to `--secure` is
 as any other. Without `--secure`, a start beyond loopback over plain HTTP, or with no
 `QUILLO_SECRET` in a program that needs one, says so once and starts.
 
-A private key or an env file that other users of the machine can read *(since 0.9.4;
-FEEDBACK125.md, Q-2035: such a start said nothing)* is said by its name and mode, with the
+A private key or an env file that other users of the machine can read *(since 0.9.4:
+such a start said nothing)* is said by its name and mode, with the
 command that ends it: ``--tls-key key.pem: other users of this machine can read it (mode
 644); `chmod 600 key.pem` keeps it to its owner``. The key is said at every start, on your
 own machine too; the env file where others can reach the start, as an editor makes a `.env`
@@ -1104,8 +1104,7 @@ What to do meanwhile, in the order it matters:
   post-quantum forms as plugins too: Post-quantum HPKE (on X-Wing, which is X25519 with
   ML-KEM-768), ML-KEM, ML-DSA, SLH-DSA and Hybrid signatures (Ed25519 with ML-DSA-65, both
   required). Start with the hybrid ones: none of the post-quantum crates under them has
-  had an independent audit yet, and each plugin's page says so (FEEDBACK120.md, Q-1930;
-  branch main).
+  had an independent audit yet, and each plugin's page says so.
 
 ## The policy
 
@@ -1402,7 +1401,7 @@ build`, and a `--split` service, by its app's `quillo.confirmed`):
   `use` names (`import lib/notes.qwe use load_notes`). A route is confirmed by its method
   and its path as written, `GET /export/id:int`; one confirmed before 0.9.4, as
   `GET /export/:id(int)`, is the same route and stays served, and the next `quillo confirm`
-  writes it the new way *(since 0.9.4, FEEDBACK127)*.
+  writes it the new way *(since 0.9.4)*.
 - A site-wide call of such a file that was not confirmed is not applied, said once: `quillo:
   kit/k.qwe: allow_cross_site / is not applied: it is not confirmed for this file`. A kit
   taken for `Badge` could otherwise let other sites post to every route, or drop the

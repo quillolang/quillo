@@ -233,9 +233,9 @@ in turn, the least of ten runs of 2,000 requests in process: a text request is 7
 instructions against 7,358, JSON 10,390 against 10,463, the Fortunes page 49,083 against
 49,007, a computation 280,782 against 280,858, a cookie read 37,839 against 37,908, all
 inside the 150 that a build's layout moves. What it speeds up is beside that path: with
-`--instances`, requests that compute no longer take turns at one count (FEEDBACK130,
-Q-2136), a start with `--instances N` takes about the time of two (Q-2131), and a call of
-the browser's own costs about half (FEEDBACK124, Q-2017); [CHANGELOG.md](CHANGELOG.md)
+`--instances`, requests that compute no longer take turns at one count,
+a start with `--instances N` takes about the time of two, and a call of
+the browser's own costs about half; [CHANGELOG.md](CHANGELOG.md)
 has each measurement. 0.9.5 leaves it there too: 0.9.4 and 0.9.5 built the same way, in turn,
 the least of ten runs of 2,000 requests in process, a text request is 7,280 instructions
 against 7,247, JSON 10,384 against 10,424, the Fortunes page 49,031 against 48,972, a

@@ -235,7 +235,7 @@ What is not in the standard library, and what to do instead:
   cost without saying what it was. For a higher cost, and to learn at a sign-in that a
   stored hash was made with less, use the catalog's Argon2 passwords plugin
   (`argon2_hash(pw, memory_kib, passes, lanes)`, `argon2_needs_rehash`, `argon2_tune`):
-  its hashes and the builtin's verify with either (FEEDBACK125.md, Q-2039).
+  its hashes and the builtin's verify with either.
 - **Effects:** `sleep(ms)`, `random()`, `random_int(lo, hi)`, `uuid()`, `read_file(path)`,
   `write_file(path, text)` (paths stay inside the program's folder, links followed: see
   [Paths and links](#paths-and-links)). `uuid()` takes its
@@ -412,7 +412,7 @@ Safety built in:
   (`` keys(data) | map((c) => `${c} = 1`) ``) is warned of. Take the columns from
   the program, never from what the visitor sent: `keys(request.form)` names `is_admin`
   and `id` as well as `email`, which `sql_name` takes, as they are names, so a sign-up form
-  with `is_admin=1` made an admin (FEEDBACK51.md, Q-662). A record type, `{ form: Signup }`,
+  with `is_admin=1` made an admin. A record type, `{ form: Signup }`,
   keeps its fields only.
   It is a warning, not a proof.
 - **A door whose caller chooses the table.** `sql_name` makes a name safe to write; it does
@@ -636,11 +636,11 @@ turns it around. A later release removes it.
   (`ui/slug.qwe` writes `import ./theme.qwe use cls`) and be checked alone, `quillo check
   ui/slug.qwe`. A path outside the folder works (`use "../shared/auth.qwe"` in the main
   file); there are no globs, and a `.qwer` file is `use`d the same way (see
-  [Rust](#rust)) (FEEDBACK25.md, Q-325). A `use` that finds no file says how its path
+  [Rust](#rust)). A `use` that finds no file says how its path
   was counted, and where the file is beside the one that writes it, what to write: ``there
   is no file page.qwe in the program's folder; ui/page.qwe is beside this file: write
   `use "./page.qwe"` ``; the names of that file are not then each said to be untaken
-  *(since 0.9.0)* (FEEDBACK122.md, Q-1972).
+  *(since 0.9.0)*.
 - A path may be written without quotes: `use lib/auth.qwe`, `use ../shared/auth.qwe`,
   and `use lib\auth.qwe`, its backslash read as `/`. Without an extension it is the
   `.qwe`, `.qwer` or `.rs` file there (`use lib/auth`), and an error when two are
@@ -1086,8 +1086,7 @@ date.parse("27/10/2026", "DD/MM/YYYY")                     // "2026-10-27", or a
   choose: keep `now()` in a `bigint`, as `table` does for an `int` field. Seconds in a
   32-bit `int` (PostgreSQL, MySQL, MariaDB) are refused from that day, as `now()` already
   is. MySQL's `timestamp` ends on it too, and MariaDB's, since 11.5, in 2106: use
-  `datetime` there. PostgreSQL's `timestamptz` and SQLite's `integer` have no such end
-  (FEEDBACK134.md, Q-2192).
+  `datetime` there. PostgreSQL's `timestamptz` and SQLite's `integer` have no such end.
 - **Comparing:** `date.compare(a, b)` *(since 0.7)* is -1, 0 or 1 by the instants, fractions of a
   second included, a date counting as its midnight in UTC: the safe way to order or
   compare date-times written differently, `sort_by(xs, (x) => date.ms(x.at))` the way
@@ -1230,8 +1229,8 @@ is over: each statement after it in the function is an error, and the transactio
 *(since 0.7: what ran after it was committed statement by statement)*.
 An inner transaction whose error is dropped rolls the outer one back too; `let _ =
 db.transaction(...)` for the inner one says its failure is not wanted, and the outer one
-goes on. `quillo check` warns when a `db.transaction(...)` call's value is dropped
-(FEEDBACK27.md, Q-332). A SQLite path is from the program's folder, not the one Quillo
+goes on. `quillo check` warns when a `db.transaction(...)` call's value is dropped.
+A SQLite path is from the program's folder, not the one Quillo
 runs in, and `quillo run` says which file it opened when it starts
 (`quillo: database /srv/app/app.db`). Only `postgres://`, `postgresql://`, `mysql://` and
 `mariadb://` are servers: any other text, `sqlserver://...` included, is taken for a
@@ -1333,8 +1332,7 @@ or a statement that numbers its values (`$1`, `?2`). By name the items are given
 Mind what may be a list: a `server fn` parameter with a type (`code: str`) refuses a
 list sent in its place, but one with no type, and a field of a JSON body, is whatever
 the caller sent, and `where code in (?)` then matches each item of a list the caller
-chose. Give request values their types, or check `type_of` first, as before any query
-(FEEDBACK114.md, Q-1814; branch feedback114).
+chose. Give request values their types, or check `type_of` first, as before any query.
 
 A value is what it is on every database: an error value given as a parameter is not
 stored, but given back as the error it was (`value 2 cannot be stored: got error (it
@@ -1356,7 +1354,7 @@ or unique column has the value already), `"foreign_key"`, `"not_null"`, `"check"
 failure), `"connection"` (the server ended the connection, or it could not be made:
 `57P01` and class `08`) *(since 0.7)*, `"read_only"` (a write the database refused because
 the transaction only reads, as a tool's that only reads is: `25006`, SQLite's "attempt to
-write a readonly database", MySQL's 1792; FEEDBACK56.md, Q-858), or null for any other
+write a readonly database", MySQL's 1792), or null for any other
 failure and for anything else.
 A transaction whose first statement finds that the server ended its pooled connection
 while it sat idle, as after a restart or a failover, is begun again on another one: nothing
@@ -1456,8 +1454,7 @@ fn withdraw(account: int, cents: int) -> map with db =
   connection's own `transaction` are not seen; and it is not said in a program whose
   every `db.open` is written out as a SQLite file (`db.open("app.db")`), where the code
   is right. A program with no `db.open` is warned: its database is `$QUILLO_DB`, which
-  a deploy may point at PostgreSQL (FEEDBACK115.md, Q-1830 to Q-1832; branch
-  feedback115).
+  a deploy may point at PostgreSQL.
 
 **Migrations.** `db.migrate("migrations")` (the folder is optional; that is its default)
 brings the schema up to date from SQL files applied in name order: `001_todos.sql`,
@@ -2214,7 +2211,7 @@ db.atomic([db, ledger], () => {
 - PostgreSQL needs `max_prepared_transactions` set above 0 (it is 0 by default).
 - A SQLite database taking part begins last, once every server database's part has begun;
   from then until the end no other request runs, as in a SQLite `db.transaction`, so no other
-  request's write lands in it (FEEDBACK56.md, found in review).
+  request's write lands in it.
 - `db.transaction` inside it nests as usual; `db.atomic` cannot begin inside a
   transaction on one of its databases.
 

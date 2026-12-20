@@ -56,8 +56,8 @@ a float divided by zero is `inf` or `NaN`, written so, and ordering either is an
 There is no `**`, no bitwise `& | ^ << >>`, no `++`, no `*=` or `/=` (only `=`, `+=`,
 `-=`), no `?.`, no `===`, no `in`; `pow(a, b)` and `math.*` do the arithmetic, and
 [`bit.*`](#numbers-and-data) the bits (`|` is the pipe; `a | b` with two numbers is said as one,
-by `quillo check` where it knows them and at the run where it does not *(since 0.9.4,
-FEEDBACK128: a page object's fields, WebGL's `gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT`, said
+by `quillo check` where it knows them and at the run where it does not *(since 0.9.4:
+a page object's fields, WebGL's `gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT`, said
 only "cannot call int 256")*: ``` `|` passes a value into a function, `x | f`, and `gl.DEPTH` is
 int 256: for bits, `bit.or(a, b)`; for or, `||` ```).
 Comparisons do not chain: `1 < x < 3` is a syntax error.
@@ -132,8 +132,8 @@ Most expressions read as they would in JavaScript. The differences:
   this where nothing defines it): `return` leaves the function, from a loop too, and
   from a `for … =>` that makes a list; to skip items, `filter` first. `return` is
   also an expression, like `reply`: `let m = find(xs) ?? return null`, `"a" => return 1`.
-- `quillo check` warns of three mistakes `return` makes easy (FEEDBACK52.md, Q-678 to
-  Q-680). The first is a `return` in a value that is kept, given to a `let`, an argument
+- `quillo check` warns of three mistakes `return` makes easy.
+  The first is a `return` in a value that is kept, given to a `let`, an argument
   or an operator. In a block or a `for` body it is always said: `let ys = for x in xs {
   return x }` leaves in the first round and makes no list. In an `if` or a `match` it is
   said when every way leaves: in `let x = if c {
@@ -212,7 +212,7 @@ lambda kept in a variable is freed with them: when its block, call, loop step, v
 ends, or once whatever it was given to lets it go. Kept, as in 0.8.2, are a scope whose
 lambdas form a ring of more than 8 functions, scopes or lists, a list past 128 items holding
 one, a list of lambdas also given out, a loop step's lambda that something outside holds, and
-a failing call's default-parameter lambda (FEEDBACK65.md, Q-941).
+a failing call's default-parameter lambda.
 
 Type annotations are checked when the function is called and when it returns, and
 `quillo check` checks them before the program runs: `int float dec num str date bool list map
@@ -232,16 +232,15 @@ rounds it. Only the value itself: a list's items and a map's fields are not gone
 a call (`list<float>` given `[1, 2]` is said by `quillo check`), where a value made into a
 type (`Reading({ at: 1 })`, a request's) has them made floats *(since 0.9.4: a call refused
 the int, "argument `x` of `half` must be float, got int 3", and `quillo check` refused
-`Reading({ at: 1 })` and a field's default `at: float = 0`, which the run made;
-FEEDBACK128.md, Q-2091)*.
+`Reading({ at: 1 })` and a field's default `at: float = 0`, which the run made)*.
 A capitalised name in an annotation is a record's (below); one that no `type` declares
 is an error in `quillo check`, with the nearest declared name *(since 0.8.24)*.
 A function with a capital first letter (`fn Card()`) is taken for a view. A list's item
 type goes in `<>` in a map's or a record's fields too: `quillo check` says so for
-`tags: list[str]?`, with the fix `` `tags: list<str>?` `` (FEEDBACK56.md, Q-861).
+`tags: list[str]?`, with the fix `` `tags: list<str>?` ``.
 
 A function that returns a value on one path and reaches its end on another gives null
-there, and `quillo check` warns (FEEDBACK52.md, Q-679):
+there, and `quillo check` warns:
 
 ```quillo
 fn sign(n) {
@@ -265,7 +264,7 @@ print(x) }`: a call may give a value).
 editor shows them on hover, and the program keeps them, so `quillo docs` writes them as the
 function's `description` ([The program's API](#the-programs-api-openapi)). A `//` line is a
 comment only, `////` is not a description, a `//` line among `///` lines is skipped, and a
-blank line ends one (FEEDBACK56.md, Q-854).
+blank line ends one.
 
 ```quillo
 /// Adds a note and gives back all notes.
@@ -501,7 +500,7 @@ a total that overflows cannot go on as a value and reach the database unseen; wi
 you have said what to do. An element is never null, whatever its view gives, so
 `<AccountPage id={id}/> ?? reply 404 "no such account"` never runs its right side and
 `quillo check` warns of it: check before the element, `let a = find(id) ?? reply 404 "no
-such account"` *(since 0.9.0)* (FEEDBACK122.md, Q-1971). `is_err(r)` asks whether a value failed and `error(r)` (or
+such account"` *(since 0.9.0)*. `is_err(r)` asks whether a value failed and `error(r)` (or
 `r.error`, `r.message`) what it says, and on any other value that is null. Field access
 on null gives null (so there is no need for `?.`):
 
@@ -517,7 +516,7 @@ let age = int(request.query.age) ?? 18
 
 At the top of a program, or of a file it uses, an error that `?` passes on has no one to
 take it: the program stops, saying what it was, with status 1, and a server does not start
-half made (FEEDBACK29.md, Q-350).
+half made.
 
 An error value a statement gives and nothing takes, as a call alone on a line whose value
 is an error, is not lost: the log says where it was dropped, where it was made and the
@@ -533,7 +532,7 @@ gives a value in its place, and `let _ = f()` takes it and says it is not wanted
 [Database](#standard-library-database)). `quillo check` warns when a call of one of the program's own
 functions that can fail is dropped: one that declares `! T`, or whose body calls `err(`
 or uses `?`. A builtin's dropped error (`db.exec(...)` alone on a line) is not warned of;
-it is logged when it happens (FEEDBACK27.md, Q-332, Q-333).
+it is logged when it happens.
 
 A builtin given an error where it wants something else says what the error was:
 
@@ -961,7 +960,7 @@ expressions go in `{...}`, and everything is escaped unless it is already HTML:
   `ui-...`), whose rules may reach into what the caller passes in (`.ui-card-body >
   :first-child`). It is still sent only to pages that show the component, and companions
   that share one stylesheet (`Tabs` and `Tab`, each `style global tabs_css`) send it once,
-  also from a view whose body is only another component's tag (FEEDBACK28.md, Q-345).
+  also from a view whose body is only another component's tag.
 - A page is sent the styles of the components and views on it, and of those its bundle can
   show, as a sheet of its own in its `<head>`, `/_quillo/s/<hash>.css`, which the browser
   keeps for good. A `<style>` the page writes is for what is not a component's.
