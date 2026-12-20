@@ -120,6 +120,14 @@ impl Served {
 /// line before it; `warned`), and `#s`'s text after each click (`shown`). None without Chrome,
 /// which the test says.
 fn clicked(s: &Served, clicks: &[&str], before: &[&str]) -> Option<serde_json::Value> {
+    clicked_warned(s, clicks, before, 0)
+}
+
+/// `clicked`, with the warnings kept from before the page's first script on, and waited for until
+/// there are `warnings` of them. The script above runs once the page is complete: where the page
+/// warned as it started, a slow machine listened after that, and gave none (CI's run of
+/// FEEDBACK135.md's first commit; branch feedback135).
+fn clicked_warned(s: &Served, clicks: &[&str], before: &[&str], warnings: usize) -> Option<serde_json::Value> {
     let Some(chrome) = support::chrome() else {
         eprintln!("skipping: needs Chrome and Node 22 or later");
         return None;
@@ -127,10 +135,10 @@ fn clicked(s: &Served, clicks: &[&str], before: &[&str]) -> Option<serde_json::V
     let script = format!(
         r##"(async () => {{
   const tick = (ms) => new Promise((r) => setTimeout(r, ms));
-  const out = {{ said: [], warned: [], shown: [] }};
+  const out = {{ said: [], warned: window.__warned || [], shown: [] }};
   const error = console.error, warn = console.warn;
   console.error = (...a) => {{ out.said.push(a.filter((x) => !(x instanceof Error)).map(String).join(" ")); error(...a); }};
-  console.warn = (...a) => {{ out.warned.push(a.map(String).join(" ")); warn(...a); }};
+  if (!window.__warned) console.warn = (...a) => {{ out.warned.push(a.map(String).join(" ")); warn(...a); }};
   for (let i = 0; i < 300 && !(window[Symbol.for("quillo")] || {{}}).booted; i++) await tick(30);
   const clicks = {clicks}, before = {before};
   try {{
@@ -145,6 +153,7 @@ fn clicked(s: &Served, clicks: &[&str], before: &[&str]) -> Option<serde_json::V
       const t = document.querySelector("#s");
       out.shown.push(t ? t.textContent : null);
     }}
+    for (let k = 0; k < 600 && out.warned.length < {warnings}; k++) await tick(50);
   }} catch (e) {{ out.exception = String(e && e.stack || e); }}
   document.body.setAttribute("data-result", JSON.stringify(out));
 }})();"##,
@@ -157,7 +166,13 @@ fn clicked(s: &Served, clicks: &[&str], before: &[&str]) -> Option<serde_json::V
     // The profile's folder is named as the other browser tests name theirs.
     let profile = std::env::temp_dir().join(format!("quillo-chrome-f108k-{}-{}", std::process::id(), s.port));
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let out = Command::new("node")
+    let first = tdir.join("first.js");
+    std::fs::write(&first, "window.__warned = []; { const warn = console.warn; console.warn = (...a) => { window.__warned.push(a.map(String).join(\" \")); warn(...a); }; }").unwrap();
+    let mut node = Command::new("node");
+    if warnings > 0 {
+        node.env("QUILLO_PAGE_FIRST", &first);
+    }
+    let out = node
         .arg(root.join("browser/run.js"))
         .arg(&chrome)
         .arg(format!("http://127.0.0.1:{}/", s.port))
@@ -848,7 +863,7 @@ route GET / = <html><body><Room/></body></html>
         assert!(d.quillo(&["check", "main.qwe"], &[]).status.success(), "{}", d.said(&["check", "main.qwe"]));
         let s = Served::new(&d, &[]);
         // Nothing to click: the joins answer as the page starts.
-        let Some(r) = clicked(&s, &["body"], &[]) else { return };
+        let Some(r) = clicked_warned(&s, &["body"], &[], 2) else { return };
         let mut warned = lines(&r, "warned");
         warned.sort();
         assert_eq!(
