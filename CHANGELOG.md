@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.8 (2026-12-20)
 
 **Upgrading:** `quillo run` refuses a program that `quillo check` finds an error in, and two mistakes it let pass are errors now: a field no record of a union has (`p.nmae` on a `Cat | Dog`), and a component whose table call the page's `with` does not allow, which was a 500 at every request of the page. Run `quillo check` before you deploy.
 

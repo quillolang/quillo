@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.9.7-informational.svg" alt="Version 0.9.7">
+  <img src="https://img.shields.io/badge/version-0.9.8-informational.svg" alt="Version 0.9.8">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -250,6 +250,10 @@ against 37,899: all inside the 150 that a build's layout moves.
 built the same way, in turn, the least of their runs in process, a text request is 7,146
 instructions against 7,201, JSON 10,395 against 10,377, the Fortunes page 48,974 against
 49,195, the same from SQLite 105,984 against 105,834.
+0.9.8 leaves it there again: 0.9.7 and 0.9.8 built the same way, in turn, the least of ten
+runs of 2,000 requests in process, a text request is 7,160 instructions against 7,146, JSON
+10,339 against 10,327, the Fortunes page 49,113 against 49,024, the same from SQLite 106,000
+against 106,146, a computation 281,495 against 281,629, a cookie read 37,828 against 37,810.
 
 Waiting (on a database, another server, `sleep`) never blocks other requests, and code
 is written as if it simply waited.
@@ -371,25 +375,18 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.45% of lines** run under the tests (139,962 lines, 6,375 not run), **94.73% of
-regions** (334,590, 17,640 not run).
+**Rust: 95.51% of lines** run under the tests (140,239 lines, 6,291 not run), **94.79% of
+regions** (335,320, 17,480 not run).
 **Browser runtime (`src/client/runtime.js`): 99.70% of lines** (8,197 lines, 25 not run).
-Both were measured together on 2026-12-20 on 0.9.7's code (50254f54) on macOS, from 6,820
-tests with Chrome, PostgreSQL and MariaDB included; seven failed under the run's load
-(timed checks of `quillo check`, of compiled calls and of a burst of messages, one whose
-port another program took, and one that needs the system's own temporary folder) and
-passed run alone, the burst's at its third try. Rust is 0.01 points under 0.9.6's 95.46%:
-1,184 more lines are counted, and 69 more read as not run. It is under the 97.90% floor
-below, as 0.8.23 to 0.9.6 already were: the files with the most lines not run are
-`src/packages.rs` (666), `src/binary.rs` (508), `src/h2srv.rs` (418), `src/check.rs`
-(367), `src/h3srv.rs` (327) and `src/udp.rs` (287). Of the 1,959 counted Rust lines that
-0.9.7 added or changed, 110 ran in no test of that run. Tests added after it, which the
-numbers above leave out, run 85 of them. Of the other 25, four run only in a build without
-PostgreSQL or MySQL, which CI makes, and two are a test's wait that had nothing to wait
-for; three need a MySQL server, where the tests have MariaDB; four need a connection lost
-at one instant; the rest are arms no program was found to reach, a limit of 4,096 tables,
-and a line where only a name changed. runtime.js has the same lines as 0.9.6, and the same
-25 not run.
+Both were measured together on 2026-12-20 on 0.9.8's code (94f0bb22) on macOS, from 6,855
+tests with Chrome, PostgreSQL and MariaDB included; five failed under the run's load (four
+timed checks of `quillo check` and of compiled calls, and one that waits for a desktop
+window) and passed run alone. Rust is 0.06 points over 0.9.7's 95.45%: 277 more lines are
+counted, and 84 fewer read as not run. It is under the 97.90% floor below, as 0.8.23 to
+0.9.7 already were: the files with the most lines not run are `src/packages.rs` (643),
+`src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (353), `src/h3srv.rs` (327)
+and `src/udp.rs` (287). Each of the 171 counted Rust lines that 0.9.8 added or changed
+runs in a test. runtime.js has the same lines as 0.9.7, and the same 25 not run.
 
 Rust must stay at **97.90% of lines or above** (the aim is 99%), and runtime.js at
 **99.50% or above** on every change, and every line a change
