@@ -492,9 +492,11 @@ route GET / = <html><body><Counter start={5}/></body></html>
 
   A page with no components loads no script. The server keeps the bundles of the last
   256 sets of components pages were made of (`quillo_bundles` under [`--metrics`](#options-of-quillo-run)); a
-  page that names one no longer kept is sent the whole program's. There is no splitting
-  by route and no lazy component: an `App` whose `match` shows thirty pages carries the
-  thirty in its bundle. Under `--watch` a page loads one bundle instead, the runtime as
+  page that names one no longer kept is sent the whole program's. A component
+  the page can show and was not rendered with, with over 2 KB of code of its own, is left out of
+  the bundle: it is a file too, `/_quillo/c/<hash>.js`, loaded when it is first shown. So an
+  `App` whose `match` shows thirty pages loads the one it starts on, then each as it is opened.
+  There is nothing to write for it. Under `--watch` a page loads one bundle instead, the runtime as
   it is written, which loads a file per component and function (see [Debugging](#in-the-browser)).
 
   ```sh

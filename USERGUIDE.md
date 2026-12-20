@@ -190,7 +190,7 @@ Their options, given after the command as `quillo run`'s are:
 | `quillo confirm [<file.qwe>] [PATH...]` *(since 0.8.11)* | list what the program's files reach that is not confirmed yet, ask, and write `quillo.confirmed`; `PATH`s take only the files in those folders, or those files (`quillo confirm lib/`) (see [What a program reaches](#what-a-program-reaches)) |
 | `quillo confirm --yes`, `--list`, `--effects FILE...` | confirm the list without asking, once you have read it (in CI run `quillo check` instead); list everything each file reaches and write nothing; the `//! effects:` line a reading of each Rust file proposes, and where its own line leaves that out (exit 1 then) |
 
-`quillo build` prebuilds client JS bundles into `.quillo/client/` and Rust files into `.quillo/native/` (printing a route byte summary, enforcing `--max-js BYTES` when set, and failing `--no-build` on stale client caches). For that cache it asks each `GET` route with no parameter in its path for its page, as a visitor with no cookie would, and keeps the bundle of what each page rendered *(since 0.9.4)*: a started server looks a page's bundle up by the components the page rendered, so the first visit to those pages after a start compiles nothing (before, a page with one component inside another compiled its bundle again at its first visit after every start, in each instance). A build therefore runs those routes' code once, with the program's `.env` and its database; a route declared `route writes GET` is not asked, a route that answers with a server error is named in the build's output and its bundle is compiled at its first visit as before, a route that never answers holds the build, and `--no-pages` asks none. It also packs everything reachable into one executable with `--binary` (`.quillo/native/`, confirmed `.qwe` files, and static assets, never `.env*` or `writes` folders); it builds no Rust file that the program's `quillo.confirmed` does not have at its SHA-256, and nothing under a policy's `build = false`. `fix` and `classes` take a program and no options; `quillo docs --mcp` prints what an AI client is told, `server/discover` on stdio and over HTTP and `tools/list`, as JSON (a program with no tools is refused).
+`quillo build` prebuilds client JS bundles into `.quillo/client/` and Rust files into `.quillo/native/` (printing a route byte summary, enforcing `--max-js BYTES` when set, and failing `--no-build` on stale client caches). For that cache it asks each `GET` route with no parameter in its path for its page, as a visitor with no cookie would, and keeps the bundle of what each page rendered *(since 0.9.4)*: a started server looks a page's bundle up by the components the page rendered, so the first visit to those pages after a start compiles nothing (before, a page with one component inside another compiled its bundle again at its first visit after every start, in each instance). A build therefore runs those routes' code once, with the program's `.env` and its database; a route declared `route writes GET` is not asked, a route that answers with a server error is named in the build's output and its bundle is compiled at its first visit as before, a route that never answers holds the build, and `--no-pages` asks none. It also packs everything reachable into one executable with `--binary` (`.quillo/native/`, confirmed `.qwe` files, and static assets, never `.env*` or `writes` folders), whose starts do not repeat the check made as it was built, but under `--secure` or a `quillo.policy` *(since 0.9.9)*; it builds no Rust file that the program's `quillo.confirmed` does not have at its SHA-256, and nothing under a policy's `build = false`. `fix` and `classes` take a program and no options; `quillo docs --mcp` prints what an AI client is told, `server/discover` on stdio and over HTTP and `tools/list`, as JSON (a program with no tools is refused).
 
 ### Settings and the environment
 
@@ -1383,8 +1383,10 @@ orders.filter(o => o.paid).map(o => o.id)
 [3, 1, 2].sort().first()
 ```
 
-A line starting with `|`, `??`, `&&`, `||`, `?`, `:`, `.method` or `else` continues
-the previous line.
+A line starting with `|`, `??`, `&&`, `||`, `?`, `:`, `.method`, `else`, `*`, `%`, `==` or `!=`
+continues the previous line, and so does one starting with `+` or `-` and a space: `- 2` takes 2
+from the line above, where `-2` is a statement of its own. To break a line at `/`, `<`, `>`, `<=` or
+`>=`, end it with the operator: a line that starts with one is an error.
 
 ### Control flow
 
@@ -2565,9 +2567,11 @@ route GET / = <html><body><Counter start={5}/></body></html>
 
   A page with no components loads no script. The server keeps the bundles of the last
   256 sets of components pages were made of (`quillo_bundles` under [`--metrics`](#options-of-quillo-run)); a
-  page that names one no longer kept is sent the whole program's. There is no splitting
-  by route and no lazy component: an `App` whose `match` shows thirty pages carries the
-  thirty in its bundle. Under `--watch` a page loads one bundle instead, the runtime as
+  page that names one no longer kept is sent the whole program's. A component
+  the page can show and was not rendered with, with over 2 KB of code of its own, is left out of
+  the bundle: it is a file too, `/_quillo/c/<hash>.js`, loaded when it is first shown. So an
+  `App` whose `match` shows thirty pages loads the one it starts on, then each as it is opened.
+  There is nothing to write for it. Under `--watch` a page loads one bundle instead, the runtime as
   it is written, which loads a file per component and function (see [Debugging](#in-the-browser)).
 
   ```sh

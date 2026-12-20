@@ -299,11 +299,15 @@ fn a_page_with_no_runtime_file_carries_its_own() {
 }
 
 #[test]
-fn a_page_whose_text_seems_to_assign_a_runtime_name_carries_its_own() {
-    let it = loaded("component A() = <p>W = 1</p>\n");
-    let rt = client::runtime_file(&it).unwrap().unwrap();
-    let page = client::bundle_for(&it, &["A".to_string()], Some(&rt)).unwrap();
-    assert!(!page.split);
+fn a_page_whose_text_seems_to_assign_a_runtime_variable_carries_its_own() {
+    // `W` is a constant of the runtime, which nothing assigns: its page shares the file, as one with
+    // `order = null` does (FEEDBACK138.md, Q-2266; branch feedback136).
+    for (text, shares) in [("DEV = 1", false), ("W = 1", true)] {
+        let it = loaded(&format!("component A() = <p>{}</p>\n", text));
+        let rt = client::runtime_file(&it).unwrap().unwrap();
+        let page = client::bundle_for(&it, &["A".to_string()], Some(&rt)).unwrap();
+        assert_eq!(page.split, shares, "{}", text);
+    }
 }
 
 #[test]

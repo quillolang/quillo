@@ -96,7 +96,9 @@ let kind = match user {
 - A field of `null` is `null`, so `user.address.city` needs no `?.` (there is none).
 - `a..b` is the ints from `a` up to, not including, `b`: `for i in 0..10 => i`.
 - Comments are `//` and `/* */`. A line break ends a statement; a line starting with
-  `|`, `.method`, `&&`, `||`, `??`, `?`, `:` or `else` continues the one before.
+  `|`, `.method`, `&&`, `||`, `??`, `?`, `:`, `else`, `*`, `%`, `==`, `!=`, or `+` or `-` with a
+  space after it continues the one before. `-x` starts a statement of its own, and a line
+  cannot start with `/`, `<`, `>`, `<=` or `>=`: end the line before with it.
 
 ## What Quillo does not have, and what to write
 
