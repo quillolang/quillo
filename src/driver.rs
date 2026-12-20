@@ -136,6 +136,11 @@ pub trait Conn: Send {
     fn reset(&mut self) -> bool {
         true
     }
+    /// A session as new, for the next of a migration's files: `reset`, with what it leaves and a
+    /// file may set. The locks it holds are let go (FEEDBACK135.md, Q-2219; branch feedback135).
+    fn renew(&mut self) -> Result<(), String> {
+        self.reset().then_some(()).ok_or_else(|| "the connection could not be set back".into())
+    }
     /// Notes whose statement ran here last.
     fn ran_for(&mut self, _me: Owner) {}
 }
@@ -283,6 +288,10 @@ impl Pinned {
 
     pub(crate) fn reset(&mut self) -> bool {
         on_conn!(self, c => Conn::reset(c))
+    }
+
+    pub(crate) fn renew(&mut self) -> Result<(), String> {
+        on_conn!(self, c => Conn::renew(c))
     }
 
     pub(crate) fn ran_for(&mut self, me: Owner) {
@@ -957,7 +966,7 @@ mod tests {
         assert!(c.run_file("b; c").is_ok());
         let Err(f) = c.run_file("bad") else { panic!("taken") };
         assert_eq!((f.why.as_str(), f.at, f.stmt), ("no such statement", None, None));
-        assert!(c.reset());
+        assert!(c.reset() && c.renew().is_ok());
         p.give_back(c);
         assert_eq!(*p.0.lock().unwrap(), ["a", "begin", "b; c"]);
     }

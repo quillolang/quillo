@@ -892,9 +892,25 @@ fn server_run(c: &mut Pinned, d: Dialect, prefix: &str, todo: &[(String, String)
             format!("{}._quillo_migrations", d.quote(&home.unwrap_or_default()))
         };
         let (mut applied, mut told) = (Vec::new(), 0);
+        // Whether a file has run in this session.
+        let mut used = false;
         for (name, text) in todo {
             let (hash, key) = (digest(text), format!("{}{}", prefix, name));
-            let had = record(c, &format!("select sha256 from {} where name = ?", table), &[Value::str(&key)], true)?;
+            let recorded = |c: &mut Pinned| record(c, &format!("select sha256 from {} where name = ?", table), &[Value::str(&key)], true);
+            let mut had = recorded(c)?;
+            // Each file in a session as new, as it has one when it is applied alone: after one that
+            // said `set search_path to shop`, the next made its tables in `shop` where both were
+            // applied in one start, and in `public` in two (FEEDBACK135.md, Q-2219; branch
+            // feedback135). The lock goes with the session and is taken again, so another server
+            // may have applied this file meanwhile: that is no file out of its order.
+            if used && had.is_empty() {
+                c.renew().and_then(|_| c.batch(lock)).map_err(|e| format!("{}{} was not run: its session could not be made new: {}", shown, name, e))?;
+                used = false;
+                had = recorded(c)?;
+                if !had.is_empty() {
+                    told = applied.len();
+                }
+            }
             if let Some(Value::Map(row)) = had.first() {
                 if !matches!(row.get("sha256"), Some(Value::Str(s) | Value::Css(s)) if **s == *hash) {
                     eprintln!("quillo: warning: migration {} changed after it was applied; it is not run again", name);
@@ -903,6 +919,7 @@ fn server_run(c: &mut Pinned, d: Dialect, prefix: &str, todo: &[(String, String)
                 continue;
             }
             c.batch(&d.begin(None, false))?;
+            used = true;
             let noted = format!("insert into {} (name, sha256, applied_at) values (?, ?, {})", table, d.now_text());
             let done = c.run_file(text).and_then(|_| record(c, &noted, &[Value::str(&key), Value::str(&hash)], false).map(|_| ()).map_err(|e| Failed::unrecorded(e, d)));
             match done {

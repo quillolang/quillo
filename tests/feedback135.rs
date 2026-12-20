@@ -133,6 +133,154 @@ fn a_mysql_file_that_uses_another_database_is_written_down() {
     assert_eq!(said, format!("migrations/004_d.sql: {RAN}Table 'f135._quillo_migrations' doesn't exist [42S02, 1146] (on MySQL, its schema changes before the failure stay: they commit as they run)"));
 }
 
+// ---- Q-2219: each migration file in a session as new ------------------------------------------
+
+/// Files applied in one start leave what they leave when each is applied in its own: `files` on
+/// two databases, then `sql`'s answer on both, which is `want`.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn together_and_apart(d: &Path, urls: [&str; 2], files: &[(&str, &str)], sql: &str, want: &str) {
+    let all: Vec<String> = files.iter().map(|(f, _)| format!("{f:?}")).collect();
+    assert_eq!(migrate(d, urls[0], files), (format!("[{}]", all.join(", ")), String::new()));
+    for n in 1..=files.len() {
+        assert_eq!(migrate(d, urls[1], &files[..n]), (format!("[{}]", all[n - 1]), String::new()));
+    }
+    for url in urls {
+        assert_eq!(ask(d, url, sql), want, "{url}");
+        assert_eq!(migrate(d, url, files), ("[]".into(), String::new()));
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn a_postgresql_file_is_not_run_in_the_session_of_the_one_before() {
+    let Some(pg) = support::postgres("f135-fresh") else { return };
+    let d = support::temp_dir("f135-fresh");
+    let files = [
+        ("001_set.sql", "create schema shop;\ncreate table seen (f text, path text, role boolean, sync text, temp boolean, prepared bigint, locks bigint);\nset search_path to shop;\nset synchronous_commit to off;\ncreate temp table notes (id int);\nprepare \"Mine\" as select 1;\nselect pg_advisory_lock(5);\ndeclare c cursor with hold for select 1;\n"),
+        // What the file before set is not there; its names are free.
+        ("002_tags.sql", "create table tags (id int);\nprepare \"Mine\" as select 2;\ncreate temp table notes (other int);\nset role pg_monitor;\nreset role;\ninsert into public.seen select '2', current_schema(), current_user = session_user, current_setting('synchronous_commit'), to_regclass('pg_temp.notes') is not null, (select count(*) from pg_prepared_statements where from_sql), (select count(*) from pg_locks where locktype = 'advisory' and objid = 5 and pid = pg_backend_pid());\n"),
+        ("003_seen.sql", "insert into seen select '3', current_schema(), current_user = session_user, current_setting('synchronous_commit'), to_regclass('pg_temp.notes') is not null, (select count(*) from pg_prepared_statements where from_sql), (select count(*) from pg_locks where locktype = 'advisory' and objid = 5 and pid = pg_backend_pid());\n"),
+    ];
+    together_and_apart(
+        &d,
+        [&pg.database("one"), &pg.database("each")],
+        &files,
+        "select f || ' ' || path || ' ' || role || ' ' || sync || ' ' || temp || ' ' || prepared || ' ' || locks as s from seen union all select table_schema || '.tags' from information_schema.tables where table_name = 'tags' order by 1",
+        "[{ s: \"2 public true on true 1 0\" }, { s: \"3 public true on false 0 0\" }, { s: \"public.tags\" }]",
+    );
+    // The program's own schema is each file's again.
+    let urls = [format!("{}?schema=app", pg.database("named")), format!("{}?schema=app", pg.database("named_each"))];
+    together_and_apart(
+        &d,
+        [&urls[0], &urls[1]],
+        &[("001_set.sql", "set search_path to public;\ncreate table a (id int);\n"), ("002_b.sql", "create table b (id int);\n")],
+        "select table_schema || '.' || table_name as t from information_schema.tables where table_name in ('a', 'b') order by 1",
+        "[{ t: \"app.b\" }, { t: \"public.a\" }]",
+    );
+}
+
+/// The lock goes with each session: servers starting at once apply each file once, in order, and
+/// none is told that another's file came late.
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn four_at_once(d: &Path, url: &str, order: &str) {
+    let files: Vec<(String, String)> = (1..=12).map(|i| (format!("{i:03}_t.sql"), if i == 1 { "create table ran (n int);\ninsert into ran values (1);\n".into() } else { format!("create table t{i} (id int);\ninsert into ran select count(*) + 1 from ran;\n") })).collect();
+    std::fs::create_dir_all(d.join("migrations")).unwrap();
+    for (f, text) in &files {
+        std::fs::write(d.join("migrations").join(f), text).unwrap();
+    }
+    std::fs::write(d.join("main.qwe"), format!("db.open({url:?})\nprint(db.migrate())\n")).unwrap();
+    let started: Vec<_> = (0..4).map(|_| Command::new(env!("CARGO_BIN_EXE_quillo")).args(["run", "main.qwe"]).current_dir(d).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()).collect();
+    let mut ran = Vec::new();
+    for c in started {
+        let o = c.wait_with_output().unwrap();
+        let (out, err) = (String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned());
+        assert!(o.status.success() && !err.contains("warning"), "{out}{err}");
+        ran.extend(out.split('"').filter(|s| s.ends_with(".sql")).map(String::from));
+    }
+    ran.sort();
+    assert_eq!(ran, files.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>(), "each once, by one of them");
+    assert_eq!(ask(d, url, order), "[{ n: 12, last: 12 }]");
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn postgresql_servers_starting_at_once_apply_each_file_once() {
+    let Some(pg) = support::postgres("f135-four") else { return };
+    let d = support::temp_dir("f135-four");
+    four_at_once(&d, &pg.database("four"), "select count(distinct n) as n, max(n) as last from ran");
+}
+
+#[cfg(feature = "mysql")]
+#[test]
+fn a_mysql_file_is_not_run_in_the_session_of_the_one_before() {
+    let Some(my) = support::mariadb("f135-fresh") else { return };
+    let d = support::temp_dir("f135-fresh-my");
+    four_at_once(&d, &my.url("four"), "select count(distinct n) as n, max(n) as last from ran");
+    for (n, db) in ["one", "each"].iter().enumerate() {
+        let files = [
+            ("001_set.sql".to_string(), format!("create database shop{n};\nuse shop{n};\nset @mine = 5;\nset session sql_mode = '';\ncreate temporary table notes (id int);\ncreate table made (id int);\n")),
+            ("002_tags.sql".to_string(), "create table tags (id int);\ncreate temporary table notes (other int);\ncreate table seen as select database() as d, @mine as mine, @@session.sql_mode = '' as blank;\n".to_string()),
+        ];
+        let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (f.as_str(), t.as_str())).collect();
+        // In one start, then each in its own.
+        if n == 0 {
+            assert_eq!(migrate(&d, &my.url(db), &files), ("[\"001_set.sql\", \"002_tags.sql\"]".into(), String::new()));
+        } else {
+            assert_eq!(migrate(&d, &my.url(db), &files[..1]).0, "[\"001_set.sql\"]");
+            assert_eq!(migrate(&d, &my.url(db), &files), ("[\"002_tags.sql\"]".into(), String::new()));
+        }
+        assert_eq!(ask(&d, &my.url(db), "select * from seen"), format!("[{{ d: \"{db}\", mine: null, blank: 0 }}]"));
+        assert_eq!(ask(&d, &my.url(db), &format!("select table_schema as s from information_schema.tables where table_name = 'tags' and table_schema in ('{db}', 'shop{n}')")), format!("[{{ s: \"{db}\" }}]"));
+    }
+}
+
+/// Nor what a migration's last file uses (Q-2220).
+#[cfg(feature = "mysql")]
+#[test]
+fn a_statement_that_uses_another_database_is_not_the_next_requests() {
+    let Some(my) = support::mariadb("f135-home") else { return };
+    let d = support::temp_dir("f135-home");
+    // One connection: what is left on it is the next statement's.
+    let link = |db: &str| format!("{}?pool_min=1&pool_max=1", my.url(db));
+    let url = link("home`s");
+    let run = |body: &str| {
+        std::fs::write(d.join("main.qwe"), format!("db.open({url:?})\nfn at() = str(db.one(\"select database() as d\").d)\n{body}")).unwrap();
+        let (ok, out, err) = quillo(&d, &["run", "main.qwe"]);
+        assert!(ok, "{body}\n{out}{err}");
+        out.trim().to_string()
+    };
+    std::fs::create_dir_all(d.join("migrations")).unwrap();
+    std::fs::write(d.join("migrations/001_use.sql"), "create database away;\nuse away;\ncreate table t (id int, who text);\n").unwrap();
+    assert_eq!(run("print(db.migrate())\nprint(at())\nprint(at())\n"), "[\"001_use.sql\"]\nhome`s\nhome`s");
+    for sql in ["use away", "USE `away`", "/*!use away */", "select 1; use away;"] {
+        // Alone it would do nothing, and what follows write elsewhere than it says.
+        for how in ["exec", "query"] {
+            assert_eq!(run(&format!("let r = db.{how}({sql:?})\nprint(is_err(r) && contains(r.message, \"so `use` does not reach the next statement\"))\nprint(at())\n")), "true\nhome`s", "{how} {sql}");
+        }
+        assert_eq!(run(&format!("let _ = db.transaction(() => db.exec({sql:?}))\nprint(at())\nprint(at())\n")), "home`s\nhome`s", "{sql}");
+    }
+    for sql in ["use away; insert into t values (1, 'a')", "execute immediate 'use away'"] {
+        assert_eq!(run(&format!("db.exec({sql:?})?\nprint(at())\nprint(at())\n")), "home`s\nhome`s", "{sql}");
+    }
+    assert_eq!(run("print(db.one(\"select count(*) as n from away.t\").n)\n"), "1");
+    // In its transaction it holds, as it did.
+    assert_eq!(run("print(db.transaction(() => {\n    db.exec(\"use away\")?\n    return at()\n}))\nprint(at())\n"), "away\nhome`s");
+    // A URL that names no database has none to go back to: the next statement is in none.
+    let none = link("");
+    std::fs::write(d.join("none.qwe"), format!("db.open({none:?})\nfn at() = str(db.one(\"select database() as d\").d)\nprint(at())\ndb.exec(\"use away; select 1\")?\nprint(at())\nlet _ = db.transaction(() => db.exec(\"use away\"))\nprint(at())\ndb.exec(\"create database if not exists away\")?\nprint(at())\n")).unwrap();
+    let (ok, out, err) = quillo(&d, &["run", "none.qwe"]);
+    assert!(ok, "{out}{err}");
+    assert_eq!(out.trim(), "null\nnull\nnull\nnull");
+    // Its database gone, a connection in another is closed and not left there; one in none makes
+    // it again, and is in it.
+    assert_eq!(run("db.exec(\"use away; drop database `home``s`\")?\nlet r = db.one(\"select database() as d\")\nprint(is_err(r) && contains(r.message, \"Unknown database\"))\n"), "true");
+    let server = my.url("away");
+    assert!(ask(&d, &server, "select 1 as n").contains("n: 1"));
+    std::fs::write(d.join("make.qwe"), format!("db.open({server:?})\ndb.exec(\"create database `home``s`\")?\n")).unwrap();
+    assert!(quillo(&d, &["run", "make.qwe"]).0);
+    assert_eq!(run("db.exec(\"drop database `home``s`\")?\ndb.exec(\"create database `home``s`\")?\nprint(at())\n"), "home`s");
+}
+
 // ---- Q-2216: a component's table call, as it is written ---------------------------------------
 
 const NOTES: &str = "type Note = { id: int, owner: int, text: str }

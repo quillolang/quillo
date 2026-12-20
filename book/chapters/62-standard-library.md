@@ -1469,8 +1469,10 @@ that runs after one whose name comes later (a branch's `005_five.sql`, merged on
 `006_six.sql` had run), as a new database runs the two the other way round *(since 0.9.6)*. A file
 may set the place its tables go (`set search_path`, as each file `pg_dump` writes does, or
 MySQL's `use`): it is recorded where the others are *(since 0.9.8: such a file failed, whatever
-it held)*. What it sets stays for the files applied after it in the same start, so name the
-schema in those (`create table public.tags`). Servers that
+it held)*. Each file starts with a fresh session on PostgreSQL and MySQL, so nothing one sets
+(`search_path`, a role, a variable, a temporary table) reaches the next: a file that needs a setting
+sets it *(since 0.9.8: it reached the files applied in the same start, and not those of a later
+one)*. On SQLite, whose one connection is the program's, a `pragma` stays. Servers that
 start together take turns (an advisory lock on Postgres, an immediate transaction on
 SQLite), so each file still runs once. Only files ending `.sql` directly in the folder
 count (no subfolders); they sort by name as text, so `10_x.sql` comes before `2_x.sql`:
@@ -1722,6 +1724,11 @@ and MariaDB, but for what this list says still differs:
   transaction keeps one connection until it ends, and waits up to 30 s for one when all are
   in use, then gets an error (see [Concurrency](#concurrency-and-reloading)); nested
   ones are savepoints. A Unix socket is `?socket=/path`.
+- `use other` holds for the rest of its own `db.exec` (`use other; insert ...`) or for the
+  transaction it is in, and the next statement is in the URL's database again. Alone and outside a
+  transaction it is refused, as it would do nothing *(since 0.9.8: it stayed on that connection, and
+  another request then asked the other database)*. For a second database, name it
+  (`select * from other.t`) or open it with `db.connect`.
 - `db.migrate()` takes turns through a named lock (`get_lock`). A migration may change
   the schema, but such a statement commits at once in MySQL (outside the refusal above),
   so a migration that fails part way keeps what it did before the failure: put one

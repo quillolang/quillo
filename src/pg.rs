@@ -578,6 +578,17 @@ impl driver::Conn for Conn {
         }
         ok
     }
+    /// And the statements a file prepared, which `RESET` keeps: the next may name its own alike, and
+    /// one it executes is not there when the file runs alone (FEEDBACK135.md, Q-2219; branch
+    /// feedback135).
+    fn renew(&mut self) -> Result<(), String> {
+        self.batch(RESET)?;
+        self.owner = Owner::Nobody;
+        self.dirty = false;
+        let left = self.query("select coalesce(string_agg('deallocate ' || quote_ident(name), '; '), '') as them from pg_catalog.pg_prepared_statements where from_sql", &[], None)?;
+        let them = left.first().and_then(|r| if let Value::Map(m) = r { m.get("them") } else { None });
+        self.batch(&them.map(|t| t.display().to_string()).unwrap_or_default())
+    }
     fn ran_for(&mut self, me: Owner) {
         self.owner = me;
     }

@@ -146,6 +146,9 @@ pub struct Scan {
     pub defines: bool,
     /// MySQL: the first statement that commits the transaction around it by itself.
     commits: Option<(usize, usize)>,
+    /// MySQL: the session's database may be another one after it, or none: `use`, SQL made as it
+    /// runs (`execute`), a database dropped, or made again (FEEDBACK135.md, Q-2220; branch feedback135).
+    pub moves: bool,
     /// PostgreSQL takes the first placeholder's value as an array.
     array_first: bool,
     /// The placeholders that are a list's whole, `in (?)` and `in (:ids)`: given a list, each
@@ -1537,6 +1540,12 @@ impl Scan {
         } else {
             None
         };
+        let moves = d == Dialect::Mysql
+            && r.spans.iter().any(|sp| {
+                let (a, b) = r.head_text(sp);
+                let is = |w: &str, x: &str| w.eq_ignore_ascii_case(x);
+                is(a, "use") || is(a, "execute") || ((is(a, "drop") || is(a, "create")) && (is(b, "database") || is(b, "schema")))
+            });
         let array_first = pg && marks.first().map_or(false, |&(t, _)| r.takes_an_array(t));
         // Not in a statement that numbers its own values (`$1`), whose places are PostgreSQL's.
         let lists: Vec<InList> = if numbered { Vec::new() } else { marks.iter().enumerate().filter_map(|(k, &(t, _))| r.in_list(t).map(|(from, to, not)| InList { mark: k, from, to, not })).collect() };
@@ -1602,6 +1611,7 @@ impl Scan {
             calls,
             defines,
             commits,
+            moves,
             array_first,
             lists,
             tables,
@@ -1875,6 +1885,12 @@ impl Scan {
     /// runs is read too, and the SQL it makes from text written out.
     pub fn changes_session(&self, params: &[Value]) -> bool {
         self.lasting || self.given.iter().any(|&m| !matches!(self.value_of(m, params), Some(Value::Bool(true))))
+    }
+
+    /// MySQL: whether its last statement is a `use`, which is for what comes after it.
+    #[inline]
+    pub fn ends_in_use(&self) -> bool {
+        self.moves && self.heads().filter(|(a, _)| !a.is_empty()).last().is_some_and(|(a, _)| a.eq_ignore_ascii_case("use"))
     }
 
     /// PostgreSQL: whether it reads the session's sequences (`lastval()`, `currval()`) or sets its
@@ -2760,6 +2776,22 @@ mod tests {
         for sql in ["create temporary table t (a int)", "drop temporary table if exists t", "insert into t select 1", "select 'truncate'", "start transaction", "set @a = 1", "load data infile 'x' into table t"] {
             assert_eq!(commits(sql), None, "{}", sql);
         }
+    }
+
+    // FEEDBACK135.md, Q-2220 (branch feedback135): what may leave a MySQL session in another database.
+    #[test]
+    fn what_moves_a_mysql_session() {
+        let moves = |sql: &str| Scan::new(Dialect::Mysql, sql).moves;
+        for sql in ["use b", "USE`b`", "select 1; use b", "/*!use b */", "/* a */ use b", "execute immediate 'use b'", "prepare s from 'use b'; execute s", "drop database a", "Drop Schema if exists a", "create database if not exists a"] {
+            assert!(moves(sql), "{}", sql);
+        }
+        for sql in ["", "select * from t use index (i) where a = 1", "select 'use b'", "-- use b\nselect 1", "select `use` from t", "drop table database_a", "create table b (a int)", "insert into t (a) values ('execute')", "used b"] {
+            assert!(!moves(sql), "{}", sql);
+        }
+        let ends = |sql: &str| Scan::new(Dialect::Mysql, sql).ends_in_use();
+        assert!(ends("use b") && ends("use b; -- b\n;") && ends("select 1; USE `b`") && ends("/*!use b */"));
+        assert!(!ends("use b; select 1") && !ends("drop database b") && !ends("") && !ends("select 'use b'"));
+        assert!(!Scan::new(Dialect::Postgres, "execute s").moves && !Scan::new(Dialect::Sqlite, "use b").moves);
     }
 
     // FEEDBACK114.md, Q-1814 (branch feedback114): a list given to a placeholder alone in

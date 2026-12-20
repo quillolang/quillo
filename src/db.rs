@@ -544,6 +544,11 @@ fn owner_now() -> Owner {
 /// statement and with the values given (`set_config(?, ?, ?)` with false; FEEDBACK55.md,
 /// Q-708; branch feedback55).
 fn session_change(it: &Interp, b: &Arc<Backend>, scan: &crate::sql::Scan, params: &[Value]) -> Result<(), String> {
+    // MySQL's, where its connection goes back to the URL's database (`my::Conn`'s drop): the next
+    // statement would write there, and nothing say so (FEEDBACK135.md, Q-2220; branch feedback135).
+    if scan.ends_in_use() && !in_tx_on(it, b) {
+        return Err("outside `db.transaction` this connection is shared by every request, so `use` does not reach the next statement: name the database (`other.t`), open it with `db.connect`, or write both inside `db.transaction`".to_string());
+    }
     if !b.shared() {
         return Ok(());
     }

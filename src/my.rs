@@ -432,11 +432,20 @@ struct Asked {
     raw: std::sync::atomic::AtomicBool,
 }
 
+impl Asked {
+    /// What its tables' columns are is asked again.
+    fn forget_columns(&self) {
+        self.columns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.json.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
+}
+
 /// A connection; in a transaction that retries, whether a statement failed because of another
 /// transaction (see `crate::txn`; None: not watching); whether Quillo began a transaction on
-/// it (`batch`); what its pool asked the server (`Asked`); and whether its session reads `||`
-/// as the other databases do (`bars`).
-pub struct Conn(Option<mysql_async::Conn>, Option<bool>, bool, Arc<Asked>, bool);
+/// it (`batch`); what its pool asked the server (`Asked`); whether its session reads `||`
+/// as the other databases do (`bars`); and whether a statement may have left it in another
+/// database than its URL's (`Scan::moves`).
+pub struct Conn(Option<mysql_async::Conn>, Option<bool>, bool, Arc<Asked>, bool, bool);
 
 impl Drop for Pool {
     fn drop(&mut self) {
@@ -451,11 +460,36 @@ impl Drop for Pool {
 impl Drop for Conn {
     fn drop(&mut self) {
         // Back to its pool, which takes the runtime to do.
-        if let Some(c) = self.0.take() {
+        if let Some(mut c) = self.0.take() {
+            // In its own database again first: the pool's reset leaves the one a `use` took it to,
+            // and the next request on this connection asked that one (FEEDBACK135.md, Q-2220; branch
+            // feedback135). Where it cannot go back it is closed, but for one left in none, whose
+            // database the program dropped: that one can make it again, where a new one is refused.
+            if self.5 {
+                self.3.forget_columns();
+                crate::driver::runtime().spawn(async move {
+                    if go_home(&mut c).await.is_err() && !in_none(&mut c).await {
+                        let _ = c.disconnect().await;
+                    }
+                });
+                return;
+            }
             let _in = crate::driver::runtime().enter();
             drop(c);
         }
     }
+}
+
+/// `c` in the database its URL names, which a `use` left. With a URL that names none there is no
+/// way back, and the server refuses the empty name.
+async fn go_home(c: &mut mysql_async::Conn) -> mysql_async::Result<()> {
+    let home = c.opts().db_name().unwrap_or_default().replace('`', "``");
+    c.query_drop(format!("use `{}`", home)).await
+}
+
+/// Whether `c` is in no database.
+async fn in_none(c: &mut mysql_async::Conn) -> bool {
+    matches!(c.query_first::<Option<String>, _>("select database()").await, Ok(Some(None)))
 }
 
 impl Pool {
@@ -481,7 +515,7 @@ impl Pool {
             None => c,
             Some(h) => run(h.hold(c, &opts))?,
         };
-        drop(Conn(Some(c), None, false, asked.clone(), false));
+        drop(Conn(Some(c), None, false, asked.clone(), false, false));
         Ok(Pool { pool: Some(pool), asked, opts, held })
     }
 
@@ -513,7 +547,7 @@ impl Pool {
             None => c,
             Some(h) => run(h.hold(c, &self.opts))?,
         };
-        Ok(Conn(Some(c), None, false, self.asked.clone(), false))
+        Ok(Conn(Some(c), None, false, self.asked.clone(), false, false))
     }
 
     /// `checkout`, as a future a request waits on without a thread, for at most
@@ -528,7 +562,7 @@ impl Pool {
         let held = self.held.clone();
         async move {
             match tokio::time::timeout(crate::driver::CHECKOUT_WAIT, pool.get_conn()).await {
-                Ok(Ok(c)) => held_to(&held, c, &opts).await.map(|c| Conn(Some(c), None, false, asked, false)),
+                Ok(Ok(c)) => held_to(&held, c, &opts).await.map(|c| Conn(Some(c), None, false, asked, false, false)),
                 Ok(Err(e)) => Err(connect_failed(&opts, &e)),
                 Err(_) => Err(format!(
                     "no MySQL connection free after {} s: all the pool's are in use (`?pool_max=N` in the URL allows more)",
@@ -667,6 +701,22 @@ impl driver::Conn for Conn {
             crate::migrate::Failed { why, at: None, stmt }
         })
     }
+
+    /// What the pool does as a connection is given back, now, and its own database again: the
+    /// server's reset leaves the one a `use` took it to (FEEDBACK135.md, Q-2219; branch
+    /// feedback135).
+    fn renew(&mut self) -> Result<(), String> {
+        let c = self.conn();
+        let r = run(async {
+            // A server older than that reset (MySQL 5.7.2, MariaDB 10.2.3) signs in again.
+            let _ = c.reset().await? || c.change_user(Default::default()).await.map(|_| true)?;
+            go_home(c).await
+        });
+        r.map_err(|e| self.failed(e))?;
+        self.3.forget_columns();
+        (self.2, self.4, self.5) = (false, false, false);
+        Ok(())
+    }
 }
 
 impl Conn {
@@ -797,6 +847,7 @@ impl Conn {
     /// ANSI's, until the pool resets the connection: for such SQL only, as MariaDB sends every
     /// row slower under it (300,000 rows, 20 ms more).
     fn bars(&mut self, scan: &crate::sql::Scan) -> Result<(), String> {
+        self.5 |= scan.moves;
         if !scan.has_bars() || self.4 {
             return Ok(());
         }
@@ -878,8 +929,7 @@ impl Conn {
     /// were asked is asked again.
     fn changed(&self, scan: &crate::sql::Scan) {
         if scan.heads().any(|(a, _)| ["create", "alter", "drop", "rename"].iter().any(|w| a.eq_ignore_ascii_case(w))) {
-            self.3.columns.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-            self.3.json.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            self.3.forget_columns();
         }
     }
 

@@ -372,8 +372,11 @@ db.migrate()
   name and the database's message.
 - A file may set the place its tables go (`set search_path`, as each file `pg_dump` writes
   does, or MySQL's `use`), and is recorded where the others are *(since 0.9.8: such a file
-  failed, whatever it held)*. What it sets stays for the files applied after it in the same
-  start, so name the schema in those (`create table public.tags`).
+  failed, whatever it held)*.
+- Each file starts with a fresh session on PostgreSQL and MySQL: nothing one sets (`search_path`,
+  a role, a variable, a temporary table) reaches the next, so a file that needs a setting sets it
+  *(since 0.9.8: it reached the files applied in the same start, and not those of a later one)*.
+  On SQLite, whose one connection is the program's, a `pragma` stays.
 - A recorded file whose text changed afterwards gets a warning, not a second run: add a
   new file to change the schema again.
 - Servers that start together take turns (an advisory lock on PostgreSQL, a named lock
