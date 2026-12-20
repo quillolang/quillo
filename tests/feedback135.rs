@@ -277,6 +277,30 @@ fn what_is_not_known_to_be_one_of_the_records_is_let_be() {
     assert!(call("nmae").iter().any(|l| l.contains("has no field `nmae` in any of its records")), "{:?}", call("nmae"));
 }
 
+/// A union of records is a map whose fields are not known to all else that asks: one less another may
+/// be money, as it was.
+#[test]
+fn a_union_of_records_is_any_map_to_the_rest_of_the_check() {
+    assert_eq!(pets("fn f(a: Pet, b: Pet) { return a - b }"), [] as [&str; 0]);
+    assert_eq!(pets("fn f(a: Pet, b: money) { return b - a }"), [] as [&str; 0]);
+}
+
+/// Past the size a confined check keeps (code from a program's users), a union's fields are not
+/// known, and nothing is said; a smaller one is held to them there too.
+#[test]
+fn a_union_too_large_for_a_confined_check_is_let_be() {
+    let said = |fields: usize| {
+        let rec = |n: &str, k: &str| format!("type {n} = {{ kind: \"{k}\", {} }}\n", (0..fields).map(|i| format!("{k}{i}: int")).collect::<Vec<_>>().join(", "));
+        let d = support::temp_dir(&format!("f135-confined-{fields}"));
+        std::fs::write(d.join("main.qwe"), format!("{}{}fn f(p: Aa | Bb) {{ return p.nmae }}\n", rec("Aa", "a"), rec("Bb", "b"))).unwrap();
+        let mut o = quillo::check::Options::default();
+        o.confined = true;
+        let a = quillo::check::check_file_opts(&d.join("main.qwe"), Default::default(), o);
+        a.diagnostics.iter().filter(|x| x.message.contains("has no field `nmae`")).count()
+    };
+    assert_eq!((said(10), said(6000)), (1, 0));
+}
+
 /// A union of many records, and one that holds itself, are read once each.
 #[test]
 fn a_large_union_and_one_of_itself_are_read() {
