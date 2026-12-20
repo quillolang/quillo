@@ -1,0 +1,10 @@
+// Q-2218 A value that may be a record or any map is refused a field the record has not
+// mode: check
+// open-when: `p` has no field `size`
+// fixed-when: ok (
+//
+// FEEDBACK135.md, Q-2218 (found on 0.9.7, a8c75b05, while building Q-2217).
+
+type Cat = { kind: "cat", name: str }
+fn size_of(p: Cat | map) { return p.size }
+print(size_of({ size: 3 }))

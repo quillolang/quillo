@@ -207,6 +207,14 @@ pub fn method(name: &str) -> Option<&'static BuiltinDef> {
     }
 }
 
+/// `notes.count`, of the builtin `name` and the arguments a table's call gives it: None for another
+/// builtin (FEEDBACK135.md, Q-2216; branch feedback135).
+pub fn call_said(name: &str, args: &[Value]) -> Option<String> {
+    let ("db.table_read" | "db.table_write", [table, Value::Str(call), ..]) = (name, args) else { return None };
+    let table = declared(table)?.get(NAME)?.display();
+    Some(format!("{}.{}", table, call.strip_prefix('$').unwrap_or(call)))
+}
+
 /// What to say of `notes.first()`: the same at the run and in `quillo check`.
 pub fn no_call_said(table: &str, name: &str) -> String {
     let near = CALLS

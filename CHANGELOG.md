@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+**Upgrading:** `quillo run` refuses a program that `quillo check` finds an error in, and two mistakes it let pass are errors now: a field no record of a union has (`p.nmae` on a `Cat | Dog`), and a component whose table call the page's `with` does not allow, which was a 500 at every request of the page. Run `quillo check` before you deploy.
+
+### Fixed
+
+- **A migration that sets `search_path` is applied** (`FEEDBACK135`, `Q-2215`). Quillo recorded each file under the settings the file left, so one with `set search_path`, as every file `pg_dump` writes has, or with MySQL's `use`, looked for `_quillo_migrations` in the wrong place. It failed whatever it held, or was recorded in another program's table, ran again at the next start and stopped it. The record is now kept in one place, and the files after such a one read it there.
+- **A migration that runs and cannot be recorded says so** (`FEEDBACK135`, `Q-2215`). On PostgreSQL the error named the file's first line and a statement that had worked: ``migrations/002_b.sql:1: relation "_quillo_migrations" does not exist (in `create schema shop`; …)``. Now, on every database: ``migrations/002_b.sql: its statements ran, but recording it in `_quillo_migrations` failed: …``.
+- **A component's table call is named as it is written** (`FEEDBACK135`, `Q-2216`). Where a page's `with` leaves out the database its component reads, `quillo check` said `notes.count` calls `notes.$count`, and the log named `db.table_read` in `__notes_count_93e73eef53c54f2c`: Quillo's own names. Both say `notes.count`. It is an error now and not a warning, as it is for the same call in a view: the page was a 500 each time.
+- **A field no record of a union has is an error** (`FEEDBACK135`, `Q-2217`). With `type Pet = Cat | Dog`, `p.nmae` was null and nothing said so, where on a `Cat` it was an error: `` `p` (a Pet) has no field `nmae` in any of its records (did you mean `name`?)``. Said wherever the value comes from: a parameter, a loop over a `list<Pet>`, a field, what a function gives.
+- **`Cat | map` takes any field** (found with `FEEDBACK135`, `Q-2218`). `quillo check` refused a field a Cat does not have, though the type says it may be any map.
+
 ## 0.9.7 (2026-12-20)
 
 **Upgrading:** a column declared `json` on SQLite and MariaDB now reads as the map or list it holds, not its text. Take out `json.parse(row.meta)`, which is refused for a value already read, or open the database with `{ raw: true }` to keep the text (`db.open("app.db", { raw: true })`). A table field declared `str` over such a column needs its type changed too. A column declared `decimal(10, 2)` on SQLite reads `9.90m`, not `9.9m`.

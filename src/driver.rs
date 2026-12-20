@@ -130,11 +130,7 @@ pub trait Conn: Send {
     fn conflicted(&self) -> bool;
     /// A migration's file: its statements, and where one failed as far as the database says.
     fn run_file(&mut self, text: &str) -> Result<(), Failed> {
-        self.batch(text).map_err(|e| self.file_failed(e, text))
-    }
-    /// A failure's words, as the place in the file they name.
-    fn file_failed(&self, why: String, _text: &str) -> Failed {
-        why.into()
+        self.batch(text).map_err(Failed::from)
     }
     /// Sets back what a session changed, its prepared statements kept: whether it could be.
     fn reset(&mut self) -> bool {
@@ -283,10 +279,6 @@ impl Pinned {
 
     pub(crate) fn run_file(&mut self, text: &str) -> Result<(), Failed> {
         on_conn!(self, c => Conn::run_file(c, text))
-    }
-
-    pub(crate) fn file_failed(&self, why: String, text: &str) -> Failed {
-        on_conn!(self, c => Conn::file_failed(c, why, text))
     }
 
     pub(crate) fn reset(&mut self) -> bool {

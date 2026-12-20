@@ -9177,6 +9177,11 @@ impl Interp {
             if let ("__site_call", [Value::Map(m), Value::Str(f), ..]) = (name, args) {
                 return fail(line, self.effect_denied(&format!("{}.{}", m.get("$site").map_or(String::new(), |s| s.display()), f), need));
             }
+            // A table's call as it is written, `notes.count`, not `db.table_read` (FEEDBACK135.md,
+            // Q-2216; branch feedback135).
+            if let Some(said) = crate::table::call_said(name, args) {
+                return fail(line, self.effect_denied(&said, need));
+            }
             // A plugin's function by its name, and what is missing of what it needs: since a
             // function may say less than its file, `with fs` around one that needs `fs, net` is
             // told of `net` (FEEDBACK85.md, Q-1342 and Q-1344; branch feedback82-85).

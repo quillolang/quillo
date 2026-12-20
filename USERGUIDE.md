@@ -1355,7 +1355,9 @@ match v {
   when a `match` has an arm for a string the set lacks, or none for one it has:
   ``this `match` has no arm for `"cancelled"` of Leave``. A union of records
   (`type Load = Idle | Done`) is held the same way, by its records' names; and `s.rows`,
-  where only Done has `rows`, is said when the function never asks which one `s` is.
+  where only Done has `rows`, is said when the function never asks which one `s` is. A
+  field none of them has (`s.rwos`) is an error wherever the value is read, in a loop over a
+  `list<Load>` too, as it is on one record *(since 0.9.8: it was null, and nothing said so)*.
 
 ### Pipelines and method calls
 
@@ -9645,7 +9647,11 @@ in a table `_quillo_migrations` with its SHA-256. A file that fails is rolled ba
 stops the program from starting, with the file's name and the database's message; a
 recorded file whose text changed later gets a warning, not a second run. So does a file
 that runs after one whose name comes later (a branch's `005_five.sql`, merged once
-`006_six.sql` had run), as a new database runs the two the other way round *(since 0.9.6)*. Servers that
+`006_six.sql` had run), as a new database runs the two the other way round *(since 0.9.6)*. A file
+may set the place its tables go (`set search_path`, as each file `pg_dump` writes does, or
+MySQL's `use`): it is recorded where the others are *(since 0.9.8: such a file failed, whatever
+it held)*. What it sets stays for the files applied after it in the same start, so name the
+schema in those (`create table public.tags`). Servers that
 start together take turns (an advisory lock on Postgres, an immediate transaction on
 SQLite), so each file still runs once. Only files ending `.sql` directly in the folder
 count (no subfolders); they sort by name as text, so `10_x.sql` comes before `2_x.sql`:

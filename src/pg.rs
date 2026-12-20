@@ -562,8 +562,8 @@ impl driver::Conn for Conn {
         self.conflicted()
     }
 
-    fn file_failed(&self, why: String, text: &str) -> crate::migrate::Failed {
-        pg_failed(why, text)
+    fn run_file(&mut self, text: &str) -> Result<(), crate::migrate::Failed> {
+        self.batch(text).map_err(|e| pg_failed(e, text))
     }
 
     /// What a session changed is set back, its prepared statements kept (Quillo's own among

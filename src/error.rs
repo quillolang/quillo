@@ -123,7 +123,10 @@ impl QuilloError {
             c.kept.remove(KEPT);
             c.left_out += 1;
         }
-        c.kept.push(Call { name: crate::privacy::demangle(name), file: file.cloned(), line });
+        // A component's table call by the call it was written as, not `__notes_count_93e73eef53c54f2c`
+        // (FEEDBACK135.md, Q-2216; branch feedback135).
+        let name = crate::table::doors_as_written(crate::privacy::demangle(name));
+        c.kept.push(Call { name, file: file.cloned(), line });
         self
     }
 }

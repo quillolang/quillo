@@ -1,0 +1,16 @@
+// Q-2216 A component's table call the page may not make is a warning, in a name Quillo made up
+// mode: check
+// open-when: it calls `notes.$count`
+// fixed-when: error: `notes.count` needs the db effect, but `route GET /` is declared `with time`
+//
+// FEEDBACK135.md, Q-2216 (found on 0.9.7, a8c75b05). The page is a 500 at each request, and the log
+// says `db.table_read` needs the db effect, in __notes_count_93e73eef53c54f2c.
+
+type Note = { id: int, text: str }
+db.open(":memory:")
+table notes: Note { read: all, write: all }
+component Shows() {
+    state n = notes.count()
+    <p>{n}</p>
+}
+route GET / with time = <main><Shows/></main>

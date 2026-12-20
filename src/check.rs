@@ -139,6 +139,9 @@ struct Tables {
     made: u32,
     elem_unions: HashMap<(u32, u32), u32, crate::value::BuildFx>,
     shape_unions: HashMap<(u32, u32), u32, crate::value::BuildFx>,
+    /// The shape of each union of records (`one_of`), by where its types are, which it holds so that
+    /// no other comes to be there (FEEDBACK135.md, Q-2217; branch feedback135).
+    one_ofs: HashMap<Vec<usize>, (u32, Vec<Arc<TypeDef>>)>,
 }
 
 /// What a type may grow to before what it holds is taken as unknown, as for `any`: `[x, {a: x}]`
@@ -187,8 +190,8 @@ fn t_size(t: T, tables: &Tables) -> (u32, u32) {
         size = size.saturating_add(s);
         depth = depth.max(d.saturating_add(1));
     }
-    if t.bits & MAP != 0 && t.shape != 0 {
-        let (s, d) = tables.shape_sizes[t.shape as usize - 1];
+    if t.bits & MAP != 0 && t.shape & !ONE_OF != 0 {
+        let (s, d) = tables.shape_sizes[(t.shape & !ONE_OF) as usize - 1];
         size = size.saturating_add(s);
         depth = depth.max(d.saturating_add(1));
     }
@@ -569,10 +572,49 @@ fn shape_id(mut fields: Vec<(Arc<str>, T)>) -> u32 {
 }
 
 fn shape_of(id: u32) -> Option<Shape> {
-    if id == 0 {
+    if id == 0 || id & ONE_OF != 0 {
         return None;
     }
     TABLES.with(|t| Some(t.borrow().shapes[id as usize - 1].clone()))
+}
+
+/// Marks a `T::shape` that is every field the records of a union have (`type Pet = Cat | Dog`):
+/// which of them the map is, and so what each field holds, is not known, and `shape_of` gives
+/// none. A field none of them has is a mistake all the same: `p.nmae` was null with nothing said,
+/// where it is an error on a `Cat` (FEEDBACK135.md, Q-2217; branch feedback135).
+const ONE_OF: u32 = 1 << 31;
+
+/// The fields of a union's records, all of them (`ONE_OF`).
+fn any_of(id: u32) -> Option<Shape> {
+    if id & ONE_OF == 0 { None } else { shape_of(id & !ONE_OF) }
+}
+
+/// The `T::shape` of a union of `own`, records or unions of them: 0 where one of them may be anything
+/// else, or a map whose fields are not known. Made once for each union of a check: a type is worked
+/// out wherever it is named, and 2,000 functions taking a union of 300 records took three times as
+/// long to check. One of 0 is not kept, as a type may not be known yet, or be too deep here.
+fn one_of(own: &[Arc<TypeDef>]) -> u32 {
+    let key: Vec<usize> = own.iter().map(|td| Arc::as_ptr(td) as usize).collect();
+    if let Some(id) = TABLES.with(|t| t.borrow().one_ofs.get(&key).map(|(id, _)| *id)) {
+        return id;
+    }
+    let mut all: Vec<(Arc<str>, T)> = Vec::new();
+    for td in own {
+        if td.is_record() {
+            all.extend(td.ty.fields.iter().flatten().map(|(k, _)| (Arc::from(k.as_str()), T::ANY)));
+            continue;
+        }
+        // A union named in a union (`type Any = Pet | Fish`).
+        let t = in_record(T::ANY, || ty_t(&td.ty));
+        match any_of(t.shape).or_else(|| shape_of(t.shape)).filter(|_| t.bits & !(MAP | NIL | ERR) == 0) {
+            Some(fs) => all.extend(fs.iter().map(|(k, _)| (k.clone(), T::ANY))),
+            None => return 0,
+        }
+    }
+    match shape_id(all) {
+        0 => 0,
+        id => TABLES.with(|t| t.borrow_mut().one_ofs.entry(key).or_insert((id | ONE_OF, own.to_vec())).0),
+    }
 }
 
 fn list_of(e: T) -> T {
@@ -719,12 +761,12 @@ fn t_text(t: T) -> String {
 }
 
 fn t_text_in(t: T, left: &mut u32) -> String {
-    if t.is_any() || (t.elem == 0 && t.shape == 0) || *left == 0 {
+    if t.is_any() || (t.elem == 0 && (t.shape == 0 || t.shape & ONE_OF != 0)) || *left == 0 {
         return bits_text(t.bits);
     }
     *left -= 1;
     let mut parts: Vec<String> = Vec::new();
-    let rest = t.bits & !(NIL | if t.elem != 0 { LIST } else { 0 } | if t.shape != 0 { MAP } else { 0 });
+    let rest = t.bits & !(NIL | if t.elem != 0 { LIST } else { 0 } | if t.shape != 0 && t.shape & ONE_OF == 0 { MAP } else { 0 });
     if rest != 0 {
         parts.push(bits_text(rest));
     }
@@ -758,7 +800,11 @@ fn ty_t(t: &Ty) -> T {
     }
     // One of the program's own types: its fields (or what it stands for).
     let own: Vec<Arc<TypeDef>> = t.names.iter().filter_map(|n| record(n)).collect();
-    if let ([td], true) = (own.as_slice(), t.fields.is_none()) {
+    if !own.is_empty() && own.len() < t.names.len() && t.names.iter().any(|n| name_bits(n) & MAP != 0 && record(n).is_none()) {
+        // `Cat | map`: any field may be there, where one a Cat has not was an error
+        // (FEEDBACK135.md, Q-2218; branch feedback135).
+        out.shape = 0;
+    } else if let ([td], true) = (own.as_slice(), t.fields.is_none()) {
         if td.is_record() {
             out.shape = record_shape(td);
         } else {
@@ -770,6 +816,8 @@ fn ty_t(t: &Ty) -> T {
                 out.shape = a.shape;
             }
         }
+    } else if own.len() > 1 && out.shape == 0 && out.bits & !(MAP | NIL | ERR) == 0 {
+        out.shape = one_of(&own);
     }
     out
 }
@@ -841,7 +889,7 @@ fn is_money(t: T) -> bool {
 
 /// Whether a value may be money: of any type, or a map whose shape is money's or not known.
 fn maybe_money(t: T) -> bool {
-    t.is_any() || (t.bits & MAP != 0 && t.bits & !(MAP | ERR | NIL) == 0 && (t.shape == 0 || is_money(t.without(NIL))))
+    t.is_any() || (t.bits & MAP != 0 && t.bits & !(MAP | ERR | NIL) == 0 && (t.shape == 0 || t.shape & ONE_OF != 0 || is_money(t.without(NIL))))
 }
 
 /// After an error about a decimal and a float: what to do about it.
@@ -13237,7 +13285,11 @@ impl Checker {
                         }
                         continue;
                     };
-                    let declared = sig.builtin || sig.effects.is_some();
+                    // A table's call in a component is a `server fn` the parser made, but it is
+                    // the table's call that is said: an error as that is, the page being a 500 each
+                    // time, and not "(it calls `notes.$count`)" (FEEDBACK135.md, Q-2216; branch
+                    // feedback135).
+                    let declared = sig.builtin || sig.effects.is_some() || crate::table::door_of(&rf.name).is_some();
                     let needs = match sig.effects {
                         Some(e) => e,
                         None if sig.builtin => 0,
@@ -20011,6 +20063,17 @@ impl Checker {
                 if !matches!(name, "len" | "keys" | "values" | "error" | "message") {
                     // (FEEDBACK108.md, Q-1623 and Q-1624; branch feedback107-109).
                     self.error(format!("{} has no field `{}`{}", self.map_named(obj), name, field_hint(name, &fs)));
+                    return T::ANY;
+                }
+            }
+        }
+        // One of a union's records, where none of them has the field (FEEDBACK135.md, Q-2217;
+        // branch feedback135).
+        if t.bits & MAP != 0 && t.bits & !(MAP | ERR | NIL) == 0 {
+            if let Some(fs) = any_of(t.shape).filter(|fs| fs.binary_search_by(|(k, _)| (**k).cmp(name)).is_err()) {
+                let of_all = matches!(name, "len" | "keys" | "values") || t.bits & ERR != 0 && matches!(name, "error" | "message");
+                if !of_all {
+                    self.error(format!("{} has no field `{}` in any of its records{}", self.map_named(obj), name, field_hint(name, &fs).replace("(it has ", "(they have ")));
                     return T::ANY;
                 }
             }

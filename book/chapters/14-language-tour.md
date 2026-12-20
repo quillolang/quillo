@@ -400,7 +400,9 @@ match v {
   when a `match` has an arm for a string the set lacks, or none for one it has:
   ``this `match` has no arm for `"cancelled"` of Leave``. A union of records
   (`type Load = Idle | Done`) is held the same way, by its records' names; and `s.rows`,
-  where only Done has `rows`, is said when the function never asks which one `s` is.
+  where only Done has `rows`, is said when the function never asks which one `s` is. A
+  field none of them has (`s.rwos`) is an error wherever the value is read, in a loop over a
+  `list<Load>` too, as it is on one record *(since 0.9.8: it was null, and nothing said so)*.
 
 ## Pipelines and method calls
 

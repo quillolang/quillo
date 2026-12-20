@@ -1,0 +1,11 @@
+// Q-2215 A migration that runs and cannot be recorded is said as if one of its own statements had failed
+// mode: run
+// open-when: 001_a.sql: no such table
+// fixed-when: its statements ran, but recording it in `_quillo_migrations` failed
+//
+// FEEDBACK135.md, Q-2215 (found on 0.9.7, a8c75b05, and in 0.9.6). SQLite's form, which needs no server:
+// PostgreSQL's named the file's line 1 and its first statement too, and a file with `set search_path`
+// met it each time. Those are in tests/feedback135.rs.
+
+db.open(":memory:")
+db.migrate()

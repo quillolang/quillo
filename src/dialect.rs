@@ -13,7 +13,10 @@ impl Dialect {
 
     /// A name, quoted as the database reads one: MySQL reads `"x"` as text.
     pub(crate) fn quote(self, name: &str) -> String {
-        if self.mysql() { format!("`{}`", name) } else { format!("\"{}\"", name) }
+        // Its own mark in a name is written twice: a schema's name may have one (FEEDBACK135.md,
+        // Q-2215; branch feedback135).
+        let q = if self.mysql() { '`' } else { '"' };
+        format!("{q}{}{q}", name.replace(q, &format!("{q}{q}")))
     }
 
     /// The type of a text column that is a key, or short: MySQL takes no `text` as one, and holds
@@ -116,6 +119,14 @@ impl Dialect {
         match self {
             Dialect::Mysql => "create table if not exists _quillo_migrations (name varchar(255) primary key, sha256 char(64) not null, applied_at varchar(32) not null)",
             _ => "create table if not exists _quillo_migrations (name text primary key, sha256 text not null, applied_at text not null)",
+        }
+    }
+
+    /// Where that table is made, as a server names the place: asked before any file runs.
+    pub(crate) fn migration_home(self) -> &'static str {
+        match self {
+            Dialect::Mysql => "select database() as home",
+            _ => "select current_schema()::text as home",
         }
     }
 

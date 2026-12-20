@@ -290,7 +290,8 @@ fn the_check_follows_a_connection_and_a_table_into_what_a_page_shows() {
     let d = diags(&format!("{}server fn how_many() = notes.count()\ncomponent Shows() {{\n    state v = how_many()\n    <p>{{v}}</p>\n}}\nroute GET / with time = <html><body><Shows/></body></html>\n", NOTES));
     assert!(d.iter().any(|m| m.contains("`how_many` needs the db effect (it calls `notes.count`), but `route GET /` is declared `with time`")), "{:?}", d);
     let d = diags(&format!("{}component Shows() {{\n    <p>{{notes.count()}}</p>\n}}\nroute GET / with time = <html><body><Shows/></body></html>\n", NOTES));
-    assert!(d.iter().any(|m| m.starts_with("6 warning: `notes.count` needs the db effect") && m.contains("`route GET /` is declared `with time`: <Shows> calls it as it renders (line 4)")), "{:?}", d);
+    // An error since FEEDBACK135.md, Q-2216 (branch feedback135): the page is a 500 each time.
+    assert!(d.iter().any(|m| m.starts_with("6 `notes.count` needs the db effect, but ") && m.contains("`route GET /` is declared `with time`: <Shows> calls it as it renders (line 4)")), "{:?}", d);
     // A connection of a function's own, in the lambda it calls.
     let d = diags("fn outer() with http {\n    let c = db.connect(\"b.db\")?\n    let f = () => c.query(\"select 1 as x\")\n    f()\n}\n");
     assert!(d.iter().any(|m| m.contains("`f` may use the db effect, but `outer` is declared `with http`")), "{:?}", d);

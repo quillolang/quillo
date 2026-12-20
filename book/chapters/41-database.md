@@ -370,6 +370,10 @@ db.migrate()
   before `2_x.sql`. A file renamed is a new file, and runs again.
 - A file that fails is rolled back and stops the program from starting, with the file's
   name and the database's message.
+- A file may set the place its tables go (`set search_path`, as each file `pg_dump` writes
+  does, or MySQL's `use`), and is recorded where the others are *(since 0.9.8: such a file
+  failed, whatever it held)*. What it sets stays for the files applied after it in the same
+  start, so name the schema in those (`create table public.tags`).
 - A recorded file whose text changed afterwards gets a warning, not a second run: add a
   new file to change the schema again.
 - Servers that start together take turns (an advisory lock on PostgreSQL, a named lock

@@ -1,0 +1,12 @@
+// Q-2217 A field none of a union's records has is null, and nothing says so
+// mode: check
+// open-when: ok (
+// fixed-when: `p` (a Pet) has no field `nmae` in any of its records (did you mean `name`?)
+//
+// FEEDBACK135.md, Q-2217 (found on 0.9.7, a8c75b05). On a Cat alone the same read is an error.
+
+type Cat = { kind: "cat", name: str, lives: int }
+type Dog = { kind: "dog", name: str, tricks: int }
+type Pet = Cat | Dog
+fn label(p: Pet) { return p.nmae }
+print(label({ kind: "cat", name: "Tom", lives: 9 }))

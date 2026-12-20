@@ -539,6 +539,23 @@ impl From<String> for Failed {
 }
 
 impl Failed {
+    /// A file that ran, and could not be written down as applied. The place the database gives is
+    /// one in Quillo's own statement: it was read as the file's, so that the file's first line was
+    /// named, with a statement that had worked (FEEDBACK135.md, Q-2215; branch feedback135).
+    fn unrecorded(e: String, d: Dialect) -> Failed {
+        let e = match e.split_once(", at character ") {
+            Some((words, place)) => format!("{}{}", words, place.trim_start_matches(|c: char| c.is_ascii_digit())),
+            None => e,
+        };
+        // PostgreSQL's code stays last, where it is read (`db.error_kind`).
+        let (why, code) = match e.strip_suffix(']').and_then(|w| w.rsplit_once(" [")) {
+            Some((w, c)) if d == Dialect::Postgres => (w, format!(" [{}]", c)),
+            _ => (e.as_str(), String::new()),
+        };
+        let then = if d == Dialect::Mysql { String::new() } else { format!(" ({})", d.migration_undone()) };
+        format!("its statements ran, but recording it in `_quillo_migrations` failed: {}{}{}", why, then, code).into()
+    }
+
     /// "migrations/002_b.sql:3: no such table: bb (in `insert into bb (id) values (2)`; the file was
     /// rolled back)", or for a syntax error, its line and column: "migrations/002_b.sql:1:8: near
     /// \"tabel\": syntax error" (FEEDBACK108.md, Q-1659; branch feedback107-109).
@@ -676,7 +693,7 @@ fn sqlite_one(c: &rusqlite::Connection, key: &str, name: &str, text: &str, says:
     let done = sqlite_file(c, text)
         .and_then(|_| {
             let _own = crate::db::OwnSql::enter();
-            c.execute("insert into _quillo_migrations (name, sha256, applied_at) values (?1, ?2, datetime('now'))", [key, &hash]).map(|_| ()).map_err(|e| e.to_string().into())
+            c.execute("insert into _quillo_migrations (name, sha256, applied_at) values (?1, ?2, datetime('now'))", [key, &hash]).map(|_| ()).map_err(|e| Failed::unrecorded(e.to_string(), Dialect::Sqlite))
         })
         .and_then(|_| if off { foreign_key_check(c, name, &before).map_err(Failed::from) } else { Ok(()) });
     match done {
@@ -863,10 +880,21 @@ fn server_run(c: &mut Pinned, d: Dialect, prefix: &str, todo: &[(String, String)
     c.batch(lock)?;
     let r = (|| {
         record(c, d.migration_table(), &[], false)?;
+        // The record named with the place it is in: a file may set another (`set search_path`, as
+        // each one `pg_dump` writes does; MySQL's `use`), and the record was then looked for there,
+        // so that the file failed, or was recorded in another program's table (FEEDBACK135.md,
+        // Q-2215; branch feedback135). As Quillo's own role the place is the role's.
+        let table = if own.is_some() {
+            "_quillo_migrations".to_string()
+        } else {
+            let home = c.query(d.migration_home(), &[], Some(1))?;
+            let home = home.first().and_then(|r| if let Value::Map(m) = r { m.get("home") } else { None }).map(|h| h.display().to_string());
+            format!("{}._quillo_migrations", d.quote(&home.unwrap_or_default()))
+        };
         let (mut applied, mut told) = (Vec::new(), 0);
         for (name, text) in todo {
             let (hash, key) = (digest(text), format!("{}{}", prefix, name));
-            let had = record(c, "select sha256 from _quillo_migrations where name = ?", &[Value::str(&key)], true)?;
+            let had = record(c, &format!("select sha256 from {} where name = ?", table), &[Value::str(&key)], true)?;
             if let Some(Value::Map(row)) = had.first() {
                 if !matches!(row.get("sha256"), Some(Value::Str(s) | Value::Css(s)) if **s == *hash) {
                     eprintln!("quillo: warning: migration {} changed after it was applied; it is not run again", name);
@@ -875,8 +903,8 @@ fn server_run(c: &mut Pinned, d: Dialect, prefix: &str, todo: &[(String, String)
                 continue;
             }
             c.batch(&d.begin(None, false))?;
-            let noted = format!("insert into _quillo_migrations (name, sha256, applied_at) values (?, ?, {})", d.now_text());
-            let done = c.run_file(text).and_then(|_| record(c, &noted, &[Value::str(&key), Value::str(&hash)], false).map_err(|e| c.file_failed(e, text)));
+            let noted = format!("insert into {} (name, sha256, applied_at) values (?, ?, {})", table, d.now_text());
+            let done = c.run_file(text).and_then(|_| record(c, &noted, &[Value::str(&key), Value::str(&hash)], false).map(|_| ()).map_err(|e| Failed::unrecorded(e, d)));
             match done {
                 Ok(_) => {
                     if let Err(e) = c.batch("commit") {
