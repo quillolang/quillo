@@ -9,12 +9,12 @@ unknown names (with suggestions), names used before they are
 defined (the `fn`s of a component, or of a function, may use each other whatever their
 order, as the top level's do, but the body's own lines, and a lambda written in them, use a
 `fn` only below it: a call above says which line the `fn` is on, *since 0.9.5*;
-FEEDBACK132.md, Q-2172; branch feedback132; and inside a function or a component a name exists from its line down for a
+and inside a function or a component a name exists from its line down for a
 closure too: a lambda or a local `fn` that reads or sets a `let` or a `state` written
 below it is refused, and so is a `let`, written below such a function, of a name the
 function already uses from outside, which the server would read as the new one and the
 browser as the old one (a function in that `let`'s own value too, unless `map` and the like
-run it there and then), *since 0.9.5*; FEEDBACK132.md, Q-2173; branch feedback132), names defined twice, names a file did not take, wrong argument counts and types (for builtins too), operators that can never
+run it there and then), *since 0.9.5*), names defined twice, names a file did not take, wrong argument counts and types (for builtins too), operators that can never
 work, division by a written zero, return and error types, effects, view and component props,
 component code that cannot run in a browser, route mistakes, and calls like `last(xs)`
 where a variable of yours named `last`, known not to be a function, hides the builtin.
@@ -59,7 +59,7 @@ Its warnings: an unused variable (name it `_x` to keep it); a function named lik
 builtin, or a variable named like a module; a line starting `-x` that does nothing;
 `||`, `&&`, `!`, `if` or `? :` on a value known to be a string or a number; text compared with a number
 by `==` or `!=`, looked for with `contains` or `index_of` in a list of numbers, or given a
-`match` arm of numbers, which is never equal *(since 0.9.4, FEEDBACK127: nothing was said,
+`match` arm of numbers, which is never equal *(since 0.9.4: nothing was said,
 so `id == 5` on a path's `id:str` was false for every request; the warning says how to have a
 number, `` `id` is text from the path, write `id:int` in the path to have a number ``, or
 `int(s)` for another text; a value that may be either, or null on both sides, is not

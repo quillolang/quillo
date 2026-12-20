@@ -62,7 +62,7 @@ route [offline] [writes] METHOD /path [with effects] { ... block ... }
   ```
 - **Path params** become variables. A parameter is its name, `:` and its type, with no
   space, and a piece of its own: `/users/id:int`. It is written in no other way *(since
-  0.9.4, FEEDBACK127: `:id(int)` and `:id` before, which are now errors that name the
+  0.9.4: `:id(int)` and `:id` before, which are now errors that name the
   rewrite; `quillo fix` rewrites a program's paths, `:id(int)` as `id:int`, `:id` as
   `id:str` and `*rest` as `rest:path`, in every file of it, and leaves texts and comments
   alone)*. Every parameter has a type, so a piece with no `:` is text: `/users/id` takes
@@ -1831,8 +1831,7 @@ How messages travel:
   port to the server itself, or pages use the WebSocket. [`--no-wt`](#options-of-quillo-run) turns WebTransport
   off, as does a build without the `realtime` feature. The browser's Network panel shows
   a WebTransport session open but none of its messages, so to watch a channel's messages
-  there, run with `--no-wt`: each one is then a WebSocket frame (`["m","room",{...}]`)
-  (FEEDBACK42.md, Q-485).
+  there, run with `--no-wt`: each one is then a WebSocket frame (`["m","room",{...}]`).
 - Broadcasts reach the pages connected to this server (its [`--instances`](#options-of-quillo-run) share them;
   servers behind limer do not relay them, see [Several servers](#several-servers)).
   With [`--metrics`](#options-of-quillo-run), `quillo_channel_pages` counts them and `quillo_channel_dropped_total`
@@ -1982,7 +1981,7 @@ route GET /report = file("exports/report.pdf")
   `.env`, `.git/` or the program's own files. `file()` serves the one file it is given,
   whatever its name: `file("public/" + path)` gives `/assets/.env` and `/assets/main.qwe`
   away *(the guide's example until 0.7)*, and `quillo check` warns about a `file()` whose
-  path is made from text (FEEDBACK51.md, Q-657).
+  path is made from text.
 
 - `file(path, options)` takes three options and refuses any other, naming those it takes:
   `cache` (below), `download`, a name, which sends `Content-Disposition: attachment` with
@@ -2054,8 +2053,7 @@ route GET /docs/p:path = files("manual", p, { index: "home.htm", extensions: ["h
   has one; else the plain 404. The page of a miss is `no-cache`, with `cache` or without
   (a file asked for before it was deployed is not missing in caches for a year), and is
   sent whole whatever `Range` or conditional the request had, and as written: no script is
-  added to it *(until 0.8.5 it was given the prefetching script and `--watch`'s,
-  FEEDBACK69.md, Q-964)*. Given another status (`reply 200 files(...)`), it is the program's
+  added to it *(until 0.8.5 it was given the prefetching script and `--watch`'s)*. Given another status (`reply 200 files(...)`), it is the program's
   page, and gets what a route's page gets. A route's URLs are the
   program's: `files()` serves what it is asked for, `/build/a.txt/` as `a.txt`, so a
   site whose URLs end in `/` keeps them.
@@ -3009,16 +3007,16 @@ What the document holds:
   default, which a call is refused without), a union of texts is an `enum`, and a written
   default is its `default`. A union that one value could fit twice (two records,
   `int | float`) is an `anyOf`, others a `oneOf`. A nullable or defaulted `$ref` is wrapped in
-  `allOf`, since OpenAPI 3.0 ignores what stands beside a `$ref` (FEEDBACK56.md, Q-855).
+  `allOf`, since OpenAPI 3.0 ignores what stands beside a `$ref`.
 - A map type's fields are `required` the same way, in what a call sends. A result's or an
   error's map type lists none, since the server does not check those fields of what a function
-  gives back; a record does, as it is checked (FEEDBACK56.md, Q-856).
+  gives back; a record does, as it is checked.
 - A mount's or a service's routes and `server fn`s include those of a file it shares with the
   program (a `use`d models file), as the running server has them.
 - A `server fn`'s entry has its `///` as `description`, and says what it may do: its
   `contract` ends with its `with` (`add_note(text: str) -> list ! str with db`) and
   `x-quillo-effects` lists the same, in Quillo's order. Services compare contracts without the
-  `with`, so one built against an older document still matches (FEEDBACK56.md, Q-854, Q-857).
+  `with`, so one built against an older document still matches.
 
 `/_quillo/describe`, when on, is public: it lists every route, those no page links to as
 well, each `server fn`'s signature, the file and line of every route, and the version of

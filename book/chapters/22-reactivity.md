@@ -107,8 +107,7 @@ a state flag that its tick turns off.
 ## Whose a timer is
 
 A timer or a stream (`every`, `run_after`, `listen`) belongs to a part of the page, and
-stops when that part leaves it. Which part depends on the code that starts it
-(FEEDBACK61.md, Q-901):
+stops when that part leaves it. Which part depends on the code that starts it:
 
 - **An event handler's** belongs to the handler's component, before and after the
   handler's waits. It outlives the row or the `if` branch that held the button, so a
@@ -371,7 +370,7 @@ as can be *(since 0.8.5: every save reloaded every page, and the server's data s
   read only when the server's input is a terminal, and the start line says so.
 - A save that does not load is said over the page, which keeps showing the version before it.
   The box is in the browser's top layer, so a modal `<dialog>` the page has open does not
-  cover it *(since 0.9.1)* (FEEDBACK118.md, Q-1894).
+  cover it *(since 0.9.1)*.
 
 `--watch=reload` (or `<html data-reload>` on a page) reloads at every save, keeping nothing.
 `--reload`, for production, carries nothing either.

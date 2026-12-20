@@ -14,7 +14,7 @@
 
 ### Docs
 
-- What continues a line is said whole, in the guide, the book and `llms.txt`: `*`, `%`, `==` and `!=` too, and `+` and `-` with a space after them (`FEEDBACK138`, `Q-2267`, [issue 25](https://github.com/quillolang/quillo/issues/25)). `llms.txt` has no heading that is a note for Quillo's developers (`Q-2268`), and the guide says which components are loaded when they are first shown (`Q-2269`).
+- What continues a line is said whole, in the guide, the book and `llms.txt`: `*`, `%`, `==` and `!=` too, and `+` and `-` with a space after them (`FEEDBACK138`, `Q-2267`, [issue 25](https://github.com/quillolang/quillo/issues/25)). `llms.txt` has no heading that is a note for Quillo's developers (`Q-2268`), and the guide says which components are loaded when they are first shown (`Q-2269`). The guide, the README and the book no longer name the reports a change came from; this file does.
 
 ## 0.9.8 (2026-12-20)
 

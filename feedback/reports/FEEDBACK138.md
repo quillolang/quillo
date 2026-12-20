@@ -19,7 +19,7 @@ Both issues are right, and both are wider than they say:
   (Q-2267). The headings with internal notes come from comments in the source (Q-2268).
 
 **Built at the user's request on the branch `feedback136`**, beside FEEDBACK136: Q-2265 to Q-2269. The
-question under Q-2268 is open.
+question under Q-2268 is decided.
 
 ## New issues
 
@@ -173,8 +173,11 @@ write a file with one in a heading. The notes stay in the source, where the proj
 
 **Built** in `llms.py`.
 
-**Question:** Shall the 84 lines in the book lose their report names too? I recommend yes, as a change of
-its own: they tell a reader nothing, and the changelog keeps the history.
+**Decided: yes** (the user, 2026-12-21): the book loses its report names too. They told a reader nothing,
+and the changelog keeps the history. **Built:** 84 lines of ten chapters, 85 of `USERGUIDE.md`, which
+they are made from, and 3 of the README. Only the references went; "since 0.9.4" and every explanation
+stayed. A test refuses a new one in the guide, the README, `llms.md` or a chapter, so a fix's comment
+with its report's name goes in the code and the changelog.
 
 ### Q-2269. The guide says there are no lazy components, and there are
 

@@ -1,6 +1,7 @@
 //! FEEDBACK138 (GitHub issues 24 and 25; branch feedback136): every file a page's scripts name is
 //! there, whatever the program's parameters are called (Q-2265), such a name costs the page nothing
-//! (Q-2266), and a line starts a statement or continues one as the documents say (Q-2267).
+//! (Q-2266), a line starts a statement or continues one as the documents say (Q-2267), and what
+//! readers get names no report (Q-2268).
 
 mod support;
 
@@ -151,5 +152,34 @@ fn a_line_continues_the_one_before_as_the_documents_say() {
         for op in ["`*`", "`%`", "`==`", "`!=`", "`+`", "`-`", "`/`", "`<`", "`>`", "`<=`", "`>=`"] {
             assert!(near.contains(op), "{}: {}", file, op);
         }
+    }
+}
+
+/// Where `text` names a report or an issue of these: `FEEDBACK` or `Q-`, then a digit.
+fn report_names(text: &str) -> Vec<usize> {
+    let names = |line: &str| {
+        ["FEEDBACK", "Q-"].iter().any(|mark| {
+            line.match_indices(mark).any(|(i, _)| {
+                let starts_a_word = !line[..i].ends_with(|c: char| c.is_alphanumeric() || c == '-');
+                starts_a_word && line[i + mark.len()..].starts_with(|c: char| c.is_ascii_digit())
+            })
+        })
+    };
+    text.lines().enumerate().filter(|(_, l)| names(l)).map(|(i, _)| i + 1).collect()
+}
+
+/// The guide, the README and the book are for people who use Quillo; the changelog keeps the history.
+#[test]
+fn what_readers_get_names_no_report() {
+    assert_eq!(report_names("a\n(FEEDBACK52.md, Q-679)\n(Q-897).\nFEEDBACK130's\nQ-7"), [2, 3, 4, 5]);
+    assert!(report_names("").is_empty());
+    assert!(report_names("feedback/README.md\nFEEDBACK#.md\nQ-learning\nFAQ-12\nX-Q-1\nQ&A é Q-é").is_empty());
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut files: Vec<PathBuf> = ["USERGUIDE.md", "README.md", "book/llms.md"].iter().map(|f| root.join(f)).collect();
+    files.extend(fs::read_dir(root.join("book/chapters")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "md")));
+    assert!(files.len() > 40, "{}", files.len());
+    for f in files {
+        let lines = report_names(&fs::read_to_string(&f).unwrap());
+        assert!(lines.is_empty(), "{} names a report on lines {:?}: say it in words", f.display(), lines);
     }
 }

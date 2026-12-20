@@ -282,7 +282,7 @@ is sent whole, as nothing is on a network for a `304` to save and an Android app
 handed one (it stopped on the second page that linked a stylesheet); `If-None-Match` and
 `If-Modified-Since` do not reach the program there. A route's own `3xx` with no `Location`
 (`respond(304, "")`) is answered as a `500`, its reason in the log and, under `--watch`, on
-the page *(since 0.9.0)* (FEEDBACK122.md, Q-1970). The origin is the same at every launch, so what a page keeps in
+the page *(since 0.9.0)*. The origin is the same at every launch, so what a page keeps in
 `localStorage` and IndexedDB is there at the next one. The web view
 keeps no cookies for the scheme, so the program's are kept for it in
 `.quillo/app-cookies.json` beside the program, and its session key in
