@@ -800,7 +800,9 @@ fn q1991_both_shells_hand_a_download_to_the_share_sheet() {
 
     let swift = mobile("ios/Quillo/App.swift");
     for part in [
-        "task.request.mainDocumentURL == u, isAttachment(fields), let file = keptDownload(resp, data)",
+        "let page = (200..<300).contains(status) && req.mainDocumentURL == u",
+        "if page, isAttachment(fields) {",
+        "asking.file(resp, in: \"downloads\")",
         "task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))",
         "if action.shouldPerformDownload, !origin.isEmpty, url.absoluteString.hasPrefix(origin + \"/\") {",
         "guard response.isForMainFrame, !response.canShowMIMEType, let url = response.response.url,",
@@ -818,5 +820,5 @@ fn q2052_androids_shell_writes_no_page_of_its_own_for_a_redirect() {
     let kt = mobile("android/app/src/main/java/org/quillolang/app/MainActivity.kt");
     assert!(!kt.contains("location.replace(") && !kt.contains("http-equiv"), "MainActivity.kt writes a page that goes on");
     assert!(kt.contains("if (status in 300..399 && location != null) {"));
-    assert!(kt.contains("return WebResourceResponse(shown, charset ?: \"utf-8\", 200, \"OK\", HashMap(), java.io.ByteArrayInputStream(body))"));
+    assert!(kt.contains("return WebResourceResponse(shown, charset ?: \"utf-8\", 200, \"OK\", HashMap(), body)"));
 }

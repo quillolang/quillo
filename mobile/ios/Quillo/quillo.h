@@ -11,6 +11,14 @@ typedef struct { int32_t status; char *headers; uint8_t *body; size_t len; } Qui
 // JSON objects. Free the answer with quillo_free_answer.
 QuilloAnswer *quillo_request(const char *method, const char *url, const char *headers_json, const uint8_t *body, size_t len);
 void quillo_free_answer(QuilloAnswer *a);
+// One request, its answer taken in parts as the program makes them (FEEDBACK111.md, Q-1751;
+// branch phone-stream): its number at once, then its status and headers (JSON, or NULL once it
+// was stopped) and the parts of its body, each waited for: how many bytes, 0 at the end, or -1
+// for none yet when `wait` is 0. quillo_answer_stop, from any thread, when it is done with.
+uint64_t quillo_ask(const char *method, const char *url, const char *headers_json, const uint8_t *body, size_t len);
+char *quillo_answer_head(uint64_t id, int32_t *status);
+int64_t quillo_answer_read(uint64_t id, uint8_t *to, size_t len, int32_t wait);
+void quillo_answer_stop(uint64_t id);
 // The page's bridge: a message from it, and the next one for it (JSON, or NULL after timeout_ms).
 void quillo_bridge(const char *message);
 char *quillo_bridge_next(uint32_t timeout_ms);

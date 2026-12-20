@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **In a phone app, an answer reaches the page as it is made** (`FEEDBACK111`, `Q-1751`). The iOS and Android apps took every answer whole: a `stream` route showed nothing until it ended, one that never ends never answered, and a large file was in memory two or three times. A page gets the parts as the program sends them now. At most 256 KB waits for a page that reads slower, and other requests go on while the program waits for it. A page that leaves ends its stream. The app's own page is not held to the limits on a server's visitors, which would have cut a paused video short. On Android that is for a script's `fetch` and for `EventSource`, as its WebView hands a page or an image on 2 KB at a time. In the window of `quillo app` an answer still arrives whole.
+
+### Fixed
+
+- **An Android app stays open when its web view's process ends** (`FEEDBACK111`, `Q-1754`). Android ends that process when memory is short, and the app closed with it. It shows the page again now, with its history. A page that ends the process three times in a minute is not opened again by itself.
+- **A phone app no longer wakes once a second** (`FEEDBACK111`, `Q-1757`) to look for a message for its page: it sleeps until there is one. On iOS one thread does it for the app, where an old screen's could take a message meant for the new one.
+- **On Android, a part of a file can be asked for from anywhere in it** (found with `FEEDBACK111`, `Q-1751`). Any range but one from the first byte failed, so a video could not be moved forward, and a whole answer to a range lost its start. An answer's `content-type` is also given to a script once, where it read `text/plain, text/plain; charset=utf-8`, and a saved file has the name the program gave it, where it was named after its address.
+- **Requests that reach an app's program together each get a thread** (found with `FEEDBACK111`, `Q-1751`). Each left itself to the same idle thread, so some waited until another answer ended, and behind streams that go on that could be for good.
+
 ## 0.9.8 (2026-12-20)
 
 **Upgrading:** `quillo run` refuses a program that `quillo check` finds an error in, and two mistakes it let pass are errors now: a field no record of a union has (`p.nmae` on a `Cat | Dog`), and a component whose table call the page's `with` does not allow, which was a 500 at every request of the page. Run `quillo check` before you deploy.

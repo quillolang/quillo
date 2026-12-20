@@ -375,18 +375,14 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.51% of lines** run under the tests (140,239 lines, 6,291 not run), **94.79% of
-regions** (335,320, 17,480 not run).
+**Rust: 95.53% of lines** run under the tests (140,466 lines, 6,277 not run), **94.80% of
+regions** (335,770, 17,458 not run).
 **Browser runtime (`src/client/runtime.js`): 99.70% of lines** (8,197 lines, 25 not run).
-Both were measured together on 2026-12-20 on 0.9.8's code (94f0bb22) on macOS, from 6,855
-tests with Chrome, PostgreSQL and MariaDB included; five failed under the run's load (four
-timed checks of `quillo check` and of compiled calls, and one that waits for a desktop
-window) and passed run alone. Rust is 0.06 points over 0.9.7's 95.45%: 277 more lines are
-counted, and 84 fewer read as not run. It is under the 97.90% floor below, as 0.8.23 to
-0.9.7 already were: the files with the most lines not run are `src/packages.rs` (643),
-`src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (353), `src/h3srv.rs` (327)
-and `src/udp.rs` (287). Each of the 171 counted Rust lines that 0.9.8 added or changed
-runs in a test. runtime.js has the same lines as 0.9.7, and the same 25 not run.
+Both were measured together on 2026-12-21 on the branch phone-stream (0.9.8 and the phone apps'
+answers in parts, `FEEDBACK111`) on macOS, from 6,873 tests with Chrome, PostgreSQL and MariaDB
+included; seven failed under the run's load and passed run alone. Rust is 0.02 points over
+0.9.8's 95.51%. It is under the 97.90% floor below, as 0.8.23 to 0.9.8 already were: the files
+with the most lines not run are `src/packages.rs` (643), `src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (357), `src/h3srv.rs` (327) and `src/udp.rs` (287).
 
 Rust must stay at **97.90% of lines or above** (the aim is 99%), and runtime.js at
 **99.50% or above** on every change, and every line a change

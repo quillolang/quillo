@@ -97,7 +97,9 @@ class Bridge(private val activity: MainActivity, private val web: WebView) {
             started = true
             Thread({
                 while (true) {
-                    val m = Quillo.bridgeNext(1000) ?: continue
+                    // Asleep until there is one: it looked once a second for as long as the app
+                    // was open (FEEDBACK111.md, Q-1757; branch phone-stream).
+                    val m = Quillo.bridgeNext(Int.MAX_VALUE) ?: continue
                     target?.invoke(m)
                 }
             }, "quillo-wire-pump").apply { isDaemon = true }.start()

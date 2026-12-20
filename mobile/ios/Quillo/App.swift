@@ -193,12 +193,19 @@ window.quilloNative = (() => {
 /// The page's requests, answered by the program in this process: the scheme carries text and
 /// bytes, and the shell script turns a file or a form into bytes first (WebKit gives none of a
 /// `Blob`'s), so every body arrives.
+///
+/// An answer reaches the page in parts, as the program makes them: a `stream` route showed
+/// nothing until it ended, one that never ends never answered, and a large file was in memory
+/// three times (FEEDBACK111.md, Q-1751; branch phone-stream).
 final class SchemeHandler: NSObject, WKURLSchemeHandler {
-    private var stopped = Set<ObjectIdentifier>()
+    /// The answers on their way, by the web view's request: read and written on the main thread.
+    private var asked = [ObjectIdentifier: Asking]()
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
         let req = task.request
         let id = ObjectIdentifier(task)
+        let asking = Asking()
+        asked[id] = asking
         var body = req.httpBody ?? Data()
         if body.isEmpty, let stream = req.httpBodyStream {
             stream.open()
@@ -212,44 +219,150 @@ final class SchemeHandler: NSObject, WKURLSchemeHandler {
         }
         let headers = (try? JSONSerialization.data(withJSONObject: req.allHTTPHeaderFields ?? [:])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         let method = req.httpMethod ?? "GET"
-        let url = req.url?.absoluteString ?? "quillo://app/"
-        DispatchQueue.global(qos: .userInitiated).async {
-            let a = body.withUnsafeBytes { quillo_request(method, url, headers, $0.bindMemory(to: UInt8.self).baseAddress, body.count) }
-            guard let a else { return }
-            let status = Int(a.pointee.status)
-            let hs = a.pointee.headers.map { String(cString: $0) } ?? "{}"
-            let data = a.pointee.body.map { Data(bytes: $0, count: a.pointee.len) } ?? Data()
-            quillo_free_answer(a)
-            let fields = (try? JSONSerialization.jsonObject(with: Data(hs.utf8))) as? [String: String] ?? [:]
-            DispatchQueue.main.async {
-                if self.stopped.remove(id) != nil { return }
-                guard let u = task.request.url, let resp = HTTPURLResponse(url: u, statusCode: status, httpVersion: "HTTP/1.1", headerFields: fields) else { return }
-                // A page's address that the program answers with a file to save
-                // (`content-disposition: attachment`) goes to the share sheet, and the page
-                // stays: WebKit showed the file in the page's place, with no way back
-                // (FEEDBACK123.md, Q-1991; branch feedback123-130).
-                if (200..<300).contains(status), task.request.mainDocumentURL == u, isAttachment(fields), let file = keptDownload(resp, data) {
+        // A thread of its own, as an answer may go on for as long as its page is open: the
+        // system's pool has a few, which as many streams would have taken for good.
+        Thread.detachNewThread {
+            asking.ask(method, req.url?.absoluteString ?? "quillo://app/", headers, body)
+            defer { asking.stop() }
+            guard let (status, fields) = asking.head() else { return }
+            /// Does `f` on the main thread, where the web view takes its answers, unless it gave
+            /// the request up; whether it was done.
+            func onMain(last: Bool = false, _ f: () -> Void) -> Bool {
+                DispatchQueue.main.sync {
+                    guard self.asked[id] === asking else { return false }
+                    if last { self.asked[id] = nil }
+                    f()
+                    return true
+                }
+            }
+            let fail = { (why: String) in
+                print("quillo-ios: \(method) \(req.url?.path ?? ""): \(why)")
+                _ = onMain(last: true) { task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotDecodeContentData)) }
+            }
+            guard let u = req.url, let resp = HTTPURLResponse(url: u, statusCode: status, httpVersion: "HTTP/1.1", headerFields: fields) else { return fail("no answer can be made of it") }
+            let page = (200..<300).contains(status) && req.mainDocumentURL == u
+            // A page's address that the program answers with a file to save
+            // (`content-disposition: attachment`) goes to the share sheet, and the page
+            // stays: WebKit showed the file in the page's place, with no way back
+            // (FEEDBACK123.md, Q-1991; branch feedback123-130).
+            if page, isAttachment(fields) {
+                guard let file = asking.file(resp, in: "downloads") else { return fail("the file could not be written") }
+                _ = onMain(last: true) {
                     task.didFailWithError(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
                     shareDownload(file)
-                    return
                 }
-                // What WebKit may not be able to show, kept for the answer's policy
-                // (`decidePolicyFor response`), which hands it over: one answer, the last such.
-                if method == "GET", (200..<300).contains(status), task.request.mainDocumentURL == u, resp.mimeType != "text/html" { heldAnswer = (u, resp, data) }
-                task.didReceive(resp)
-                task.didReceive(data)
-                task.didFinish()
+                return
+            }
+            // What WebKit may not be able to show goes by way of a file, kept for the answer's
+            // policy (`decidePolicyFor response`), which hands it over: one answer, the last such.
+            if page, method == "GET", !["text/html", "text/plain"].contains(resp.mimeType ?? "") {
+                guard let file = asking.file(resp, in: "shown"), let from = try? FileHandle(forReadingFrom: file) else { return fail("the file could not be written") }
+                defer { try? from.close() }
+                guard onMain({ heldAnswer = (u, resp, file); task.didReceive(resp) }) else { return }
+                while true {
+                    let more = autoreleasepool { () -> Bool in
+                        guard let part = try? from.read(upToCount: partSize), !part.isEmpty else { return false }
+                        return onMain { task.didReceive(part) }
+                    }
+                    if !more { break }
+                }
+                _ = onMain(last: true) { task.didFinish() }
+                return
+            }
+            // The head goes at once, for a page that waits for it before the first part, and
+            // with whatever is there already: most answers are whole by then, and go in one.
+            var said = false
+            while true {
+                let more = autoreleasepool { () -> Bool in
+                    var part = Data(), ended = false
+                    while part.count < partSize {
+                        guard let next = asking.read(wait: said && part.isEmpty) else { break }
+                        if next.isEmpty { ended = true; break }
+                        part.append(next)
+                    }
+                    let taken = onMain(last: ended) {
+                        if !said { task.didReceive(resp) }
+                        if !part.isEmpty { task.didReceive(part) }
+                        if ended { task.didFinish() }
+                    }
+                    said = true
+                    return taken && !ended
+                }
+                if !more { return }
             }
         }
     }
 
-    // The web view gave the request up: its answer, when it comes, is dropped.
-    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { stopped.insert(ObjectIdentifier(task)) }
+    // The web view gave the request up: the program makes no more of its answer.
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { asked.removeValue(forKey: ObjectIdentifier(task))?.stop() }
 }
 
-/// The last answer to a page's address that WebKit may not be able to show: read and written
-/// on the main thread only.
-var heldAnswer: (URL, HTTPURLResponse, Data)?
+/// How much of an answer goes to the web view at once, at most.
+let partSize = 256 << 10
+
+/// One request to the program and its answer, taken on one thread and stopped from any: the
+/// number it has in the runtime, once it was asked.
+final class Asking: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: UInt64 = 0
+    private var stopped = false
+
+    func ask(_ method: String, _ url: String, _ headers: String, _ body: Data) {
+        let n = body.withUnsafeBytes { quillo_ask(method, url, headers, $0.bindMemory(to: UInt8.self).baseAddress, body.count) }
+        lock.lock()
+        id = n
+        let late = stopped
+        lock.unlock()
+        // Given up before it had a number.
+        if late { quillo_answer_stop(n) }
+    }
+
+    func stop() {
+        lock.lock()
+        let n = stopped ? 0 : id
+        stopped = true
+        lock.unlock()
+        if n != 0 { quillo_answer_stop(n) }
+    }
+
+    /// The status and headers, waited for; nil once it was stopped.
+    func head() -> (Int, [String: String])? {
+        var status: Int32 = 0
+        guard let h = quillo_answer_head(id, &status) else { return nil }
+        defer { quillo_free_text(h) }
+        let fields = (try? JSONSerialization.jsonObject(with: Data(String(cString: h).utf8))) as? [String: String] ?? [:]
+        return (Int(status), fields)
+    }
+
+    /// The next bytes of the body: none at the end, nil for none yet when they are not waited for.
+    func read(wait: Bool) -> Data? {
+        var buf = Data(count: 64 << 10)
+        let n = buf.withUnsafeMutableBytes { quillo_answer_read(id, $0.bindMemory(to: UInt8.self).baseAddress, $0.count, wait ? 1 : 0) }
+        if n < 0 { return nil }
+        return buf.prefix(Int(n))
+    }
+
+    /// The whole body in a file, in a folder of the app's temporary one (what was there before is
+    /// removed), under the name the answer gives it or its address does; nil when it could not be
+    /// written.
+    func file(_ resp: HTTPURLResponse, in folder: String) -> URL? {
+        guard let file = emptyFile(resp, in: folder), let to = try? FileHandle(forWritingTo: file) else { return nil }
+        defer { try? to.close() }
+        while true {
+            let more = autoreleasepool { () -> Bool? in
+                guard let part = read(wait: true), !part.isEmpty else { return false }
+                do { try to.write(contentsOf: part) } catch { return nil }
+                return true
+            }
+            guard let more else { try? FileManager.default.removeItem(at: file); return nil }
+            if !more { return file }
+        }
+    }
+}
+
+/// The last answer to a page's address that WebKit may not be able to show, and the file it is
+/// in: read and written on the main thread only.
+var heldAnswer: (URL, HTTPURLResponse, URL)?
 
 /// Whether the program sent an answer to be saved, not shown.
 func isAttachment(_ fields: [String: String]) -> Bool {
@@ -257,15 +370,24 @@ func isAttachment(_ fields: [String: String]) -> Bool {
     return said.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("attachment")
 }
 
-/// A file of the program's, written where the share sheet can read it: in the app's temporary
-/// folder (the one before it removed), under the name the answer gives it or its address does.
-func keptDownload(_ resp: HTTPURLResponse, _ data: Data) -> URL? {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("downloads", isDirectory: true)
+/// An empty file for an answer, where the share sheet can read it: in a folder of the app's
+/// temporary one, which holds one at a time, under the name the answer gives it or its address
+/// does.
+func emptyFile(_ resp: HTTPURLResponse, in folder: String) -> URL? {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(folder, isDirectory: true)
     try? FileManager.default.removeItem(at: dir)
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let name = (resp.suggestedFilename ?? "").replacingOccurrences(of: "/", with: "_")
     let file = dir.appendingPathComponent(name.isEmpty ? "download" : name)
-    do { try data.write(to: file, options: .atomic) } catch { return nil }
+    return FileManager.default.createFile(atPath: file.path, contents: nil) ? file : nil
+}
+
+/// A file made for the web view (`heldAnswer`), moved to where the share sheet's are, so that the
+/// next page's does not take its place.
+func keptDownload(_ resp: HTTPURLResponse, _ from: URL) -> URL? {
+    guard let file = emptyFile(resp, in: "downloads") else { return nil }
+    try? FileManager.default.removeItem(at: file)
+    do { try FileManager.default.moveItem(at: from, to: file) } catch { return nil }
     return file
 }
 
@@ -284,15 +406,12 @@ func shareDownload(_ file: URL) {
 /// A link with `download`: the program is asked for the file here, and it goes to the share
 /// sheet whatever the answer says of itself.
 func downloadFromProgram(_ url: URL) {
-    DispatchQueue.global(qos: .userInitiated).async {
-        guard let a = quillo_request("GET", url.absoluteString, "{}", nil, 0) else { return }
-        let status = Int(a.pointee.status)
-        let hs = a.pointee.headers.map { String(cString: $0) } ?? "{}"
-        let data = a.pointee.body.map { Data(bytes: $0, count: a.pointee.len) } ?? Data()
-        quillo_free_answer(a)
-        let fields = (try? JSONSerialization.jsonObject(with: Data(hs.utf8))) as? [String: String] ?? [:]
-        guard (200..<300).contains(status), let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: fields),
-              let file = keptDownload(resp, data) else { return print("quillo-ios: download: \(url) answered \(status)") }
+    Thread.detachNewThread {
+        let asking = Asking()
+        asking.ask("GET", url.absoluteString, "{}", Data())
+        defer { asking.stop() }
+        guard let (status, fields) = asking.head(), (200..<300).contains(status), let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: fields),
+              let file = asking.file(resp, in: "downloads") else { return print("quillo-ios: download: \(url) was not answered with a file") }
         DispatchQueue.main.async { shareDownload(file) }
     }
 }
@@ -311,23 +430,35 @@ final class Wire: NSObject, WKScriptMessageHandler {
         DispatchQueue.global(qos: .userInitiated).async { quillo_bridge(text) }
     }
 
+    /// The program's messages go to this page from now on.
     func start() {
-        Thread.detachNewThread { [weak self] in
+        Wire.current = self
+        _ = Wire.pump
+    }
+
+    /// The one that shows the program now: read and written on the main thread only.
+    nonisolated(unsafe) private static weak var current: Wire?
+
+    /// Takes the program's messages for the page, on one thread for the process, which sleeps
+    /// until there is one: each view had a thread, which looked once a second for as long as the
+    /// app was open, and one whose view was gone could take a message meant for the next
+    /// (FEEDBACK111.md, Q-1757; branch phone-stream).
+    private static let pump: Void = {
+        Thread.detachNewThread {
             while true {
-                guard let m = quillo_bridge_next(1000) else {
-                    if self == nil { return }
-                    continue
-                }
-                let json = String(cString: m)
-                quillo_free_text(m)
-                // To the program's page only: what it sends is not the site's to read (Q-2154).
-                DispatchQueue.main.async {
-                    guard let web = self?.web, web.url?.scheme == "quillo", web.url?.host == "app" else { return }
-                    web.evaluateJavaScript("document.dispatchEvent(new CustomEvent(\"quillo-wire-receive\", { detail: \(json) }))")
+                autoreleasepool {
+                    guard let m = quillo_bridge_next(UInt32.max) else { return }
+                    let json = String(cString: m)
+                    quillo_free_text(m)
+                    // To the program's page only: what it sends is not the site's to read (Q-2154).
+                    DispatchQueue.main.async {
+                        guard let web = current?.web, web.url?.scheme == "quillo", web.url?.host == "app" else { return }
+                        web.evaluateJavaScript("document.dispatchEvent(new CustomEvent(\"quillo-wire-receive\", { detail: \(json) }))")
+                    }
                 }
             }
         }
-    }
+    }()
 }
 
 let shellScript: String = {

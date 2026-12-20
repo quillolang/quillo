@@ -25,7 +25,7 @@
 - phone apps in the stores: uploads to the App Store and Google Play, HarmonyOS NEXT,
   `.qwer` plugins linked into the app, and work while the app is in the background
 - `quillo app` without a socket run on Windows and Linux (the code is wry's on all three;
-  only macOS has run), and a `stream` route's answer sent in parts to an app's web view
+  only macOS has run), and a `stream` route's answer sent in parts to its window
 - `quillo build` making a program's `build` declarations ahead of time
 - built-in gRPC server and client (Protobuf service routing and client calls; use `quillo install grpc` for external gRPC calls or `http.*` with HTTP/2 + `trailers`)
 - notifications in the phone apps through Apple's and Google's push services (APNs and FCM:

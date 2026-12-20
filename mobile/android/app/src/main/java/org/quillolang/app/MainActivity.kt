@@ -143,6 +143,32 @@ class MainActivity : Activity() {
                 return true
             }
 
+            override fun onPageStarted(view: WebView, url: String, icon: android.graphics.Bitmap?) { leavePagesBefore() }
+
+            // The history as it is while the page lives: what is asked of a WebView whose process
+            // has died is not promised an answer.
+            override fun doUpdateVisitedHistory(view: WebView, url: String, again: Boolean) {
+                view.post { if (!died && !isDestroyed) history = Bundle().also { web.saveState(it) } }
+            }
+
+            // Android may end the web view's process, for its memory above all, or the process
+            // may fail; unanswered, the app ended with it. The activity is made again, with a
+            // new web view at the same page and the same history, as iOS's is shown again
+            // (FEEDBACK111.md, Q-1754; branch phone-stream).
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                Log.w("quillo", "the web view's process ${if (detail.didCrash()) "failed" else "was ended by the system"}: its page is shown again")
+                died = true
+                for (a in open) a.close()
+                bridge.close()
+                frame.removeView(view)
+                view.destroy()
+                val now = android.os.SystemClock.elapsedRealtime()
+                deaths.add(now)
+                while (now - deaths.first() > 60_000) deaths.removeFirst()
+                if (!isFinishing) recreate()
+                return true
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
                 val js = pendingEvals.removeFirstOrNull() ?: return
                 view.evaluateJavascript("$js\n;0", null)
@@ -221,7 +247,11 @@ class MainActivity : Activity() {
                 held = null
                 Thread {
                     val a = kept ?: asked("GET", url, "{}")
-                    if (a.status in 200..299) share(url, a) else Log.i("quillo", "download: $url answered ${a.status}")
+                    try {
+                        if (a.status in 200..299) share(url, a) else Log.i("quillo", "download: $url answered ${a.status}")
+                    } catch (e: java.io.IOException) {
+                        Log.w("quillo", "download: $url could not be kept: $e")
+                    } finally { a.close() }
                 }.start()
             }
         }
@@ -230,7 +260,7 @@ class MainActivity : Activity() {
         // key comes to onBackPressed.
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) {
-                if (web.canGoBack()) web.goBack() else finish()
+                if (!died && web.canGoBack()) web.goBack() else finish()
             }
         }
         Program.startAsync(this) { said ->
@@ -242,7 +272,13 @@ class MainActivity : Activity() {
                 }
                 origin = ORIGIN
                 bridge.attach(if (site.isEmpty()) setOf(origin) else setOf(origin, site))
-                if (state != null) web.restoreState(state) else web.loadUrl(said)
+                // A page that ends its process each time it is shown would do so for good.
+                if (deaths.size >= 3) {
+                    deaths.clear()
+                    web.loadDataWithBaseURL(null, "<meta name=viewport content='width=device-width'><body style='font:16px sans-serif;padding:24px'><h2>The page stopped</h2><p>It stopped three times in a minute, so it was not opened again.</p><p><a href='$ORIGIN/'>Open the first page</a></p>", "text/html", "utf-8", null)
+                    return@runOnUiThread
+                }
+                if (state == null || web.restoreState(state) == null) web.loadUrl(said)
             }
         }
     }
@@ -253,24 +289,70 @@ class MainActivity : Activity() {
      *  listener): its address and the answer. */
     @Volatile private var held: Pair<String, Answered>? = null
 
-    /** The program's whole answer to a request: its status, its headers and its body. */
-    private class Answered(val status: Int, val fields: HashMap<String, String>, val body: ByteArray) {
+    /** How many pages this activity's web view asked for, and the answers on their way, each with
+     *  the page it is for. Its own: one that is closed may be destroyed after the next has begun,
+     *  and must not end the next one's. */
+    private val pages = java.util.concurrent.atomic.AtomicInteger(0)
+    private val open: MutableSet<Answered> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    @Volatile private var gone = false
+
+    /** The program's answer to a request: its status, its headers and its body, which is read as
+     *  the program makes it (FEEDBACK111.md, Q-1751; branch phone-stream), or from the file it
+     *  was kept in ([keep]). */
+    private class Answered(private val open: MutableSet<Answered>, private val id: Long, val status: Int, val fields: HashMap<String, String>, val page: Int, val asItGoes: Boolean) : java.io.InputStream() {
+        /** What a script asks for its next part with: no other site's page can guess it. */
+        val key: String = if (asItGoes) java.util.UUID.randomUUID().toString() else ""
+        @Volatile var file: File? = null
+        @Volatile private var done = false
         fun field(name: String) = fields.entries.firstOrNull { it.key.equals(name, true) }?.value
         val type get() = field("content-type") ?: "application/octet-stream"
         val mime get() = type.substringBefore(';').trim()
         /** Whether the program sent it to be saved, not shown: `content-disposition: attachment`. */
         val attached get() = status in 200..299 && (field("content-disposition") ?: "").trim().startsWith("attachment", true)
+
+        override fun read(): Int {
+            val one = ByteArray(1)
+            return if (read(one, 0, 1) < 1) -1 else one[0].toInt() and 0xff
+        }
+
+        override fun read(into: ByteArray, at: Int, most: Int): Int {
+            if (most == 0) return 0
+            if (done) return -1
+            val n = Quillo.answerRead(id, into, at, most)
+            if (n < 0) close()
+            return n
+        }
+
+        /** At its end, or when the WebView or the page has left it: the program makes no more. */
+        override fun close() {
+            if (done) return
+            done = true
+            open.remove(this)
+            Quillo.answerStop(id)
+        }
+
+        /** Reads the whole of it into [to]. */
+        fun keep(to: File): File {
+            to.parentFile?.mkdirs()
+            use { from -> to.outputStream().use { from.copyTo(it, 64 shl 10) } }
+            file = to
+            return to
+        }
     }
 
-    private fun asked(method: String, url: String, headers: String): Answered {
-        val raw = Quillo.request(method, url, headers, null)
-        val b = java.nio.ByteBuffer.wrap(raw)
-        val status = b.int
-        val hlen = b.int
-        val hs = JSONObject(String(raw, 8, hlen, Charsets.UTF_8))
+    private fun asked(method: String, url: String, headers: String, page: Int = pages.get()): Answered {
+        val id = Quillo.ask(method, url, headers, null)
+        val b = java.nio.ByteBuffer.wrap(Quillo.answerHead(id) ?: ByteArray(0))
+        val status = if (b.remaining() >= 5) b.int else 500
+        val asItGoes = b.hasRemaining() && b.get() == 1.toByte()
+        val hs = JSONObject(if (b.hasRemaining()) String(b.array(), b.position(), b.remaining(), Charsets.UTF_8) else "{}")
         val fields = HashMap<String, String>()
         for (k in hs.keys()) fields[k] = hs.optString(k)
-        return Answered(status, fields, raw.copyOfRange(8 + hlen, raw.size))
+        val a = Answered(open, id, status, fields, page, asItGoes)
+        open.add(a)
+        // One that came once its activity had gone: there is no page for it.
+        if (gone) a.close()
+        return a
     }
 
     /** A file of the program's, handed to the system's share sheet: written in the app's cache
@@ -279,9 +361,14 @@ class MainActivity : Activity() {
      *  (FEEDBACK123.md, Q-1991; branch feedback123-130). */
     private fun share(url: String, a: Answered) {
         val dir = File(cacheDir, "downloads").apply { deleteRecursively(); mkdirs() }
-        val name = android.webkit.URLUtil.guessFileName(url, a.field("content-disposition"), a.mime).replace('/', '_')
+        // The name the program gave, as the header has it in full: `guessFileName` reads no header
+        // with two, as the runtime writes it, and named the file after its address (found with
+        // FEEDBACK111.md, Q-1751; branch phone-stream).
+        val given = Regex("filename\\*\\s*=\\s*UTF-8''([^;\\s]+)", RegexOption.IGNORE_CASE).find(a.field("content-disposition") ?: "")?.groupValues?.get(1)?.let { Uri.decode(it) }
+        val name = (given ?: android.webkit.URLUtil.guessFileName(url, a.field("content-disposition"), a.mime)).replace('/', '_').let { if (it.isBlank() || it == "." || it == "..") "download" else it }
         val file = File(dir, name)
-        file.writeBytes(a.body)
+        val kept = a.file
+        if (kept == null) a.keep(file) else if (!kept.renameTo(file)) kept.copyTo(file, true)
         val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
         val send = Intent(Intent.ACTION_SEND).setType(a.mime).putExtra(Intent.EXTRA_STREAM, uri)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -300,28 +387,97 @@ class MainActivity : Activity() {
      *  WebView is told there is nothing to show (FEEDBACK123.md, Q-1991; branch
      *  feedback123-130). */
     private fun answer(method: String, url: String, headers: String, page: Boolean, download: Boolean): WebResourceResponse {
-        val a = asked(method, url, headers)
-        val (status, fields, body) = Triple(a.status, a.fields, a.body)
+        if (url.startsWith("$ORIGIN/_quillo/part/")) return part(url.removePrefix("$ORIGIN/_quillo/part/"))
+        val asks = JSONObject(headers).let { h -> h.keys().asSequence().associate { it.lowercase(Locale.ROOT) to h.optString(it) } }
+        // The answers asked for from here on are this page's, once it is the one shown.
+        val a = asked(method, url, headers, if (page) pages.incrementAndGet() else pages.get())
+        val (status, fields) = a.status to a.fields
         if (page && a.attached) {
-            share(url, a)
+            try { share(url, a) } catch (e: java.io.IOException) { Log.w("quillo", "download: $url could not be kept: $e") } finally { a.close() }
             return WebResourceResponse("text/plain", "utf-8", 204, "No Content", HashMap(), java.io.ByteArrayInputStream(ByteArray(0)))
         }
-        // What the WebView may report as a download, kept for the listener: one answer, the
-        // last such. Every report follows the WebView's own request for that address, so an
-        // older one is never taken for it.
-        if (method == "GET" && status in 200..299 && (download || (page && a.mime != "text/html"))) held = url to a
+        // A script's own `fetch` (the runtime's script says so) of an answer made as it goes: the
+        // head now, and each part as the script asks for it ([part]). The WebView gives a
+        // script an answer 2 KB at a time, so a smaller part waited for the next or the end
+        // (FEEDBACK111.md, Q-1751; branch phone-stream).
+        if (method == "GET" && a.asItGoes && asks.containsKey("x-quillo-fetch") && status !in 300..399) {
+            val shown = HashMap(fields).apply { put("x-quillo-parts", a.key) }
+            return WebResourceResponse(null, null, status, if (status in 200..299) "OK" else "Answer", shown, java.io.ByteArrayInputStream(ByteArray(0)))
+        }
         val type = a.type
         val mime = a.mime
+        var body: java.io.InputStream = a
+        // What the WebView may report as a download, kept in a file for the listener: one answer,
+        // the last such. Every report follows the WebView's own request for that address, so an
+        // older one is never taken for it.
+        if (method == "GET" && status in 200..299 && (download || (page && mime != "text/html" && mime != "text/plain"))) {
+            try {
+                // A name of its own: the one before it may still be read.
+                val file = a.keep(File.createTempFile("held", null, cacheDir))
+                body = java.io.FileInputStream(file)
+                held?.second?.file?.delete()
+                held = url to a
+            } catch (e: java.io.IOException) {
+                Log.w("quillo", "$url could not be kept: $e")
+                return WebResourceResponse("text/plain", "utf-8", 500, "Answer", HashMap(), java.io.ByteArrayInputStream("the file could not be kept\n".toByteArray()))
+            }
+        }
+        // The WebView skips to where a range starts itself, as if it were given the whole file, and
+        // the program's answer starts there already: any part but the first failed, so a video
+        // could not be moved in, and a whole answer to a range lost its start (found with
+        // FEEDBACK111.md, Q-1751; branch phone-stream).
+        val skips = Regex("^\\s*bytes\\s*=\\s*(\\d+)", RegexOption.IGNORE_CASE).find(asks["range"] ?: "")?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+        if (skips > 0) body = Skipped(body, skips)
         val charset = Regex("charset=([^;]+)", RegexOption.IGNORE_CASE).find(type)?.groupValues?.get(1)?.trim()
         val location = fields.entries.firstOrNull { it.key.equals("location", true) }?.value
         if (status in 300..399 && location != null) {
             // One with no type of its own is text: a type the WebView cannot show would be
             // reported to it as a download.
             val shown = if (a.field("content-type") == null) "text/plain" else mime
-            return WebResourceResponse(shown, charset ?: "utf-8", 200, "OK", HashMap(), java.io.ByteArrayInputStream(body))
+            return WebResourceResponse(shown, charset ?: "utf-8", 200, "OK", HashMap(), body)
         }
         val reason = if (status in 200..299) "OK" else "Answer"
-        return WebResourceResponse(mime, charset, status, reason, fields, java.io.ByteArrayInputStream(body))
+        // To a script's `fetch` with the program's own header alone: the WebView writes the type it
+        // is given into the headers, beside the one there, and a script read "text/plain,
+        // text/plain; charset=utf-8". Given none, it guesses for a page, so a zip was shown as
+        // text: all the rest has its type given (found with FEEDBACK111.md, Q-1751; branch
+        // phone-stream).
+        if (asks.containsKey("x-quillo-fetch")) return WebResourceResponse(null, null, status, reason, fields, body)
+        return WebResourceResponse(mime, charset, status, reason, fields, body)
+    }
+
+    /** The next part of an answer a script reads as it is made, waited for: up to 64 KB, or a 204
+     *  at its end. `?stop` leaves it. */
+    private fun part(asked: String): WebResourceResponse {
+        val key = asked.substringBefore('?')
+        val a = open.firstOrNull { it.asItGoes && it.key == key }
+        val none = { WebResourceResponse("text/plain", "utf-8", 204, "No Content", HashMap(), java.io.ByteArrayInputStream(ByteArray(0))) }
+        if (a == null) return none()
+        if (asked.endsWith("?stop")) { a.close(); return none() }
+        val buf = ByteArray(64 shl 10)
+        val n = a.read(buf, 0, buf.size)
+        if (n < 0) return none()
+        return WebResourceResponse("application/octet-stream", null, 200, "OK", hashMapOf("cache-control" to "no-store"), java.io.ByteArrayInputStream(buf, 0, n))
+    }
+
+    /** An answer whose first [free] bytes to skip are not there to skip. */
+    private class Skipped(from: java.io.InputStream, private var free: Long) : java.io.FilterInputStream(from) {
+        override fun skip(n: Long): Long {
+            if (free <= 0 || n <= 0) return super.skip(n)
+            val k = minOf(n, free)
+            free -= k
+            return k
+        }
+        // The size is of what is left, which the WebView would take for the whole.
+        override fun available(): Int = 0
+    }
+
+    /** Ends the answers of the pages before the one shown now. The WebView closes one it has left
+     *  only once it has a part of it, so one that was quiet kept its thread and the program's
+     *  (FEEDBACK111.md, Q-1751; branch phone-stream). */
+    private fun leavePagesBefore() {
+        val now = pages.get()
+        for (a in open) if (a.page < now) a.close()
     }
 
     /** Asks for [perms] the person has not granted yet; [done] gets whether all were. */
@@ -355,18 +511,34 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onSaveInstanceState(out: Bundle) { super.onSaveInstanceState(out); web.saveState(out) }
+    /** Whether the web view's process has died, so that nothing more is asked of it; and the
+     *  history it had. */
+    private var died = false
+    private var history: Bundle? = null
 
-    override fun onDestroy() { bridge.close(); super.onDestroy() }
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        if (died) history?.let { out.putAll(it) } else web.saveState(out)
+    }
+
+    override fun onDestroy() {
+        bridge.close()
+        // The WebView goes with its activity, and its page with it.
+        gone = true
+        for (a in open) a.close()
+        super.onDestroy()
+    }
 
     @Deprecated("The system back button goes back in the program's pages first.")
-    override fun onBackPressed() { if (web.canGoBack()) web.goBack() else @Suppress("DEPRECATION") super.onBackPressed() }
+    override fun onBackPressed() { if (!died && web.canGoBack()) web.goBack() else @Suppress("DEPRECATION") super.onBackPressed() }
 
     override fun onStart() { super.onStart(); Quillo.resume() }
 
     override fun onStop() { Quillo.suspend(); super.onStop() }
 
     companion object {
+        /** When web views died in the last minute. */
+        private val deaths = ArrayDeque<Long>()
         const val FILE_REQUEST = 7
         const val CAPTURE_REQUEST = 8
         /** The program's origin, the same at every launch, so the page's storage stays with it
@@ -400,6 +572,8 @@ object Program {
         Thread({
             val result = try {
                 // Assets are not files: the program is unpacked into the app's files first.
+                // Answers kept for a download by a run that was ended ([MainActivity.answer]).
+                appCtx.cacheDir.listFiles { f -> f.name.startsWith("held") && f.name.endsWith(".tmp") }?.forEach { it.delete() }
                 val bundle = File(filesDir, "bundle")
                 bundle.deleteRecursively()
                 unpack(appCtx, "program", bundle)

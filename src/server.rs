@@ -4157,11 +4157,12 @@ fn send_file(resp: HttpResponse, what: (std::path::PathBuf, u64, u64, Option<cra
         busy.headers.push(("retry-after".into(), "5".into()));
         return Answer::Respond(busy);
     };
+    let patient = crate::statics::from_the_app(ip);
     Answer::Detach(Box::new(move |stream, before| {
         let _ = std::thread::Builder::new().name("quillo-file".into()).stack_size(WAITER_STACK).spawn(move || {
             let _place = place;
             if let Some(stream) = write_first(stream, &before) {
-                crate::statics::send(stream, &resp, what, head);
+                crate::statics::send_to(stream, &resp, what, head, patient);
             }
         });
     }))

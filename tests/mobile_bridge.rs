@@ -138,3 +138,21 @@ fn the_helpers_read_lists_as_written() {
     assert_eq!(list_after(r#"x const names = ["p", "q"]; ["r"]"#, "const names ="), names(r#"["p","q"]"#));
     assert_eq!(cases("switch name {\n case \"a\": x()\n  case \"b\":\n default: y }"), names(r#"["a","b"]"#));
 }
+
+/// Both shells take answers in parts and sleep until the program has a message, and Android's
+/// answers for a web view whose process has ended, which ends the app when nothing does
+/// (FEEDBACK111.md, Q-1751, Q-1754 and Q-1757; branch phone-stream). What they do with it was
+/// run on a simulator and an emulator; here, that no edit goes back to the calls that answer
+/// whole, or to looking once a second.
+#[test]
+fn the_shells_take_parts_and_sleep_until_there_is_a_message() {
+    let main = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/mobile/android/app/src/main/java/org/quillolang/app/MainActivity.kt")).unwrap();
+    let (ios, bridge) = (swift(), kotlin());
+    assert!(ios.contains("quillo_answer_read(") && !ios.contains("quillo_request("));
+    assert!(main.contains("Quillo.answerRead(") && !main.contains("Quillo.request("));
+    assert_eq!(ios.matches("quillo_bridge_next(").count(), 1);
+    assert!(ios.contains("quillo_bridge_next(UInt32.max)"));
+    assert_eq!(bridge.matches("Quillo.bridgeNext(").count(), 1);
+    assert!(bridge.contains("Quillo.bridgeNext(Int.MAX_VALUE)"));
+    assert!(main.contains("override fun onRenderProcessGone("));
+}

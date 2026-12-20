@@ -89,6 +89,12 @@ fn headers_of(json: &str) -> Vec<(String, String)> {
     serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json).map(|m| m.into_iter().map(|(k, v)| (k, v.as_str().unwrap_or("").to_string())).collect()).unwrap_or_default()
 }
 
+/// An answer's headers as a JSON object, with no `Set-Cookie`: the jar keeps those.
+fn json_of(headers: &[(String, String)]) -> String {
+    let hs: serde_json::Map<String, serde_json::Value> = headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie")).map(|(k, v)| (k.clone(), v.clone().into())).collect();
+    serde_json::Value::Object(hs).to_string()
+}
+
 /// An answer whole: its status, its headers as a JSON object (no `Set-Cookie`: the jar keeps
 /// those), and its body.
 #[repr(C)]
@@ -104,12 +110,58 @@ fn answer(method: &str, url: &str, headers: &str, body: Vec<u8>) -> QuilloAnswer
         Some(p) => p.request_whole(quillo::embed::request_of(method, url, headers_of(headers), body)),
         None => quillo::server::HttpResponse { status: 503, headers: Vec::new(), body: b"the program is not open\n".to_vec() },
     };
-    let hs: serde_json::Map<String, serde_json::Value> = r.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie")).map(|(k, v)| (k.clone(), v.clone().into())).collect();
-    let headers = std::ffi::CString::new(serde_json::Value::Object(hs).to_string()).unwrap_or_default().into_raw();
+    let headers = std::ffi::CString::new(json_of(&r.headers)).unwrap_or_default().into_raw();
     let mut body = r.body.into_boxed_slice();
     let (ptr, len) = (body.as_mut_ptr(), body.len());
     std::mem::forget(body);
     QuilloAnswer { status: r.status as i32, headers, body: ptr, len }
+}
+
+// An answer in parts, as the program makes them (FEEDBACK111.md, Q-1751; branch phone-stream):
+// the app asks and gets a number at once, then, on a thread of its own, the head and the parts
+// by that number, and stops it when it has the end or the page has left. By number, not by
+// address, so that a page leaving on one thread while another reads is no use of what is freed.
+
+/// The answers being taken, by number.
+static TAKEN: std::sync::Mutex<std::collections::BTreeMap<u64, Arc<quillo::embed::Parts>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn taken() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, Arc<quillo::embed::Parts>>> {
+    TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn ask(method: &str, url: &str, headers: &str, body: Vec<u8>) -> u64 {
+    let parts = match PROGRAM.get() {
+        Some(p) => p.request_parts(quillo::embed::request_of(method, url, headers_of(headers), body)),
+        None => quillo::embed::Parts::whole(&quillo::server::HttpResponse { status: 503, headers: Vec::new(), body: b"the program is not open\n".to_vec() }),
+    };
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    taken().insert(id, Arc::new(parts));
+    id
+}
+
+/// The answer's status and headers (JSON), and whether it is made as it goes, waiting for them;
+/// None when it was stopped.
+fn head(id: u64) -> Option<(i32, String, bool)> {
+    // The map is let go before the wait.
+    let parts = taken().get(&id).cloned()?;
+    let (status, headers) = parts.head()?;
+    Some((status as i32, json_of(&headers), parts.as_it_goes()))
+}
+
+/// The next bytes of the answer's body: how many, 0 at its end and once it was stopped, -1 for
+/// none yet with no `wait`.
+fn read(id: u64, to: &mut [u8], wait: bool) -> i64 {
+    let Some(parts) = taken().get(&id).cloned() else { return 0 };
+    parts.read(to, wait).map_or(-1, |n| n as i64)
+}
+
+fn stop(id: u64) {
+    // Taken out of the map before it is stopped, as what stops it may wait.
+    let parts = taken().remove(&id);
+    if let Some(p) = parts {
+        p.stop();
+    }
 }
 
 fn put(out: *mut c_char, len: usize, said: &str) {
@@ -165,6 +217,51 @@ pub unsafe extern "C" fn quillo_free_answer(a: *mut QuilloAnswer) {
     if !a.body.is_null() {
         drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(a.body, a.len)));
     }
+}
+
+/// One request of the web view's, its answer taken in parts: its number, given at once. Stop it
+/// with `quillo_answer_stop`, whether or not it was read to the end.
+///
+/// # Safety
+/// The strings are NUL-terminated or null; `body` points to `len` bytes or is null.
+#[no_mangle]
+pub unsafe extern "C" fn quillo_ask(method: *const c_char, url: *const c_char, headers_json: *const c_char, body: *const u8, len: usize) -> u64 {
+    let body = if body.is_null() || len == 0 { Vec::new() } else { std::slice::from_raw_parts(body, len).to_vec() };
+    ask(&text(method), &text(url), &text(headers_json), body)
+}
+
+/// The answer's headers, a JSON object to free with `quillo_free_text`, and its status, waiting
+/// for them; null once it was stopped.
+///
+/// # Safety
+/// `status` points to an `int32_t` or is null.
+#[no_mangle]
+pub unsafe extern "C" fn quillo_answer_head(id: u64, status: *mut i32) -> *mut c_char {
+    let Some((code, headers, _)) = head(id) else { return std::ptr::null_mut() };
+    if !status.is_null() {
+        *status = code;
+    }
+    std::ffi::CString::new(headers).unwrap_or_default().into_raw()
+}
+
+/// The next bytes of the answer's body into `to`, at most `len`, as many as are there: how many,
+/// or 0 at the end and once it was stopped. With none there yet it waits for some, or, when
+/// `wait` is 0, gives -1.
+///
+/// # Safety
+/// `to` points to `len` writable bytes that were written once before, or is null.
+#[no_mangle]
+pub unsafe extern "C" fn quillo_answer_read(id: u64, to: *mut u8, len: usize, wait: i32) -> i64 {
+    let to = if to.is_null() { &mut [] } else { std::slice::from_raw_parts_mut(to, len) };
+    read(id, to, wait != 0)
+}
+
+/// The answer is done with: at its end, or because its page has left, from any thread. Whoever
+/// waits in `quillo_answer_head` or `quillo_answer_read` for it is let go, and the program makes
+/// no more of it.
+#[no_mangle]
+pub extern "C" fn quillo_answer_stop(id: u64) {
+    stop(id);
 }
 
 /// A message from the page's bridge (the shell script's).
@@ -227,7 +324,7 @@ pub extern "C" fn quillo_resume() {
 #[cfg(target_os = "android")]
 mod android {
     use jni::objects::{JByteArray, JObject, JString};
-    use jni::sys::{jbyteArray, jint, jstring};
+    use jni::sys::{jbyteArray, jint, jlong, jstring};
     use jni::JNIEnv;
 
     fn get(env: &mut JNIEnv, s: &JString) -> String {
@@ -263,6 +360,52 @@ mod android {
         out.extend_from_slice(hs.as_bytes());
         out.extend_from_slice(&bytes);
         env.byte_array_from_slice(&out).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
+    }
+
+    /// `Quillo.ask(method, url, headersJson, body)`: the number of an answer taken in parts.
+    #[no_mangle]
+    pub extern "system" fn Java_org_quillolang_app_Quillo_ask<'l>(mut env: JNIEnv<'l>, _: JObject<'l>, method: JString<'l>, url: JString<'l>, headers: JString<'l>, body: JByteArray<'l>) -> jlong {
+        let (m, u, h) = (get(&mut env, &method), get(&mut env, &url), get(&mut env, &headers));
+        let b = if body.is_null() { Vec::new() } else { env.convert_byte_array(&body).unwrap_or_default() };
+        super::ask(&m, &u, &h, b) as jlong
+    }
+
+    /// `Quillo.answerHead(id)`: the status (4 bytes, big-endian), 1 for an answer made as it
+    /// goes or 0 (a byte), then the headers' JSON; null once the answer was stopped.
+    #[no_mangle]
+    pub extern "system" fn Java_org_quillolang_app_Quillo_answerHead<'l>(env: JNIEnv<'l>, _: JObject<'l>, id: jlong) -> jbyteArray {
+        let Some((status, headers, as_it_goes)) = super::head(id as u64) else { return std::ptr::null_mut() };
+        let mut out = Vec::with_capacity(5 + headers.len());
+        out.extend_from_slice(&status.to_be_bytes());
+        out.push(as_it_goes as u8);
+        out.extend_from_slice(headers.as_bytes());
+        env.byte_array_from_slice(&out).map(|a| a.into_raw()).unwrap_or(std::ptr::null_mut())
+    }
+
+    /// `Quillo.answerRead(id, into, at, most)`: the next bytes, as `InputStream.read` gives them:
+    /// how many, or -1 at the end.
+    #[no_mangle]
+    pub extern "system" fn Java_org_quillolang_app_Quillo_answerRead<'l>(env: JNIEnv<'l>, _: JObject<'l>, id: jlong, into: JByteArray<'l>, at: jint, most: jint) -> jint {
+        let mut buf = vec![0u8; most.clamp(0, 64 << 10) as usize];
+        if buf.is_empty() {
+            return 0;
+        }
+        let n = super::read(id as u64, &mut buf, true);
+        if n <= 0 {
+            return -1;
+        }
+        // SAFETY: a byte is a byte, signed or not.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const i8, n as usize) };
+        match env.set_byte_array_region(&into, at, bytes) {
+            Ok(()) => n as jint,
+            // The exception (a range outside the array) is thrown in the caller.
+            Err(_) => -1,
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_quillolang_app_Quillo_answerStop<'l>(_: JNIEnv<'l>, _: JObject<'l>, id: jlong) {
+        super::stop(id as u64);
     }
 
     #[no_mangle]

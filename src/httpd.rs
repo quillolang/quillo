@@ -2853,13 +2853,13 @@ impl crate::stream::Sink for ConnSink<'_> {
 /// to `SLOW`, while every other request of the instance waited; a few clients that read nothing
 /// kept it stopped (FEEDBACK75.md, Q-1067; branch feedback75). No more than one value may take
 /// (`--max-memory`).
-const HELD_OUTPUT: usize = 4 << 20;
+pub(crate) const HELD_OUTPUT: usize = 4 << 20;
 
 /// How long, in all, a streamed answer inside a SQLite transaction waits in place, past
 /// `HELD_OUTPUT`, for its client to read, before its `send` fails as a client gone's, which ends
 /// the transaction: it rolls back. In all, not for each `send`: a client that read a row a second
 /// would have kept the instance as long as it liked.
-const HELD_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const HELD_WAIT: Duration = Duration::from_secs(1);
 
 /// `ConnSink::write` while a SQLite transaction holds the instance: what the socket does not take
 /// now waits on the connection, as a whole answer's does, up to `HELD_OUTPUT`; past it, the socket

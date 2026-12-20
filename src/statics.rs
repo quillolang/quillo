@@ -839,6 +839,18 @@ pub(crate) fn client_of(ip: &str) -> String {
     }
 }
 
+/// Whether the program runs inside an app (src/embed.rs) and this is the app's own web view
+/// asking. The limits here keep one visitor from holding what the others need, and an app has one
+/// person: its page reads at its own pace, so a video paused past 30 seconds was cut short, and
+/// the ninth of nine paused ones was a 503 (FEEDBACK111.md, Q-1751, found in review; branch
+/// phone-stream). `app` is no address a server's visitor has, and a server is never `IN_APP`.
+pub fn from_the_app(ip: &str) -> bool {
+    ip == "app" && IN_APP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set by `embed::Program::of`.
+pub static IN_APP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A place among the large-file sends, given back when dropped.
 pub struct SendPlace(String);
 
@@ -849,7 +861,7 @@ impl SendPlace {
         let m = g.get_or_insert_with(HashMap::new);
         let total: usize = m.values().sum();
         let mine = m.get(&who).copied().unwrap_or(0);
-        if total >= MOST_SENDS || mine >= MOST_SENDS_PER_IP {
+        if (total >= MOST_SENDS || mine >= MOST_SENDS_PER_IP) && !from_the_app(ip) {
             return None;
         }
         m.insert(who.clone(), mine + 1);
@@ -892,10 +904,15 @@ fn keeps_place(took: Duration, sent: u64) -> bool {
 
 /// Answers on a connection of its own: `resp`'s head, then `len` bytes of
 /// the file from `start` (none for `HEAD`), and closes it.
-pub fn send(mut stream: std::net::TcpStream, resp: &crate::server::HttpResponse, (path, start, len, hosted): (PathBuf, u64, u64, Option<Hosted>), head: bool) {
+pub fn send(stream: std::net::TcpStream, resp: &crate::server::HttpResponse, what: (PathBuf, u64, u64, Option<Hosted>), head: bool) {
+    send_to(stream, resp, what, head, false)
+}
+
+/// `send`; with `patient`, for as long as the reader takes (see `from_the_app`).
+pub fn send_to(mut stream: std::net::TcpStream, resp: &crate::server::HttpResponse, (path, start, len, hosted): (PathBuf, u64, u64, Option<Hosted>), head: bool, patient: bool) {
     use std::io::Write;
     // A reader that stopped reading lets the thread go.
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = stream.set_write_timeout((!patient).then_some(std::time::Duration::from_secs(30)));
     let mut out = Vec::with_capacity(512);
     // For `files`, the file opened is judged as it is. One written to in place since (the same
     // file) goes as it was marked, as many bytes as were looked at; one saved in the place of the
@@ -1013,7 +1030,7 @@ pub fn send(mut stream: std::net::TcpStream, resp: &crate::server::HttpResponse,
                     sent += w as u64;
                 }
             }
-            if !keeps_place(began.elapsed(), sent) {
+            if !patient && !keeps_place(began.elapsed(), sent) {
                 return;
             }
         }

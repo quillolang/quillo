@@ -127,12 +127,24 @@ What else differs from a server:
 - **A page that ends without a word** (iOS ends the web view's process) leaves its connections
   open. The shell's script says which page it is as it starts, and the program closes those of
   every page before it (FEEDBACK111, Q-1754). What waits to go to the page is held to 1,024
-  messages or 16 MB (Q-1757).
+  messages or 16 MB, and the thread that takes it sleeps until there is one (Q-1757). On
+  Android `onRenderProcessGone` makes the activity again, with a new web view at the same page
+  and history, where the app ended with the process; a page that ends it three times in a minute
+  is not opened a fourth (Q-1754).
 - **The program's `quillo.policy` holds the app**, a body over its `max_body` is a 413, and a
   request that computes for 5 s is named in the log (FEEDBACK111, Q-1750 and Q-1759).
 - **Jobs, ticks and calls made later** reach the program with no connection to itself
   (Q-468).
-- **A `stream` route's answer arrives whole**, when it ends: `quillo_request` answers whole.
+- **An answer reaches the page in parts**, as the program makes them (FEEDBACK111, Q-1751):
+  `quillo_ask`, then the head and the parts. At most 256 KB waits for a page that reads slower,
+  and the program waits for the rest with its lock given up. A page's address answered by a
+  file to save, or by something other than HTML or plain text, goes by way of a file in the app's
+  temporary folder. The limits on large files sent to a server's visitors (eight at once each,
+  a reader let go after 30 seconds) do not hold the app's own page. Android's WebView gives a
+  page an answer 2 KB at a time (measured in WebView 124), so a smaller part waits for the next. So a script's `fetch` of
+  an answer with no known length gets the head at once, with a key (`x-quillo-parts`), and the
+  shell's script asks for each part at `/_quillo/part/<key>` as it is read; `EventSource` is made
+  of that `fetch` there. Pages, images and `XMLHttpRequest` have the WebView's own way.
 - **Service workers** do not run on a custom scheme. Quillo uses none.
 - **The origin is new.** An app installed before kept its pages' `localStorage` and
   IndexedDB under `http://127.0.0.1:<port>`; they stay there and are not copied. The
@@ -152,6 +164,10 @@ in `Quillo.kt`:
 |---|---|---|
 | `quillo_open(bundle, data, main, device, err, len)` | `Quillo.open(bundle, data, main, device)` | copies the bundled program into `<data>/app`, loads `main` (main.qwe when empty) and starts it; `device` is a JSON object of what the app knows of the device, for `platform()`. 0, or 1 with the reason in `err`; on Android `""`, or the reason |
 | `quillo_request(method, url, headers_json, body, len)` | `Quillo.request(method, url, headersJson, body)` | one request of the web view's, answered whole: a `QuilloAnswer` (`status`, `headers` as a JSON object, `body`, `len`), freed with `quillo_free_answer`; on Android bytes: the status (4 bytes, big-endian), the length of the headers' JSON (4 bytes), the JSON, then the body |
+| `quillo_ask(method, url, headers_json, body, len)` | `Quillo.ask(method, url, headersJson, body)` | the same, its answer taken in parts: a number, given at once |
+| `quillo_answer_head(id, status)` | `Quillo.answerHead(id)` | waits for the answer's status and headers (a JSON object, freed with `quillo_free_text`); on Android bytes: the status (4 bytes, big-endian), 1 for an answer made as it goes or 0, then the JSON. Null once it was stopped |
+| `quillo_answer_read(id, to, len, wait)` | `Quillo.answerRead(id, into, at, most)` | the next bytes of its body, as many as are there: how many, 0 at the end, or -1 for none yet when `wait` is 0; on Android it waits, and -1 is the end |
+| `quillo_answer_stop(id)` | `Quillo.answerStop(id)` | the answer is done with, read to its end or not, from any thread |
 | `quillo_bridge(message)` | `Quillo.bridge(message)` | a message the shell's script posted |
 | `quillo_bridge_next(timeout_ms)` | `Quillo.bridgeNext(timeoutMs)` | the next message for the page, JSON to hand the page in a `quillo-wire-receive` event, or null when none came in that time; freed with `quillo_free_text` |
 | `quillo_shell_js(post, bodies)` | `Quillo.shellJs(post, bodies)` | the script to run before every page: `post` names the page's way to send the app a string (`window.webkit.messageHandlers.quilloWire.postMessage`, `quilloWire.postMessage`), and `bodies` is `"bytes"` where the scheme carries bytes but not a `Blob` (WebKit) or `"bridge"` where it carries no body (Android); freed with `quillo_free_text` |
@@ -159,11 +175,12 @@ in `Quillo.kt`:
 | `quillo_start(...)` | `Quillo.start(...)` | the old way, a server on 127.0.0.1 behind a launch token: kept for apps built before |
 
 How the shells use them: iOS registers a `WKURLSchemeHandler` for `quillo` that calls
-`quillo_request` off the main thread (and drops an answer the web view gave up on), a
+`quillo_ask` on a thread for each request and gives the web view the parts as they come (and
+stops an answer the web view gave up on), a
 `WKScriptMessageHandler` named `quilloWire` that calls `quillo_bridge`, a `WKUserScript` at
-document start with the shell's script, and a thread that loops on `quillo_bridge_next(1000)`
+document start with the shell's script, and one thread for the process that waits in `quillo_bridge_next`
 and hands each message to the page in a `quillo-wire-receive` event. Android answers
-`shouldInterceptRequest` for its origin with `Quillo.request`, listens with
+`shouldInterceptRequest` for its origin with an `InputStream` over `Quillo.answerRead`, listens with
 `addWebMessageListener("quilloWire", ...)` for the program's origin only, adds the script
 with `addDocumentStartJavaScript`, and posts what `Quillo.bridgeNext` gives back to the page
 that last wrote. `quillo app` uses the same `Program` through wry, in the same process.
@@ -342,7 +359,7 @@ mobile/android/build.sh app --run      # a debug APK around app/, installed with
 not files), gathers the device's facts (`Build`, the display, memory, locale), starts the
 runtime through JNI (`Quillo.open`, `Java_org_quillolang_app_Quillo_open` in quillo-mobile)
 and shows a WebView on `https://quillo.localhost/`, whose requests it answers with
-`Quillo.request`: a `.localhost` name never leads to the network. Links to other sites
+`Quillo.ask`: a `.localhost` name never leads to the network. Links to other sites
 open in the browser, but for app.toml's `site`, whose pages stay in the web view, and
 frames, which load where they are; the back button goes back in the program's pages first.
 The web view may use cleartext HTTP nowhere (res/xml/network_security_config.xml); the
@@ -465,7 +482,6 @@ Reaching a server (Q-414):
 - Compiled numbers: iOS forbids writable code, so there is no JIT (built without the `jit`
   feature); the interpreter runs everything.
 - Channels over WebTransport: pages use the app's bridge.
-- A `stream` route's answer sent in parts: it arrives whole.
 - Service workers: none runs on the app's scheme.
 - `.qwer` plugins built at run time: there is no compiler on a phone. Linking plugins into
   the app at build time is planned.

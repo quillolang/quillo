@@ -428,8 +428,17 @@ the program sees is what a server sees, but:
   replaced the app's page on iOS, with no way back.
 - Jobs, ticks (`every` on the server) and calls made `later` reach the program with no
   connection to itself.
-- A `stream` route's answer arrives whole, when it ends: the shells hand an answer over in
-  one piece.
+- In a phone app a `stream` route's answer reaches the page as it is made *(since 0.9.9)*, and
+  the program waits for a page that reads slower, with no more than 256 KB waiting. Other
+  requests go on meanwhile, but for a stream sent inside `db.transaction` on SQLite, which holds
+  the program for a second at most and then ends. A page that leaves ends its stream at the next
+  `send`. On Android a script's `fetch` and an `EventSource` get the parts; a page, an image or an
+  `XMLHttpRequest` is handed on 2 KB at a time, so the last of a part, up to that much, waits for
+  what follows it. In the window of `quillo app`, an answer still
+  arrives whole, when it ends.
+- Android may end the web view's process, for its memory above all: the app stays open and shows
+  the page again, with its history, as on iOS *(since 0.9.9)*. What a page held only in its
+  script is gone, as after a reload.
 - Service workers do not run on a custom scheme: a program's own will not start, and
   Quillo's is not offered there. A route tagged `offline` is served as any other (the
   program is on the device, so its pages open offline anyway), and `notification.ask`
@@ -13506,7 +13515,7 @@ does not do it today; the way around it follows.
 - phone apps in the stores: uploads to the App Store and Google Play, HarmonyOS NEXT,
   `.qwer` plugins linked into the app, and work while the app is in the background
 - `quillo app` without a socket run on Windows and Linux (the code is wry's on all three;
-  only macOS has run), and a `stream` route's answer sent in parts to an app's web view
+  only macOS has run), and a `stream` route's answer sent in parts to its window
 - `quillo build` making a program's `build` declarations ahead of time
 - built-in gRPC server and client (Protobuf service routing and client calls; use `quillo install grpc` for external gRPC calls or `http.*` with HTTP/2 + `trailers`)
 - notifications in the phone apps through Apple's and Google's push services (APNs and FCM:

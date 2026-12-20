@@ -23,6 +23,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// Where an answer goes: its head, then its body (in parts when it is made as it goes), then
 /// its end. `body` gives false when the page has gone, and nothing more is made.
@@ -30,6 +31,27 @@ pub trait Reply: Send {
     fn head(&mut self, status: u16, headers: &[(String, String)]);
     fn body(&mut self, part: &[u8]) -> bool;
     fn end(&mut self);
+
+    /// Said before the head of an answer that is made as it goes and has no known length: a
+    /// `stream`, `events`, a page with waiting parts.
+    fn as_it_goes(&mut self) {}
+
+    /// How many bytes `body` was given that the page has not taken yet: none, for a reply that
+    /// takes all at once (FEEDBACK111.md, Q-1751; branch phone-stream).
+    fn waiting(&self) -> usize {
+        0
+    }
+
+    /// Waits until no more than `most` bytes are waiting, for as long as `within` says (with no
+    /// limit for None); false when the page has gone, or has not taken enough by then.
+    fn drain(&mut self, _most: usize, _within: Option<Duration>) -> bool {
+        true
+    }
+
+    /// What to do once the page has gone, for an answer with nothing to send just then: `body`
+    /// tells it only when there is a part to give. Done at once when it has gone already; the
+    /// last one given counts.
+    fn on_gone(&mut self, _then: Box<dyn FnOnce() + Send>) {}
 }
 
 /// A message on a connection: text, bytes, or its end.
@@ -119,7 +141,7 @@ fn own_page(p: &str) -> bool {
 /// so long-lived streamed routes (`stream(...)`) cannot starve the WebView (FEEDBACK92.md, Q-1421).
 const WORKERS: usize = 4;
 const MAX_WORKERS: usize = 64;
-const EXTRA_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const EXTRA_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Program {
     /// Copies the program bundled at `bundle` into `<data>/app` (see `mobile::sync`), loads
@@ -168,6 +190,7 @@ impl Program {
     /// A program already loaded (`quillo app`), its lock given up; the jar kept in `jar_file`.
     pub fn of(app: App, jar_file: Option<PathBuf>) -> Program {
         crate::value::SERVING.store(true, SeqCst);
+        crate::statics::IN_APP.store(true, SeqCst);
         crate::value::HIDING.store(!app.watch, SeqCst);
         crate::server::SHOW_ERRORS.store(app.watch, SeqCst);
         let jar = jar_file.as_deref().map(Jar::read).unwrap_or_default();
@@ -251,8 +274,17 @@ impl Program {
             return;
         }
         self.inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add_to(&mut req);
-        self.inner.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back((req, reply));
-        if self.inner.idle_workers.load(SeqCst) == 0 && !self.inner.stopping.load(SeqCst) {
+        // One more thread when the idle ones are fewer than the requests waiting for one, both
+        // counted under the queue's lock: each of several requests at once saw the same idle
+        // thread and left it to that, so the ones past the idle threads waited until an answer
+        // ended, for good behind streams whose page did not read (found by its test;
+        // FEEDBACK111.md, Q-1751; branch phone-stream).
+        let more = {
+            let mut q = self.inner.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.push_back((req, reply));
+            q.len() > self.inner.idle_workers.load(SeqCst)
+        };
+        if more && !self.inner.stopping.load(SeqCst) {
             let mut cur = self.inner.total_workers.load(SeqCst);
             while cur < MAX_WORKERS {
                 match self.inner.total_workers.compare_exchange_weak(cur, cur + 1, SeqCst, SeqCst) {
@@ -280,6 +312,14 @@ impl Program {
         let (tx, rx) = std::sync::mpsc::channel();
         self.request(req, Box::new(Whole { status: 0, headers: Vec::new(), body: Vec::new(), done: Some(tx) }));
         rx.recv().unwrap_or_else(|_| crate::server::plain_response(500, "the program stopped\n"))
+    }
+
+    /// `request`, its answer taken in parts as they are made, by a shell that hands them to its
+    /// web view.
+    pub fn request_parts(&self, req: HttpRequest) -> Parts {
+        let flow = Arc::new(Flow::default());
+        self.request(req, Box::new(Given(flow.clone())));
+        Parts(flow)
     }
 
     /// A form the scheme cannot carry, sent through the bridge: answered now and kept, so that
@@ -458,6 +498,43 @@ struct ReplySink<'a> {
     gone: bool,
     /// The request's path, whose folder a cookie with no `Path` is for.
     asked: &'a str,
+    /// How long it has waited for its page in place, holding the program (`room`).
+    waited: Duration,
+}
+
+impl ReplySink<'_> {
+    /// Waits for a page that reads slower than its answer is made. The program's lock is given
+    /// up meanwhile, as a server's stream gives up its turn: held, one page that stopped reading
+    /// would have stopped every other request of the app (FEEDBACK111.md, Q-1751; branch
+    /// phone-stream). Inside a SQLite transaction it cannot be given up, as another request would
+    /// run its SQL in it: there the server's bounds hold (`httpd::HELD_OUTPUT`, `HELD_WAIT`).
+    fn room(&mut self) -> bool {
+        if crate::httpd::held() {
+            let most = (crate::httpd::HELD_OUTPUT as u64).min(crate::httpd::value_most()) as usize;
+            if self.reply.waiting() <= most {
+                return true;
+            }
+            let began = Instant::now();
+            let taken = self.reply.drain(most, Some(crate::httpd::HELD_WAIT.saturating_sub(self.waited)));
+            self.waited += began.elapsed();
+            return taken;
+        }
+        if self.reply.waiting() <= PARTS_WAITING {
+            return true;
+        }
+        // Takes the lock back even if the wait panics: the worker gives back a lock it holds.
+        struct Relock<'a>(&'a crate::shared::Gil);
+        impl Drop for Relock<'_> {
+            fn drop(&mut self) {
+                self.0.acquire();
+            }
+        }
+        // Not counted as the program computing (`--max-compute`, the watchdog).
+        let _paused = crate::httpd::pause_watched();
+        self.inner.app.shared().gil.release();
+        let _relock = Relock(&self.inner.app.shared().gil);
+        self.reply.drain(PARTS_WAITING, None)
+    }
 }
 
 impl crate::stream::Sink for ReplySink<'_> {
@@ -469,6 +546,7 @@ impl crate::stream::Sink for ReplySink<'_> {
         self.inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_from(resp, self.asked, self.inner.jar_file.as_deref());
         // Not those the program sent none of (FEEDBACK55.md, Q-710; branch feedback55).
         let headers: Vec<(String, String)> = resp.headers.iter().filter(|(_, v)| v != crate::server::DROPPED).cloned().collect();
+        self.reply.as_it_goes();
         self.reply.head(resp.status, &headers);
         true
     }
@@ -477,7 +555,7 @@ impl crate::stream::Sink for ReplySink<'_> {
         if self.gone {
             return false;
         }
-        self.gone = !self.reply.body(data);
+        self.gone = !self.reply.body(data) || !self.room();
         !self.gone
     }
 }
@@ -501,7 +579,7 @@ fn watched_answer(inner: &Inner, worker: &mut Worker, req: HttpRequest, sink: Op
 fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, mut reply: Box<dyn Reply>) {
     inner.app.shared().gil.acquire();
     let asked = req.url.clone();
-    let mut sink = ReplySink { reply: &mut *reply, inner, gone: false, asked: &asked };
+    let mut sink = ReplySink { reply: &mut *reply, inner, gone: false, asked: &asked, waited: Duration::ZERO };
     let got = watched_answer(inner, worker, req, Some(&mut sink));
     drop(sink);
     inner.app.shared().gil.release();
@@ -619,6 +697,14 @@ fn send_whole(reply: &mut dyn Reply, resp: &HttpResponse) {
 /// An HTTP answer read from a socket, to `reply`: its head, then its body by its length, in
 /// chunks, or until the end.
 fn relay(mut from: Pipe, reply: &mut dyn Reply, inner: &Inner, asked: &str) {
+    // A page that leaves ends what is read for it, also while nothing comes: an answer that is
+    // quiet for long kept its thread and the program's end of it until it spoke again
+    // (FEEDBACK111.md, Q-1751; branch phone-stream).
+    if let Ok(end) = from.try_clone() {
+        reply.on_gone(Box::new(move || {
+            let _ = end.shutdown(std::net::Shutdown::Both);
+        }));
+    }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16 << 10];
     let (head_len, status, headers) = loop {
@@ -640,8 +726,11 @@ fn relay(mut from: Pipe, reply: &mut dyn Reply, inner: &Inner, asked: &str) {
     let resp = HttpResponse { status, headers: headers.clone(), body: Vec::new() };
     inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_from(&resp, asked, inner.jar_file.as_deref());
     let shown: Vec<(String, String)> = headers.iter().filter(|(k, _)| k != "transfer-encoding" && k != "connection").cloned().collect();
-    reply.head(status, &shown);
     let header = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+    if header("content-length").is_none() {
+        reply.as_it_goes();
+    }
+    reply.head(status, &shown);
     let mut rest = buf.split_off(head_len);
     let chunked = header("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked"));
     let mut left = header("content-length").and_then(|l| l.trim().parse::<usize>().ok());
@@ -662,7 +751,7 @@ fn relay(mut from: Pipe, reply: &mut dyn Reply, inner: &Inner, asked: &str) {
                 if rest.len() < eol + 2 + size + 2 {
                     break;
                 }
-                if !reply.body(&rest[eol + 2..eol + 2 + size]) {
+                if !reply.body(&rest[eol + 2..eol + 2 + size]) || !reply.drain(PARTS_WAITING, None) {
                     let _ = from.shutdown(std::net::Shutdown::Both);
                     return;
                 }
@@ -670,7 +759,7 @@ fn relay(mut from: Pipe, reply: &mut dyn Reply, inner: &Inner, asked: &str) {
             }
         } else if !rest.is_empty() {
             let take = left.map_or(rest.len(), |l| l.min(rest.len()));
-            if !reply.body(&rest[..take]) {
+            if !reply.body(&rest[..take]) || !reply.drain(PARTS_WAITING, None) {
                 let _ = from.shutdown(std::net::Shutdown::Both);
                 return;
             }
@@ -848,6 +937,22 @@ impl Reply for Carried {
             self.to.end();
         }
     }
+
+    fn as_it_goes(&mut self) {
+        self.to.as_it_goes()
+    }
+
+    fn waiting(&self) -> usize {
+        self.to.waiting()
+    }
+
+    fn drain(&mut self, most: usize, within: Option<Duration>) -> bool {
+        self.to.drain(most, within)
+    }
+
+    fn on_gone(&mut self, then: Box<dyn FnOnce() + Send>) {
+        self.to.on_gone(then)
+    }
 }
 
 /// Whether an `Accept` header names a page first: `text/html`, then the end, a comma, a
@@ -890,6 +995,199 @@ impl Reply for Whole {
         if let Some(tx) = self.done.take() {
             let _ = tx.send(HttpResponse { status: self.status, headers: std::mem::take(&mut self.headers), body: std::mem::take(&mut self.body) });
         }
+    }
+}
+
+// ---- an answer taken in parts ---------------------------------------------------------------
+//
+// Every shell took an answer whole: a `stream` route showed nothing until it ended, one that
+// never ends never answered, and a large file was in memory two or three times. A shell takes
+// the parts now as the program makes them, and the program waits for a page that is slower
+// (FEEDBACK111.md, Q-1751; branch phone-stream).
+
+/// How many bytes of an answer may wait for the page before the program waits too. A part goes
+/// in whatever its size, so an answer made whole never waits.
+const PARTS_WAITING: usize = 256 << 10;
+
+/// An answer on its way from the program to a page.
+#[derive(Default)]
+struct Flow {
+    now: Mutex<Flowing>,
+    /// Something came: the head, a part, the end.
+    came: Condvar,
+    /// Something was taken, or the page has gone.
+    taken: Condvar,
+}
+
+#[derive(Default)]
+struct Flowing {
+    head: Option<(u16, Vec<(String, String)>)>,
+    as_it_goes: bool,
+    parts: VecDeque<Vec<u8>>,
+    /// How much of the first part was taken.
+    at: usize,
+    /// How many bytes wait in `parts`.
+    waiting: usize,
+    ended: bool,
+    gone: bool,
+    then: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Flow {
+    fn now(&self) -> std::sync::MutexGuard<'_, Flowing> {
+        self.now.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The answer is over, said once; one that never had a head is an error.
+    fn over(&self) {
+        let mut f = self.now();
+        f.head.get_or_insert_with(|| (500, Vec::new()));
+        f.ended = true;
+        f.then = None;
+        drop(f);
+        self.came.notify_all();
+    }
+}
+
+/// The program's end of a `Flow`.
+struct Given(Arc<Flow>);
+
+impl Reply for Given {
+    fn head(&mut self, status: u16, headers: &[(String, String)]) {
+        self.0.now().head = Some((status, headers.to_vec()));
+        self.0.came.notify_all();
+    }
+
+    fn body(&mut self, part: &[u8]) -> bool {
+        let mut f = self.0.now();
+        if f.gone {
+            return false;
+        }
+        if !part.is_empty() {
+            f.waiting += part.len();
+            f.parts.push_back(part.to_vec());
+            drop(f);
+            self.0.came.notify_all();
+        }
+        true
+    }
+
+    fn end(&mut self) {
+        self.0.over();
+    }
+
+    fn as_it_goes(&mut self) {
+        self.0.now().as_it_goes = true;
+    }
+
+    fn waiting(&self) -> usize {
+        self.0.now().waiting
+    }
+
+    fn drain(&mut self, most: usize, within: Option<Duration>) -> bool {
+        let full = |f: &mut Flowing| !f.gone && f.waiting > most;
+        let f = self.0.now();
+        let f = match within {
+            None => self.0.taken.wait_while(f, full).unwrap_or_else(std::sync::PoisonError::into_inner),
+            Some(t) => self.0.taken.wait_timeout_while(f, t, full).unwrap_or_else(std::sync::PoisonError::into_inner).0,
+        };
+        !f.gone && f.waiting <= most
+    }
+
+    fn on_gone(&mut self, then: Box<dyn FnOnce() + Send>) {
+        let mut f = self.0.now();
+        if f.gone {
+            drop(f);
+            return then();
+        }
+        f.then = Some(then);
+    }
+}
+
+/// An answer dropped before its end (its thread failed) ends here, and its page does not wait
+/// for good.
+impl Drop for Given {
+    fn drop(&mut self) {
+        self.0.over();
+    }
+}
+
+/// An answer as a shell takes it, from any of its threads: the head once there is one, then the
+/// parts. Dropping it is leaving it.
+pub struct Parts(Arc<Flow>);
+
+impl Parts {
+    /// An answer already whole.
+    pub fn whole(resp: &HttpResponse) -> Parts {
+        let flow = Arc::new(Flow::default());
+        send_whole(&mut Given(flow.clone()), resp);
+        Parts(flow)
+    }
+
+    /// The status and headers, waiting for them; None once the page has left.
+    pub fn head(&self) -> Option<(u16, Vec<(String, String)>)> {
+        let f = self.0.came.wait_while(self.0.now(), |f| f.head.is_none() && !f.gone).unwrap_or_else(std::sync::PoisonError::into_inner);
+        if f.gone { None } else { f.head.clone() }
+    }
+
+    /// Whether the answer is made as it goes, with no known length: known once it has a head.
+    pub fn as_it_goes(&self) -> bool {
+        self.0.now().as_it_goes
+    }
+
+    /// The next bytes of the body into `to`, as many as are there, and how many; 0 at the end and
+    /// once the page has left. With none there yet, it waits for some, or with no `wait` it
+    /// gives None.
+    pub fn read(&self, to: &mut [u8], wait: bool) -> Option<usize> {
+        let mut f = self.0.now();
+        if wait {
+            f = self.0.came.wait_while(f, |f| f.parts.is_empty() && !f.ended && !f.gone).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if f.parts.is_empty() && !f.ended && !f.gone {
+            return None;
+        }
+        let mut n = 0;
+        while n < to.len() {
+            let at = f.at;
+            let Some(part) = f.parts.front() else { break };
+            let take = (part.len() - at).min(to.len() - n);
+            to[n..n + take].copy_from_slice(&part[at..at + take]);
+            n += take;
+            if at + take == part.len() {
+                f.parts.pop_front();
+                f.at = 0;
+            } else {
+                f.at += take;
+            }
+        }
+        f.waiting -= n;
+        drop(f);
+        if n > 0 {
+            self.0.taken.notify_all();
+        }
+        Some(n)
+    }
+
+    /// The page has left: nothing more is made for it, and whoever waits for a part of it is
+    /// told there is none.
+    pub fn stop(&self) {
+        let mut f = self.0.now();
+        f.gone = true;
+        f.parts.clear();
+        (f.at, f.waiting) = (0, 0);
+        let then = f.then.take();
+        drop(f);
+        self.0.came.notify_all();
+        self.0.taken.notify_all();
+        if let Some(then) = then {
+            then();
+        }
+    }
+}
+
+impl Drop for Parts {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1174,12 +1472,42 @@ pub const SHELL_JS: &str = r#"(() => {
   // What a signal that has aborted ends a `fetch` with: its own reason (a `TimeoutError` for
   // `AbortSignal.timeout`, which the runtime's `timeout:` reads), as the web view's `fetch` does.
   const gave = (signal) => signal.reason || new DOMException("aborted", "AbortError");
+  // An answer made as it goes, where the web view keeps a small part from a script until 2 KB
+  // have come or the end (Android's does): the app's side answers with the head and a key, and each
+  // part is asked for by that key as the script reads it, which waits for one to be made. Left
+  // when the script cancels it, or its signal aborts (FEEDBACK111.md, Q-1751; branch
+  // phone-stream).
+  const inParts = (r, signal) => {
+    const key = r.headers.get("x-quillo-parts");
+    if (!key) return r;
+    const at = location.origin + "/_quillo/part/" + key;
+    let over = false;
+    const stop = () => { over = true; realFetch(at + "?stop").catch(() => {}); };
+    const headers = new Headers(r.headers);
+    headers.delete("x-quillo-parts");
+    const made = (body) => from(new Response(body, { status: r.status, statusText: r.statusText, headers }), r.url, r.redirected);
+    if (r.status === 204 || r.status === 205 || r.status === 304) { stop(); return made(null); }
+    return made(new ReadableStream({
+      start(to) {
+        if (!signal) return;
+        const left = () => { if (over) return; stop(); to.error(gave(signal)); };
+        if (signal.aborted) left(); else signal.addEventListener("abort", left, { once: true });
+      },
+      async pull(to) {
+        const p = await realFetch(at);
+        const part = p.status === 200 ? new Uint8Array(await p.arrayBuffer()) : null;
+        if (over) return;
+        if (part && part.length) to.enqueue(part); else { over = true; to.close(); }
+      },
+      cancel: stop,
+    }, { highWaterMark: 0 }));
+  };
   // One request to the program: over the bridge where the scheme carries no body and there is
   // one, else by the scheme. `x-quillo-fetch` asks for a redirect by name (`x-quillo-redirect`,
   // see `Carried`), since no web view gives a script one to follow.
   const once = (url, method, headers, buf, init) => {
     headers = Object.assign({}, headers, { "x-quillo-fetch": "follow" });
-    if (buf === null || bodies === "bytes") return realFetch(url, Object.assign({}, init, { method, headers, body: buf === null ? undefined : buf }));
+    if (buf === null || bodies === "bytes") return realFetch(url, Object.assign({}, init, { method, headers, body: buf === null ? undefined : buf })).then((r) => inParts(r, init.signal));
     const id = next++;
     return new Promise((ok, no) => {
       waiting.set(id, { ok, no, url });
@@ -1281,8 +1609,75 @@ pub const SHELL_JS: &str = r#"(() => {
   document.addEventListener("quillo-wire-receive", (e) => wire.receive(e.detail));
   // The page's own scripts' `fetch` goes the same way: where the scheme carries no body
   // (Android) its bodies would arrive empty, and in every app a redirect would not be followed
-  // (FEEDBACK123.md, Q-1992; branch feedback123-130). The one thing this changes on `window`.
+  // (FEEDBACK123.md, Q-1992; branch feedback123-130). This and `EventSource` below are all it changes on `window`.
   window.fetch = (u, init) => wire.fetch(u, init);
+  // And its `EventSource`, for the program's own addresses, where the web view would keep the
+  // events from it until the answer ended (`inParts`): the same made of `fetch`, as the HTML
+  // standard has it: an answer that ends is asked for again, after the stream's `retry` or 3 s,
+  // with the last event's id; one that is no event stream closes it (FEEDBACK111.md, Q-1751;
+  // branch phone-stream).
+  if (bodies === "bridge" && typeof EventSource === "function") {
+    const Real = EventSource;
+    class Events extends EventTarget {
+      constructor(u, init) {
+        super();
+        const at = new URL(u, document.baseURI || location.href).href;
+        if (!ours(at)) return new Real(u, init);
+        let state = 0, retry = 3000, last = "", gone = new AbortController(), timer = 0;
+        const say = (e) => { const f = this["on" + e.type]; this.dispatchEvent(e); if (typeof f === "function") f.call(this, e); };
+        const read = async () => {
+          const headers = { accept: "text/event-stream" };
+          if (last) headers["last-event-id"] = last;
+          const r = await wire.fetch(at, { headers, cache: "no-store", signal: gone.signal });
+          if (r.status !== 200 || !/^text\/event-stream *(;|$)/i.test(r.headers.get("content-type") || "")) {
+            if (r.body) r.body.cancel().catch(() => {});
+            state = 2;
+            return;
+          }
+          state = 1;
+          say(new Event("open"));
+          const from = r.body.getReader(), text = new TextDecoder();
+          let rest = "", data = [], type = "", id = last;
+          for (;;) {
+            const { done, value } = await from.read();
+            if (done || state === 2) return;
+            rest += text.decode(value, { stream: true });
+            // Whole lines, each ended by a CR LF, an LF or a CR: one CR at the end may be half
+            // of the first, and waits for what follows.
+            for (let m; (m = /\r\n|\n|\r(?!$)/.exec(rest)); ) {
+              const line = rest.slice(0, m.index);
+              rest = rest.slice(m.index + m[0].length);
+              if (line === "") {
+                last = id;
+                if (data.length) say(new MessageEvent(type || "message", { data: data.join("\n"), origin: location.origin, lastEventId: last }));
+                data = []; type = "";
+                if (state === 2) return;
+                continue;
+              }
+              const i = line.indexOf(":");
+              if (i === 0) continue;
+              const name = i < 0 ? line : line.slice(0, i), value = i < 0 ? "" : line.slice(i + 1).replace(/^ /, "");
+              if (name === "data") data.push(value);
+              else if (name === "event") type = value;
+              else if (name === "id") { if (!value.includes("\0")) id = value; }
+              else if (name === "retry" && /^\d+$/.test(value)) retry = +value;
+            }
+          }
+        };
+        const run = () => read().catch(() => {}).then(() => {
+          if (gone.signal.aborted) return;
+          if (state !== 2) { state = 0; timer = setTimeout(run, retry); }
+          say(new Event("error"));
+        });
+        this.onopen = this.onmessage = this.onerror = null;
+        Object.defineProperties(this, { url: { value: at }, withCredentials: { value: !!(init && init.withCredentials) }, readyState: { get: () => state } });
+        this.close = () => { state = 2; clearTimeout(timer); gone.abort(); };
+        run();
+      }
+    }
+    for (const [k, v] of [["CONNECTING", 0], ["OPEN", 1], ["CLOSED", 2]]) { Events[k] = v; Events.prototype[k] = v; }
+    window.EventSource = Events;
+  }
   // A form the scheme cannot carry (every post on Android, one with a file on WebKit): sent
   // through the bridge, its answer kept for the page to go to, as after a post and redirect.
   // Last, once the page's own handlers have run: a form whose `@submit` prevented it was sent
@@ -1542,7 +1937,7 @@ impl Outbox {
     }
 
     /// The first message, waiting up to `within` for one.
-    pub fn take(&self, within: std::time::Duration) -> Option<String> {
+    pub fn take(&self, within: Duration) -> Option<String> {
         let w = self.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut w = self.arrived.wait_timeout_while(w, within, |w| w.0.is_empty()).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         let m = w.0.pop_front()?;
@@ -1587,6 +1982,57 @@ pub fn shell_js(post: &str, bodies: &str) -> String {
 mod tests {
     use super::*;
 
+    /// What reads a detached answer ends when its page leaves, also before its head and while
+    /// nothing comes, and lets go of the program's end of it (FEEDBACK111.md, Q-1751; branch
+    /// phone-stream).
+    #[test]
+    fn a_page_that_leaves_ends_what_reads_a_quiet_answer() {
+        // In a process of its own, as the test of a connection below is.
+        const ALONE: &str = "QUILLO_TEST_LEFT_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "embed::tests::a_page_that_leaves_ends_what_reads_a_quiet_answer";
+            let o = std::process::Command::new(std::env::current_exe().unwrap()).args([name, "--exact", "--nocapture"]).env(ALONE, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&o.stderr));
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("quillo-embed-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bundle")).unwrap();
+        std::fs::write(root.join("bundle/main.qwe"), "route GET / = \"hi\"\n").unwrap();
+        let p = Program::open(&root.join("bundle"), &root.join("data"), "", "{}", "mobile").unwrap();
+        let begun = ["", "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\nfirst", "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nfirst\r\n"];
+        for said in begun {
+            let (ours, mut theirs) = pair().unwrap();
+            theirs.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            theirs.write_all(said.as_bytes()).unwrap();
+            let flow = Arc::new(Flow::default());
+            let page = Parts(flow.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let inner = p.inner.clone();
+            std::thread::spawn(move || {
+                relay(ours, &mut Given(flow), &inner, "/");
+                let _ = tx.send(());
+            });
+            if !said.is_empty() {
+                let mut buf = [0u8; 16];
+                assert_eq!((page.head().unwrap().0, page.read(&mut buf, true)), (200, Some(5)));
+            }
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "it waits for more");
+            page.stop();
+            rx.recv_timeout(Duration::from_secs(30)).expect("it ends with its page");
+            assert_eq!(theirs.read(&mut [0u8; 8]).unwrap(), 0, "the program's end hears of it");
+        }
+        // Told to one that is gone already, it is done at once.
+        let flow = Arc::new(Flow::default());
+        Parts(flow.clone()).stop();
+        let (tx, rx) = std::sync::mpsc::channel();
+        Given(flow).on_gone(Box::new(move || tx.send(()).unwrap()));
+        rx.try_recv().unwrap();
+        p.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn page(text: &str) -> HttpResponse {
         crate::server::plain_response(422, text)
     }
@@ -1617,7 +2063,7 @@ mod tests {
         let p = Program::open(&d.join("bundle"), &d.join("data"), "", "{}", "mobile").unwrap();
         let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
         let to: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m| tx.send(serde_json::from_str(&m).unwrap()).unwrap_or(()));
-        let (wait, quiet) = (std::time::Duration::from_secs(30), std::time::Duration::from_millis(300));
+        let (wait, quiet) = (Duration::from_secs(30), Duration::from_millis(300));
         let conns = || p.inner.conns.lock().unwrap().len();
         for (id, ends) in [(9_000_001u64, false), (9_000_002, true)] {
             let held = BRIDGED.lock().unwrap();
@@ -1626,7 +2072,7 @@ mod tests {
             let by = std::time::Instant::now() + wait;
             while conns() == 0 {
                 assert!(std::time::Instant::now() < by, "never connected");
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(2));
             }
             if ends {
                 std::thread::sleep(quiet);
@@ -1634,7 +2080,7 @@ mod tests {
                     s.shutdown(std::net::Shutdown::Both).unwrap();
                 }
                 while conns() != 0 && std::time::Instant::now() < by {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
             let early = rx.recv_timeout(quiet).ok();
@@ -1652,7 +2098,7 @@ mod tests {
                 assert_eq!(rx.recv_timeout(wait).unwrap()["op"], "closed");
                 while conns() != 0 {
                     assert!(std::time::Instant::now() < by, "never left");
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
         }
