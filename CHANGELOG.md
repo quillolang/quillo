@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.9.7 (2026-12-20)
 
 **Upgrading:** a column declared `json` on SQLite and MariaDB now reads as the map or list it holds, not its text. Take out `json.parse(row.meta)`, which is refused for a value already read, or open the database with `{ raw: true }` to keep the text (`db.open("app.db", { raw: true })`). A table field declared `str` over such a column needs its type changed too. A column declared `decimal(10, 2)` on SQLite reads `9.90m`, not `9.9m`.
 
 A Quillo built from source with `--no-default-features` now has PostgreSQL only with `--features postgres`, as it has MySQL only with `--features mysql`; it was always in. The released builds have both.
+
+A program made with `quillo build --binary` on a Mac with Apple silicon by 0.8.21 to 0.9.6 is worth building again (`Q-2212`, under Fixed).
 
 ### Added
 
@@ -12,7 +14,6 @@ A Quillo built from source with `--no-default-features` now has PostgreSQL only 
 - **`with db.analytics`** (`FEEDBACK43`, `Q-496`) lets a function, a route or a group of routes ask one declared database and no other, in the check and in the run; `with db.main` is the program's own. `with db` is still all of them. A program may declare 55 databases.
 - **A database moves while the program runs** (`FEEDBACK43`, `Q-494`): `db.switch("analytics", url)`, or a changed `ANALYTICS_URL` in the program's `.env` under `--reload`. The new one is opened and migrated first, and a failure leaves the old one in place. Every instance moves, open pages ask again, and an open transaction ends where it began.
 - **A reload reads the program's `.env` again** (`FEEDBACK43`, `Q-494`), and the file's change makes one, under `--reload` and `--watch`. What the environment sets still wins.
-
 - **A row reads the same from every database** (`FEEDBACK43`, `Q-494`). A `json` column is the value it holds on SQLite and MariaDB too, where it was text, and a `decimal(10, 2)` column of SQLite keeps its two decimals. A `timestamp` reads as its database gives it, as before: SQLite compares times as text, so another form would find the wrong rows. `{ raw: true }`, given to `db.open`, `db.connect`, `database` or `db.switch`, gives each database's own forms as before.
 
 ### Fixed

@@ -5,8 +5,8 @@
 > built-in SQLite. There is no package file, no build step and no JavaScript to write.
 > `quillo run` serves the program; `quillo check` checks it without running it.
 
-This is for Quillo 0.9.6. Features marked *(since 0.7)* came in 0.7.0. On an older release,
-read its own: https://quillolang.org/v0.9.5/llms.txt, https://quillolang.org/v0.9.4/llms.txt, https://quillolang.org/v0.9.3/llms.txt, https://quillolang.org/v0.9.2/llms.txt, https://quillolang.org/v0.9.1/llms.txt, https://quillolang.org/v0.9.0/llms.txt, https://quillolang.org/v0.8.30/llms.txt, https://quillolang.org/v0.8.29/llms.txt, https://quillolang.org/v0.8.28/llms.txt, https://quillolang.org/v0.8.27/llms.txt, https://quillolang.org/v0.8.26/llms.txt, https://quillolang.org/v0.8.25/llms.txt, https://quillolang.org/v0.8.24/llms.txt, https://quillolang.org/v0.8.23/llms.txt, https://quillolang.org/v0.8.22/llms.txt, https://quillolang.org/v0.8.21/llms.txt, https://quillolang.org/v0.8.20/llms.txt, https://quillolang.org/v0.8.19/llms.txt, https://quillolang.org/v0.8.18/llms.txt, https://quillolang.org/v0.8.17/llms.txt, https://quillolang.org/v0.8.16/llms.txt, https://quillolang.org/v0.8.15/llms.txt, https://quillolang.org/v0.8.14/llms.txt, https://quillolang.org/v0.8.13/llms.txt, https://quillolang.org/v0.8.12/llms.txt, https://quillolang.org/v0.8.11/llms.txt, https://quillolang.org/v0.8.10/llms.txt, https://quillolang.org/v0.8.9/llms.txt, https://quillolang.org/v0.8.8/llms.txt, https://quillolang.org/v0.8.7/llms.txt, https://quillolang.org/v0.8.6/llms.txt, https://quillolang.org/v0.8.5/llms.txt, https://quillolang.org/v0.8.4/llms.txt, https://quillolang.org/v0.8.3/llms.txt,
+This is for Quillo 0.9.7. Features marked *(since 0.7)* came in 0.7.0. On an older release,
+read its own: https://quillolang.org/v0.9.6/llms.txt, https://quillolang.org/v0.9.5/llms.txt, https://quillolang.org/v0.9.4/llms.txt, https://quillolang.org/v0.9.3/llms.txt, https://quillolang.org/v0.9.2/llms.txt, https://quillolang.org/v0.9.1/llms.txt, https://quillolang.org/v0.9.0/llms.txt, https://quillolang.org/v0.8.30/llms.txt, https://quillolang.org/v0.8.29/llms.txt, https://quillolang.org/v0.8.28/llms.txt, https://quillolang.org/v0.8.27/llms.txt, https://quillolang.org/v0.8.26/llms.txt, https://quillolang.org/v0.8.25/llms.txt, https://quillolang.org/v0.8.24/llms.txt, https://quillolang.org/v0.8.23/llms.txt, https://quillolang.org/v0.8.22/llms.txt, https://quillolang.org/v0.8.21/llms.txt, https://quillolang.org/v0.8.20/llms.txt, https://quillolang.org/v0.8.19/llms.txt, https://quillolang.org/v0.8.18/llms.txt, https://quillolang.org/v0.8.17/llms.txt, https://quillolang.org/v0.8.16/llms.txt, https://quillolang.org/v0.8.15/llms.txt, https://quillolang.org/v0.8.14/llms.txt, https://quillolang.org/v0.8.13/llms.txt, https://quillolang.org/v0.8.12/llms.txt, https://quillolang.org/v0.8.11/llms.txt, https://quillolang.org/v0.8.10/llms.txt, https://quillolang.org/v0.8.9/llms.txt, https://quillolang.org/v0.8.8/llms.txt, https://quillolang.org/v0.8.7/llms.txt, https://quillolang.org/v0.8.6/llms.txt, https://quillolang.org/v0.8.5/llms.txt, https://quillolang.org/v0.8.4/llms.txt, https://quillolang.org/v0.8.3/llms.txt,
 https://quillolang.org/v0.8.2/llms.txt, https://quillolang.org/v0.8.1/llms.txt,
 https://quillolang.org/v0.8.0/llms.txt, https://quillolang.org/v0.7.0/llms.txt or
 https://quillolang.org/v0.6.0/llms.txt.
@@ -393,6 +393,11 @@ db.transaction(() => {
 - A row is a map: `select a.id, b.id` leaves one `id`, so name columns apart with `as`.
 - `last_id` is the one inserted row's id, else `null` (always `null` on PostgreSQL: write
   `insert ... returning id` with `db.one`); `changes` is the rows matched, on every database.
+- A second database is declared by name at the top level *(since 0.9.7)*:
+  `database analytics = env("ANALYTICS_URL")`, then `analytics.query(...)`; the one named
+  `main` is `db`. `with db.analytics` lets a function ask that one alone.
+- A column declared `json` is the map or list it holds, on every database *(since 0.9.7)*: do
+  not `json.parse` it.
 - `db.migrate(dir)` reads a folder inside the program's, as `read_file` does *(since
   0.8.11)*: one outside (`../shared/migrations`, a link out) needs `--allow-path`.
 - `with db` on a function says it uses the database; a function with `with` may do only
