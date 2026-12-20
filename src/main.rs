@@ -2240,7 +2240,10 @@ fn load(path: &Path, o: &RunOptions) -> Result<Option<App>, i32> {
     quillo::service::serve_as(o.service_name.as_deref().unwrap_or(&stem));
     // The files read or tried, watched under --watch while the program does not load
     // (FEEDBACK55.md, Q-836; branch feedback55).
-    let (checked, mut tried) = quillo::error::noting_reads(|| if o.static_check && !o.checked { static_errors(path).map(Some) } else { Ok(o.tools.clone()) });
+    // A program built with `--binary` was checked as it was built, and is not again
+    // (FEEDBACK136.md, Q-2236; branch feedback136). Its tools, if any, `open_door` reads.
+    let check = o.static_check && !o.checked && (o.watch || !quillo::binary::checked_as_built(path));
+    let (checked, mut tried) = quillo::error::noting_reads(|| if check { static_errors(path).map(Some) } else { Ok(o.tools.clone()) });
     // Under a policy's `check = true`, errors stop the start under --watch too (FEEDBACK82.md,
     // Q-1280, found in review; branch feedback82-85).
     if checked.is_err() && (!o.watch || quillo::policy::get().run.check) {

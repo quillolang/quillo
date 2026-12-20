@@ -1,0 +1,8 @@
+// Q-2235 What `quillo build --binary` deploys carries the developer tools: the language server, the debugger, the test runner and the package commands
+// mode: script
+// script: steps.sh
+// open-when: the deployed program carries the language server: yes
+// fixed-when: the deployed program carries the language server: no
+// From FEEDBACK136.md §Q-2235 (found on main, 94f0bb22).
+
+route GET / = "hello"

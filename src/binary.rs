@@ -189,7 +189,21 @@ pub struct PayloadMeta {
     pub archive_sha256: String,
     #[serde(default)]
     pub write_dirs: Vec<String>,
+    /// The program's check passed on the files sealed here, as they are unpacked: a start of them
+    /// does not make it again (`checked_as_built`). None: it does, as with a binary of before
+    /// (FEEDBACK136.md, Q-2236; branch feedback136).
+    #[serde(default)]
+    pub checked: Option<SealedCheck>,
     pub entries: Vec<EntryMeta>,
+}
+
+/// What the check made as a binary was built found, past its having no error (FEEDBACK136.md,
+/// Q-2236; branch feedback136).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedCheck {
+    /// A `quillo.confirmed` held the program, the check read all of it, and no file of it uses a
+    /// name it does not take: what `check::untaken_at_load` asks of a held start.
+    pub held: bool,
 }
 
 pub struct BinaryBuildOptions {
@@ -1046,7 +1060,7 @@ fn without_test_fns(rel: &str, bytes: Vec<u8>, notes: &mut BuildNotes) -> Vec<u8
     }
 }
 
-fn check_program_copy(main: &Path, label: &str) -> Result<(), String> {
+fn check_program_copy(main: &Path, label: &str) -> Result<crate::check::Analysis, String> {
     let mut analysis = crate::check::check_file_opts(main, HashMap::new(), crate::check::Options::plain());
     let reach = crate::confirm::for_check(main, &analysis.parsed);
     analysis.diagnostics.extend(reach);
@@ -1064,7 +1078,27 @@ fn check_program_copy(main: &Path, label: &str) -> Result<(), String> {
             msgs.len()
         ));
     }
-    Ok(())
+    Ok(analysis)
+}
+
+/// What to seal of `a`, the check of the copy to be packed. None, so that each start checks, where
+/// a source is packed as anything but code, which alone is held to its hash as the program starts (a
+/// `.qwe` under `data/`, which the program may write), and where a `quillo.confirmed` holds the program and the check could not
+/// read all of it or found a name not taken, which a held start refuses (FEEDBACK136.md, Q-2236,
+/// Q-2237; branch feedback136).
+fn sealed_check(a: &crate::check::Analysis, collected: &BTreeMap<String, (EntryKind, Vec<u8>, bool)>) -> Option<SealedCheck> {
+    let source = |rel: &str| {
+        let rel = rel.to_ascii_lowercase();
+        rel.ends_with(".qwe") || rel.ends_with(".qwer")
+    };
+    if collected.iter().any(|(rel, (kind, _, _))| *kind != EntryKind::Code && source(rel)) {
+        return None;
+    }
+    let held = collected.contains_key(crate::confirm::FILE);
+    if held && !(a.untaken.is_empty() && a.unread.is_empty()) {
+        return None;
+    }
+    Some(SealedCheck { held })
 }
 
 fn make_staging_dir() -> Result<PathBuf, String> {
@@ -1795,7 +1829,7 @@ pub fn build_binary(main: &Path, opts: BinaryBuildOptions) -> Result<PathBuf, St
         let _ = fs::create_dir_all(stage.join(wd));
     }
     let staged_main = stage.join(&main_rel);
-    check_program_copy(&staged_main, "staged")?;
+    let checked = sealed_check(&check_program_copy(&staged_main, "staged")?, &collected);
 
     // Compute canonical payload + archive SHA-256.
     let mut entries = Vec::with_capacity(collected.len());
@@ -1831,6 +1865,7 @@ pub fn build_binary(main: &Path, opts: BinaryBuildOptions) -> Result<PathBuf, St
         has_qwer,
         archive_sha256,
         write_dirs: write_dirs.into_iter().collect(),
+        checked,
         entries,
     };
 
@@ -2541,6 +2576,12 @@ pub fn maybe_run_embedded(args: &mut Vec<String>) -> Result<Option<i32>, String>
     if let Some(marker) = args.get(1).and_then(|a| a.strip_prefix(CHILD_ARG)).map(str::to_string) {
         args.remove(1);
         let data_dir = child_marker_ok(&meta, &marker, args)?;
+        // The check made as it was built, for a start of the program itself by the Quillo that made
+        // it: a service `--split` starts is another program, checked by its app. The files are the
+        // payload's byte for byte (`child_marker_ok`; FEEDBACK136.md, Q-2236; branch feedback136).
+        if let Some(c) = meta.checked.filter(|_| meta.quillo_version == env!("CARGO_PKG_VERSION")) {
+            let _ = CHECKED.set((crate::modules::key(&data_dir.join(&meta.main)), c));
+        }
         let _ = VERIFIED.set((data_dir, meta.archive_sha256.clone()));
         // What the payload holds, by its hash: a `.quillo/client` this binary carries is trusted
         // as the payload's own, as no key of the machine that built it is here (FEEDBACK107.md,
@@ -2638,6 +2679,22 @@ pub fn maybe_run_embedded(args: &mut Vec<String>) -> Result<Option<i32>, String>
 /// The data folder and payload hash of a `quillo run` started by this binary's launcher, once
 /// its marker is checked: what `spawn_marker` issues markers from.
 static VERIFIED: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
+
+/// The program of the verified payload, and what its check found as it was built.
+static CHECKED: std::sync::OnceLock<(PathBuf, SealedCheck)> = std::sync::OnceLock::new();
+
+/// Whether the check of the program at `main` was made as this binary was built, on the files it
+/// starts, under what it starts under: a policy or `--secure` may ask for more than the build did,
+/// and a hold that was not there then, or no longer is, asks for something else, so each is
+/// checked as before. A start said every warning the build had said, and took 17 ms more for a
+/// program of cms's size (FEEDBACK136.md, Q-2236; branch feedback136).
+pub fn checked_as_built(main: &Path) -> bool {
+    let Some((key, c)) = CHECKED.get() else { return false };
+    *key == crate::modules::key(main)
+        && c.held == crate::confirm::held()
+        && !crate::policy::secure()
+        && crate::policy::get().files.is_empty()
+}
 
 /// The SHA-256 of each file the verified payload holds, by its path in the data folder.
 static PACKED: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
@@ -2749,6 +2806,39 @@ fn child_marker_ok(meta: &PayloadMeta, marker: &str, args: &[String]) -> Result<
 mod tests {
     use super::*;
     use crate::signed::Keys;
+
+    /// A binary built before its check was sealed in has none, and each start of it checks
+    /// (FEEDBACK136.md, Q-2236; branch feedback136).
+    #[test]
+    fn a_payload_of_before_has_no_check() {
+        let old = r#"{"format":FORMAT,"quillo_version":"0.9.7","target":"t","main":"main.qwe","archive_sha256":"","entries":[]}"#.replace("FORMAT", &FORMAT_VERSION.to_string());
+        let mut meta: PayloadMeta = serde_json::from_str(&old).unwrap();
+        assert_eq!(meta.checked, None);
+        meta.checked = Some(SealedCheck { held: true });
+        let packed = pack_payload(&meta, b"").unwrap();
+        assert_eq!(parse_payload_header(&packed).unwrap().0.checked, Some(SealedCheck { held: true }));
+    }
+
+    /// What is sealed of a check: nothing where a source is not packed as code, or where a held
+    /// start would refuse what the check found (FEEDBACK136.md, Q-2236, Q-2237; branch feedback136).
+    #[test]
+    fn a_check_is_sealed_where_a_start_could_find_nothing_new() {
+        let packed = |files: &[(&str, EntryKind)]| files.iter().map(|(rel, kind)| (rel.to_string(), (*kind, Vec::new(), false))).collect::<BTreeMap<_, _>>();
+        let main = ("main.qwe", EntryKind::Code);
+        let clean = crate::check::Analysis::default();
+        assert_eq!(sealed_check(&clean, &packed(&[main, ("data/app.db", EntryKind::Data), ("logo.png", EntryKind::Asset)])), Some(SealedCheck { held: false }));
+        assert_eq!(sealed_check(&clean, &packed(&[main, ("data/w.qwe", EntryKind::Data)])), None);
+        assert_eq!(sealed_check(&clean, &packed(&[main, ("public/W.QWER", EntryKind::Asset)])), None);
+        let held = packed(&[main, (crate::confirm::FILE, EntryKind::Code)]);
+        assert_eq!(sealed_check(&clean, &held), Some(SealedCheck { held: true }));
+        let said = crate::check::Diagnostic { kind: crate::check::Concern::Plain, file: "k.qwe".into(), line: 1, severity: crate::check::Severity::Warning, message: "m".into() };
+        let untaken = crate::check::Analysis { untaken: vec![said.clone()], ..Default::default() };
+        let unread = crate::check::Analysis { unread: vec![(said, "split it".into())], ..Default::default() };
+        for a in [&untaken, &unread] {
+            assert_eq!(sealed_check(a, &held), None);
+            assert_eq!(sealed_check(a, &packed(&[main])), Some(SealedCheck { held: false }));
+        }
+    }
 
     /// A Mach-O header for `cpu` with one segment of the sections whose contents are at `at`, and
     /// 4 KB in all.
