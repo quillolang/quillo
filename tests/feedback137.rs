@@ -44,7 +44,8 @@ const SET: &[&str] = &[
     "pragma key = 'ключ 🔑'",
 ];
 
-/// Those that change one.
+/// Those that change one, which SQLCipher takes on a database opened with its passphrase.
+#[cfg_attr(feature = "sqlcipher", allow(dead_code))]
 const CHANGE: &[&str] = &["pragma rekey = 'new'", "pragma REKEY = 'new'", "pragma hexrekey = '00112233'", "pragma textrekey = 'new'"];
 
 #[test]
@@ -98,4 +99,157 @@ fn other_pragmas_and_names_like_key_still_run() {
     assert_eq!(eval(&mut it, "db.query(\"pragma cipher_version\")"), "[]");
     assert!(!eval(&mut it, "db.exec(\"insert into key (key) values ('k')\")").starts_with("err("));
     assert_eq!(eval(&mut it, "db.one(\"select count(*) as n from key where key = 'k'\").n"), "1");
+}
+
+// Q-2255: `db.open(path, { passphrase })`.
+
+/// What a program sees of a call that stops it, or of a value it gets.
+fn tried(it: &mut Interp, e: &str) -> String {
+    eval(it, e)
+}
+
+#[test]
+#[cfg(not(feature = "sqlcipher"))]
+fn a_passphrase_stops_a_build_without_sqlcipher_and_no_file_is_made() {
+    let d = dir("no-cipher");
+    let mut it = Interp::new(&d);
+    for call in [
+        "db.open(\"secure.db\", { passphrase: \"right\" })",
+        "db.connect(\"secure.db\", { passphrase: \"right\" })",
+        "db.open(\"t/{tenant}.db\", { passphrase: \"right\" })",
+        "db.open(\":memory:\", { passphrase: \"right\" })",
+        // Each of these too: what was asked was an encrypted file.
+        "db.open(\"secure.db\", { passphrase: null })",
+        "db.open(\"secure.db\", { passphrase: \"\" })",
+        "db.open(\"secure.db\", { passphrase: 7 })",
+        "db.open(\"secure.db\", { raw: true, passphrase: \"right\" })",
+    ] {
+        let got = tried(&mut it, call);
+        let f = if call.starts_with("db.connect") { "db.connect" } else { "db.open" };
+        assert_eq!(
+            got,
+            format!("ERROR: `{}`'s `passphrase` needs a Quillo built with SQLCipher (`cargo build --release --features sqlcipher`): this one cannot encrypt a database, and would open it unencrypted", f),
+            "{}",
+            call
+        );
+    }
+    assert!(!d.join("secure.db").exists() && !d.join("t").exists(), "nothing was made");
+    // A declared database stops the program as it loads.
+    let e = Interp::new(&d).load_source("database vault = \"vault.db\", { passphrase: \"right\" }\n", "app.qwe").err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("app.qwe:1: `database vault`'s `passphrase` needs a Quillo built with SQLCipher"), "{}", e);
+    assert!(!d.join("vault.db").exists());
+    // Another option is named with the three it has.
+    assert!(tried(&mut it, "db.open(\"secure.db\", { password: \"right\" })").contains("has no option `password` (replicas, raw, passphrase)"));
+}
+
+#[cfg(feature = "sqlcipher")]
+mod cipher {
+    use super::*;
+
+    fn contains(p: &Path, what: &[u8]) -> bool {
+        std::fs::read(p).is_ok_and(|b| b.windows(what.len()).any(|w| w == what))
+    }
+
+    #[test]
+    fn a_database_opened_with_a_passphrase_is_encrypted_and_opens_again_with_it() {
+        let d = dir("cipher-roundtrip");
+        let mut it = load(&d, "db.open(\"secure.db\", { passphrase: \"right horse\" })\ndb.exec(\"create table t (s text)\")\ndb.exec(\"insert into t values ('FINDME-SECRET')\")\n");
+        // While open: the database and its write-ahead log.
+        assert!(!plain_file(&d.join("secure.db")) && !contains(&d.join("secure.db"), b"FINDME-SECRET") && !contains(&d.join("secure.db-wal"), b"FINDME-SECRET"));
+        // A copy is encrypted with the same key.
+        // A path in SQL counts from the process's folder (USERGUIDE.md), so this one is whole.
+        let copy = d.join("copy.db");
+        assert_eq!(tried(&mut it, &format!("db.exec(\"vacuum into '{}'\")", copy.display())), "{ changes: 0, last_id: null }");
+        assert!(!plain_file(&d.join("copy.db")) && !contains(&d.join("copy.db"), b"FINDME-SECRET"));
+        // A key changed with `rekey`, on a database opened with its passphrase.
+        drop(it);
+        let mut it = load(&d, "db.open(\"copy.db\", { passphrase: \"right horse\" })\n");
+        assert_eq!(tried(&mut it, "is_err(db.exec(\"pragma rekey = 'another'\"))"), "false");
+        assert_eq!(tried(&mut it, "db.one(\"select s from t\").s"), r#""FINDME-SECRET""#);
+        drop(it);
+        let mut it = load(&d, "db.open(\"copy.db\", { passphrase: \"another\" })\n");
+        assert_eq!(tried(&mut it, "db.one(\"select s from t\").s"), r#""FINDME-SECRET""#);
+        drop(it);
+        let mut it = load(&d, "db.open(\"secure.db\", { passphrase: \"right horse\" })\n");
+        assert_eq!(tried(&mut it, "db.one(\"select s from t\").s"), r#""FINDME-SECRET""#);
+        // Key pragmas are refused here too: the file was read as it opened.
+        for sql in SET {
+            let got = tried(&mut it, &format!("db.exec({:?})", sql));
+            assert!(got.contains("comes too late: the database is read as it opens") && got.contains("passphrase: ..."), "{}: {}", sql, got);
+            assert!(!got.contains("right") && !got.contains("ключ"), "{}", got);
+        }
+        assert_eq!(tried(&mut it, "db.one(\"select s from t\").s"), r#""FINDME-SECRET""#, "the key is as it was");
+    }
+
+    #[test]
+    fn a_wrong_passphrase_none_or_one_for_a_plain_file_is_said_without_the_passphrase() {
+        let d = dir("cipher-wrong");
+        drop(load(&d, "db.open(\"secure.db\", { passphrase: \"right\" })\ndb.exec(\"create table t (s text)\")\ndb.open(\"plain.db\")\ndb.exec(\"create table t (s text)\")\n"));
+        assert!(plain_file(&d.join("plain.db")) && !plain_file(&d.join("secure.db")));
+        let mut it = Interp::new(&d);
+        let wrong = tried(&mut it, "db.open(\"secure.db\", { passphrase: \"wrong guess\" })");
+        assert_eq!(wrong, r#"err("db: secure.db: the passphrase is wrong, or the file is not an encrypted database (one not encrypted opens without a passphrase)")"#);
+        assert_eq!(tried(&mut it, "db.open(\"secure.db\")"), r#"err("db: secure.db is not a SQLite database, or is encrypted and needs its passphrase: db.open(path, { passphrase: ... })")"#);
+        assert!(tried(&mut it, "db.open(\"plain.db\", { passphrase: \"right\" })").contains("plain.db: the passphrase is wrong, or the file is not an encrypted database"));
+        // Nothing was changed by the tries: each opens as it was made.
+        assert_eq!(tried(&mut it, "is_err(db.open(\"secure.db\", { passphrase: \"right\" }))"), "false");
+        assert_eq!(tried(&mut it, "is_err(db.open(\"plain.db\"))"), "false");
+        assert!(plain_file(&d.join("plain.db")));
+    }
+
+    #[test]
+    fn a_passphrase_that_cannot_encrypt_stops_the_program_before_any_file_is_made() {
+        let d = dir("cipher-bad");
+        let mut it = Interp::new(&d);
+        for (opts, why) in [
+            ("{ passphrase: null }", "`db.open`'s `passphrase` is null (`env(...)` is null where the variable is not set): the database is not opened unencrypted"),
+            ("{ passphrase: env(\"FEEDBACK137_NOT_SET\") }", "`db.open`'s `passphrase` is null"),
+            ("{ passphrase: \"\" }", "`db.open`'s `passphrase` is empty: the database is not opened unencrypted"),
+            ("{ passphrase: 7 }", "`db.open`'s `passphrase` is text, got int"),
+            ("{ passphrase: [\"right\"] }", "`db.open`'s `passphrase` is text, got list"),
+            ("{ passphrase: repeat(\"é\", 524288) + \"x\" }", "`db.open`'s `passphrase` is longer than 1 MiB (1048577 bytes)"),
+        ] {
+            let got = tried(&mut it, &format!("db.open(\"secure.db\", {})", opts));
+            assert!(got.starts_with(&format!("ERROR: {}", why)), "{}: {}", opts, got);
+        }
+        assert!(!d.join("secure.db").exists());
+        // A server's database: refused, its URL's password not said, nor the passphrase.
+        for url in ["postgres://u:pw-secret@127.0.0.1:1/app", "mysql://u:pw-secret@127.0.0.1:1/app"] {
+            let got = tried(&mut it, &format!("db.open({:?}, {{ passphrase: \"right\" }})", url));
+            assert!(got.contains("a passphrase encrypts a SQLite file; PostgreSQL and MySQL encrypt on their server"), "{}", got);
+            assert!(!got.contains("pw-secret") && !got.contains("right"), "{}", got);
+        }
+    }
+
+    #[test]
+    fn unicode_long_and_one_byte_passphrases_each_open_only_their_file() {
+        let d = dir("cipher-edges");
+        // 1 MiB is the most: in bytes, so in two-byte letters it is half as many.
+        let long = "é".repeat(1 << 19);
+        for (file, key) in [("u.db", "пароль 🔑 مرور"), ("long.db", long.as_str()), ("one.db", "a")] {
+            drop(load(&d, &format!("db.open({:?}, {{ passphrase: {:?} }})\ndb.exec(\"create table t (s text)\")\ndb.exec(\"insert into t values ('ok')\")\n", file, key)));
+            let mut it = Interp::new(&d);
+            assert_eq!(tried(&mut it, &format!("db.open({:?}, {{ passphrase: {:?} }})\ndb.one(\"select s from t\").s", file, key)), r#""ok""#, "{}", file);
+            // One letter off is another key: the last, so the longest stays within 1 MiB.
+            let off = format!("{}!", &key[..key.len() - key.chars().last().unwrap().len_utf8()]);
+            assert!(tried(&mut it, &format!("db.open({:?}, {{ passphrase: {:?} }})", file, off)).contains("the passphrase is wrong"), "{}", file);
+        }
+    }
+
+    #[test]
+    fn each_tenant_and_each_connection_is_encrypted_with_its_passphrase() {
+        let d = dir("cipher-tenants");
+        let mut it = load(&d, "db.open(\"t/{tenant}.db\", { passphrase: \"right\" })\ndatabase audit = \"audit.db\", { passphrase: \"other\" }\nlet notes = db.connect(\"notes.db\", { passphrase: \"third\" })\n");
+        for t in ["acme", "zeta"] {
+            assert_eq!(tried(&mut it, &format!("is_err(with_tenant({:?}, () => db.exec(\"create table a (x)\")))", t)), "false");
+            assert!(!plain_file(&d.join(format!("t/{}.db", t))), "{}", t);
+        }
+        assert_eq!(tried(&mut it, "is_err(audit.exec(\"create table a (x)\"))"), "false");
+        assert_eq!(tried(&mut it, "is_err(notes.exec(\"create table a (x)\"))"), "false");
+        assert!(!plain_file(&d.join("audit.db")) && !plain_file(&d.join("notes.db")));
+        drop(it);
+        let mut it = Interp::new(&d);
+        assert!(tried(&mut it, "db.open(\"audit.db\", { passphrase: \"right\" })").contains("the passphrase is wrong"));
+        assert_eq!(tried(&mut it, "is_err(db.open(\"t/acme.db\", { passphrase: \"right\" }))"), "false");
+    }
 }
