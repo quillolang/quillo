@@ -33,7 +33,7 @@ indexmap = "2"
 # Q-1704; branch feedback107-109); already in the tree, through cranelift and others.
 smallvec = "1"
 stacker = "0.1"
-rusqlite = { version = "0.41", features = ["bundled", "column_decltype"] }
+rusqlite = { version = "0.43", features = ["bundled", "column_decltype"] }
 ureq = "2"
 # Reading what ureq leaves: a `br` answer, and a `Location` against its URL (FEEDBACK36.md,
 # Q-437 and Q-438).
