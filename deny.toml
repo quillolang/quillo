@@ -33,6 +33,13 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# SQLCipher's source, built only with the `sqlcipher` feature: SQLite's blessing and
+# libtomcrypt's WTFPL, both public-domain in effect, for this crate alone (FEEDBACK137.md, Q-2257;
+# branch feedback137).
+[[licenses.exceptions]]
+crate = "sqlcipher-src"
+allow = ["blessing", "WTFPL"]
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"

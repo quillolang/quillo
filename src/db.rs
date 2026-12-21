@@ -3139,6 +3139,39 @@ fn pragma_reads(name: Option<&std::ffi::CStr>) -> bool {
     name.is_some_and(|n| READS.iter().any(|r| n.to_bytes().eq_ignore_ascii_case(r)))
 }
 
+/// SQLCipher's pragmas that set a key (`key`, `hexkey`, `textkey`), and without SQLCipher those that
+/// change one (`rekey`, `hexrekey`, `textrekey`), in any letters (FEEDBACK137.md, Q-2256; branch
+/// feedback137). With SQLCipher a key is changed by `rekey` on a database opened with its passphrase.
+fn key_pragma(name: Option<&std::ffi::CStr>) -> bool {
+    const SET: &[&[u8]] = &[b"key", b"hexkey", b"textkey"];
+    const CHANGE: &[&[u8]] = &[b"rekey", b"hexrekey", b"textrekey"];
+    name.is_some_and(|n| {
+        let n = n.to_bytes();
+        SET.iter().any(|k| n.eq_ignore_ascii_case(k)) || (!cfg!(feature = "sqlcipher") && CHANGE.iter().any(|k| n.eq_ignore_ascii_case(k)))
+    })
+}
+
+/// `authorize`'s refusal of a key pragma (`key_pragma`), and why, for the statement's error.
+#[cold]
+#[inline(never)]
+fn key_refused(name: Option<&std::ffi::CStr>) -> std::ffi::c_int {
+    let name = name.map_or(String::new(), |t| t.to_string_lossy().to_ascii_lowercase());
+    let why = if cfg!(feature = "sqlcipher") {
+        format!("`pragma {}` comes too late: the database is read as it opens. Give the passphrase to `db.open(path, {{ passphrase: ... }})`", name)
+    } else {
+        format!(
+            "`pragma {}` would do nothing: this Quillo is built without SQLCipher, so the database stays unencrypted. A Quillo built with `--features sqlcipher` encrypts one opened with `db.open(path, {{ passphrase: ... }})`",
+            name
+        )
+    };
+    STATEMENTS_OF.with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            s.refused = Some(why);
+        }
+    });
+    rusqlite::ffi::SQLITE_DENY
+}
+
 /// `authorize`'s refusal of a taken file's temporary `kind` (table, view, index, virtual table)
 /// named `name`, said with the file's name: out of the way of the actions every statement asks for.
 #[cold]
@@ -3333,6 +3366,11 @@ unsafe extern "C" fn authorize(_: *mut std::ffi::c_void, action: std::ffi::c_int
     }
     match action {
         ffi::SQLITE_ATTACH => {}
+        // SQLCipher's key pragmas, in every program: SQLite ignores a pragma it does not know, so
+        // without SQLCipher `pragma key = '...'` gave no error and the file stayed unencrypted. With
+        // it, the key comes too late: the file is read as it opens (`connect`) (FEEDBACK137.md,
+        // Q-2256; branch feedback137). A pragma alone is asked of: no other statement pays.
+        ffi::SQLITE_PRAGMA if key_pragma(text(a1)) => return key_refused(text(a1)),
         ffi::SQLITE_FUNCTION if crate::confirm::held() => return if text(a2).is_some_and(|f| f.to_bytes().eq_ignore_ascii_case(b"load_extension")) { ffi::SQLITE_DENY } else { ffi::SQLITE_OK },
         // The folder SQLite makes its temporary files in, the whole process's: not moved by a
         // held program's code, which would have them made anywhere (found trying to get round
