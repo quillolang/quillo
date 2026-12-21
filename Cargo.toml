@@ -136,6 +136,10 @@ vault = []
 postgres = ["dep:postgres", "dep:tokio-postgres", "dep:tokio-postgres-rustls"]
 # MySQL and MariaDB for `db` (src/my.rs).
 mysql = ["dep:mysql_async"]
+# Encrypted SQLite databases, `db.open(path, { passphrase })`, with SQLCipher in place of SQLite
+# (FEEDBACK137.md, Q-2255, Q-2257; branch feedback137). Off in releases: it brings SQLite back to
+# SQLCipher's version, and needs OpenSSL's libcrypto on Linux and Windows (Apple's own on macOS).
+sqlcipher = ["rusqlite/bundled-sqlcipher"]
 
 # Password hashing is slow by design; unoptimized (debug builds, the tests),
 # far slower: a few logins at once then take seconds each.
