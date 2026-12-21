@@ -292,6 +292,10 @@ print(db.one("select s from t where id = 2").s)
 
 // ---- a connection: where it was tried (Q-1660) ------------------------------------------------
 
+/// What a file that is not a database is said to be: with SQLCipher built in, it may be an encrypted
+/// one opened without its passphrase (FEEDBACK137.md, Q-2255; branch feedback137).
+const NOT_A_DATABASE: &str = if cfg!(feature = "sqlcipher") { " is not a SQLite database, or is encrypted and needs its passphrase: db.open(path, { passphrase: ... })" } else { " is not a SQLite database" };
+
 #[test]
 fn q1660_a_connection_says_where_it_was_tried() {
     let (pg, my) = (support::free_port(), support::free_port());
@@ -312,7 +316,7 @@ print(db.open("empty.db"))
             &format!("db: cannot connect to PostgreSQL at 127.0.0.1:{}: connection refused: is the server running, on that port?", pg),
             &format!("db: cannot connect to MySQL at 127.0.0.1:{} (database app): connection refused: is the server running, on that port?", my),
             "db: cannot connect to PostgreSQL at nohost.invalid:5432 (database app): no address found for the host nohost.invalid",
-            "db: notdb.db is not a SQLite database",
+            &format!("db: notdb.db{}", NOT_A_DATABASE),
             "null",
         ],
     );
@@ -326,8 +330,8 @@ fn q1660_quillo_db_is_named_when_it_cannot_be_opened() {
     let url = format!("postgres://me:hunter2@127.0.0.1:{}/app", port);
     let said = format!("db: the program's database ($QUILLO_DB, PostgreSQL at 127.0.0.1:{}) cannot be opened: connection refused: is the server running, on that port?", port);
     same(&printed_with("quillo-db-pg", src, &[], &[("QUILLO_DB", &url)]), &[&said, &said]);
-    let said = "db: the program's database ($QUILLO_DB) cannot be opened: notdb.db is not a SQLite database";
-    same(&printed_with("quillo-db-file", src, &[("notdb.db", "words, not a database")], &[("QUILLO_DB", "notdb.db")]), &[said, said]);
+    let said = format!("db: the program's database ($QUILLO_DB) cannot be opened: notdb.db{}", NOT_A_DATABASE);
+    same(&printed_with("quillo-db-file", src, &[("notdb.db", "words, not a database")], &[("QUILLO_DB", "notdb.db")]), &[&said, &said]);
     let ok = printed_with("quillo-db-ok", "print(db.query(\"select 1 as one\"))\n", &[], &[("QUILLO_DB", "good.db")]);
     same(&ok, &["[{ one: 1 }]"]);
 }

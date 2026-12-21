@@ -253,3 +253,37 @@ mod cipher {
         assert_eq!(tried(&mut it, "is_err(db.open(\"t/acme.db\", { passphrase: \"right\" }))"), "false");
     }
 }
+
+/// `quillo test` on a program `main` in a folder of its own: its exit and what it printed.
+fn quillo_test(name: &str, main: &str) -> (PathBuf, bool, String) {
+    let d = dir(name);
+    std::fs::write(d.join("main.qwe"), main).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_quillo")).args(["test", "main.qwe"]).current_dir(&d).output().unwrap();
+    (d, out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+#[test]
+fn quillo_test_keeps_an_encrypted_programs_databases_in_memory() {
+    let test = "test fn writes() {\n    db.exec(\"create table t (x)\")\n    assert_eq(db.one(\"select count(*) as n from t\").n, 0)\n}\n";
+    for (name, open) in [("test-one", "db.open(\"app.db\", { passphrase: \"right\" })"), ("test-tenants", "db.open(\"t/{tenant}.db\", { passphrase: \"right\" })")] {
+        let (d, ok, said) = quillo_test(name, &format!("{}\n{}", open, test));
+        if cfg!(feature = "sqlcipher") {
+            assert!(ok, "{}: {}", name, said);
+        } else {
+            assert!(!ok && said.contains("`db.open`'s `passphrase` needs a Quillo built with SQLCipher"), "{}: {}", name, said);
+        }
+        assert!(!said.contains("right"), "the passphrase is not said: {}", said);
+        // Nothing on disk either way: in memory, or not opened at all.
+        assert!(!d.join("app.db").exists() && !d.join("t").exists(), "{}", name);
+    }
+}
+
+#[test]
+fn a_file_that_is_not_a_database_is_named_for_the_build() {
+    let d = dir("not-a-db");
+    std::fs::write(d.join("notes.db"), "words, not a database").unwrap();
+    let mut it = Interp::new(&d);
+    let want = if cfg!(feature = "sqlcipher") { "notes.db is not a SQLite database, or is encrypted and needs its passphrase: db.open(path, { passphrase: ... })" } else { "notes.db is not a SQLite database" };
+    assert_eq!(tried(&mut it, "db.open(\"notes.db\")"), format!("err(\"db: {}\")", want));
+    assert_eq!(std::fs::read(d.join("notes.db")).unwrap(), b"words, not a database", "left as it was");
+}
