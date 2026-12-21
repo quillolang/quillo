@@ -203,7 +203,7 @@ fn raw_for_every_tenant_and_what_is_refused() {
     let (_d, mut it) = program("refused", "db.open(\"a.db\")\n");
     for (call, what) in [
         ("db.open(\"a.db\", { raw: 1 })", "`raw` is true or false, got int"),
-        ("db.open(\"a.db\", { row: true })", "`db.open` has no option `row` (replicas, raw)"),
+        ("db.open(\"a.db\", { row: true })", "`db.open` has no option `row` (replicas, raw, passphrase)"),
         ("db.open(\"data/{tenant}.db\", { replicas: [] })", "replicas are of one database"),
     ] {
         let got = eval(&mut it, call);

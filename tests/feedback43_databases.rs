@@ -204,7 +204,7 @@ fn one_that_cannot_be_opened_stops_the_start() {
     let e = refused("int", &[("main.qwe", "database stats = 3\n")]);
     assert!(e.contains("`database stats` expects a path, a URL, or a function giving one for each tenant, got int"), "{}", e);
     let e = refused("option", &[("main.qwe", "database stats = \"s.db\", { replica: [] }\n")]);
-    assert!(e.contains("`database stats` has no option `replica` (replicas, raw)"), "{}", e);
+    assert!(e.contains("`database stats` has no option `replica` (replicas, raw, passphrase)"), "{}", e);
     let e = refused("replicas", &[("main.qwe", "database stats = \"s.db\", { replicas: [\"r.db\"] }\n")]);
     assert!(e.contains("replicas are of a PostgreSQL or MySQL database, not SQLite"), "{}", e);
 }

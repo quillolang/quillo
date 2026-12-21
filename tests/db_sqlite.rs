@@ -203,7 +203,7 @@ fn db_open_and_db_connect_refuse_what_they_cannot_open() {
     says(eval(&mut it, "db.connect(5)"), "`db.connect` expects a path");
     says(eval(&mut it, "db.open()"), "got nothing");
     says(eval(&mut it, "db.open(\"a.db\", 5)"), "`db.open`'s options are a map, like { replicas: [url, ...] }");
-    says(eval(&mut it, "db.open(\"a.db\", { pool: 5 })"), "`db.open` has no option `pool` (replicas, raw)");
+    says(eval(&mut it, "db.open(\"a.db\", { pool: 5 })"), "`db.open` has no option `pool` (replicas, raw, passphrase)");
     says(eval(&mut it, "db.open(\"a.db\", { replicas: 5 })"), "`replicas` is a list of database URLs, got int");
     says(eval(&mut it, "db.open(\"a.db\", { replicas: [5] })"), "`replicas` is a list of database URLs, got list");
     says(eval(&mut it, "db.open(\"a/{tenant}.db\", { replicas: [] })"), "`db.open`: replicas are of one database, given by its URL");
