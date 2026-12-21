@@ -1,0 +1,12 @@
+// Q-2255 A SQLite database cannot be encrypted: `db.open` takes no `passphrase`
+// mode: run
+// open-when: has no option `passphrase`
+// fixed-when: /needs a Quillo built with SQLCipher|opened with a passphrase/
+// From FEEDBACK137.md §Q-2255 (found on 0.9.8, 767ec1e; GitHub issue 26).
+//
+// On a database in memory, so that the repro leaves no file. Decided (2026-12-21): an optional
+// build. A Quillo built with `--features sqlcipher` opens it; any other says it needs that build,
+// and stops, as it would otherwise open the file unencrypted.
+
+db.open(":memory:", { passphrase: "a passphrase of the repro" })
+print("opened with a passphrase")

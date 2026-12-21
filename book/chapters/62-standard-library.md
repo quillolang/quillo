@@ -1534,8 +1534,9 @@ dates are what text you store. There is one connection per database per process,
 queries run under the interpreter's lock, on the loop's thread: a SQLite query holds up
 the other requests of its instance while it runs. Several processes (a program started
 with [`--instances`](#options-of-quillo-run) or [`--split`](#options-of-quillo-run), `quillo run main.qwe --instances 4`; another program) may share a file: readers do not wait, writers take turns.
-There is no SQLCipher (no encryption at rest), and a file is opened by path, not as a
-`file:` URI (so no read-only mode). `files()` and `quillo serve` never send a SQLite
+A file is opened by path, not as a `file:` URI (so no read-only mode). Released builds do
+not encrypt it; a Quillo you build with SQLCipher does *(since 0.9.9)*: see
+[Encrypted SQLite](#encrypted-sqlite). `files()` and `quillo serve` never send a SQLite
 file, whatever its name or folder (see [Static files](#static-files)); `file("app.db")`
 sends one on purpose. Back it up with `db.exec("vacuum into
 'backup.db'")` or `sqlite3 app.db ".backup ..."`, not by copying the file while it runs.
@@ -1571,6 +1572,48 @@ and MariaDB, but for what this list says still differs:
 - `{ raw: true }` gives what the database itself does, as before 0.9.7: `db.open(url, { raw: true
   })`, `database old = url, { raw: true }`, and `db.connect` and `db.switch` too. It holds for
   every query on that database.
+
+### Encrypted SQLite
+
+*(Since 0.9.9.)* A Quillo built with SQLCipher encrypts a SQLite file with a passphrase. Released
+builds are not built with it: build Quillo from its source with the feature `sqlcipher`.
+
+```sh
+cargo build --release --features sqlcipher    # Linux: OpenSSL's libcrypto (libssl-dev); Windows: OPENSSL_DIR
+```
+
+```quillo
+db.open("data/app.db", { passphrase: env("DB_PASSPHRASE") })
+database audit = "data/audit.db", { passphrase: env("AUDIT_PASSPHRASE") }
+db.open("data/{tenant}.db", { passphrase: env("DB_PASSPHRASE") })   // each tenant's file, one passphrase
+```
+
+- The whole file is encrypted: every table and index, the `-wal` file, and a copy made with
+  `vacuum into`, which opens with the same passphrase. The passphrase is never in SQL text or in
+  an error. SQLCipher 4.20, on SQLite 3.54.1, the version released builds have.
+- Each query on an encrypted database costs more: about 37% more instructions in SQLite in a
+  test of inserts, small writes, reads and full scans; small writes took about twice as long
+  and scans of a table bigger than its cache two and a half times. A new connection takes about
+  80 ms, once, to derive the key.
+- A wrong passphrase, and one for a file that is not encrypted, is an error value:
+  ``secure.db: the passphrase is wrong, or the file is not an encrypted database``. A file opened
+  without one is said to be "not a SQLite database, or encrypted". A lost passphrase is lost data.
+- The program stops, before the file is opened, where the passphrase is null (as `env(...)` is
+  for a variable not set), empty, longer than 1 MiB or not text, and in a Quillo built without
+  SQLCipher: the file would be opened unencrypted. A PostgreSQL or MySQL URL is an error: they
+  encrypt on their server.
+- A plain file is not encrypted by a passphrase, and an encrypted one cannot be read without it.
+  To encrypt one you have, copy it with the `sqlite3` shell of SQLCipher (`attach 'new.db' as
+  enc key '...'; select sqlcipher_export('enc');`). `pragma rekey = 'new'` changes the
+  passphrase of a database opened with its own.
+- `pragma key`, `hexkey` and `textkey` are refused in every build: in one without SQLCipher they
+  did nothing, and the file stayed unencrypted. `rekey` and the like too, where SQLCipher is not
+  built in. In such a build `attach ... key '...'` ignores its key.
+- `quillo test` opens the program's databases in memory, as always, with no passphrase.
+- Other tools see an encrypted file as damaged: the `sqlite3` shell, Litestream, a backup that
+  reads pages. Use SQLCipher's shell, and back up with `vacuum into`.
+- It protects a file, a disk or a backup that is taken. It does not protect from someone who
+  controls the running server, which holds the passphrase.
 
 **PostgreSQL:**
 

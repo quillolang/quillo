@@ -2,12 +2,17 @@
 
 ## Unreleased
 
+**Building Quillo:** rusqlite 0.43 and libsqlite3-sys 0.40, on the same SQLite, 3.54.1.
+
 ### Added
+
+- **Encrypted SQLite databases, in a Quillo you build with SQLCipher** (`FEEDBACK137`, `Q-2255`, `Q-2257`; GitHub issue 26, from frickc3's patch). `cargo build --release --features sqlcipher`, then `db.open("data/app.db", { passphrase: env("DB_PASSPHRASE") })`: the file, its `-wal` and its `vacuum into` copies are encrypted, with SQLCipher 4.20 on SQLite 3.54.1. The same for `db.connect`, `db.switch`, `database x = path, { passphrase }` and each tenant's file. A wrong passphrase is an error value that says so; one that is null (an `env` variable not set), empty, longer than 1 MiB or not text stops the program before the file is opened. Released builds are not built with it: it needs OpenSSL's libcrypto on Linux and Windows, and costs an encrypted database's queries about a third more. In a released build `passphrase` stops the program, which asked for an encrypted file. See [Encrypted SQLite](USERGUIDE.md#encrypted-sqlite).
 
 - **In a phone app, an answer reaches the page as it is made** (`FEEDBACK111`, `Q-1751`). The iOS and Android apps took every answer whole: a `stream` route showed nothing until it ended, one that never ends never answered, and a large file was in memory two or three times. A page gets the parts as the program sends them now. At most 256 KB waits for a page that reads slower, and other requests go on while the program waits for it. A page that leaves ends its stream. The app's own page is not held to the limits on a server's visitors, which would have cut a paused video short. On Android that is for a script's `fetch` and for `EventSource`, as its WebView hands a page or an image on 2 KB at a time. In the window of `quillo app` an answer still arrives whole.
 
 ### Fixed
 
+- **`pragma key` is an error where it cannot encrypt** (`FEEDBACK137`, `Q-2256`). SQLite ignores a pragma it does not know, so `pragma key = '...'`, SQLCipher's way to encrypt, gave no error and the file stayed unencrypted. `key`, `hexkey` and `textkey` are refused in every build, with what does encrypt, and `rekey`, `hexrekey` and `textrekey` where SQLCipher is not built in.
 - **An Android app stays open when its web view's process ends** (`FEEDBACK111`, `Q-1754`). Android ends that process when memory is short, and the app closed with it. It shows the page again now, with its history. A page that ends the process three times in a minute is not opened again by itself.
 - **A phone app no longer wakes once a second** (`FEEDBACK111`, `Q-1757`) to look for a message for its page: it sleeps until there is one. On iOS one thread does it for the app, where an old screen's could take a message meant for the new one.
 - **On Android, a part of a file can be asked for from anywhere in it** (found with `FEEDBACK111`, `Q-1751`). Any range but one from the first byte failed, so a video could not be moved forward, and a whole answer to a range lost its start. An answer's `content-type` is also given to a script once, where it read `text/plain, text/plain; charset=utf-8`, and a saved file has the name the program gave it, where it was named after its address.
