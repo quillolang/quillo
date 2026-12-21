@@ -210,6 +210,9 @@ pub struct TenantDbs {
     held: u32,
     /// `{ raw: true }`: each tenant's is opened so (`Backend::keep_raw`).
     raw: bool,
+    /// `{ passphrase }`: each tenant's SQLite file is encrypted with it (FEEDBACK137.md, Q-2255;
+    /// branch feedback137).
+    key: Option<Arc<str>>,
     /// In `quillo test`, the tenants `new_tenant` made, whose databases are in memory: a second
     /// claim of a name is refused as on disk, and no file is made (FEEDBACK107.md, Q-1581, found in
     /// the third review; branch feedback107-109).
@@ -229,7 +232,7 @@ impl TenantDbs {
             Target::Text(t) => t.split_once('?').and_then(|(_, q)| q.split('&').find_map(|p| p.strip_prefix("open_tenants=")?.parse().ok())),
             Target::Fn(_) => None,
         };
-        TenantDbs { target, open: Mutex::new(Default::default()), migrations: Mutex::new(None), most_open, held: 0, raw: false, claimed: Mutex::new(Default::default()) }
+        TenantDbs { target, open: Mutex::new(Default::default()), migrations: Mutex::new(None), most_open, held: 0, raw: false, key: None, claimed: Mutex::new(Default::default()) }
     }
 
     fn template(&self) -> Option<&str> {
@@ -1367,7 +1370,7 @@ fn own_setup(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     }
 }
 
-fn connect(path: &str) -> Result<Connection, rusqlite::Error> {
+fn connect(path: &str, key: Option<&str>) -> Result<Connection, rusqlite::Error> {
     // A new file is its owner's alone, and so its `-wal` and `-shm`, which SQLite makes with
     // the database's mode: sessions and password hashes were readable by every user of the
     // machine (FEEDBACK51.md, Q-675; branch feedback51-fixes). One there already keeps its own.
@@ -1387,6 +1390,21 @@ fn connect(path: &str) -> Result<Connection, rusqlite::Error> {
     }
     quillo_opens();
     let mut c = if path == ":memory:" { Connection::open_in_memory()? } else { Connection::open(path)? };
+    // SQLCipher's key, given before the file is first read (`wal` reads its first page): the call
+    // `pragma key` makes, with the passphrase in no SQL text, statement cache or error. Only a
+    // build with SQLCipher is given one: `slot_for` refuses `passphrase` in any other
+    // (FEEDBACK137.md, Q-2255; branch feedback137).
+    #[cfg(feature = "sqlcipher")]
+    if let Some(key) = key {
+        // At most `MAX_PASSPHRASE` bytes (`passphrase_of`), so its length is a C int.
+        // SAFETY: `c` is open; SQLCipher copies the key's bytes before it returns.
+        let rc = unsafe { rusqlite::ffi::sqlite3_key(c.handle(), key.as_ptr().cast(), key.len() as std::ffi::c_int) };
+        if rc != rusqlite::ffi::SQLITE_OK {
+            return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rc), Some("the passphrase could not be set".into())));
+        }
+    }
+    #[cfg(not(feature = "sqlcipher"))]
+    debug_assert!(key.is_none(), "a passphrase reached a build without SQLCipher");
     // Where a `quillo.confirmed` holds the run, which is known before any program code runs: each
     // statement's other files judged as it is compiled (`authorize`) (FEEDBACK83.md, Q-1300,
     // found in review of the coverage fixes; branch feedback82-85). Where none does, `db.open`
@@ -3784,12 +3802,31 @@ fn wal(c: &Connection) -> Result<(), rusqlite::Error> {
 /// new, empty database (FEEDBACK55.md, Q-736; branch feedback55, the user's decision); only a
 /// tenant's is made, by its driver (`tenant_backend`).
 fn open_backend(it: &mut Interp, target: &str) -> Result<Arc<Backend>, String> {
-    open_backend_as(it, target, true, false)
+    open_backend_as(it, target, true, false, None)
+}
+
+/// Why a SQLite file did not open as one, said for a passphrase given (`keyed`) or not, and for
+/// a build with SQLCipher, where a file without one may be encrypted (FEEDBACK137.md, Q-2255;
+/// branch feedback137).
+#[cold]
+fn not_a_database(target: &str, keyed: bool) -> String {
+    if keyed {
+        format!("{}: the passphrase is wrong, or the file is not an encrypted database (one not encrypted opens without a passphrase)", target)
+    } else if cfg!(feature = "sqlcipher") {
+        format!("{} is not a SQLite database, or is encrypted and needs its passphrase: db.open(path, {{ passphrase: ... }})", target)
+    } else {
+        format!("{} is not a SQLite database", target)
+    }
 }
 
 /// `open_backend`; with `make` false, a Postgres schema (`?schema=`) must
-/// exist already; with `tenant` (and `make`), MySQL's database is made when not there.
-fn open_backend_as(it: &mut Interp, target: &str, make: bool, tenant: bool) -> Result<Arc<Backend>, String> {
+/// exist already; with `tenant` (and `make`), MySQL's database is made when not there. `key`: a
+/// SQLite file's passphrase, which a server's database is refused (FEEDBACK137.md, Q-2255; branch
+/// feedback137).
+fn open_backend_as(it: &mut Interp, target: &str, make: bool, tenant: bool, key: Option<&str>) -> Result<Arc<Backend>, String> {
+    if key.is_some() && is_server_url(target) {
+        return Err(format!("{}: a passphrase encrypts a SQLite file; PostgreSQL and MySQL encrypt on their server", target_label(&it.base_dir, target)));
+    }
     if it.test_mode {
         if is_server_url(target) {
             return Err("tests cannot connect to a live database by default (postgres/mysql disabled in `quillo test`)".into());
@@ -3800,7 +3837,7 @@ fn open_backend_as(it: &mut Interp, target: &str, make: bool, tenant: bool) -> R
                 return Err(why);
             }
         }
-        return connect(":memory:").map(|c| Arc::new(Backend::Sqlite(driver::Lite::new(c)))).map_err(|e| e.to_string());
+        return connect(":memory:", None).map(|c| Arc::new(Backend::Sqlite(driver::Lite::new(c)))).map_err(|e| e.to_string());
     }
     if let Some(d) = driver::server_of(target) {
         let url = target.to_string();
@@ -3822,9 +3859,11 @@ fn open_backend_as(it: &mut Interp, target: &str, make: bool, tenant: bool) -> R
             return Err(why);
         }
     }
-    connect(&full).map(kept).map_err(|e| match e {
-        // Named as the program named it (FEEDBACK108.md, Q-1660; branch feedback107-109).
-        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::NotADatabase => format!("{} is not a SQLite database", target),
+    connect(&full, key).map(kept).map_err(|e| match e {
+        // Named as the program named it (FEEDBACK108.md, Q-1660; branch feedback107-109). With a
+        // passphrase, SQLCipher cannot tell a wrong one from a file it did not encrypt
+        // (FEEDBACK137.md, Q-2255; branch feedback137).
+        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::NotADatabase => not_a_database(target, key.is_some()),
         e => e.to_string(),
     })
 }
@@ -4109,7 +4148,7 @@ fn tenant_backend(it: &mut Interp, dbs: &Arc<TenantDbs>) -> Result<Arc<Backend>,
     }
     // A server that is down stays an error; only a schema or a database that is not there
     // means no such tenant.
-    let b = match open_backend_as(it, &target, make, true) {
+    let b = match open_backend_as(it, &target, make, true, dbs.key.as_deref()) {
         Err(e) if !make && (e.contains("there is no schema") || e.contains("Unknown database") || (e.contains("database") && e.contains("does not exist"))) => {
             return Err(no_such(it));
         }
@@ -5266,11 +5305,29 @@ fn tenants(it: &mut Interp, _: Vec<Value>, line: u32) -> R {
 /// A database slot for `db.open`'s or `db.connect`'s target: one per
 /// tenant (a `{tenant}` template, or a function), or one opened now.
 /// `open_backend`, held first to what the code `held` (`confirm::held_id`) was confirmed for.
-fn open_held(it: &mut Interp, target: &str, held: u32) -> Result<Arc<Backend>, String> {
+fn open_held(it: &mut Interp, target: &str, held: u32, key: Option<&str>) -> Result<Arc<Backend>, String> {
     // In `quillo test` too, though the file opened there is `:memory:`: a test can do only what
     // the program could under `quillo run` (FEEDBACK107.md, Q-1577; branch feedback107-109).
     crate::confirm::db_ok(held, &it.base_dir, target)?;
-    open_backend(it, target)
+    open_backend_as(it, target, true, false, key)
+}
+
+/// `{ passphrase }` of `f`'s options, checked: text, not empty. Only a build with SQLCipher takes
+/// one; any other stops the program, which asked for its file encrypted, before it is opened
+/// otherwise (FEEDBACK137.md, Q-2255; branch feedback137). Never said in an error.
+#[cold]
+fn passphrase_of(v: &Value, f: &str, line: u32) -> Result<Arc<str>, Ctrl> {
+    const MAX_PASSPHRASE: usize = 1 << 20;
+    if !cfg!(feature = "sqlcipher") {
+        return fail(line, format!("`{}`'s `passphrase` needs a Quillo built with SQLCipher (`cargo build --release --features sqlcipher`): this one cannot encrypt a database, and would open it unencrypted", f));
+    }
+    match v {
+        Value::Str(p) | Value::Css(p) if !p.is_empty() && p.len() <= MAX_PASSPHRASE => Ok(Arc::from(&**p)),
+        Value::Str(p) | Value::Css(p) if !p.is_empty() => fail(line, format!("`{}`'s `passphrase` is longer than 1 MiB ({} bytes)", f, p.len())),
+        Value::Str(_) | Value::Css(_) => fail(line, format!("`{}`'s `passphrase` is empty: the database is not opened unencrypted", f)),
+        Value::Nil => fail(line, format!("`{}`'s `passphrase` is null (`env(...)` is null where the variable is not set): the database is not opened unencrypted", f)),
+        other => fail(line, format!("`{}`'s `passphrase` is text, got {}", f, other.type_name())),
+    }
 }
 
 fn slot_for(it: &mut Interp, args: &[Value], f: &str, line: u32) -> Result<Result<DbSlot, String>, Ctrl> {
@@ -5281,12 +5338,16 @@ fn slot_for(it: &mut Interp, args: &[Value], f: &str, line: u32) -> Result<Resul
     // `{ replicas: [...] }`: read replicas of a database (one, not one per tenant).
     // What a `database` declaration says with no options is its name alone (`declared_name`).
     let mut raw = false;
+    let mut key: Option<Arc<str>> = None;
     if let Some(opts) = args.get(1).filter(|o| !matches!(o, Value::Map(m) if m.len() == 1 && m.contains_key(AS_KEY))) {
         let Value::Map(o) = opts else {
             return fail(line, format!("`{}`'s options are a map, like {{ replicas: [url, ...] }}", f));
         };
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "replicas" | "raw" | AS_KEY)) {
-            return fail(line, format!("`{}` has no option `{}` (replicas, raw)", f, k.as_str()));
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "replicas" | "raw" | "passphrase" | AS_KEY)) {
+            return fail(line, format!("`{}` has no option `{}` (replicas, raw, passphrase)", f, k.as_str()));
+        }
+        if let Some(p) = o.get("passphrase") {
+            key = Some(passphrase_of(p, f, line)?);
         }
         raw = match o.get("raw") {
             None | Some(Value::Nil) => false,
@@ -5313,13 +5374,13 @@ fn slot_for(it: &mut Interp, args: &[Value], f: &str, line: u32) -> Result<Resul
         if !urls.is_empty() && !is_server_url(&primary) {
             return fail(line, format!("`{}`: replicas are of a PostgreSQL or MySQL database, not SQLite", f));
         }
-        let b = match open_held(it, &primary, held) {
+        let b = match open_held(it, &primary, held, key.as_deref()) {
             Ok(b) => as_it_is(b),
             Err(e) => return Ok(Err(e)),
         };
         let mut list = Vec::new();
         for u in &urls {
-            match open_held(it, u, held) {
+            match open_held(it, u, held, None) {
                 Ok(r) => list.push(as_it_is(r)),
                 // Named without its user and password, as `db.connect`'s errors are: the URL
                 // went to the log whole (FEEDBACK51.md, Q-659; branch feedback51-fixes).
@@ -5338,15 +5399,15 @@ fn slot_for(it: &mut Interp, args: &[Value], f: &str, line: u32) -> Result<Resul
             if is_server_url(t) {
                 return Ok(Err("tests cannot connect to a live database by default (postgres/mysql disabled in `quillo test`)".into()));
             }
-            Ok(open_held(it, ":memory:", held).map(as_it_is).map(DbSlot::One))
+            Ok(open_held(it, ":memory:", held, key.as_deref()).map(as_it_is).map(DbSlot::One))
         }
         Some(Value::Str(t) | Value::Css(t)) if t.contains("{tenant}") => {
             tenant_template(&it.base_dir, t);
-            Ok(Ok(DbSlot::PerTenant(Arc::new(TenantDbs { held, raw, ..TenantDbs::new(Target::Text(t.to_string())) }))))
+            Ok(Ok(DbSlot::PerTenant(Arc::new(TenantDbs { held, raw, key, ..TenantDbs::new(Target::Text(t.to_string())) }))))
         }
-        Some(Value::Str(t) | Value::Css(t)) => Ok(open_held(it, t, held).map(as_it_is).map(DbSlot::One)),
+        Some(Value::Str(t) | Value::Css(t)) => Ok(open_held(it, t, held, key.as_deref()).map(as_it_is).map(DbSlot::One)),
         // Where each tenant's database is, opened when its tenant first uses it.
-        Some(fv @ (Value::Func(_) | Value::Builtin(..))) => Ok(Ok(DbSlot::PerTenant(Arc::new(TenantDbs { held, raw, ..TenantDbs::new(Target::Fn(fv.clone())) })))),
+        Some(fv @ (Value::Func(_) | Value::Builtin(..))) => Ok(Ok(DbSlot::PerTenant(Arc::new(TenantDbs { held, raw, key, ..TenantDbs::new(Target::Fn(fv.clone())) })))),
         other => fail(
             line,
             format!("`{}` expects a path, a URL, or a function giving one for each tenant, got {}", f, other.map_or("nothing", |v| v.type_name())),
@@ -6619,7 +6680,7 @@ fn system(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
         return Ok(db_err(e));
     }
     let held = crate::confirm::held_id(it.cur_file.as_deref());
-    let b = match open_held(it, t, held) {
+    let b = match open_held(it, t, held, None) {
         Ok(b) => b,
         Err(e) => return Ok(db_err(e)),
     };
