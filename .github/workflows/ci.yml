@@ -139,6 +139,12 @@ jobs:
         run: cargo check --no-default-features --features mysql
       - name: PostgreSQL alone
         run: "cargo test --no-default-features --features postgres --lib -- driver:: dialect::"
+      # Encrypted SQLite (FEEDBACK137.md, Q-2255; branch feedback137): SQLCipher in place of SQLite,
+      # on the system's libcrypto. Its own tests, and SQLite's, on SQLCipher.
+      - name: SQLCipher
+        run: |
+          sudo apt-get install -y libssl-dev
+          cargo test --features sqlcipher --test feedback137 --test db_sqlite --test sqlite_failures --test feedback108_db
 
   # `quillo app` (the native window) builds on each desktop platform.
   app:

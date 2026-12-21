@@ -1,0 +1,17 @@
+// Q-2256 `pragma key = '...'`, SQLCipher's way to encrypt a database, does nothing in Quillo and gives no error
+// mode: run
+// open-when: went on without encryption
+// fixed-when: pragma key was refused
+// From FEEDBACK137.md §Q-2256 (found on 0.9.8, 767ec1e; GitHub issue 26).
+//
+// SQLite ignores a pragma it does not know. A build with SQLCipher answers `pragma
+// cipher_version` with a row; this one gives none, and the database stays readable.
+
+db.open(":memory:")
+let r = db.query("pragma key = 'a passphrase of the repro'")
+let v = db.query("pragma cipher_version")
+if is_err(r) {
+  print("pragma key was refused")
+} else if !is_err(v) && len(v) == 0 {
+  print("went on without encryption")
+}

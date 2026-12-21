@@ -87,7 +87,7 @@ does not do it today; the way around it follows.
 | stream a large result, or `COPY`, `LISTEN`/`NOTIFY`? | No: page with `limit`; many-row `insert`s; `publish` for notifications |
 | make a transaction over several databases? | Yes: `db.atomic`, in two phases. Across services: no. See [Several databases](#standard-library-several-databases) |
 | give each customer a database? | Yes: tenants. See [Many tenants](#many-tenants) |
-| encrypt SQLite at rest? | No: the disk's encryption, or a server database |
+| encrypt SQLite at rest? | In a Quillo built with `--features sqlcipher`: `db.open(path, { passphrase })`. Released builds: the disk's encryption. See [Encrypted SQLite](#encrypted-sqlite) |
 | do exact money arithmetic? | Yes: decimals and `money`. See [Decimals](#decimals) |
 | do data science? | Python's `math` and `statistics` and numpy's array operations, on every core; no data frames or plotting. See [Numbers and data](#numbers-and-data) |
 | read CSV, XML, YAML, TOML? | Not built in: the catalog's `csv`, `xml`, `yaml` and `toml` plugins, or `split` and `re`. Base64: the `encoding` plugin. See [Plugins](#plugins-from-the-catalog) |

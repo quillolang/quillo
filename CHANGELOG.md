@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+**Building Quillo:** rusqlite 0.43 and libsqlite3-sys 0.40, on the same SQLite, 3.54.1.
+
+### Added
+
+- **Encrypted SQLite databases, in a Quillo you build with SQLCipher** (`FEEDBACK137`, `Q-2255`, `Q-2257`; GitHub issue 26, from frickc3's patch). `cargo build --release --features sqlcipher`, then `db.open("data/app.db", { passphrase: env("DB_PASSPHRASE") })`: the file, its `-wal` and its `vacuum into` copies are encrypted, with SQLCipher 4.20 on SQLite 3.54.1. The same for `db.connect`, `db.switch`, `database x = path, { passphrase }` and each tenant's file. A wrong passphrase is an error value that says so; one that is null (an `env` variable not set), empty, longer than 1 MiB or not text stops the program before the file is opened. Released builds are not built with it: it needs OpenSSL's libcrypto on Linux and Windows, and costs an encrypted database's queries about a third more. In a released build `passphrase` stops the program, which asked for an encrypted file. See [Encrypted SQLite](USERGUIDE.md#encrypted-sqlite).
+
 ### Fixed
 
+- **`pragma key` is an error where it cannot encrypt** (`FEEDBACK137`, `Q-2256`). SQLite ignores a pragma it does not know, so `pragma key = '...'`, SQLCipher's way to encrypt, gave no error and the file stayed unencrypted. `key`, `hexkey` and `textkey` are refused in every build, with what does encrypt, and `rekey`, `hexrekey` and `textrekey` where SQLCipher is not built in.
 - **In a phone app, a `HEAD` request is answered with no body** (found with `FEEDBACK111`, `Q-1751`), as a server answers it. The page's script was handed the whole body, including the page a redirect becomes, a form's kept answer, and a long poll's answer once it came. Its head is a server's too: the length of the body made for it (none for a 204 or 304, 0 for a 205), not a length the program set.
 - **In a phone app, a `stream` or `events` answer has no `content-length` the program set** (found with `FEEDBACK111`, `Q-1751`), as on a server, which writes its own framing for what is made as it goes.
 - **In an iPhone app, the pipe a detached answer is written through raises no `SIGPIPE`** (found with `FEEDBACK111`, `Q-1751`). A detached answer is a long poll, a file sent from disk, or events. When its reader let go, as a `HEAD` does at once, writing more was a signal that ends a process with no handler. An app has no Rust `main` to ignore that signal, and Apple's sockets have no `MSG_NOSIGNAL`, so the pipe now sets `SO_NOSIGPIPE`.

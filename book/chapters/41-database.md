@@ -828,7 +828,8 @@ Functions without `with` may do anything.
 - **Per-query time limits, read-only connections, encryption at rest.** With `--max-compute`,
   long SQLite statements are interrupted and answered as a 500; for PostgreSQL or MySQL,
   use the database server's settings (`statement_timeout`, a read-only role, the disk's
-  encryption). SQLite has no per-connection encryption here.
+  encryption). A Quillo built with `--features sqlcipher` encrypts a SQLite file:
+  `db.open(path, { passphrase: env("DB_PASSPHRASE") })` *(since 0.9.9)*. Released builds do not.
 
 The [reference](#standard-library-database) has the rest: parameters and their
 traps, type conversions in full, pools and connections, tenants' schemas.
