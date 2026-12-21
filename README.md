@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.9.8-informational.svg" alt="Version 0.9.8">
+  <img src="https://img.shields.io/badge/version-0.9.9-informational.svg" alt="Version 0.9.9">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -254,6 +254,13 @@ instructions against 7,201, JSON 10,395 against 10,377, the Fortunes page 48,974
 runs of 2,000 requests in process, a text request is 7,160 instructions against 7,146, JSON
 10,339 against 10,327, the Fortunes page 49,113 against 49,024, the same from SQLite 106,000
 against 106,146, a computation 281,495 against 281,629, a cookie read 37,828 against 37,810.
+0.9.9, whose changes are in the phone apps, leaves it there too: 0.9.8 and 0.9.9 built the
+same way, the least of ten or twelve runs in process three times over, a text request is 7,088 to 7,160
+instructions against 7,249, JSON 10,336 to 10,408 against 10,425, the Fortunes page 48,895 to
+48,900 against 49,001 to 49,153, the same from SQLite 105,877 to 105,941 against 105,869 to
+105,952. Counted one instruction at a time, a request runs 17 (text) and 34 (Fortunes) more
+instructions of Quillo's own; the rest moves with macOS's allocator, which ran 360 fewer for
+the Fortunes page and 318 more for text.
 
 Waiting (on a database, another server, `sleep`) never blocks other requests, and code
 is written as if it simply waited.
