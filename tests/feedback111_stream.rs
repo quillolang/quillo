@@ -564,3 +564,38 @@ fn ios_keeps_the_web_views_own() {
     let v = in_node("bytes", r#"return [new EventSource("/e").real];"#);
     assert_eq!(v, serde_json::json!(["/e"]));
 }
+
+/// A HEAD has no body in an app, as a server answers it, and says the length a GET would have:
+/// the shells were handed the body, and an endless answer's events for as long as it went on
+/// (found with FEEDBACK111.md, Q-1751; branch after-099).
+#[test]
+fn a_head_is_answered_with_no_body() {
+    let big = vec![7u8; 300_000];
+    let a = open(
+        "route GET /text = \"héllo\"\nroute GET /empty = \"\"\nroute GET /none = respond(204, \"\")\nroute GET /s = stream((send) => send(\"a\"))\n\
+         route GET /e = events((send) => { for i in range(100000) { send(\"tick\")\n sleep(20) } })\nroute GET /big = file(\"big.bin\")\nroute GET /fast = \"ok\"\n",
+        &[("big.bin", &big)],
+    );
+    let len = |hs: &[(String, String)]| hs.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.clone());
+    // The length of each, as GET sends it; none for a 204, and none for what is made as it goes.
+    for (path, status, length) in [("/text", 200, Some("6")), ("/empty", 200, Some("0")), ("/none", 204, None), ("/big", 200, Some("300000")), ("/nowhere", 404, Some("10"))] {
+        let p = ask(&a, "HEAD", path, &[]);
+        let (s, hs) = head(&p).unwrap();
+        assert_eq!((s, len(&hs).as_deref()), (status, length), "{}", path);
+        assert!(rest(&p, 4096).is_empty(), "{}", path);
+        let w = soon(path, { let (p, path) = (a.0.clone(), path.to_string()); move || p.request_whole(request_of("HEAD", &format!("quillo://app{}", path), vec![], vec![])) });
+        assert_eq!((w.status, w.body.len(), len(&w.headers).as_deref()), (status, 0, length), "{}", path);
+    }
+    let missing = soon("404 GET", { let p = a.0.clone(); move || p.request_whole(request_of("GET", "quillo://app/nowhere", vec![], vec![])) });
+    assert!(!missing.body.is_empty(), "a GET of the same has a body");
+    // What is made as it goes ends at its head, an endless one too, and lets its thread go.
+    for path in ["/s", "/e", "/e", "/e"] {
+        let p = ask(&a, "HEAD", path, &[("accept", "text/event-stream")]);
+        assert_eq!(head(&p).unwrap().0, 200, "{}", path);
+        assert!(rest(&p, 4096).is_empty(), "{}", path);
+    }
+    assert_eq!(get(&a, "/fast"), "ok");
+    // A GET of it still has its parts.
+    let p = ask(&a, "GET", "/e", &[("accept", "text/event-stream")]);
+    assert!(String::from_utf8(next(&p, 4096)).unwrap().contains("tick"));
+}

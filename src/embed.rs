@@ -577,6 +577,13 @@ fn watched_answer(inner: &Inner, worker: &mut Worker, req: HttpRequest, sink: Op
 }
 
 fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, mut reply: Box<dyn Reply>) {
+    // A HEAD is answered with no body, as a server answers it: the shells were handed the body
+    // of a whole answer, and the events of a detached one for as long as it went on (found with
+    // FEEDBACK111.md, Q-1751; branch after-099).
+    let head = req.method == "HEAD";
+    if head {
+        reply = Box::new(Headless { to: reply, ended: false });
+    }
     inner.app.shared().gil.acquire();
     let asked = req.url.clone();
     let mut sink = ReplySink { reply: &mut *reply, inner, gone: false, asked: &asked, waited: Duration::ZERO };
@@ -584,8 +591,12 @@ fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, mut reply: 
     drop(sink);
     inner.app.shared().gil.release();
     match got {
-        Answer::Respond(resp) => {
+        Answer::Respond(mut resp) => {
             inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_from(&resp, &asked, inner.jar_file.as_deref());
+            // The length a GET would have, as a server's head says it.
+            if head && resp.header("content-length").is_none() && !crate::stream::bodyless(resp.status as i64) {
+                resp.headers.push(("content-length".into(), resp.body.len().to_string()));
+            }
             send_whole(&mut *reply, &resp);
         }
         // A HEAD of a large file says the length a GET would send (FEEDBACK55.md, Q-725; branch
@@ -995,6 +1006,40 @@ impl Reply for Whole {
         if let Some(tx) = self.done.take() {
             let _ = tx.send(HttpResponse { status: self.status, headers: std::mem::take(&mut self.headers), body: std::mem::take(&mut self.body) });
         }
+    }
+}
+
+/// The reply to a HEAD: its head and its end, and no part of a body. A part tells what makes it
+/// that nothing more is wanted, which ends a detached answer at once.
+struct Headless {
+    to: Box<dyn Reply>,
+    ended: bool,
+}
+
+impl Reply for Headless {
+    fn head(&mut self, status: u16, headers: &[(String, String)]) {
+        self.to.head(status, headers);
+    }
+
+    fn body(&mut self, _part: &[u8]) -> bool {
+        false
+    }
+
+    fn end(&mut self) {
+        if !std::mem::replace(&mut self.ended, true) {
+            self.to.end();
+        }
+    }
+
+    fn on_gone(&mut self, then: Box<dyn FnOnce() + Send>) {
+        self.to.on_gone(then)
+    }
+}
+
+/// What gave up at its first part (`relay`) has still ended the answer.
+impl Drop for Headless {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 

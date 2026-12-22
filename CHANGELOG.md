@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **In a phone app, a `HEAD` request is answered with no body** (found with `FEEDBACK111`, `Q-1751`), as a server answers it, and says the length a `GET` would have. The page's script was handed the body, and for an `events` or long-polled route its events for as long as the route went on.
+
 ## 0.9.9 (2026-12-21)
 
 ### Added
