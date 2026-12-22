@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- **In a phone app, a `HEAD` request is answered with no body** (found with `FEEDBACK111`, `Q-1751`), as a server answers it, and says the length a `GET` would have. The page's script was handed the body, and for an `events` or long-polled route its events for as long as the route went on.
+- **In a phone app, a `HEAD` request is answered with no body** (found with `FEEDBACK111`, `Q-1751`), as a server answers it, and says the length a `GET` would have. The page's script was handed the whole body, including the page a redirect becomes, a form's kept answer, and a long poll's answer once it came. A `HEAD` now also has the length the program's body has, not a length the program set, as a server's has.
 
 ## 0.9.9 (2026-12-21)
 

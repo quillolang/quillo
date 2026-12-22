@@ -63,6 +63,10 @@ fn q1750_a_phone_app_is_held_to_its_policy() {
         let r = ask(&p, "POST", "/size", vec![b'a'; n]);
         assert_eq!((r.status, text(&r).as_str()), (status, said), "{n} bytes");
     }
+    // A HEAD over the limit has the refusal's head and none of its body (found in review;
+    // FEEDBACK111.md, Q-1751; branch after-099).
+    let r = ask(&p, "HEAD", "/size", vec![b'a'; 1025]);
+    assert_eq!((r.status, r.body.len(), r.header("content-length")), (413, 0, Some("23")));
 }
 
 #[test]

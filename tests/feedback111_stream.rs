@@ -565,30 +565,84 @@ fn ios_keeps_the_web_views_own() {
     assert_eq!(v, serde_json::json!(["/e"]));
 }
 
-/// A HEAD has no body in an app, as a server answers it, and says the length a GET would have:
-/// the shells were handed the body, and an endless answer's events for as long as it went on
-/// (found with FEEDBACK111.md, Q-1751; branch after-099).
+/// A HEAD has no body in an app, as a server answers it, and says the length a GET would have,
+/// as a server's head writes it: the shells were handed the body of a whole answer, of the page a
+/// redirect becomes, of a form's kept answer, and of a long poll (found with FEEDBACK111.md,
+/// Q-1751; branch after-099).
 #[test]
 fn a_head_is_answered_with_no_body() {
     let big = vec![7u8; 300_000];
     let a = open(
-        "route GET /text = \"héllo\"\nroute GET /empty = \"\"\nroute GET /none = respond(204, \"\")\nroute GET /s = stream((send) => send(\"a\"))\n\
-         route GET /e = events((send) => { for i in range(100000) { send(\"tick\")\n sleep(20) } })\nroute GET /big = file(\"big.bin\")\nroute GET /fast = \"ok\"\n",
+        "route GET /text = \"héllo\"\nroute GET /empty = \"\"\nroute GET /none = respond(204, \"\")\n\
+         route GET /said = respond(200, \"x\", { \"content-length\": \"5\" })\nroute GET /unsaid = respond(200, \"abc\", { \"Content-Length\": null })\n\
+         route GET /bare = respond(304, \"\")\nroute GET /old = redirect(\"/text\")\nroute GET /s = stream((send) => send(\"a\"))\n\
+         route GET /e = events((send) => { for i in range(100000) { send(\"tick\")\n sleep(20) } })\nroute GET /big = file(\"big.bin\")\nroute GET /fast = \"ok\"\nroute POST /add = \"added\"\n",
         &[("big.bin", &big)],
     );
-    let len = |hs: &[(String, String)]| hs.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.clone());
-    // The length of each, as GET sends it; none for a 204, and none for what is made as it goes.
-    for (path, status, length) in [("/text", 200, Some("6")), ("/empty", 200, Some("0")), ("/none", 204, None), ("/big", 200, Some("300000")), ("/nowhere", 404, Some("10"))] {
-        let p = ask(&a, "HEAD", path, &[]);
-        let (s, hs) = head(&p).unwrap();
-        assert_eq!((s, len(&hs).as_deref()), (status, length), "{}", path);
-        assert!(rest(&p, 4096).is_empty(), "{}", path);
-        let w = soon(path, { let (p, path) = (a.0.clone(), path.to_string()); move || p.request_whole(request_of("HEAD", &format!("quillo://app{}", path), vec![], vec![])) });
-        assert_eq!((w.status, w.body.len(), len(&w.headers).as_deref()), (status, 0, length), "{}", path);
+    let len = |hs: &[(String, String)]| {
+        let all: Vec<_> = hs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.clone()).collect();
+        assert!(all.len() <= 1, "one length: {:?}", all);
+        all.into_iter().next()
+    };
+    let whole = |method: &str, path: &str, hs: &[(&str, &str)]| {
+        let (p, url) = (a.0.clone(), format!("quillo://app{}", path));
+        let hs: Vec<(String, String)> = hs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let m = method.to_string();
+        soon(path, move || p.request_whole(request_of(&m, &url, hs, vec![])))
+    };
+    // The length of each as a server's head says it: the body's, whatever the program set, and
+    // none for a 204 or 304.
+    let cases: [(&str, &[(&str, &str)], u16, Option<&str>); 9] = [
+        ("/text", &[], 200, Some("6")),
+        ("/empty", &[], 200, Some("0")),
+        ("/none", &[], 204, None),
+        ("/said", &[], 200, Some("1")),
+        ("/unsaid", &[], 200, Some("3")),
+        ("/big", &[], 200, Some("300000")),
+        ("/nowhere", &[], 404, Some("10")),
+        // A page asked for: the redirect is a page of its own that goes on, with no body here.
+        ("/old", &[("accept", "text/html")], 303, None),
+        // A script's fetch, which a 3xx with no address cannot be given: a 500, with no body.
+        ("/bare", &[("x-quillo-fetch", "follow")], 500, None),
+    ];
+    for (path, hs, status, length) in cases {
+        let p = ask(&a, "HEAD", path, hs);
+        let (s, h) = head(&p).unwrap();
+        assert_eq!(s, status, "{}", path);
+        if status != 303 && status != 500 {
+            assert_eq!(len(&h).as_deref(), length, "{}", path);
+        }
+        assert!(rest(&p, 4096).is_empty(), "{}: no body in parts", path);
+        let w = whole("HEAD", path, hs);
+        assert_eq!((w.status, w.body.len()), (status, 0), "{}: no body whole", path);
+        if status != 303 && status != 500 {
+            assert_eq!(len(&w.headers).as_deref(), length, "{}", path);
+        }
+        // A GET of the same still has its body, where it has one.
+        if matches!(status, 200 | 404) && path != "/empty" {
+            assert!(!whole("GET", path, hs).body.is_empty(), "{}: a GET has a body", path);
+        }
     }
-    let missing = soon("404 GET", { let p = a.0.clone(); move || p.request_whole(request_of("GET", "quillo://app/nowhere", vec![], vec![])) });
-    assert!(!missing.body.is_empty(), "a GET of the same has a body");
-    // What is made as it goes ends at its head, an endless one too, and lets its thread go.
+    // The page a redirect becomes has a body on a GET.
+    assert!(!whole("GET", "/old", &[("accept", "text/html")]).body.is_empty());
+    // A form's answer, kept for the page to show: a HEAD of it has none of it, and a GET still
+    // has it all.
+    let (id, _) = a.0.post(request_of("POST", "quillo://app/add", vec![], b"x".to_vec()));
+    let kept = format!("/_quillo/posted/{}", id.unwrap());
+    let w = whole("HEAD", &kept, &[]);
+    assert_eq!((w.status, w.body.len(), len(&w.headers).as_deref()), (200, 0, Some("5")));
+    let p = ask(&a, "HEAD", &kept, &[]);
+    assert_eq!(head(&p).unwrap().0, 200);
+    assert!(rest(&p, 4096).is_empty(), "a kept answer's HEAD in parts");
+    assert_eq!(whole("GET", &kept, &[]).body, b"added");
+    // A long poll answers when there is news, and a HEAD of it has none of the answer's body.
+    assert!(!get(&a, "/_quillo/live?since=0").is_empty());
+    let w = whole("HEAD", "/_quillo/live?since=0", &[]);
+    assert_eq!((w.status, w.body.len()), (200, 0), "a long poll's HEAD");
+    let p = ask(&a, "HEAD", "/_quillo/live?since=0", &[]);
+    assert_eq!(head(&p).unwrap().0, 200);
+    assert!(rest(&p, 4096).is_empty(), "a long poll's HEAD in parts");
+    // What is made as it goes ends at its head, an endless one too.
     for path in ["/s", "/e", "/e", "/e"] {
         let p = ask(&a, "HEAD", path, &[("accept", "text/event-stream")]);
         assert_eq!(head(&p).unwrap().0, 200, "{}", path);

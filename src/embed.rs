@@ -254,6 +254,12 @@ impl Program {
         let part = !follows && !page && (req.method == "GET" || req.method == "HEAD") && req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept"));
         let next = (part && hops < MOST_HOPS).then(|| (self.clone(), hops + 1));
         let asked = Asked::of(&req, next.is_some());
+        // A HEAD is answered with no body, as a server answers it: the shells were handed the body
+        // (found with FEEDBACK111.md, Q-1751; branch after-099). Inside what follows a redirect or
+        // writes a page of its own for one, and before the answers given here, so that none of
+        // them gives it one either.
+        let head = req.method == "HEAD";
+        let reply: Box<dyn Reply> = if head { Box::new(Headless { to: reply, headed: false, ended: false }) } else { reply };
         let reply: Box<dyn Reply> = Box::new(Carried { to: reply, replaced: false, follows, page, next, asked });
         // A form's answer, kept for the page to show (see `post`).
         if let Some(rest) = req.url.strip_prefix("/_quillo/posted/") {
@@ -263,14 +269,23 @@ impl Program {
             // One no longer kept (the app was ended and started again, or seventeen forms and an
             // hour later): on to the form's own page, not a bare "this answer was shown already"
             // (FEEDBACK123.md, Q-1990; branch feedback123-130).
-            let resp = kept.unwrap_or_else(|| posted_gone(query));
+            let mut resp = kept.unwrap_or_else(|| posted_gone(query));
+            if head {
+                let len = resp.body.len() as u64;
+                head_length(&mut resp, len);
+            }
             send_whole(&mut *reply, &resp);
             return;
         }
         if let Some(most) = self.inner.max_body.filter(|&most| req.body.len() > most) {
             crate::httpd::log_refused_stream(&req.method, &req.url, "app", 413, &crate::httpd::body_over(Some(req.body.len()), most, ""));
             let mut reply = reply;
-            send_whole(&mut *reply, &crate::server::plain_response(413, "request body too large\n"));
+            let mut resp = crate::server::plain_response(413, "request body too large\n");
+            if head {
+                let len = resp.body.len() as u64;
+                head_length(&mut resp, len);
+            }
+            send_whole(&mut *reply, &resp);
             return;
         }
         self.inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add_to(&mut req);
@@ -577,13 +592,9 @@ fn watched_answer(inner: &Inner, worker: &mut Worker, req: HttpRequest, sink: Op
 }
 
 fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, mut reply: Box<dyn Reply>) {
-    // A HEAD is answered with no body, as a server answers it: the shells were handed the body
-    // of a whole answer, and the events of a detached one for as long as it went on (found with
-    // FEEDBACK111.md, Q-1751; branch after-099).
+    // Its body is left out by `Headless` (see `ask`); its length is the body's, as a server's
+    // head says it.
     let head = req.method == "HEAD";
-    if head {
-        reply = Box::new(Headless { to: reply, ended: false });
-    }
     inner.app.shared().gil.acquire();
     let asked = req.url.clone();
     let mut sink = ReplySink { reply: &mut *reply, inner, gone: false, asked: &asked, waited: Duration::ZERO };
@@ -593,9 +604,9 @@ fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, mut reply: 
     match got {
         Answer::Respond(mut resp) => {
             inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_from(&resp, &asked, inner.jar_file.as_deref());
-            // The length a GET would have, as a server's head says it.
-            if head && resp.header("content-length").is_none() && !crate::stream::bodyless(resp.status as i64) {
-                resp.headers.push(("content-length".into(), resp.body.len().to_string()));
+            if head {
+                let len = resp.body.len() as u64;
+                head_length(&mut resp, len);
             }
             send_whole(&mut *reply, &resp);
         }
@@ -603,7 +614,7 @@ fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, mut reply: 
         // feedback55).
         Answer::Head(mut resp, len) => {
             inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_from(&resp, &asked, inner.jar_file.as_deref());
-            resp.headers.push(("content-length".into(), len.to_string()));
+            head_length(&mut resp, len);
             send_whole(&mut *reply, &resp);
         }
         Answer::Streamed { .. } => reply.end(),
@@ -692,6 +703,16 @@ fn as_tcp(s: Pipe) -> std::net::TcpStream {
 #[cfg(not(unix))]
 fn as_tcp(s: Pipe) -> std::net::TcpStream {
     s
+}
+
+/// A HEAD's `content-length`: the length a GET would send, as the server's head writes it, in the
+/// place of one the program set itself (or none, with `null`), and none for a status that has no
+/// body (found with FEEDBACK111.md, Q-1751, in review; branch after-099).
+fn head_length(resp: &mut HttpResponse, len: u64) {
+    resp.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
+    if !crate::stream::bodyless(resp.status as i64) {
+        resp.headers.push(("content-length".into(), len.to_string()));
+    }
 }
 
 fn send_whole(reply: &mut dyn Reply, resp: &HttpResponse) {
@@ -1013,11 +1034,13 @@ impl Reply for Whole {
 /// that nothing more is wanted, which ends a detached answer at once.
 struct Headless {
     to: Box<dyn Reply>,
+    headed: bool,
     ended: bool,
 }
 
 impl Reply for Headless {
     fn head(&mut self, status: u16, headers: &[(String, String)]) {
+        self.headed = true;
         self.to.head(status, headers);
     }
 
@@ -1036,10 +1059,15 @@ impl Reply for Headless {
     }
 }
 
-/// What gave up at its first part (`relay`) has still ended the answer.
+/// What gave up at its first part (`relay`) has still ended the answer. One with no head yet is
+/// let go as it is, and its reply says what it says for an answer that never came (a 500): ended
+/// here, a whole answer was a status of 0 (found in review; FEEDBACK111.md, Q-1751; branch
+/// after-099).
 impl Drop for Headless {
     fn drop(&mut self) {
-        self.end();
+        if self.headed {
+            self.end();
+        }
     }
 }
 
@@ -2026,6 +2054,44 @@ pub fn shell_js(post: &str, bodies: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reply to a HEAD let go before any head leaves the answer to what it wraps, which says
+    /// what it says for an answer that never came (a 500), not a status of 0; after its head it
+    /// ends the answer, once, with none of the body (found in review; FEEDBACK111.md, Q-1751;
+    /// branch after-099).
+    #[test]
+    fn a_head_let_go_is_ended_as_its_answer_would_be() {
+        let whole = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            (Headless { to: Box::new(Whole { status: 0, headers: Vec::new(), body: Vec::new(), done: Some(tx) }), headed: false, ended: false }, rx)
+        };
+        let (h, rx) = whole();
+        drop(h);
+        assert!(rx.recv().is_err(), "nothing sent: `request_whole` answers a 500");
+        let (mut h, rx) = whole();
+        h.head(200, &[("content-length".into(), "3".into())]);
+        assert!(!h.body(b"abc"), "no part is wanted");
+        h.end();
+        h.end();
+        drop(h);
+        let r = rx.recv().unwrap();
+        assert_eq!((r.status, r.headers.len(), r.body.len()), (200, 1, 0));
+        assert!(rx.recv().is_err(), "ended once");
+        // In parts: a 500 with no head, and the head given with nothing after it.
+        let flow = Arc::new(Flow::default());
+        drop(Headless { to: Box::new(Given(flow.clone())), headed: false, ended: false });
+        let p = Parts(flow);
+        assert_eq!(p.head().map(|h| h.0), Some(500));
+        let flow = Arc::new(Flow::default());
+        let mut h = Headless { to: Box::new(Given(flow.clone())), headed: false, ended: false };
+        h.head(204, &[]);
+        assert!(!h.body(b"x"));
+        drop(h);
+        let p = Parts(flow);
+        assert_eq!(p.head().map(|h| h.0), Some(204));
+        let mut buf = [0u8; 8];
+        assert_eq!(p.read(&mut buf, true), Some(0));
+    }
 
     /// What reads a detached answer ends when its page leaves, also before its head and while
     /// nothing comes, and lets go of the program's end of it (FEEDBACK111.md, Q-1751; branch
