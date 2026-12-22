@@ -572,12 +572,16 @@ fn ios_keeps_the_web_views_own() {
 #[test]
 fn a_head_is_answered_with_no_body() {
     let big = vec![7u8; 300_000];
+    // Past a megabyte a file is sent from disk, its HEAD answered with its length alone.
+    let huge = vec![8u8; (1 << 20) + 1];
     let a = open(
         "route GET /text = \"héllo\"\nroute GET /empty = \"\"\nroute GET /none = respond(204, \"\")\n\
          route GET /said = respond(200, \"x\", { \"content-length\": \"5\" })\nroute GET /unsaid = respond(200, \"abc\", { \"Content-Length\": null })\n\
          route GET /bare = respond(304, \"\")\nroute GET /old = redirect(\"/text\")\nroute GET /s = stream((send) => send(\"a\"))\n\
-         route GET /e = events((send) => { for i in range(100000) { send(\"tick\")\n sleep(20) } })\nroute GET /big = file(\"big.bin\")\nroute GET /fast = \"ok\"\nroute POST /add = \"added\"\n",
-        &[("big.bin", &big)],
+         route GET /e = events((send) => { for i in range(100000) { send(\"tick\")\n sleep(20) } })\nroute GET /big = file(\"big.bin\")\nroute GET /fast = \"ok\"\nroute POST /add = \"added\"\n\
+         route GET /reset = respond(205, \"\")\nroute GET /huge = file(\"huge.bin\")\n\
+         route GET /sl = stream((send) => send(\"a\"), { headers: { \"content-length\": \"999\", \"x-n\": \"1\" } })\n",
+        &[("big.bin", &big), ("huge.bin", &huge)],
     );
     let len = |hs: &[(String, String)]| {
         let all: Vec<_> = hs.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.clone()).collect();
@@ -590,32 +594,36 @@ fn a_head_is_answered_with_no_body() {
         let m = method.to_string();
         soon(path, move || p.request_whole(request_of(&m, &url, hs, vec![])))
     };
-    // The length of each as a server's head says it: the body's, whatever the program set, and
-    // none for a 204 or 304.
-    let cases: [(&str, &[(&str, &str)], u16, Option<&str>); 9] = [
+    // The length of each as a server's head says it: the body's, whatever the program set, none
+    // for a 204 or 304, and 0 for a 205.
+    let cases: [(&str, &[(&str, &str)], u16, Option<&str>); 12] = [
         ("/text", &[], 200, Some("6")),
         ("/empty", &[], 200, Some("0")),
         ("/none", &[], 204, None),
         ("/said", &[], 200, Some("1")),
         ("/unsaid", &[], 200, Some("3")),
         ("/big", &[], 200, Some("300000")),
+        ("/huge", &[], 200, Some("1048577")),
+        ("/reset", &[], 205, Some("0")),
         ("/nowhere", &[], 404, Some("10")),
         // A page asked for: the redirect is a page of its own that goes on, with no body here.
         ("/old", &[("accept", "text/html")], 303, None),
         // A script's fetch, which a 3xx with no address cannot be given: a 500, with no body.
-        ("/bare", &[("x-quillo-fetch", "follow")], 500, None),
+        ("/bare", &[("x-quillo-fetch", "follow")], 500, Some("15")),
+        // What a page shows, an image, behind a redirect: asked again at its new address.
+        ("/old", &[("accept", "image/avif,*/*;q=0.8")], 200, Some("6")),
     ];
     for (path, hs, status, length) in cases {
         let p = ask(&a, "HEAD", path, hs);
         let (s, h) = head(&p).unwrap();
         assert_eq!(s, status, "{}", path);
-        if status != 303 && status != 500 {
+        if status != 303 {
             assert_eq!(len(&h).as_deref(), length, "{}", path);
         }
         assert!(rest(&p, 4096).is_empty(), "{}: no body in parts", path);
         let w = whole("HEAD", path, hs);
         assert_eq!((w.status, w.body.len()), (status, 0), "{}: no body whole", path);
-        if status != 303 && status != 500 {
+        if status != 303 {
             assert_eq!(len(&w.headers).as_deref(), length, "{}", path);
         }
         // A GET of the same still has its body, where it has one.
@@ -642,7 +650,16 @@ fn a_head_is_answered_with_no_body() {
     let p = ask(&a, "HEAD", "/_quillo/live?since=0", &[]);
     assert_eq!(head(&p).unwrap().0, 200);
     assert!(rest(&p, 4096).is_empty(), "a long poll's HEAD in parts");
-    // What is made as it goes ends at its head, an endless one too.
+    // What is made as it goes has no length, not one the program set, as a server's head of it.
+    for method in ["HEAD", "GET"] {
+        let p = ask(&a, method, "/sl", &[]);
+        let (s, h) = head(&p).unwrap();
+        assert_eq!((s, len(&h)), (200, None), "{}", method);
+        assert!(h.iter().any(|(k, v)| k == "x-n" && v == "1"), "{}: its other headers stay: {:?}", method, h);
+        assert_eq!(String::from_utf8(rest(&p, 4096)).unwrap(), if method == "GET" { "a" } else { "" });
+    }
+    // What is made as it goes ends at its head, an endless one too (as before: a stream is not
+    // run for a HEAD).
     for path in ["/s", "/e", "/e", "/e"] {
         let p = ask(&a, "HEAD", path, &[("accept", "text/event-stream")]);
         assert_eq!(head(&p).unwrap().0, 200, "{}", path);

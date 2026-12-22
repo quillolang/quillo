@@ -4,7 +4,9 @@
 
 ### Fixed
 
-- **In a phone app, a `HEAD` request is answered with no body** (found with `FEEDBACK111`, `Q-1751`), as a server answers it, and says the length a `GET` would have. The page's script was handed the whole body, including the page a redirect becomes, a form's kept answer, and a long poll's answer once it came. A `HEAD` now also has the length the program's body has, not a length the program set, as a server's has.
+- **In a phone app, a `HEAD` request is answered with no body** (found with `FEEDBACK111`, `Q-1751`), as a server answers it. The page's script was handed the whole body, including the page a redirect becomes, a form's kept answer, and a long poll's answer once it came. Its head is a server's too: the length of the body made for it (none for a 204 or 304, 0 for a 205), not a length the program set.
+- **In a phone app, a `stream` or `events` answer has no `content-length` the program set** (found with `FEEDBACK111`, `Q-1751`), as on a server, which writes its own framing for what is made as it goes.
+- **In an iPhone app, the pipe a detached answer is written through raises no `SIGPIPE`** (found with `FEEDBACK111`, `Q-1751`). A detached answer is a long poll, a file sent from disk, or events. When its reader let go, as a `HEAD` does at once, writing more was a signal that ends a process with no handler. An app has no Rust `main` to ignore that signal, and Apple's sockets have no `MSG_NOSIGNAL`, so the pipe now sets `SO_NOSIGPIPE`.
 
 ## 0.9.9 (2026-12-21)
 

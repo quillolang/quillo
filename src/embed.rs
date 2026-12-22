@@ -559,8 +559,11 @@ impl crate::stream::Sink for ReplySink<'_> {
 
     fn start(&mut self, resp: &HttpResponse, _: bool) -> bool {
         self.inner.jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_from(resp, self.asked, self.inner.jar_file.as_deref());
-        // Not those the program sent none of (FEEDBACK55.md, Q-710; branch feedback55).
-        let headers: Vec<(String, String)> = resp.headers.iter().filter(|(_, v)| v != crate::server::DROPPED).cloned().collect();
+        // Not those the program sent none of (FEEDBACK55.md, Q-710; branch feedback55), nor a
+        // length or framing it set: what is made as it goes has none, and a server's head of it
+        // writes its own (found in review; FEEDBACK111.md, Q-1751; branch after-099).
+        let framing = |k: &str| k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding");
+        let headers: Vec<(String, String)> = resp.headers.iter().filter(|(k, v)| v != crate::server::DROPPED && !framing(k)).cloned().collect();
         self.reply.as_it_goes();
         self.reply.head(resp.status, &headers);
         true
@@ -622,7 +625,12 @@ fn answer(inner: &Arc<Inner>, worker: &mut Worker, req: HttpRequest, mut reply: 
         // a dedicated thread so long-lived detached answers never starve the WebView (Q-1421).
         Answer::Detach(f) | Answer::DetachTls { plain: f, .. } => {
             let Ok((ours, theirs)) = pair() else {
-                send_whole(&mut *reply, &crate::server::plain_response(500, "no pipe for the answer\n"));
+                let mut resp = crate::server::plain_response(500, "no pipe for the answer\n");
+                if head {
+                    let len = resp.body.len() as u64;
+                    head_length(&mut resp, len);
+                }
+                send_whole(&mut *reply, &resp);
                 return;
             };
             f(as_tcp(theirs), Vec::new());
@@ -674,7 +682,30 @@ type Pipe = std::net::TcpStream;
 
 #[cfg(unix)]
 fn pair() -> std::io::Result<(Pipe, Pipe)> {
-    std::os::unix::net::UnixStream::pair()
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+    no_sigpipe(&ours)?;
+    no_sigpipe(&theirs)?;
+    Ok((ours, theirs))
+}
+
+/// A write to an end whose other end is gone is an error, not SIGPIPE. Rust's own `main` ignores
+/// the signal, but in an iPhone app there is none, and Apple has no `MSG_NOSIGNAL`: an answer
+/// still writing when its reader let go (a page that left, a HEAD that wants no body) ended the
+/// app (found in review; FEEDBACK111.md, Q-1751; branch after-099). Elsewhere std sends with
+/// `MSG_NOSIGNAL`.
+#[cfg(unix)]
+fn no_sigpipe(_s: &Pipe) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        let one: libc::c_int = 1;
+        // SAFETY: a valid descriptor, and an option of an int's size read from a live int.
+        let r = unsafe { libc::setsockopt(_s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+        if r != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Elsewhere (Windows), two ends of a loopback connection, the listener taking only the
@@ -707,11 +738,14 @@ fn as_tcp(s: Pipe) -> std::net::TcpStream {
 
 /// A HEAD's `content-length`: the length a GET would send, as the server's head writes it, in the
 /// place of one the program set itself (or none, with `null`), and none for a status that has no
-/// body (found with FEEDBACK111.md, Q-1751, in review; branch after-099).
+/// body (found with FEEDBACK111.md, Q-1751, in review; branch after-099). A 205's is 0, as
+/// `httpd::write_head` writes it.
 fn head_length(resp: &mut HttpResponse, len: u64) {
     resp.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
-    if !crate::stream::bodyless(resp.status as i64) {
-        resp.headers.push(("content-length".into(), len.to_string()));
+    match resp.status {
+        205 => resp.headers.push(("content-length".into(), "0".into())),
+        s if s < 200 || s == 204 || s == 304 => {}
+        _ => resp.headers.push(("content-length".into(), len.to_string())),
     }
 }
 
@@ -953,7 +987,10 @@ impl Reply for Carried {
         let why = format!("{} answered {} with no Location, which an app's page cannot be given: answer whole, or redirect with a Location", self.asked.line(), status);
         eprintln!("quillo: {}", why);
         let shown = if crate::server::SHOW_ERRORS.load(SeqCst) { format!("{}\n", why) } else { "internal error\n".to_string() };
-        let resp = crate::server::plain_response(500, &shown);
+        let mut resp = crate::server::plain_response(500, &shown);
+        // Its length, as the other answers made here say theirs (found in review;
+        // FEEDBACK111.md, Q-1751; branch after-099).
+        resp.headers.push(("content-length".into(), resp.body.len().to_string()));
         self.to.head(resp.status, &resp.headers);
         self.to.body(&resp.body);
         // Ended here: an answer read from a socket stops at the first part not taken.
@@ -2059,6 +2096,24 @@ mod tests {
     /// what it says for an answer that never came (a 500), not a status of 0; after its head it
     /// ends the answer, once, with none of the body (found in review; FEEDBACK111.md, Q-1751;
     /// branch after-099).
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn an_answers_pipe_raises_no_sigpipe() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (ours, theirs) = pair().unwrap();
+        for s in [&ours, &theirs] {
+            let (mut v, mut n): (libc::c_int, libc::socklen_t) = (0, std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+            // SAFETY: a valid descriptor, read into a live int of the size given.
+            assert_eq!(unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&mut v as *mut libc::c_int).cast(), &mut n) }, 0);
+            assert_eq!(v, 1);
+        }
+        // Writing once the reader is gone is an error.
+        drop(theirs);
+        let e = (&ours).write_all(&[0u8; 1 << 16]).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
     #[test]
     fn a_head_let_go_is_ended_as_its_answer_would_be() {
         let whole = || {
