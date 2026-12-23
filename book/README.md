@@ -10,7 +10,7 @@ About 216,000 words.
 | Files | Source |
 |---|---|
 | `00-copyright`, `01-preface`, `*-part-*`, `71-appendix-examples`, `90-about-the-author` | Written for the book |
-| `11-introduction` | README.md: the opening, Features and Performance, without the speed notes of each release |
+| `11-introduction` | README.md: the opening, Features and Performance |
 | `13`, `14`, `21`, `22`, `31`, `53`, `62`–`66`, `72`, `73` | USERGUIDE.md, one `## ` section each |
 | `37-installable-apps`, `61-running-quillo` | USERGUIDE.md's opening: apps and notifications; commands, options, settings, desktop apps, editors |
 | `12`, `23`, `32`–`36`, `38`, `41`, `42`, `51`, `52`, `54`–`56` | The website's guides (quillo-website/guides/*.md) |

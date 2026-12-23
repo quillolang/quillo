@@ -108,13 +108,7 @@ a = rm.index("---") + 1
 b = next(i for i, l in enumerate(rm) if l == "## Contents")
 c = next(i for i, l in enumerate(rm) if l == "## Features")
 d = next(i for i, l in enumerate(rm) if l == "## Getting started")
-feats = rm[c + 1:d]
-# The README's speed notes of each release since the table ("0.8.30 (`e90a837`) costs ...") are
-# a log for its readers on GitHub; the book keeps the table
-m = next((i for i, l in enumerate(feats) if re.match(r"\d+\.\d+\.\d+ ", l) and feats[i - 1] == ""), None)
-if m is not None:
-    feats = feats[:m] + feats[feats.index("", m) + 1:]
-intro = ["# Introduction", ""] + rm[a:b] + shift(feats, -1)
+intro = ["# Introduction", ""] + rm[a:b] + shift(rm[c + 1:d], -1)
 intro = ["## Performance" if l == "# Performance" else l for l in intro]
 add("11-introduction.md", "introduction", intro, ("readme", None))
 
