@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+**Building Quillo:** tao 0.37.2, for a build with the `app` feature: on Linux 0.37.1 read a null pointer where no X11 display can be opened (RUSTSEC-2026-0717). Released builds are made without it.
+
 ## 0.9.10 (2026-12-23)
 
 **Building Quillo:** rusqlite 0.43 and libsqlite3-sys 0.40, on the same SQLite, 3.54.1.
