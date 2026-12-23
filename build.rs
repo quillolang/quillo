@@ -91,12 +91,15 @@ fn emit_vault_secret() {
     for i in 0..32 {
         share_b[i] = key[i] ^ share_a[i];
     }
+    // Each half behind `black_box`: joined, they are the key, and both are known as the program is
+    // compiled, so an optimiser that sees the join (across crates, as a release is built) could do
+    // it there and leave the key itself in the binary (FEEDBACK136.md, Q-2241; branch lean-release).
     let code = format!(
         "pub fn build_secret() -> quillo_vault::BuildSecret {{\n\
          \tquillo_vault::BuildSecret {{\n\
          \t\tversion: {},\n\
-         \t\tshare_a: {:?},\n\
-         \t\tshare_b: {:?},\n\
+         \t\tshare_a: std::hint::black_box({:?}),\n\
+         \t\tshare_b: std::hint::black_box({:?}),\n\
          \t}}\n\
          }}\n",
         version, share_a, share_b

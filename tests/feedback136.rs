@@ -216,3 +216,17 @@ fn a_program_run_split_is_checked_once_by_its_app() {
     assert_eq!(get(&s, "/billing/due"), "42");
     assert_eq!(s.said().matches(SAID).count(), 1, "{}", s.said());
 }
+
+/// The key that packages are encrypted under is in the binary as two halves, never joined: release
+/// builds are optimised across crates, where a compiler could join them (Q-2241). The key here is the
+/// development one (`emit_vault_secret` in build.rs), which a build with no secret of its own has.
+#[cfg(feature = "vault")]
+#[test]
+fn the_build_secret_is_not_whole_in_the_binary() {
+    // SHA-256 of "quillo-dev-vault-secret-v0".
+    let key: [u8; 32] = [0x9e, 0x1f, 0xfa, 0x31, 0x98, 0xc1, 0x56, 0x53, 0x59, 0x71, 0x01, 0xad, 0x7b, 0x90, 0xec, 0xeb, 0xe1, 0x94, 0x9e, 0x56, 0x38, 0xdc, 0x31, 0x00, 0x99, 0xae, 0xdf, 0x7c, 0x95, 0xa6, 0xe2, 0x04];
+    let quillo = std::fs::read(env!("CARGO_BIN_EXE_quillo")).unwrap();
+    for part in key.chunks(8) {
+        assert!(!quillo.windows(8).any(|w| w == part), "8 bytes of the build's key are in the binary as they are");
+    }
+}

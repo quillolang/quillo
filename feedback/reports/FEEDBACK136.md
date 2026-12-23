@@ -6,7 +6,7 @@
 | Quillo | main at 94f0bb22 (0.9.7 and FEEDBACK135, which is not released yet) |
 | Model | Claude Opus 5.5 |
 | Tested with | Eleven release builds of that one commit on macOS (ARM), each stripped as a release is; `size -m` and `nm` for what the bytes are; `footprint` for memory, 7 alternated rounds over 4 programs; `wrk` with `/usr/bin/time -l` for speed |
-| Q-range | Q-2235 to Q-2254 is this report's block. It uses Q-2235 to Q-2240 |
+| Q-range | Q-2235 to Q-2254 is this report's block. It uses Q-2235 to Q-2241 |
 
 The builds without tools are a prototype in a scratch folder, made to be measured. One of them is
 unsafe to ship (Q-2237).
@@ -172,6 +172,17 @@ median of `perf stat`'s user instructions; two equal binaries differ by at most 
 The times are mostly the kernel's and move by several percent between two equal binaries; the
 instructions do not. Start 14.5 → 14.2 ms, idle memory 41.9 → 40.9 MB. The build took 9.6 minutes with 4
 jobs at the lowest priority.
+
+**Built as a release is, 2026-12-24** (GitHub's runners, `--features vault`, both settings, nothing
+uploaded): Linux x86_64 41,930,304 bytes and ARM 34,427,056, both linked with zig against glibc 2.17, and
+Windows 46,690,304. Each starts, serves a page and builds a `--binary` that runs, and both Linux ones
+start and check a program on CentOS 7. A build took 8 to 16 minutes.
+
+**The whole suite on it, 2026-12-24** (macOS ARM, features `app,vault`, the thin-LTO binary put where the
+352 test programs start `quillo`): 6,914 passed, 3 failed. Each of the three was then run in turns
+against both binaries: a page's message burst (`feedback55`) passes 0 of 30 times with today's settings
+and 1 of 30 with these, on this Mac; a live update in Chrome (`f812_pages`) 24 of 25 with each; a packet's
+end (`feedback86_89_services`) 8 of 8 with each. None is the settings' doing.
 
 ### Q-2236. A sealed program checks itself again at every start
 
@@ -339,6 +350,33 @@ Of coop's 12 MB idle under `--no-check`, 8.4 MB is one region that I take to be 
 rows that share their keys). They act on the heap, which is most of this, and save more the more data
 a program holds. The trade-off is that they touch the evaluator's hot paths, so each needs the speed
 benches. No decision is needed here.
+
+### Q-2241. Nothing stops a compiler from joining the two halves of the build's key
+
+| Kind | Detected by | Attempts |
+|---|---|---|
+| security (hardening) | asking what Q-2239 changes for the vault, then searching the built binary | 1 |
+
+The key that `quillo pack` encrypts a package under is compiled into an official build as two random
+halves (`emit_vault_secret` in `build.rs`), joined by exclusive-or in the vault crate as it is used.
+Both halves are constants. Without Q-2239 the join is in another crate, which the compiler did not see
+together with them; with it, it may, and a compiler that worked the join out would leave the key itself
+in the binary.
+
+**Measured:** it does not today. A build of the private crate at 23f086f with a made-up secret and both
+settings holds each half once, whole, and no 4 bytes in a row of the key. Nothing in the source said it
+must stay so. Whoever has the binary can still join the halves (FEEDBACK121, Q-1958): this only keeps the
+key from lying there ready to be found.
+
+| Impact | |
+|---|---|
+| **Functionality** | No change |
+| **User** | No change |
+| **Requests** | No change: the key is made once, for a package |
+| **Security** | The key stays in two halves whatever a later compiler does |
+
+**Recommendation:** `std::hint::black_box` around each half, and a test that reads the binary. The
+trade-off is none that I found; no decision is needed. **Built** (branch `lean-release`).
 
 ## Seen again
 
