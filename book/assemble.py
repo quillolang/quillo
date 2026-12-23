@@ -3,11 +3,18 @@
 Writes book/chapters/NN-*.md for the generated chapters; the hand-written ones
 (preface, part pages, appendix A, about the author) are left alone but their
 headings take part in the ID check. Prints links it could not resolve.
+
+The guides decide what a chapter says: it follows them as they are, shorter or longer. A
+sentence reworded for the book (WORDS) that a guide no longer has is named, not an error,
+and so is each line that still speaks of "this page" or "this site", to be read.
+
+The repository is the one this file is in; the website's is ~/dev/quillo-website, or
+$QUILLO_SITE.
 """
 import re, sys, os, glob
 
-APP = os.path.expanduser("~/dev/quillo-app1")
-SITE = os.path.expanduser("~/dev/quillo-website")
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SITE = os.environ.get("QUILLO_SITE") or os.path.expanduser("~/dev/quillo-website")
 OUT = os.path.join(APP, "book/chapters")
 EXAMPLES = "https://github.com/quillolang/examples"
 
@@ -62,11 +69,26 @@ def shift(lines, by):
         out.append(l)
     return out
 
+gone = []
+
 def replace_once(lines, old, new):
     text = "\n".join(lines)
     if old not in text:
-        sys.exit(f"text to replace not found: {old!r}")
+        gone.append(old)
     return text.replace(old, new, 1).split("\n")
+
+# What a guide says as a page of the site, and a chapter says otherwise
+WORDS = {
+    "install": [("The rest of this page is for", "The rest of this chapter is for")],
+    "prefetching": [("> **Try it here.** This site is a Quillo program, and its pages prefetch.",
+                     "> **Try it on quillolang.org.** The site is a Quillo program, and its pages prefetch."),
+                    ("This site is now served by", "quillolang.org is now served by")],
+    "authentication": [("for every plugin on this page:", "for every plugin in this chapter:")],
+    "microservices": [("starting with `--` on this page is", "starting with `--` in this chapter is")],
+    "hosting": [("This site is one:", "quillolang.org is one:")],
+    "shared-hosting": [("This page covers how", "This chapter covers how")],
+    "paid-packages": [("in this site's repository", "in the website's repository")],
+}
 
 # --- chapters: (file, key, source page or guide, lines) ---
 chapters = []
@@ -74,38 +96,41 @@ chapters = []
 def add(file, key, lines, src):
     chapters.append({"file": file, "key": key, "lines": lines, "src": src})
 
+def add_guide(file, name):
+    lines = shift(site_guide(name), -1)
+    for old, new in WORDS.get(name, []):
+        lines = replace_once(lines, old, new)
+    add(file, name, lines, ("guide", name))
+
 # 1. Introduction: the README's opening, features and performance
 rm = readme
 a = rm.index("---") + 1
 b = next(i for i, l in enumerate(rm) if l == "## Contents")
 c = next(i for i, l in enumerate(rm) if l == "## Features")
 d = next(i for i, l in enumerate(rm) if l == "## Getting started")
-intro = ["# Introduction", ""] + rm[a:b] + shift(rm[c + 1:d], -1)
+feats = rm[c + 1:d]
+# The README's speed notes of each release since the table ("0.8.30 (`e90a837`) costs ...") are
+# a log for its readers on GitHub; the book keeps the table
+m = next((i for i, l in enumerate(feats) if re.match(r"\d+\.\d+\.\d+ ", l) and feats[i - 1] == ""), None)
+if m is not None:
+    feats = feats[:m] + feats[feats.index("", m) + 1:]
+intro = ["# Introduction", ""] + rm[a:b] + shift(feats, -1)
 intro = ["## Performance" if l == "# Performance" else l for l in intro]
 add("11-introduction.md", "introduction", intro, ("readme", None))
 
-add("12-installing.md", "install", replace_once(replace_once(shift(site_guide("install"), -1),
-    "This page lists", "This chapter lists"),
-    "The rest of this page is for", "The rest of this chapter is for"), ("guide", "install"))
+add_guide("12-installing.md", "install")
 
 add("13-possible-or-not.md", "possible-or-not", shift(pages["possible-or-not"], -1), ("page", "possible-or-not"))
 add("14-language-tour.md", "language-tour", shift(pages["language-tour"], -1), ("page", "language-tour"))
 add("21-components.md", "components", shift(pages["components"], -1), ("page", "components"))
 add("22-reactivity.md", "reactivity", shift(pages["reactivity"], -1), ("page", "reactivity"))
-add("23-async.md", "async", shift(site_guide("async"), -1), ("guide", "async"))
+add_guide("23-async.md", "async")
 add("31-routes.md", "routes", shift(pages["routes"], -1), ("page", "routes"))
-add("32-route-groups.md", "route-groups", replace_once(shift(site_guide("route-groups"), -1),
-    "Everything on this page is one program", "Everything in this chapter is one program"), ("guide", "route-groups"))
-add("33-headers-cookies-sessions.md", "headers-cookies-sessions", replace_once(shift(site_guide("headers-cookies-sessions"), -1),
-    "This page shows each of them", "This chapter shows each of them"), ("guide", "headers-cookies-sessions"))
-hc = chapters[-1]
-add("34-realtime.md", "realtime", shift(site_guide("realtime"), -1), ("guide", "realtime"))
-pf = shift(site_guide("prefetching"), -1)
-pf = replace_once(pf, "> **Try it here.** This site is a Quillo program, and its pages prefetch.",
-    "> **Try it on quillolang.org.** The site is a Quillo program, and its pages prefetch.")
-add("35-prefetching.md", "prefetching", pf, ("guide", "prefetching"))
-add("36-validation.md", "validation", replace_once(shift(site_guide("validation"), -1),
-    "Everything on this page is one program", "Everything in this chapter is one program"), ("guide", "validation"))
+add_guide("32-route-groups.md", "route-groups")
+add_guide("33-headers-cookies-sessions.md", "headers-cookies-sessions")
+add_guide("34-realtime.md", "realtime")
+add_guide("35-prefetching.md", "prefetching")
+add_guide("36-validation.md", "validation")
 
 # The guide's sections on installable apps, offline pages and notifications, after "Phone apps"
 # at the end of its opening, which the Running quillo chapter stops short of
@@ -120,23 +145,15 @@ while pwa[-1] == "":
     pwa.pop()
 add("37-installable-apps.md", "pwa", pwa, ("page", "introduction"))
 # The website's guide to signing people in (quillo-app1 FEEDBACK78), after the web chapters
-au = shift(site_guide("authentication"), -1)
-au = replace_once(au, "this page shows how, one protocol at a time", "this chapter shows how, one protocol at a time")
-au = replace_once(au, "for every plugin on this page:", "for every plugin in this chapter:")
-add("38-authentication.md", "authentication", au, ("guide", "authentication"))
-add("41-database.md", "database", replace_once(shift(site_guide("database"), -1),
-    "This page goes through it", "This chapter goes through it"), ("guide", "database"))
-add("42-money.md", "money", replace_once(shift(site_guide("money"), -1),
-    "This page builds", "This chapter builds"), ("guide", "money"))
-st = shift(site_guide("structure"), -1)
-st = replace_once(st, "on this page, and each one", "in this chapter, and each one")
-add("51-structure.md", "structure", st, ("guide", "structure"))
-add("52-microservices.md", "microservices", shift(site_guide("microservices"), -1), ("guide", "microservices"))
+add_guide("38-authentication.md", "authentication")
+add_guide("41-database.md", "database")
+add_guide("42-money.md", "money")
+add_guide("51-structure.md", "structure")
+add_guide("52-microservices.md", "microservices")
 add("53-rust.md", "rust", shift(pages["rust"], -1), ("page", "rust"))
-add("54-hosting.md", "hosting", shift(site_guide("hosting"), -1), ("guide", "hosting"))
-add("55-shared-hosting.md", "shared-hosting", replace_once(shift(site_guide("shared-hosting"), -1),
-    "This page covers how", "This chapter covers how"), ("guide", "shared-hosting"))
-add("56-paid-packages.md", "paid-packages", shift(site_guide("paid-packages"), -1), ("guide", "paid-packages"))
+add_guide("54-hosting.md", "hosting")
+add_guide("55-shared-hosting.md", "shared-hosting")
+add_guide("56-paid-packages.md", "paid-packages")
 
 # Reference: the guide's opening (commands, options, settings, editors) as "Running quillo"
 run = pages["introduction"]
@@ -246,6 +263,8 @@ def resolve(url, ch):
         if s in whole:
             return "#" + whole[s]
         return None
+    if url.startswith("/"):      # another page of the site: a plugin, a key
+        return "https://quillolang.org" + url
     return url
 
 def relink(line, ch):
@@ -283,6 +302,15 @@ for ch in hand:
 
 for f, t, i in explicit:
     print(f"explicit id  {f}: {t} -> {i}")
+for old in gone:
+    print(f"no longer in its guide: {old!r}")
+for ch in book:
+    if ch["src"] and ch["src"][0] == "guide":
+        fence = False
+        for i, l in enumerate(ch["lines"]):
+            fence ^= l.startswith("```")
+            if not fence and re.search(r"\bthis (page|site)\b", l, re.I):
+                print(f"read         {ch['file']}:{i + 1}: {l.strip()}")
 for f, u in unresolved:
     print(f"UNRESOLVED   {f}: {u}")
 print(f"{len(chapters)} chapters written, {len(hand)} hand-written files, {len(unresolved)} unresolved")

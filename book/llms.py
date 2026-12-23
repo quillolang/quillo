@@ -18,8 +18,8 @@ none (0.6.0), is its USERGUIDE.md and the builtins its check.rs knows, with thei
 """
 import re, os, glob, sys, shutil, subprocess, tempfile
 
-APP = os.path.expanduser("~/dev/quillo-app1")
-SITE = os.path.expanduser("~/dev/quillo-website")
+APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # the repository this file is in
+SITE = os.environ.get("QUILLO_SITE") or os.path.expanduser("~/dev/quillo-website")
 RELEASE = sys.argv[1] if len(sys.argv) > 1 else None
 OUT, LINK = SITE, "https://quillolang.org"
 if RELEASE:

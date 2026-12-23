@@ -1,9 +1,13 @@
 # Structuring a program {#structure}
 
-A Quillo program is a main `.qwe` file and the files it `use`s. There is no package file
-and no build step, and each file says what it takes from the others. As a program grows,
-a few rules decide how well your editor and `quillo check` keep up with it. They are all
-in this chapter, and each one was tried before it was written down.
+Split a Quillo program into `.qwe` files with `use` and `import` — no package manifest and no build step.
+
+```quillo
+// main.qwe
+use lib/orders                          // brings every public name from lib/orders.qwe
+import ui/kit use Page, Card            // brings only Page and Card from ui/kit.qwe
+import ui/cart use CartButton
+```
 
 ## One main file, and the files it uses
 

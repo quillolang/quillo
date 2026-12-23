@@ -1,10 +1,23 @@
 # Headers, cookies and sessions {#headers-cookies-sessions}
 
-A request brings headers and cookies; an answer carries headers and may set cookies; a
-session is a cookie the server signs so that the browser can hold it but not change it.
-This chapter shows each of them with a working example: reading what the browser sent,
-deciding by it, setting what goes back, keeping a visitor signed in, and ending that.
-Everything here is one program; put the parts in one file to try it.
+Read `request.headers`, set response headers with `respond(...)`, store cookies with `set_cookie` (HttpOnly + Secure + SameSite=Lax by default), and keep signed sessions with `set_session` / `session()`.
+
+```quillo
+// Quick start: headers, cookies, signed sessions
+route GET /me {
+    let lang = request.headers["accept-language"] ?? "en"
+    let theme = cookie("theme") ?? "dark"
+    { user: session().user, lang, theme }
+}
+
+route POST /theme { form: { theme: str } } {
+    set_cookie("theme", theme, { max_age: "1y" })
+    redirect("/")
+}
+
+route POST /login { set_session({ user: 42 }); redirect("/me") }
+route POST /logout { end_session(); redirect("/") }
+```
 
 ## Reading request headers
 

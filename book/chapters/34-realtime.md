@@ -1,16 +1,19 @@
 # Real time: UDP, channels, media {#realtime}
 
-Some data cannot wait for a page to ask: a sensor's reading, a player's move, a cursor, a
-camera's picture. A Quillo program takes UDP packets on a port, passes messages between
-the server and its pages as they happen, plays a camera's stream in any page, and lets
-pages send their own camera and microphone to each other. There is no message broker, no
-socket server beside the app, and no media server: it is the same program, with the same
-functions and the same checks.
+Built-in UDP listeners, WebTransport/WebSocket pub/sub channels, and low-latency RTP video — no broker or media server needed.
 
-> **Try it on your machine.** These programs need ports, a camera or a sender of their
-> own, so each part below has a command to run. Open the pages at
-> `http://localhost:8080` or `http://127.0.0.1:8080`: both connect the same way (see
-> [Which way a page connects](#which-way-a-page-connects)).
+```quillo
+// Quick start: UDP ingest -> broadcast -> browser component
+udp.listen(9000, (p) => { channel.broadcast("readings", json.parse(p.text ?? "{}")); udp.reply(p, "ok") })
+
+component Gauge() {
+    state latest = null
+    let ch = channel.open("readings", (m) => { latest = m })
+    <p>{latest ? `${latest.id}: ${latest.v}` : "Waiting for packets…"}</p>
+}
+```
+
+> **Try it locally:** open `http://localhost:8080` or `http://127.0.0.1:8080` ([Which way a page connects](#which-way-a-page-connects)).
 
 ## Packets in
 

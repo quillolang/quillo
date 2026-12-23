@@ -1,12 +1,6 @@
 # Authentication
 
-Signing someone in is two steps. A route checks who the visitor is: a password, a code, a
-passkey, an answer from Google. Then it calls `set_session({ user: id })`, and every page,
-`server fn` and helper after that reads `session().user`. Quillo's core does passwords,
-sessions and calls between services. Every other protocol is a plugin from the
-[catalog](/plugins/), and what a plugin keeps (limits, keys, links) goes in tables of the
-program's own database. Nothing is limited, remembered or ended on the server unless the
-program asks for it: this chapter shows how, one protocol at a time.
+Core handles Argon2id passwords, signed `session()` cookies, and service auth. Verify the user, call `set_session({ user: id })`, and read `session().user` anywhere. OAuth/OIDC, passkeys, TOTP, JWT, SAML, and rate limits come from verified [plugins](https://quillolang.org/plugins/).
 
 ## How signing in works
 
@@ -77,23 +71,23 @@ for every plugin in this chapter:
 | Protocol | What to use | Section |
 |---|---|---|
 | Passwords | Core: `crypto.hash_password`, `crypto.verify_password` (Argon2id) | [Passwords](#passwords) |
-| Users moved from PHP, Rails, Django, WordPress or Firebase | Plugins: [bcrypt](/plugins/bcrypt/), [scrypt](/plugins/scrypt/), [legacy_passwords](/plugins/legacy_passwords/), [argon2](/plugins/argon2/) | [Passwords](#passwords) |
-| Password strength, breached passwords, passphrases | Plugins: [password_strength](/plugins/password_strength/), [pwned](/plugins/pwned/), [passphrase](/plugins/passphrase/) | [Passwords](#passwords) |
+| Users moved from PHP, Rails, Django, WordPress or Firebase | Plugins: [bcrypt](https://quillolang.org/plugins/bcrypt/), [scrypt](https://quillolang.org/plugins/scrypt/), [legacy_passwords](https://quillolang.org/plugins/legacy_passwords/), [argon2](https://quillolang.org/plugins/argon2/) | [Passwords](#passwords) |
+| Password strength, breached passwords, passphrases | Plugins: [password_strength](https://quillolang.org/plugins/password_strength/), [pwned](https://quillolang.org/plugins/pwned/), [passphrase](https://quillolang.org/plugins/passphrase/) | [Passwords](#passwords) |
 | Sessions, signing out, signing out everywhere | Core: `set_session`, `session()`, `end_session()`; a sessions table of yours | [Sessions and signing out](#sessions-and-signing-out) |
-| Limits on guessing | Plugin: [login_limits](/plugins/login_limits/) | [Limits on guessing](#limits-on-guessing) |
-| Two-factor codes (TOTP) and recovery codes | Plugins: [totp](/plugins/totp/), [mfa_codes](/plugins/mfa_codes/); YubiKey OTP: [yubico_otp](/plugins/yubico_otp/) | [Two-factor sign-in](#two-factor-sign-in) |
-| Passkeys (WebAuthn, FIDO2 keys) | Plugin: [passkeys](/plugins/passkeys/), and `js()` in a component | [Passkeys](#passkeys) |
-| Sign in with Google, Microsoft, or any OpenID Connect provider | Plugin: [oidc](/plugins/oidc/) | [Sign in with Google, GitHub, Microsoft or Apple](#sign-in-with-google-github-microsoft-or-apple) |
-| Sign in with GitHub (OAuth 2.0) | Plugin: [oauth_pkce](/plugins/oauth_pkce/) | the same |
-| Sign in with Apple | Plugins: [oidc](/plugins/oidc/), and [jwt](/plugins/jwt/) for its client secret | the same |
-| Email links and codes, SMS codes | Plugin: [magic_links](/plugins/magic_links/), sent with [smtp](/plugins/smtp/), [mail_api](/plugins/mail_api/) or [sms](/plugins/sms/) | [Email links and codes](#email-links-and-codes) |
-| API keys | Plugin: [api_keys](/plugins/api_keys/) | [API keys](#api-keys) |
+| Limits on guessing | Plugin: [login_limits](https://quillolang.org/plugins/login_limits/) | [Limits on guessing](#limits-on-guessing) |
+| Two-factor codes (TOTP) and recovery codes | Plugins: [totp](https://quillolang.org/plugins/totp/), [mfa_codes](https://quillolang.org/plugins/mfa_codes/); YubiKey OTP: [yubico_otp](https://quillolang.org/plugins/yubico_otp/) | [Two-factor sign-in](#two-factor-sign-in) |
+| Passkeys (WebAuthn, FIDO2 keys) | Plugin: [passkeys](https://quillolang.org/plugins/passkeys/), and `js()` in a component | [Passkeys](#passkeys) |
+| Sign in with Google, Microsoft, or any OpenID Connect provider | Plugin: [oidc](https://quillolang.org/plugins/oidc/) | [Sign in with Google, GitHub, Microsoft or Apple](#sign-in-with-google-github-microsoft-or-apple) |
+| Sign in with GitHub (OAuth 2.0) | Plugin: [oauth_pkce](https://quillolang.org/plugins/oauth_pkce/) | the same |
+| Sign in with Apple | Plugins: [oidc](https://quillolang.org/plugins/oidc/), and [jwt](https://quillolang.org/plugins/jwt/) for its client secret | the same |
+| Email links and codes, SMS codes | Plugin: [magic_links](https://quillolang.org/plugins/magic_links/), sent with [smtp](https://quillolang.org/plugins/smtp/), [mail_api](https://quillolang.org/plugins/mail_api/) or [sms](https://quillolang.org/plugins/sms/) | [Email links and codes](#email-links-and-codes) |
+| API keys | Plugin: [api_keys](https://quillolang.org/plugins/api_keys/) | [API keys](#api-keys) |
 | AI clients at the MCP door | Core: a signed-in session, or `mcp_token()` | [API keys](#api-keys) |
-| JWT, JWKS, PASETO, Biscuit | Plugins: [jwt](/plugins/jwt/), [jwks](/plugins/jwks/), [paseto](/plugins/paseto/), [biscuit](/plugins/biscuit/) | [JWT, JWKS and PASETO](#jwt-jwks-and-paseto) |
-| HTTP Basic and Digest | Plugin: [http_auth](/plugins/http_auth/) | [HTTP Basic and Digest](#http-basic-and-digest) |
-| SAML 2.0 | Plugin: [saml](/plugins/saml/) | [SAML](#saml) |
-| LDAP and Active Directory | Plugin: [ldap](/plugins/ldap/) | [LDAP and Active Directory](#ldap-and-active-directory) |
-| RADIUS | Plugin: [radius](/plugins/radius/) | [RADIUS](#radius) |
+| JWT, JWKS, PASETO, Biscuit | Plugins: [jwt](https://quillolang.org/plugins/jwt/), [jwks](https://quillolang.org/plugins/jwks/), [paseto](https://quillolang.org/plugins/paseto/), [biscuit](https://quillolang.org/plugins/biscuit/) | [JWT, JWKS and PASETO](#jwt-jwks-and-paseto) |
+| HTTP Basic and Digest | Plugin: [http_auth](https://quillolang.org/plugins/http_auth/) | [HTTP Basic and Digest](#http-basic-and-digest) |
+| SAML 2.0 | Plugin: [saml](https://quillolang.org/plugins/saml/) | [SAML](#saml) |
+| LDAP and Active Directory | Plugin: [ldap](https://quillolang.org/plugins/ldap/) | [LDAP and Active Directory](#ldap-and-active-directory) |
+| RADIUS | Plugin: [radius](https://quillolang.org/plugins/radius/) | [RADIUS](#radius) |
 | Calls between services | Core: `service ... { auth }` and `accept_calls` | [Calls between services](#calls-between-services) |
 | Client certificates (mTLS), Kerberos | Core: a proxy in front checks them, and `--client-cert-header` and `--user-header` read what it says *(since 0.8.9)* | [Client certificates and Kerberos](#client-certificates-and-kerberos) |
 | An OAuth 2.0 authorization server | Not available yet: planned as a plugin | [An OAuth authorization server](#an-oauth-authorization-server) |
@@ -267,7 +261,7 @@ route POST /logout/everywhere {
 
 Quillo limits nothing by itself. A route that checks a password, a code or a key takes as
 many tries as it is sent: one kept connection makes about 20,000 a second. The
-[login_limits](/plugins/login_limits/) plugin counts attempts in a table of the program's
+[login_limits](https://quillolang.org/plugins/login_limits/) plugin counts attempts in a table of the program's
 database, so every instance and server shares the counts and a restart forgets none:
 
 ```quillo
@@ -341,8 +335,8 @@ create table if not exists login_limits (k varchar(64) primary key, tat bigint n
 ## Two-factor sign-in
 
 After the password, a 6-digit code from an authenticator app (TOTP,
-[totp](/plugins/totp/)), or one of ten recovery codes for a lost phone
-([mfa_codes](/plugins/mfa_codes/)). Turning it on is two posts: one shows a new secret, the
+[totp](https://quillolang.org/plugins/totp/)), or one of ten recovery codes for a lost phone
+([mfa_codes](https://quillolang.org/plugins/mfa_codes/)). Turning it on is two posts: one shows a new secret, the
 next takes a code made from it and only then keeps it. Signing in keeps the visitor
 `pending` between the two steps:
 
@@ -443,17 +437,17 @@ route POST /login/code { form: { code: str } } {
   SHA-256, so one pass over every code gave every user's from a leaked table)*.
   `mfa_check` checks every stored hash (about 25 ms each), whichever matches, so its time
   tells nothing. Spaces, dashes and capitals do not count, as people copy them from paper.
-- `qr_svg(totp_url(...)?, 200)` from the [qr](/plugins/qr/) plugin draws the link as a QR
+- `qr_svg(totp_url(...)?, 200)` from the [qr](https://quillolang.org/plugins/qr/) plugin draws the link as a QR
   code for the set-up page, in `raw(...)`.
 - A TOTP secret is as good as the factor itself. It sits in your table in plain text, as
   the app holds it: keep the table's backups as you keep `AUTH_SECRET`.
-- [yubico_otp](/plugins/yubico_otp/) checks a YubiKey's one-time password, with YubiCloud
+- [yubico_otp](https://quillolang.org/plugins/yubico_otp/) checks a YubiKey's one-time password, with YubiCloud
   or a key of your own. Tie the key's public id to the user: any valid YubiKey passes.
 
 ## Passkeys
 
 A passkey is a key pair the browser or a security key keeps for one site, unlocked by a
-fingerprint, a face or a PIN. The [passkeys](/plugins/passkeys/) plugin checks the
+fingerprint, a face or a PIN. The [passkeys](https://quillolang.org/plugins/passkeys/) plugin checks the
 browser's answers on the server; the browser half is three `js()` calls in a component.
 Challenges go in a table, so each is used once, on every server:
 
@@ -568,7 +562,7 @@ route GET /passkeys = <html><body><PasskeyButtons/></body></html>
 
 ## Sign in with Google, GitHub, Microsoft or Apple
 
-Google, Microsoft and Apple speak OpenID Connect, which the [oidc](/plugins/oidc/) plugin
+Google, Microsoft and Apple speak OpenID Connect, which the [oidc](https://quillolang.org/plugins/oidc/) plugin
 does whole: discovery, state, nonce and PKCE, the code exchanged, and the ID token checked
 against the provider's keys (RS256 or ES256, issuer, audience, expiry, nonce). A user is the
 provider's `iss` and `sub` together, in a table of yours:
@@ -659,7 +653,7 @@ was refused at discovery, so these sign-ins could not be done)*. A personal acco
 refused at `organizations`.
 
 **GitHub** is OAuth 2.0, not OpenID Connect: there is no ID token to check.
-[oauth_pkce](/plugins/oauth_pkce/) makes the state, the PKCE pair, the link and the token
+[oauth_pkce](https://quillolang.org/plugins/oauth_pkce/) makes the state, the PKCE pair, the link and the token
 request; the program then asks GitHub's API who the visitor is, and keys them by GitHub's
 numeric `id`. Its example keeps the access token in a table, by user, with only the user's id
 in the session. For an email, read `/user/emails` and keep only an address with `verified:
@@ -719,10 +713,10 @@ route POST /auth/apple { form: { code: str, state: str, user: str = "" } } {
 ## Email links and codes
 
 A link and a 6-digit code, sent to the address, each good once for 15 minutes:
-[magic_links](/plugins/magic_links/) makes them, keeps only their HMACs in your table, and
+[magic_links](https://quillolang.org/plugins/magic_links/) makes them, keeps only their HMACs in your table, and
 uses them up in one statement. The sending is the program's, by
-[smtp](/plugins/smtp/), [mail_api](/plugins/mail_api/) or, for a code by text message,
-[sms](/plugins/sms/):
+[smtp](https://quillolang.org/plugins/smtp/), [mail_api](https://quillolang.org/plugins/mail_api/) or, for a code by text message,
+[sms](https://quillolang.org/plugins/sms/):
 
 ```quillo
 use "magic_links.qwer"
@@ -831,7 +825,7 @@ create index if not exists sign_in_links_a on sign_in_links (a)
 
 Keys for scripts, CI and partners, sent as `Authorization: Bearer <key>`. A key is made
 once and shown once (`shop_live_` and 32 random characters with a check);
-[api_keys](/plugins/api_keys/) keeps only its HMAC, with its owner, name, scopes and expiry,
+[api_keys](https://quillolang.org/plugins/api_keys/) keeps only its HMAC, with its owner, name, scopes and expiry,
 each row sealed:
 
 ```quillo
@@ -935,11 +929,11 @@ route GET /partner/stock = { for: partner(request).sub, stock: 12 }
 - `jwt_check(token, secret, { audience, issuer })` checks HS256 tokens this program signs
   with `jwt_sign`. `jwt_verify(token, secret)` checks no audience: use it only for a secret
   that signs nothing else. `jwt_peek` reads a token without checking it, for logs.
-- The [jwks](/plugins/jwks/) plugin checks against a JWKS text the program fetched and
+- The [jwks](https://quillolang.org/plugins/jwks/) plugin checks against a JWKS text the program fetched and
   keeps: `jwks_check(token, jwks, { audience, issuer })`. It refuses a token with no `exp`
   unless `allow_no_exp: true` *(since jwks 2.0.0)*.
 
-[PASETO](/plugins/paseto/) v4 tokens have no algorithm to choose, so none to confuse:
+[PASETO](https://quillolang.org/plugins/paseto/) v4 tokens have no algorithm to choose, so none to confuse:
 `v4.local` is encrypted with a shared key, `v4.public` signed with Ed25519:
 
 ```quillo
@@ -959,7 +953,7 @@ route GET /orders = { for: caller(request).sub }
 
 A token with no `exp` (made with `expires_in` 0) is refused unless `allow_non_expiring: true`
 *(since paseto 2.0.0: every check took one)*, and `paseto_decrypt_check` and
-`paseto_verify_check` take the audience and issuer. [Biscuit](/plugins/biscuit/) tokens
+`paseto_verify_check` take the audience and issuer. [Biscuit](https://quillolang.org/plugins/biscuit/) tokens
 carry their own rules, which a holder can narrow before passing them on.
 
 Between Quillo services, core checks tokens itself: see [Calls between
@@ -969,7 +963,7 @@ services](#calls-between-services).
 
 The browser's own sign-in box, for an admin page, a staging site or a script. Basic sends
 the name and password with every request, so it is refused unless the site is served over
-HTTPS; [http_auth](/plugins/http_auth/) reads the header strictly, and the program checks
+HTTPS; [http_auth](https://quillolang.org/plugins/http_auth/) reads the header strictly, and the program checks
 the password against its own hash:
 
 ```quillo
@@ -1033,7 +1027,7 @@ route GET /device/status = { device: device(request), ok: true }
 ## SAML
 
 A company's identity provider (Entra ID, Okta, ADFS, Google Workspace) signs the visitor in
-and posts a signed answer back. The [saml](/plugins/saml/) plugin is the service provider:
+and posts a signed answer back. The [saml](https://quillolang.org/plugins/saml/) plugin is the service provider:
 it reads the IdP's metadata, starts a sign-in, and checks the answer (the XML signature by
 the IdP's certificate alone, the audience, the recipient, the time and the request it
 answers), reading only what a signature covers, so signature wrapping fails. Two things are
@@ -1098,7 +1092,7 @@ route GET /saml/metadata = respond(200, saml_metadata(SP)?, { "content-type": "a
 
 ## LDAP and Active Directory
 
-An intranet's sign-in against the directory, with [ldap](/plugins/ldap/): the person is
+An intranet's sign-in against the directory, with [ldap](https://quillolang.org/plugins/ldap/): the person is
 found by a search as the service account, then checked by binding as that entry on a
 connection of its own, over LDAPS or StartTLS:
 
@@ -1158,7 +1152,7 @@ route POST /sign-in { form: { user: str, password: str } } {
 ## RADIUS
 
 Wi-Fi portals, VPNs and network gear often check people against a RADIUS server.
-[radius](/plugins/radius/) asks one, with PAP or CHAP:
+[radius](https://quillolang.org/plugins/radius/) asks one, with PAP or CHAP:
 
 ```quillo
 use "radius.qwer"
@@ -1327,18 +1321,18 @@ its plugin page, says what to change:
 
 | Plugin | What changed |
 |---|---|
-| [jwt](/plugins/jwt/) 3.0.0 (from 2.x) | A token with no `aud` or `iss` is refused when `audience` or `issuer` is asked for, in `jwt_check`, `jwt_verify_jwks` and `jwt_verify_rs256`: have such tokens name them, or stop asking. An option not known, or of the wrong type (a null from an unset variable), is an error. `audience` and `issuer` take a list. New: `jwt_sign_es256` |
-| [jwks](/plugins/jwks/) 2.0.0 (from 1.x) | A token with no `exp` is refused: `jwks_check(token, jwks, { allow_no_exp: true })` takes one. `nbf` is checked, and `aud` and `iss` must be there when asked for. `jwks_check`'s options are checked |
-| [paseto](/plugins/paseto/) 2.0.0 (from 1.x) | A token with no `exp` is refused: `paseto_decrypt_check` and `paseto_verify_check` with `allow_non_expiring: true` take one, and an `audience` and `issuer` |
-| [mfa_codes](/plugins/mfa_codes/) 2.0.0 (from 1.x) | Hashes are salted Argon2id: check with `mfa_check`, never a `where hash = ?` lookup, in a column of about 100 characters. 1.x's hashes still verify; `mfa_legacy` finds them, so a set can be replaced at its next use. A check costs about 25 ms per stored hash |
-| [passkeys](/plugins/passkeys/) 2.0.0 (from 1.x) | User verification is required unless `require_user_verification: false`, and the options ask for it. Attestation by a certificate is `unverified-certificate`, not `basic` |
-| [bcrypt](/plugins/bcrypt/) 2.0.0 (from 1.x) | `bcrypt_hash` refuses a password over 72 bytes: hash those with `crypto.hash_password` |
-| [radius](/plugins/radius/) 2.0.0 (from 1.x) | An answer without a Message-Authenticator is refused: a server older than 2024 needs `require_message_authenticator: false` |
-| [totp](/plugins/totp/) 1.1.0 | New: `totp_check`, which gives the time step, so a code is taken once. `totp_verify` is unchanged |
-| [oidc](/plugins/oidc/) 1.2.0 | Microsoft's `common` and `organizations` endpoints work, with `tenants` or `any_tenant: true`. Options are checked: one not known, or of the wrong type, is an error |
+| [jwt](https://quillolang.org/plugins/jwt/) 3.0.0 (from 2.x) | A token with no `aud` or `iss` is refused when `audience` or `issuer` is asked for, in `jwt_check`, `jwt_verify_jwks` and `jwt_verify_rs256`: have such tokens name them, or stop asking. An option not known, or of the wrong type (a null from an unset variable), is an error. `audience` and `issuer` take a list. New: `jwt_sign_es256` |
+| [jwks](https://quillolang.org/plugins/jwks/) 2.0.0 (from 1.x) | A token with no `exp` is refused: `jwks_check(token, jwks, { allow_no_exp: true })` takes one. `nbf` is checked, and `aud` and `iss` must be there when asked for. `jwks_check`'s options are checked |
+| [paseto](https://quillolang.org/plugins/paseto/) 2.0.0 (from 1.x) | A token with no `exp` is refused: `paseto_decrypt_check` and `paseto_verify_check` with `allow_non_expiring: true` take one, and an `audience` and `issuer` |
+| [mfa_codes](https://quillolang.org/plugins/mfa_codes/) 2.0.0 (from 1.x) | Hashes are salted Argon2id: check with `mfa_check`, never a `where hash = ?` lookup, in a column of about 100 characters. 1.x's hashes still verify; `mfa_legacy` finds them, so a set can be replaced at its next use. A check costs about 25 ms per stored hash |
+| [passkeys](https://quillolang.org/plugins/passkeys/) 2.0.0 (from 1.x) | User verification is required unless `require_user_verification: false`, and the options ask for it. Attestation by a certificate is `unverified-certificate`, not `basic` |
+| [bcrypt](https://quillolang.org/plugins/bcrypt/) 2.0.0 (from 1.x) | `bcrypt_hash` refuses a password over 72 bytes: hash those with `crypto.hash_password` |
+| [radius](https://quillolang.org/plugins/radius/) 2.0.0 (from 1.x) | An answer without a Message-Authenticator is refused: a server older than 2024 needs `require_message_authenticator: false` |
+| [totp](https://quillolang.org/plugins/totp/) 1.1.0 | New: `totp_check`, which gives the time step, so a code is taken once. `totp_verify` is unchanged |
+| [oidc](https://quillolang.org/plugins/oidc/) 1.2.0 | Microsoft's `common` and `organizations` endpoints work, with `tenants` or `any_tenant: true`. Options are checked: one not known, or of the wrong type, is an error |
 
-New in the catalog: [login_limits](/plugins/login_limits/), [magic_links](/plugins/magic_links/),
-[api_keys](/plugins/api_keys/) and [http_auth](/plugins/http_auth/). The examples of
-[ldap](/plugins/ldap/), [saml](/plugins/saml/) and [oauth_pkce](/plugins/oauth_pkce/) were
+New in the catalog: [login_limits](https://quillolang.org/plugins/login_limits/), [magic_links](https://quillolang.org/plugins/magic_links/),
+[api_keys](https://quillolang.org/plugins/api_keys/) and [http_auth](https://quillolang.org/plugins/http_auth/). The examples of
+[ldap](https://quillolang.org/plugins/ldap/), [saml](https://quillolang.org/plugins/saml/) and [oauth_pkce](https://quillolang.org/plugins/oauth_pkce/) were
 written again: the LDAP sign-in posts a form and answers one way for every failure, SAML
 keeps its request ids and used assertions in tables, and GitHub's token stays on the server.

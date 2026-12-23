@@ -141,7 +141,7 @@ Edge do not depend on it.
 
 A static copy of a site (as `export.sh` makes of this one) is served with a file's
 headers whatever the request, so every page is sent with `cache-control: private,
-max-age=30`, and may be up to 30 seconds old after a change. This site is now served by
+max-age=30`, and may be up to 30 seconds old after a change. quillolang.org is now served by
 `quillo run` itself, so it answers each kind of request as described above.
 
 HTML files served with `file()`, `files()` or `quillo serve` go out as they are on disk:

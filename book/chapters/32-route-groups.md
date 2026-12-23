@@ -1,10 +1,17 @@
 # Route groups
 
-Routes that share a start of their path, a check before they run, or a request pattern
-are written once for all of them, in a `routes` group. It is Laravel's
-`Route::prefix()->middleware()->group()` as syntax: a prefix, middleware after `|`,
-an optional pattern, then the routes in braces. Everything in this chapter is one program;
-put the parts in one file to try it.
+Share a URL prefix, middleware chain (`|`), or request pattern across routes using `routes /prefix | middleware { ... }`.
+
+```quillo
+fn signed_in(r) = session().user != null ? r : reply 303 redirect("/login")
+fn admins(r) = is_admin(session().user) ? r : respond(403, "admins only")
+
+routes /admin | signed_in | admins {
+    route GET / = <AdminHome/>
+    route GET /users = list_users()
+    route POST /users/id:int/ban { ban(id); redirect("/admin/users") }
+}
+```
 
 ## A prefix
 

@@ -1,14 +1,21 @@
 # Money and payments {#money}
 
-An app that moves money must get every cent right and do each payment once, however
-often it is sent. Quillo has the pieces for that: **decimals** and **`money`** for
-amounts, **`idempotent`** for requests that are sent again, and **transactions** that
-are tried again when they collide. The rest (a record of who did what, a payment
-provider's webhooks) is the program's own code, and short.
+Exact `dec` decimals, currency-safe `money`, `idempotent` request replay, and retryable `serializable` transactions — built in.
 
-This chapter builds a small ledger with them: accounts, transfers between them, deposits
-from Stripe, and a statement. The details of each piece are in the reference, linked
-from each part.
+```quillo
+// Quick start: exact decimals, currency math, splits, idempotent transfer
+let vat = round((19.99m * 3 + 4.50m) * 0.21m, 2)               // 13.54
+let shares = money.allocate(money.of(100, "USD"), [1, 1, 1])   // [33.34, 33.33, 33.33]
+
+route POST /transfers { json: { from: int, to: int, amount: dec } } with db {
+    idempotent({ isolation: "serializable", retries: 5 }, () => {
+        let cents = money.to_minor(money.of(amount, "USD")?)
+        db.exec("update accounts set balance_minor = balance_minor - ? where id = ?", cents, from)?
+        db.exec("update accounts set balance_minor = balance_minor + ? where id = ?", cents, to)?
+        respond(201, { ok: true })
+    })
+}
+```
 
 ## Amounts: decimals
 
@@ -71,7 +78,8 @@ that is not one.
 
 SQLite has no decimal type, so the ledger keeps whole cents in integers, which SQL can
 add up exactly. (A `money` or `decimal(12, 2)` column there keeps 15 digits, and the log
-says so when the table is made.) PostgreSQL's `numeric` and MySQL's `decimal` come back as decimals
+says so when the table is made; a `decimal(12, 2)` reads with its two decimals *(since
+0.9.7)*.) PostgreSQL's `numeric` and MySQL's `decimal` come back as decimals
 instead, with their scale.
 
 ```sql

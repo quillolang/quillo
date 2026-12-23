@@ -1,13 +1,20 @@
 # Database
 
-`db` is built in: SQLite inside the server, or PostgreSQL, MySQL and MariaDB over the
-network, all with the same functions. Values go in as parameters, never as SQL text, and
-what goes wrong comes back as an error value, so `?` and `??` handle a failed query as
-they handle anything else. This chapter goes through it in the order an app needs it; the
-details are also in [Standard library](#standard-library-database).
+Built-in `db` supports SQLite, PostgreSQL, MySQL, and MariaDB with one API, parameterized values, typed `table` CRUD, and error values (`?`, `??`). For Redis/Mongo/other stores, see [Other stores](#other-stores) and [Standard library](#standard-library-database).
 
-`db` is a library for SQL databases, not syntax. Another kind of store (Redis, MongoDB, a
-graph database) comes in through its Rust crate: see [Other stores](#other-stores).
+```quillo
+// Quick start: open, migrate, query, typed table, retryable transaction
+db.open(env("DATABASE_URL") ?? "app.db") | unwrap
+db.migrate()
+
+let r    = db.exec("insert into todos (text) values (?)", "Ship docs")   // { changes, last_id }
+let rows = db.query("select * from todos where id in (?)", [1, 3, 9])    // list of maps
+let one  = db.one("select * from todos where id = :id", { id: r.last_id })
+
+type Note = { id: int, text: str, done: bool = false }
+table notes: Note
+let open = notes.where({ done: false }, { order: "-id", limit: 20 })
+```
 
 ## Opening a database
 
@@ -369,16 +376,24 @@ db.migrate()
   sorted by name as text: pad the numbers (`002`, not `2`), since `10_x.sql` sorts
   before `2_x.sql`. A file renamed is a new file, and runs again.
 - A file that fails is rolled back and stops the program from starting, with the file's
-  name and the database's message.
+  name, the failed statement with its line *(since 0.9.6)* and the database's message.
+- A recorded file whose text changed afterwards gets a warning, not a second run: add a
+  new file to change the schema again. So does a file that runs after one whose name comes
+  later (a branch's `005_five.sql`, merged once `006_six.sql` had run), as a new database
+  runs the two the other way round *(since 0.9.6)*.
 - A file may set the place its tables go (`set search_path`, as each file `pg_dump` writes
   does, or MySQL's `use`), and is recorded where the others are *(since 0.9.8: such a file
   failed, whatever it held)*.
-- Each file starts with a fresh session on PostgreSQL and MySQL: nothing one sets (`search_path`,
-  a role, a variable, a temporary table) reaches the next, so a file that needs a setting sets it
-  *(since 0.9.8: it reached the files applied in the same start, and not those of a later one)*.
-  On SQLite, whose one connection is the program's, a `pragma` stays.
-- A recorded file whose text changed afterwards gets a warning, not a second run: add a
-  new file to change the schema again.
+- Each file starts with a fresh session on PostgreSQL and MySQL: nothing one sets
+  (`search_path`, a role, a variable, a temporary table) reaches the next, so a file that
+  needs a setting sets it *(since 0.9.8: it reached the files applied in the same start, and
+  not those of a later one)*. On SQLite, whose one connection is the program's, a `pragma`
+  stays.
+- **Past 2038:** keep `now()` in a `bigint`, as [tables](#tables) does for an `int` field.
+  Seconds since 1970 in a 32-bit `int` (PostgreSQL, MySQL, MariaDB) are refused from 19
+  January 2038, as `now()` already is. MySQL's `timestamp` ends on that day too, and
+  MariaDB's, since 11.5, in 2106: use `datetime` there. PostgreSQL's `timestamptz` and
+  SQLite's `integer` have no such end.
 - Servers that start together take turns (an advisory lock on PostgreSQL, a named lock
   on MySQL, an immediate transaction on SQLite), so each file still runs once.
 - MySQL commits a schema change at once, so a file that fails part way keeps what it did
@@ -467,37 +482,38 @@ its own. See [Live data](#live-data), and
 
 ## Several databases
 
-A program names each of its databases at the top level of a file *(since 0.9.7)*:
+`db` is the program's database. A program with more than one declares each by a name
+*(since 0.9.7)*, at the top level of a file:
 
 ```quillo
-database main = env("DATABASE_URL")              // `db` is this one
-database analytics = env("ANALYTICS_URL")        // any kind: SQLite, PostgreSQL, MySQL
+database main = env("DATABASE_URL")                  // `db` is this one
+database analytics = env("ANALYTICS_URL")            // any kind: SQLite, PostgreSQL, MySQL
 
-db.migrate()
+db.migrate()                                         // main's
 analytics.migrate("migrations/analytics")
-let sales = analytics.query("select day, sum(total) as total from sales group by day")
+server fn sales() with db.analytics = analytics.query("select day, sum(total) as total from sales group by day")
 ```
 
-- `db` is the one named `main`; else what `db.open` or `$QUILLO_DB` says; else the only one
-  declared. With several and none of these, `db.query(...)` is an error that names them.
-  `db` and `main` are one connection, so one transaction.
-- One that cannot be opened, or whose environment variable is not set, stops the program as
-  it starts.
-- Live pages follow the name, `db@analytics:sales`, not the address: a new host or password
-  changes nothing they follow. `main`'s tables are `db:orders`.
-- `db.switch("analytics", url)` moves one while the program runs, and so does a changed
-  variable in `.env` under `--reload`. The new database is opened and migrated first; if that
-  fails, the old one stays. Open pages ask again, and an open transaction ends where it began.
-  The data is not copied, and a restart starts from the declaration again.
-- Another file takes it as it takes a function, `import "data.qwe" use analytics`, and
-  `private database cache = "cache.db"` keeps it.
-- `with db.analytics` lets a function or a route ask that database and no other, `with
-  db.main` the program's own; `with db` is every one (see [Effects](#effects)).
+- **Which one is `db`:** the one named `main`; else what `db.open` or `$QUILLO_DB` says; else
+  the only one declared. With several and none of these, `db.query(...)` is an error that
+  names them, and `quillo check` warns of it.
+- One that cannot be opened stops the program as it starts, and so does one whose
+  environment variable is not set, so its value is never an error.
+- `with db.analytics` lets a function, a route or a group of routes ask that database and no
+  other; `with db.main` is the program's own, and `with db` is all of them.
+- Live updates follow the name, the same on every server, so a new host or password changes
+  nothing a page follows.
+- **Moving one while the program runs:** [`db.switch("analytics", url)`](https://quillolang.org/docs/reference/db.switch/),
+  or a changed `ANALYTICS_URL` in the program's `.env` under `--reload`. The new one is
+  opened and migrated first, and a failure leaves the old one in place. Then open pages ask
+  again by themselves. The data is not copied.
 
-`db.connect(target)` opens a database only known as the program runs:
+`db.connect(target)` opens one only known as the program runs, with the same functions and
+its own transactions, migrations and live updates:
 
 ```quillo
-let archive = db.connect(env("ARCHIVE_URL"))
+let analytics = db.connect(env("ANALYTICS_URL"))
+analytics.migrate("migrations/analytics")
 ```
 
 - Call its functions on it (`analytics.query(...)`): that is how they know which
@@ -686,12 +702,14 @@ prefixes, and how many databases stay open at once.
 
 ## Engines
 
-A row reads the same from each *(since 0.9.7)*: a column declared `json` is the map or list it
-holds, and one declared `decimal(10, 2)` has its two decimals, `9.90m`, on SQLite too. What SQL
-works out (`max(price)`) is a plain number or text on SQLite. A `timestamp` reads as its database
-gives it, with a `T` from PostgreSQL and a space from the others: SQLite compares times as text, so
-one given back in another form than the column's finds the wrong rows, with no error. `db.open(url, { raw: true })` gives each database's own
-forms; `database` and `db.connect` take it too.
+A row reads the same from each of them *(since 0.9.7)*: a column declared `json` is the map or
+list it holds, not its text (do not `json.parse` it: that is refused, as it is read already),
+and one declared `decimal(10, 2)` has its two decimals, `9.90m`. What SQL works out
+(`max(price)`) is a plain number or text on SQLite, which does not say what it is. A
+`timestamp` reads as its database gives it, `2026-11-02T15:00:00` from PostgreSQL and
+`2026-11-02 15:00:00` from the others: SQLite compares times as text, so keep to one form in a
+column, and format a time before you show it. `{ raw: true }`, given to `db.open`,
+`db.connect`, `database` or `db.switch`, gives each database's own forms, as before 0.9.7.
 
 ### SQLite
 
@@ -747,15 +765,17 @@ seconds before a write fails as a conflict.
 - TLS is required for a server on another machine, with its certificate and name
   checked (`sslmode=verify-full`); on this machine it is used when the server offers it.
   A hosted database with a CA of its own (Amazon RDS, Cloud SQL) names it with
-  `?sslrootcert=/path/ca.pem`. See [TLS to the database](#tls-to-the-database).
+  `?sslrootcert=/path/ca.pem`. `?tls_min=1.3` holds the link to TLS 1.3 and
+  `?post_quantum=require` to post-quantum key exchange *(since 0.9.4)*; under `--secure` a
+  link is on TLS 1.3 unless its URL says `tls_min=1.2`. See [TLS to the database](#tls-to-the-database).
 
 ### MySQL and MariaDB
 
 - Placeholders: `?`, or `:name` with a map (translated, skipping quotes, backticks and
   comments; `/*! */` and MariaDB's `/*M! */`, which the server runs, are read as SQL).
 - Values convert both ways: numbers, text, `tinyint(1)` as booleans when it holds 0 or 1
-  (another value is an int), `decimal` as decimals, MySQL's `json` as maps and lists
-  (MariaDB's too), `BIT(n)` as its digits (`"00000101"`),
+  (another value is an int), `decimal` as decimals, `json` as maps and lists
+  (MariaDB's too *(since 0.9.7; from 10.4.3 on)*), `BIT(n)` as its digits (`"00000101"`),
   which it takes back, dates and times as text (`2026-10-27 14:30:00`). An unsigned
   value or an id past 2^63 is a decimal (`9223372036854775808m`), and a `FLOAT` reads
   as the shortest float that prints the same. `last_id` is the new row's
@@ -773,21 +793,30 @@ seconds before a write fails as a conflict.
   minute, and `inactive_connection_ttl` (seconds) sets that *(since 0.8.9: the driver
   closed every connection handed back past ten idle ones, so a busy program opened
   thousands a second and ran out of ports)*.
+- `use other` holds for the rest of its own `db.exec` (`use other; insert ...`) or for the
+  transaction it is in, and the next statement is in the URL's database again. Alone and
+  outside a transaction it is refused, as it would do nothing *(since 0.9.8: it stayed on
+  that connection, and another request then asked the other database)*. For a second
+  database, name it (`select * from other.t`) or open it with `db.connect`.
 - A transaction waits up to 30 s for a connection when all of the pool's are in use,
   holding no thread meanwhile, then gets `` no MySQL connection free after 30 s: all the
   pool's are in use (`?pool_max=N` in the URL allows more) `` *(since 0.8.9: it waited on a
   thread with no limit, taking the threads other requests needed)*.
 - TLS is required for a server on another machine, as for PostgreSQL; `?ssl_ca=` names a
-  CA of its own.
-- Built in by default as the `mysql` feature; `cargo build --no-default-features`
-  leaves it out.
+  CA of its own, and `?tls_min=1.3` holds the link to TLS 1.3 *(since 0.9.4;
+  `post_quantum=require` is refused here, as no server says which key exchange a link
+  settled on)*.
+- Both servers' drivers are built in. `cargo build --no-default-features` leaves them out,
+  and `--features postgres` or `--features mysql` puts one back *(since 0.9.7; PostgreSQL's
+  was always in before)*.
 
 ## Reference
 
 | Function | Does |
 |---|---|
 | `db.open(target)` | Opens the program's database: a path, `:memory:`, a URL, a template with `{tenant}`, or a function of the tenant |
-| `database name = target` | Names a database of the program, at the top level of a file; `main` is `db` |
+| `database name = target` | Declares a database by name, with these same functions |
+| `db.switch(name, target)` | Moves a declared database to another target as the program runs |
 | `db.connect(target)` | Opens another database, with these same functions |
 | `db.query(sql, ...values)` | Every row, as a list of maps |
 | `db.one(sql, ...values)` | The first row, or `null` |
@@ -800,7 +829,6 @@ seconds before a write fails as a conflict.
 | `db.shards([target, ...])` | Data split by key: `.on(key)`, `.all(sql, ...)`, `.migrate()`, `.count` |
 | `db.atomic([db, ...], f)` | Runs `f` as one transaction over several databases |
 | `db.system(target)` | Where Quillo keeps its own tables |
-| `db.switch(name, target, options?)` | Moves a declared database to another target while the program runs |
 | `db.tenants()` | The tenants that have a database |
 | `db.tenant_exists(name)` | Whether a tenant has a database, without making one |
 | `sql_name(name)` | A table or column name, safe to put into SQL |

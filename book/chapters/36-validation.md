@@ -1,14 +1,21 @@
 # Validation
 
-A form should say what is wrong while someone types, and the server must refuse what is
-wrong whoever sends it. In Quillo both are the same code. A component's code, and the
-functions and types it uses, is compiled to JavaScript, so the rules you write once give
-hints in the browser and decide on the server, and the two never disagree.
+Write your `type` record and validation function once: the browser component runs them as the user types, and `server fn` enforces the exact same code on the server.
 
-The pieces are a **record** for the shape of the data, **plain functions** for the rules
-the shape cannot say, a **component** that runs both as you type, and a **server fn** that
-runs them again and has the last word. Everything in this chapter is one program; put the
-parts in one file to try it.
+```quillo
+type Signup = { name: str, email: str, plan: "free" | "pro" = "free", seats: int = 1 }
+
+fn check_signup(s: map) -> list =
+    (trim(s.name ?? "") == "" ? [{ field: "name", message: "Name required" }] : [])
+    + (!contains(s.email ?? "", "@") ? [{ field: "email", message: "Invalid email" }] : [])
+
+server fn sign_up(input: Signup) -> Signup ! list with db {
+    let problems = check_signup(input)
+    if len(problems) > 0 { return err(problems) }
+    db.exec("insert into accounts (email, name, plan) values (?, ?, ?)", input.email, input.name, input.plan)
+    input
+}
+```
 
 ## The shape: a record
 

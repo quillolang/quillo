@@ -1,14 +1,41 @@
 # No fetch, no async/await {#async}
 
-To save a note from a page, a JavaScript app needs a route on the server, a `fetch` in
-the browser, JSON both ways, `async` on every function in between, an `await` at every
-call, and a `try`/`catch` for when the network fails. In Quillo you call a function. The
-server runs it; the page waits for the answer without blocking; a failure is a value you
-can look at. There is nothing else to write, so there is nothing to forget.
+Call a `server fn` directly from a component — no API route, no `fetch`, no `async`/`await`, no `try`/`catch`. Errors come back as values (`is_err`, `??`).
 
 ## Before and after
 
-The JavaScript way, in its usual shape:
+The whole Quillo app (server + browser + SQLite):
+
+```quillo
+db.open("app.db")
+db.exec("create table if not exists notes (id integer primary key, text text not null)")
+
+server fn load_notes() -> list with db = db.query("select * from notes order by id")
+
+server fn add_note(text: str) -> list ! str with db {
+    if trim(text) == "" { return err("A note needs some text") }
+    db.exec("insert into notes (text) values (?)", text)
+    db.query("select * from notes order by id")
+}
+
+component Notes() {
+    state notes = load_notes()          // runs on the server during SSR
+    state draft = ""
+    state problem = null
+    <form onsubmit={() => {
+        let r = add_note(draft)          // calls the server; UI stays responsive
+        if is_err(r) { problem = r.error } else { notes = r; draft = ""; problem = null }
+    }}>
+        <ul>{for n in notes => <li key={n.id}>{n.text}</li>}</ul>
+        <input value={draft}/>
+        <p>{problem}</p>
+    </form>
+}
+
+route GET / = <html><body><Notes/></body></html>
+```
+
+Compare with the usual JavaScript route + `fetch` + `try`/`catch`:
 
 ```js
 // server
@@ -36,44 +63,7 @@ async function addNote(text) {
 }
 ```
 
-The same in Quillo:
-
-```quillo
-db.open("app.db")
-db.exec("create table if not exists notes (id integer primary key, text text not null)")
-
-server fn load_notes() -> list with db = db.query("select * from notes order by id")
-
-server fn add_note(text: str) -> list ! str with db {
-    if trim(text) == "" { return err("A note needs some text") }
-    db.exec("insert into notes (text) values (?)", text)
-    db.query("select * from notes order by id")
-}
-
-component Notes() {
-    state notes = load_notes()          // the server runs it while rendering
-    state draft = ""
-    state problem = null
-    <form onsubmit={() => {
-        let r = add_note(draft)          // a call to the server; the page waits for it
-        if is_err(r) { problem = r.error } else { notes = r; draft = ""; problem = null }
-    }}>
-        <ul>{for n in notes => <li key={n.id}>{n.text}</li>}</ul>
-        <input value={draft}/>
-        <p>{problem}</p>
-    </form>
-}
-
-route GET / = <html><body><Notes/></body></html>
-```
-
-That is the whole program. The page arrives with the notes already in its list; Enter in
-the field adds one and the list shows it, and a blank note shows `A note needs some text`
-under the field, with nothing written.
-
-No API route, no URL, no JSON, no `async`, no `await`, no `try`. `add_note` is checked
-like any function: its name, the number and types of its arguments, and the result,
-which `quillo check` knows may be an error.
+`quillo check` verifies `add_note`'s parameter types and error type across both sides before the program runs.
 
 ## Calling the server
 
@@ -97,7 +87,11 @@ error: `load` waits on the server, so <Bad> can only call it from an event handl
 
 Functions that call the server need nothing either. A helper that calls `add_note` twice
 is written as if the calls simply returned; the compiler awaits them, and every function
-that calls that helper, all the way up:
+that calls that helper, all the way up. A component's functions may be written in any order,
+one calling another below it *(since 0.9.5)*; a `let` or a `state` is still written above the
+functions that read it. `5.double()` is `double(5)` and waits as it does *(since 0.9.5)*;
+where the value may have a method of that name of its own (a map, one of the page's
+objects), `quillo check` says to write `double(x)`:
 
 ```quillo
 fn add_twice(text: str) {
@@ -137,13 +131,50 @@ calls `save()` and then does `likes += 1` count three, and two uploads at once t
 do `busy += 1`, wait for the upload, and `busy -= 1` end at 0.
 
 The rule counts calls, not what each is for. Two functions that set the same states with
-answers take those states from each other: where a loop of polls sets `session` when the
-server says the run has gone, and a new run's `session = r.session` takes over, a poll
-begun while the new run's call is on its way claims `session`, and the run's set gives way:
-the page stays on the old run. Where the program itself says which answer counts (a run
-counter the loop checks), hand each answer to a helper, as in `took(start())` with the sets
-in `fn took(r)`: an answer handed to a helper as an argument is a plain value there, and
-its sets are always made.
+answers take those states from each other: a loop of polls, and a new run that takes over.
+
+```quillo
+fn poll(g) {
+    let r = log(session, next)
+    if g != gen { return null }
+    next = r.next
+    if r.gone { session = "" }
+    run_after(700, () => poll(g))
+}
+fn run() {
+    let r = start()
+    gen += 1
+    session = r.session
+    next = r.next
+}
+```
+
+Each poll's call claims `next` and `session`, so a poll begun while `start()` is on its way
+takes them from `run`: `gen` moves on (a fold) and `session` stays the old run's, the page on
+a run that has ended. The poll's own guard does not help: the claim was made before it, and
+it counts whether or not the set is made in the end. Where the program itself says which
+answer counts, as `gen` does here, hand each answer to a helper. An answer handed to a helper
+as an argument is a plain value there, and its sets are always made:
+
+```quillo
+fn took(r) {
+    gen += 1
+    session = r.session
+    next = r.next
+}
+fn run() {
+    took(start())
+}
+```
+
+Do the same for the loop (`fn heard(g, r)` with the guard and the sets, `poll` calling
+`heard(g, log(session, next))`): then no call takes a state from another, and the guards
+decide.
+
+Under `--watch` the browser's console says it where it happens, once for each two functions
+*(since 0.9.5)*: `` quillo: `session = …` in `run` (main.qwe:12) was not made: `poll` made a
+call since, and the latest call wins ``. The same function called again says nothing, nor
+does a plain set made since.
 
 ## Errors are values
 

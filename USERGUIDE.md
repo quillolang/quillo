@@ -8832,9 +8832,9 @@ turns it around. A later release removes it.
   extension ``); written with its extension, in any case (`MAIN.QWE`, `x.RS`), it is that
   file only, so `import lib.qwer use hi` with only `lib.qwe` there is an error. A file
   that is not there is one error at its import line, for every form, with a file near it
-  (`cannot read lib/helpers.rs: No such file or directory (did you mean
-  lib/helpers.qwe?)`), and its names are not said again as unknown. `import lib/auth.qwe
-  use *` says the same as `use lib/auth.qwe`: every public name.
+  (`there is no file lib/helpers.rs (paths count from the program's folder, /srv/app)
+  (did you mean lib/helpers.qwe?)`), and its names are not said again as unknown.
+  `import lib/auth.qwe use *` says the same as `use lib/auth.qwe`: every public name.
 - A file `use`d twice, or by several files, runs once. Within one file, a second `use`
   of a file, or a name taken twice from it, is a warning: one is enough.
 - A name taken `as` another is called that in the file: after `import lib/m.qwe use

@@ -1,9 +1,12 @@
 # Hosting
 
-A Quillo program in production is one process, `quillo run main.qwe`, answering HTTP on a
-port. Hosting it takes four things: a machine that can keep a process running, a proxy in
-front for HTTPS, a few environment variables, and a database on a disk that lasts. This
-page goes through each, with a checklist at the end.
+Production is one process: `quillo run main.qwe` behind a proxy (or direct `--https`), with `QUILLO_SECRET` and a persistent database.
+
+```sh
+quillo build main.qwe --binary -o myapp     # optional: single self-contained binary
+QUILLO_SECRET=$(openssl rand -base64 32) \
+  quillo run main.qwe --port 8080 --trust-proxy 127.0.0.1 --secure --log json
+```
 
 ## What the server needs
 
@@ -88,7 +91,8 @@ cannot call it.
 Keep them out of the program's files: in the service manager's environment file, or the
 container platform's secrets. `quillo run` also reads a `.env` beside the program (or the file
 `quillo run main.qwe --env-file prod.env` names), handy on your own machine; a variable the environment has wins over it,
-so a `.env` left on a server cannot override production's. Only a `.env` that is not
+so a `.env` left on a server cannot override production's. Under `--reload` and `--watch` a change of
+the file loads the program again with its new values *(since 0.9.7)*. Only a `.env` that is not
 there is nothing: one that cannot be read, is not UTF-8, or is a link to nothing stops
 the start with exit 2, saying where and the ways out (save it as UTF-8, remove it, or
 give `--env-file /dev/null`). A line that is not `KEY=value` is skipped and said at the
@@ -280,9 +284,39 @@ once that count says nobody is left out. Outbound connections (`http.get`, calls
 services, PostgreSQL and MySQL over TLS) offer the hybrid first too.
 
 Behind a proxy, the visitor's handshake is the proxy's: check there that it offers
-`X25519MLKEM768`; `request.tls` is `null`, because Quillo does not see it.
+`X25519MLKEM768`; `request.tls` is `null`, because Quillo does not see it. The floor is
+the proxy's to hold too: `--tls-min` and `--post-quantum` say nothing of a handshake
+Quillo never sees. In [limer](https://github.com/limer-sh/limer) (built from its `main`
+of 2026-12-16 or later) a site's own block says it, and `limer validate` checks that a
+client could still connect:
+
+```
+example.com {
+    tls {
+        protocols tls1.3
+        curves x25519mlkem768
+    }
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+On the way out *(since 0.9.4)*, an `http.*` call takes `tls_min: "1.3"` and
+`post_quantum: "require"`, its answer says what its connection settled on (`tls`), a
+database URL takes the same two words (`?tls_min=1.3`, and `post_quantum=require` for
+PostgreSQL), and under
+`--secure` every call out and every database link is on TLS 1.3 unless it says
+`tls_min: "1.2"` itself. See [HTTP client](#http-client) and
+[TLS to the database](#tls-to-the-database).
 [Cryptography](#cryptography) in the guide lists every door, what it uses and
 where it stands.
+
+What your own program encrypts or signs with a *public* key is yours to move. The catalog
+has the post-quantum forms as plugins: [Post-quantum HPKE](https://quillolang.org/plugins/hpke_pq/) seals to a
+public key on X-Wing (X25519 with ML-KEM-768), [ML-KEM](https://quillolang.org/plugins/ml_kem/) agrees a secret,
+[ML-DSA](https://quillolang.org/plugins/ml_dsa/) and [SLH-DSA](https://quillolang.org/plugins/slh_dsa/) sign, and
+[Hybrid signatures](https://quillolang.org/plugins/hybrid_sign/) sign with Ed25519 and ML-DSA-65 together, taken
+only when both check. Each page names its crates; none of the post-quantum crates has had
+an independent audit yet, which is why the hybrid forms are the ones to start with.
 
 ## Keeping it running
 
@@ -356,6 +390,13 @@ What these lines do not hold: a Rust plugin may still start a program from `/usr
 [`--sandbox`](#held-by-the-system---sandbox) is for *(since 0.9.2)*: add it to
 `ExecStart`, and the kernel holds the process to the files, ports and programs the policy
 and `quillo.confirmed` name. It works inside this unit (measured), and the two add up.
+*Since 0.9.3* `quillo.confirmed` names each port with its host (`db.example:5432`,
+`api.example:8443`; a host alone is the web's ports, 80 and 443), and the kernel lets the
+process connect to those ports only: a file written by an earlier Quillo needs one
+`quillo confirm` where the program reaches a database server or a port that is not the
+web's, and `quillo check` names each one. With no policy that names effects, `--sandbox`
+lets a start run a program or connect to a port of its own choosing only where a Rust
+plugin's `effects:` line says so.
 
 One more line many hardening guides ask for is `MemoryDenyWriteExecute=yes`. It refuses
 memory that is written and then run, which is what the JIT makes. Under it Quillo turns
@@ -375,6 +416,32 @@ word, so give Quillo a little less: with `--drain 60s` a request still running a
 cut off and said in the log, before `TimeoutStopSec=75` would. Services started with
 `--split` stop after the app, once its requests are answered, though systemd signals every
 process of the unit.
+
+### A restart that refuses no connection
+
+*(since 0.9.4)* Between a stop and the next start nothing listens on the port, so a proxy
+in front answers 503 for as long as the program takes to start. A socket unit beside the
+service's holds the port across the restart: connections made meanwhile wait in the
+socket's queue, and the new start answers them. `/etc/systemd/system/app.socket`:
+
+```
+[Socket]
+ListenStream=127.0.0.1:8080
+ListenStream=[::1]:8080
+
+[Install]
+WantedBy=sockets.target
+```
+
+with `Requires=app.socket` and `After=app.socket` in the service's `[Unit]`, and the same
+address in its `ExecStart` (`quillo run main.qwe --port 8080`). `systemctl enable --now
+app.socket`, then `systemctl restart app.service` as before. Quillo takes the socket
+systemd hands it as its listener, for each instance of `--instances` and over HTTPS too,
+and says so at the start: `quillo: listening on the socket systemd handed over,
+127.0.0.1:8080 (and [::1]:8080)`. The socket's address must be the start's, or the start
+is refused with both named. Measured behind limer with its defaults: 176 answers of 503
+and 502 for one restart without the socket unit, none with it, the slowest request as
+long as the start. [Stopping and health](#stopping-and-health) in the guide has the rest.
 
 ## In a container
 
@@ -419,9 +486,9 @@ about 170 MB, most of it Debian; `quillo` needs only the C library from it.
   all files at once (`rsync -a --delay-updates`), so it does not load half of them. Global variables start
   afresh; sessions, being signed cookies, stay valid.
 - **A new `quillo`.** Replace the binary and restart the service. Requests in progress
-  finish first; new ones are refused for the moment it takes to start again (there is no
-  handing the port from one process to the next). With several servers behind a load
-  balancer, restart them one at a time. A new `quillo` whose glue changed (the
+  finish first; new ones are refused for the moment it takes to start again, unless a
+  socket unit holds the port meanwhile *(since 0.9.4, see [A restart that refuses no
+  connection](#a-restart-that-refuses-no-connection))*. With several servers behind a load balancer, restart them one at a time. A new `quillo` whose glue changed (the
   libraries' names carry its version) loads none of the libraries an older one built:
   run `quillo build main.qwe` with the new binary as part of the deploy that brings it,
   and deploy `.quillo/` again. Under `--no-build` the server says which file was `built
@@ -438,7 +505,12 @@ about 170 MB, most of it Debian; `quillo` needs only the C library from it.
   The record follows the cache's contents, so a `cp -a` of a release keeps it; one no
   root build has touched for 180 days is removed by the next, so rebuild a release that
   old. A `.quillo` or `.quillo/client` link that leads out of the program's folder is
-  refused, and a build replaces only a folder the cache made.
+  refused, and a build replaces only a folder the cache made. The build asks each `GET`
+  route with no parameter in its path for its page, as a visitor with no cookie would,
+  and keeps the bundle of what each page rendered *(since 0.9.4)*, so the first visit
+  after a start compiles nothing; it therefore runs those routes' code once, with the
+  program's `.env` and database (`route writes GET` routes are not asked, and
+  `--no-pages` asks none).
 - **What a restart keeps.** The database, `quillo-system.db` beside the program, and
   sessions (with `QUILLO_SECRET`). Global variables, channels and what is cached in
   memory start empty.
@@ -518,7 +590,7 @@ quillo serve dist --port 8080 --host 0.0.0.0
 
 The other way round, a site whose components call nothing on the server (no `server fn`, database, sessions or
 live data) can be rendered to files and put on any static host, shared hosting included.
-This site is one: its [export script](https://github.com/quillolang/website/blob/main/export.sh)
+quillolang.org is one: its [export script](https://github.com/quillolang/website/blob/main/export.sh)
 runs it, fetches every page its sitemap lists and the component bundles they load, and
 writes them to a folder that is uploaded as it is.
 

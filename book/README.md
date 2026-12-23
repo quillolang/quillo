@@ -3,17 +3,17 @@
 The book, in Markdown, one file per chapter in `chapters/`, read in the order of their
 numbers. `metadata.yaml` holds the title, subtitle and author for the build.
 
-About 74,000 words: 271 pages at 6×9 in, before the contents and an index.
+About 216,000 words.
 
 ## Where the chapters come from
 
 | Files | Source |
 |---|---|
 | `00-copyright`, `01-preface`, `*-part-*`, `71-appendix-examples`, `90-about-the-author` | Written for the book |
-| `11-introduction` | README.md: the opening, Features and Performance |
+| `11-introduction` | README.md: the opening, Features and Performance, without the speed notes of each release |
 | `13`, `14`, `21`, `22`, `31`, `53`, `62`–`66`, `72`, `73` | USERGUIDE.md, one `## ` section each |
-| `61-running-quillo` | USERGUIDE.md's opening: commands, options, settings, desktop apps, editors |
-| `12`, `23`, `32`–`36`, `41`, `42`, `51`, `52`, `54`, `55` | The website's guides (quillo-website/guides/*.md) |
+| `37-installable-apps`, `61-running-quillo` | USERGUIDE.md's opening: apps and notifications; commands, options, settings, desktop apps, editors |
+| `12`, `23`, `32`–`36`, `38`, `41`, `42`, `51`, `52`, `54`–`56` | The website's guides (quillo-website/guides/*.md) |
 
 The order is the documentation site's (docs.qwe), in six parts. Headings are one level
 up from the sources (a chapter is `#`), and every link between pages points inside the
@@ -21,8 +21,13 @@ book: to a heading's ID, given as `{#id}` where two headings would otherwise sha
 
 `assemble.py` made the chapters it can make from their sources, and checks that every
 `#` link in all of them, the hand-written ones too, lands on a heading. Running it again
-**overwrites those chapters**, so edits made to them here are lost; it is for the next
-edition, against a newer USERGUIDE.md and guides.
+**overwrites those chapters**, so edits made to them here are lost: what a chapter should
+say goes in its source, and the book follows it, shorter or longer. A few sentences are
+reworded on the way (a guide's "this page" is a chapter here; `WORDS` in the script); it
+names the ones a guide no longer has, and the lines to read for the same reason.
+
+It works on the repository it is in, with the website's guides from `~/dev/quillo-website`
+or `$QUILLO_SITE`.
 
 ## With each release
 

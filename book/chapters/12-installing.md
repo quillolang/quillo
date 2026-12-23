@@ -1,9 +1,13 @@
 # Installing {#install}
 
-Quillo is one binary, `quillo`. Download it built, or build it from its source with
-Cargo, which needs two things on your machine: **Rust** and a **C compiler**. Everything
-else it uses, Cargo downloads by itself. This chapter lists what each system needs, how to
-check a machine in one command, and what is optional.
+One binary: download a prebuilt [release](https://github.com/quillolang/quillo/releases) or install from source with Cargo (Rust 1.94+ and a C compiler).
+
+```sh
+# Install from source & scaffold your first app
+cargo install --git https://github.com/quillolang/quillo quillo
+quillo new myapp && cd myapp
+quillo run main.qwe --watch     # http://127.0.0.1:8080
+```
 
 ## Download
 
@@ -42,8 +46,8 @@ That says the download is whole. Who made it is said by the release's signed lis
 twice with keys kept off every server, by Ed25519 (`SHA256SUMS.sig`) and by ML-DSA-65
 (`SHA256SUMS.mldsa.sig`), a signature a quantum computer does not forge. The public
 keys are in Quillo's source (`src/keys/`) and here:
-[quillo-release-ed25519.pem](/keys/quillo-release-ed25519.pem),
-[quillo-release-mldsa65.pem](/keys/quillo-release-mldsa65.pem).
+[quillo-release-ed25519.pem](https://quillolang.org/keys/quillo-release-ed25519.pem),
+[quillo-release-mldsa65.pem](https://quillolang.org/keys/quillo-release-mldsa65.pem).
 To check by hand, with the three files beside the archive (OpenSSL 3.5 or later for
 ML-DSA):
 
@@ -61,8 +65,8 @@ platform's Quillo.
 
 Releases have these two keys of their own *(since 0.9.4)*. A release of 0.8.30 to 0.9.3
 is checked the same way with the two keys of then,
-[quillo-ed25519.pem](/keys/quillo-ed25519.pem) and
-[quillo-mldsa65.pem](/keys/quillo-mldsa65.pem), which sign the plugin catalog that
+[quillo-ed25519.pem](https://quillolang.org/keys/quillo-ed25519.pem) and
+[quillo-mldsa65.pem](https://quillolang.org/keys/quillo-mldsa65.pem), which sign the plugin catalog that
 `quillo install` checks, and since 0.9.4 nothing else: a file signed with the catalog's
 keys is not taken for a release.
 
@@ -188,7 +192,7 @@ them is installed by hand, and none needs a library from the system:
 | Real time | `wtransport`, `quinn`, `h3`, `h3-quinn` for WebTransport and HTTP/3 (QUIC) |
 | The rest | `image`, `pulldown-cmark` (Markdown), `argon2` and `sha2` (passwords, hashes), `serde_json`, `flate2`, `libmimalloc-sys` (the allocator) |
 
-Three of them are features, on by default, that a smaller build can leave out:
+Four of them are features, on by default, that a smaller build can leave out:
 
 | Feature | Brings | Without it |
 |---|---|---|

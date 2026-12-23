@@ -648,9 +648,9 @@ turns it around. A later release removes it.
   extension ``); written with its extension, in any case (`MAIN.QWE`, `x.RS`), it is that
   file only, so `import lib.qwer use hi` with only `lib.qwe` there is an error. A file
   that is not there is one error at its import line, for every form, with a file near it
-  (`cannot read lib/helpers.rs: No such file or directory (did you mean
-  lib/helpers.qwe?)`), and its names are not said again as unknown. `import lib/auth.qwe
-  use *` says the same as `use lib/auth.qwe`: every public name.
+  (`there is no file lib/helpers.rs (paths count from the program's folder, /srv/app)
+  (did you mean lib/helpers.qwe?)`), and its names are not said again as unknown.
+  `import lib/auth.qwe use *` says the same as `use lib/auth.qwe`: every public name.
 - A file `use`d twice, or by several files, runs once. Within one file, a second `use`
   of a file, or a name taken twice from it, is a warning: one is enough.
 - A name taken `as` another is called that in the file: after `import lib/m.qwe use
@@ -1726,6 +1726,12 @@ db.open("data/{tenant}.db", { passphrase: env("DB_PASSPHRASE") })   // each tena
   everywhere: a URL to another machine whose server has no TLS now needs
   `?sslmode=disable` to connect.
 
+**Building Quillo without a driver.** Both servers' drivers are built in: `cargo build
+--no-default-features` leaves them out, `--features postgres` or `--features mysql` puts one
+back *(since 0.9.7; PostgreSQL's was always in before)*. SQLite is always there. A URL of a
+database whose driver was left out is refused as it is opened: `this Quillo was built without
+PostgreSQL (cargo build --features postgres)`.
+
 **MySQL and MariaDB** (the `mysql` feature, built in by default; `cargo build
 --no-default-features` leaves it out):
 
@@ -2117,8 +2123,47 @@ create table "tags" (
 
 ## Several databases {#standard-library-several-databases}
 
-`db` is the program's database. `db.connect(target)` opens another, with the same
-functions, and its own transactions, migrations and live updates:
+`db` is the program's database. A program with more than one declares each by a name
+*(since 0.9.7)*, at the top level of a file:
+
+```quillo
+database main = env("DATABASE_URL")                        // `db` is this one
+database analytics = env("ANALYTICS_URL"), { replicas: [env("ANALYTICS_REPLICA")] }
+database archive = "archive.db"                            // any kind: SQLite, Postgres, MySQL
+
+db.migrate()                                               // main's
+analytics.migrate("migrations/analytics")
+server fn sales() = analytics.query("select day, sum(total) as total from sales group by day")
+```
+
+- **Which one is `db`.** The one named `main`, wherever it is written; else what `db.open` or
+  `$QUILLO_DB` says; else the only one declared. With several and none of these, `db.query(...)`
+  is an error that names them, and `quillo check` warns of it. `db` and `main` are one
+  connection: one transaction, one set of live updates, whichever is written. A database
+  declared after `db` was already used as the only one is refused, as it would move `db`.
+- **The name is the database's, its address is not.** Pages follow `db@analytics:sales`, the
+  same on every server and for any URL, so a new host or a rotated password changes nothing
+  they follow. `main`'s tables are `db:orders`, as `db`'s always were.
+- One that cannot be opened stops the program as it starts, and so does one whose
+  environment variable is not set: nothing is served from an empty database. So its value is
+  never an error, and needs no `?`.
+- It is a name of its file, as a function is: `import "data.qwe" use analytics` takes it,
+  and `private database cache = "cache.db"` keeps it. Two files cannot declare the same name.
+  It never goes to a browser.
+- The target is what `db.open` takes: a path, a URL, `data/{tenant}.db` for one per
+  tenant, or a function. `database` is otherwise a name like any other.
+- **Moving a database** *(since 0.9.7)*. `db.switch("analytics", url)` gives a declared database another
+  target while the program runs (a failover, a rotated password, a bigger server), and so does a
+  changed `ANALYTICS_URL` in the program's `.env` under `--reload`. The new one is opened and given the
+  migrations the old one had first; if that fails, `db.switch` gives an error value and the database
+  stays where it was. Then every instance asks the new one, and the pages that show the database ask
+  again by themselves: what they follow has the same name. A transaction already open ends on the
+  old one. The data is not copied, and a restart starts from the declaration again, so change the
+  variable too. Other servers move when they are told: call it on each, or change each one's
+  variable.
+
+`db.connect(target)` opens one only known as the program runs, with the same functions, and
+its own transactions, migrations and live updates:
 
 ```quillo
 db.open("app.db")
@@ -2140,7 +2185,8 @@ db.transaction(() => {
   are one connection. One of its functions taken as a value stays on it wherever it is
   called: `let save = analytics.exec` then `save("insert ...")` writes to `analytics`,
   as do a shard's and a tenant's *(since 0.8.24: it ran on `db`)*.
-- Its calls need the `db` effect, as `db`'s do (see [Effects](#effects)).
+- Its calls need the `db` effect, as `db`'s do (see [Effects](#effects)); a declared
+  database may be named alone, `with db.analytics`.
 - A transaction is its own database's: one inside another on a different database
   commits or rolls back on its own.
 - Live data tells them apart: a page showing `analytics`' `orders` does not refresh
