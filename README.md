@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.9.10-informational.svg" alt="Version 0.9.10">
+  <img src="https://img.shields.io/badge/version-0.9.11-informational.svg" alt="Version 0.9.11">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -320,15 +320,15 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.53% of lines** run under the tests (140,624 lines, 6,283 not run), **94.80% of
-regions** (336,152, 17,466 not run).
+**Rust: 95.53% of lines** run under the tests (140,655 lines, 6,284 not run), **94.80% of
+regions** (336,221, 17,469 not run).
 **Browser runtime (`src/client/runtime.js`): 99.70% of lines** (8,197 lines, 25 not run).
-Both were measured together on 2026-12-23 on the code 0.9.10 releases, on macOS, from 6,887
-tests with Chrome, PostgreSQL and MariaDB included; twelve failed under the run's load and
+Both were measured together on 2026-12-23 on the code 0.9.11 releases, on macOS, from 6,902
+tests with Chrome, PostgreSQL and MariaDB included; four failed under the run's load and
 passed run alone. The code of the optional `sqlcipher` build is not in these numbers: CI tests
-it apart. Rust is where 0.9.9 had it. It is under the 97.90% floor below, as 0.8.23 to 0.9.9
+it apart. Rust is where 0.9.10 had it. It is under the 97.90% floor below, as 0.8.23 to 0.9.10
 already were: the files with the most lines not run are `src/packages.rs` (643),
-`src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (350), `src/h3srv.rs` (327) and `src/udp.rs` (287).
+`src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (348), `src/h3srv.rs` (327) and `src/udp.rs` (287).
 
 Rust must stay at **97.90% of lines or above** (the aim is 99%), and runtime.js at
 **99.50% or above** on every change, and every line a change

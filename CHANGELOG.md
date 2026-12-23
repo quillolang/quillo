@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.11 (2026-12-24)
 
 **Building Quillo:** tao 0.37.2, for a build with the `app` feature: on Linux 0.37.1 read a null pointer where no X11 display can be opened (RUSTSEC-2026-0717). Released builds are made without it.
 
