@@ -216,8 +216,7 @@ interpreter's exact answers and errors.
 Each [release](https://github.com/quillolang/quillo/releases) has `quillo` built for
 Linux (x86-64 and ARM), macOS (Apple silicon and Intel) and Windows: unpack it and put
 `quillo` on your `PATH`. A `.sha256` beside each archive checks the download. The Linux
-builds need glibc 2.34 or later (Ubuntu 22.04, Debian 12, RHEL 9 or newer); on an older
-system, build from source.
+builds need glibc 2.17 or later: CentOS 7, CloudLinux 7, AlmaLinux 8 and anything newer.
 
 Start a program of your own with `quillo new`:
 
