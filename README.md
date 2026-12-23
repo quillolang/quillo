@@ -386,7 +386,7 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 regions** (335,770, 17,458 not run).
 **Browser runtime (`src/client/runtime.js`): 99.70% of lines** (8,197 lines, 25 not run).
 Both were measured together on 2026-12-21 on the branch phone-stream (0.9.8 and the phone apps'
-answers in parts, `FEEDBACK111`) on macOS, from 6,873 tests with Chrome, PostgreSQL and MariaDB
+answers in parts) on macOS, from 6,873 tests with Chrome, PostgreSQL and MariaDB
 included; seven failed under the run's load and passed run alone. Rust is 0.02 points over
 0.9.8's 95.51%. It is under the 97.90% floor below, as 0.8.23 to 0.9.8 already were: the files
 with the most lines not run are `src/packages.rs` (643), `src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (357), `src/h3srv.rs` (327) and `src/udp.rs` (287).

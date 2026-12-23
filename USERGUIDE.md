@@ -9716,7 +9716,7 @@ queries run under the interpreter's lock, on the loop's thread: a SQLite query h
 the other requests of its instance while it runs. Several processes (a program started
 with [`--instances`](#options-of-quillo-run) or [`--split`](#options-of-quillo-run), `quillo run main.qwe --instances 4`; another program) may share a file: readers do not wait, writers take turns.
 A file is opened by path, not as a `file:` URI (so no read-only mode). Released builds do
-not encrypt it; a Quillo you build with SQLCipher does *(since 0.9.9)*: see
+not encrypt it; a Quillo you build with SQLCipher does *(since 0.9.10)*: see
 [Encrypted SQLite](#encrypted-sqlite). `files()` and `quillo serve` never send a SQLite
 file, whatever its name or folder (see [Static files](#static-files)); `file("app.db")`
 sends one on purpose. Back it up with `db.exec("vacuum into
@@ -9756,7 +9756,7 @@ and MariaDB, but for what this list says still differs:
 
 #### Encrypted SQLite
 
-*(Since 0.9.9.)* A Quillo built with SQLCipher encrypts a SQLite file with a passphrase. Released
+*(Since 0.9.10.)* A Quillo built with SQLCipher encrypts a SQLite file with a passphrase. Released
 builds are not built with it: build Quillo from its source with the feature `sqlcipher`.
 
 ```sh

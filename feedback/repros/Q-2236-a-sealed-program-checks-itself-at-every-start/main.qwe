@@ -1,0 +1,13 @@
+// Q-2236 A program built as one executable was checked as it was built and its files are sealed in, and every start checks the whole program again
+// mode: script
+// script: steps.sh
+// open-when: the built program checked itself again at its start: yes
+// fixed-when: the built program checked itself again at its start: no
+// From FEEDBACK136.md §Q-2236 (found on main, 94f0bb22). The unused name is there so that the
+// check has something to say.
+
+fn f(x) {
+  let unused = 1
+  return x
+}
+route GET / = f("hello")
