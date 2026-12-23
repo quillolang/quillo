@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.9.9-informational.svg" alt="Version 0.9.9">
+  <img src="https://img.shields.io/badge/version-0.9.10-informational.svg" alt="Version 0.9.10">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -261,6 +261,13 @@ instructions against 7,249, JSON 10,336 to 10,408 against 10,425, the Fortunes p
 105,952. Counted one instruction at a time, a request runs 17 (text) and 34 (Fortunes) more
 instructions of Quillo's own; the rest moves with macOS's allocator, which ran 360 fewer for
 the Fortunes page and 318 more for text.
+0.9.10 leaves it there again: 0.9.9 and 0.9.10 built the same way, in turn, the least of
+twelve runs in process twice over, a text request is 7,249 to 7,321 instructions against 7,249
+to 7,252, JSON 10,392 to 10,448 against 10,452 to 10,497, the Fortunes page 48,946 to 48,983
+against 49,018 to 49,091, the same from SQLite 106,161 to 106,214 against 106,133 to 106,228, a
+computation 281,675 to 282,126 against 281,663 to 281,978. A cookie read is 37,926 to 37,986
+against 38,220 to 38,260, up to 0.8% more: none of its code changed, but the compiler laid the
+whole program out anew.
 
 Waiting (on a database, another server, `sleep`) never blocks other requests, and code
 is written as if it simply waited.
@@ -382,14 +389,15 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.53% of lines** run under the tests (140,466 lines, 6,277 not run), **94.80% of
-regions** (335,770, 17,458 not run).
+**Rust: 95.53% of lines** run under the tests (140,624 lines, 6,283 not run), **94.80% of
+regions** (336,152, 17,466 not run).
 **Browser runtime (`src/client/runtime.js`): 99.70% of lines** (8,197 lines, 25 not run).
-Both were measured together on 2026-12-21 on the branch phone-stream (0.9.8 and the phone apps'
-answers in parts) on macOS, from 6,873 tests with Chrome, PostgreSQL and MariaDB
-included; seven failed under the run's load and passed run alone. Rust is 0.02 points over
-0.9.8's 95.51%. It is under the 97.90% floor below, as 0.8.23 to 0.9.8 already were: the files
-with the most lines not run are `src/packages.rs` (643), `src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (357), `src/h3srv.rs` (327) and `src/udp.rs` (287).
+Both were measured together on 2026-12-23 on the code 0.9.10 releases, on macOS, from 6,887
+tests with Chrome, PostgreSQL and MariaDB included; twelve failed under the run's load and
+passed run alone. The code of the optional `sqlcipher` build is not in these numbers: CI tests
+it apart. Rust is where 0.9.9 had it. It is under the 97.90% floor below, as 0.8.23 to 0.9.9
+already were: the files with the most lines not run are `src/packages.rs` (643),
+`src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (350), `src/h3srv.rs` (327) and `src/udp.rs` (287).
 
 Rust must stay at **97.90% of lines or above** (the aim is 99%), and runtime.js at
 **99.50% or above** on every change, and every line a change

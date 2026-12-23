@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.10 (2026-12-23)
 
 **Building Quillo:** rusqlite 0.43 and libsqlite3-sys 0.40, on the same SQLite, 3.54.1.
 

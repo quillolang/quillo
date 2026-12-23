@@ -29,10 +29,14 @@ export RUSTFLAGS='-Clink-arg=-Wl,-sectalign,__DATA,__llvm_prf_cnts,0x4000 -Clink
 export CARGO_PROFILE_RELEASE_STRIP=none
 export QUILLO_TEST_WINDOW=1
 export QUILLO_ALLOW_DEV_SECRET=${QUILLO_ALLOW_DEV_SECRET:-1}
-cargo test --release --all-features --no-run || exit 1
+# Every feature but `sqlcipher`: that one puts SQLCipher in the place of the SQLite a release has, so
+# the whole suite would measure a build nobody is given. CI tests it apart (FEEDBACK137.md, Q-2257;
+# branch release-0910). A feature added to Cargo.toml goes here too.
+FEATURES=app,vault
+cargo test --release --features "$FEATURES" --no-run || exit 1
 rm -f "$T"/*.profraw
 QUILLO_RUNTIME_COVERAGE="$OUT/records" NODE_OPTIONS="--require $ROOT/tests/browser/rtcover-node.js" \
-  cargo test --release --all-features --no-fail-fast >"$OUT/tests.log" 2>&1
+  cargo test --release --features "$FEATURES" --no-fail-fast >"$OUT/tests.log" 2>&1
 tests=$?
 # A test that failed under the run's load is run again by itself, its profile kept with the
 # others. No number is written unless each then passes: lines a failed test ran are not tested
