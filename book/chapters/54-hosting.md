@@ -600,6 +600,11 @@ writes them to a folder that is uploaded as it is.
 
 - **Excludes secrets & uploads:** `.env`, `.env.*`, and any directory a route marks `writes` are never packed; pass runtime secrets via environment variables or `.env` beside the binary's data directory.
 - **Unpacks read-only and preserves `data/`:** on startup it unpacks under `<exe>.data/` (or `--data DIR`, refusing `/tmp`, symlinks, wrong owner UID, or group/world-writable modes; directory mode `0700` guarded by `flock`), checks and restores tampered code files, keeps `writes` directories empty (`0700`), and copies files in `data/` only if missing so databases and uploads survive binary upgrades.
+- **Checked as it is built:** the check that `quillo run` makes at each start is made once, on the
+  files packed, and a start does not make it again *(since 0.9.12)*, so it is quicker and says no
+  warning meant for whoever wrote the program. A start under `--secure` or a `quillo.policy` still
+  checks, as each may ask for more than the build did; so does one of a program that packs a `.qwe`
+  under `data/`, which may change after the build.
 - **Cross-target packaging:** `--target TRIPLE` (such as `x86_64-unknown-linux-gnu`) fetches the matching release runner once into `~/.cache/quillo/runners/`, and takes it only by the release's signed list *(since 0.8.30)*: `SHA256SUMS` with its Ed25519 and ML-DSA-65 signatures, both of which must hold (see [Installing](#download)). An https mirror (`QUILLO_RELEASE_URL`) serves those three files beside the archives; a mirror of your own builds names its own keys in `QUILLO_RELEASE_KEY`. `.quillo/native/<target>/` libraries are packed if `.qwer` plugins are used.
 - **What it leaves out, and says so** *(since 0.8.24)*: what the program writes
   (`data/` and `writes` folders) is packed only as a starting copy you name with `--seed

@@ -153,7 +153,25 @@ well as the Mac?
 **Decided: yes. Built** in `.github/workflows/release.yml`, not in `Cargo.toml`: `cargo test --release`
 builds by that profile too, and would link each of the 345 test programs this way. A binary built by
 hand, as the website's server's is, needs `CARGO_PROFILE_RELEASE_LTO=thin` and
-`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` given to it. Still to do before a release: the speed on Linux.
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` given to it.
+
+**Measured on Linux, 2026-12-24** (x86_64, the website's server, 0.9.11 against the same code with both
+settings and the sealed check): 46,781,344 → 42,139,928 bytes (−9.9%), gzipped 18,861,320 → 17,757,741
+(−5.9%). `quillo run` with one kept connection, server and client on a core each, 8 rounds in turns, the
+median of `perf stat`'s user instructions; two equal binaries differ by at most 0.01% there:
+
+| Route | Instructions a request | Change | Cycles | Time a request |
+|---|---|---|---|---|
+| `/text` | 14,529 → 13,807 | −5.0% | −10.6% | 92.2 → 94.1 µs |
+| `/json` | 16,265 → 15,570 | −4.3% | −22.3% | 96.9 → 89.5 µs |
+| `/fortunes` | 52,711 → 51,650 | −2.0% | −10.8% | 105.1 → 103.5 µs |
+| `/db` (SQLite) | 82,638 → 81,200 | −1.7% | −13.9% | 128.3 → 126.9 µs |
+| `/compute` | 316,888 → 316,266 | −0.2% | +0.6% | 134.0 → 138.6 µs |
+| `/mine` (a cookie) | 34,056 → 32,763 | −3.8% | −20.1% | 103.7 → 94.1 µs |
+
+The times are mostly the kernel's and move by several percent between two equal binaries; the
+instructions do not. Start 14.5 → 14.2 ms, idle memory 41.9 → 40.9 MB. The build took 9.6 minutes with 4
+jobs at the lowest priority.
 
 ### Q-2236. A sealed program checks itself again at every start
 

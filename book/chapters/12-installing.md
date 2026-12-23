@@ -79,7 +79,7 @@ The rest of this chapter is for building it yourself.
 | **Rust 1.94 or later** | building Quillo | [rustup.rs](https://rustup.rs), then `rustup update stable` to stay current |
 | **A C compiler** | building: a few dependencies compile C (the bundled SQLite, `aws-lc`, `ring`, mimalloc) | macOS: Xcode's command line tools. Linux: gcc or clang. Windows: Visual Studio's C++ build tools |
 | **git** | getting the source | [git-scm.com](https://git-scm.com), or your package manager |
-| **About 1 GB of disk** | Cargo's compiled dependencies, kept in `target/` to make the next build fast. Quillo itself is a binary of 20 to 25 MB; the tests take about 6 GB more | `target/` can be deleted once `quillo` is installed |
+| **About 1 GB of disk** | Cargo's compiled dependencies, kept in `target/` to make the next build fast. Quillo itself is a binary of about 40 MB; the tests take about 6 GB more | `target/` can be deleted once `quillo` is installed |
 
 ## Check your machine
 

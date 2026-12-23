@@ -70,6 +70,12 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       GO: ${{ inputs.target == '' || inputs.target == matrix.target }}
+      # The binaries are optimised across crates, each crate whole: 11% smaller on a Mac, with
+      # every feature, and no slower. Said here and not in Cargo.toml's `[profile.release]`, which
+      # `cargo test --release` builds by too: each of its 345 test programs would be linked so
+      # (FEEDBACK136.md, Q-2239; branch feedback136).
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
     steps:
       - uses: actions/checkout@v4
         if: env.GO == 'true'

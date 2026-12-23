@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A program built with `--binary` is not checked again at each start** (`FEEDBACK136`, `Q-2236`). It was checked as it was built, and its files are held to their SHA-256 at every start, so the second check could find nothing new: it took time and printed the author's warnings in a server's log. A start under `--secure` or a `quillo.policy` checks as before, and so does one whose `quillo.confirmed` was not there at the build. Build the binary again to have it.
+- **Smaller release binaries** (`FEEDBACK136`, `Q-2239`): built with `lto = "thin"` and one codegen unit. They are 42.1 MB instead of 46.8 on Linux (x86_64) and 33.8 instead of 38.0 on a Mac with Apple silicon, with every feature, and a request takes 0.2 to 5.0% fewer instructions on Linux. A build of your own from source is as before; set `CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` for the same.
+
 ## 0.9.11 (2026-12-24)
 
 **Building Quillo:** tao 0.37.2, for a build with the `app` feature: on Linux 0.37.1 read a null pointer where no X11 display can be opened (RUSTSEC-2026-0717). Released builds are made without it.

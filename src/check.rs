@@ -329,7 +329,13 @@ fn stamps<'a>(files: impl Iterator<Item = &'a str>) -> Stamps {
 /// mounted one in another, a held `--no-check` start ran the 17th's kit, confirmed for nothing,
 /// that read its main file's `.env` through the main file's `reader`, which it did not take
 /// (FEEDBACK83.md, Q-1300, found by the coverage tests of 0038a97; branch feedback82-85).
+///
+/// Not read again where the program is the one a binary was built of, held as it was checked then:
+/// the build found no name untaken in these bytes (FEEDBACK136.md, Q-2237; branch feedback136).
 pub fn untaken_at_load(main: &Path) -> Result<(), String> {
+    if crate::binary::checked_as_built(main) {
+        return Ok(());
+    }
     let key = crate::modules::key(main);
     {
         let read = NAMES_READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
