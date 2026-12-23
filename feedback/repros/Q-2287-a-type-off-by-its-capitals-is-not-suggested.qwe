@@ -1,0 +1,9 @@
+// Q-2287 `Orderline` for `OrderLine` gets no suggestion
+// mode: check
+// open-when: there is no type `Orderline`: a type is
+// fixed-when: there is no type `Orderline` (did you mean `OrderLine`?)
+//
+// FEEDBACK139.md, Q-2287 (found on 0.9.10, b722d464, with pull request 15).
+
+type OrderLine = { id: int }
+fn total(o: Orderline) = o

@@ -4,6 +4,18 @@
 
 **Building Quillo:** tao 0.37.2, for a build with the `app` feature: on Linux 0.37.1 read a null pointer where no X11 display can be opened (RUSTSEC-2026-0717). Released builds are made without it.
 
+### Fixed
+
+- **A view's or a function's name is refused as a type** (`FEEDBACK139`, `Q-2289`). `fn f(c: Card)` where `Card` is a view passed `quillo check`, and no value is ever a `Card`, so a call that gave one failed; a pattern `Card =>` passed and never matched. Both are errors, which say where `Card` is defined. **A program with such a name is now refused by `quillo check` and `quillo run`:** write the type of the value, or `any`.
+- **A check of many unknown types ends in its time** (`FEEDBACK139`, `Q-2285`). Each was compared with every type of the program, past the limit other names have had since 0.8.9: `check_program`, which checks code from a program's users in at most 2 s, took 8 s on 9,000 types and 9,000 names near them, then said only that the code is too complex; it takes 0.06 s and says each.
+- **Unknown types are told better** (`FEEDBACK139`). `Date`, `Response`, `Decimal`, `Number`, `Vec` and every other builtin written with a capital is told its name in small letters, as `Int` was (`Q-2286`). `Orderline` is told `OrderLine`: a name that differed in its capitals only got no suggestion (`Q-2287`). A name whose import failed, whose file does not parse, or whose `type` is inside a function is no longer refused a second time (`Q-2288`).
+
+These five come from CoconutTheSlayer's [pull request 15](https://github.com/quillolang/quillo/pull/15), which found them.
+
+### Docs
+
+- The guide and the book no longer say that `quillo check` misses an unknown type in an annotation: it has found them since 0.8.24 (`FEEDBACK139`, `Q-2290`; also from pull request 15).
+
 ## 0.9.10 (2026-12-23)
 
 **Building Quillo:** rusqlite 0.43 and libsqlite3-sys 0.40, on the same SQLite, 3.54.1.

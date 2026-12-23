@@ -1,0 +1,9 @@
+// Q-2288 A type whose import failed is refused a second time, as if no line named it
+// mode: check
+// open-when: there is no type `Missing`
+// fixed-when: quillo: 1 error
+//
+// FEEDBACK139.md, Q-2288 (found on 0.9.10, b722d464, with pull request 15).
+
+import lib/not-there.qwe use Missing
+fn show(u: Missing) = u

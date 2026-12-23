@@ -1,0 +1,9 @@
+// Q-2286 `Date`, `Response`, `Decimal` and others are not told the builtin's own spelling
+// mode: check
+// open-when: (did you mean `Later`?)
+// fixed-when: there is no type `Date`: the builtin types are written in small letters, `date`
+//
+// FEEDBACK139.md, Q-2286 (found on 0.9.10, b722d464, with pull request 15).
+
+type Later = { a: int }
+fn day(d: Date) = d

@@ -1198,7 +1198,10 @@ type (`Reading({ at: 1 })`, a request's) has them made floats *(since 0.9.4: a c
 the int, "argument `x` of `half` must be float, got int 3", and `quillo check` refused
 `Reading({ at: 1 })` and a field's default `at: float = 0`, which the run made)*.
 A capitalised name in an annotation is a record's (below); one that no `type` declares
-is an error in `quillo check`, with the nearest declared name *(since 0.8.24)*.
+is an error in `quillo check`, with the nearest declared name *(since 0.8.24)*, or,
+for a builtin type written with a capital (`Date`), its name in small letters. A view's or
+a function's name is no type, so `c: Card` where `Card` is a view is an error too *(since
+0.9.11)*.
 A function with a capital first letter (`fn Card()`) is taken for a view. A list's item
 type goes in `<>` in a map's or a record's fields too: `quillo check` says so for
 `tags: list[str]?`, with the fix `` `tags: list<str>?` ``.
@@ -10830,8 +10833,8 @@ run it there and then), *since 0.9.5*), names defined twice, names a file did no
 work, division by a written zero, return and error types, effects, view and component props,
 component code that cannot run in a browser, route mistakes, and calls like `last(xs)`
 where a variable of yours named `last`, known not to be a function, hides the builtin.
-Also: a parameter, a record's field, or a local `fn` or `state` named twice; a pattern's
-type the program has not (`Usr`); a type that names itself with nothing between (`type Ab
+Also: a parameter, a record's field, or a local `fn` or `state` named twice; a type
+the program has not, in an annotation or a pattern (`Usr`, or a view's name); a type that names itself with nothing between (`type Ab
 = Ab | int`, see [Records](#records)) *(since 0.8.9)*; a `let` or a `match` that cannot match what it is given
 (`let [a, b] = [1]`, `match x { }`); a lambda called with the wrong number of arguments,
 by its `let` name or given to `map`, `filter`, `reduce`, `sort_by` and the like; a list
@@ -11012,11 +11015,10 @@ effect the policy does not allow (`` `udp.listen` needs the net effect, which ho
 does not allow ``), a plugin it does not list, a Rust file with no `//! effects:` line
 under a policy that narrows effects. See [The policy](#the-policy).
 
-What it does not find, so a reader is not surprised: an unknown type name in an
-annotation (`u: Usr`, when no `type Usr` exists; it fails at the first call), division
-by a variable that is zero, `==` between values that can never be equal, a `match`
-that misses a case (it fails when the value comes), and component code that reaches the
-database through a helper between them (`quillo run` refuses that before it serves).
+What it does not find, so a reader is not surprised: division by a variable that is zero,
+`==` between values that can never be equal, a `match` that misses a case (it fails when
+the value comes), and component code that reaches the database through a helper between
+them (`quillo run` refuses that before it serves).
 
 `quillo check` writes its findings to stderr as `file:line: error: ...` and `file:line:
 warning: ...`; with errors it ends `quillo: N errors` and exits 1; else it writes

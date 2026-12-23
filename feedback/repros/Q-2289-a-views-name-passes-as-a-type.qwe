@@ -1,0 +1,10 @@
+// Q-2289 A view's name passes `quillo check` as a type, and a call given a value fails
+// mode: check
+// open-when: ok (
+// fixed-when: there is no type `Card` (`Card`, line 8, is no `type`)
+//
+// FEEDBACK139.md, Q-2289 (found on 0.9.10, b722d464, with pull request 15).
+
+view Card() = <div/>
+fn show(c: Card) = c
+print(show(1))

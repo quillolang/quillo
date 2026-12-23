@@ -234,7 +234,10 @@ type (`Reading({ at: 1 })`, a request's) has them made floats *(since 0.9.4: a c
 the int, "argument `x` of `half` must be float, got int 3", and `quillo check` refused
 `Reading({ at: 1 })` and a field's default `at: float = 0`, which the run made)*.
 A capitalised name in an annotation is a record's (below); one that no `type` declares
-is an error in `quillo check`, with the nearest declared name *(since 0.8.24)*.
+is an error in `quillo check`, with the nearest declared name *(since 0.8.24)*, or,
+for a builtin type written with a capital (`Date`), its name in small letters. A view's or
+a function's name is no type, so `c: Card` where `Card` is a view is an error too *(since
+0.9.11)*.
 A function with a capital first letter (`fn Card()`) is taken for a view. A list's item
 type goes in `<>` in a map's or a record's fields too: `quillo check` says so for
 `tags: list[str]?`, with the fix `` `tags: list<str>?` ``.

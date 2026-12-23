@@ -1,0 +1,13 @@
+// Q-2285 Each unknown type is compared with every type of the program, past the check's own limit
+// mode: run
+// open-when: every one of 1200 has a suggestion
+// fixed-when: suggestions stop at the limit
+//
+// FEEDBACK139.md, Q-2285 (found on 0.9.10, b722d464, with pull request 15). Counted, not timed:
+// other unknown names stop being compared once a check has measured enough.
+
+let types = join(map(range(1200), i => "type Rec" + str(10000 + i) + "x = { a: int }"), "\n")
+let wrong = join(map(range(1200), i => "fn f" + str(i) + "(v: Rec" + str(10000 + i) + "y) = 1"), "\n")
+let said = check_program("made.qwe", { "made.qwe": types + "\n" + wrong + "\n" })
+let near = said.filter(d => contains(d.message, "did you mean"))
+print(len(near) == 1200 ? "every one of 1200 has a suggestion" : len(said) == 1200 ? "suggestions stop at the limit" : said[0])

@@ -11643,25 +11643,7 @@ impl Checker {
             self.unknown_types(ty);
         }
         for (i, p) in d.params.iter().enumerate() {
-            // `a: Int`, `a: String`: Kotlin's and Java's names, taken for a record of the
-            // program's own that is not there, and every call failed (FEEDBACK45.md, Q-519;
-            // branch feedback40-43).
             if let Some(ty) = &p.ty {
-                for n in &ty.names {
-                    let builtin = match n.as_str() {
-                        "Int" | "Integer" | "Long" => Some("int"),
-                        "String" | "Str" => Some("str"),
-                        "Bool" | "Boolean" => Some("bool"),
-                        "Any" | "Object" => Some("any"),
-                        "Float" | "Double" => Some("float"),
-                        "List" | "Array" => Some("list"),
-                        "Map" | "Dict" => Some("map"),
-                        _ => None,
-                    };
-                    if let Some(b) = builtin.filter(|_| !RECORDS.with(|r| r.borrow().contains_key(n)) && !self.globals.contains_key(n.as_str())) {
-                        self.error(format!("there is no type `{}`: the builtin types are written in small letters, `{}`", n, b));
-                    }
-                }
                 // `x: Usr`, `list<Lin>` (FEEDBACK108.md, Q-1600; branch feedback107-109).
                 self.unknown_types(ty);
             }
@@ -11785,22 +11767,13 @@ impl Checker {
 
     /// Each capitalised name in a type written that is no type of the program's, nor one it takes:
     /// a value could never be it, and it passed as `any` (FEEDBACK108.md, Q-1600; branch
-    /// feedback107-109). `Int`, `String` and the like are told apart where parameters are read.
+    /// feedback107-109). `a: Int`, `a: String`, other languages' names, are told the builtin's
+    /// (FEEDBACK45.md, Q-519; branch feedback40-43).
     fn unknown_types(&mut self, ty: &Ty) {
         // Only where it is said: a quiet walk says nothing.
         if self.quiet > 0 {
             return;
         }
-        let other_lang = |n: &str| match n {
-            "Int" | "Integer" | "Long" => Some("int"),
-            "String" | "Str" => Some("str"),
-            "Bool" | "Boolean" => Some("bool"),
-            "Any" | "Object" => Some("any"),
-            "Float" | "Double" => Some("float"),
-            "List" | "Array" => Some("list"),
-            "Map" | "Dict" => Some("map"),
-            _ => None,
-        };
         let mut stack = vec![ty];
         let mut seen = 0;
         while let Some(t) = stack.pop() {
@@ -11812,21 +11785,18 @@ impl Checker {
                 if !crate::ast::is_type_name(n) {
                     continue;
                 }
-                let known = RECORDS.with(|r| r.borrow().contains_key(n)) || self.globals.contains_key(n.as_str());
-                if let (false, Some(b)) = (known, other_lang(n)) {
-                    // As a parameter's is told (FEEDBACK45.md, Q-519).
-                    self.error(format!("there is no type `{}`: the builtin types are written in small letters, `{}`", n, b));
-                } else if !known {
-                    let records: Vec<String> = RECORDS.with(|r| r.borrow().keys().cloned().collect());
-                    let near = closest(n, records.iter().map(|s| s.as_str()));
-                    let shown = crate::privacy::demangle(n);
-                    self.error(format!(
-                        "there is no type `{}`{}: a type is a builtin (`int`, `str`, …) or one of the program's `type`s, or one taken with `import lib/x.qwe use {}`",
-                        shown,
-                        near.map_or(String::new(), |m| format!(" (did you mean `{}`?)", m)),
-                        shown
-                    ));
+                if self.type_known_or_said(n) {
+                    continue;
                 }
+                let shown = crate::privacy::demangle(n);
+                if let Some(b) = builtin_type_meant(n) {
+                    self.error(format!("there is no type `{}`: the builtin types are written in small letters, `{}`", shown, b));
+                    continue;
+                }
+                let near = self.suggest_type(n, &[]).map_or(String::new(), |m| format!(" (did you mean `{}`?)", m));
+                let other = self.defined_as_no_type(n);
+                let take = if other.is_empty() { format!(", or one taken with `import lib/x.qwe use {}`", shown) } else { String::new() };
+                self.error(format!("there is no type `{}`{}{}: a type is a builtin (`int`, `str`, …) or one of the program's `type`s{}", shown, near, other, take));
             }
             if let Some(e) = &t.elem {
                 stack.push(e);
@@ -11835,6 +11805,61 @@ impl Checker {
                 stack.extend(fs.iter().map(|(_, f)| f));
             }
         }
+    }
+
+    /// Whether `n` is a type of the program's, or a name whose own line was refused: one an import
+    /// did not find, one of a file that does not parse, or a `type` inside a function. That line's
+    /// error is the one to mend (FEEDBACK139.md, Q-2288; branch feedback139). A view's, a
+    /// function's or a service's name is none: no value is ever one, so every call failed, and the
+    /// check passed it (Q-2289).
+    fn type_known_or_said(&mut self, n: &str) -> bool {
+        RECORDS.with(|r| r.borrow().contains_key(n)) || self.unparsed_names.contains(n) || self.failed_import(n)
+    }
+
+    /// `c: Card` where `Card` is a view: said beside "there is no type", as the name is there
+    /// (FEEDBACK139.md, Q-2289; branch feedback139).
+    fn defined_as_no_type(&self, n: &str) -> String {
+        let Some(v) = self.globals.get(n).filter(|v| &*v.file != "<builtin>") else { return String::new() };
+        let at = if v.file == self.file { format!("line {}", v.line) } else { self.shown_at(&v.file, v.line) };
+        format!(" (`{}`, {}, is no `type`)", crate::privacy::demangle(n), at)
+    }
+
+    /// The type `name` was meant to be: one that differs in its capitals only (`Orderline` for
+    /// `OrderLine`, which `closest` passes over; FEEDBACK139.md, Q-2287), or the nearest, `more`
+    /// among them. What is read counts against what one check may measure, as for any name
+    /// (`suggest`): each wrong type was held against every type of the program, and a confined
+    /// check of 9,000 of each took 8 s, past its 2 s (Q-2285; branch feedback139).
+    fn suggest_type(&self, name: &str, more: &[&str]) -> Option<String> {
+        let (most, most_len) = if self.confined { (MOST_SUGGEST_COMPARED, 64) } else { (MOST_SUGGEST_COST, 1024) };
+        let mut cost = self.suggested.get();
+        if cost > most || name.chars().count() > most_len {
+            return None;
+        }
+        let near = RECORDS.with(|r| {
+            let records = r.borrow();
+            let lower = (!name.is_ascii()).then(|| name.to_lowercase());
+            let mut same: Option<&String> = None;
+            for k in records.keys() {
+                cost += 1;
+                let is = match &lower {
+                    None if k.len() == name.len() => {
+                        cost += k.len() as u64 / 4;
+                        k.eq_ignore_ascii_case(name)
+                    }
+                    Some(l) if !k.is_ascii() && k.len() <= l.len() * 4 => {
+                        cost += k.len() as u64;
+                        k.to_lowercase() == *l
+                    }
+                    _ => false,
+                };
+                if is && same.map_or(true, |s| k < s) {
+                    same = Some(k);
+                }
+            }
+            same.cloned().or_else(|| closest_within(name, records.keys().map(|k| k.as_str()).chain(more.iter().copied()), &mut cost, most_len, &mut self.lowered.borrow_mut()))
+        });
+        self.suggested.set(cost);
+        near.map(|n| crate::privacy::demangle(&n))
     }
 
     /// The blocks whose last value `d` gives back, when it says `-> T`: its body's, and those of
@@ -12799,6 +12824,9 @@ impl Checker {
                 self.line = td.line;
                 if !self.scopes.is_empty() {
                     self.error("`type` must be at the top level");
+                    // It is no type here, and that is said: `next: Local?` in it, and what
+                    // follows, is not refused again (FEEDBACK139.md, Q-2288; branch feedback139).
+                    self.unparsed_names.insert(td.name.clone());
                 }
                 // `lines: list<Lin>` (FEEDBACK108.md, Q-1600; branch feedback107-109).
                 self.unknown_types(&td.ty);
@@ -14428,11 +14456,10 @@ impl Checker {
     fn pattern_types(&mut self, p: &Pattern) {
         match p {
             Pattern::Type(n) if n.starts_with(|c: char| c.is_ascii_uppercase()) => {
-                let known = RECORDS.with(|r| r.borrow().contains_key(n)) || self.globals.contains_key(n.as_str());
-                if !known {
-                    let records: Vec<String> = RECORDS.with(|r| r.borrow().keys().cloned().collect());
-                    let near = closest(n, records.iter().map(|s| s.as_str()).chain(crate::parser::TYPE_NAMES.iter().copied()));
-                    self.error(format!("there is no type `{}`, so this never matches{}", n, near.map_or(String::new(), |m| format!(" (did you mean `{}`?)", m))));
+                if !self.type_known_or_said(n) {
+                    let near = builtin_type_meant(n).map(str::to_string).or_else(|| self.suggest_type(n, crate::parser::TYPE_NAMES));
+                    let near = near.map_or(String::new(), |m| format!(" (did you mean `{}`?)", m));
+                    self.error(format!("there is no type `{}`, so this never matches{}{}", crate::privacy::demangle(n), near, self.defined_as_no_type(n)));
                 }
             }
             Pattern::Alt(ps) | Pattern::List(ps, _) => ps.iter().for_each(|q| self.pattern_types(q)),
@@ -26341,6 +26368,25 @@ pub(crate) fn method_near(name: &str) -> String {
         .map(str::to_string)
         .or_else(|| closest(name, names.into_iter()).filter(|n| osa_distance(name, n) == 1))
         .map_or(String::new(), |n| format!(" (did you mean `{}`?)", n))
+}
+
+/// The builtin type a capitalised name was meant to be: its own name with a capital (`Date`,
+/// `Html`), or what another language calls it (FEEDBACK45.md, Q-519; branch feedback40-43). Seven
+/// of the fourteen were told, so `Date` was told a type near it in letters, `Later`
+/// (FEEDBACK139.md, Q-2286; branch feedback139).
+fn builtin_type_meant(name: &str) -> Option<&'static str> {
+    crate::parser::TYPE_NAMES.iter().copied().find(|t| t.eq_ignore_ascii_case(name)).or(match name {
+        "Integer" | "Long" => Some("int"),
+        "String" => Some("str"),
+        "Boolean" => Some("bool"),
+        "Object" => Some("any"),
+        "Double" => Some("float"),
+        "Array" | "Vec" => Some("list"),
+        "Dict" => Some("map"),
+        "Decimal" => Some("dec"),
+        "Number" => Some("num"),
+        _ => None,
+    })
 }
 
 /// What another language calls something Quillo has (FEEDBACK45.md, Q-517).
