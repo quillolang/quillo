@@ -2906,7 +2906,8 @@ route GET /early = <html><body><Early/></body></html>
     // Deferred states, each said under its own component (it was `<?>`, and the second unsaid).
     let a = support::send(s.port, "GET", "/d", &[], "");
     assert_eq!(a.status, 200, "{}", a.body);
-    assert_eq!(a.body.matches(&format!("err(&quot;{}&quot;)", NO_REDIRECT)).count(), 2, "{}", a.body);
+    // Each twice: in its place, and for a browser that runs no script (FEEDBACK77.md, Q-1141).
+    assert_eq!(a.body.matches(&format!("err(&quot;{}&quot;)", NO_REDIRECT)).count(), 4, "{}", a.body);
     let log = s.log();
     assert!(log.contains("state `x` of <DA> is given a redirect to /p/1 by") && log.contains("state `x` of <DB> is given a redirect to /p/2 by"), "{}", log);
     assert!(!log.contains("<?>"), "{}", log);

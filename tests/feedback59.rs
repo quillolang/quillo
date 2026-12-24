@@ -471,7 +471,9 @@ fn many_parts_one_line_streams_in_development_and_odd_pages() {
     let d = dir("many", &format!("site_headers(\"/m\", {{ \"content-security-policy\": \"default-src 'self'\" }})\n{}", many));
     let (_g, port, _log) = serve_logged(&d, &[]);
     let (policy, body) = fetch(port, "/m");
-    assert_eq!(body.matches("got 42").count(), 12, "{}", body);
+    // Each twice: for its place, and for a browser that runs no script (FEEDBACK77.md, Q-1141).
+    assert_eq!(body.matches("got 42").count(), 24, "{}", body);
+    assert_eq!(body.matches("<noscript><p id=\"later\">got 42</p></noscript>").count(), 12, "{}", body);
     // A line for each part would be 12 hashes more, some 660 bytes.
     assert!(policy.len() < 600, "{} bytes: {}", policy.len(), policy);
     for h in script_hashes(&body) {

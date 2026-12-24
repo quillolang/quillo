@@ -1778,8 +1778,11 @@ impl Interp {
         }
         // The rule only where an island is, or may come in a part.
         let islands = refused.attr && (plain_islands(&mut resp.body) || parts);
-        if refused.scripts || islands {
-            allow_own(&mut resp, &own, &[], islands);
+        // And the rule that hides what waits, for a browser that runs no script (FEEDBACK77.md,
+        // Q-1141; branch no-js).
+        let waits = parts || !early_parts.is_empty();
+        if refused.scripts || islands || waits {
+            allow_own(&mut resp, &own, if waits { &[crate::defer::NO_SCRIPT_STYLE] } else { &[] }, islands);
         }
         // Waiting components (src/defer.rs; branch defer): the page now, each of them
         // after it in the same answer; whole when there is no server to stream it.

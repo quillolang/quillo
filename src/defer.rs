@@ -6,7 +6,10 @@
 //! `</body>`; then each waiting component is rendered again, its other states as they
 //! were and its deferred ones worked out, and sent in the same answer as a `<template>`
 //! with a line of script that swaps it in. The browser does not take up a waiting
-//! island before then. What search engines read is the whole page, as before.
+//! island before then. What search engines read is the whole page, as before. For a browser
+//! that runs no script, which kept the placeholder for good, each part comes a second time as
+//! plain markup in a `<noscript>`, shown at the end of the page, and the placeholders are hidden
+//! (FEEDBACK77.md, Q-1141, decided by the user 2026-12-25; branch no-js).
 //!
 //! Only a component placed in the page (not one inside another component) defers; any
 //! other `defer(x)` is `x`. Without a connection to stream to (a test, `Interp::handle`
@@ -74,6 +77,51 @@ pub fn part_one_swap(id: usize, island: &str) -> String {
     format!("<template data-qt=\"{}\">{}</template><script>{}</script>", id, island, ONE_SWAP)
 }
 
+/// The rule for a browser that runs no script: the placeholders are hidden, once the parts have
+/// come to the end of the page. One text for every page, hashed in its policy.
+pub const NO_SCRIPT_STYLE: &str = "[data-qd]{display:none!important}";
+
+/// What a page whose parts came ends with (see `NO_SCRIPT_STYLE`).
+pub(crate) fn no_script_end(any: bool) -> String {
+    if any { format!("<noscript><style>{}</style></noscript>", NO_SCRIPT_STYLE) } else { String::new() }
+}
+
+/// A part's markup for a browser that runs no script: `html`, what the component shows, with no
+/// island around it (its state is no use there). Parts of a table or of a drawing stand in one, as
+/// the parser drops their tags outside it.
+///
+/// To a browser that runs scripts a `<noscript>` is text up to the first `</noscript`, wherever
+/// it is: one in raw markup, or in an attribute there, would end the copy early and make the rest
+/// of it part of the page, scripts and all. So the element's name is written `x-noscript` in the
+/// copy, both its tags: an unknown element shows what it holds, as a `noscript` does there.
+/// (What a program shows as text or puts in an attribute has no `<` of its own: it is escaped.)
+pub(crate) fn no_script_copy(html: &str, svg: bool) -> String {
+    let name = html.trim_start().strip_prefix('<').map_or("", |t| &t[..t.find([' ', '>', '/', '\t', '\n']).unwrap_or(0)]);
+    let (open, close) = match name {
+        _ if svg => ("<svg overflow=\"visible\">", "</svg>"),
+        "tr" | "tbody" | "thead" | "tfoot" | "caption" | "colgroup" | "col" => ("<table>", "</table>"),
+        "td" | "th" => ("<table><tr>", "</tr></table>"),
+        _ => ("", ""),
+    };
+    let mut out = String::with_capacity(html.len() + 64);
+    out.push_str("<noscript>");
+    out.push_str(open);
+    let b = html.as_bytes();
+    let mut done = 0;
+    for i in memchr::memchr_iter(b'<', b) {
+        let at = i + 1 + usize::from(b.get(i + 1) == Some(&b'/'));
+        if b.len() >= at + 8 && b[at..at + 8].eq_ignore_ascii_case(b"noscript") {
+            out.push_str(&html[done..at]);
+            out.push_str("x-");
+            done = at;
+        }
+    }
+    out.push_str(&html[done..]);
+    out.push_str(close);
+    out.push_str("</noscript>");
+    out
+}
+
 /// The page split at its last `</body>` (or its end), the swap script at the end of
 /// the first part.
 pub(crate) fn split(body: Vec<u8>, jobs: Vec<Deferred>) -> Page {
@@ -99,7 +147,7 @@ pub(crate) fn resolve(it: &mut crate::interp::Interp, d: &Deferred, page: (bool,
         }
     }
     match r {
-        Ok(html) => {
+        Ok((html, plain)) => {
             let mut made = if one_swap { part_one_swap(d.id, &html) } else { part(d.id, &html) };
             // A part rendered where the page's place is lost (its own raw markup lost it, or the
             // page's did): an empty `<span>` after it, past its swap line (which `ONE_SWAP` finds
@@ -109,6 +157,8 @@ pub(crate) fn resolve(it: &mut crate::interp::Interp, d: &Deferred, page: (bool,
             if it.place_lost() {
                 made.push_str(crate::interp::BACK_TO_HTML);
             }
+            // Past that, so that the browser is in HTML, where a `<noscript>` is text to it.
+            made.push_str(&no_script_copy(&plain, d.svg));
             if !plain_islands {
                 return made;
             }
@@ -135,9 +185,13 @@ fn late_head(tag: &str) {
 /// The page whole: the first part, every waiting component's part, the rest.
 pub(crate) fn whole(it: &mut crate::interp::Interp, page: Page) -> Vec<u8> {
     let mut out = page.first;
+    let mut any = false;
     for d in &page.jobs {
-        out.extend_from_slice(resolve(it, d, (page.plain_islands, page.one_swap)).as_bytes());
+        let part = resolve(it, d, (page.plain_islands, page.one_swap));
+        any |= !part.is_empty();
+        out.extend_from_slice(part.as_bytes());
     }
+    out.extend_from_slice(no_script_end(any).as_bytes());
     out.extend_from_slice(&page.tail);
     out
 }

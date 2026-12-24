@@ -11747,8 +11747,9 @@ impl Interp {
     }
 
     /// A waiting component rendered again (src/defer.rs; branch defer): the states it
-    /// had as they were, its deferred ones worked out now.
-    pub(crate) fn render_deferred(&mut self, d: &crate::defer::Deferred) -> Result<String, Ctrl> {
+    /// had as they were, its deferred ones worked out now. Its island, and what it shows alone,
+    /// for a browser that runs no script (FEEDBACK77.md, Q-1141; branch no-js).
+    pub(crate) fn render_deferred(&mut self, d: &crate::defer::Deferred) -> Result<(String, String), Ctrl> {
         self.state_preset = Some(d.state.clone());
         let page_reads = crate::value::page_reads();
         self.islands.push((Map::new(), Map::new()));
@@ -11807,7 +11808,7 @@ impl Interp {
         };
         let eager = d.c.def.runs_by_itself() || self.marked.1 > marked.1 || crate::value::page_reads() != page_reads;
         self.island_wrap(&d.tag, d.props.clone(), state, live, eager, extra, &body, d.svg, false, &mut out);
-        out.into_text().map_err(|o| o.at(d.line))
+        Ok((out.into_text().map_err(|o| o.at(d.line))?, body))
     }
 }
 

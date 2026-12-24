@@ -168,7 +168,8 @@ fn a_pages_waiting_parts_are_worked_out_for_head_as_nothing() {
 fn a_page_with_no_end_has_nothing_after_its_parts() {
     let srv = run("defer-bare", &format!("{}route GET /bare = <Page/>\n", DEFERRED), &[]);
     let a = all(&mut ask(srv.port, "/bare"));
-    assert!(a.contains("<li>1</li>") && a.ends_with("</script>\r\n0\r\n\r\n"), "{}", a);
+    // But the rule for a browser that runs no script (FEEDBACK77.md, Q-1141).
+    assert!(a.contains("<li>1</li>") && a.ends_with("<noscript><style>[data-qd]{display:none!important}</style></noscript>\r\n0\r\n\r\n"), "{}", a);
 }
 
 #[test]

@@ -988,7 +988,8 @@ route GET /calls = calls
     let part = body.find("<template data-qt=\"0\">").expect("the part");
     assert!(part > island);
     assert!(body[part..].contains("<li>a</li><li>b</li>") && body[part..].contains(".swap(\"0\")"), "{}", body);
-    assert!(!body[part..].contains("data-qd"), "the part does not wait: {}", body);
+    // (The page's rule for a browser that runs no script names it: FEEDBACK77.md, Q-1141.)
+    assert!(!body[part..].contains("data-qd="), "the part does not wait: {}", body);
     assert!(body.trim_end().ends_with("</html>") && body.rfind("<footer>end</footer>").unwrap() < part, "{}", body);
     // The page's own fast state ran once. The slow one: once deferred, and inside
     // twice, as a component inside a deferring one renders again with it.

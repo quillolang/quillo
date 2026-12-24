@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **A `defer`red part shows without JavaScript** (`FEEDBACK77`, `Q-1141`). A browser that runs no script kept "Loading…" for good: the part came in the answer, in a `<template>` only a script puts in place. It now comes a second time as plain markup in a `<noscript>`, shown after everything else on the page, and the placeholder is hidden. A browser with JavaScript shows what it did. The answer is longer by each part's markup; a compressed one, by little. See [Slow data](USERGUIDE.md#server-functions).
+
 ### Removed
 
 - **The phone apps' old start, a server on 127.0.0.1** (`FEEDBACK111`, `Q-1758`): `quillo_start` for iOS, `Quillo.start` for Android and `mobile::start` in the library. The apps in `mobile/` have not called it since 0.7, when the program came to run in the app with nothing listening. Only a launcher of your own that still calls it needs a change: `quillo_open` and the calls in `mobile/README.md`. With it go the launch token and its check of each request, and `_quillo_launch` is no longer a name the request log hides.

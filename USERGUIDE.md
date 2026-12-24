@@ -4125,6 +4125,11 @@ component Product(id: int) {
 - Several deferred components follow in the order they are on the page, each as soon
   as the ones before it are sent. A deferred part cannot set cookies or the session
   (the answer's head is gone): do that in the route or a server fn.
+- **Without JavaScript** *(since 0.9.13)* each deferred part shows too, after everything
+  else on the page: the answer holds a plain copy of it, inside `<noscript>`, and the
+  loading text is hidden. So each part is sent twice, and a compressed answer grows little by
+  it. Give the page's main content a place in the first bytes and defer what may
+  come last, or, without a script, a reader meets it below the footer.
 - Without a connection to stream to (a test calling `handle`), for a prefetch, or for
   a mounted program, the parts are worked out first and the page is sent whole. A
   runtime error in one is logged, and its placeholder stays.

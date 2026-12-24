@@ -371,13 +371,16 @@ fn run_page(it: &mut Interp, page: crate::defer::Page, sink: &mut dyn Sink, chun
     if !piece(sink, &page.first, chunked) {
         return Ended::Gone;
     }
+    let mut any = false;
     for d in &page.jobs {
         let part = crate::defer::resolve(it, d, (page.plain_islands, page.one_swap));
+        any |= !part.is_empty();
         if !piece(sink, part.as_bytes(), chunked) {
             return Ended::Gone;
         }
     }
-    if !piece(sink, &page.tail, chunked) || (chunked && !sink.write(b"0\r\n\r\n")) {
+    let end = crate::defer::no_script_end(any);
+    if !piece(sink, end.as_bytes(), chunked) || !piece(sink, &page.tail, chunked) || (chunked && !sink.write(b"0\r\n\r\n")) {
         return Ended::Gone;
     }
     Ended::Done

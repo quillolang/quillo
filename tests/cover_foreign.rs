@@ -1349,18 +1349,22 @@ fn a_deferred_part_that_loses_the_place_leaves_it_lost_for_the_parts_after() {
     let q = "&lt;b&gt;x&lt;/b&gt;&amp;quot;]]&gt;";
     let lost_open = wrap("Open", "&lt;/template&gt;&lt;svg&gt;&lt;svg&gt;", "<svg></template><svg><svg><text>done</text></svg>");
     let later = |code: &str| wrap("Later", q, &format!("<g><script>{code}</script><text>done</text></g>"));
-    let part = |id: usize, island: &str, back: &str| format!("<template data-qt=\"{id}\">{island}</template><script>window[Symbol.for(\"quillo\")].swap(\"{id}\")</script>{back}");
+    // The part's copy for a browser that runs no script, what its island holds, and the page's
+    // rule after the last (FEEDBACK77.md, Q-1141; branch no-js).
+    let copy = |island: &str| format!("<noscript>{}</noscript>", &island[island.find('>').unwrap() + 1..island.rfind("</quillo-island>").unwrap()]);
+    const END: &str = "<noscript><style>[data-qd]{display:none!important}</style></noscript>";
+    let part = |id: usize, island: &str, back: &str| format!("<template data-qt=\"{id}\">{island}</template><script>window[Symbol.for(\"quillo\")].swap(\"{id}\")</script>{back}{}", copy(island));
     for round in 1..=2 {
-        assert_eq!(parts(&whole(&mut it, "/two")), format!("{}{}", part(0, &lost_open, BACK), part(1, &later(RAW_CODE), BACK)), "/two (round {})", round);
+        assert_eq!(parts(&whole(&mut it, "/two")), format!("{}{}{END}", part(0, &lost_open, BACK), part(1, &later(RAW_CODE), BACK)), "/two (round {})", round);
         assert_eq!(
             parts(&whole(&mut it, "/three")),
-            format!("{}{}{}", part(0, &later(Q), ""), part(1, &lost_open, BACK), part(2, &later(RAW_CODE), BACK)),
+            format!("{}{}{}{END}", part(0, &later(Q), ""), part(1, &lost_open, BACK), part(2, &later(RAW_CODE), BACK)),
             "/three (round {})",
             round
         );
         let kept = wrap("Open", "&lt;g&gt;&lt;/g&gt;", "<svg><g></g><text>done</text></svg>");
         let p = whole(&mut it, "/kept");
-        assert_eq!(parts(&p), format!("{}{}", part(0, &kept, ""), part(1, &later(Q), "")), "/kept (round {})", round);
+        assert_eq!(parts(&p), format!("{}{}{END}", part(0, &kept, ""), part(1, &later(Q), "")), "/kept (round {})", round);
         assert!(!p.contains(BACK), "/kept (round {}): {}", round, p);
 
         // Under a policy that refuses inline scripts: each part swapped in by the one line, which
@@ -1372,7 +1376,13 @@ fn a_deferred_part_that_loses_the_place_leaves_it_lost_for_the_parts_after() {
         let plain = |s: String| s.replace(" style=\"display:contents\"", "");
         assert_eq!(
             parts(&p),
-            format!("<template data-qt=\"0\">{}</template>{one}{BACK}<template data-qt=\"1\">{}</template>{one}{BACK}", plain(lost_open.clone()), plain(later(RAW_CODE))),
+            format!(
+                "<template data-qt=\"0\">{}</template>{one}{BACK}{}<template data-qt=\"1\">{}</template>{one}{BACK}{}{END}",
+                plain(lost_open.clone()),
+                copy(&lost_open),
+                plain(later(RAW_CODE)),
+                copy(&later(RAW_CODE))
+            ),
             "/two-csp (round {})",
             round
         );
