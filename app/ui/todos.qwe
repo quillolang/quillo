@@ -1,6 +1,7 @@
 // <Todos>: rendered on the server, then run in the browser. Adding and ticking
 // call the server functions in lib/todos.qwe without reloading the page, and
-// js(...) calls the page's own script, public/js/app.js.
+// js(...) calls the page's own script, public/js/app.js. The form's `action` is
+// the same server function, so adding works without JavaScript too.
 
 import lib/todos.qwe use add_todo, left_of, toggle
 
@@ -13,7 +14,7 @@ component Todos(initial: list<Todo>) {
         js("todoApp.showLeft", left_of(list))
     }
     <section @mount={() => js("todoApp.showLeft", left_of(todos))}>
-        <form onsubmit={() => {
+        <form action={add_todo} onsubmit={() => {
             let r = add_todo(draft)
             if is_err(r) {
                 problem = r.error
@@ -23,7 +24,7 @@ component Todos(initial: list<Todo>) {
                 problem = null
             }
         }}>
-            <input value={draft} placeholder="Something to do" autofocus/>
+            <input name="text" value={draft} placeholder="Something to do" autofocus/>
             <button>Add</button>
         </form>
         {problem && <p.problem>{problem}</p>}

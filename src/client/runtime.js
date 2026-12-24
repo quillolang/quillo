@@ -9729,9 +9729,9 @@ function fire(el, type, ev) {
 // are handled once for the whole page, then passed to each element on
 // their way up, innermost first (as the browser would).
 function listen(el, t, f) {
-  // Events named with a `$` are Quillo's own: `$mount` (not named here, so
-  // that bundles without it leave it out).
-  if (t.charCodeAt(0) === 36) { if (typeof f === "function" && mountHook) mountHook(el, f); return; }
+  // Events named with a `$` are Quillo's own: `$mount` and `$form` (not named here, so
+  // that bundles without them leave them out), told apart by their length.
+  if (t.charCodeAt(0) === 36) { const h = t.length === 5 ? formHook : mountHook; if (typeof f === "function" && h) h(el, f); return; }
   // An image from the server's HTML may have finished before this ran (FEEDBACK28.md,
   // Q-345; branch feedback29-fixes).
   if (claiming && el.tagName === "IMG" && el.complete && (t === "load" ? el.naturalWidth > 0 : t === "error" && el.getAttribute("src") && el.naturalWidth === 0)) {
@@ -9803,6 +9803,96 @@ function $mount(el, f) {
 }
 $mount.q = [];
 mountHook = $mount;
+
+// `<form action={add_note}>`, `add_note` a `server fn` (the compiler names the event `$form`; `get`
+// gives the action): the form carries the address the server writes on one it draws, so that it
+// works before this code comes and without it (src/form_action.rs), and here the page stays: the
+// same fields go to the same address, and the answer says what comes next. A form with an
+// `@submit` of its own is handled by that (FEEDBACK77.md, Q-1140; branch no-js).
+let formHook = null;
+function $form(el, get) {
+  bound(get, formAt, el, "action", undefined);
+  // A field typed in before this code came: what it held first is what the server wrote.
+  const a = docGet("activeElement");
+  if (a && a.form === el) a.__was = a.defaultValue;
+  for (const t of ["focusin", "input"]) el.addEventListener(t, formTouched);
+  el.addEventListener("submit", formSend);
+}
+formHook = $form;
+
+function formAt(x) {
+  const el = this.el;
+  el.__to = typeof x === "function" ? x.$door : undefined;
+  if (el.__to !== undefined) {
+    x = "/_quillo/form/" + encodeURIComponent(el.__to);
+    if (!el.hasAttribute("method")) setProp(el, "method", "post", undefined);
+    if (!el.hasAttribute("enctype")) setProp(el, "enctype", "multipart/form-data", undefined);
+  } else if (typeof x === "function") x = null;
+  setProp(el, "action", x, this.old);
+  this.old = x;
+}
+
+// What a field held when the person came to it (see `formSent`). A browser that fills a field in by
+// itself does so without the focus: what that one held first is what the server wrote.
+function formTouched(e) {
+  const x = e.target;
+  if (x.__was === undefined) x.__was = e.type === "input" ? x.defaultValue : x.value;
+}
+
+async function formSend(ev) {
+  const el = ev.currentTarget, by = ev.submitter, to = el.__to;
+  const target = (by && by.getAttribute("formtarget")) || el.getAttribute("target");
+  if (to === undefined || ev.defaultPrevented || (el.__w && el.__w.submit) || (by && by.hasAttribute("formaction")) || (target && target !== "_self")) return;
+  ev.preventDefault();
+  // Sent already, and not answered yet: a second click.
+  if (el.__sent) return;
+  el.__sent = true;
+  el.setAttribute("aria-busy", "true");
+  const body = new FormData(el);
+  if (by && by.name) body.append(by.name, by.value);
+  // It may change what was kept or asked for ahead, as a server fn's call may (see `rpc`).
+  QW.called = (QW.called || 0) + 1;
+  if (AHEAD_DROP) AHEAD_DROP();
+  const at = ++Nav.runs;
+  let r = null, a = null;
+  try {
+    r = await wireFetch(BASE + "/_quillo/form/" + encodeURIComponent(to), { method: "POST", headers: { "x-quillo-form": "1" }, body });
+    if (SW_PING && r.headers.get("x-quillo-session") !== null) SW_PING();
+    a = JSON.parse(await r.text());
+  } catch (_) {}
+  el.__sent = false;
+  el.removeAttribute("aria-busy");
+  // Answered: what it sends next is another run (`<form idempotent>`). Not answered, it is the same
+  // one again.
+  const key = a && el.querySelector('input[name="_idempotency_key"]');
+  if (key) key.value = B.uuid();
+  if (a && a.go !== undefined) { if (Nav.last <= at) navigate(a.go); }
+  else if (a && a.ok) formSent(el);
+  else formSaid(el, by, (a && a.err) || (r ? `The form could not be sent (${r.status}).` : "The form could not be sent: check the connection, and try again."));
+}
+
+// It ran. A form of empty fields is empty again, for the next one, and its state with it, as if the
+// person had taken the text out; one that came with text in a field is an edit, whose fields keep
+// what was saved. A file that went is not sent twice.
+function formSent(el) {
+  const all = Array.from(el.elements), texts = all.filter((x) => /^(text|search|email|url|tel|password|textarea)$/.test(x.type));
+  const edit = texts.some((x) => (x.__was === undefined ? x.defaultValue || x.value : x.__was) !== "");
+  for (const x of all) if (x.type === "file" || (!edit && texts.includes(x))) {
+    if (x.value === "") continue;
+    x.value = "";
+    for (const t of ["input", "change"]) x.dispatchEvent(new Event(t, { bubbles: true }));
+  }
+}
+
+// It did not: why, in the browser's own bubble by the button, until the next click or key.
+function formSaid(el, by, why) {
+  const x = by && by.willValidate ? by : Array.from(el.elements).reverse().find((x) => x.willValidate);
+  if (!x) { report(why); return; }
+  x.setCustomValidity(why);
+  const done = () => { x.setCustomValidity(""); for (const t of ["click", "input"]) el.removeEventListener(t, done, true); };
+  for (const t of ["click", "input"]) el.addEventListener(t, done, true);
+  x.reportValidity();
+}
 
 // `autofocus` on what the page makes after it loaded, which the browser leaves alone: focused once
 // it is on the page, as React and Svelte do, the first of those made at once on the page, unless
@@ -12410,4 +12500,5 @@ const liveArgs = (sub, args, first, had) => effect(() => {
     liveRefresh(sub, true);
   });
 });
-W.server = (name, idem) => meta((...args) => rpc(name, args, idem), name, null);
+// `$door`: a form's `action` may be one (see `$form`).
+W.server = (name, idem) => { const f = meta((...args) => rpc(name, args, idem), name, null); f.$door = name; return f; };

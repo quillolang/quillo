@@ -4,6 +4,8 @@
 
 ### Added
 
+- **A form can call a `server fn`, with and without JavaScript** (`FEEDBACK77`, `Q-1140`): `<form action={add_note}>`, its fields the function's parameters by name. A browser that runs no script posts the form, and is sent back to the page, drawn again. In a component with JavaScript the page stays, the same fields go to the same address (`POST /_quillo/form/<name>`), an `err(...)` is shown by the button, and the text fields are emptied. Each field's text is made its parameter's type, as a route's form is. `redirect`, `respond`, `reply`, files, lists and `<form idempotent>` work too, and only the program's own pages may send it, as they alone call a `server fn`. See [Server functions](USERGUIDE.md#server-functions).
+- **`quillo check` reads such a form**: a field that is no parameter, a parameter with no field, a box whose parameter's default is true. And it warns of a component's form whose `onsubmit` calls a `server fn` and that has no `action`: without JavaScript, or before it has loaded, it reloads the page and loses what was typed. The guide's own forms and the example in `app/` were so.
 - **A `defer`red part shows without JavaScript** (`FEEDBACK77`, `Q-1141`). A browser that runs no script kept "Loading…" for good: the part came in the answer, in a `<template>` only a script puts in place. It now comes a second time as plain markup in a `<noscript>`, shown after everything else on the page, and the placeholder is hidden. A browser with JavaScript shows what it did. The answer is longer by each part's markup; a compressed one, by little. See [Slow data](USERGUIDE.md#server-functions).
 
 ### Removed

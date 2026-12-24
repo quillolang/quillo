@@ -3666,11 +3666,10 @@ server fn add_note(text: str) -> map = db.exec("insert into notes (text) values 
 
 component Notes() {
     state notes = live(load_notes)  // every open page sees new notes
-    state draft = ""
     <div>
         <ul>{for n in notes => <li key={n.id}>{n.text}</li>}</ul>
-        <form onsubmit={() => { add_note(draft); draft = "" }}>
-            <input value={draft} placeholder="A note"/>
+        <form action={add_note}>
+            <input name="text" placeholder="A note"/>
             <button>Add</button>
         </form>
     </div>
@@ -3775,11 +3774,11 @@ grows on each. A note added from anywhere else (another tab, another visitor, a
 
   component Thread(id: int) {
       state posts = live(load_posts, id)
-      state draft = ""
       <section>
           {for p in posts => <p key={p.id}>{p.text}</p>}
-          <form onsubmit={() => { reply_to(id, draft); draft = "" }}>
-              <textarea value={draft}></textarea>
+          <form action={reply_to}>
+              <input type="hidden" name="thread" value={id}/>
+              <textarea name="text"></textarea>
               <button>Reply</button>
           </form>
       </section>
@@ -3955,12 +3954,12 @@ component Notes(initial: list) {
     state notes = initial
     state draft = ""
     state problem = null
-    <form onsubmit={() => {
+    <form action={add_note} onsubmit={() => {
         let r = add_note(draft)                    // a request to the server
         if is_err(r) { problem = r.error } else { notes = r; draft = ""; problem = null }
     }}>
         <ul>{for n in notes => <li key={n.id}>{n.text}</li>}</ul>
-        <input value={draft}/>
+        <input name="text" value={draft}/>
         <button>Add</button>
         {problem && <p class="problem">{problem}</p>}
     </form>
@@ -3970,7 +3969,9 @@ route GET / with db = <html><body><Notes initial={db.query("select * from notes"
 ```
 
 The route gives the component the notes there are; pressing Add with the box empty shows
-`empty note` under it, and with text the list shows the new note and the box empties.
+`empty note` under it, and with text the list shows the new note and the box empties. The
+`action` is for a browser that runs no JavaScript (see
+[below](#server-functions): a form that calls one).
 
 In component code the call is awaited automatically. A call that fails (the
 connection drops, the server errors) returns an error value, like `http.*` on the
@@ -4004,6 +4005,79 @@ show the words with `r.error`, as `problem` above does (an error value itself sh
 nothing in markup, see [Errors](#errors)). Nothing happens by itself on a 401 or a 500 (no redirect, no
 retry, except for [idempotent](#idempotent-requests) calls); there is no loading flag
 either: set a state of your own around the call.
+
+**A form that calls one: `action={add_note}`** *(since 0.9.13)*. A form's `action` may be a
+`server fn`, by its name. Its parameters are the form's fields of the same `name`:
+
+```quillo
+db.open("notes.db")
+db.exec("create table if not exists notes (id integer primary key, text text not null, stars int not null)")
+
+server fn load_notes() -> list = db.query("select * from notes order by id")
+
+server fn add_note(text: str, stars: int = 0) {
+    if trim(text) == "" { return err("Write something first") }
+    db.exec("insert into notes (text, stars) values (?, ?)", text, stars)
+}
+
+component Notes() {
+    state notes = live(load_notes)
+    <div>
+        <ul>{for n in notes => <li key={n.id}>{n.text}</li>}</ul>
+        <form action={add_note}>
+            <input name="text" placeholder="A note"/>
+            <input type="number" name="stars"/>
+            <button>Add</button>
+        </form>
+    </div>
+}
+
+route GET / = <html><body><Notes/></body></html>
+```
+
+It works in a browser that runs no JavaScript, and in every other before the page's code
+has loaded, where a form with only an `onsubmit` reloads the page and loses what was typed.
+In a component and in a view alike; no route is needed.
+
+- **Without JavaScript** the browser posts the form, and once the function has run it is
+  sent back to the page the form was on (303), drawn again from the server's data. An
+  `err("Write something first")` is shown on a page of its own, with a link back. A
+  `redirect("/notes/7")` is followed, and a `respond` or `reply` is the answer as it is, for
+  an error page of your own.
+- **With JavaScript**, in a component, the page stays. The same fields go to the server, and
+  the list grows since it is `live`: what the page read once does not change by itself. An
+  error is shown by the button, in the browser's own bubble, until the next click or key.
+  A `redirect` is followed as `navigate` follows a link. Until the answer comes the form has
+  `aria-busy="true"`, for your CSS, and a second click sends nothing.
+- When it has worked, the text fields are emptied, and a state bound to one with it, unless
+  one of them came with text in it: that form is an edit, and keeps what was saved. A file
+  field is emptied always.
+- A field's text is made its parameter's type as a route's `form: { ... }` is: `int`,
+  `float`, `dec`, `date`, `bool`, a type of yours. What does not fit is said by the field's
+  name ("`stars` must be a whole number"), and the function does not run. A field left empty
+  is the parameter's default, or null where the type allows it. A box not ticked is false:
+  give a `bool` the default `false` or none. A `list` takes every value of its name (a group
+  of boxes, a `<select multiple>`), and a file is its record, as in
+  [`request.files`](#routes).
+- What is not typed goes in a hidden field: `<input type="hidden" name="id" value={p.id}/>`
+  with a button is a Delete that works both ways. The visitor can change it, as any
+  argument, so the function checks who may. A button's own `name` and `value` are sent when
+  it is the one pressed.
+- For more than that with JavaScript (its answer in a state, an error in your own place),
+  give the form an `onsubmit` as well: it runs instead, and the `action` stays for a browser
+  without. `<form idempotent action={pay}>` sends a key, for a function that is
+  [idempotent](#idempotent-requests).
+- Only the program's own pages may send it, as they alone call a `server fn`. The way back
+  is read from the `Referer` header: on a page that turns it off (`Referrer-Policy:
+  no-referrer`) it is `/`, so end such a function with a `redirect`.
+- `quillo check` says which field has no parameter, which parameter has no field, and which
+  form with an `onsubmit` that calls a `server fn` has no `action`.
+
+**What else to do for a visitor without JavaScript.** A page is drawn on the server, so it is
+read without any. Give what changes the page an address: a link for a tab, a page number or
+a filter (`<a href="?tab=b">`, read with `url().query`), a `<form>` with no `action` for a
+search. Use a form as above for what writes, `<details>` for what opens, and keep what must
+last between pages, a cart, in the [session](#sessions) rather than in a state.
 
 **The latest call wins.** A handler can run again before its call has answered (a
 letter typed in a search box, a second click), and answers come back in any order. An

@@ -3560,7 +3560,7 @@ fn run_tool_hop(it: &mut Interp, f: &str, tenant: &str, req: &HttpRequest, calle
 /// Quillo's own addresses that are not passed on to a service under its
 /// prefix: calls of its functions, and what only its own server or other
 /// services ask of it.
-const NOT_PASSED_ON: &[&str] = &["rpc", "service", "job", "tick", "later", "channel", "udp", "wt-ticket", "announce", "metrics"];
+const NOT_PASSED_ON: &[&str] = &["rpc", "form", "service", "job", "tick", "later", "channel", "udp", "wt-ticket", "announce", "metrics"];
 
 /// A request under a service's prefix, when the service runs elsewhere:
 /// passed on to it, without the prefix (as a mounted program sees it).

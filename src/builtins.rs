@@ -6806,9 +6806,11 @@ fn js_on_server(it: &mut Interp, f: &str, args: Vec<Value>, line: u32) -> R {
 /// Where code that is not a component's runs, as the request or the start says (Q-1650): "a
 /// route", "a `server fn`", "the top level".
 pub(crate) fn server_place(it: &Interp) -> &'static str {
+    // Called by the page's code or by its form (see `form_action`).
+    let at_a_server_fn = |p: &str| p.starts_with("/_quillo/rpc/") || p.starts_with("/_quillo/form/");
     let rpc = match (&it.current_request, &it.pending_request) {
-        (Some(Value::Map(m)), _) => Some(matches!(m.get("path"), Some(Value::Str(p)) if p.starts_with("/_quillo/rpc/"))),
-        (_, Some(p)) => Some(p.path().starts_with("/_quillo/rpc/")),
+        (Some(Value::Map(m)), _) => Some(matches!(m.get("path"), Some(Value::Str(p)) if at_a_server_fn(p))),
+        (_, Some(p)) => Some(at_a_server_fn(p.path())),
         // No request at all is the start; one that is no map names no path.
         (now, None) => now.as_ref().map(|_| false),
     };

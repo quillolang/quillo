@@ -305,7 +305,7 @@ pub fn call_given(it: &mut Interp, tool: &Tool, args: Vec<Option<Value>>, line: 
 /// is exponential on a deep valid union (a `Tt` 22 levels deep took seconds over the door, where
 /// an RPC call took a millisecond); defaults are checked as ever, and the mark goes with the call
 /// however it ends (FEEDBACK75.md, Q-1080's MCP part; branch feedback75).
-fn call_made(it: &mut Interp, c: &crate::value::Closure, args: Vec<Option<Value>>, line: u32) -> Result<Value, Ctrl> {
+pub(crate) fn call_made(it: &mut Interp, c: &crate::value::Closure, args: Vec<Option<Value>>, line: u32) -> Result<Value, Ctrl> {
     it.args_made = true;
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.call_closure(c, args, line)));
     it.args_made = false;

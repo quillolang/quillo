@@ -185,6 +185,12 @@ pub fn parse(boundary: &str, body: &[u8]) -> (Map, Map) {
 /// takes three bytes for each byte that is not UTF-8 (FEEDBACK71.md, Q-977, found in review;
 /// branch security). At most `MAX_PARTS` fields and files.
 pub fn parse_as(boundary: &str, body: &[u8], held: bool) -> Result<(Map, Map), crate::httpd::OverMemory> {
+    parse_each(boundary, body, held, &mut |_, _| {})
+}
+
+/// `parse_as`, and `each` called with every field's name and value in the order sent, those the
+/// map does not keep too (FEEDBACK77.md, Q-1140; branch no-js).
+pub fn parse_each(boundary: &str, body: &[u8], held: bool, each: &mut dyn FnMut(&str, &Value)) -> Result<(Map, Map), crate::httpd::OverMemory> {
     let mut form = Map::new();
     let mut files = Map::new();
     let delim = format!("--{}", boundary).into_bytes();
@@ -241,7 +247,9 @@ pub fn parse_as(boundary: &str, body: &[u8], held: bool) -> Result<(Map, Map), c
                 }
                 None => {
                     let text = if held { crate::value::lossy_held_of(&body[start..end])? } else { String::from_utf8_lossy(&body[start..end]).into_owned() };
-                    form.insert(name.as_str().into(), Value::str(text));
+                    let text = Value::str(text);
+                    each(&name, &text);
+                    form.insert(name.as_str().into(), text);
                 }
             }
         }

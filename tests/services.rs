@@ -255,7 +255,7 @@ fn split_a_service_is_called_over_http_signed() {
     assert_eq!(text(&get(&mut app, "/billing")), "<p>2 invoices</p>");
     assert_eq!(text(&get(&mut app, "/")), "billed 2");
     // But not calls of its functions, nor Quillo's other addresses.
-    for path in ["/billing/_quillo/rpc/invoice", "/billing//_quillo/rpc/invoice", "/billing/_quillo/service/invoice", "/billing/_quillo/job/x", "/billing/_quillo/later"] {
+    for path in ["/billing/_quillo/rpc/invoice", "/billing//_quillo/rpc/invoice", "/billing/_quillo/form/invoice", "/billing/_quillo/service/invoice", "/billing/_quillo/job/x", "/billing/_quillo/later"] {
         let r = post_json(&mut app, path, r#"["mallory",1,"free"]"#);
         assert_eq!(r.status, 404, "{}: {}", path, text(&r));
     }

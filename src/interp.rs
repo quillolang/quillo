@@ -11034,6 +11034,8 @@ impl Interp {
                 continue;
             }
             match v {
+                // Written out, not a spread's: the browser takes none from one.
+                Value::Func(c) if name == "action" && el.tag == "form" && el.attrs.iter().any(|(n, _)| n == "action") => rest.push_str(&self.form_door(el, &c)),
                 Value::Bool(b) => write_bool_attr(name, b, &mut rest),
                 // A function, as in `write_attr` (found in review).
                 Value::Nil | Value::Func(_) | Value::Builtin(..) => {}
@@ -11181,6 +11183,10 @@ impl Interp {
                                 self.error_shown(e, el.line);
                             }
                         }
+                        Value::Func(c) if name == "action" && el.tag == "form" => {
+                            out.push_str(&self.form_door(el, c));
+                            continue;
+                        }
                         _ => {}
                     }
                     self.write_attr(&el.tag, name, v, out);
@@ -11245,6 +11251,25 @@ impl Interp {
             escape_into(url, out);
         }
         out.push('"');
+    }
+
+    /// `<form action={add_note}>`, `add_note` a `server fn`: the attributes that post the form to
+    /// it (see `form_action`), without those the form has written out; nothing for any other
+    /// function, as before (FEEDBACK77.md, Q-1140; branch no-js).
+    #[cold]
+    #[inline(never)]
+    fn form_door(&self, el: &HtmlEl, c: &Closure) -> String {
+        let name = &c.def.name;
+        if !c.def.server || !crate::form_action::takes(self, name) {
+            return String::new();
+        }
+        let mut s = format!(" action=\"{}\"", escape(&self.with_base(&crate::form_action::door(name))));
+        for (n, v) in [("method", "post"), ("enctype", "multipart/form-data")] {
+            if !el.attrs.iter().any(|(a, _)| a.eq_ignore_ascii_case(n)) {
+                s.push_str(&format!(" {}=\"{}\"", n, v));
+            }
+        }
+        s
     }
 
     /// ` name="value"`, or ` name` for true, nothing for false and null.

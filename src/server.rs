@@ -3007,6 +3007,10 @@ impl Interp {
         if rest == "mcp" {
             return crate::mcp::serve_http(self, req, path);
         }
+        // A form whose `action` is a server fn (FEEDBACK77.md, Q-1140; branch no-js).
+        if let Some(name) = rest.strip_prefix("form/") {
+            return crate::form_action::serve(self, name, req, path, qs);
+        }
         let Some(name) = rest.strip_prefix("rpc/") else {
             return plain(404, "not found\n");
         };

@@ -1107,7 +1107,9 @@ pub fn mark(it: &mut Interp, req: &HttpRequest, offline_route: bool, session_cha
     // fn's (never a navigation, and only the site's own pages can call one), which the runtime
     // tells the worker of. Another site's form sent here carries no `Lax` cookie, and would have
     // wiped them (FEEDBACK67.md, B.2, third review; branch pwa).
-    let get = matches!(req.method.as_str(), "GET" | "HEAD") || req.url.starts_with("/_quillo/rpc/");
+    let get = matches!(req.method.as_str(), "GET" | "HEAD") || req.url.starts_with("/_quillo/rpc/")
+        // Its form's too, where the runtime sent it, which another site cannot (see `form_action`).
+        || (req.url.starts_with("/_quillo/form/") && crate::form_action::by_script(req));
     let (mut session_cookie, mut had) = (false, None);
     for (k, v) in req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("cookie")) {
         let _ = k;

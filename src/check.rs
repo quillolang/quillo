@@ -20178,6 +20178,89 @@ impl Checker {
         }
     }
 
+    /// `<form action={add_note}>`: a server fn takes its parameters from the fields of the same
+    /// names, so a name one of them lacks is said here, and what else keeps the form from working
+    /// (see `form_action`; FEEDBACK77.md, Q-1140; branch no-js).
+    fn form_calls(&mut self, el: &HtmlEl) {
+        let written = |n: &str| el.attrs.iter().find(|(a, _)| a.eq_ignore_ascii_case(n)).map(|(_, v)| v);
+        let own = el.attrs.iter().any(|(n, v)| n == "@submit" || matches!(v, AttrVal::Spread(_)));
+        let Some(action) = written("action") else {
+            // Its handler calls one, and without JavaScript the browser sends the form to the page
+            // it is on: the page loads again, and what was typed is gone. The guide's own form was so.
+            let Some(AttrVal::Expr(Expr::Lambda(d))) = written("@submit") else { return };
+            if self.in_component().is_none() || el.attrs.iter().any(|(_, v)| matches!(v, AttrVal::Spread(_))) {
+                return;
+            }
+            let mut calls = None;
+            walk_fn(d, &mut |e| {
+                if let Expr::Call(f, ..) = e {
+                    if let Expr::Ident(n, _) = &**f {
+                        if calls.is_none() && !self.is_local(n) && self.globals.get(n.as_str()).and_then(|g| g.sig.as_ref()).is_some_and(|s| s.server) {
+                            calls = Some(n.to_string());
+                        }
+                    }
+                }
+            });
+            if let Some(n) = calls {
+                self.line = el.line;
+                self.warn(format!("without JavaScript, or before it has loaded, this form reloads the page and loses what was typed: write `<form action={{{n}}}>` and name its fields as `{n}`'s parameters, which works both ways; an `onsubmit` beside it still runs instead where there is JavaScript"));
+            }
+            return;
+        };
+        self.line = el.line;
+        let n = match action {
+            AttrVal::Expr(Expr::Ident(n, _)) if !self.is_local(n) => n,
+            AttrVal::Expr(Expr::Lambda(_)) if !own => {
+                self.warn("a form's `action` is a path or a `server fn`'s name, and a function written here is neither: name a `server fn`, or handle `onsubmit`");
+                return;
+            }
+            _ => return,
+        };
+        let Some(sig) = self.globals.get(n.as_str()).and_then(|g| g.sig.as_ref()) else { return };
+        let (server, def) = (sig.server, sig.def.clone());
+        let Some(def) = def else { return };
+        if !server {
+            self.warn(format!("`{n}` is not a `server fn`, so this form has no `action`: a form is sent to a path or to a `server fn`"));
+            return;
+        }
+        if let Some(AttrVal::Expr(Expr::Lit(Lit::Str(m)))) = written("method") {
+            if !m.eq_ignore_ascii_case("post") {
+                self.error(format!("`{n}` is called by a form with `method=\"post\"`, which the form is given: leave `method` out"));
+            }
+        }
+        let fields = form_fields(el);
+        let mut said = 0;
+        for (f, line, ticks) in &fields.names {
+            self.line = *line;
+            let bare = f.strip_suffix("[]").unwrap_or(f);
+            match def.params.iter().find(|p| p.name.as_str() == bare) {
+                // Unticked, a box sends nothing, and the parameter would be its default, true.
+                Some(p) if *ticks && matches!(p.default, Some(Expr::Lit(Lit::Bool(true)))) => {
+                    self.warn(format!("a box that is not ticked sends nothing, and `{n}`'s `{bare}` is then its default, true: give it `= false`"));
+                }
+                Some(_) => {}
+                None if f == crate::idempotency::FORM_FIELD || said == 8 => {}
+                None => {
+                    said += 1;
+                    let mut cost = self.suggested.get();
+                    let near = closest_within(bare, def.params.iter().map(|p| p.name.as_str()), &mut cost, 64, &mut self.lowered.borrow_mut());
+                    self.suggested.set(cost);
+                    self.warn(format!("`{n}` has no parameter `{bare}`, so this field is not sent to it{}", near.map_or(String::new(), |p| format!(" (did you mean `{p}`?)"))));
+                }
+            }
+        }
+        self.line = el.line;
+        if fields.all {
+            for p in def.params.iter().filter(|p| p.default.is_none()) {
+                // Not given: null, an empty list, false.
+                let without = p.ty.as_ref().is_some_and(|t| t.optional || t.names.iter().any(|n| n == "null" || n == "list") || t.names == ["bool"]);
+                if !without && !fields.names.iter().any(|(f, ..)| f.strip_suffix("[]").unwrap_or(f) == p.name.as_str()) {
+                    self.warn(format!("`{n}` needs `{0}`, and no field of this form has `name=\"{0}\"`", p.name));
+                }
+            }
+        }
+    }
+
     /// `let d = js("document")`, then `d.title = t` or `d.focus()`, in a component's own body: the
     /// server renders the component first, where `js` gives null, and every request of the page was
     /// a 500 that `quillo check` let pass (FEEDBACK76.md, Q-1135; branch open-checks). Only what
@@ -20585,6 +20668,9 @@ impl Checker {
         if el.tag == "form" {
             let has = |n: &str| el.attrs.iter().any(|(a, _)| a == n);
             self.form_posts = has("action") && !has("@submit") && !el.attrs.iter().any(|(_, v)| matches!(v, AttrVal::Spread(_)));
+            let line = self.line;
+            self.form_calls(el);
+            self.line = line;
         } else if self.form_posts && !is_view {
             self.sends_twice(el);
         }
@@ -21579,6 +21665,61 @@ fn query_refused(r: &RouteDef, q: &str) -> Option<(String, String)> {
         }
     }
     None
+}
+
+/// A form's fields: the names written out, with their lines and whether each is a box to tick, and
+/// whether these are all of them (no component, spread, value shown or name worked out, which may
+/// hold others).
+struct FormFields {
+    names: Vec<(String, u32, bool)>,
+    all: bool,
+}
+
+/// What `form` sends (see `form_calls`).
+fn form_fields(form: &HtmlEl) -> FormFields {
+    fn one(el: &HtmlEl, out: &mut FormFields) {
+        if el.tag.starts_with(|c: char| c.is_uppercase()) || el.tag.contains('-') || el.attrs.iter().any(|(_, v)| matches!(v, AttrVal::Spread(_))) {
+            out.all = false;
+            return;
+        }
+        if !matches!(el.tag.as_str(), "input" | "select" | "textarea" | "button") {
+            return;
+        }
+        let ticks = el.attrs.iter().any(|(n, v)| n == "type" && matches!(v, AttrVal::Expr(Expr::Lit(Lit::Str(t))) if &**t == "checkbox"));
+        match el.attrs.iter().find(|(n, _)| n == "name").map(|(_, v)| v) {
+            Some(AttrVal::Expr(Expr::Lit(Lit::Str(s)))) if !s.is_empty() => out.names.push((s.to_string(), el.line, ticks)),
+            None => {}
+            Some(_) => out.all = false,
+        }
+    }
+    let mut out = FormFields { names: Vec::new(), all: true };
+    // The elements written inside, one level at a time; those of the code in braces as the walk
+    // comes to them.
+    fn inside(el: &HtmlEl, out: &mut FormFields, code: bool) {
+        let mut todo = vec![el];
+        while let Some(e) = todo.pop() {
+            for c in &e.children {
+                match c {
+                    HtmlChild::El(c) => {
+                        one(c, out);
+                        todo.push(c);
+                    }
+                    HtmlChild::Expr(x) if code => {
+                        out.all &= !matches!(x, Expr::Ident(..) | Expr::Call(..) | Expr::Field(..) | Expr::Index(..) | Expr::Pipe(..));
+                        crate::client::each_expr(x, &mut |x| {
+                            if let Expr::Html(h, _) = x {
+                                one(h, out);
+                                inside(h, out, false);
+                            }
+                        });
+                    }
+                    HtmlChild::Expr(_) => {}
+                }
+            }
+        }
+    }
+    inside(form, &mut out, true);
+    out
 }
 
 /// The elements whose `src` the browser asks for (Q-1794).

@@ -203,7 +203,9 @@ fn idempotent(it: &mut Interp, args: Vec<Value>, line: u32) -> R {
     };
     let path = text("path");
     // A server fn called from a page answers as server fns do (see `server`).
-    let rpc = path.strip_prefix("/_quillo/rpc/").map(str::to_string);
+    // By a form too, whose door reads the answer kept as a call's (see `form_action`; FEEDBACK77.md,
+    // Q-1140; branch no-js).
+    let rpc = path.strip_prefix("/_quillo/rpc/").or_else(|| path.strip_prefix("/_quillo/form/")).map(str::to_string);
     let call = text("call");
     let step = !call.is_empty();
     let no = |status: u16, msg: &str| if step { fail(line, msg.to_string()) } else { refuse(status, msg) };

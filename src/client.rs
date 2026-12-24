@@ -9366,6 +9366,13 @@ impl<'a> Compiler<'a> {
                     Some(l) => fixed_attrs.push(format!("[{}, {}]", js_str(name), lit_js(l))),
                     None => unreachable!(),
                 },
+                // `<form action={add_note}>`: which it is, a server fn or a path, is seen in the
+                // browser, as one given as a prop is known only there (see `$form` in the runtime;
+                // FEEDBACK77.md, Q-1140; branch no-js). Not in a program with no server fn.
+                AttrVal::Expr(e) if name == "action" && el.tag == "form" && may_be_fn(e) && !self.it.server_fns.is_empty() => {
+                    let (v, _) = self.reactive_expr(e)?;
+                    hole(&mut holes, vals, 2, "$form", format!("() => ({})", v));
+                }
                 // A function given to an attribute is not called as the page loads, taken for a
                 // value that follows what it reads, as a child's was (FEEDBACK48.md, Q-571; found
                 // in review).

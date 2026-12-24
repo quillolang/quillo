@@ -42,7 +42,7 @@ component Notes() {
     state problem = null
     let open = notes | count((n) => n.done == 0)
     <section.notes>
-        <form @submit={() => {
+        <form action={add_note} @submit={() => {
             let r = add_note(draft)
             if is_err(r) {
                 problem = r.error
@@ -52,7 +52,7 @@ component Notes() {
                 problem = null
             }
         }}>
-            <input bind:value={draft} placeholder="Write a note" autofocus/>
+            <input name="text" bind:value={draft} placeholder="Write a note" autofocus/>
             <button>Add</button>
     </form>
         {problem && <p.problem>{problem}</p>}
