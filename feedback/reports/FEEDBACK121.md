@@ -281,6 +281,14 @@ not decided:** the second step, signing the bytes as the vendor sent them (a new
 format number). The guide's version ranges are the ones of Q-1956, so the page goes live
 with the release that holds them.
 
+**Fixed, its second step (2026-12-24, the user's decision; branch `lease-format-2`, the private crate's
+`lease-format-2`, `62fd129`):** a lease of format 2 is `{ format, lease, signature }`, where `lease` is
+the lease as text, and the signature covers `quillo-lease-v2`, a newline and that text as it was
+sent. The signature is checked before the text is read, and nothing is written again. Format 1 is
+refused by its number: the live catalog has no vendor, so no lease of it exists. The guide's two
+vectors are new ones, made with Node's JSON and Ed25519; the second is written as Python's
+`json.dumps` writes it, which format 1 refused.
+
 ### Q-1954: a vendor's endpoint is not required to be https (LOW)
 
 **Category:** security.

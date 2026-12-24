@@ -118,11 +118,18 @@ A package's `url` is `https` with no user or password in it, on the host of the 
 
 ## The lease
 
-A lease is one JSON object: fourteen fields and the vendor's signature over them.
+What the server sends is one JSON object with three fields. *(Format 2, since 0.9.12.)*
 
 | Field | Holds |
 |---|---|
-| `format` | `1` |
+| `format` | `2` |
+| `lease` | The lease itself, **as text**: a JSON object written out to a string |
+| `signature` | The vendor's signature over that text, as below: 64 bytes in base64 |
+
+The text in `lease` holds these thirteen fields, in any order:
+
+| Field | Holds |
+|---|---|
 | `lease_id` | The vendor's own id for this lease |
 | `license_hash` | The vendor's own reference to the license, for example the SHA-256 of the key in hex. Quillo does not read it. Never the key itself: a lease is kept in a file |
 | `vendor`, `product`, `kind` | As in the request. A lease for another vendor, product or kind is refused |
@@ -133,26 +140,33 @@ A lease is one JSON object: fourteen fields and the vendor's signature over them
 | `grace_secs` | Those seconds: `604800` is seven days offline, `0` is none. The vendor chooses; Quillo has no default |
 | `on_refusal` | `unload` (the refused package's calls fail, the program goes on) or `stop` (the program stops). The catalog entry's own `on_refusal`, where it has one, is used instead |
 | `key_share` | The `key_share` that `quillo pack --key-out` wrote for this package version: 32 bytes in base64 |
-| `signature` | The Ed25519 signature described below: 64 bytes in base64 |
 
-Base64 is read in the URL form (`-` and `_`) or the standard one (`+` and `/`), with or without `=` at the end. Every field but `limits`' four members must be there. Fields Quillo does not know are skipped and are not signed.
+Base64 is read in the URL form (`-` and `_`) or the standard one (`+` and `/`), with or without `=` at the end. Every field but `limits`' four members must be there, once. Numbers are whole numbers in digits: `604800`, never `604800.0`. Fields Quillo does not know are skipped.
 
 ## What the signature covers
 
-The object the server sends may be laid out in any way: Quillo reads it, writes the fourteen fields again in its own way, and checks the signature against those bytes. So the server must sign exactly what Quillo will write:
+The signature is Ed25519 over these bytes, made with the key whose public half (32 bytes, in base64) is the vendor's `public_key` in Quillo's catalog:
 
-1. The line `quillo-lease-v1`, ended by one newline byte (`0x0A`).
-2. Then the lease as JSON on one line with no spaces between tokens, in UTF-8, the fields in the order of the table above (`format` first, `key_share` last, no `signature`), and `limits` always with its four members in the order `seats`, `tier`, `max_pages`, `max_components`, each `null` when it has no value.
-3. In text, `"` and `\` are written `\"` and `\\`; the control characters are written `\b`, `\f`, `\n`, `\r`, `\t`, and the others below `0x20` as `\u00` and two lower-case hex digits. Nothing else is escaped: not `/`, and not letters outside ASCII, which stay as their UTF-8 bytes.
-4. Numbers are whole numbers in digits: `604800`, never `604800.0` or `6.048e5`.
+1. The line `quillo-lease-v2`, ended by one newline byte (`0x0A`).
+2. Then the text in `lease`, in UTF-8, exactly as it is sent.
 
-The signature is Ed25519 over those bytes with the key whose public half (32 bytes, in base64) is the vendor's `public_key` in Quillo's catalog.
+Quillo checks the signature against the text it received and only then reads it, so any JSON writer will do: the order of the fields, the spaces and the way letters are escaped are the vendor's own. The one rule is to **write the lease out once**, and to sign and send that same text. In JavaScript:
 
-JavaScript's `JSON.stringify(lease)` writes these bytes when the object is built in that order. Python's `json.dumps` does with two options, `separators=(",", ":")` and `ensure_ascii=False`; with its defaults it puts a space after each `:` and `,` and escapes every letter outside ASCII, and the customer sees "failed vendor signature check". In any language, build `limits` with all four members before signing.
+```js
+import crypto from "node:crypto";
+
+function answer(lease, privateKey) {
+  const text = JSON.stringify(lease);
+  const signature = crypto.sign(null, Buffer.from("quillo-lease-v2\n" + text), privateKey).toString("base64url");
+  return JSON.stringify({ format: 2, lease: text, signature });
+}
+```
+
+A lease written out a second time for the answer may differ by a space, and the customer then sees "failed vendor signature check".
 
 ## Test vectors
 
-Two leases with their bytes and signatures, to check a license server against before its first customer. The key is the first test key of RFC 8032, which anyone can make again: never sign a real lease with it. Ed25519 gives one signature for a key and a message, so a server that signs the same lease must produce the same signature.
+Two answers, to check a license server against before its first customer. The key is the first test key of RFC 8032, which anyone can make again: never sign a real lease with it. Ed25519 gives one signature for a key and a message, so a server that signs the same text must produce the same signature.
 
 | | |
 |---|---|
@@ -160,50 +174,38 @@ Two leases with their bytes and signatures, to check a license server against be
 | Public key, hex | `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a` |
 | Public key as the catalog holds it | `11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo` |
 
-### Vector 1: plain text, two limits left out
+### Vector 1: as JavaScript writes it
 
-The answer, as a server may send it:
+The answer:
 
 ```json
 {
-  "format": 1,
-  "lease_id": "ls_0001",
-  "license_hash": "78fdf025538262cd670031530d0f7d1556a6152b614e10211238f50ac2bc5fb4",
-  "vendor": "acme",
-  "product": "charts",
-  "kind": "component",
-  "version_range": "^1.0",
-  "limits": { "seats": 5, "tier": "pro" },
-  "machine": "5f4dcc3b5aa765d61d8327deb882cf992b95990a9151374abd8ff8c5a7a0fe08",
-  "issued": 1796000000,
-  "expires": 1796604800,
-  "grace_secs": 604800,
-  "on_refusal": "unload",
-  "key_share": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-  "signature": "bRGq8wtI1O8aLiORJQr0rrPTngW-_WeUBKXbPshk3oAd_PkAmupowSHqIPct3h59PkiHU-CKdusOd8Upy05GBg"
+  "format": 2,
+  "lease": "{\"lease_id\":\"ls_0001\",\"license_hash\":\"78fdf025538262cd670031530d0f7d1556a6152b614e10211238f50ac2bc5fb4\",\"vendor\":\"acme\",\"product\":\"charts\",\"kind\":\"component\",\"version_range\":\"^1.0\",\"limits\":{\"seats\":5,\"tier\":\"pro\"},\"machine\":\"5f4dcc3b5aa765d61d8327deb882cf992b95990a9151374abd8ff8c5a7a0fe08\",\"issued\":1796000000,\"expires\":1796604800,\"grace_secs\":604800,\"on_refusal\":\"unload\",\"key_share\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"}",
+  "signature": "GnH8qacx24yG0OSQPKrPy6iHY89HLD_P9pHpx3n5CrOphetTQYMZ8r0wtgwAp2P8ee16gW76rFooJXghQkC0BA"
 }
 ```
 
 The bytes that are signed (two lines: the second has no newline after it):
 
 ```text
-quillo-lease-v1
-{"format":1,"lease_id":"ls_0001","license_hash":"78fdf025538262cd670031530d0f7d1556a6152b614e10211238f50ac2bc5fb4","vendor":"acme","product":"charts","kind":"component","version_range":"^1.0","limits":{"seats":5,"tier":"pro","max_pages":null,"max_components":null},"machine":"5f4dcc3b5aa765d61d8327deb882cf992b95990a9151374abd8ff8c5a7a0fe08","issued":1796000000,"expires":1796604800,"grace_secs":604800,"on_refusal":"unload","key_share":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"}
+quillo-lease-v2
+{"lease_id":"ls_0001","license_hash":"78fdf025538262cd670031530d0f7d1556a6152b614e10211238f50ac2bc5fb4","vendor":"acme","product":"charts","kind":"component","version_range":"^1.0","limits":{"seats":5,"tier":"pro"},"machine":"5f4dcc3b5aa765d61d8327deb882cf992b95990a9151374abd8ff8c5a7a0fe08","issued":1796000000,"expires":1796604800,"grace_secs":604800,"on_refusal":"unload","key_share":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"}
 ```
 
-### Vector 2: another order, an unknown field, text with marks
+### Vector 2: as Python writes it
 
-The answer is on one line, its fields in the reverse order, with a `note` Quillo does not know (skipped, not signed), no limit but a `tier`, and a `tier` holding letters outside ASCII, quotes, a slash, a tab and a backslash:
+The text has a space after each `:` and `,` and its letters outside ASCII escaped, as Python's `json.dumps` writes them. Its fields come in another order, with a `note` Quillo does not know, and a `tier` that holds quotes, a slash, a tab and a backslash. The answer:
 
 ```json
-{"signature":"OwIvlQPvggFo0ZjtulILL92dy-EgJwGJspO0xcrLFPRC0Ehfn3s07mo65ZLaFBZhp1DRBJtGUCiaiWZzruGJDg","key_share":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8","note":"not signed","on_refusal":"stop","grace_secs":0,"expires":1796003600,"issued":1796000000,"machine":"5f4dcc3b5aa765d61d8327deb882cf992b95990a9151374abd8ff8c5a7a0fe08","limits":{"tier":"Équipe \"A\"/日本\t1\\2"},"version_range":"=1.2.0","kind":"plugin","product":"pdf_pro","vendor":"acme","license_hash":"","lease_id":"ls_0002","format":1}
+{"signature": "kfVKJ8WGy-COp6v1Mzr7hakWfUx1HDJYHoe7JzibreXL3rsfH2TXXNQ76D0ybLwhNaMDKhITnuYd6y578IqMCw", "lease": "{\"key_share\": \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\", \"note\": \"signed with the rest\", \"on_refusal\": \"stop\", \"grace_secs\": 0, \"expires\": 1796003600, \"issued\": 1796000000, \"machine\": \"5f4dcc3b5aa765d61d8327deb882cf992b95990a9151374abd8ff8c5a7a0fe08\", \"limits\": {\"tier\": \"\\u00c9quipe \\\"A\\\"/\\u65e5\\u672c\\t1\\\\2\"}, \"version_range\": \"=1.2.0\", \"kind\": \"plugin\", \"product\": \"pdf_pro\", \"vendor\": \"acme\", \"license_hash\": \"\", \"lease_id\": \"ls_0002\"}", "format": 2}
 ```
 
 The bytes that are signed:
 
 ```text
-quillo-lease-v1
-{"format":1,"lease_id":"ls_0002","license_hash":"","vendor":"acme","product":"pdf_pro","kind":"plugin","version_range":"=1.2.0","limits":{"seats":null,"tier":"Équipe \"A\"/日本\t1\\2","max_pages":null,"max_components":null},"machine":"5f4dcc3b5aa765d61d8327deb882cf992b95990a9151374abd8ff8c5a7a0fe08","issued":1796000000,"expires":1796003600,"grace_secs":0,"on_refusal":"stop","key_share":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"}
+quillo-lease-v2
+{"key_share": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", "note": "signed with the rest", "on_refusal": "stop", "grace_secs": 0, "expires": 1796003600, "issued": 1796000000, "machine": "5f4dcc3b5aa765d61d8327deb882cf992b95990a9151374abd8ff8c5a7a0fe08", "limits": {"tier": "\u00c9quipe \"A\"/\u65e5\u672c\t1\\2"}, "version_range": "=1.2.0", "kind": "plugin", "product": "pdf_pro", "vendor": "acme", "license_hash": "", "lease_id": "ls_0002"}
 ```
 
 Both are held to the letter by a test of the closed vault crate and by `tools/lease-vectors.test.mjs` in the website's repository, which signs and checks them with Node's own Ed25519 and no code of Quillo's.

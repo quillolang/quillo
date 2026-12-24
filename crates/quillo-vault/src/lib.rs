@@ -111,9 +111,9 @@ pub struct LeaseLimits {
     pub max_components: Option<u32>,
 }
 
+/// What a vendor's lease says: the text in `SignedLease::lease`, read.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeasePayload {
-    pub format: u32,
     pub lease_id: String,
     pub license_hash: String,
     pub vendor: String,
@@ -129,44 +129,13 @@ pub struct LeasePayload {
     pub key_share: String,
 }
 
+/// A lease as the vendor's server sends it (format 2): the lease as text, and the signature
+/// over that very text (FEEDBACK121.md, Q-1953; branch lease-format-2).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedLease {
     pub format: u32,
-    pub lease_id: String,
-    pub license_hash: String,
-    pub vendor: String,
-    pub product: String,
-    pub kind: String,
-    pub version_range: String,
-    pub limits: LeaseLimits,
-    pub machine: String,
-    pub issued: u64,
-    pub expires: u64,
-    pub grace_secs: u64,
-    pub on_refusal: String,
-    pub key_share: String,
+    pub lease: String,
     pub signature: String,
-}
-
-impl SignedLease {
-    pub fn payload(&self) -> LeasePayload {
-        LeasePayload {
-            format: self.format,
-            lease_id: self.lease_id.clone(),
-            license_hash: self.license_hash.clone(),
-            vendor: self.vendor.clone(),
-            product: self.product.clone(),
-            kind: self.kind.clone(),
-            version_range: self.version_range.clone(),
-            limits: self.limits.clone(),
-            machine: self.machine.clone(),
-            issued: self.issued,
-            expires: self.expires,
-            grace_secs: self.grace_secs,
-            on_refusal: self.on_refusal.clone(),
-            key_share: self.key_share.clone(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,7 +247,7 @@ pub fn verify_lease(
     _machine: &str,
     _now: u64,
     _allow_grace: bool,
-) -> Result<(SignedLease, RefusalAction, bool), VaultError> {
+) -> Result<(LeasePayload, RefusalAction, bool), VaultError> {
     Err(VaultError::StubBuild(format!(
         "{}/{}: this package needs an official Quillo build",
         expected_vendor, expected_product
