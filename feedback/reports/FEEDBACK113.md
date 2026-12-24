@@ -7,7 +7,7 @@
 | Model | Claude (Opus 5.5, `claude-opus-5-5`), one session, no subagents |
 | Tested with | `quillo check`, `quillo run` and `quillo run --no-check` (what each refused program does when run), `quillo mcp` over stdin, curl; `quillo check` old against new on 2,690 `.qwe` files (the website, the plugin catalog, the kit, the starter, the examples, the repros), and on 2,719 after Q-1794..Q-1796; `quillo run --no-check` and curl for what the server answers each link, form and route |
 
-Numbers Q-1790 to Q-1809 are this report's; it uses Q-1790 to Q-1797. Q-1790 to Q-1792 and Q-1794 to Q-1796 are fixed on branch `feedback113`, tested by `tests/feedback113.rs`; Q-1793 is fixed too; Q-1797 is open.
+Numbers Q-1790 to Q-1809 are this report's; it uses Q-1790 to Q-1797. Q-1790 to Q-1792 and Q-1794 to Q-1796 are fixed on branch `feedback113`, tested by `tests/feedback113.rs`; Q-1793 is fixed too; Q-1797 is closed without a change to Quillo (the user, 2026-12-24).
 
 A page state (`state cart = []` at the top) is one visitor's page's. Where a component can reach one, it can: in the browser, each page carries every page state its components read, through functions, other files, views and handlers alike (measured: `<ViaFn/>`, `<ViaOtherFile/>`, `<ViaHandler/>` and a component that only sets one each got theirs in the page's `.g`). On the server, `quillo check` already refused a `server fn` that read one, itself or through a function or a component it shows. Every other place that runs with no page passed the check and failed when it ran.
 
@@ -245,7 +245,7 @@ Each route is now held only against the earlier routes that can take its first p
 
 **Recommendation:** keep "never reached" a warning: the earlier route's body may answer null to pass a request on only with middleware, which this rule already leaves out.
 
-## Q-1797: `quillo` takes 1 to 2 s to start on a managed Windows laptop (LOW, open)
+## Q-1797: `quillo` takes 1 to 2 s to start on a managed Windows laptop (LOW, closed)
 
 | Kind | Detected by | Attempts |
 |---|---|---|
@@ -264,7 +264,9 @@ The user's report, 2026-12-08: "Quillo repl in windows takes to long to start". 
 
 The REPL adds under 1 ms to `--version`, which does almost nothing in Quillo, and quillo.exe imports only Windows' own DLLs. So the time is spent before Quillo runs, on that laptop: about 0.7 s from running out of a OneDrive folder, and about 1 s more on every start that a clean Windows machine does not have. curl.exe there is signed; quillo.exe is not.
 
-Open: the user is timing the runner's two unsigned programs (`hello.exe`, 130 KB, and `big.exe`, 47 MB, from run 48041582908 on branch `windows-measure2`, which is deleted after) on the laptop. If the tiny one is as slow, the laptop's security software holds every unsigned program; if only the large ones are, the scan grows with size.
+**Closed, 2026-12-24 (the user):** running Quillo from a synced cloud folder is not a case to support, and the Windows downloads stay unsigned. The install guide says to keep `quillo.exe` out of such a folder and what security software may add. The other second on that laptop was never explained: the timings asked for below were never reported.
+
+As it stood before: the user was timing the runner's two unsigned programs (`hello.exe`, 130 KB, and `big.exe`, 47 MB, from run 48041582908 on branch `windows-measure2`, which is deleted after) on the laptop. If the tiny one is as slow, the laptop's security software holds every unsigned program; if only the large ones are, the scan grows with size.
 
 | Impact | |
 |---|---|
@@ -273,4 +275,4 @@ Open: the user is timing the runner's two unsigned programs (`hello.exe`, 130 KB
 | **Requests** | No change once a server runs. |
 | **Security** | Signing would let Windows and company tools check who built the binary. |
 
-**Recommendation:** say in the install guide to keep `quillo.exe` out of a synced folder (OneDrive), at no cost; and, if the tiny unsigned program is slow on the laptop too, sign the Windows releases (Azure Trusted Signing, about $10 a month, or SignPath, free for open source). Sign the Windows releases?
+**Recommendation:** say in the install guide to keep `quillo.exe` out of a synced folder (OneDrive), at no cost; and, if the tiny unsigned program is slow on the laptop too, sign the Windows releases (Azure Trusted Signing, about $10 a month, or SignPath, free for open source). Decided: the first is done, and the releases are not signed.

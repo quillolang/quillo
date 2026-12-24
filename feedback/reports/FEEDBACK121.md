@@ -26,7 +26,8 @@ at a time, each with tests): Q-1951, Q-1954, Q-1955, then Q-1952, Q-1956, Q-1957
 Q-1958 (the website's branch `feedback121-lease-format`, not live), each recorded under
 its finding, then Limer's Q-1963 and Q-1961, with Q-1964 found beside it (Limer's branch
 `feedback121`, `8fb876d`: on Limer's `main` since 2026-12-16, by the user's answer under
-Q-1964; not deployed). Open: Q-1953's second step (not decided).
+Q-1964; not deployed). Q-1953's second step is built too
+(branch `lease-format-2`, on main since 2026-12-24, by the user's answer of that day).
 The other findings are open. At the time of the audit nothing had been changed in
 `quillo-vault`, in Limer, on the VPS or in Quillo's source. The live vendor catalog
 (`https://quillolang.org/vendors/index.json`) lists no vendor today, so every vault finding
