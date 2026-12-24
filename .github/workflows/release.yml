@@ -161,9 +161,11 @@ jobs:
         if: env.GO == 'true' && matrix.glibc
         # 0.19.8 passed newer Rust's `-Wl,--fix-cortex-a53-843419` to zig, which refused it, and
         # the Linux ARM build of v0.7.0 failed; later ones leave it out.
+        # Rust 1.101 says the same as `-mfix-cortex-a53-843419`, which 0.24.1 passed on, and that build
+        # of v0.9.12 failed; 0.25.1 leaves it out (branch release-arm).
         run: |
           pip install ziglang==0.13.0
-          cargo install cargo-zigbuild --version 0.24.1 --locked
+          cargo install cargo-zigbuild --version 0.25.1 --locked
       - name: Build
         if: env.GO == 'true' && !matrix.glibc
         shell: bash
