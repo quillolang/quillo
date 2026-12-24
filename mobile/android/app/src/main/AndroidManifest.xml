@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Even a socket on 127.0.0.1 needs it; the program's http.* needs it too. -->
+    <!-- The program's http.* needs it. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- What window.quilloNative and the page's own camera, microphone and location
          ask for: each is asked of the person the first time it is used. -->

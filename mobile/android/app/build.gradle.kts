@@ -1,6 +1,6 @@
 // The Quillo app for Android: one WebView on the program, which the runtime
-// (libquillo_mobile.so, in src/main/jniLibs, made by ../build.sh) serves on
-// 127.0.0.1 inside the app. The program is in src/main/assets/program.
+// (libquillo_mobile.so, in src/main/jniLibs, made by ../build.sh) answers in
+// the app's own process, with no server. The program is in src/main/assets/program.
 //
 // The app's name, id, version and icon come from the program's app.toml, which
 // ../build.sh passes as QUILLO_APP_* environment variables; a release is signed

@@ -273,7 +273,7 @@ fn header(it: &mut Interp, name: &str) -> Option<String> {
 }
 
 /// Whether `name` is kept for Quillo's own cookies, as `/_quillo/` is for its paths: `quillo_` first
-/// (`quillo_session`, `quillo_tag`, `quillo_launch`), after `__Host-` or `__Secure-`, or after a
+/// (`quillo_session`, `quillo_tag`), after `__Host-` or `__Secure-`, or after a
 /// mounted program's `name.` (`__Host-shop.quillo_session`), in any case. `set_cookie(n, v)` with a
 /// visitor's `n` set the session cookie to a value no one signed: a link signed out whoever
 /// followed it, and a program's own cookie of that name ended its sessions with no word

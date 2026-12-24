@@ -1,14 +1,14 @@
-//! `mobile::start`, as a phone app's launcher calls it, and what `platform()` tells the
-//! program it starts.
+//! `embed::Program::open`, as a phone app's launcher calls it, and what `platform()` tells the
+//! program it opens. These went through `mobile::start`, the server on 127.0.0.1 that no shell
+//! called any more, until it was removed (FEEDBACK111.md, Q-1758; branch app-doors).
 
 mod support;
 
-use quillo::mobile::{start, Started};
-use std::path::PathBuf;
+use quillo::embed::{request_of, Program};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use support::{send, Answer};
 
-/// `start` reads and sets QUILLO_SECRET for the process: one at a time, each from none.
+/// `open` reads and sets QUILLO_SECRET for the process: one at a time, each from none.
 static SECRET: Mutex<()> = Mutex::new(());
 
 fn no_secret() -> MutexGuard<'static, ()> {
@@ -29,21 +29,14 @@ fn app(name: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     (bundle, data)
 }
 
-/// The page at `path`, as the app's web view gets it: the launch URL first, then with the
-/// cookie that gives.
-fn in_the_web_view(s: &Started, path: &str) -> Answer {
-    let launch = &s.url[s.url.find("/?").unwrap()..];
-    let mut first = send(s.port, "GET", launch, &[], "");
-    // A first request can have its connection reset: the token is still good.
-    for _ in 0..5 {
-        if first.status != 0 {
-            break;
-        }
-        first = send(s.port, "GET", launch, &[], "");
-    }
-    let cookie = first.header("set-cookie").expect("the launch URL gives a cookie");
-    let cookie = cookie.split(';').next().unwrap();
-    send(s.port, "GET", path, &[("Cookie", cookie)], "")
+fn start(bundle: &Path, data: &Path, main: &str, device: &str) -> Result<Program, String> {
+    Program::open(bundle, data, main, device, "mobile")
+}
+
+/// The page at `path`, as the app's web view gets it: its status and its text.
+fn in_the_web_view(p: &Program, path: &str) -> (u16, String) {
+    let r = p.request_whole(request_of("GET", &format!("quillo://app{}", path), vec![], vec![]));
+    (r.status, String::from_utf8(r.body).unwrap())
 }
 
 const PAGE: &str = "route GET / = \"on the phone\"\n";
@@ -57,7 +50,7 @@ fn a_key_from_an_earlier_launch_is_used_again() {
     let s = start(&bundle, &data, "", "").unwrap();
     assert_eq!(std::env::var("QUILLO_SECRET").unwrap(), key);
     assert_eq!(std::fs::read_to_string(data.join(".quillo-secret")).unwrap(), format!("{}\n", key), "left as it was");
-    assert_eq!(in_the_web_view(&s, "/").body, "on the phone");
+    assert_eq!(in_the_web_view(&s, "/").1, "on the phone");
 }
 
 #[test]
@@ -96,7 +89,7 @@ fn another_file_may_be_the_program() {
     let _held = no_secret();
     let (bundle, data) = app("other", &[("main.qwe", "route GET / = \"main\"\n"), ("second.qwe", "route GET / = \"second\"\n")]);
     let s = start(&bundle, &data, "second.qwe", "").unwrap();
-    assert_eq!(in_the_web_view(&s, "/").body, "second");
+    assert_eq!(in_the_web_view(&s, "/").1, "second");
 }
 
 #[test]
@@ -163,9 +156,9 @@ fn a_program_sees_what_the_launcher_says_of_the_phone() {
     quillo::platform::set_launcher("[1, 2]");
     let device = r#"{ "model": "Test1,1", "screen": { "width": 402, "scale": 3 }, "simulator": true, "app": { "version": "1.2" }, "os_version": null }"#;
     let s = start(&bundle, &data, "", device).unwrap();
-    let a = in_the_web_view(&s, "/");
-    assert_eq!(a.status, 200, "{}", a.body);
-    let p: serde_json::Value = serde_json::from_str(&a.body).unwrap();
+    let (status, body) = in_the_web_view(&s, "/");
+    assert_eq!(status, 200, "{}", body);
+    let p: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(p["model"], "Test1,1");
     assert_eq!(p["screen"]["width"], 402);
     assert_eq!(p["simulator"], true);
@@ -185,13 +178,21 @@ fn a_program_sees_what_the_launcher_says_of_the_phone() {
     }
 }
 
+/// What the program writes is in the app's own folder, and nothing it opened listens: the start on
+/// 127.0.0.1 kept its port in a file there.
 #[test]
-fn only_the_web_view_gets_in() {
+fn a_program_writes_in_the_apps_folder_and_nothing_listens() {
     let _held = no_secret();
-    let (bundle, data) = app("gate", &[("main.qwe", PAGE)]);
+    let (bundle, data) = app("folder", &[("main.qwe", "db.open(\"app.db\")\ndb.exec(\"create table if not exists t (n int)\")\nroute GET / = \"hello from the phone\"\n")]);
     let s = start(&bundle, &data, "", "").unwrap();
-    assert_eq!(send(s.port, "GET", "/", &[], "").status, 403);
-    assert_eq!(send(s.port, "GET", "/?_quillo_launch=guess", &[], "").status, 403);
-    assert_eq!(in_the_web_view(&s, "/").body, "on the phone");
-    assert!(s.url.starts_with(&format!("http://127.0.0.1:{}/?", s.port)), "{}", s.url);
+    assert_eq!(in_the_web_view(&s, "/"), (200, "hello from the phone".to_string()));
+    assert!(data.join("app/app.db").exists());
+    assert!(!bundle.join("app.db").exists());
+    assert!(!data.join("port").exists());
+    // Links the shells have no way to make: the old start and its launch token.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("mobile");
+    for f in ["ios/Quillo/quillo.h", "ios/Quillo/App.swift", "android/app/src/main/java/org/quillolang/app/Quillo.kt", "quillo-mobile/src/lib.rs"] {
+        let text = std::fs::read_to_string(root.join(f)).unwrap();
+        assert!(!text.contains("quillo_start") && !text.contains("fun start(") && !text.contains("Quillo_start"), "{}", f);
+    }
 }

@@ -1733,8 +1733,7 @@ fn check_warns_of_a_streams_send_inside_a_transaction() {
 
 /// The request log writes `[hidden]` for the values of query parameters whose names mark a secret,
 /// as words of a longer name too, and percent-encoded; others, empty values and URLs with no query
-/// as they were; the desktop window's launch token as before (FEEDBACK78.md, Q-1158; branch
-/// feedback75)
+/// as they were (FEEDBACK78.md, Q-1158; branch feedback75)
 #[test]
 fn the_log_hides_secrets_in_a_query() {
     use quillo::server::log_url;
@@ -1748,7 +1747,6 @@ fn the_log_hides_secrets_in_a_query() {
         ("/s?SAMLRequest=x&SAMLResponse=y&RelayState=z&ticket=t", "/s?SAMLRequest=[hidden]&SAMLResponse=[hidden]&RelayState=[hidden]&ticket=[hidden]"),
         ("/k?key=1&api_key=2&apiKey=3&client_secret=4&otp=5&pass=6&pwd=7&passwd=8", "/k?key=[hidden]&api_key=[hidden]&apiKey=[hidden]&client_secret=[hidden]&otp=[hidden]&pass=[hidden]&pwd=[hidden]&passwd=[hidden]"),
         ("/e?p%61ssword=x&PASSWORD=y&password=&token", "/e?p%61ssword=[hidden]&PASSWORD=[hidden]&password=&token"),
-        ("/l?_quillo_launch=abc&x=1", "/l?_quillo_launch=[hidden]&x=1"),
         // `monkey` ends with `key`, as `apikey` does: hidden since the review's rule for words run
         // together (Q-1158, review), where it was written out.
         ("/n?keyword=a&passage=b&monkey=c", "/n?keyword=a&passage=b&monkey=[hidden]"),

@@ -343,11 +343,8 @@ fn the_launchers_take_the_file_from_app_toml() {
 }
 
 /// The page at `/`, as an app's web view gets it.
-fn on_the_phone(s: &quillo::mobile::Started) -> String {
-    let launch = &s.url[s.url.find("/?").unwrap()..];
-    let first = send(s.port, "GET", launch, &[], "");
-    let cookie = first.header("set-cookie").expect("the launch URL gives a cookie");
-    send(s.port, "GET", "/", &[("Cookie", cookie.split(';').next().unwrap())], "").body
+fn on_the_phone(p: &quillo::embed::Program) -> String {
+    String::from_utf8(p.request_whole(quillo::embed::request_of("GET", "quillo://app/", vec![], vec![])).body).unwrap()
 }
 
 #[test]
@@ -362,8 +359,8 @@ fn a_phone_app_starts_from_the_file_it_is_told_and_its_files_are_beside_that() {
     );
     let data = d.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let s = quillo::mobile::start(&d.join("bundle"), &data, "apps/phone.qwe", "").unwrap();
+    let s = quillo::embed::Program::open(&d.join("bundle"), &data, "apps/phone.qwe", "", "mobile").unwrap();
     assert_eq!(on_the_phone(&s), "from the phone's file");
     assert!(data.join("app/apps/note.txt").is_file(), "beside the program, as `quillo run` has it");
-    assert_eq!(quillo::mobile::start(&d.join("bundle"), &data, "gone.qwe", "").err().unwrap(), "no gone.qwe in the app's program");
+    assert_eq!(quillo::embed::Program::open(&d.join("bundle"), &data, "gone.qwe", "", "mobile").err().unwrap(), "no gone.qwe in the app's program");
 }

@@ -1,8 +1,6 @@
 // The calls the app makes into the Quillo runtime (mobile/quillo-mobile).
 #include <stddef.h>
 #include <stdint.h>
-// The old way, a server on 127.0.0.1 (kept for apps built before the scheme).
-int quillo_start(const char *bundle, const char *data, const char *main, const char *device, char *out, size_t len);
 // The program in the app's process, with no socket (FEEDBACK39.md). `device` is a JSON object of
 // what the app knows of the device, for platform(). 0, or 1 with the reason in `err`.
 int quillo_open(const char *bundle, const char *data, const char *main, const char *device, char *err, size_t len);

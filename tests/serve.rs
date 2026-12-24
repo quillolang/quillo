@@ -408,43 +408,6 @@ fn raw(port: u16, head: &str) -> String {
 }
 
 #[test]
-fn a_desktop_apps_server_answers_only_its_window() {
-    let d = temp_dir("launch");
-    let f = d.join("app.qwe");
-    std::fs::write(&f, "route GET /hello = `hi`\n").unwrap();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .stack_size(quillo::server::WORKER_STACK)
-        .spawn(move || {
-            let mut it = quillo::Interp::new(&d);
-            let shared = it.shared.clone();
-            it.load_file(&f).unwrap();
-            let mut app = quillo::server::App::new(quillo::server::Loaded::Ready(it), shared, &f, &d, false);
-            app.launch_token = Some("t0ken".into());
-            quillo::server::serve_with(app, "127.0.0.1:0", 2, move |a| tx.send(a.port()).unwrap()).unwrap();
-        })
-        .unwrap();
-    let port = rx.recv_timeout(Duration::from_secs(10)).expect("server did not start");
-
-    // Other programs, and pages of other sites, get nothing.
-    assert_eq!(get(port, "/hello").0, 403);
-    assert_eq!(get(port, "/hello?_quillo_launch=t0kem").0, 403);
-    assert_eq!(get(port, "/_quillo/live").0, 403);
-    assert!(raw(port, "GET /hello HTTP/1.1\r\nCookie: quillo_launch=t0ke").starts_with("HTTP/1.1 403"));
-
-    // The window's first request trades the token for a cookie, and is sent
-    // on to the same page without it.
-    let first = raw(port, "GET /hello?a=1&_quillo_launch=t0ken&b=2 HTTP/1.1").to_ascii_lowercase();
-    assert!(first.starts_with("http/1.1 303"), "{}", first);
-    assert!(first.contains("location: /hello?a=1&b=2\r\n"), "{}", first);
-    assert!(first.contains("set-cookie: quillo_launch=t0ken; path=/; httponly; samesite=strict"), "{}", first);
-
-    let page = raw(port, "GET /hello HTTP/1.1\r\nCookie: theme=dark; quillo_launch=t0ken");
-    assert!(page.starts_with("HTTP/1.1 200"), "{}", page);
-    assert!(page.ends_with("hi"), "{}", page);
-}
-
-#[test]
 fn health_says_whether_to_send_requests_here() {
     let d = temp_dir("health");
     let f = d.join("app.qwe");
@@ -744,12 +707,12 @@ fn live_websockets_are_only_for_the_sites_own_pages() {
     assert!(raw(srv.port, "GET /_quillo/live?since=1&t=x HTTP/1.1\r\nOrigin: https://evil.example").starts_with("HTTP/1.1 403"));
 }
 
-/// A desktop window's launch token is a secret of the machine's: whatever
-/// the log's form, and for a request too broken to answer, the log never
-/// shows it.
+/// A token in a URL (a sign-in link's) is a secret: whatever the log's form, and for a request too
+/// broken to answer, the log never shows it. The name was `_quillo_launch`, a desktop window's,
+/// until its server was removed (FEEDBACK111.md, Q-1758; branch app-doors).
 #[test]
-fn the_log_never_shows_a_launch_token() {
-    let d = temp_dir("launchlog");
+fn the_log_never_shows_a_token() {
+    let d = temp_dir("tokenlog");
     let f = d.join("app.qwe");
     std::fs::write(&f, "route GET /hello = \"hi\"\n").unwrap();
     let token = "5ec12e7c0ffee5ec12e7c0ffee5ec12e7";
@@ -771,9 +734,9 @@ fn the_log_never_shows_a_launch_token() {
         // Its whole stderr is read at the end, so its port is picked here: the listener is
         // checked to be it, as another process could have taken the port first (branch security).
         assert!(support::listener_is(port, child.id()), "another process listens on {}", port);
-        assert_eq!(get(port, &format!("/hello?a=1&_quillo_launch={}", token)).1, "hi");
+        assert_eq!(get(port, &format!("/hello?a=1&token={}", token)).1, "hi");
         // A header line without a colon: refused before it is a request.
-        let bad = raw(port, &format!("GET /hello?_quillo_launch={} HTTP/1.1\r\nno colon here", token));
+        let bad = raw(port, &format!("GET /hello?token={} HTTP/1.1\r\nno colon here", token));
         assert!(bad.starts_with("HTTP/1.1 400"), "{}", bad);
         std::thread::sleep(Duration::from_millis(300));
         let _ = child.kill();

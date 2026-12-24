@@ -5460,9 +5460,6 @@ pub struct App {
     pub base: String,
     /// Run as a service (`--as-service`): see `Interp::is_service`.
     pub is_service: bool,
-    /// A desktop app (`quillo app`): only requests that carry this token
-    /// are answered (see `launch_gate`).
-    pub launch_token: Option<String>,
     /// The file its settings come from (`.env` beside it, or `--env-file`'s): read again, for `env(...)`,
     /// as the program is loaded again, so a new `ANALYTICS_URL` there is taken up with no restart
     /// (FEEDBACK43.md, Q-494; branch feedback43-drivers).
@@ -5518,7 +5515,6 @@ impl App {
             max_body: MAX_BODY,
             base: String::new(),
             is_service: false,
-            launch_token: None,
             env_file: None,
             reload: false,
             addr: Mutex::new(None),
@@ -6952,11 +6948,6 @@ impl Worker {
             Vec::new()
         };
         let took_policies = !app_rules.is_empty();
-        if let Some(token) = &app.launch_token {
-            if let Some(resp) = launch_gate(&req, token).filter(|_| !is_job_request(&req)) {
-                return Answer::Respond(resp);
-            }
-        }
         // Under --watch, a developer's server: a request named for another host is a page
         // elsewhere that had its name point here (DNS rebinding), and called the server fns
         // and `/_quillo/dev` with the developer's data (FEEDBACK51.md, Q-663; branch
@@ -8308,7 +8299,7 @@ fn serve_from_with_tls(
     crate::value::SERVING.store(true, std::sync::atomic::Ordering::Relaxed);
     // `--plain-http` too (FEEDBACK13.md, Q-089; branch feedback13-fixes).
     let asked = crate::session::PLAIN_HTTP_ASKED.load(std::sync::atomic::Ordering::Relaxed);
-    crate::session::PLAIN_HTTP.store(app.watch || app.launch_token.is_some() || asked, std::sync::atomic::Ordering::Relaxed);
+    crate::session::PLAIN_HTTP.store(app.watch || asked, std::sync::atomic::Ordering::Relaxed);
     app.shared.gil.release();
     if app.watch || app.reload {
         // Before the first request, not on the watcher's thread: it reads every file first, and a
@@ -8498,14 +8489,8 @@ fn serve_many_with_tls(
     crate::httpd::serve_instances(apps, listener, workers + 1)
 }
 
-/// The cookie that admits a desktop app's window.
-const LAUNCH_COOKIE: &str = "quillo_launch";
-/// The query parameter a desktop window's first request carries the token
-/// in; its value is never written to a log (see `log_url`).
-pub const LAUNCH_PARAM: &str = "_quillo_launch";
-
 /// A URL as the log writes it: the values of query parameters whose names mark a secret written
-/// `[hidden]`, as a desktop window's launch token was. A password, a sign-in or reset link's token,
+/// `[hidden]`. A password, a sign-in or reset link's token,
 /// OAuth's `code` and `state` and SAML's messages in a URL went to the log, kept for months and
 /// read by more people than the database (FEEDBACK78.md, Q-1158; branch feedback75). A URL with no
 /// query is given back as it is, and one with none of those names after one look at each name.
@@ -8589,7 +8574,7 @@ fn hidden_in_log(pair: &str) -> bool {
     } else {
         k
     };
-    if name == LAUNCH_PARAM || secret_name(name) {
+    if secret_name(name) {
         return true;
     }
     // Its words: between `_`, `-`, `.`, `[` and `]`, and in each from a capital that follows a
@@ -8906,57 +8891,15 @@ fn start_jobs(app: &Arc<App>, addr: std::net::SocketAddr) {
     });
 }
 
-/// For a desktop app's server, which listens on this machine where other
-/// programs and web pages could reach it: `None` lets the request through
-/// when it carries the launch cookie. The window's first request carries the
-/// token in the URL instead (`?_quillo_launch=...`); it is answered with the
-/// cookie and a redirect to the same URL without the token. Anything else is
-/// refused. The cookie is `SameSite=Strict` and bound to 127.0.0.1, so pages
-/// on other sites (even ones whose names resolve to 127.0.0.1) never send it.
-pub fn launch_gate(req: &HttpRequest, token: &str) -> Option<HttpResponse> {
-    let refuse = || Some(plain(403, "forbidden\n"));
-    let cookies = req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("cookie")).flat_map(|(_, v)| v.split(';'));
-    let mut has_cookie = false;
-    for c in cookies {
-        if let Some((k, v)) = c.trim().split_once('=') {
-            if k == LAUNCH_COOKIE && same_secret(v, token) {
-                has_cookie = true;
-            }
-        }
-    }
-    let (path, query) = req.url.split_once('?').unwrap_or((req.url.as_str(), ""));
-    let param = &format!("{}=", LAUNCH_PARAM);
-    let offered = query.split('&').find_map(|kv| kv.strip_prefix(param.as_str()));
-    match offered {
-        None if has_cookie => None,
-        None => refuse(),
-        Some(v) if !same_secret(v, token) => refuse(),
-        Some(_) => {
-            let rest: Vec<&str> = query.split('&').filter(|kv| !kv.starts_with(param) && !kv.is_empty()).collect();
-            let location = if rest.is_empty() { path.to_string() } else { format!("{}?{}", path, rest.join("&")) };
-            let cookie = format!("{}={}; Path=/; HttpOnly; SameSite=Strict", LAUNCH_COOKIE, token);
-            Some(HttpResponse {
-                status: 303,
-                headers: vec![
-                    ("location".into(), location),
-                    ("set-cookie".into(), cookie),
-                    ("cache-control".into(), "no-store".into()),
-                ],
-                body: Vec::new(),
-            })
-        }
-    }
-}
-
 /// Compares in time that does not depend on where the first difference is.
-fn same_secret(a: &str, b: &str) -> bool {
+pub(crate) fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// A new launch token: 32 random bytes, in hex.
-pub fn launch_token() -> Result<String, String> {
+/// A new secret, such as the key an app's sessions are signed with: 32 random bytes, in hex.
+pub(crate) fn new_secret() -> Result<String, String> {
     let mut b = [0u8; 32];
-    getrandom::getrandom(&mut b).map_err(|e| format!("no random numbers for the launch token: {}", e))?;
+    getrandom::getrandom(&mut b).map_err(|e| format!("no random numbers for a key: {}", e))?;
     Ok(crate::ws::hex(&b))
 }
 

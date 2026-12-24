@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- **The phone apps' old start, a server on 127.0.0.1** (`FEEDBACK111`, `Q-1758`): `quillo_start` for iOS, `Quillo.start` for Android and `mobile::start` in the library. The apps in `mobile/` have not called it since 0.7, when the program came to run in the app with nothing listening. Only a launcher of your own that still calls it needs a change: `quillo_open` and the calls in `mobile/README.md`. With it go the launch token and its check of each request, and `_quillo_launch` is no longer a name the request log hides.
+
+### Security
+
+- **The window of `quillo app` takes messages from the program's own page alone** (`FEEDBACK111`, `Q-1752`). On macOS and Linux a frame in the page could send them too, one kept from the page by `sandbox` among them, and post to any route of the program with the person's session. A message must now come from the program's address and carry a key that only Quillo's script in the page has. The phone apps check the sender since 0.9.5. Released builds are made without windows, so this is for builds with the `app` feature.
+
 ## 0.9.12 (2026-12-25)
 
 **Building Quillo:** Rust 1.97 or later (it was 1.94), which Cranelift 0.137 needs. Also sha2 0.11, libloading 0.9, tokio 1.54, aws-lc-rs 1.20 and 15 smaller updates (pull requests 1, 2, 4 to 7, 18, 19 and 28).

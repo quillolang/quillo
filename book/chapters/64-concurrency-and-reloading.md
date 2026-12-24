@@ -717,8 +717,7 @@ request's id, also sent back as `x-request-id`):
 `--log off` turns the request log off;
 errors are still printed. Lines are buffered and written each turn of the event loop,
 or at 32 KiB. Not logged: `/_quillo/health`, `/_quillo/metrics`, Chrome's
-`/.well-known/appspecific/com.chrome.devtools.json`, UDP packets, channel messages. The
-launch token of a phone app built the old way, on 127.0.0.1, never appears in it.
+`/.well-known/appspecific/com.chrome.devtools.json`, UDP packets, channel messages.
 
 An error's text can hold what a visitor sent, so in a text line its control characters and
 line breaks are written as escapes (`\n`, `\x1b`): one request is one line, and no one can

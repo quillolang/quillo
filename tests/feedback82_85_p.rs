@@ -535,16 +535,17 @@ fn a_phone_app_reads_the_programs_policy() {
     std::fs::write(bundle.join("main.qwe"), "route GET / = \"hi\"\n").unwrap();
     // Broken: the start says so, and nothing is served.
     std::fs::create_dir_all(bundle.join("quillo.policy")).unwrap();
-    let e = quillo::mobile::start(&bundle, &d.join("data-broken"), "", "").err().unwrap();
+    let e = quillo::embed::Program::open(&bundle, &d.join("data-broken"), "", "", "mobile").err().unwrap();
     assert!(e.contains("quillo.policy: it is a folder, not a policy file"), "{}", e);
     std::fs::remove_dir(bundle.join("quillo.policy")).unwrap();
     // `[env] set` is the host's to say, and a phone has no host's layer.
     std::fs::write(bundle.join("quillo.policy"), "[env]\nset = { F82_MOBILE_SET = \"x\" }\n").unwrap();
-    let e = quillo::mobile::start(&bundle, &d.join("data-env"), "", "").err().unwrap();
+    let e = quillo::embed::Program::open(&bundle, &d.join("data-env"), "", "", "mobile").err().unwrap();
     assert!(e.contains("`env.set` is the host's to say"), "{}", e);
     std::fs::write(bundle.join("quillo.policy"), "[http]\nhosts = [\"api.example.com\"]\n[limits]\nmax_body = \"1KB\"\n").unwrap();
-    let s = quillo::mobile::start(&bundle, &d.join("data"), "", "").unwrap();
-    assert!(s.port > 0);
+    let s = quillo::embed::Program::open(&bundle, &d.join("data"), "", "", "mobile").unwrap();
+    let page = s.request_whole(quillo::embed::request_of("GET", "quillo://app/", vec![], vec![]));
+    assert_eq!((page.status, page.body.as_slice()), (200, &b"hi"[..]));
     let p = policy::get();
     assert_eq!(p.kinds, [Kind::Program], "the program's alone: a phone has no host's file");
     assert!(p.http("https://example.com/").unwrap_err().contains("not among the hosts"));

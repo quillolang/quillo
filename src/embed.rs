@@ -161,7 +161,7 @@ impl Program {
         }
         crate::mobile::hold_policy(&path)?;
         let (tx, rx) = std::sync::mpsc::channel::<Result<App, String>>();
-        // Loaded on a thread with a server's stack, as `mobile::start` loads it.
+        // Loaded on a thread with a server's stack.
         let loader = std::thread::Builder::new().name("quillo-load".into()).stack_size(crate::server::WORKER_STACK).spawn(move || {
             let base = path.parent().map_or_else(|| app_dir.clone(), Path::to_path_buf);
             let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -2088,9 +2088,93 @@ pub fn shell_js(post: &str, bodies: &str) -> String {
     SHELL_JS.replace("__QUILLO_POST__", post).replace("__QUILLO_BODIES__", bodies)
 }
 
+/// The page a desktop window's program takes messages from: its own, and no other.
+///
+/// The window handed `bridge_message` whatever reached its message handler, and each message is
+/// answered as the program's own page: with the person's cookies, past the cross-site gate. The
+/// window goes to no other site, but a page may hold frames, and WebKit gives every frame the
+/// handler: what a program shows in an `<iframe sandbox src="/shown">`, to keep it from the page,
+/// could ask for any route of the program and post to it (seen in a window on macOS;
+/// FEEDBACK111.md, Q-1752, decided by the user 2026-12-25; branch app-doors). iOS and Android are told which frame a message is from
+/// (mobile/ios/Quillo/App.swift, `Wire`; Bridge.kt). Here the web view says only an address: the
+/// frame's on macOS, the window's on Linux and Windows. So a message must come from an address of
+/// the program's, and carry a key, new at each start, that is in the shell's script alone: the
+/// script is run in the page and not in its frames (on Windows in those too, whose messages go
+/// elsewhere; there it does nothing in another site's).
+pub struct PageDoor {
+    origin: &'static str,
+    key: String,
+    refused: AtomicBool,
+}
+
+impl PageDoor {
+    pub fn new(origin: &'static str) -> Result<PageDoor, String> {
+        Ok(PageDoor { origin, key: crate::server::new_secret()?, refused: AtomicBool::new(false) })
+    }
+
+    /// The shell's script (see `shell_js`), which sends the key with each message.
+    pub fn script(&self, post: &str, bodies: &str) -> String {
+        let send = format!("((m) => {}(\"{}\" + m))", post, self.key);
+        format!("if (location.protocol + \"//\" + location.host === \"{}\") {}", self.origin, shell_js(&send, bodies))
+    }
+
+    /// What was said, if the program's own page said it: `from` is the address the web view gives.
+    /// The first that is refused is said on stderr.
+    pub fn takes<'a>(&self, from: &str, said: &'a str) -> Option<&'a str> {
+        let taken = said.split_at_checked(self.key.len()).filter(|(key, _)| is_own(from, self.origin) && crate::server::same_secret(key, &self.key)).map(|(_, m)| m);
+        if taken.is_none() && !self.refused.swap(true, SeqCst) {
+            eprintln!("quillo: a message to the window was not taken: only Quillo's script in the program's own page talks to the program, not a frame in it nor a script of the page's own");
+        }
+        taken
+    }
+}
+
+/// Whether `url` is an address of the program's own pages, which are at `origin`.
+pub fn is_own(url: &str, origin: &str) -> bool {
+    url.strip_prefix(origin).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_pages() {
+        for o in ["quillo://app", "https://quillo.localhost"] {
+            for (rest, own) in [("", true), ("/", true), ("/notes?x=1", true), ("?x", true), ("#a", true), ("1/", false), (".evil.example/", false), ("@evil.example/", false), (":1/", false), ("\\x", false)] {
+                assert_eq!(is_own(&format!("{}{}", o, rest), o), own, "{}{}", o, rest);
+            }
+            for other in ["", "about:blank", "about:srcdoc", "null", "https://example.com/", "data:text/html,hi", "blob:quillo://app/1", "Quillo://app/"] {
+                assert!(!is_own(other, o), "{}", other);
+            }
+        }
+    }
+
+    /// FEEDBACK111.md, Q-1752: a message is the page's when it has the key and an address of the
+    /// program's; without either it is no one's, whatever it is made of.
+    #[test]
+    fn a_window_takes_messages_from_its_page_alone() {
+        let d = PageDoor::new("quillo://app").unwrap();
+        assert_eq!(d.key.len(), 64);
+        assert_ne!(d.key, PageDoor::new("quillo://app").unwrap().key, "new at each start");
+        let from = |m: &str| format!("{}{}", d.key, m);
+        for m in ["{}", "", "{\"op\":\"fetch\",\"url\":\"/caf\u{e9}\u{5c71}\"}"] {
+            assert_eq!(d.takes("quillo://app/notes?x=1", &from(m)), Some(m));
+            for other in ["about:blank", "about:srcdoc", "", "https://example.com/", "quillo://app.evil/"] {
+                assert_eq!(d.takes(other, &from(m)), None, "{}", other);
+            }
+            assert_eq!(d.takes("quillo://app/", m), None, "no key");
+        }
+        let short = &d.key[..63];
+        for said in [short.to_string(), format!("{}{{}}", short), format!(" {}", from("{}")), from("{}").to_uppercase(), format!("{}\u{e9}{{}}", short), "\u{5c71}".repeat(30)] {
+            assert_eq!(d.takes("quillo://app/", &said), None, "{:?}", said);
+        }
+        let js = d.script("window.ipc.postMessage", "bytes");
+        assert!(js.starts_with("if (location.protocol + \"//\" + location.host === \"quillo://app\") (() => {"), "{}", &js[..120]);
+        assert!(js.contains(&format!("const post = (m) => {{ ((m) => window.ipc.postMessage(\"{}\" + m))(JSON.stringify(m)); }};", d.key)));
+        assert_eq!(js.matches(&d.key).count(), 1, "in the one function no page is handed");
+        assert!(js.contains("const bodies = \"bytes\""));
+    }
 
     /// The reply to a HEAD let go before any head leaves the answer to what it wraps, which says
     /// what it says for an answer that never came (a 500), not a status of 0; after its head it

@@ -6,6 +6,7 @@
 //! The window is the platform's own web view: WebKit on macOS and Linux,
 //! WebView2 on Windows. Closing it ends the program.
 
+use quillo::embed::is_own;
 use std::path::Path;
 use tao::dpi::LogicalSize;
 #[cfg(target_os = "macos")]
@@ -179,12 +180,15 @@ fn open_window(name: &str, program: quillo::embed::Program, start: &str, devtool
         let _ = evals.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send_event(UserEvent::Eval(quillo::embed::deliver_js(&json)));
     });
     let (pages, bridged) = (program.clone(), program.clone());
+    // Whose messages it takes: its own page's, not those of a frame in it (FEEDBACK111.md, Q-1752;
+    // branch app-doors).
+    let door = quillo::embed::PageDoor::new(ORIGIN)?;
     let builder = WebViewBuilder::new()
         .with_url(format!("{}{}", ORIGIN, start))
         .with_devtools(devtools)
         // WebKitGTK carries no body through a scheme unless built so: on Linux they go through
         // the bridge, as on Android.
-        .with_initialization_script(quillo::embed::shell_js("window.ipc.postMessage", if cfg!(target_os = "linux") { "bridge" } else { "bytes" }))
+        .with_initialization_script(door.script("window.ipc.postMessage", if cfg!(target_os = "linux") { "bridge" } else { "bytes" }))
         // Each request of the page, answered by the program in this process.
         .with_asynchronous_custom_protocol("quillo".into(), move |_, request, responder| {
             let (parts, body) = request.into_parts();
@@ -202,7 +206,11 @@ fn open_window(name: &str, program: quillo::embed::Program, start: &str, devtool
             });
         })
         // What a scheme cannot carry: connections, for live data and channels.
-        .with_ipc_handler(move |req| quillo::embed::bridge_message(&bridged, req.body(), to_page.clone()))
+        .with_ipc_handler(move |req| {
+            if let Some(m) = door.takes(&req.uri().to_string(), req.body()) {
+                quillo::embed::bridge_message(&bridged, m, to_page.clone());
+            }
+        })
         .with_document_title_changed_handler(move |t| {
             let _ = titles.send_event(UserEvent::Title(t));
         })
@@ -263,11 +271,6 @@ fn open_window(name: &str, program: quillo::embed::Program, start: &str, devtool
     })
 }
 
-/// A URL of the program's own pages.
-fn is_own(url: &str, origin: &str) -> bool {
-    url.strip_prefix(origin).map_or(false, |rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
-}
-
 /// Links to other sites open in the system's browser.
 fn open_outside(url: &str) {
     if !["https://", "http://", "mailto:"].iter().any(|p| url.starts_with(p)) {
@@ -319,20 +322,4 @@ fn menu_bar(name: &str) -> muda::Menu {
         let _ = menu.append(&m);
     }
     menu
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_own;
-
-    #[test]
-    fn own_pages() {
-        let o = "http://127.0.0.1:5000";
-        assert!(is_own("http://127.0.0.1:5000", o));
-        assert!(is_own("http://127.0.0.1:5000/notes?x=1", o));
-        assert!(is_own("http://127.0.0.1:5000?x", o));
-        assert!(!is_own("http://127.0.0.1:50001/", o));
-        assert!(!is_own("http://127.0.0.1:5000.evil.example/", o));
-        assert!(!is_own("https://example.com/", o));
-    }
 }

@@ -38,7 +38,7 @@ import org.json.JSONObject
 class Bridge(private val activity: MainActivity, private val web: WebView) {
     private var attached = false
 
-    /** Puts the bridge on the pages of [origins]: http://127.0.0.1:port, and app.toml's `site`
+    /** Puts the bridge on the pages of [origins]: the program's own (https://quillo.localhost), and app.toml's `site`
      *  when there is one (FEEDBACK33.md, Q-410; branch feedback27-35-fixes). */
     fun attach(origins: Set<String>) {
         if (attached) return

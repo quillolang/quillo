@@ -80,6 +80,54 @@ mod with_windows {
     }
 }
 
+/// A window's page reaches its program, through the bridge too, and a frame in it does not: one
+/// kept from the page by `sandbox` could post to the program as the page, by the handler WebKit
+/// gives every frame (FEEDBACK111.md, Q-1752; branch app-doors). A window is opened, so it runs
+/// where QUILLO_TEST_WINDOW is set, as `closing_the_window_ends_the_program` does.
+#[cfg(all(feature = "app", target_os = "macos"))]
+#[test]
+fn a_frame_in_the_window_does_not_reach_the_program() {
+    use std::time::{Duration, Instant};
+    if std::env::var("QUILLO_TEST_WINDOW").is_err() {
+        return;
+    }
+    let d = support::temp_dir("cover-desktop-frame");
+    let ask = |w: &str| format!("window.webkit.messageHandlers.ipc.postMessage(JSON.stringify({{ op: \"fetch\", id: 9, method: \"POST\", url: \"/up?w={}\" }}));", w);
+    std::fs::write(d.join("inner.html"), format!("<script>{}</script>", ask("frame"))).unwrap();
+    std::fs::write(
+        d.join("outer.html"),
+        format!("<iframe sandbox=\"allow-scripts\" src=\"/shown\"></iframe><script>{}
+window.addEventListener(\"load\", () => setTimeout(() => {{ const f = new FormData(); f.append(\"a\", new Blob([\"x\"]), \"x.txt\"); fetch(\"/up?w=page\", {{ method: \"POST\", body: f }}); }}, 500));</script>", ask("raw")),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("app.qwe"),
+        "route POST /up {\n    print(\"up from \" + request.query.w)\n    \"ok\"\n}\nroute GET /shown {\n    print(\"shown\")\n    <html><body>{raw(read_file(\"inner.html\"))}</body></html>\n}\nroute GET / = <html><body>{raw(read_file(\"outer.html\"))}</body></html>\n",
+    )
+    .unwrap();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_quillo"))
+        .args(["app", "app.qwe"])
+        .current_dir(&d)
+        .env("HOME", &d)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(d.join("out.log")).unwrap())
+        .stderr(std::fs::File::create(d.join("err.log")).unwrap())
+        .spawn()
+        .unwrap();
+    let mut window = support::Guard::new(child);
+    let read = |f: &str| std::fs::read_to_string(d.join(f)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !(read("out.log").contains("up from page") && read("out.log").contains("shown")) {
+        assert!(window.0.try_wait().unwrap().is_none(), "{}", read("err.log"));
+        assert!(Instant::now() < deadline, "the page never reached the program: {} {}", read("out.log"), read("err.log"));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The frame's word came with its own page, before the page's own post was answered.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!read("out.log").contains("up from frame") && !read("out.log").contains("up from raw"), "{}", read("out.log"));
+    assert_eq!(read("err.log").matches("a message to the window was not taken").count(), 1, "said once: {}", read("err.log"));
+}
+
 /// Links the library, as every test binary must for the coverage run.
 #[test]
 fn the_windows_shell_script_says_how_bodies_go() {

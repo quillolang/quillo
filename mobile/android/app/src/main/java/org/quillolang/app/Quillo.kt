@@ -5,14 +5,6 @@ object Quillo {
     init { System.loadLibrary("quillo_mobile") }
 
     /**
-     * Copies the program at [bundle] into `[data]/app`, starts it and gives the URL
-     * the WebView opens, or "error: ..." when it did not start. [device] is a JSON
-     * object of what the app knows of the device, for the program's platform().
-     * The old way, a server on 127.0.0.1: kept for apps built before [open].
-     */
-    external fun start(bundle: String, data: String, main: String, device: String): String
-
-    /**
      * Opens the program in this process, with no socket (FEEDBACK39.md, Q-465 to Q-470):
      * "" when it opened, else why not.
      */

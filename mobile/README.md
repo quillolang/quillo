@@ -15,7 +15,7 @@ it is for a server (FEEDBACK39.md, Q-465 to Q-470).
 | `examples/about/` | a page showing what `platform()` says |
 | `examples/fieldbook/` | field notes with the place, a photo, a voice memo and the weather, and a probe of 35 things the phone can do (FEEDBACK18.md) |
 | `../src/embed.rs` | the program with no socket (`Program`): requests handed in, the bridge's messages, the cookie jar, and the shell's script (`SHELL_JS`) |
-| `../src/mobile.rs` | copies the bundled program into the app's container and keeps a session key there; `start`, the old way, serves it on 127.0.0.1 |
+| `../src/mobile.rs` | copies the bundled program into the app's container and keeps a session key there |
 
 ## The phone's own hardware
 
@@ -172,7 +172,10 @@ in `Quillo.kt`:
 | `quillo_bridge_next(timeout_ms)` | `Quillo.bridgeNext(timeoutMs)` | the next message for the page, JSON to hand the page in a `quillo-wire-receive` event, or null when none came in that time; freed with `quillo_free_text` |
 | `quillo_shell_js(post, bodies)` | `Quillo.shellJs(post, bodies)` | the script to run before every page: `post` names the page's way to send the app a string (`window.webkit.messageHandlers.quilloWire.postMessage`, `quilloWire.postMessage`), and `bodies` is `"bytes"` where the scheme carries bytes but not a `Blob` (WebKit) or `"bridge"` where it carries no body (Android); freed with `quillo_free_text` |
 | `quillo_suspend()`, `quillo_resume()` | `Quillo.suspend()` | the app leaves the screen, and comes back |
-| `quillo_start(...)` | `Quillo.start(...)` | the old way, a server on 127.0.0.1 behind a launch token: kept for apps built before |
+
+The call before these, `quillo_start` (`Quillo.start`), served the program on 127.0.0.1 behind a
+launch token. It was kept for apps built before the scheme and is gone: a launcher of your own that
+still calls it does not link, and moves to `quillo_open` and the calls above.
 
 How the shells use them: iOS registers a `WKURLSchemeHandler` for `quillo` that calls
 `quillo_ask` on a thread for each request and gives the web view the parts as they come (and

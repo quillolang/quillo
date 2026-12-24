@@ -1,7 +1,7 @@
 //! `Interp::handle` at its edges: Quillo's own addresses, cookies and their
 //! options, server fns and live calls, and pages put together for the browser.
 
-use quillo::server::{launch_gate, launch_token, HttpRequest, HttpResponse};
+use quillo::server::{HttpRequest, HttpResponse};
 use quillo::{jobs, session, Interp};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -517,33 +517,6 @@ route GET /fragment = respond(404, <Page/>)
     let r = send(&mut it, "GET", "/fragment", &[("sec-purpose", "prefetch")], "");
     assert_eq!(r.status, 404);
     assert!(!r.text().contains("<li>"), "{}", r.text());
-}
-
-#[test]
-fn a_desktop_window_is_admitted_by_its_token_or_cookie() {
-    let token = launch_token().unwrap();
-    assert_eq!(token.len(), 64);
-    assert_ne!(token, launch_token().unwrap());
-    let gate = |url: &str, cookie: Option<&str>| {
-        let mut r = request("GET", url, &[], b"");
-        if let Some(c) = cookie {
-            r.headers.push(("Cookie".into(), c.into()));
-        }
-        launch_gate(&r, &token)
-    };
-    assert_eq!(gate("/", None).unwrap().status, 403);
-    let ok = format!("quillo_launch={}", token);
-    assert!(gate("/", Some(&ok)).is_none());
-    // Other cookies, or another token, admit no one.
-    assert_eq!(gate("/", Some("other=1; plain; quillo_launch=wrong")).unwrap().status, 403);
-    assert!(gate("/", Some(&format!("other=1; plain; {}", ok))).is_none());
-    assert_eq!(gate("/?_quillo_launch=wrong", None).unwrap().status, 403);
-    let r = gate(&format!("/page?a=1&_quillo_launch={}&&b=2", token), None).unwrap();
-    assert_eq!(r.status, 303);
-    assert_eq!(r.header("location"), Some("/page?a=1&b=2"));
-    assert!(r.header("set-cookie").unwrap().contains("HttpOnly; SameSite=Strict"));
-    let r = gate(&format!("/page?_quillo_launch={}", token), None).unwrap();
-    assert_eq!(r.header("location"), Some("/page"));
 }
 
 #[test]

@@ -5,7 +5,7 @@
 //! On a server or a desktop the runtime reads these from the system. In a phone
 //! app the launcher knows more (the model, the screen, the app's version, whether
 //! it is a simulator) and hands it over as JSON when it starts the program
-//! (`mobile::start`); what it gives is laid over what the runtime read.
+//! (`embed::Program::open`); what it gives is laid over what the runtime read.
 
 use crate::interp::Ctrl;
 use crate::value::*;

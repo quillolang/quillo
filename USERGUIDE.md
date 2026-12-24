@@ -419,6 +419,9 @@ the program sees is what a server sees, but:
   empty to the page's scripts.
 - The app goes only to `http(s)` addresses and its own pages: a `location` of another
   scheme is not followed.
+- Only the program's own page talks to the program through the bridge. A frame in it does not, on
+  a phone and in the window of `quillo app` *(since 0.9.13: there, a frame kept from the page by
+  `sandbox` could post to the program as the page)*.
 - `request.ip` is `"app"`.
 - A download goes to the system's share sheet in a phone app, and the page stays
   *(since 0.9.4)*: an answer with `content-disposition: attachment` (as
@@ -5229,7 +5232,7 @@ The statuses the server answers by itself:
 | 204 | `OPTIONS` on a path no `OPTIONS` route takes, and `OPTIONS *`, with `Allow` |
 | 304 | a file's, or a route's own `etag`, that the browser already holds; never in a desktop or phone app, which is sent it whole |
 | 400 | a malformed request line, header or chunked body; a body that is not the gzip it says; a route matched the path and method but no pattern; a `server fn` call whose body is not a JSON array; a WebSocket handshake that is not a `GET` with `Upgrade` and `Connection` |
-| 403 | a cross-site form post, `server fn` call or live connection; a phone app built the old way, on 127.0.0.1, whose launch token is missing |
+| 403 | a cross-site form post, `server fn` call or live connection |
 | 404 | no route; an unknown `/_quillo/` path; a `file()` path refused |
 | 405 | the path is known, the method is not (with `Allow`) |
 | 408 | a request head not whole after 30 s, or a body of which nothing came for 30 s (logged: `POST /up HTTP/1.1 -> 408 (nothing of the body came for 30 s)`) |
@@ -11862,8 +11865,7 @@ request's id, also sent back as `x-request-id`):
 `--log off` turns the request log off;
 errors are still printed. Lines are buffered and written each turn of the event loop,
 or at 32 KiB. Not logged: `/_quillo/health`, `/_quillo/metrics`, Chrome's
-`/.well-known/appspecific/com.chrome.devtools.json`, UDP packets, channel messages. The
-launch token of a phone app built the old way, on 127.0.0.1, never appears in it.
+`/.well-known/appspecific/com.chrome.devtools.json`, UDP packets, channel messages.
 
 An error's text can hold what a visitor sent, so in a text line its control characters and
 line breaks are written as escapes (`\n`, `\x1b`): one request is one line, and no one can
