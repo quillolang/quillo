@@ -2985,11 +2985,12 @@ route GET /h = <html><head><title>t</title></head><body><P/></body></html>
 #[test]
 fn a_programs_own_500_is_tried_again_and_the_servers_is_not() {
     let body = r##"const real = window.fetch.bind(window);
-    let calls = 0, strip = false;
+    let calls = 0, good = 0, strip = false;
     window.fetch = async (u, init) => {
       if (!String(u).includes("/_quillo/rpc/load_p")) return real(u, init);
       calls++;
       const r = await real(u, init);
+      if (r.ok) good++;
       if (!strip) return r;
       const h = new Headers(r.headers); h.delete("x-quillo-answer");
       return new Response(await r.text(), { status: r.status, headers: h });
@@ -2997,7 +2998,10 @@ fn a_programs_own_500_is_tried_again_and_the_servers_is_not() {
     const set = (m) => real(`/t/mode/${m}`, { method: "POST" });
     const shown = () => $("p").textContent;
     const until = async (f, ms) => { const t0 = performance.now(); while (!f() && performance.now() - t0 < ms) await tick(20); return f(); };
-    const failing = async (m) => { const c = calls; await set(m); await until(() => calls > c, 3000); await tick(3000); const got = [shown(), $("p").classList.contains("behind"), calls - c]; await set(0); await until(() => shown() === "0", 8000); return got; };
+    // Until a load is answered again: the page shows "0" all along, its last good data, so waiting for
+    // that ended at once, and where the next mode came before the load did, its failures were the same
+    // run, said once (a slow CI runner; FEEDBACK140.md, Q-1706; branch shared-keys).
+    const failing = async (m) => { const c = calls; await set(m); await until(() => calls > c, 3000); await tick(3000); const got = [shown(), $("p").classList.contains("behind"), calls - c]; const g = good; await set(0); await until(() => good > g && shown() === "0", 8000); return got; };
     const out = {};
     await set(0); out.up = await until(() => shown() === "0", 3000);
     out.reply500 = await failing(5);
