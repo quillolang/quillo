@@ -2265,10 +2265,30 @@ impl Value {
     /// `repr_into`, `depth` levels down: past `DEEPEST`, `…` (FEEDBACK51.md, Q-661). Into a
     /// `Held` text too, which stops at `--max-memory`: a list stops being written once it has
     /// (FEEDBACK71.md, Q-977; branch security).
+    ///
+    /// From `DEEP_FROM` levels down the stack is looked at too (`repr_deep`): each level took some
+    /// more of the request's 16 MB, or of the 512 KB a function of `parallel` has, where a value
+    /// some 4,000 deep stopped the server, a release build's too (FEEDBACK141.md, Q-2300; branch
+    /// deep-text). A shallower value pays the one compare it always did.
+    #[inline]
     fn repr_at<O: Text>(&self, out: &mut O, depth: usize) {
-        if depth > DEEPEST && matches!(self, Value::List(_) | Value::Map(_) | Value::Err(..)) {
+        if depth >= DEEP_FROM && matches!(self, Value::List(_) | Value::Map(_) | Value::Err(..)) {
+            return self.repr_deep(out, depth);
+        }
+        self.repr_level(out, depth)
+    }
+
+    /// `repr_at` of a list, a map or an error `DEEP_FROM` levels down or more.
+    #[inline(never)]
+    fn repr_deep<O: Text>(&self, out: &mut O, depth: usize) {
+        if depth > DEEPEST {
             return out.push('…');
         }
+        deeper(depth, || self.repr_level(out, depth))
+    }
+
+    /// One level of `repr_at`.
+    fn repr_level<O: Text>(&self, out: &mut O, depth: usize) {
         match self {
             Value::List(l) => {
                 out.push('[');
@@ -2361,6 +2381,11 @@ impl Value {
         if depth > DEEPEST && matches!(self, Value::List(_) | Value::Map(_) | Value::Err(..)) {
             return J::Null;
         }
+        // Each level down through `deeper` (FEEDBACK141.md, Q-2300; branch deep-text).
+        let next = |x: &Value| match x {
+            Value::List(_) | Value::Map(_) | Value::Err(..) => deeper(depth + 1, || x.to_json_at(depth + 1)),
+            _ => x.to_json_at(depth + 1),
+        };
         match self {
             Value::Nil => J::Null,
             Value::Bool(b) => J::Bool(*b),
@@ -2370,9 +2395,9 @@ impl Value {
             Value::Dec(d) => J::String(d.to_string()),
             Value::Str(s) | Value::Css(s) => J::String(s.to_string()),
             Value::Html(h) => J::String(h.to_string()),
-            Value::List(l) => J::Array(l.iter().map(|v| v.to_json_at(depth + 1)).collect()),
-            Value::Map(m) => J::Object(m.iter().map(|(k, v)| (k.to_string(), v.to_json_at(depth + 1))).collect()),
-            Value::Err(e, _, _) => serde_json::json!({ "error": e.to_json_at(depth + 1) }),
+            Value::List(l) => J::Array(l.iter().map(next).collect()),
+            Value::Map(m) => J::Object(m.iter().map(|(k, v)| (k.to_string(), next(v))).collect()),
+            Value::Err(e, _, _) => serde_json::json!({ "error": next(e) }),
             Value::Response(r) => serde_json::json!({ "status": r.status }),
             Value::Func(_) | Value::Builtin(..) => J::String(self.repr()),
         }
@@ -2736,6 +2761,16 @@ impl Value {
 
     /// `json_into`, and where `HELD`, room made for each piece first (`bytes_room`): false where
     /// it was refused, and nothing more written.
+    #[inline]
+    fn json_next<const HELD: bool>(&self, out: &mut Vec<u8>, depth: usize) -> bool {
+        // Each level down through `deeper` (FEEDBACK141.md, Q-2300; branch deep-text).
+        match self {
+            Value::List(_) | Value::Map(_) | Value::Err(..) => deeper(depth, || self.json_into_at::<HELD>(out, depth)),
+            _ => self.json_into_at::<HELD>(out, depth),
+        }
+    }
+
+    /// `json_next`'s one level.
     fn json_into_at<const HELD: bool>(&self, out: &mut Vec<u8>, depth: usize) -> bool {
         macro_rules! room {
             ($n:expr) => {
@@ -2788,7 +2823,7 @@ impl Value {
                         room!(1);
                         out.push(b',');
                     }
-                    if !v.json_into_at::<HELD>(out, depth + 1) {
+                    if !v.json_next::<HELD>(out, depth + 1) {
                         return false;
                     }
                 }
@@ -2812,7 +2847,7 @@ impl Value {
                         json_str_into(k, out);
                     }
                     out.push(b':');
-                    if !v.json_into_at::<HELD>(out, depth + 1) {
+                    if !v.json_next::<HELD>(out, depth + 1) {
                         return false;
                     }
                 }
@@ -2822,7 +2857,7 @@ impl Value {
             Value::Err(e, _, _) => {
                 room!(10);
                 out.extend_from_slice(b"{\"error\":");
-                if !e.json_into_at::<HELD>(out, depth + 1) {
+                if !e.json_next::<HELD>(out, depth + 1) {
                     return false;
                 }
                 room!(1);
@@ -4360,6 +4395,12 @@ const OVER_IN_JSON: &str = "\u{1}over";
 /// stack of the request and stopped the server (FEEDBACK51.md, Q-661; branch feedback51-fixes).
 pub const DEEPEST: usize = 10_000;
 
+/// How far down a value the stack is looked at (`deeper`). A debug build's level takes about 3 KB of
+/// stack: on a `parallel` call's child stack of 512 KB, a list 150 deep ran it out before the first
+/// look at 256, and the server stopped; there the stack is looked at from 32 levels down. A release
+/// build's is the constant 256, as before (coverage of 0.8.7, Q-1106; branch coverage-087).
+const DEEP_FROM: usize = if cfg!(debug_assertions) { 32 } else { 256 };
+
 /// Whether two values are the same, as `==` says: item by item, from a list of pairs still to
 /// compare rather than by recursion, however deep they nest (Q-661).
 pub fn equal(a: &Value, b: &Value) -> bool {
@@ -4774,12 +4815,7 @@ fn dec_pair(a: &Value, b: &Value) -> Option<(crate::decimal::Dec, crate::decimal
 /// branch coverage-087).
 #[inline(always)]
 pub(crate) fn deeper<R>(level: usize, f: impl FnOnce() -> R) -> R {
-    // A debug build's level takes about 3 KB of stack: on a `parallel` call's child stack of
-    // 512 KB, a list 150 deep ran it out before the first look at 256, and the server stopped;
-    // there the stack is looked at from 32 levels down. A release build's is the constant 256, as
-    // before (coverage of 0.8.7, Q-1106; branch coverage-087).
-    const FROM: usize = if cfg!(debug_assertions) { 32 } else { 256 };
-    if level >= FROM && crate::stack::remaining().is_some_and(|r| r < 256 << 10) {
+    if level >= DEEP_FROM && crate::stack::remaining().is_some_and(|r| r < 256 << 10) {
         crate::stack::maybe_grow(256 << 10, 4 << 20, f)
     } else {
         f()

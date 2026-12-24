@@ -1,0 +1,15 @@
+// Q-2300 A value nested deep, written as text in a function of `parallel`, stops the server
+// mode: script
+// script: steps.sh
+// open-when: second request:  000
+// fixed-when: deep request: 18003,18003 200
+// fixed-when: second request: still here 200
+// From FEEDBACK141.md §Q-2300 (found on 0.9.11, db13485f). A function of `parallel` has 512 KB of
+// stack in a server, and the writer goes down up to 10,000 levels with no look at what is left.
+
+route GET /deep {
+    let v = "x"
+    for i in 0..9000 { v = [v] }
+    join(parallel([() => len(str(v)), () => len(`${v}`)]), ",")
+}
+route GET /ping = "still here"

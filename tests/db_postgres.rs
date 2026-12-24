@@ -856,3 +856,26 @@ fn a_schemas_own_operators_do_not_stop_a_types_look_up() {
         assert!(run("db.one(\"select $1::odd.mood as m\", \"high\")").contains("[22P02]"), "{path}");
     }
 }
+
+// A list nested deep, as a parameter: its text as an array was made with a call a level and no look
+// at the stack. The server refuses more than 6 dimensions, and the program goes on (FEEDBACK141.md,
+// Q-2300; branch deep-text).
+#[test]
+fn a_list_nested_deep_is_an_error_of_its_own_query() {
+    let Some(pg) = server("deep-list") else { return };
+    let mut it = quillo::Interp::new(".");
+    let mut run = |src: &str| it.load_source(src, "t.qwe").map(|v| v.repr()).unwrap_or_else(|e| format!("error: {}", e));
+    assert_eq!(run(&format!("db.open(\"{}\")\n1", pg.url)), "1");
+    let q = |n: usize, leaf: &str| format!("let v = {leaf}\nfor i in 0..{n} {{ v = [v] }}\ndb.one(\"select $1::text[]::text as v\", v).v");
+    // As many as PostgreSQL has, with what its text quotes.
+    assert_eq!(run(&q(1, "\"é \\\"ü\"")), "\"{\\\"é \\\\\\\"ü\\\"}\"");
+    assert_eq!(run(&q(6, "\"a\"")), "\"{{{{{{a}}}}}}\"");
+    for n in [7, 33, 257, 10_001, 400_000] {
+        let e = run(&q(n, "\"a\""));
+        assert!(e.starts_with("error: ") && e.contains("db: ") && e.len() < 2_000, "{n}: {}", e.chars().take(300).collect::<String>());
+        // On the small stack of a function of `parallel` as well.
+        let e = run(&format!("let v = \"a\"\nfor i in 0..{n} {{ v = [v] }}\nparallel([() => db.one(\"select $1::text[] as v\", v), () => 1])"));
+        assert!(e.starts_with("[err(\"db: ") && e.ends_with(", 1]") && e.len() < 4_000, "{n}: {}", e.chars().take(300).collect::<String>());
+        assert_eq!(run("db.one(\"select 1 as n\").n"), "1", "{n}");
+    }
+}

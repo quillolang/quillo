@@ -2178,7 +2178,18 @@ fn render_other(v: &Value, out: &mut Held) -> bool {
         Value::List(items) => {
             let mut left = false;
             for i in items.iter() {
-                left |= render_value(i, out);
+                left |= match i {
+                    Value::Str(s) => {
+                        escape_into(s, out);
+                        false
+                    }
+                    Value::Int(n) => {
+                        push_int(out, *n);
+                        false
+                    }
+                    Value::List(l) => render_nested(l, out, 1),
+                    _ => render_other(i, out),
+                };
                 if out.is_over() {
                     break;
                 }
@@ -2195,6 +2206,27 @@ fn render_other(v: &Value, out: &mut Held) -> bool {
         },
     }
     false
+}
+
+/// `render_value` of a list in a list, `depth` lists down, through `value::deeper`, where one nested
+/// 9,000 deep in a function of `parallel` stopped the server (FEEDBACK141.md, Q-2300; branch
+/// deep-text). Out of line, as few lists hold another: a flat one's loop in `render_other` stays as
+/// it was (in one function the two cost a list of three items 62 instructions).
+#[inline(never)]
+fn render_nested(items: &[Value], out: &mut Held, depth: usize) -> bool {
+    crate::value::deeper(depth, || {
+        let mut left = false;
+        for i in items {
+            left |= match i {
+                Value::List(l) => render_nested(l, out, depth + 1),
+                _ => render_value(i, out),
+            };
+            if out.is_over() {
+                break;
+            }
+        }
+        left
+    })
 }
 
 /// The line an error value shown by `e` is said at: `e`'s, else the first of what is in it (`null ??
@@ -2227,9 +2259,25 @@ fn err_inside<'v>(name: &str, v: &'v Value) -> Option<&'v Value> {
 
 /// The first error value in `v`, a list's items looked into, which `render_value` left out.
 fn first_err(v: &Value) -> Option<&Value> {
+    // Each list down through `value::deeper`, and no call for an item that is neither
+    // (FEEDBACK141.md, Q-2300; branch deep-text).
+    fn among(items: &[Value], depth: usize) -> Option<&Value> {
+        for x in items {
+            match x {
+                Value::Err(..) => return Some(x),
+                Value::List(l) => {
+                    if let e @ Some(_) = crate::value::deeper(depth + 1, || among(l, depth + 1)) {
+                        return e;
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
     match v {
         Value::Err(..) => Some(v),
-        Value::List(items) => items.iter().find_map(first_err),
+        Value::List(items) => among(items, 0),
         _ => None,
     }
 }
@@ -2438,26 +2486,34 @@ fn write_bool_attr<O: Text>(name: &str, b: bool, out: &mut O) {
 /// Into a `Held` text, which stops at `--max-memory`: a list of 200 long texts made 1.08 GB of
 /// words first (FEEDBACK71.md, Q-977, found in review; branch security).
 fn class_words(v: &Value, out: &mut Held) {
-    let word = |w: &str, out: &mut Held| {
+    #[inline]
+    fn word(w: &str, out: &mut Held) {
         if !w.is_empty() {
             if !out.is_empty() {
                 out.push(' ');
             }
             out.push_str(w);
         }
-    };
+    }
+    // A list's, `depth` lists down: each further one through `value::deeper`, and no call for a
+    // plain word (FEEDBACK141.md, Q-2300; branch deep-text).
+    fn among(items: &[Value], out: &mut Held, depth: usize) {
+        for i in items {
+            match i {
+                Value::Str(s) => word(s, out),
+                Value::List(l) => crate::value::deeper(depth + 1, || among(l, out, depth + 1)),
+                _ => class_words(i, out),
+            }
+            if out.is_over() {
+                return;
+            }
+        }
+    }
     match v {
         // An error too, as everywhere in markup (FEEDBACK81.md, Q-1272, found in review).
         Value::Nil | Value::Bool(_) | Value::Func(_) | Value::Builtin(..) | Value::Err(..) => {}
         Value::Str(s) => word(s, out),
-        Value::List(items) => {
-            for i in items.iter() {
-                class_words(i, out);
-                if out.is_over() {
-                    return;
-                }
-            }
-        }
+        Value::List(items) => among(items, out, 0),
         Value::Map(m) => {
             for (k, x) in m.iter() {
                 if x.truthy() {
@@ -2735,15 +2791,19 @@ fn island_value(j: &serde_json::Value, own: bool) -> Value {
 
 /// Why a value cannot travel to the browser as JSON, if it cannot.
 pub fn not_sendable(v: &Value) -> Option<&'static str> {
-    match v {
-        Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Dec(_) | Value::Str(_) | Value::Css(_) => None,
-        Value::List(l) => l.iter().find_map(not_sendable),
-        Value::Map(m) => m.values().find_map(not_sendable),
-        Value::Func(_) | Value::Builtin(..) => Some("a function"),
-        Value::Html(_) => Some("html"),
-        Value::Response(_) => Some("a response"),
-        Value::Err(e, _, _) => not_sendable(e),
+    // Each level down through `value::deeper` (FEEDBACK141.md, Q-2300; branch deep-text).
+    fn at(v: &Value, depth: usize) -> Option<&'static str> {
+        match v {
+            Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Dec(_) | Value::Str(_) | Value::Css(_) => None,
+            Value::List(l) => crate::value::deeper(depth, || l.iter().find_map(|x| at(x, depth + 1))),
+            Value::Map(m) => crate::value::deeper(depth, || m.values().find_map(|x| at(x, depth + 1))),
+            Value::Func(_) | Value::Builtin(..) => Some("a function"),
+            Value::Html(_) => Some("html"),
+            Value::Response(_) => Some("a response"),
+            Value::Err(e, _, _) => crate::value::deeper(depth, || at(e, depth + 1)),
+        }
     }
+    at(v, 0)
 }
 
 fn same_file(a: &Option<Arc<str>>, b: &Option<Arc<str>>) -> bool {

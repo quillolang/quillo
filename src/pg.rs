@@ -2599,19 +2599,40 @@ fn type_name(t: &Type) -> String {
 fn pg_text(v: &Value) -> String {
     match v {
         Value::List(items) => {
-            let parts: Vec<String> = items
-                .iter()
-                .map(|x| match x {
-                    Value::Nil => "NULL".to_string(),
-                    Value::List(_) => pg_text(x),
-                    other => format!("\"{}\"", pg_text(other).replace('\\', "\\\\").replace('"', "\\\"")),
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
+            let mut out = String::new();
+            pg_items(items, 0, &mut out);
+            out
         }
         Value::Map(_) => crate::db::json_text(v),
         other => other.display(),
     }
+}
+
+/// `pg_text` of a list, `depth` lists down, each further one through `value::deeper`: one nested deep
+/// in a function of `parallel` stopped the server. Into one text, where each level copied all that is
+/// in it (FEEDBACK141.md, Q-2300; branch deep-text).
+fn pg_items(items: &[Value], depth: usize, out: &mut String) {
+    out.push('{');
+    for (i, x) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match x {
+            Value::Nil => out.push_str("NULL"),
+            Value::List(l) => crate::value::deeper(depth + 1, || pg_items(l, depth + 1, out)),
+            other => {
+                out.push('"');
+                for c in pg_text(other).chars() {
+                    if matches!(c, '\\' | '"') {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                out.push('"');
+            }
+        }
+    }
+    out.push('}');
 }
 
 /// A value's text for the type PostgreSQL inferred for it (`inferred`), which it casts that

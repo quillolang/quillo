@@ -838,8 +838,7 @@ fn storable(v: &Value, given: bool, inside: bool) -> Result<(), String> {
             v.repr()
         )),
         Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Dec(_) | Value::Str(_) | Value::Html(_) | Value::Css(_) => Ok(()),
-        Value::List(l) => l.iter().try_for_each(|x| storable(x, false, true)),
-        Value::Map(m) => m.values().try_for_each(|x| storable(x, false, true)),
+        Value::List(_) | Value::Map(_) => storable_items(v, 0),
         Value::Err(..) if given => Err(" cannot be stored: got error".to_string()),
         Value::Err(e, _, at) => Err(format!(
             "{}: got error (it failed before this call, {})",
@@ -851,23 +850,53 @@ fn storable(v: &Value, given: bool, inside: bool) -> Result<(), String> {
     }
 }
 
+/// `storable` of what a list or a map holds, `depth` levels down: each further one through
+/// `value::deeper`, where one nested 9,000 deep in a function of `parallel` stopped the server
+/// (FEEDBACK141.md, Q-2300; branch deep-text).
+fn storable_items(v: &Value, depth: usize) -> Result<(), String> {
+    let one = |x: &Value| match x {
+        Value::List(_) | Value::Map(_) => crate::value::deeper(depth + 1, || storable_items(x, depth + 1)),
+        _ => storable(x, false, true),
+    };
+    match v {
+        Value::List(l) => l.iter().try_for_each(one),
+        Value::Map(m) => m.values().try_for_each(one),
+        _ => Ok(()),
+    }
+}
+
 /// A list or a map as JSON for a database, as `Value::to_json` writes it but a whole `dec` as a
 /// JSON number: written as a string, a number past an int read from a JSON column (a `dec`)
 /// went back as a string, and no longer matched its row (FEEDBACK55.md, Q-732; branch
 /// feedback55). A `dec` with a fraction stays a string, as a JSON number with a fraction reads
 /// as a float.
 pub(crate) fn json_text(v: &Value) -> String {
+    // Without a copy of it made first.
+    fn quoted(s: &str, out: &mut String) {
+        out.push_str(&serde_json::to_string(s).unwrap_or_default());
+    }
+    #[inline]
+    fn next(x: &Value, depth: usize, out: &mut String) {
+        match x {
+            Value::Int(n) => out.push_str(crate::interp::int_text(*n, &mut [0; 20])),
+            Value::Str(s) | Value::Css(s) => quoted(s, out),
+            Value::List(_) | Value::Map(_) => crate::value::deeper(depth, || write(x, depth, out)),
+            _ => write(x, depth, out),
+        }
+    }
     fn write(v: &Value, depth: usize, out: &mut String) {
         match v {
-            // Deeper than this, as `to_json` (which stops at its own depth).
-            _ if depth > 512 => out.push_str(&v.to_json().to_string()),
+            // Deeper than `to_json` goes from here: null, as there. It was `to_json`'s tree from 512
+            // levels down, whose making, writing and letting go looked at no stack
+            // (FEEDBACK141.md, Q-2300; branch deep-text).
+            Value::List(_) | Value::Map(_) if depth > 513 + crate::value::DEEPEST => out.push_str("null"),
             Value::List(l) => {
                 out.push('[');
                 for (i, x) in l.iter().enumerate() {
                     if i > 0 {
                         out.push(',');
                     }
-                    write(x, depth + 1, out);
+                    next(x, depth + 1, out);
                 }
                 out.push(']');
             }
@@ -877,9 +906,9 @@ pub(crate) fn json_text(v: &Value) -> String {
                     if i > 0 {
                         out.push(',');
                     }
-                    out.push_str(&serde_json::Value::String(k.to_string()).to_string());
+                    quoted(k, out);
                     out.push(':');
-                    write(x, depth + 1, out);
+                    next(x, depth + 1, out);
                 }
                 out.push('}');
             }
