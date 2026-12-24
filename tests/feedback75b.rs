@@ -288,15 +288,25 @@ fn a_server_fns_arguments_are_read_with_a_budget() {
 /// within the limit's room; 10,000 are read (FEEDBACK75.md, Q-1052's review; branch feedback75).
 /// A map of up to 8 entries is a list of them, with no table: 145,298 marks fit, and 145,299 are
 /// the stop (111,130 and 111,131 with a table; FEEDBACK109.md, Q-1705; branch feedback107-109).
+/// That is of marks that share no keys, a number in the 17th place; those that do take less each,
+/// and 153,823 of them fit, within the same room (FEEDBACK140.md, Q-1706; branch shared-keys).
 #[test]
 fn a_calls_marks_are_held_with_its_json() {
     let _one = serial();
     let mut it = app(ADD);
     let _limit = Limit::set(64 << 20);
     let marks = |n: usize| format!("[{}]", list_of(r#"{"$":["k",0]}"#, n));
-    let (r, peak) = peak_of(|| rpc(&mut it, "tally", &marks(145_299)));
-    assert_eq!(r, (500, r#"{"error":"this request's value would be bigger than --max-memory allows (64MB)"}"#.to_string()));
-    assert!(peak < 80 * MB, "{} MB", peak / MB);
+    let apart = |n: usize| {
+        let mark = r#"{"$":["k",0]}"#;
+        format!("[[{},0,{}]]", vec![mark; 16].join(","), vec![mark; n - 16].join(","))
+    };
+    assert_eq!(rpc(&mut it, "tally", &apart(145_298)), (200, r#"{"ok":145299}"#.to_string()));
+    assert_eq!(rpc(&mut it, "tally", &marks(153_823)), (200, r#"{"ok":153823}"#.to_string()));
+    for (what, past) in [("apart", apart(145_299)), ("shared", marks(153_824))] {
+        let (r, peak) = peak_of(|| rpc(&mut it, "tally", &past));
+        assert_eq!(r, (500, r#"{"error":"this request's value would be bigger than --max-memory allows (64MB)"}"#.to_string()), "{}", what);
+        assert!(peak < 80 * MB, "{}: {} MB", what, peak / MB);
+    }
     assert_eq!(rpc(&mut it, "tally", &marks(10_000)), (200, r#"{"ok":10000}"#.to_string()));
     assert_eq!(rpc(&mut it, "echo", r#"[{"$":["$k",{"$dec":"1.5"}]}]"#), (200, r#"{"ok":"map { \"$k\": 1.5m }"}"#.to_string()));
 }

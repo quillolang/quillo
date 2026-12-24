@@ -74,7 +74,7 @@ fn style_values(v: &mut Expr, line: u32) {
                 TPart::Lit(_) => None,
             })),
             Expr::List(xs) => todo.extend(xs.iter_mut().map(|x| (x, decides))),
-            Expr::Map(kvs) => todo.extend(kvs.iter_mut().map(|(_, x)| (x, decides))),
+            Expr::Map(kvs) => todo.extend(kvs.values_mut().map(|(_, x)| (x, decides))),
             Expr::Unary(UnOp::Not, a, _) => todo.push((&mut **a, true)),
             Expr::Unary(_, a, _) | Expr::Field(a, _, _) | Expr::Try(a) => todo.push((&mut **a, decides)),
             Expr::Binary(BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, a, b, _) => {
@@ -1092,7 +1092,7 @@ impl Parser {
                 return Err(QuilloError::new(format!("`table {}: {}` names `{}` twice", table, ty, name), line));
             }
             let rel = vec![("table".to_string(), Expr::Lit(Lit::Str(target.as_str().into()))), ("by".to_string(), Expr::Lit(Lit::Str(by.as_str().into())))];
-            out.push((name.to_string(), Expr::Map(rel)));
+            out.push((name.to_string(), Expr::Map(rel.into())));
         }
     }
 
@@ -1219,7 +1219,7 @@ impl Parser {
                         }
                         shape.push(';');
                     }
-                    Expr::Map(out)
+                    Expr::Map(out.into())
                 }
                 (Some(what), _) => return Err(fixed(what)),
                 (None, a) => {
@@ -2368,7 +2368,7 @@ impl Parser {
                                 }
                             }
                             let connect = Expr::Field(Box::new(Expr::Ident("db".into(), line)), "connect".into(), line);
-                            let call = Expr::Call(Box::new(connect), vec![target, Expr::Map(opts)], line);
+                            let call = Expr::Call(Box::new(connect), vec![target, Expr::Map(opts.into())], line);
                             return Ok(Stmt::Let(Pattern::Bind(name.as_str().into()), call, line));
                         }
                     }
@@ -2405,7 +2405,7 @@ impl Parser {
                                 self.next()?;
                                 let block = self.table_block(&name, &ty)?;
                                 rules = (block.iter().any(|(k, _)| k == "$read"), block.iter().any(|(k, _)| k == "$write"));
-                                args.push(Expr::Map(block));
+                                args.push(Expr::Map(block.into()));
                             }
                             self.tables.insert(name.to_string(), rules);
                             let call = Expr::Call(Box::new(Expr::Ident("__table".into(), line)), args, line);
@@ -3212,10 +3212,11 @@ impl Parser {
             if self.at(&Tok::Bar)? {
                 return self.err_at(format!("a record in a union is named first: `type Idle = {{ ... }}`, then `type {} = Idle | ...`", name));
             }
-            return Ok(TypeDef { name, ty: Ty { names: vec!["map".into()], optional: false, elem: None, fields: Some(fields) }, defaults, line, id: TypeDef::next_id() });
+            let keys = crate::value::KeysCell::new(fields.len());
+            return Ok(TypeDef { name, keys, ty: Ty { names: vec!["map".into()], optional: false, elem: None, fields: Some(fields) }, defaults, line, id: TypeDef::next_id() });
         }
         let ty = self.parse_type()?;
-        Ok(TypeDef { name, ty, defaults: Vec::new(), line, id: TypeDef::next_id() })
+        Ok(TypeDef { name, ty, defaults: Vec::new(), line, id: TypeDef::next_id(), keys: crate::value::KeysCell::new(0) })
     }
 
     /// The fields of a map type, after its `{`; with `defaults`, a record's,
@@ -4962,17 +4963,17 @@ impl Parser {
             first = false;
             if self.eat(&Tok::RBrace)? {
                 if parts.is_empty() {
-                    return Ok(Expr::Map(entries));
+                    return Ok(Expr::Map(entries.into()));
                 }
                 if !entries.is_empty() {
-                    parts.push(Expr::Map(entries));
+                    parts.push(Expr::Map(entries.into()));
                 }
                 let line = self.lx.line;
                 return Ok(Expr::Call(Box::new(Expr::Ident("__merge".into(), line)), parts, line));
             }
             if self.eat_spread()? {
                 if !entries.is_empty() {
-                    parts.push(Expr::Map(std::mem::take(&mut entries)));
+                    parts.push(Expr::Map(std::mem::take(&mut entries).into()));
                 }
                 parts.push(self.parse_expr()?);
                 match self.peek()? {
@@ -5959,7 +5960,7 @@ impl Parser {
                     }
                 }
                 AttrVal::Spread(Expr::Map(kvs)) => {
-                    for (k, e) in kvs.iter_mut() {
+                    for (k, e) in kvs.values_mut() {
                         if k.eq_ignore_ascii_case("style") {
                             style_values(e, line);
                             // At a component's or view's tag, trusted CSS as the attribute is

@@ -320,15 +320,15 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.53% of lines** run under the tests (140,655 lines, 6,284 not run), **94.80% of
-regions** (336,221, 17,469 not run).
+**Rust: 95.56% of lines** run under the tests (141,520 lines, 6,285 not run), **94.84% of
+regions** (338,409, 17,471 not run).
 **Browser runtime (`src/client/runtime.js`): 99.70% of lines** (8,197 lines, 25 not run).
-Both were measured together on 2026-12-23 on the code 0.9.11 releases, on macOS, from 6,902
-tests with Chrome, PostgreSQL and MariaDB included; four failed under the run's load and
-passed run alone. The code of the optional `sqlcipher` build is not in these numbers: CI tests
-it apart. Rust is where 0.9.10 had it. It is under the 97.90% floor below, as 0.8.23 to 0.9.10
+Both were measured together on 2026-12-24 on the code to come after 0.9.11, on macOS, from 6,934
+tests with Chrome, PostgreSQL and MariaDB included; ten failed in the run: nine under its load,
+which passed run alone, and one that was corrected and run again. The code of the optional `sqlcipher` build is not in these numbers: CI tests
+it apart. Rust is where 0.9.11 had it. It is under the 97.90% floor below, as 0.8.23 to 0.9.11
 already were: the files with the most lines not run are `src/packages.rs` (643),
-`src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (348), `src/h3srv.rs` (327) and `src/udp.rs` (287).
+`src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (353), `src/h3srv.rs` (327) and `src/udp.rs` (287).
 
 Rust must stay at **97.90% of lines or above** (the aim is 99%), and runtime.js at
 **99.50% or above** on every change, and every line a change

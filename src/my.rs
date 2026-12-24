@@ -740,8 +740,13 @@ impl Conn {
             // rest of the result is read and dropped, as the connection needs (FEEDBACK71.md,
             // Q-977; branch security).
             let mut over = false;
+            // Past a page's few rows they share their keys (FEEDBACK140.md, Q-1706; branch shared-keys).
+            let mut keys = None;
             'rows: while let Some(row) = result.next().await? {
-                let mut m = Map::with_capacity(cols.len());
+                if out.len() == crate::value::ROWS_APART {
+                    keys = crate::value::RowKeys::of(cols.iter().map(|c| c.name_str().as_ref().into()).collect());
+                }
+                let mut m = crate::value::RowMaker::new(keys.clone(), cols.len());
                 for (i, col) in cols.iter().enumerate() {
                     let v = row.as_ref(i).cloned().unwrap_or(My::NULL);
                     if matches!(&v, My::Bytes(b) if crate::httpd::making(b.len()).is_err()) {
@@ -752,9 +757,9 @@ impl Conn {
                         over = true;
                         break 'rows;
                     };
-                    m.insert(col.name_str().as_ref().into(), v);
+                    m.put(col.name_str().as_ref(), v);
                 }
-                if crate::value::push_held(&mut out, Value::map(m)).is_err() {
+                if crate::value::push_held(&mut out, Value::map(m.done())).is_err() {
                     over = true;
                     break;
                 }

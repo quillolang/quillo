@@ -1931,8 +1931,10 @@ fn values(rows: &[postgres::Row], limit: Option<usize>, digits: u32) -> Result<V
     let n = rows.len().min(limit.unwrap_or(usize::MAX));
     crate::value::list_of(n).map_err(|_| crate::db::ROWS_OVER.to_string())?;
     let mut out = Vec::with_capacity(n);
+    // More than a page's few rows share their keys (FEEDBACK140.md, Q-1706; branch shared-keys).
+    let keys = if n > crate::value::ROWS_APART { crate::value::RowKeys::of(rows[0].columns().iter().map(|c| c.name().into()).collect()) } else { None };
     for row in rows.iter().take(limit.unwrap_or(usize::MAX)) {
-        let mut m = Map::with_capacity(row.len());
+        let mut m = crate::value::RowMaker::new(keys.clone(), row.len());
         for (i, col) in row.columns().iter().enumerate() {
             let v: PgValue = row.try_get(i).map_err(|e| match e.source() {
                 // A JSON value past the limit (`json_cell`).
@@ -1942,9 +1944,9 @@ fn values(rows: &[postgres::Row], limit: Option<usize>, digits: u32) -> Result<V
             if let Value::Str(t) | Value::Css(t) = &v.0 {
                 crate::httpd::making(t.len()).map_err(|_| crate::db::ROWS_OVER.to_string())?;
             }
-            m.insert(col.name().into(), v.0);
+            m.put(col.name(), v.0);
         }
-        out.push(Value::map(m));
+        out.push(Value::map(m.done()));
     }
     Ok(out)
 }

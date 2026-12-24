@@ -4870,6 +4870,7 @@ fn at_scale(d: crate::decimal::Dec, scale: u8) -> Value {
 /// affinity, so SQLite turns "0.10" into the real 0.1 (and more than 15
 /// digits are rounded); one declared `decimal_text` has TEXT affinity and
 /// keeps the digits as written.
+#[inline(always)]
 fn from_sql(v: ValueRef, kind: Col) -> Value {
     match v {
         ValueRef::Null => Value::Nil,
@@ -5065,7 +5066,9 @@ pub(crate) const ROWS_OVER: &str = "\u{1}over";
 /// A cell's text, before it is made from what SQLite holds: compared with `--max-memory`, and a
 /// blob's with what U+FFFD takes for each byte that is not UTF-8 (FEEDBACK71.md, Q-977, found in
 /// review: `printf('%.*c', 5000000, 'x')` made a 5 MB text under a 1 MB limit; branch security).
-#[inline]
+// In line always, as `from_sql`: a second loop of rows had rustc make both a call
+// (`shared_row`; FEEDBACK140.md, Q-1706; branch shared-keys).
+#[inline(always)]
 fn cell_room(v: &ValueRef) -> Result<(), String> {
     let n = match v {
         ValueRef::Text(t) => t.len(),
@@ -5076,6 +5079,20 @@ fn cell_room(v: &ValueRef) -> Result<(), String> {
         _ => return Ok(()),
     };
     crate::httpd::making(n).map_err(|_| ROWS_OVER.to_string())
+}
+
+/// A row of `rows` past its first few: its values alone, in the columns' order (FEEDBACK140.md,
+/// Q-1706; branch shared-keys).
+#[inline(never)]
+fn shared_row(row: &rusqlite::Row, cols: &[(Key, Col)], keys: &crate::value::KeysRef) -> Result<Value, String> {
+    let mut vals = Vec::with_capacity(cols.len());
+    for (i, (_, kind)) in cols.iter().enumerate() {
+        let cell = row.get_ref(i).map_err(|e| e.to_string())?;
+        cell_room(&cell)?;
+        let v = from_sql(cell, *kind);
+        vals.push(if *kind == Col::Json { driver::json_text_cell(v)? } else { v });
+    }
+    Ok(Value::map(Map::row(keys.clone(), vals)))
 }
 
 pub(crate) fn rows(conn: &Connection, sql: &str, params: &[Value], limit: Option<usize>, raw: bool) -> Result<Vec<Value>, String> {
@@ -5090,11 +5107,26 @@ pub(crate) fn rows(conn: &Connection, sql: &str, params: &[Value], limit: Option
     // again by SQLite as it runs, and its columns before that are the old table's.
     // The keys made once, and each row's map made at its size (2026-11-09, the server benchmark).
     let mut cols: Option<Vec<(Key, Col)>> = None;
+    // Past a page's few rows they share their keys (FEEDBACK140.md, Q-1706; branch shared-keys).
+    let mut keys: Option<crate::value::KeysRef> = None;
     while let Some(row) = rows.next().map_err(|e| sqlite_failed(conn, sql, params, e))? {
         let cols = cols.get_or_insert_with(|| {
             let st: &rusqlite::Statement = row.as_ref();
             st.columns().map(|c| (Key::new(c.name()), col_kind(c.decl_type(), raw))).collect()
         });
+        if out.len() >= crate::value::ROWS_APART {
+            if out.len() == crate::value::ROWS_APART {
+                keys = crate::value::RowKeys::of(cols.iter().map(|(k, _)| k.clone()).collect());
+            }
+            if let Some(keys) = &keys {
+                let m = shared_row(row, cols, keys)?;
+                crate::value::push_held(&mut out, m).map_err(|_| ROWS_OVER.to_string())?;
+                if limit.is_some_and(|l| out.len() >= l) {
+                    break;
+                }
+                continue;
+            }
+        }
         let mut m = Map::with_capacity_and_hasher(cols.len(), Default::default());
         for (i, (c, kind)) in cols.iter().enumerate() {
             let cell = row.get_ref(i).map_err(|e| e.to_string())?;
@@ -8455,6 +8487,21 @@ mod tests {
         }
         for other in [&b""[..], b"sqlite format 3\0", b"plain text, 16 b", b"aaaa", b"<html>", &[0x36], &[0xd8]] {
             assert!(!super::sqlite_lead(other), "{:?}", other);
+        }
+    }
+
+    /// A limit on rows stops at that many, before the rows share their keys, as they begin to and
+    /// after (FEEDBACK140.md, Q-1706; branch shared-keys).
+    #[test]
+    fn a_limit_stops_among_rows_that_share_their_keys() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        let sql = "with recursive n(i) as (select 1 union all select i + 1 from n where i < 40) select i, i * 2 as b from n";
+        let every = super::rows(&c, sql, &[], None, true).unwrap();
+        assert_eq!(every.len(), 40);
+        for l in [1, 15, 16, 17, 18, 39, 40, 41] {
+            let some = super::rows(&c, sql, &[], Some(l), true).unwrap();
+            assert_eq!(some.len(), l.min(40), "limit {}", l);
+            assert!(some.iter().zip(&every).all(|(a, b)| a.repr() == b.repr()), "limit {}", l);
         }
     }
 

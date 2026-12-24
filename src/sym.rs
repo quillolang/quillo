@@ -87,6 +87,11 @@ impl Sym {
         let names = SCRIPT.with(|sc| std::mem::replace(&mut *sc.borrow_mut(), outer)).unwrap_or_default();
         (r, names)
     }
+
+    /// Whether a script is being parsed (`in_script`): what it has is not to be kept for good.
+    pub fn scripting() -> bool {
+        SCRIPT.with(|sc| sc.borrow().is_some())
+    }
 }
 
 impl PartialEq for Sym {

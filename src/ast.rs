@@ -52,7 +52,7 @@ pub enum Expr {
     Template(Vec<TPart>),
     Ident(Sym, u32),
     List(Vec<Expr>),
-    Map(Vec<(String, Expr)>),
+    Map(Fields),
     Unary(UnOp, Box<Expr>, u32),
     Binary(BinOp, Box<Expr>, Box<Expr>, u32),
     /// `a ?? b`: `b` when `a` is null or an error.
@@ -74,6 +74,67 @@ pub enum Expr {
     /// `reply status [body]`: finish the current request immediately.
     Reply(Box<Expr>, Option<Box<Expr>>, u32),
     Html(Box<HtmlEl>, u32),
+}
+
+/// A map literal's keys and values, as written: a list, and where the keys its maps share are kept
+/// (`value::KeysCell`; FEEDBACK140.md, Q-1706; branch shared-keys).
+#[derive(Clone)]
+pub struct Fields {
+    list: Vec<(String, Expr)>,
+    keys: crate::value::KeysCell,
+}
+
+impl Fields {
+    /// The keys the maps this literal makes share, if they do.
+    #[inline(always)]
+    pub fn keys(&self) -> Option<crate::value::KeysRef> {
+        self.keys.get(|| self.list.iter().map(|(k, _)| k))
+    }
+
+    /// Each key, and its value to change: a key never does, as rows made already share them.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = (&String, &mut Expr)> {
+        self.list.iter_mut().map(|(k, x)| (&*k, x))
+    }
+}
+
+impl From<Vec<(String, Expr)>> for Fields {
+    fn from(list: Vec<(String, Expr)>) -> Fields {
+        // Shared keys are kept for good, and a script (src/script.rs) may be a visitor's: its maps
+        // have keys of their own, as a program's have names a script's have not (src/sym.rs).
+        let share = if Sym::scripting() { 0 } else { list.len() };
+        Fields { keys: crate::value::KeysCell::new(share), list }
+    }
+}
+
+/// As the list alone: a function's text is told apart by it (`idempotency.rs`).
+impl std::fmt::Debug for Fields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.list.fmt(f)
+    }
+}
+
+impl std::ops::Deref for Fields {
+    type Target = Vec<(String, Expr)>;
+    #[inline(always)]
+    fn deref(&self) -> &Vec<(String, Expr)> {
+        &self.list
+    }
+}
+
+impl<'a> IntoIterator for &'a Fields {
+    type Item = &'a (String, Expr);
+    type IntoIter = std::slice::Iter<'a, (String, Expr)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.iter()
+    }
+}
+
+impl IntoIterator for Fields {
+    type Item = (String, Expr);
+    type IntoIter = std::vec::IntoIter<(String, Expr)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.into_iter()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1004,9 +1065,18 @@ pub struct TypeDef {
     /// This definition's own number, never another's in the process: the mark a record it makes
     /// carries (`value::Map::made_as`; FEEDBACK75.md, Q-1122; branch feedback86-89).
     pub id: u64,
+    /// The keys its records share where none of its fields is left out (FEEDBACK140.md, Q-1706;
+    /// branch shared-keys).
+    pub keys: crate::value::KeysCell,
 }
 
 impl TypeDef {
+    /// `keys`, if its records share them.
+    #[inline(always)]
+    pub fn row_keys(&self) -> Option<crate::value::KeysRef> {
+        self.keys.get(|| self.ty.fields.iter().flatten().map(|(k, _)| k))
+    }
+
     /// A number for a new definition (`id`): from 1, as 0 marks no record.
     pub fn next_id() -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

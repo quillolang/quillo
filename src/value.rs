@@ -3,7 +3,7 @@ use crate::interp::{Ctrl, Interp};
 use crate::sym::{Name, Sym};
 use indexmap::IndexMap;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 pub use crate::thin::ThinStr;
 
@@ -292,6 +292,12 @@ pub struct Items(Vec<Value>);
 /// `IndexMap` as before, once, and stays one (taking entries out does not make it a list again,
 /// so that a map at the edge does not go back and forth): a visitor's JSON object of 10,000 keys
 /// is hashed with random keys, as before (FEEDBACK109.md, Q-1705; branch feedback107-109).
+///
+/// A row of many made alike (a literal, a large result of a database, a list read from JSON, a
+/// record) holds its values alone and a pointer to its keys, which all of them share: 112 bytes
+/// for a row of 4 fields where 208 were. A value given to a key it has leaves it so; a key put in
+/// or taken out makes it a map with keys of its own, and nothing else tells the two apart
+/// (FEEDBACK140.md, Q-1706; branch shared-keys).
 #[derive(Clone, Default)]
 pub struct Map {
     form: Form,
@@ -310,11 +316,445 @@ pub const SMALL_MAP: usize = 8;
 /// feedback107-109).
 const BIG_FIRST: usize = 14;
 
-/// A map's two forms (`Map`).
+/// A map's forms (`Map`): its own few entries, or one of the two larger ones. In two steps, not as
+/// three kinds side by side, so that whether a map is a small one, the commonest, is the one
+/// compare it was before rows shared their keys: told from three, each of a page's maps took a few
+/// instructions more at every step (FEEDBACK140.md, Q-1706; branch shared-keys).
 #[derive(Clone)]
 enum Form {
     Small(Vec<(Key, Value)>),
+    Large(Large),
+}
+
+/// The forms of a map that is not a small one of its own keys (`Form`).
+#[derive(Clone)]
+enum Large {
     Big(Box<IndexMap<Key, Value>>),
+    Row(Row),
+}
+
+/// The keys of rows made alike, held once for all of them (`Map`; FEEDBACK140.md, Q-1706; branch
+/// shared-keys).
+pub struct RowKeys {
+    keys: Box<[Key]>,
+    /// Past `SCANNED` keys, where each is, in the order of `by_length`: searched by halves. Not a
+    /// hash table: with a second kind of table of keys in the program, the compiler made a call of
+    /// the hashing that is written into each page's own maps, and a page with a cookie took 2.2%
+    /// more instructions on Linux.
+    order: Option<Box<[u8]>>,
+    /// Kept for as long as the program runs (`RowKeys::kept`): its holders are not counted.
+    kept: bool,
+}
+
+/// The most keys rows share: a row of so many, or the map it is made into when a key is put in it,
+/// takes less than what `--max-memory` asks about one value at a time (`httpd::LARGE`), so
+/// neither needs a question.
+pub const ROW_MOST: usize = 256;
+const _: () = assert!(2 * ROW_MOST * ENTRY_BYTES < crate::httpd::LARGE);
+
+/// How many keys of a row are looked at one after another: past them, `RowKeys::order`. More than a
+/// map's own (`SMALL_MAP`), as nothing is moved to add one: at 10 keys the search by halves took 5%
+/// more cycles a read than a map's table, and this none.
+const SCANNED: usize = 16;
+
+/// How many rows of a result, or maps of a JSON list, are made with keys of their own before the
+/// rest share theirs: on a page's few rows sharing saves little and is work to begin (from the
+/// first row, a page of 12 rows from SQLite was 3.3% slower; FEEDBACK140.md, Q-1706; branch
+/// shared-keys).
+pub const ROWS_APART: usize = 16;
+
+/// The fewest fields a literal or a record has to share its keys: with one or two, a copy of them
+/// is as cheap.
+const KEPT_LEAST: usize = 3;
+
+/// The most lists of keys kept (`RowKeys::kept`): far more than a program has literals.
+const KEPT_MOST: usize = 1 << 14;
+
+/// Every list of keys kept (`RowKeys::kept`).
+static ROW_KEYS: std::sync::Mutex<BTreeMap<Vec<Key>, &'static RowKeys>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// The order `RowKeys::order` is in: most keys of a row differ in their length already.
+#[inline(always)]
+fn by_length(a: &str, b: &str) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
+}
+
+impl RowKeys {
+    /// None where a key is given twice, there are none, or there are more than `ROW_MOST`.
+    fn made(keys: Vec<Key>, kept: bool) -> Option<Arc<RowKeys>> {
+        if keys.is_empty() || keys.len() > ROW_MOST {
+            return None;
+        }
+        let order = if keys.len() > SCANNED {
+            const _: () = assert!(ROW_MOST <= 1 + u8::MAX as usize);
+            let mut o: Vec<u8> = (0..keys.len()).map(|i| i as u8).collect();
+            o.sort_unstable_by(|a, b| by_length(&keys[*a as usize], &keys[*b as usize]));
+            if o.windows(2).any(|w| keys[w[0] as usize] == keys[w[1] as usize]) {
+                return None;
+            }
+            Some(o.into_boxed_slice())
+        } else {
+            if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
+                return None;
+            }
+            None
+        };
+        Some(Arc::new(RowKeys { keys: keys.into_boxed_slice(), order, kept }))
+    }
+
+    /// The keys of the rows of one result or one JSON list, freed with the last of them.
+    pub fn of(keys: Vec<Key>) -> Option<KeysRef> {
+        RowKeys::made(keys, false).map(|k| KeysRef(std::mem::ManuallyDrop::new(k)))
+    }
+
+    /// The keys of a literal or a record in the program, kept once for all that have the same
+    /// ones and never freed: every request makes such rows, and a count of their holders would be
+    /// one place in memory that all the threads write to. A program has as many as it has
+    /// literals, and nothing a visitor sends adds one (`ast::Fields::from`); past `KEPT_MOST`, or
+    /// where `RowKeys::of` gives none, None.
+    #[cold]
+    #[inline(never)]
+    fn kept(keys: Vec<Key>) -> Option<&'static RowKeys> {
+        RowKeys::kept_in(&mut ROW_KEYS.lock().unwrap_or_else(std::sync::PoisonError::into_inner), keys, KEPT_MOST)
+    }
+
+    /// `kept`, in `all`, which holds `most` of them.
+    fn kept_in(all: &mut BTreeMap<Vec<Key>, &'static RowKeys>, keys: Vec<Key>, most: usize) -> Option<&'static RowKeys> {
+        if let Some(k) = all.get(&keys) {
+            return Some(k);
+        }
+        if all.len() >= most {
+            return None;
+        }
+        // SAFETY: the count `into_raw` leaves is never given back, so this one is never freed.
+        let k: &'static RowKeys = unsafe { &*Arc::into_raw(RowKeys::made(keys.clone(), true)?) };
+        all.insert(keys, k);
+        Some(k)
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Where `k` is: of a few keys, by each in order, written into its caller as a small map's
+    /// search is (`small_at`); past `SCANNED`, a call.
+    #[inline(always)]
+    fn at(&self, k: &str) -> Option<usize> {
+        if self.order.is_some() {
+            return self.order_at(k);
+        }
+        let mut i = 0;
+        while i < self.keys.len() {
+            if self.keys[i].is(k) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[inline(never)]
+    fn order_at(&self, k: &str) -> Option<usize> {
+        let o = self.order.as_ref()?;
+        o.binary_search_by(|i| by_length(&self.keys[*i as usize], k)).ok().map(|n| o[n] as usize)
+    }
+
+    /// The bytes the keys take, as a visitor's JSON is counted under `--max-memory`.
+    fn room(&self) -> usize {
+        let each = std::mem::size_of::<Key>() + usize::from(self.order.is_some());
+        std::mem::size_of::<RowKeys>() + 16 + self.keys.len() * each
+    }
+}
+
+/// A hold on a list of keys: counted, but for one that is kept (`RowKeys::kept`).
+pub struct KeysRef(std::mem::ManuallyDrop<Arc<RowKeys>>);
+
+impl KeysRef {
+    #[inline(always)]
+    fn of_kept(k: &'static RowKeys) -> KeysRef {
+        debug_assert!(k.kept);
+        // SAFETY: made by `Arc::into_raw` (`RowKeys::kept`), whose count is never given back; this
+        // hold takes none and gives none back (`Drop`).
+        KeysRef(std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(k) }))
+    }
+}
+
+impl std::ops::Deref for KeysRef {
+    type Target = RowKeys;
+    #[inline(always)]
+    fn deref(&self) -> &RowKeys {
+        &self.0
+    }
+}
+
+impl Clone for KeysRef {
+    #[inline(always)]
+    fn clone(&self) -> KeysRef {
+        if self.0.kept {
+            // SAFETY: as `of_kept`: one that is kept is never freed, and its holds not counted.
+            KeysRef(unsafe { std::ptr::read(&self.0) })
+        } else {
+            KeysRef(self.0.clone())
+        }
+    }
+}
+
+impl Drop for KeysRef {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if !self.0.kept {
+            // SAFETY: dropped once, here.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.0) }
+        }
+    }
+}
+
+/// Where a literal or a record in the program's tree keeps its rows' keys (`RowKeys::kept`), worked
+/// out as the first one is made: one word, read once for each row.
+pub struct KeysCell(std::sync::atomic::AtomicPtr<RowKeys>);
+
+/// `KeysCell` of one whose rows have keys of their own: an address no `RowKeys` is at.
+const NOT_SHARED: *mut RowKeys = std::ptr::dangling_mut();
+
+impl KeysCell {
+    /// For `n` fields.
+    pub const fn new(n: usize) -> KeysCell {
+        KeysCell(std::sync::atomic::AtomicPtr::new(if n < KEPT_LEAST { NOT_SHARED } else { std::ptr::null_mut() }))
+    }
+
+    /// The keys, `names` giving them the first time.
+    #[inline(always)]
+    pub fn get<'a, I: Iterator<Item = &'a String>>(&self, names: impl FnOnce() -> I) -> Option<KeysRef> {
+        let mut p = self.0.load(std::sync::atomic::Ordering::Acquire);
+        if p == NOT_SHARED {
+            return None;
+        }
+        if p.is_null() {
+            p = RowKeys::kept(names().map(|k| k.into()).collect()).map_or(NOT_SHARED, |k| std::ptr::from_ref(k).cast_mut());
+            self.0.store(p, std::sync::atomic::Ordering::Release);
+            if p == NOT_SHARED {
+                return None;
+            }
+        }
+        // SAFETY: from `RowKeys::kept`, which gives what is never freed nor changed.
+        Some(KeysRef::of_kept(unsafe { &*p }))
+    }
+}
+
+impl Clone for KeysCell {
+    fn clone(&self) -> KeysCell {
+        KeysCell(std::sync::atomic::AtomicPtr::new(self.0.load(std::sync::atomic::Ordering::Acquire)))
+    }
+}
+
+impl std::fmt::Debug for KeysCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeysCell")
+    }
+}
+
+/// A row: the keys it shares, and its values, one for each, in an allocation of their own whose
+/// length is the keys': two words, so that a map takes no more for it (`Map`; FEEDBACK140.md,
+/// Q-1706; branch shared-keys).
+struct Row {
+    keys: KeysRef,
+    vals: std::ptr::NonNull<Value>,
+}
+
+// SAFETY: it owns its values as a `Box<[Value]>` does, which is both.
+unsafe impl Send for Row {}
+unsafe impl Sync for Row {}
+const _: () = {
+    const fn both<T: Send + Sync>() {}
+    both::<Box<[Value]>>();
+    both::<RowKeys>();
+};
+
+impl Row {
+    #[inline(always)]
+    fn new(keys: KeysRef, vals: Vec<Value>) -> Row {
+        assert!(keys.len() == vals.len());
+        Row { keys, vals: std::ptr::NonNull::from(Box::leak(vals.into_boxed_slice())).cast() }
+    }
+
+    #[inline(always)]
+    fn vals(&self) -> &[Value] {
+        // SAFETY: a box of as many values as there are keys (`new`), which is this row's alone.
+        unsafe { std::slice::from_raw_parts(self.vals.as_ptr(), self.keys.len()) }
+    }
+
+    #[inline(always)]
+    fn vals_mut(&mut self) -> &mut [Value] {
+        // SAFETY: as `vals`.
+        unsafe { std::slice::from_raw_parts_mut(self.vals.as_ptr(), self.keys.len()) }
+    }
+
+    /// Its keys and values, taken out.
+    fn into_parts(self) -> (KeysRef, Vec<Value>) {
+        let me = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `me` is never dropped: its keys are moved out once, and its box made again once.
+        unsafe { (std::ptr::read(&me.keys), Box::from_raw(std::ptr::slice_from_raw_parts_mut(me.vals.as_ptr(), me.keys.len())).into_vec()) }
+    }
+
+    #[inline(always)]
+    fn iter(&self) -> RowIter<'_> {
+        RowIter { key: self.keys.keys.as_ptr(), val: self.vals.as_ptr(), left: self.keys.len() as u32, _one: One::Row, of: std::marker::PhantomData }
+    }
+}
+
+/// A row's keys and values in order, by where the next ones are: three words, `One` leaving room
+/// in the last for `Iter` to say which walk it is, so that `Iter` is no larger than it was: every
+/// walk of a map moves one, and `repr_at` holds one at each level of a nested value (a debug build
+/// ran out of stack at 256 of them; tests/security.rs; FEEDBACK140.md, Q-1706; branch
+/// shared-keys).
+#[derive(Clone)]
+pub struct RowIter<'a> {
+    key: *const Key,
+    val: *const Value,
+    left: u32,
+    _one: One,
+    of: std::marker::PhantomData<&'a Row>,
+}
+
+/// A byte with one value, the others an enum's to use (`RowIter`).
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum One {
+    Row,
+}
+
+const _: () = assert!(std::mem::size_of::<Iter<'static>>() == 24);
+
+// SAFETY: as the `&'a Row` it stands for, which is both (`Row`).
+unsafe impl Send for RowIter<'_> {}
+unsafe impl Sync for RowIter<'_> {}
+
+impl<'a> Iterator for RowIter<'a> {
+    type Item = (&'a Key, &'a Value);
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        // SAFETY: `left` more keys and as many values follow, held by the row for `'a`; past the
+        // last of them the two point at their ends.
+        unsafe {
+            let e = (&*self.key, &*self.val);
+            self.key = self.key.add(1);
+            self.val = self.val.add(1);
+            Some(e)
+        }
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left as usize, Some(self.left as usize))
+    }
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        let n = n.min(self.left as usize);
+        self.left -= n as u32;
+        // SAFETY: as `next`: at most to the end.
+        unsafe {
+            self.key = self.key.add(n);
+            self.val = self.val.add(n);
+        }
+        self.next()
+    }
+    #[inline]
+    fn count(self) -> usize {
+        self.left as usize
+    }
+}
+
+impl DoubleEndedIterator for RowIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        // SAFETY: as `next`: the last of those left.
+        unsafe { Some((&*self.key.add(self.left as usize), &*self.val.add(self.left as usize))) }
+    }
+}
+
+impl Clone for Row {
+    #[inline(never)]
+    fn clone(&self) -> Row {
+        Row::new(self.keys.clone(), self.vals().to_vec())
+    }
+}
+
+impl Drop for Row {
+    #[inline(never)]
+    fn drop(&mut self) {
+        // SAFETY: the box `new` took apart, made again once; its length read before the keys go.
+        unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.vals.as_ptr(), self.keys.len()))) }
+    }
+}
+
+/// A row being made, field by field in its keys' order, by what does not know whether every field
+/// comes: a record's constructor, whose optional ones may be left out. One that is left out makes
+/// it an ordinary map, as one with no keys to share is from the start (FEEDBACK140.md, Q-1706;
+/// branch shared-keys).
+pub struct RowMaker {
+    keys: Option<KeysRef>,
+    vals: Vec<Value>,
+    map: Map,
+}
+
+impl RowMaker {
+    /// Of `keys`, if they are shared; else an ordinary map made for `n`.
+    #[inline(always)]
+    pub fn new(keys: Option<KeysRef>, n: usize) -> RowMaker {
+        match keys {
+            Some(k) => RowMaker { vals: Vec::with_capacity(k.len()), keys: Some(k), map: Map::new() },
+            None => RowMaker { vals: Vec::new(), keys: None, map: Map::with_capacity(n) },
+        }
+    }
+
+    /// The next field.
+    #[inline(always)]
+    pub fn put(&mut self, k: &str, v: Value) {
+        match &self.keys {
+            Some(keys) => {
+                debug_assert!(keys.keys[self.vals.len()].is(k));
+                self.vals.push(v);
+            }
+            None => {
+                self.map.insert(k.into(), v);
+            }
+        }
+    }
+
+    /// The next field is left out.
+    #[inline(always)]
+    pub fn skip(&mut self) {
+        if self.keys.is_some() {
+            self.apart();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apart(&mut self) {
+        if let Some(keys) = self.keys.take() {
+            self.map = Map::with_capacity(keys.len() - 1);
+            for (k, v) in keys.keys.iter().zip(self.vals.drain(..)) {
+                self.map.insert(k.clone(), v);
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn done(self) -> Map {
+        match self.keys {
+            Some(keys) => Map::row(keys, self.vals),
+            None => self.map,
+        }
+    }
 }
 
 impl Default for Form {
@@ -355,14 +795,72 @@ impl<T: KeyArg + ?Sized> KeyArg for &T {
     }
 }
 
+/// What walks a map that is not a small one of its own keys (`two_form_iter`): asked about after
+/// it, so that a small map's walk is what it was before rows shared their keys (FEEDBACK140.md,
+/// Q-1706; branch shared-keys).
+#[derive(Clone)]
+pub enum Wide<B, R> {
+    Big(B),
+    Row(R),
+}
+
+impl<B: Iterator, R: Iterator<Item = B::Item>> Iterator for Wide<B, R> {
+    type Item = B::Item;
+    #[inline]
+    fn next(&mut self) -> Option<B::Item> {
+        match self {
+            Wide::Big(i) => i.next(),
+            Wide::Row(i) => i.next(),
+        }
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Wide::Big(i) => i.size_hint(),
+            Wide::Row(i) => i.size_hint(),
+        }
+    }
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<B::Item> {
+        match self {
+            Wide::Big(i) => i.nth(n),
+            Wide::Row(i) => i.nth(n),
+        }
+    }
+    #[inline]
+    fn count(self) -> usize {
+        match self {
+            Wide::Big(i) => i.count(),
+            Wide::Row(i) => i.count(),
+        }
+    }
+    #[inline]
+    fn fold<A, G: FnMut(A, B::Item) -> A>(self, init: A, g: G) -> A {
+        match self {
+            Wide::Big(i) => i.fold(init, g),
+            Wide::Row(i) => i.fold(init, g),
+        }
+    }
+}
+
+impl<B: DoubleEndedIterator, R: DoubleEndedIterator<Item = B::Item>> DoubleEndedIterator for Wide<B, R> {
+    #[inline]
+    fn next_back(&mut self) -> Option<B::Item> {
+        match self {
+            Wide::Big(i) => i.next_back(),
+            Wide::Row(i) => i.next_back(),
+        }
+    }
+}
+
 /// An iterator over either form of a map, as `IndexMap`'s own (FEEDBACK109.md, Q-1705; branch
 /// feedback107-109).
 macro_rules! two_form_iter {
-    ($(#[$m:meta])* $name:ident<$($lt:lifetime)?>, $small:ty, $big:ty, $item:ty, $f:expr) => {
+    ($(#[$m:meta])* $name:ident<$($lt:lifetime)?>, $small:ty, $wide:ty, $item:ty, $f:expr) => {
         $(#[$m])*
         pub enum $name<$($lt)?> {
             Small($small),
-            Big($big),
+            Wide($wide),
         }
 
         impl<$($lt)?> Iterator for $name<$($lt)?> {
@@ -371,35 +869,35 @@ macro_rules! two_form_iter {
             fn next(&mut self) -> Option<$item> {
                 match self {
                     $name::Small(i) => i.next().map($f),
-                    $name::Big(i) => i.next(),
+                    $name::Wide(i) => i.next(),
                 }
             }
             #[inline]
             fn size_hint(&self) -> (usize, Option<usize>) {
                 match self {
                     $name::Small(i) => i.size_hint(),
-                    $name::Big(i) => i.size_hint(),
+                    $name::Wide(i) => i.size_hint(),
                 }
             }
             #[inline]
             fn nth(&mut self, n: usize) -> Option<$item> {
                 match self {
                     $name::Small(i) => i.nth(n).map($f),
-                    $name::Big(i) => i.nth(n),
+                    $name::Wide(i) => i.nth(n),
                 }
             }
             #[inline]
             fn count(self) -> usize {
                 match self {
                     $name::Small(i) => i.count(),
-                    $name::Big(i) => i.count(),
+                    $name::Wide(i) => i.count(),
                 }
             }
             #[inline]
             fn fold<B, G: FnMut(B, $item) -> B>(self, init: B, g: G) -> B {
                 match self {
                     $name::Small(i) => i.map($f).fold(init, g),
-                    $name::Big(i) => i.fold(init, g),
+                    $name::Wide(i) => i.fold(init, g),
                 }
             }
         }
@@ -409,7 +907,7 @@ macro_rules! two_form_iter {
             fn next_back(&mut self) -> Option<$item> {
                 match self {
                     $name::Small(i) => i.next_back().map($f),
-                    $name::Big(i) => i.next_back(),
+                    $name::Wide(i) => i.next_back(),
                 }
             }
         }
@@ -422,25 +920,25 @@ macro_rules! two_form_iter {
 
 two_form_iter!(
     #[derive(Clone)]
-    Iter<'a>, std::slice::Iter<'a, (Key, Value)>, indexmap::map::Iter<'a, Key, Value>, (&'a Key, &'a Value),
+    Iter<'a>, std::slice::Iter<'a, (Key, Value)>, Wide<indexmap::map::Iter<'a, Key, Value>, RowIter<'a>>, (&'a Key, &'a Value),
     |e: &'a (Key, Value)| (&e.0, &e.1)
 );
 two_form_iter!(
     #[derive(Clone)]
-    Keys<'a>, std::slice::Iter<'a, (Key, Value)>, indexmap::map::Keys<'a, Key, Value>, &'a Key,
+    Keys<'a>, std::slice::Iter<'a, (Key, Value)>, Wide<indexmap::map::Keys<'a, Key, Value>, std::slice::Iter<'a, Key>>, &'a Key,
     |e: &'a (Key, Value)| &e.0
 );
 two_form_iter!(
     #[derive(Clone)]
-    Values<'a>, std::slice::Iter<'a, (Key, Value)>, indexmap::map::Values<'a, Key, Value>, &'a Value,
+    Values<'a>, std::slice::Iter<'a, (Key, Value)>, Wide<indexmap::map::Values<'a, Key, Value>, std::slice::Iter<'a, Value>>, &'a Value,
     |e: &'a (Key, Value)| &e.1
 );
 two_form_iter!(
-    IterMut<'a>, std::slice::IterMut<'a, (Key, Value)>, indexmap::map::IterMut<'a, Key, Value>, (&'a Key, &'a mut Value),
+    IterMut<'a>, std::slice::IterMut<'a, (Key, Value)>, Wide<indexmap::map::IterMut<'a, Key, Value>, std::iter::Zip<std::slice::Iter<'a, Key>, std::slice::IterMut<'a, Value>>>, (&'a Key, &'a mut Value),
     |e: &'a mut (Key, Value)| (&e.0, &mut e.1)
 );
 two_form_iter!(
-    ValuesMut<'a>, std::slice::IterMut<'a, (Key, Value)>, indexmap::map::ValuesMut<'a, Key, Value>, &'a mut Value,
+    ValuesMut<'a>, std::slice::IterMut<'a, (Key, Value)>, Wide<indexmap::map::ValuesMut<'a, Key, Value>, std::slice::IterMut<'a, Value>>, &'a mut Value,
     |e: &'a mut (Key, Value)| &mut e.1
 );
 two_form_iter!(
@@ -536,7 +1034,7 @@ impl Map {
         if n <= SMALL_MAP {
             Map { form: Form::Small(Vec::with_capacity(n)), mark: 0 }
         } else {
-            Map { form: Form::Big(Box::new(IndexMap::with_capacity(n))), mark: 0 }
+            Map { form: Form::Large(Large::Big(Box::new(IndexMap::with_capacity(n)))), mark: 0 }
         }
     }
 
@@ -547,7 +1045,7 @@ impl Map {
         if n <= SMALL_MAP {
             Map { form: Form::Small(Vec::with_capacity(n)), mark: 0 }
         } else {
-            Map { form: Form::Big(Box::new(IndexMap::with_capacity_and_hasher(n, h))), mark: 0 }
+            Map { form: Form::Large(Large::Big(Box::new(IndexMap::with_capacity_and_hasher(n, h)))), mark: 0 }
         }
     }
 
@@ -559,11 +1057,63 @@ impl Map {
         &mut self.form
     }
 
+    /// `changed`, where its keys are to change: a row's made its own first.
+    #[inline(always)]
+    fn own_keys(&mut self) -> &mut Form {
+        if matches!(self.form, Form::Large(Large::Row(_))) {
+            self.unshare(0);
+        }
+        self.changed()
+    }
+
+    /// A row made a map with keys of its own, with room for `more`.
+    #[cold]
+    #[inline(never)]
+    fn unshare(&mut self, more: usize) {
+        if let Form::Large(Large::Row(r)) = std::mem::take(&mut self.form) {
+            let (keys, vals) = r.into_parts();
+            let n = vals.len() + more;
+            let entries = keys.keys.iter().cloned().zip(vals);
+            self.form = if n <= SMALL_MAP {
+                let mut e = Vec::with_capacity(n);
+                e.extend(entries);
+                Form::Small(e)
+            } else {
+                let mut m = IndexMap::with_capacity(BIG_FIRST.max(n));
+                m.extend(entries);
+                Form::Large(Large::Big(Box::new(m)))
+            };
+        }
+    }
+
+    /// A row of `keys` with these values, one for each in their order.
+    #[inline(always)]
+    pub fn row(keys: KeysRef, vals: Vec<Value>) -> Map {
+        let mark = if vals.iter().any(list_or_map) { NESTS } else { 0 };
+        Map { form: Form::Large(Large::Row(Row::new(keys, vals))), mark }
+    }
+
+    /// A copy of a row, sharing its keys too; None for another map.
+    #[inline(always)]
+    pub fn row_copied(&self) -> Option<Map> {
+        match &self.form {
+            Form::Large(Large::Row(r)) => Some(Map { form: Form::Large(Large::Row(r.clone())), mark: self.mark & NESTS }),
+            _ => None,
+        }
+    }
+
+    /// Whether it shares its keys with other rows.
+    #[cfg(test)]
+    pub fn is_row(&self) -> bool {
+        matches!(self.form, Form::Large(Large::Row(_)))
+    }
+
     #[inline(always)]
     pub fn len(&self) -> usize {
         match &self.form {
             Form::Small(e) => e.len(),
-            Form::Big(m) => m.len(),
+            Form::Large(Large::Big(m)) => m.len(),
+            Form::Large(Large::Row(r)) => r.keys.len(),
         }
     }
 
@@ -573,12 +1123,15 @@ impl Map {
     }
 
     /// Whether one more key would grow it: `len() == capacity()`, its form looked at once, as
-    /// `set` asks of each new key (FEEDBACK109.md, Q-1705; branch feedback107-109).
+    /// `set` asks of each new key (FEEDBACK109.md, Q-1705; branch feedback107-109): what
+    /// `--max-memory` is asked about first.
     #[inline(always)]
     pub fn is_full(&self) -> bool {
         match &self.form {
             Form::Small(e) => e.len() == e.capacity(),
-            Form::Big(m) => m.len() == m.capacity(),
+            Form::Large(Large::Big(m)) => m.len() == m.capacity(),
+            // Of `ROW_MOST` keys at the most, it grows to less than the limit asks about.
+            Form::Large(Large::Row(_)) => false,
         }
     }
 
@@ -587,7 +1140,8 @@ impl Map {
     pub fn capacity(&self) -> usize {
         match &self.form {
             Form::Small(e) => e.capacity(),
-            Form::Big(m) => m.capacity(),
+            Form::Large(Large::Big(m)) => m.capacity(),
+            Form::Large(Large::Row(r)) => r.keys.len(),
         }
     }
 
@@ -598,7 +1152,8 @@ impl Map {
         let k = k.key_str();
         match &self.form {
             Form::Small(e) => small_at(e, k),
-            Form::Big(m) => big_index_of(m, k),
+            Form::Large(Large::Big(m)) => big_index_of(m, k),
+            Form::Large(Large::Row(r)) => row_index_of(r, k),
         }
     }
 
@@ -610,7 +1165,8 @@ impl Map {
     pub fn index_of_apart(&self, k: &str) -> Option<usize> {
         match &self.form {
             Form::Small(e) => small_index_of(e, k),
-            Form::Big(m) => big_index_of(m, k),
+            Form::Large(Large::Big(m)) => big_index_of(m, k),
+            Form::Large(Large::Row(r)) => row_index_of(r, k),
         }
     }
 
@@ -623,7 +1179,8 @@ impl Map {
     pub fn slot_apart(&mut self, k: &str) -> Option<&mut Value> {
         match self.changed() {
             Form::Small(e) => small_slot(e, k),
-            Form::Big(m) => big_slot(m, k),
+            Form::Large(Large::Big(m)) => big_slot(m, k),
+            Form::Large(Large::Row(r)) => row_slot(r, k),
         }
     }
 
@@ -632,7 +1189,9 @@ impl Map {
         let k = k.key_str();
         match &self.form {
             Form::Small(e) => small_at(e, k).map(|i| &e[i].1),
-            Form::Big(m) => big_get(m, k),
+            Form::Large(Large::Big(m)) => big_get(m, k),
+            // In line too: a field read of a row by a call took 13 instructions more.
+            Form::Large(Large::Row(r)) => r.keys.at(k).map(|i| &r.vals()[i]),
         }
     }
 
@@ -646,7 +1205,8 @@ impl Map {
         let k = k.key_str();
         match self.changed() {
             Form::Small(e) => small_at(e, k).map(|i| &mut e[i].1),
-            Form::Big(m) => m.get_mut(k),
+            Form::Large(Large::Big(m)) => m.get_mut(k),
+            Form::Large(Large::Row(r)) => row_slot(r, k),
         }
     }
 
@@ -654,7 +1214,8 @@ impl Map {
     pub fn get_index(&self, i: usize) -> Option<(&Key, &Value)> {
         match &self.form {
             Form::Small(e) => e.get(i).map(|(k, v)| (k, v)),
-            Form::Big(m) => m.get_index(i),
+            Form::Large(Large::Big(m)) => m.get_index(i),
+            Form::Large(Large::Row(r)) => r.keys.keys.get(i).map(|k| (k, &r.vals()[i])),
         }
     }
 
@@ -662,7 +1223,12 @@ impl Map {
     pub fn get_index_mut(&mut self, i: usize) -> Option<(&Key, &mut Value)> {
         match self.changed() {
             Form::Small(e) => e.get_mut(i).map(|(k, v)| (&*k, v)),
-            Form::Big(m) => m.get_index_mut(i),
+            Form::Large(Large::Big(m)) => m.get_index_mut(i),
+            Form::Large(Large::Row(r)) => {
+                // SAFETY: as `Row::vals_mut`; its keys, which are not written, borrowed beside.
+                let vals = unsafe { std::slice::from_raw_parts_mut(r.vals.as_ptr(), r.keys.len()) };
+                r.keys.keys.get(i).zip(vals.get_mut(i))
+            }
         }
     }
 
@@ -671,7 +1237,8 @@ impl Map {
     fn value_at_mut(&mut self, i: usize) -> &mut Value {
         match self.changed() {
             Form::Small(e) => &mut e[i].1,
-            Form::Big(m) => &mut m[i],
+            Form::Large(Large::Big(m)) => &mut m[i],
+            Form::Large(Large::Row(r)) => &mut r.vals_mut()[i],
         }
     }
 
@@ -684,9 +1251,10 @@ impl Map {
     #[inline]
     pub fn shift_remove_entry<Q: KeyArg + ?Sized>(&mut self, k: &Q) -> Option<(Key, Value)> {
         let k = k.key_str();
-        match self.changed() {
+        match self.own_keys() {
             Form::Small(e) => small_at(e, k).map(|i| e.remove(i)),
-            Form::Big(m) => m.shift_remove_entry(k),
+            Form::Large(Large::Big(m)) => m.shift_remove_entry(k),
+            Form::Large(Large::Row(_)) => None,
         }
     }
 
@@ -699,9 +1267,10 @@ impl Map {
     #[inline]
     pub fn swap_remove_entry<Q: KeyArg + ?Sized>(&mut self, k: &Q) -> Option<(Key, Value)> {
         let k = k.key_str();
-        match self.changed() {
+        match self.own_keys() {
             Form::Small(e) => small_at(e, k).map(|i| e.swap_remove(i)),
-            Form::Big(m) => m.swap_remove_entry(k),
+            Form::Large(Large::Big(m)) => m.swap_remove_entry(k),
+            Form::Large(Large::Row(_)) => None,
         }
     }
 
@@ -714,16 +1283,22 @@ impl Map {
     pub fn iter_mut(&mut self) -> IterMut<'_> {
         match self.changed() {
             Form::Small(e) => IterMut::Small(e.iter_mut()),
-            Form::Big(m) => IterMut::Big(m.iter_mut()),
+            Form::Large(Large::Big(m)) => IterMut::Wide(Wide::Big(m.iter_mut())),
+            Form::Large(Large::Row(r)) => {
+                // SAFETY: as `Row::vals_mut`; its keys, which are not written, borrowed beside.
+                let vals = unsafe { std::slice::from_raw_parts_mut(r.vals.as_ptr(), r.keys.len()) };
+                IterMut::Wide(Wide::Row(r.keys.keys.iter().zip(vals)))
+            }
         }
     }
 
     /// The last entry, taken out.
     #[inline]
     pub fn pop(&mut self) -> Option<(Key, Value)> {
-        match self.changed() {
+        match self.own_keys() {
             Form::Small(e) => e.pop(),
-            Form::Big(m) => m.pop(),
+            Form::Large(Large::Big(m)) => m.pop(),
+            Form::Large(Large::Row(_)) => None,
         }
     }
 
@@ -742,7 +1317,8 @@ impl Map {
     pub fn iter(&self) -> Iter<'_> {
         match &self.form {
             Form::Small(e) => Iter::Small(e.iter()),
-            Form::Big(m) => Iter::Big(m.iter()),
+            Form::Large(Large::Big(m)) => Iter::Wide(Wide::Big(m.iter())),
+            Form::Large(Large::Row(r)) => Iter::Wide(Wide::Row(r.iter())),
         }
     }
 
@@ -750,7 +1326,8 @@ impl Map {
     pub fn keys(&self) -> Keys<'_> {
         match &self.form {
             Form::Small(e) => Keys::Small(e.iter()),
-            Form::Big(m) => Keys::Big(m.keys()),
+            Form::Large(Large::Big(m)) => Keys::Wide(Wide::Big(m.keys())),
+            Form::Large(Large::Row(r)) => Keys::Wide(Wide::Row(r.keys.keys.iter())),
         }
     }
 
@@ -758,7 +1335,8 @@ impl Map {
     pub fn values(&self) -> Values<'_> {
         match &self.form {
             Form::Small(e) => Values::Small(e.iter()),
-            Form::Big(m) => Values::Big(m.values()),
+            Form::Large(Large::Big(m)) => Values::Wide(Wide::Big(m.values())),
+            Form::Large(Large::Row(r)) => Values::Wide(Wide::Row(r.vals().iter())),
         }
     }
 
@@ -775,7 +1353,7 @@ impl Map {
         if let Form::Small(e) = &mut self.form {
             let mut m = IndexMap::with_capacity(BIG_FIRST.max(e.len() + 1));
             m.extend(e.drain(..));
-            self.form = Form::Big(Box::new(m));
+            self.form = Form::Large(Large::Big(Box::new(m)));
         }
     }
 
@@ -793,7 +1371,7 @@ impl Map {
             }
         }
         self.grow_big();
-        if let Form::Big(m) = &mut self.form {
+        if let Form::Large(Large::Big(m)) = &mut self.form {
             m.insert(k, v);
         }
     }
@@ -832,8 +1410,29 @@ impl Map {
                 e.push((k, v));
                 None
             }
-            Form::Big(m) => m.insert(k, v),
+            Form::Large(Large::Big(m)) => m.insert(k, v),
+            Form::Large(Large::Row(_)) => self.insert_row(k, v),
         }
+    }
+
+    /// `insert` into a row: in its place, or with keys of its own from then on. A call, as
+    /// `insert` is written into each of its callers (FEEDBACK140.md, Q-1706; branch shared-keys).
+    #[inline(never)]
+    fn insert_row(&mut self, k: Key, v: Value) -> Option<Value> {
+        if let Form::Large(Large::Row(r)) = &mut self.form {
+            if let Some(i) = r.keys.at(k.as_str()) {
+                return Some(std::mem::replace(&mut r.vals_mut()[i], v));
+            }
+        }
+        self.unshare(1);
+        match &mut self.form {
+            Form::Small(e) => e.push((k, v)),
+            Form::Large(Large::Big(m)) => {
+                m.insert(k, v);
+            }
+            Form::Large(Large::Row(_)) => {}
+        }
+        None
     }
 
     /// The record type that made it (its `TypeDef::id`), if one did and it is as that made it;
@@ -893,6 +1492,19 @@ fn big_index_of(m: &IndexMap<Key, Value>, k: &str) -> Option<usize> {
     m.get_index_of(k)
 }
 
+/// Where a row has `k`, out of line, as a table's (`Map::get_index_of`; FEEDBACK140.md, Q-1706;
+/// branch shared-keys).
+#[inline(never)]
+fn row_index_of(r: &Row, k: &str) -> Option<usize> {
+    r.keys.at(k)
+}
+
+/// What a row has at `k`, to change, out of line (`Map::slot_apart`).
+#[inline(never)]
+fn row_slot<'a>(r: &'a mut Row, k: &str) -> Option<&'a mut Value> {
+    r.keys.at(k).map(|i| &mut r.vals_mut()[i])
+}
+
 /// `IndexMap::get`, out of line (`Map::get`).
 #[inline(never)]
 fn big_get<'a>(m: &'a IndexMap<Key, Value>, k: &str) -> Option<&'a Value> {
@@ -905,7 +1517,8 @@ impl Form {
     fn values_mut(&mut self) -> ValuesMut<'_> {
         match self {
             Form::Small(e) => ValuesMut::Small(e.iter_mut()),
-            Form::Big(m) => ValuesMut::Big(m.values_mut()),
+            Form::Large(Large::Big(m)) => ValuesMut::Wide(Wide::Big(m.values_mut())),
+            Form::Large(Large::Row(r)) => ValuesMut::Wide(Wide::Row(r.vals_mut().iter_mut())),
         }
     }
 }
@@ -917,7 +1530,8 @@ impl std::ops::Index<usize> for Map {
     fn index(&self, i: usize) -> &Value {
         match &self.form {
             Form::Small(e) => &e[i].1,
-            Form::Big(m) => &m[i],
+            Form::Large(Large::Big(m)) => &m[i],
+            Form::Large(Large::Row(r)) => &r.vals()[i],
         }
     }
 }
@@ -959,7 +1573,7 @@ impl From<IndexMap<Key, Value>> for Map {
         if map.len() <= SMALL_MAP {
             return Map { form: Form::Small(map.into_iter().collect()), mark: NESTS };
         }
-        Map { form: Form::Big(Box::new(map)), mark: NESTS }
+        Map { form: Form::Large(Large::Big(Box::new(map))), mark: NESTS }
     }
 }
 
@@ -984,7 +1598,7 @@ impl FromIterator<(Key, Value)> for Map {
         let mut nests = false;
         if it.size_hint().0 > SMALL_MAP {
             let map = IndexMap::from_iter(it.inspect(|(_, v)| nests |= list_or_map(v)));
-            return Map { form: Form::Big(Box::new(map)), mark: if nests { NESTS } else { 0 } };
+            return Map { form: Form::Large(Large::Big(Box::new(map))), mark: if nests { NESTS } else { 0 } };
         }
         let mut m = Map::with_capacity(it.size_hint().0);
         for (k, v) in it {
@@ -1001,8 +1615,8 @@ impl Extend<(Key, Value)> for Map {
     fn extend<I: IntoIterator<Item = (Key, Value)>>(&mut self, it: I) {
         self.mark = NESTS;
         match &mut self.form {
-            Form::Big(m) => m.extend(it),
-            Form::Small(_) => {
+            Form::Large(Large::Big(m)) => m.extend(it),
+            Form::Small(_) | Form::Large(Large::Row(_)) => {
                 // One by one, a list until the entry past `SMALL_MAP` keys arrives (a key given
                 // many times is one), and what is left then given to the table, which takes room
                 // for it as its own `extend` does (FEEDBACK109.md, Q-1705's review; branch
@@ -1010,7 +1624,7 @@ impl Extend<(Key, Value)> for Map {
                 let mut it = it.into_iter();
                 while let Some((k, v)) = it.next() {
                     self.insert(k, v);
-                    if let Form::Big(m) = &mut self.form {
+                    if let Form::Large(Large::Big(m)) = &mut self.form {
                         m.extend(it);
                         break;
                     }
@@ -1028,7 +1642,11 @@ impl IntoIterator for Map {
     fn into_iter(self) -> IntoIter {
         match self.into_form() {
             Form::Small(e) => IntoIter::Small(e.into_iter()),
-            Form::Big(m) => IntoIter::Big(m.into_iter()),
+            Form::Large(Large::Big(m)) => IntoIter::Wide(m.into_iter()),
+            Form::Large(Large::Row(r)) => {
+                let (keys, vals) = r.into_parts();
+                IntoIter::Small(keys.keys.iter().cloned().zip(vals).collect::<Vec<_>>().into_iter())
+            }
         }
     }
 }
@@ -1153,7 +1771,18 @@ impl Drop for Map {
 /// (`drop_value_at`), the rest left to the map's own drop.
 #[inline(never)]
 fn free_map_deep(m: &mut Form) {
-    for x in m.values_mut() {
+    // A loop for each form, so that none asks at each value which it is (FEEDBACK140.md, Q-1706;
+    // branch shared-keys).
+    match m {
+        Form::Small(e) => free_deep(e.iter_mut().map(|(_, v)| v)),
+        Form::Large(Large::Big(m)) => free_deep(m.values_mut()),
+        Form::Large(Large::Row(r)) => free_deep(r.vals_mut().iter_mut()),
+    }
+}
+
+#[inline(always)]
+fn free_deep<'a>(values: impl Iterator<Item = &'a mut Value>) {
+    for x in values {
         if list_or_map(x) {
             // SAFETY: the value is read out once and `Nil` put in its place.
             unsafe {
@@ -1851,20 +2480,32 @@ impl Value {
                 Value::Map(m) => {
                     room::<ASK>(out, 2)?;
                     out.push(b'{');
-                    for (i, (k, x)) in m.iter().enumerate() {
-                        if i > 0 {
-                            room::<ASK>(out, 1)?;
-                            out.push(b',');
-                        }
-                        if ASK {
-                            if !json_str_held(k, out) || !bytes_room(out, 1) {
-                                return Err(OVER_IN_JSON.into());
+                    // Written into a loop for each form, so that no step of one asks which form it
+                    // walks, nor is a call: a closure for the three was one, and a list of small
+                    // maps took 6% more instructions (FEEDBACK140.md, Q-1706; branch shared-keys).
+                    macro_rules! entries {
+                        ($walk:expr) => {
+                            for (i, (k, x)) in $walk.enumerate() {
+                                if i > 0 {
+                                    room::<ASK>(out, 1)?;
+                                    out.push(b',');
+                                }
+                                if ASK {
+                                    if !json_str_held(k, out) || !bytes_room(out, 1) {
+                                        return Err(OVER_IN_JSON.into());
+                                    }
+                                } else {
+                                    json_str_into(k, out);
+                                }
+                                out.push(b':');
+                                inner(x, out).map_err(|e| at(e, &|| if fmt_key(k).starts_with('"') { format!("[{}]", fmt_key(k)) } else { format!(".{}", k) }))?;
                             }
-                        } else {
-                            json_str_into(k, out);
-                        }
-                        out.push(b':');
-                        inner(x, out).map_err(|e| at(e, &|| if fmt_key(k).starts_with('"') { format!("[{}]", fmt_key(k)) } else { format!(".{}", k) }))?;
+                        };
+                    }
+                    match &m.form {
+                        Form::Small(e) => entries!(e.iter().map(|(k, x)| (k, x))),
+                        Form::Large(Large::Row(r)) => entries!(r.keys.keys.iter().zip(r.vals())),
+                        Form::Large(Large::Big(m)) => entries!(m.iter()),
                     }
                     room::<ASK>(out, 1)?;
                     out.push(b'}');
@@ -2972,11 +3613,21 @@ impl<'de, const ROOM: bool> serde::de::Visitor<'de> for ParsedVisitor<ROOM> {
             let mut out = Vec::new();
             while let Some(Parsed::<ROOM>(v)) = seq.next_element()? {
                 one_more()?;
-                let charged = if ROOM { grown::<A::Error>(out.len(), out.capacity(), 4, ITEM_BYTES)? } else { 0 };
-                push_held(&mut out, v).map_err(|_| over_in_json())?;
-                if ROOM {
-                    settle::<A::Error>(charged, out.capacity(), ITEM_BYTES)?;
+                // The rest of a long list of maps share the keys of this one, where they have the
+                // same (FEEDBACK140.md, Q-1706; branch shared-keys).
+                if out.len() == ROWS_APART {
+                    if let Value::Map(m) = &v {
+                        if let Some(keys) = RowKeys::of(m.keys().cloned().collect()) {
+                            if ROOM {
+                                room(keys.room())?;
+                            }
+                            push_json::<ROOM, A::Error>(&mut out, v)?;
+                            rows_in::<ROOM, A>(&mut seq, &mut out, &keys)?;
+                            break;
+                        }
+                    }
                 }
+                push_json::<ROOM, A::Error>(&mut out, v)?;
             }
             Ok(Parsed::<ROOM>(Value::list(out)))
         })
@@ -3013,6 +3664,177 @@ impl<'de, const ROOM: bool> serde::de::Visitor<'de> for ParsedVisitor<ROOM> {
             }
             Ok(Parsed::<ROOM>(Value::map(sized_map::<ROOM, A::Error>(&mut pairs)?)))
         })
+    }
+}
+
+/// `v` put in a JSON list, its room asked about, and counted with the rest of a visitor's JSON.
+#[inline(always)]
+fn push_json<const ROOM: bool, E: serde::de::Error>(out: &mut Vec<Value>, v: Value) -> Result<(), E> {
+    let charged = if ROOM { grown::<E>(out.len(), out.capacity(), 4, ITEM_BYTES)? } else { 0 };
+    push_held(out, v).map_err(|_| over_in_json())?;
+    if ROOM {
+        settle::<E>(charged, out.capacity(), ITEM_BYTES)?;
+    }
+    Ok(())
+}
+
+/// The rest of a JSON list whose maps, as far as they have just those keys in that order, are rows
+/// of `keys`; anything else in it is read as ever (FEEDBACK140.md, Q-1706; branch shared-keys).
+#[inline(never)]
+fn rows_in<'de, const ROOM: bool, A: serde::de::SeqAccess<'de>>(seq: &mut A, out: &mut Vec<Value>, keys: &KeysRef) -> Result<(), A::Error> {
+    while let Some(Parsed::<ROOM>(v)) = seq.next_element_seed(RowOf::<ROOM>(keys))? {
+        one_more()?;
+        push_json::<ROOM, A::Error>(out, v)?;
+    }
+    Ok(())
+}
+
+/// A value of a JSON list whose maps share `keys` (`rows_in`).
+struct RowOf<'k, const ROOM: bool>(&'k KeysRef);
+
+impl<'de, const ROOM: bool> serde::de::DeserializeSeed<'de> for RowOf<'_, ROOM> {
+    type Value = Parsed<ROOM>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Parsed<ROOM>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de, const ROOM: bool> serde::de::Visitor<'de> for RowOf<'_, ROOM> {
+    type Value = Parsed<ROOM>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        ParsedVisitor::<ROOM>.expecting(f)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Parsed<ROOM>, E> {
+        ParsedVisitor::<ROOM>.visit_unit()
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, b: bool) -> Result<Parsed<ROOM>, E> {
+        ParsedVisitor::<ROOM>.visit_bool(b)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, n: i64) -> Result<Parsed<ROOM>, E> {
+        ParsedVisitor::<ROOM>.visit_i64(n)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, n: u64) -> Result<Parsed<ROOM>, E> {
+        ParsedVisitor::<ROOM>.visit_u64(n)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, n: f64) -> Result<Parsed<ROOM>, E> {
+        ParsedVisitor::<ROOM>.visit_f64(n)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Parsed<ROOM>, E> {
+        ParsedVisitor::<ROOM>.visit_str(s)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Parsed<ROOM>, A::Error> {
+        ParsedVisitor::<ROOM>.visit_seq(seq)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Parsed<ROOM>, A::Error> {
+        let n = self.0.len();
+        if ROOM {
+            // Its values' room, counted before it is made as every map's is.
+            room(MAP_HEAD + n * ITEM_BYTES)?;
+        }
+        nested(|| {
+            let mut vals: Vec<Value> = Vec::with_capacity(n);
+            loop {
+                let k = match map.next_key_seed(KeyLike(self.0.keys.get(vals.len())))? {
+                    // As many as there are keys: the row.
+                    None if vals.len() == n => return Ok(Parsed::<ROOM>(Value::map(Map::row(self.0.clone(), vals)))),
+                    None => None,
+                    Some(None) => {
+                        let Parsed::<ROOM>(v) = map.next_value()?;
+                        one_more()?;
+                        vals.push(v);
+                        continue;
+                    }
+                    Some(Some(k)) => Some(k),
+                };
+                // Fewer keys, another, or one more: an ordinary map, those read first put in it.
+                if ROOM {
+                    JSON.with(|j| j.room.set(j.room.get().saturating_add(n * ITEM_BYTES)));
+                }
+                return self.apart(vals, k, map);
+            }
+        })
+    }
+}
+
+impl<const ROOM: bool> RowOf<'_, ROOM> {
+    /// The map that turned out to be no row of these keys: `vals` those of the first of them, then
+    /// `k`, whose value is still to be read, and the rest of `map`; made, and counted under
+    /// `--max-memory`, as `ParsedVisitor` makes one.
+    #[cold]
+    #[inline(never)]
+    fn apart<'de, A: serde::de::MapAccess<'de>>(self, vals: Vec<Value>, k: Option<Key>, mut map: A) -> Result<Parsed<ROOM>, A::Error> {
+        let more = k.is_some();
+        let mut read = self.0.keys.iter().cloned().zip(vals).map(Ok::<_, A::Error>).collect::<Vec<_>>();
+        if let Some(k) = k {
+            let Parsed::<ROOM>(v) = map.next_value()?;
+            one_more()?;
+            read.push(Ok((k, v)));
+        }
+        let mut read = read.into_iter();
+        let mut next = || -> Result<Option<(Key, Value)>, A::Error> {
+            let e = match read.next() {
+                Some(e) => e?,
+                None if more => match map.next_entry()? {
+                    Some((ParsedKey(k), Parsed::<ROOM>(v))) => {
+                        one_more()?;
+                        (k, v)
+                    }
+                    None => return Ok(None),
+                },
+                None => return Ok(None),
+            };
+            if ROOM && e.0.len() > 22 {
+                room(TEXT_HEAD + e.0.len())?;
+            }
+            Ok(Some(e))
+        };
+        let mut pairs = Pairs::new();
+        while let Some((k, v)) = next()? {
+            if pairs.len() == PAIRS_IN_PLACE {
+                let mut out = grown_from::<ROOM, A::Error>(&mut pairs)?;
+                insert_grown::<ROOM, A::Error>(&mut out, k, v)?;
+                while let Some((k, v)) = next()? {
+                    insert_grown::<ROOM, A::Error>(&mut out, k, v)?;
+                }
+                return Ok(Parsed::<ROOM>(Value::map(out)));
+            }
+            pairs.push((k, v));
+        }
+        Ok(Parsed::<ROOM>(Value::map(sized_map::<ROOM, A::Error>(&mut pairs)?)))
+    }
+}
+
+/// A JSON map's key, where the key `.0` is expected: None if it is that one, of which no copy is
+/// made; else the key it is.
+struct KeyLike<'k>(Option<&'k Key>);
+
+impl<'de> serde::de::DeserializeSeed<'de> for KeyLike<'_> {
+    type Value = Option<Key>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Option<Key>, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl serde::de::Visitor<'_> for KeyLike<'_> {
+    type Value = Option<Key>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a key")
+    }
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Option<Key>, E> {
+        if self.0.is_some_and(|k| k.is(s)) {
+            return Ok(None);
+        }
+        crate::httpd::making(s.len()).map_err(|_| over_in_json())?;
+        Ok(Some(Key::new(s)))
     }
 }
 
@@ -6744,5 +7566,349 @@ mod held_json_tests {
         assert_eq!(all.island_text(), crate::interp::island_json(&all).to_string());
         // Dropped here, on this stack.
         drop(all);
+    }
+}
+
+/// Rows that share their keys, held against maps with keys of their own (FEEDBACK140.md, Q-1706;
+/// branch shared-keys).
+#[cfg(test)]
+mod shared_keys {
+    use super::*;
+
+    fn names(n: usize) -> Vec<Key> {
+        // Short, unicode and long keys (past the 22 bytes a key keeps in place).
+        (0..n).map(|i| Key::new(&match i % 3 { 0 => format!("k{}", i), 1 => format!("é{}😀", i), _ => format!("a key of more than 22 bytes {}", i) })).collect()
+    }
+
+    fn vals(n: usize) -> Vec<Value> {
+        (0..n).map(|i| match i % 4 { 0 => Value::Int(i as i64), 1 => Value::str(format!("v{}", i)), 2 => Value::list(vec![Value::Int(i as i64)]), _ => Value::Nil }).collect()
+    }
+
+    fn own(keys: &[Key], vals: &[Value]) -> Map {
+        let mut m = Map::with_capacity(keys.len());
+        for (k, v) in keys.iter().zip(vals) {
+            m.insert(k.clone(), v.clone());
+        }
+        m
+    }
+
+    /// Everything that can be asked of a map gives the same of both.
+    fn alike(a: &Map, b: &Map) {
+        assert_eq!(a.len(), b.len());
+        assert_eq!(a.is_empty(), b.is_empty());
+        let all = |m: &Map| m.iter().map(|(k, v)| (k.as_str().to_string(), v.repr())).collect::<Vec<_>>();
+        let want = all(b);
+        assert_eq!(all(a), want);
+        assert_eq!(a.iter().rev().map(|(k, v)| (k.as_str().to_string(), v.repr())).collect::<Vec<_>>(), want.iter().rev().cloned().collect::<Vec<_>>());
+        assert_eq!(a.iter().fold(String::new(), |t, (k, v)| t + k + &v.repr()), b.iter().fold(String::new(), |t, (k, v)| t + k + &v.repr()));
+        assert_eq!(a.keys().map(|k| k.as_str()).collect::<Vec<_>>(), b.keys().map(|k| k.as_str()).collect::<Vec<_>>());
+        assert_eq!(a.keys().next_back().map(|k| k.as_str()), b.keys().next_back().map(|k| k.as_str()));
+        assert_eq!(a.values().map(|v| v.repr()).collect::<Vec<_>>(), b.values().map(|v| v.repr()).collect::<Vec<_>>());
+        assert_eq!((a.iter().size_hint(), a.iter().count(), a.iter().len()), (b.iter().size_hint(), b.iter().count(), b.iter().len()));
+        for i in 0..want.len() + 2 {
+            assert_eq!(a.iter().nth(i).map(|(k, v)| (k.as_str().to_string(), v.repr())), want.get(i).cloned());
+            assert_eq!(a.get_index(i).map(|(k, v)| (k.as_str().to_string(), v.repr())), want.get(i).cloned());
+        }
+        for (i, (k, v)) in want.iter().enumerate() {
+            assert_eq!(a.get(k.as_str()).map(|x| x.repr()).as_ref(), Some(v));
+            assert_eq!((a.get_index_of(k.as_str()), a.index_of_apart(k)), (Some(i), Some(i)));
+            assert!(a.contains_key(k.as_str()));
+            assert_eq!(&a[i].repr(), v);
+        }
+        assert!(a.get("nope").is_none() && a.get("").is_none() && a.index_of_apart("nope").is_none());
+        assert_eq!(a.clone().into_iter().map(|(k, v)| (k.as_str().to_string(), v.repr())).collect::<Vec<_>>(), want);
+    }
+
+    const SIZES: [usize; 9] = [1, 2, 3, 7, 8, 9, 10, 100, ROW_MOST];
+
+    #[test]
+    fn a_row_reads_as_a_map_of_its_own_keys() {
+        for n in SIZES {
+            let keys = RowKeys::of(names(n)).unwrap();
+            let row = Map::row(keys.clone(), vals(n));
+            assert!(row.is_row() && row.clone().is_row() && row.row_copied().unwrap().is_row());
+            let map = own(&names(n), &vals(n));
+            alike(&row, &map);
+            alike(&row.clone(), &map);
+            assert_eq!(Value::map(row.clone()).to_json().to_string(), Value::map(map.clone()).to_json().to_string());
+            assert!(map.row_copied().is_none());
+            assert!(!row.is_full() && row.capacity() == n);
+        }
+    }
+
+    #[test]
+    fn only_so_many_lists_of_keys_are_kept() {
+        let mut all = BTreeMap::new();
+        let three = |a: &str| vec![Key::new(a), Key::new("b"), Key::new("c")];
+        let first = RowKeys::kept_in(&mut all, three("a"), 2).unwrap();
+        assert!(RowKeys::kept_in(&mut all, three("é"), 2).is_some());
+        // Past the most: none for a new list, the same one still for a list that is kept.
+        assert!(RowKeys::kept_in(&mut all, three("z"), 2).is_none());
+        assert!(std::ptr::eq(RowKeys::kept_in(&mut all, three("a"), 2).unwrap(), first));
+        // One that cannot be shared takes no place.
+        assert!(RowKeys::kept_in(&mut all, three("b"), 3).is_none() && all.len() == 2);
+        assert_eq!(format!("{:?}", KeysCell::new(3)), "KeysCell");
+    }
+
+    #[test]
+    fn a_wide_rows_keys_are_each_found_and_no_other() {
+        // Past `SCANNED` keys they are searched by halves, in the order of `by_length`: keys of
+        // one length, of many, unicode, and the empty one; and those just beside them.
+        let same: Vec<Key> = (0..ROW_MOST).map(|i| Key::new(&format!("{:03}", (i * 7) % ROW_MOST))).collect();
+        let many: Vec<Key> = (0..40).map(|i| Key::new(&"é".repeat(i % 20)[..]).as_str().to_string() + if i < 20 { "" } else { "z" }).map(|k| Key::new(&k)).collect();
+        for keys in [same.clone(), same[..SCANNED].to_vec(), same[..SCANNED + 1].to_vec(), many] {
+            let r = RowKeys::of(keys.clone()).unwrap();
+            for (i, k) in keys.iter().enumerate() {
+                assert_eq!(r.at(k), Some(i), "{:?}", k);
+                for near in [format!("{}0", k), format!("0{}", k), k.as_str().to_uppercase() + "É"] {
+                    assert_eq!(r.at(&near), keys.iter().position(|x| x.is(&near)), "{:?}", near);
+                }
+            }
+            assert_eq!(r.at("no such key"), None);
+        }
+        // Twice the same key, first and last of as many as may be.
+        let mut twice = same;
+        twice[ROW_MOST - 1] = twice[0].clone();
+        assert!(RowKeys::of(twice).is_none());
+    }
+
+    #[test]
+    fn a_row_changes_as_a_map_of_its_own_keys() {
+        // Every sort of change, one after another in an order that a fixed generator gives, to a
+        // row and to a map; the copy taken before each stays as it was.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut roll = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for n in SIZES {
+            for _ in 0..40 {
+                let mut a = Map::row(RowKeys::of(names(n)).unwrap(), vals(n));
+                let mut b = own(&names(n), &vals(n));
+                for step in 0..12 {
+                    let (before, was) = (a.clone(), b.clone());
+                    let i = roll(n + 2);
+                    let k = if i < n { names(n)[i].clone() } else { Key::new(&format!("new{}", i)) };
+                    let v = if roll(3) == 0 { Value::list(vec![Value::str("deep")]) } else { Value::Int(step) };
+                    let text = |x: Option<Value>| x.map(|x| x.repr());
+                    match roll(12) {
+                        0 | 1 => assert_eq!(text(a.insert(k.clone(), v.clone())), text(b.insert(k, v))),
+                        2 => assert_eq!(text(a.shift_remove(&k)), text(b.shift_remove(&k))),
+                        3 => assert_eq!(text(a.swap_remove(&k)), text(b.swap_remove(&k))),
+                        4 => assert_eq!(a.pop().map(|(k, v)| (k, v.repr())), b.pop().map(|(k, v)| (k, v.repr()))),
+                        5 => {
+                            for m in [&mut a, &mut b] {
+                                if let Some(x) = m.get_mut(&k) {
+                                    *x = v.clone();
+                                }
+                            }
+                        }
+                        6 => {
+                            for m in [&mut a, &mut b] {
+                                if let Some(x) = m.slot_apart(&k) {
+                                    *x = v.clone();
+                                }
+                            }
+                        }
+                        7 => {
+                            for m in [&mut a, &mut b] {
+                                for (at, (_, x)) in m.iter_mut().enumerate() {
+                                    if at % 2 == 0 {
+                                        *x = v.clone();
+                                    }
+                                }
+                                if let Some(x) = m.values_mut().next_back() {
+                                    *x = Value::Bool(true);
+                                }
+                            }
+                        }
+                        8 => {
+                            for m in [&mut a, &mut b] {
+                                if let Some((_, x)) = m.get_index_mut(i) {
+                                    *x = v.clone();
+                                }
+                                if !m.is_empty() {
+                                    m[0] = Value::Int(-1);
+                                }
+                            }
+                        }
+                        9 => assert_eq!(a.insert_full(k.clone(), v.clone()).0, b.insert_full(k, v).0),
+                        10 => {
+                            let more = [(k.clone(), v.clone()), (Key::new("more"), Value::Nil), (k, Value::Int(9))];
+                            a.extend(more.clone());
+                            b.extend(more);
+                        }
+                        _ => {
+                            a = a.made(7);
+                            b = b.made(7);
+                            assert_eq!((a.made_as(), b.made_as()), (7, 7));
+                            a.insert(k.clone(), v.clone());
+                            b.insert(k, v);
+                            assert_eq!((a.made_as(), b.made_as()), (0, 0));
+                        }
+                    }
+                    alike(&a, &b);
+                    alike(&before, &was);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_key_put_in_or_taken_out_ends_the_sharing() {
+        let row = || Map::row(RowKeys::of(names(4)).unwrap(), vals(4));
+        let mut m = row();
+        m.insert(names(4)[1].clone(), Value::Int(1));
+        *m.get_mut("k0").unwrap() = Value::Int(2);
+        m[2] = Value::Nil;
+        m.values_mut().for_each(|v| *v = Value::Nil);
+        assert!(m.is_row());
+        m.insert(Key::new("new"), Value::Nil);
+        assert!(!m.is_row() && m.len() == 5 && m.capacity() == 5);
+        let mut m = row();
+        m.shift_remove("k0");
+        assert!(!m.is_row());
+        // From 8 keys to 9: a table, as a map of its own keys has.
+        let mut m = Map::row(RowKeys::of(names(8)).unwrap(), vals(8));
+        m.insert(Key::new("ninth"), Value::Nil);
+        assert!(matches!(m.form, Form::Large(Large::Big(_))) && m.capacity() >= BIG_FIRST);
+    }
+
+    #[test]
+    fn what_a_row_holds_is_freed_once_and_its_keys_with_the_last_of_them() {
+        for n in SIZES {
+            let held = Arc::new(Items::new(vec![Value::Int(1)]));
+            let keys = RowKeys::of(names(n)).unwrap();
+            let count = |k: &KeysRef| Arc::strong_count(&k.0);
+            let rows: Vec<Map> = (0..5).map(|_| Map::row(keys.clone(), vec![Value::List(held.clone()); n])).collect();
+            assert_eq!((Arc::strong_count(&held), count(&keys)), (1 + 5 * n, 6));
+            let copy = rows[0].clone();
+            assert_eq!((Arc::strong_count(&held), count(&keys)), (1 + 6 * n, 7));
+            let mut other = copy;
+            other.insert(Key::new("new"), Value::Nil);
+            assert_eq!((Arc::strong_count(&held), count(&keys)), (1 + 6 * n, 6));
+            assert_eq!(other.into_iter().count(), n + 1);
+            assert_eq!((Arc::strong_count(&held), count(&keys)), (1 + 5 * n, 6));
+            let mut left = rows.into_iter();
+            // Half read out, the rest dropped with what reads it.
+            let mut taken = left.next().unwrap().into_iter();
+            drop(taken.next());
+            drop(taken);
+            drop(left);
+            assert_eq!((Arc::strong_count(&held), count(&keys)), (1, 1));
+        }
+        // A row nested a million deep is freed without recursion, as a map is.
+        let keys = RowKeys::of(names(3)).unwrap();
+        let mut v = Value::Nil;
+        for _ in 0..1_000_000 {
+            v = Value::map(Map::row(keys.clone(), vec![Value::Nil, v, Value::Int(1)]));
+        }
+        drop(v);
+        assert_eq!(Arc::strong_count(&keys.0), 1);
+    }
+
+    #[test]
+    fn keys_given_twice_none_or_too_many_are_not_shared() {
+        assert!(RowKeys::of(vec![]).is_none());
+        assert!(RowKeys::of(vec![Key::new("a"), Key::new("a")]).is_none());
+        let mut nine = names(9);
+        nine[8] = nine[0].clone();
+        assert!(RowKeys::of(nine).is_none());
+        assert!(RowKeys::of(names(ROW_MOST)).is_some());
+        assert!(RowKeys::of(names(ROW_MOST + 1)).is_none());
+    }
+
+    #[test]
+    fn a_literals_keys_are_kept_once() {
+        let named = |n: usize| (0..n).map(|i| format!("kept{}", i)).collect::<Vec<String>>();
+        let get = |c: &KeysCell, k: &Vec<String>| c.get(|| k.iter());
+        for n in 0..3 {
+            assert!(get(&KeysCell::new(n), &named(n)).is_none(), "{} fields", n);
+        }
+        for n in [3, 8, 9, ROW_MOST] {
+            let (a, b) = (KeysCell::new(n), KeysCell::new(n));
+            let (x, y) = (get(&a, &named(n)).unwrap(), get(&b, &named(n)).unwrap());
+            assert!(std::ptr::eq(&*x, &*y) && std::ptr::eq(&*x, &*get(&a.clone(), &named(n)).unwrap()));
+            // Never counted, never freed.
+            assert_eq!(Arc::strong_count(&x.0), 1);
+            let row = Map::row(x.clone(), vals(n));
+            drop((x, y, row.clone(), row));
+            assert_eq!(get(&a, &named(n)).unwrap().len(), n);
+        }
+        let mut twice = named(4);
+        twice[3] = twice[0].clone();
+        let c = KeysCell::new(4);
+        assert!(get(&c, &twice).is_none() && get(&c, &twice).is_none());
+        assert!(get(&KeysCell::new(ROW_MOST + 1), &named(ROW_MOST + 1)).is_none());
+    }
+
+    #[test]
+    fn a_script_a_visitor_may_send_keeps_no_keys() {
+        // `run_script`'s source may be a visitor's: its literals' keys, were they kept for good,
+        // would grow the server's memory with every script sent.
+        let kept = |a: &str| ROW_KEYS.lock().unwrap().keys().any(|k| k[0].is(a));
+        let made = |src: &str| crate::eval_str(src).unwrap().repr();
+        assert_eq!(made(r#"run_script("[{ sk_a: 1, b: 2, c: 3 }, set({ sk_b: 1, b: 2, c: 3 }, \"c\", 4)]", {})"#), "[{ sk_a: 1, b: 2, c: 3 }, { sk_b: 1, b: 2, c: 4 }]");
+        assert!(!kept("sk_a") && !kept("sk_b"));
+        // The program's own are, one parsed after a script too.
+        assert_eq!(made("{ sk_c: 1, b: 2, c: 3 }"), "{ sk_c: 1, b: 2, c: 3 }");
+        assert!(kept("sk_c"));
+    }
+
+    #[test]
+    fn a_long_json_list_shares_the_keys_of_its_17th_map() {
+        let row = |i: usize| format!(r#"{{"id":{},"é":"x","n":[{}]}}"#, i, i);
+        let read = |rows: Vec<String>| match Value::parse_json(&format!("[{}]", rows.join(","))).unwrap() {
+            Value::List(l) => l,
+            _ => unreachable!(),
+        };
+        let shared = |l: &Items| l.iter().map(|v| matches!(v, Value::Map(m) if m.is_row())).collect::<Vec<_>>();
+        assert!(shared(&read((0..17).map(row).collect())).iter().all(|x| !x));
+        let l = read((0..40).map(row).collect());
+        assert_eq!(shared(&l), (0..40).map(|i| i > 16).collect::<Vec<_>>());
+        for (i, v) in l.iter().enumerate() {
+            assert_eq!(v.repr(), format!("{{ id: {}, é: \"x\", n: [{}] }}", i, i));
+        }
+        // What is not of those keys, in that order, is as it was: fewer, more, others, another
+        // order, a key given twice, no map; and lists inside have rows of their own.
+        let odd = [
+            (r#"{}"#, "{}"),
+            (r#"{"id":1}"#, "{ id: 1 }"),
+            (r#"{"id":1,"é":2}"#, "{ id: 1, é: 2 }"),
+            (r#"{"id":1,"é":2,"n":3,"m":4}"#, "{ id: 1, é: 2, n: 3, m: 4 }"),
+            (r#"{"é":1,"id":2,"n":3}"#, "{ é: 1, id: 2, n: 3 }"),
+            (r#"{"id":1,"é":2,"id":3}"#, "{ id: 3, é: 2 }"),
+            (r#"{"id":1,"é":2,"n":3,"n":4}"#, "{ id: 1, é: 2, n: 4 }"),
+            (r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"a":0}"#, "{ a: 0, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 }"),
+            (r#"{"a key that is longer than 22 bytes":1}"#, "{ \"a key that is longer than 22 bytes\": 1 }"),
+            ("null", "null"), ("true", "true"), ("-3", "-3"), ("18446744073709551615", "18446744073709552000"), ("1.5", "1.5"), ("\"t\"", "\"t\""), ("[1,{\"id\":2}]", "[1, { id: 2 }]"),
+        ];
+        let mut rows: Vec<String> = (0..17).map(row).collect();
+        for (text, _) in odd {
+            rows.push(text.to_string());
+            rows.push(row(7));
+        }
+        let l = read(rows);
+        for (i, (_, shown)) in odd.iter().enumerate() {
+            assert_eq!(&l[17 + 2 * i].repr(), shown);
+            assert!(!matches!(&l[17 + 2 * i], Value::Map(m) if m.is_row()));
+            assert!(shared(&l)[18 + 2 * i]);
+        }
+        // Wide ones, past what is read in place, and a list of rows in each row.
+        let wide = |i: usize| format!("{{{}}}", (0..12).map(|k| format!(r#""k{}":{}"#, k, i * k)).collect::<Vec<_>>().join(","));
+        let l = read((0..20).map(|_| format!(r#"{{"in":[{}]}}"#, (0..20).map(wide).collect::<Vec<_>>().join(","))).collect());
+        for v in l.iter() {
+            let Value::Map(m) = v else { unreachable!() };
+            let Value::List(inner) = &m[0] else { unreachable!() };
+            assert_eq!(shared(inner), (0..20).map(|i| i > 16).collect::<Vec<_>>());
+            assert_eq!(inner[19].repr(), Value::parse_json(&wide(19)).unwrap().repr());
+        }
+        // Text that is no JSON is refused inside a row as elsewhere.
+        for bad in [r#"{"id":1,"#, r#"{"id" 1}"#, r#"{"id":1,"é":}"#, r#"{"id":1 "é":2}"#, r#"{1:2}"#] {
+            let text = format!("[{},{}]", (0..17).map(row).collect::<Vec<_>>().join(","), bad);
+            assert!(Value::parse_json(&text).is_err(), "{}", bad);
+        }
     }
 }

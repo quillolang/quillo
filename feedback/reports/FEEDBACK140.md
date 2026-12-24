@@ -6,9 +6,61 @@
 | Quillo | 0.9.11 (db13485f) |
 | Model | Claude Opus 5.6 |
 | Tested with | A prototype in a scratch folder, and 0.9.11 built the same way, on macOS (ARM): peak footprint and instructions of 10 programs that hold 300,000 rows, 12 short programs that read, copy and write maps, and six routes in process. The unit tests and three test files ran on the prototype |
+| Built | 2026-12-24 on branch `shared-keys`, all three sources: see [As built](#as-built) |
 | Q-range | None used: this is about Q-1706. The next free one is still Q-2300 |
 
+## As built
+
+The user chose A on 2026-12-24: all three sources, merged only if ordinary pages stay level. They do.
+
+Instructions a request, 0.9.11 with FEEDBACK136's smaller build against the same with shared keys,
+both built alike with the release's settings:
+
+| Page | macOS (ARM) | Linux (x86_64), in process | Linux, over HTTP |
+|---|---|---|---|
+| `/text` | −0.1% | −0.2% | −0.4% |
+| `/json` | 0.0% | −0.1% | −0.3% |
+| `/fortunes` | −0.1% | +0.2% | 0.0% |
+| `/db` | 0.0% | −0.1% | +0.1% |
+| `/compute` | 0.0% | 0.0% | 0.0% |
+| `/mine` (reads a cookie) | +0.3% | +0.3% | +0.2% |
+
+The cycles are the same within the noise: over 80 rounds on macOS the medians are within 1.3% of the
+old build's, where a copy of the old build is within 0.9% of it.
+
+| 300,000 rows | Before | After | Memory | Instructions |
+|---|---|---|---|---|
+| A literal of 4 whole numbers | 80.7 MB | 51.6 MB | −36% | −14% |
+| A literal of 8 | 129.4 MB | 70.1 MB | −46% | −25% |
+| A literal of 12 | 298.8 MB | 90.4 MB | −70% | −50% |
+| `{ id, region, total, name }`, one text made for each | 90.3 MB | 61.2 MB | −32% | −10% |
+| A record type, `Row({ … })` | 80.7 MB | 51.6 MB | −36% | −6% |
+| Four columns from SQLite | 101.7 MB | 69.4 MB | −32% | −8% |
+| The same four fields from `json.parse` | 121.2 MB | 98.7 MB | −19% | −6% |
+
+Rows from PostgreSQL: a query of 1 to 16 rows is level (+0.1 to +0.4%), one of 17 takes 2.9% fewer
+instructions, one of 500 takes 10% fewer.
+
+**What still costs more:** a loop that does nothing but `r = set(r, "a", r.a + 1)` takes 2.5% more
+instructions, a call for each write; one that only reads two fields of a row, 0.9% more. Reading a row
+of 12 fields takes 14% fewer, `{ ...r, a: n }` 8% fewer.
+
+**What changed since the prototype**
+
+- Records, PostgreSQL and MySQL rows share their keys too.
+- A visitor's JSON rows are counted under `--max-memory`, at what they now take.
+- A literal's keys are kept for as long as the program runs, and no request counts their holders. A
+  script given to `run_script` may be a visitor's, so nothing of it is kept: its maps have keys of
+  their own.
+- A map is still asked one question first, "is it a small one", as before. Told from three forms at
+  once, every map of a page took a few instructions more.
+- The keys of a wide row are searched in order (up to 16) or by halves, not in a hash table. A second
+  kind of table of keys made the compiler turn the hashing in every page's own maps into a call:
+  `/mine` took 2.2% more instructions on Linux, and none on macOS showed it.
+
 ## The short answer
+
+This is the study as it was written, before the build.
 
 **Sharing keys cuts the peak memory of programs that hold 300,000 rows by 19% to 69%, and makes
 most of them do less work. Ordinary pages gain nothing, and the prototype still costs them 0.1 to 1% more

@@ -1697,6 +1697,9 @@ fn spread_map(_: &mut Interp, args: Vec<Value>, line: u32) -> R {
     let limited = crate::httpd::MEMORY_LIMITED.load(std::sync::atomic::Ordering::Relaxed);
     for v in args {
         match v {
+            // A row copied is a row of the same keys, 256 at most: no question for the limit
+            // (`value::ROW_MOST`; FEEDBACK140.md, Q-1706; branch shared-keys).
+            Value::Map(m) if out.is_empty() && m.row_copied().map(|c| out = c).is_some() => {}
             Value::Map(m) if limited => {
                 for (k, v) in m.iter() {
                     crate::value::insert_held(&mut out, k.clone(), v.clone()).map_err(|o| o.at(line))?;

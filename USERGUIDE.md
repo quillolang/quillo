@@ -9221,8 +9221,13 @@ takes a fifteenth of the comprehension's time.
 What values take in memory *(since 0.8.24)*: each item of a list is 16 bytes, its value
 in place for a number, a bool or null; a text is one block of its bytes and 16 more,
 so a short text in a list takes 40 bytes. A map of up to 8 keys is a short list searched
-in order, 48 bytes and 40 a key (a 4-field row: 208 bytes); from the 9th key on it is a
-table, and stays one when keys are removed. A pipe from a range (`range(0, n) | map(f)
+in order, 48 bytes and 40 a key (a 4-field map: 208 bytes); from the 9th key on it is a
+table, and stays one when keys are removed. Rows made alike hold their keys once for all of
+them, and take 48 bytes and 16 a key each (a 4-field row: 112 bytes) *(since 0.9.12)*: the maps
+of one literal of 3 to 256 fields, the records of a `type` with none of its fields left out, and,
+from the 17th on, the rows of a query's answer and the objects of a JSON list that have the same
+keys in the same order. Giving a key a new value keeps that; adding or removing a key makes the
+row a map with its own keys. Nothing else tells the two apart. A pipe from a range (`range(0, n) | map(f)
 | sum`) reads the range in place, where a list of it would take 16 bytes an item.
 `--max-memory` counts these sizes as they are.
 

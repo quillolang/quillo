@@ -328,7 +328,7 @@ impl Renamer<'_> {
                 }
             }
             Expr::Map(kvs) => {
-                for (_, v) in kvs {
+                for (_, v) in kvs.values_mut() {
                     self.expr(v)?;
                 }
             }

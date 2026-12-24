@@ -512,6 +512,9 @@ mod q1704_sized_maps {
         assert_eq!(held(v), held(exact), "Q-1704: 100 keys");
     }
 
+    /// What a map takes besides its entries: its `Arc`'s two counts and its own four words.
+    const ROW_HEAD: usize = 2 * std::mem::size_of::<usize>() + std::mem::size_of::<Map>();
+
     /// Bytes a row, over 10,000 rows of `fields` int fields, read from JSON.
     fn json_row(fields: usize) -> usize {
         let row = |i: usize| format!("{{{}}}", (0..fields).map(|f| format!("\"f{}\":{}", f, i)).collect::<Vec<_>>().join(","));
@@ -560,8 +563,11 @@ mod q1704_sized_maps {
             drop(called(&mut it, name, vec![Value::Int(3)]));
             let v = called(&mut it, name, vec![Value::Int(3)]);
             assert_eq!(v.repr(), shown, "{}", name);
-            let exact = at_size(&v, false);
-            assert_eq!(held(v), held(exact), "Q-1704: bytes held by `{}` against the same map made at its size", name);
+            // One of three fields or more holds its values alone, its keys shared with the others
+            // the literal makes (FEEDBACK140.md, Q-1706; branch shared-keys).
+            let Value::Map(m) = &v else { panic!("{}", name) };
+            let exact = if m.len() > 2 { ROW_HEAD + m.len() * std::mem::size_of::<Value>() } else { held(at_size(&v, false)) };
+            assert_eq!(held(v), exact, "Q-1704: bytes held by `{}` against the same map made at its size", name);
         }
     }
 
@@ -575,7 +581,9 @@ mod q1704_sized_maps {
         // A request's JSON body under --max-memory 1MB, counted with all it makes: 2,000 rows of
         // 4 fields were a 500 on HEAD (1,498 fit, each counted at room for 7), and are read now
         // (2,205 fit; 2,792 with a value of 16 bytes, Q-1703; 4,410 kept as lists, Q-1705); 4,411
-        // are the request's stop.
+        // are the request's stop. The 17th row has a key of its own, so that none shares its keys,
+        // and is counted as less (FEEDBACK140.md, Q-1706, and tests/feedback140.rs for those that
+        // do; branch shared-keys).
         // A map of more than 8 entries is grown and counted as before: 14,336 keys fit and 14,337
         // do not (7,168 and 7,169 with a value of 32 bytes), and a key given 20,000 times is one
         // entry (FEEDBACK109.md, Q-1704 and its review).
@@ -595,7 +603,7 @@ mod q1704_sized_maps {
         let mut s = Served { child, port: 0, dir };
         s.port = support::port_in_log(&mut s.child, &log, Duration::from_secs(60));
         let json = [("Content-Type", "application/json")];
-        let rows = |n: usize| format!("[{}]", (0..n).map(|i| format!("{{\"id\":{},\"a\":1,\"b\":2,\"c\":3}}", i)).collect::<Vec<_>>().join(","));
+        let rows = |n: usize| format!("[{}]", (0..n).map(|i| format!("{{\"id\":{},\"a\":1,\"b\":2,\"{}\":3}}", i, if i == 16 { "d" } else { "c" })).collect::<Vec<_>>().join(","));
         let a = support::send(s.port, "POST", "/n", &json, &rows(2_000));
         assert_eq!((a.status, a.body.as_str()), (200, "2000"), "Q-1704: 2,000 rows of 4 fields under 1MB");
         assert_eq!(support::send(s.port, "POST", "/n", &json, &rows(4_411)).status, 500);
@@ -1273,7 +1281,9 @@ mod q1705_small_maps {
     fn a_map_of_up_to_eight_entries_is_its_entries_and_no_table() {
         // A map is four words, where it was ten (an `IndexMap` and its hasher in place); up to 8
         // entries its keys and values are a list, 40 bytes an entry with no hash, and no table: a
-        // row of 4 int fields read from JSON or written as a literal takes 208 bytes (HEAD: 484).
+        // row of 4 int fields read from JSON takes 208 bytes (HEAD: 484). A literal of three or
+        // more shares its keys and holds its values alone, past 8 too: 112 bytes
+        // (FEEDBACK140.md, Q-1706; branch shared-keys).
         // The edges: none, one, 4, exactly 8; 9 and 100 have a table, as before.
         assert_eq!(std::mem::size_of::<Map>(), 4 * WORD, "Q-1705: a map's size");
         let mut src = String::new();
@@ -1291,7 +1301,9 @@ mod q1705_small_maps {
             assert_eq!(lit.repr(), shown, "{} keys as a literal", n);
             for (how, v) in [("JSON", v), ("a literal", lit)] {
                 let bytes = held(v);
-                if n <= 8 {
+                if n > 2 && how == "a literal" {
+                    assert_eq!(bytes, listed(0) + n * std::mem::size_of::<Value>(), "Q-1706: bytes held by a literal of {} keys", n);
+                } else if n <= 8 {
                     assert_eq!(bytes, listed(n), "Q-1705: bytes held by a map of {} keys read from {}", n, how);
                 } else {
                     // Its entries with their hashes and a table beside them, in a box of its own.
@@ -1362,7 +1374,8 @@ mod q1705_small_maps {
         // after removals too; a key given again; ints as keys (their text); a map as a key (its
         // text) and in `unique`; a map of 8 against the same of more than 8 taken down to 8,
         // compared both ways; JSON's order; a count loop that goes past 8 keys, compiled or not.
-        // The rows it makes take a list's bytes (HEAD: a table's).
+        // The rows it makes take their values' bytes (HEAD: a table's; a list's, until they shared
+        // their keys: FEEDBACK140.md, Q-1706; branch shared-keys).
         let src = r#"fn grown(n) {
     let m = {}
     for i in 0..n {
@@ -1421,7 +1434,7 @@ fn row(i) {
         assert_eq!(r(&mut it, "tally", vec![Value::Int(100), Value::Int(8)]), r#"{ "0": 13, "1": 13, "2": 13, "3": 13, "4": 12, "5": 12, "6": 12, "7": 12 }"#);
         assert_eq!(r(&mut it, "tally", vec![Value::Int(100), Value::Int(9)]), r#"{ "0": 12, "1": 11, "2": 11, "3": 11, "4": 11, "5": 11, "6": 11, "7": 11, "8": 11 }"#);
         drop(called(&mut it, "row", vec![Value::Int(1)]));
-        assert_eq!(held(called(&mut it, "row", vec![Value::Int(1)])), listed(4), "Q-1705: bytes a row of 4 fields");
+        assert_eq!(held(called(&mut it, "row", vec![Value::Int(1)])), listed(0) + 4 * std::mem::size_of::<Value>(), "Q-1705: bytes a row of 4 fields");
         // The count loop compiled and not, across 8 keys: the same counts.
         let d = support::temp_dir("feedback109-q1705-count");
         std::fs::write(d.join("count.qwe"), format!("{}print(tally(1000, 13))\nprint(tally(1000, 8))\nprint(tally(1000, 9))\n", &src[src.find("fn tally").unwrap()..src.find("fn shown").unwrap()])).unwrap();
@@ -1451,7 +1464,9 @@ fn row(i) {
         // one more is the request's stop. A row of 9 fields has its table in a box of its own
         // (72 bytes) and its map is smaller (48): 1,015 fit (1,024). An object of more than 8 keys
         // grows and is counted as before: 14,336 keys fit and 14,337 do not (FEEDBACK109.md,
-        // Q-1705).
+        // Q-1705). A number in the 17th place, so that no row shares its keys and is counted as
+        // less (FEEDBACK140.md, Q-1706, and tests/feedback140.rs for those that do; branch
+        // shared-keys).
         let dir = support::temp_dir("feedback109-q1705-body");
         std::fs::write(dir.join("main.qwe"), "route POST /n = `${len(request.json ?? [])}`\n").unwrap();
         let log = dir.join("server.log");
@@ -1468,10 +1483,14 @@ fn row(i) {
         let mut s = Served { child, port: 0, dir };
         s.port = support::port_in_log(&mut s.child, &log, Duration::from_secs(60));
         let json = [("Content-Type", "application/json")];
-        let rows = |n: usize, fields: usize| format!("[{}]", (0..n).map(|i| format!("{{{}}}", (0..fields).map(|f| format!("\"f{}\":{}", f, i + f)).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(","));
+        let rows = |n: usize, fields: usize| {
+            let mut rows: Vec<String> = (0..n).map(|i| format!("{{{}}}", (0..fields).map(|f| format!("\"f{}\":{}", f, i + f)).collect::<Vec<_>>().join(","))).collect();
+            rows.insert(16, "0".into());
+            format!("[{}]", rows.join(","))
+        };
         for (fields, most) in [(4, 4_410), (1, 8_936), (0, 16_383), (9, 1_015)] {
             let a = support::send(s.port, "POST", "/n", &json, &rows(most, fields));
-            assert_eq!((a.status, a.body.as_str()), (200, most.to_string().as_str()), "Q-1705: {} rows of {} fields under 1MB", most, fields);
+            assert_eq!((a.status, a.body.as_str()), (200, (most + 1).to_string().as_str()), "Q-1705: {} rows of {} fields under 1MB", most, fields);
             assert_eq!(support::send(s.port, "POST", "/n", &json, &rows(most + 1, fields)).status, 500, "Q-1705: {} rows of {} fields under 1MB", most + 1, fields);
         }
         assert_eq!(support::send(s.port, "POST", "/n", &json, &object(14_336).0).body, "14336");

@@ -6463,7 +6463,12 @@ impl Interp {
     }
 
     #[inline(never)]
-    fn eval_map(&mut self, entries: &[(String, Expr)], env: &Env) -> Result<Value, Ctrl> {
+    fn eval_map(&mut self, entries: &crate::ast::Fields, env: &Env) -> Result<Value, Ctrl> {
+        // One of three fields or more shares its keys with the others it makes (FEEDBACK140.md,
+        // Q-1706; branch shared-keys).
+        if let Some(keys) = entries.keys() {
+            return self.eval_row(keys, entries, env);
+        }
         // At its size: grown from none, a row of 4 fields kept room for 7, 192 bytes more
         // (FEEDBACK109.md, Q-1704; branch feedback107-109).
         let mut m = Map::with_capacity(entries.len());
@@ -6472,6 +6477,18 @@ impl Interp {
             m.insert(k.into(), v);
         }
         self.script_made(Value::map(m), 0)
+    }
+
+    /// `eval_map` of a literal whose maps share `keys`: only its values are made. A function of its
+    /// own, so that maps nested one in another take no more of the stack for it (tests/security.rs
+    /// in a debug build; FEEDBACK140.md, Q-1706; branch shared-keys).
+    #[inline(never)]
+    fn eval_row(&mut self, keys: crate::value::KeysRef, entries: &[(String, Expr)], env: &Env) -> Result<Value, Ctrl> {
+        let mut vals = Vec::with_capacity(entries.len());
+        for (_, x) in entries {
+            vals.push(self.eval(x, env)?);
+        }
+        self.script_made(Value::map(Map::row(keys, vals)), 0)
     }
 
     /// Whether a loop may go on in machine code: nothing watches what it does there.

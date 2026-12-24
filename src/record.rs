@@ -733,7 +733,9 @@ fn make_name(it: &mut Interp, n: &str, ty: &Ty, v: &Value, lenient: bool, depth:
 }
 
 fn make_record(it: &mut Interp, td: &TypeDef, m: &Map, lenient: bool, depth: usize) -> Result<Result<Value, Why>, Ctrl> {
-    let mut out = Map::with_capacity(m.len());
+    // Its records share their keys, where no field is left out (FEEDBACK140.md, Q-1706; branch
+    // shared-keys).
+    let mut out = RowMaker::new(td.row_keys(), m.len());
     for (k, fty) in td.ty.fields.as_deref().unwrap_or_default() {
         let given = m.get(k.as_str()).filter(|x| !matches!(x, Value::Nil)).cloned();
         let x = match given {
@@ -744,19 +746,20 @@ fn make_record(it: &mut Interp, td: &TypeDef, m: &Map, lenient: bool, depth: usi
                     let globals = it.globals.clone();
                     it.eval(e, &globals)?
                 }
-                None if fty.optional => continue,
+                None if fty.optional => {
+                    out.skip();
+                    continue;
+                }
                 None => return Ok(Err(Why::missing(k))),
             },
         };
         match make_at(it, fty, &x, lenient, depth + 1)? {
-            Ok(y) => {
-                out.insert(k.as_str().into(), y);
-            }
+            Ok(y) => out.put(k, y),
             Err(w) => return Ok(Err(w.here(fty, &x).inside(k).tagged(fty))),
         }
     }
     // Marked as made by this record (FEEDBACK75.md, Q-1122; branch feedback86-89).
-    Ok(Ok(Value::map(out.made(td.id))))
+    Ok(Ok(Value::map(out.done().made(td.id))))
 }
 
 // ---- A request's walk: `make` (FEEDBACK75.md, Q-1080 and its reviews; branch feedback75) ----
@@ -1313,7 +1316,9 @@ fn req_make_deep<C: Chain>(it: &mut Interp, n: &str, ty: &Ty, v: &Value, lenient
 }
 
 fn req_make_record<M: Mode>(it: &mut Interp, td: &TypeDef, m: &Map, lenient: bool, depth: usize) -> Result<Result<Value, Why>, Ctrl> {
-    let mut out = Map::with_capacity(m.len());
+    // Its records share their keys, where no field is left out (FEEDBACK140.md, Q-1706; branch
+    // shared-keys).
+    let mut out = RowMaker::new(td.row_keys(), m.len());
     for (k, fty) in td.ty.fields.as_deref().unwrap_or_default() {
         let given = m.get(k.as_str()).filter(|x| !matches!(x, Value::Nil)).cloned();
         let x = match given {
@@ -1324,19 +1329,20 @@ fn req_make_record<M: Mode>(it: &mut Interp, td: &TypeDef, m: &Map, lenient: boo
                     let globals = it.globals.clone();
                     it.eval(e, &globals)?
                 }
-                None if fty.optional => continue,
+                None if fty.optional => {
+                    out.skip();
+                    continue;
+                }
                 None => return Ok(Err(Why::missing(k))),
             },
         };
         match req_make_at::<_, M>(it, fty, &x, lenient, depth + 1, Unnamed)? {
-            Ok(y) => {
-                out.insert(k.as_str().into(), y);
-            }
+            Ok(y) => out.put(k, y),
             Err(w) => return Ok(Err(w.here(fty, &x).inside(k).tagged(fty))),
         }
     }
     // Marked as made by this record (FEEDBACK75.md, Q-1122; branch feedback86-89).
-    Ok(Ok(Value::map(out.made(td.id))))
+    Ok(Ok(Value::map(out.done().made(td.id))))
 }
 
 /// `__record(name, fields)`: what `User(fields)` calls.
