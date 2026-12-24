@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.12 (2026-12-25)
 
 **Building Quillo:** Rust 1.97 or later (it was 1.94), which Cranelift 0.137 needs. Also sha2 0.11, libloading 0.9, tokio 1.54, aws-lc-rs 1.20 and 15 smaller updates (pull requests 1, 2, 4 to 7, 18, 19 and 28).
 
