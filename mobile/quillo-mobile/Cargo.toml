@@ -33,4 +33,4 @@ opt-level = 3
 [workspace]
 
 [patch.crates-io]
-tokio-postgres = { path = "../../vendor/tokio-postgres-0.7.18" }
+tokio-postgres = { path = "../../vendor/tokio-postgres-0.7.19" }

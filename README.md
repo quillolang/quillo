@@ -225,7 +225,7 @@ quillo new hello                  # the to-do app; --minimal for a page, a compo
 cd hello && quillo run --watch    # http://127.0.0.1:8080
 ```
 
-To build it yourself: Quillo builds with a stable Rust toolchain, 1.94 or later ([rustup](https://rustup.rs)),
+To build it yourself: Quillo builds with a stable Rust toolchain, 1.97 or later ([rustup](https://rustup.rs)),
 and a C compiler ([what to install](https://quillolang.org/docs/install/) on macOS, Linux and
 Windows). `scripts/doctor.sh` checks for both, says what to install for anything
 missing, and lists what the tests use (Node, Chrome, PostgreSQL, MariaDB):

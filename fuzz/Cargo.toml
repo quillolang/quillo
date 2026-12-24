@@ -86,4 +86,4 @@ bench = false
 # Quillo's tokio-postgres (Cargo.toml says why). wtransport's is left out, as
 # this build has no WebTransport.
 [patch.crates-io]
-tokio-postgres = { path = "../vendor/tokio-postgres-0.7.18" }
+tokio-postgres = { path = "../vendor/tokio-postgres-0.7.19" }

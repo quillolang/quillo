@@ -1,6 +1,6 @@
 # Installing {#install}
 
-One binary: download a prebuilt [release](https://github.com/quillolang/quillo/releases) or install from source with Cargo (Rust 1.94+ and a C compiler).
+One binary: download a prebuilt [release](https://github.com/quillolang/quillo/releases) or install from source with Cargo (Rust 1.97+ and a C compiler).
 
 ```sh
 # Install from source & scaffold your first app
@@ -76,7 +76,7 @@ The rest of this chapter is for building it yourself.
 
 | | Needed for | How to get it |
 |---|---|---|
-| **Rust 1.94 or later** | building Quillo | [rustup.rs](https://rustup.rs), then `rustup update stable` to stay current |
+| **Rust 1.97 or later** | building Quillo | [rustup.rs](https://rustup.rs), then `rustup update stable` to stay current |
 | **A C compiler** | building: a few dependencies compile C (the bundled SQLite, `aws-lc`, `ring`, mimalloc) | macOS: Xcode's command line tools. Linux: gcc or clang. Windows: Visual Studio's C++ build tools |
 | **git** | getting the source | [git-scm.com](https://git-scm.com), or your package manager |
 | **About 1 GB of disk** | Cargo's compiled dependencies, kept in `target/` to make the next build fast. Quillo itself is a binary of about 40 MB; the tests take about 6 GB more | `target/` can be deleted once `quillo` is installed |
@@ -126,7 +126,7 @@ sh scripts/doctor.sh --build
 ## Linux
 
 The C compiler and git, from your distribution, then Rust from rustup (a distribution's
-own Rust is often older than 1.94):
+own Rust is often older than 1.97):
 
 ```sh
 sudo apt-get install build-essential git curl    # Debian, Ubuntu

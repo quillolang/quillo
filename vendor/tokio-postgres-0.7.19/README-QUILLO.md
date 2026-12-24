@@ -1,4 +1,4 @@
-# tokio-postgres 0.7.18, patched for Quillo
+# tokio-postgres 0.7.19, patched for Quillo
 
 Byte-identical to the published crate but `src/query.rs` and `src/client.rs`, which add
 `Client::query_after(prefix, statement, params)`: the prefix's statements (each prepared, with no

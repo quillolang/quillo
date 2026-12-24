@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "tokio-postgres"
-version = "0.7.18"
+version = "0.7.19"
 authors = ["Steven Fackler <sfackler@gmail.com>"]
 build = false
 autolib = false
@@ -62,6 +62,7 @@ with-geo-types-0_6 = ["postgres-types/with-geo-types-0_6"]
 with-geo-types-0_7 = ["postgres-types/with-geo-types-0_7"]
 with-jiff-0_1 = ["postgres-types/with-jiff-0_1"]
 with-jiff-0_2 = ["postgres-types/with-jiff-0_2"]
+with-jiff-1 = ["postgres-types/with-jiff-1"]
 with-serde_json-1 = ["postgres-types/with-serde_json-1"]
 with-smol_str-01 = ["postgres-types/with-smol_str-01"]
 with-time-0_2 = ["postgres-types/with-time-0_2"]
@@ -120,10 +121,10 @@ version = "0.13"
 version = "0.2.11"
 
 [dependencies.postgres-protocol]
-version = "0.6.12"
+version = "0.6.13"
 
 [dependencies.postgres-types]
-version = "0.2.14"
+version = "0.2.15"
 
 [dependencies.rand]
 version = "0.10.0"
@@ -195,6 +196,10 @@ package = "jiff"
 version = "0.2"
 package = "jiff"
 
+[dev-dependencies.jiff-1]
+version = "1.0"
+package = "jiff"
+
 [dev-dependencies.serde_json-1]
 version = "1.0"
 package = "serde_json"
@@ -230,6 +235,6 @@ package = "uuid"
 version = "1.0"
 package = "uuid"
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.socket2]
+[target.'cfg(any(not(target_arch = "wasm32"), target_env = "p2"))'.dependencies.socket2]
 version = "0.6"
 features = ["all"]

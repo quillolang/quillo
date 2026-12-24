@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+**Building Quillo:** Rust 1.97 or later (it was 1.94), which Cranelift 0.137 needs. Also sha2 0.11, libloading 0.9, tokio 1.54, aws-lc-rs 1.20 and 15 smaller updates (pull requests 1, 2, 4 to 7, 18, 19 and 28).
+
 ### Changed
+
+- **A PostgreSQL URL's `tcp_user_timeout` is in milliseconds**, as PostgreSQL's own tools read it; the driver took it for seconds until its 0.7.19. A URL that has one means a wait 1,000 times shorter than before: for 30 seconds write `tcp_user_timeout=30000`.
 
 - **A program built with `--binary` is not checked again at each start** (`FEEDBACK136`, `Q-2236`). It was checked as it was built, and its files are held to their SHA-256 at every start, so the second check could find nothing new: it took time and printed the author's warnings in a server's log. A start under `--secure` or a `quillo.policy` checks as before, and so does one whose `quillo.confirmed` was not there at the build. Build the binary again to have it.
 - **Smaller release binaries** (`FEEDBACK136`, `Q-2239`): built with `lto = "thin"` and one codegen unit. They are 42.1 MB instead of 46.8 on Linux (x86_64) and 33.8 instead of 38.0 on a Mac with Apple silicon, with every feature, and a request takes 0.2 to 5.0% fewer instructions on Linux. A build of your own from source is as before; set `CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1` for the same.
@@ -10,6 +14,10 @@
 - **A paid package's lease is signed over the text the vendor sends** (`FEEDBACK121`, `Q-1953`; official builds). A vendor's server answers with `{ "format": 2, "lease": "<the lease as JSON text>", "signature": "..." }`, and the signature covers `quillo-lease-v2`, a newline and that text. In format 1 it covered the lease as Quillo wrote it again, so a JSON writer that put a space after a colon, as Python's does, made a lease no customer could use. Format 1 is no longer read: no vendor was in the catalog yet.
 
 - **Rows made alike share their keys** (`FEEDBACK140`, `Q-1706`). A program that holds 300,000 rows needs 19% to 70% less memory at its peak, and makes them with 6% to 50% fewer instructions: 51.6 MB instead of 80.7 for a literal of 4 numbers, 90.4 instead of 298.8 for one of 12, 69.4 instead of 101.7 for 4 columns from SQLite, 98.7 instead of 121.2 for `json.parse`. It holds for the maps of one literal of 3 to 256 fields, for records of a `type`, and, from the 17th on, for the rows of a query (SQLite, PostgreSQL, MySQL) and the objects of a JSON list. No program changes: the keys, their order and every answer are as before. A small page takes the time it took. A loop that does nothing but set a field of one row takes 2.5% more instructions. Under `--max-memory`, a visitor's JSON list of like objects is counted at the smaller size, so a longer one fits.
+
+### Fixed
+
+- **A PostgreSQL schema with an `=` or `>` of its own ahead of `pg_catalog`** in the `search_path` no longer stops the driver from looking up a column's type (tokio-postgres 0.7.19).
 
 ### Security
 

@@ -817,3 +817,42 @@ fn a_transaction_on_connections_the_server_ended_while_idle_begins_on_new_ones()
     let kinds = run(&mut it, "let r = db.transaction(() => db.one(\"select 1 as one\").one)\nis_err(r) ? db.error_kind(r) : r");
     assert!(kinds == "1" || kinds == "connection", "{}", kinds);
 }
+
+// A schema ahead of `pg_catalog` in the search_path, with an `=` and a `>` of its own that hold for
+// nothing: the driver's look-up of a type it does not know was made with them, found none, and every
+// statement with such a type answered "unexpected message from server" (tokio-postgres 0.7.18; its
+// 0.7.19 names the operators; pull request 28; branch deps-december).
+#[test]
+fn a_schemas_own_operators_do_not_stop_a_types_look_up() {
+    let Some(pg) = server("own-operators") else { return };
+    psql(
+        &pg,
+        &pg.url,
+        &[
+            "create schema odd",
+            "create type odd.mood as enum ('low', 'é ü')",
+            "create type odd.pair as (a int, m odd.mood)",
+            "create function odd.no(oid, oid) returns boolean language sql immutable as 'select false'",
+            "create function odd.none(int2, int4) returns boolean language sql immutable as 'select false'",
+            "create operator odd.= (leftarg = oid, rightarg = oid, function = odd.no)",
+            "create operator odd.> (leftarg = int2, rightarg = int4, function = odd.none)",
+        ],
+    );
+    // First in the path, and not in it at all: the same answers.
+    for path in ["odd,pg_catalog,public", "public"] {
+        let mut it = quillo::Interp::new(".");
+        let sep = if pg.url.contains('?') { '&' } else { '?' };
+        let mut run = |src: &str| it.load_source(src, "t.qwe").map(|v| v.repr()).unwrap_or_else(|e| format!("error: {}", e));
+        assert_eq!(run(&format!("db.open(\"{}{}options=-csearch_path%3D{}\")\n1", pg.url, sep, path)), "1", "{path}");
+        // An enum in a parameter and in an answer, none, a list of them, and a type that holds one.
+        assert_eq!(run("db.one(\"select $1::odd.mood as m\", \"é ü\").m"), "\"é ü\"", "{path}");
+        assert_eq!(run("db.one(\"select $1::odd.mood as m\", null).m"), "null", "{path}");
+        assert_eq!(run("db.one(\"select array['low', 'é ü']::odd.mood[] as m\").m"), "[\"low\", \"é ü\"]", "{path}");
+        // (A composite is its bytes in hex, as the guide says; here only its look-up counts.)
+        let pair = run("db.one(\"select row(1, 'low')::odd.pair as p\").p");
+        assert!(pair.starts_with("\"\\\\x"), "{path}: {pair}");
+        assert_eq!(run("db.one(\"select row(1, 'low')::odd.pair::text as p\").p"), "\"(1,low)\"", "{path}");
+        // One the type does not have is still the server's refusal.
+        assert!(run("db.one(\"select $1::odd.mood as m\", \"high\")").contains("[22P02]"), "{path}");
+    }
+}

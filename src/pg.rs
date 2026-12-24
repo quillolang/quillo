@@ -2122,7 +2122,7 @@ const LANE_RESET_PARTS: &[&str] = &["set session authorization default", "reset 
 /// the reset's statements and it in one request under ONE Sync (`together`, the vendored
 /// tokio-postgres's `Client::query_after`), so that where the reset fails PostgreSQL skips the
 /// statement, with no `begin` or `commit` of its own (FEEDBACK75.md, Q-1060, the fifth review;
-/// vendor/tokio-postgres-0.7.18/README-QUILLO.md; branch feedback86-89).
+/// vendor/tokio-postgres-0.7.19/README-QUILLO.md; branch feedback86-89).
 async fn statement_after<T>(
     lane: &Lane,
     reset: bool,
@@ -3065,6 +3065,24 @@ mod tests {
     /// Where a file failed, as far as PostgreSQL's words say it: a character of the file's text, which
     /// is a byte further where it is not ASCII; and with none, that the file was rolled back, before
     /// the code where there is one (FEEDBACK108.md, Q-1659; FEEDBACK43.md, Q-495; branch release-097).
+    // tokio-postgres 0.7.19 reads `tcp_user_timeout` as PostgreSQL's own library does, in
+    // milliseconds; 0.7.18 took seconds, so 30000 was over eight hours (pull request 28; branch
+    // deps-december). 0 and less leave it to the system.
+    #[test]
+    fn a_urls_tcp_user_timeout_is_in_milliseconds() {
+        let of = |v: &str| {
+            let c: Result<tokio_postgres::Config, _> = format!("postgres://u@h/d?tcp_user_timeout={v}").parse();
+            c.map(|c| c.get_tcp_user_timeout().copied()).map_err(|_| ())
+        };
+        let ms = |n| Ok(Some(std::time::Duration::from_millis(n)));
+        assert_eq!(of("30000"), ms(30_000));
+        assert_eq!(of("1"), ms(1));
+        assert_eq!(of("0"), Ok(None));
+        assert_eq!(of("-1"), Ok(None));
+        assert_eq!(of("30s"), Err(()));
+        assert_eq!(of(""), Err(()));
+    }
+
     #[test]
     fn a_files_failure_is_placed_by_postgresqls_words() {
         let said = |e: &str| {

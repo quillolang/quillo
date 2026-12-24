@@ -3,7 +3,7 @@ name = "quillo"
 version = "0.9.11"
 edition = "2021"
 # The oldest Rust the locked dependencies build with (Cranelift's); scripts/doctor.sh checks it.
-rust-version = "1.94"
+rust-version = "1.97"
 description = "Quillo: a small web language where routes, payload patterns, HTML and browser components are part of the syntax"
 license = "MIT"
 
@@ -23,7 +23,7 @@ libc = "0.2"
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"], optional = true }
 httparse = "1"
 # Rust in a program: `.qwer` files, built and loaded (src/native.rs).
-libloading = "0.8"
+libloading = "0.9"
 corosensei = "0.3"
 psm = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
@@ -54,7 +54,7 @@ memchr = "2"
 ctrlc = { version = "3", features = ["termination"] }
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended", "v2"] }
 getrandom = "0.2"
-sha2 = "0.10"
+sha2 = "0.11"
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
@@ -88,11 +88,11 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "
 # copy where there is none (Windows, small containers).
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 # Numeric functions compiled to machine code (src/jit.rs).
-cranelift-codegen = { version = "=0.134.4", optional = true }
-cranelift-frontend = { version = "=0.134.4", optional = true }
-cranelift-jit = { version = "=0.134.4", optional = true }
-cranelift-module = { version = "=0.134.4", optional = true }
-cranelift-native = { version = "=0.134.4", optional = true }
+cranelift-codegen = { version = "=0.137.5", optional = true }
+cranelift-frontend = { version = "=0.137.5", optional = true }
+cranelift-jit = { version = "=0.137.5", optional = true }
+cranelift-module = { version = "=0.137.5", optional = true }
+cranelift-native = { version = "=0.137.5", optional = true }
 # Channels and media to pages over WebTransport (HTTP/3 datagrams and streams; see src/wt.rs).
 wtransport = { version = "0.7", optional = true, default-features = false, features = ["aws-lc-rs", "self-signed", "quinn"] }
 quinn = { version = "0.11", optional = true, default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
@@ -158,4 +158,4 @@ strip = true
 # and why are in vendor/wtransport-0.7.2/README-QUILLO.md; drop this once upstream fixes it.
 [patch.crates-io]
 wtransport = { path = "vendor/wtransport-0.7.2" }
-tokio-postgres = { path = "vendor/tokio-postgres-0.7.18" }
+tokio-postgres = { path = "vendor/tokio-postgres-0.7.19" }

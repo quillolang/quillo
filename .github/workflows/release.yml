@@ -35,7 +35,7 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: The release, with the CHANGELOG's section for it as its notes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -77,7 +77,7 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: env.GO == 'true'
         with:
           ref: ${{ env.TAG }}
@@ -121,7 +121,7 @@ jobs:
         run: rm -rf crates/quillo-vault
       - name: Private quillo-vault crate (via deploy key)
         if: env.GO == 'true' && env.HAS_DEPLOY_KEY == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: quillolang/quillo-vault
           ref: ${{ env.VAULT_COMMIT }}
@@ -129,7 +129,7 @@ jobs:
           path: crates/quillo-vault
       - name: Private quillo-vault crate (via VAULT_TOKEN)
         if: env.GO == 'true' && env.HAS_DEPLOY_KEY != 'true' && env.HAS_VAULT_TOKEN == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: quillolang/quillo-vault
           ref: ${{ env.VAULT_COMMIT }}

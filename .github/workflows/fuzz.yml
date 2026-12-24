@@ -27,7 +27,7 @@ jobs:
     env:
       SECONDS_EACH: ${{ github.event.inputs.seconds || '300' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
       - name: cargo-fuzz
         uses: taiki-e/install-action@v2
@@ -48,7 +48,7 @@ jobs:
           shared-key: fuzz
           save-if: ${{ matrix.target == 'parse' }}
       - name: The corpus from the last run
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
@@ -73,13 +73,13 @@ jobs:
         run: cargo fuzz cmin --target "$FUZZ_TRIPLE" ${{ matrix.target }} -- -rss_limit_mb=2048 -timeout=30 || true
       - name: Keep the corpus
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
       - name: Upload what it found
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}
