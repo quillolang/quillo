@@ -2243,7 +2243,17 @@ fn load(path: &Path, o: &RunOptions) -> Result<Option<App>, i32> {
     // A program built with `--binary` was checked as it was built, and is not again
     // (FEEDBACK136.md, Q-2236; branch feedback136). Its tools, if any, `open_door` reads.
     let check = o.static_check && !o.checked && (o.watch || !quillo::binary::checked_as_built(path));
+    // The files as they are read here are what the watcher compares them with: as the check read
+    // them where it stops the load, else as the load itself does (FEEDBACK15.md, Q-098; branch
+    // release-0912).
+    let note = o.watch || o.reload;
+    if note {
+        quillo::error::note_texts();
+    }
     let (checked, mut tried) = quillo::error::noting_reads(|| if check { static_errors(path).map(Some) } else { Ok(o.tools.clone()) });
+    if note && check && checked.is_ok() {
+        quillo::error::note_texts_again();
+    }
     // Under a policy's `check = true`, errors stop the start under --watch too (FEEDBACK82.md,
     // Q-1280, found in review; branch feedback82-85).
     if checked.is_err() && (!o.watch || quillo::policy::get().run.check) {

@@ -492,6 +492,61 @@ fn a_save_right_after_the_start_is_loaded() {
     assert!(until(|| srv.get("/").body == "after"), "{}", srv.log());
 }
 
+// A file saved while the program is starting (its top level may migrate a database, or ask another
+// server) is loaded too, whenever that is: the files were compared with what they were once the
+// server listened. CI saw it in no_check_reloads_what_loads, where the save came between the
+// line that names the port and the reading (FEEDBACK15.md, Q-098; branch release-0912).
+#[test]
+fn a_save_while_the_program_starts_is_loaded() {
+    let slow = |word: &str| {
+        format!("use lib.qwe\nif is_err(read_file(\"data/started\")) {{\n    write_file(\"data/started\", \"yes\")\n    sleep(1500)\n}}\nroute GET / = `{word} ${{word()}}`\n")
+    };
+    for opts in [&["--reload"][..], &["--watch"], &["--reload", "--no-check"], &["--reload", "--instances", "2"]] {
+        for (file, text, wanted) in [("lib.qwe", "fn word() = \"né\"\n".to_string(), "main né"), ("app.qwe", slow("saved"), "saved old")] {
+            let d = folder("save-in-start", &[("app.qwe", &slow("main")), ("lib.qwe", "fn word() = \"old\"\n")]);
+            std::fs::create_dir(d.join("data")).unwrap();
+            let saver = {
+                let d = d.clone();
+                std::thread::spawn(move || {
+                    let begun = until(|| d.join("data/started").exists());
+                    std::fs::write(d.join(file), text).unwrap();
+                    begun
+                })
+            };
+            let srv = run_in(&d, "app.qwe", opts, &[]);
+            assert!(saver.join().unwrap(), "{}", srv.log());
+            assert!(until(|| srv.get("/").body == wanted), "{opts:?} {file}: {}", srv.log());
+        }
+    }
+}
+
+// And a start with no save is not loaded twice, an app.toml, a link and a file past the 1 MiB whose
+// content is compared among its files; a save after it is still one reload.
+#[test]
+fn a_start_with_no_save_is_loaded_once() {
+    let big = format!("fn word() = \"old\"\n// {}\n", "é".repeat(600_000));
+    let d = folder("start-once", &[
+        ("app.qwe", "use lib.qwe\nuse linked.qwe\nroute GET / = word() + other()\n"),
+        ("lib.qwe", &big),
+        ("real.qwe", "fn other() = \"!\"\n"),
+        ("app.toml", "name = \"Once\"\n"),
+        (".env", "A=1\n"),
+    ]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("real.qwe", d.join("linked.qwe")).unwrap();
+    #[cfg(not(unix))]
+    std::fs::copy(d.join("real.qwe"), d.join("linked.qwe")).unwrap();
+    let srv = run_in(&d, "app.qwe", &["--reload"], &[]);
+    // Longer than the watcher's longest wait between two looks.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(srv.get("/").body, "old!");
+    assert!(!srv.log().contains("reloaded"), "{}", srv.log());
+    srv.write("lib.qwe", "fn word() = \"new\"\n");
+    assert!(until(|| srv.get("/").body == "new!"), "{}", srv.log());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(srv.log().matches("quillo: reloaded").count(), 1, "{}", srv.log());
+}
+
 #[test]
 fn a_reload_retires_what_the_old_version_mounted() {
     let d = folder("reload-mount", &[

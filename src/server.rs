@@ -5885,19 +5885,10 @@ struct FileStamp {
 }
 
 fn stamp_of(f: &Path) -> FileStamp {
-    use std::hash::{Hash, Hasher};
     let meta = std::fs::metadata(f).ok();
     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
     let len = meta.as_ref().map_or(0, |m| m.len());
-    let hash = if len <= 1024 * 1024 {
-        std::fs::read(f).map_or(0, |bytes| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            bytes.hash(&mut h);
-            h.finish()
-        })
-    } else {
-        0
-    };
+    let hash = if len <= 1024 * 1024 { std::fs::read(f).map_or(0, |bytes| crate::error::text_print(&bytes)) } else { 0 };
     FileStamp { mtime, len, hash, canon: f.canonicalize().ok() }
 }
 
@@ -6059,10 +6050,11 @@ mod events {
 }
 
 /// The program's files and their times, read now, on the caller's thread, then the loop that
-/// watches them. The server says it is listening only after this, so a file saved after that is
-/// a change however late the watcher's own thread starts: read on that thread, a save made
-/// before it ran was taken for the files as they were, and never loaded (a race CI found in
-/// no_check_reloads_what_loads, after FEEDBACK15.md, Q-098; branch main).
+/// watches them: read on the watcher's own thread, a save made before it ran was taken for the
+/// files as they were, and never loaded (a race CI found in no_check_reloads_what_loads, after
+/// FEEDBACK15.md, Q-098; branch main). Each source's content is the one the program was loaded
+/// from (`error::note_texts`), so that a save made while it was starting is a change too, however
+/// long that took (branch release-0912).
 pub(crate) fn watcher(app: Arc<App>) -> impl FnOnce() + Send + 'static {
     watcher_of(app, Vec::new())
 }
@@ -6071,7 +6063,13 @@ pub(crate) fn watcher(app: Arc<App>) -> impl FnOnce() + Send + 'static {
 /// serve one version (FEEDBACK55.md, Q-841; branch feedback55).
 fn watcher_of(app: Arc<App>, others: Vec<Arc<App>>) -> impl FnOnce() + Send + 'static {
     let files = app.watched_files();
-    let seen = mtimes(&files);
+    let mut seen = mtimes(&files);
+    let loaded = crate::error::noted_texts();
+    for (f, s) in files.iter().zip(&mut seen) {
+        if let Some((len, hash)) = loaded.get(&crate::modules::key(f)) {
+            (s.len, s.hash) = (*len, *hash);
+        }
+    }
     move || watch(app, others, files, seen)
 }
 
@@ -6095,8 +6093,12 @@ fn watch(app: Arc<App>, others: Vec<Arc<App>>, mut files: Vec<PathBuf>, mut seen
         }
     };
     let mut events = open(&files, &served, &mut said);
+    let mut first = true;
     loop {
+        // At once the first time: a file may have been saved while the program was starting, which
+        // no event tells (FEEDBACK15.md, Q-098; branch release-0912).
         match &events {
+            _ if std::mem::take(&mut first) => {}
             Some(ev) => ev.wait(Duration::from_secs(1)),
             None => std::thread::sleep(Duration::from_millis(50)),
         }

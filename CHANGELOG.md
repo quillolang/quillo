@@ -18,6 +18,7 @@
 ### Fixed
 
 - **A value nested thousands of levels deep no longer stops the server** (`FEEDBACK141`, `Q-2300`) where it is written as text, put in markup, a `class` or an island's props, or given to a database. In a function of `parallel` a text stopped it from some 6,500 levels, and markup in any handler from tens of thousands. Each is now written as before, or is an error of its own request. JSON from outside is read to 128 levels, so only a value the program nested itself could do it.
+- **A file saved while the program is starting is loaded**, under `--watch` and `--reload` (`FEEDBACK15`, `Q-098`; found by CI). The watcher compared the files with what they were once the server listened, so a save made before that, during a long migration for one, was served only after the next one. It compares them with what the program was loaded from.
 - **A PostgreSQL schema with an `=` or `>` of its own ahead of `pg_catalog`** in the `search_path` no longer stops the driver from looking up a column's type (tokio-postgres 0.7.19).
 
 ### Security

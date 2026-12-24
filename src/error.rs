@@ -348,6 +348,43 @@ pub fn noting_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<std::path::PathBuf>) {
     (r, files)
 }
 
+/// The length and the print of each source the program was first loaded from, while `note_texts`
+/// asks for them.
+type Texts = std::collections::HashMap<std::path::PathBuf, (u64, u64)>;
+static TEXTS: std::sync::Mutex<Option<Texts>> = std::sync::Mutex::new(None);
+
+/// From here to `noted_texts`, each source read is noted as it was first read: under --watch and
+/// --reload the watcher compares the files with what was loaded. It compared them with what they
+/// were once the server said it was listening, so a file saved while the program was starting, or
+/// in the moment after that line, was never loaded (FEEDBACK15.md, Q-098, found by CI in
+/// no_check_reloads_what_loads; branch release-0912).
+pub fn note_texts() {
+    TEXTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_default();
+}
+
+/// `note_texts`, with what was noted so far forgotten.
+pub fn note_texts_again() {
+    noted_texts();
+    note_texts();
+}
+
+/// What `note_texts` noted, by each file's real path; noting ends.
+pub(crate) fn noted_texts() -> Texts {
+    TEXTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default()
+}
+
+/// A file's content as one number, to tell a changed one: 0 for more than 1 MiB, which is told by
+/// its length and time alone (FEEDBACK31.md, Q-383).
+pub(crate) fn text_print(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    if bytes.len() > 1024 * 1024 {
+        return 0;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
 /// The most of one file Quillo reads whole for a program: a file it uses, its policy, its
 /// app.toml, a style sheet or script of its own.
 pub const MOST_READ: u64 = 64 << 20;
@@ -517,6 +554,9 @@ fn source_text(path: &std::path::Path, regular: bool) -> std::io::Result<String>
         }
     });
     let bytes = if regular { read_bounded(path, MOST_SOURCE)? } else { std::fs::read(path)? };
+    if let Some(noted) = TEXTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        noted.entry(crate::modules::key(path)).or_insert_with(|| (bytes.len() as u64, text_print(&bytes)));
+    }
     if regular {
         if let Some(left) = SOURCE_LEFT.with(|l| l.get()) {
             let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
