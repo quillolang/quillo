@@ -690,6 +690,9 @@ fn check_reads_a_forms_fields() {
         "<form action={add} onsubmit={() => { let r = add(title, 1, true, []); print(r) }}><input name=\"title\" value={title}/></form>",
         "<form action=\"/\"><input name=\"other\" value={title}/></form>",
         "<form onsubmit={() => { title = \"\" }}><input value={title}/></form>",
+        "<form action={add}>{for t in [title] => <p>{t}<input name=\"title\" value={t}/></p>}</form>",
+        // What its spread gives may be an `action`.
+        "<form {...{ id: \"f\" }} onsubmit={() => { add(title, 1, true, []); title = \"\" }}><input value={title}/></form>",
     ] {
         assert_eq!(said(ok), none, "{}", ok);
     }
