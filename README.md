@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.9.13-informational.svg" alt="Version 0.9.13">
+  <img src="https://img.shields.io/badge/version-0.9.14-informational.svg" alt="Version 0.9.14">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -320,16 +320,15 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.59% of lines** run under the tests (142,050 lines, 6,271 not run), **94.86% of
-regions** (339,738, 17,460 not run).
+**Rust: 95.60% of lines** run under the tests (142,064 lines, 6,249 not run), **94.87% of
+regions** (339,758, 17,434 not run).
 **Browser runtime (`src/client/runtime.js`): 99.70% of lines** (8,258 lines, 25 not run).
-Both were measured together for 0.9.13, on macOS, from 6,960 tests with Chrome, PostgreSQL and
-MariaDB included; 87 failed under the run's load and passed run alone, 78 of them because the Mac
-had no shared memory left for one more PostgreSQL. The code of the optional `sqlcipher` build is
-not in these numbers: CI tests it apart. Rust is where 0.9.12 had it (95.59%). It is
-under the 97.90% floor below, as 0.8.23 to 0.9.12 already were: the files with the most lines not
-run are `src/packages.rs` (643), `src/binary.rs` (507), `src/h2srv.rs` (418), `src/check.rs` (357),
-`src/h3srv.rs` (327) and `src/udp.rs` (287).
+Both were measured together for 0.9.14, on macOS, from 6,967 tests with Chrome, PostgreSQL and
+MariaDB included; 4 failed under the run's load and passed run alone. The code of the optional
+`sqlcipher` build is not in these numbers: CI tests it apart. Rust is where 0.9.13 had it
+(95.59%). It is under the 97.90% floor below, as 0.8.23 to 0.9.13 already were: the files with
+the most lines not run are `src/packages.rs` (643), `src/binary.rs` (507), `src/h2srv.rs` (418),
+`src/check.rs` (347), `src/h3srv.rs` (300) and `src/udp.rs` (287).
 
 Rust must stay at **97.90% of lines or above** (the aim is 99%), and runtime.js at
 **99.50% or above** on every change, and every line a change
