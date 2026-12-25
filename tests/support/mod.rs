@@ -24,6 +24,11 @@ pub fn listening(port: u16) -> bool {
 /// (32768 up on Linux, 49152 up on macOS): there, a test waiting for its
 /// server could be given the very port it waits on, and hold it so that the
 /// server cannot listen.
+///
+/// Given once nothing answers on it: a process another test starts as this one looks has a copy of
+/// the listener until it runs its program, so the port answered, or was taken, for a moment more
+/// (1.4 to 5.6% of ports while processes start all the time; two tests of CI's failed by it on one
+/// day; no report; branch test-ports).
 pub fn free_port() -> u16 {
     static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
     loop {
@@ -31,7 +36,14 @@ pub fn free_port() -> u16 {
         let mut given = GIVEN.lock().unwrap();
         if !given.contains(&port) && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
             given.push(port);
-            return port;
+            drop(given);
+            // One that goes on answering is a server started since: another port.
+            for _ in 0..1000 {
+                if TcpStream::connect(("127.0.0.1", port)).is_err() {
+                    return port;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
 }
