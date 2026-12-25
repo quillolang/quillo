@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A call over HTTP/3 keeps an answer that came before the request was all sent** (`FEEDBACK142`, `Q-2301`). A server may answer early, a 413 to a large body for one, and ask the client to stop sending. `http.*` with `http: "3"` made that an error, `Remote reset: 0x0`: each time for a body that Quillo's own server refused, and now and then for a GET.
+- **The server ends such a request with HTTP/3's own code** (`Q-2302`), 0x100 (H3_NO_ERROR); it said 0, which is none.
+- **`timeout` holds while a request is sent over HTTP/3** (`Q-2303`). A server that read nothing could hold a call with a body past it.
+
 ## 0.9.13 (2026-12-25)
 
 ### Added

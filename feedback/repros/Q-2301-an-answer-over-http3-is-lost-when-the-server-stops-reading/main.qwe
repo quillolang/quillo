@@ -1,0 +1,8 @@
+// Q-2301 `http.post` over HTTP/3 is an error, not the server's 413, where the server answers before it has read the whole body
+// mode: script
+// script: steps.sh
+// open-when: over HTTP/3: Remote reset
+// fixed-when: over HTTP/3: 413
+// From FEEDBACK142.md §Q-2301 (found by CI on 0.9.13, e843c80e, as a GET that failed now and then).
+
+route POST /up { return `${len(request.body)}` }

@@ -1060,15 +1060,33 @@ fn h3_call(
         let conn = connected.ok_or_else(|| last_err.unwrap_or_else(|| "cannot connect over HTTP/3".into()))?;
         crate::tls::client_handshake(crate::server::TLS_QUIC);
         let h3_conn = h3_quinn::Connection::new(conn);
-        let (mut driver, mut send_req) = h3::client::new(h3_conn).await.map_err(|e| e.to_string())?;
-        tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
-        let mut req_stream = send_req.send_request(h3_req).await.map_err(|e| e.to_string())?;
-        if let Some(bytes) = payload {
-            req_stream.send_data(bytes).await.map_err(|e| e.to_string())?;
-        }
-        req_stream.finish().await.map_err(|e| e.to_string())?;
+        let sending = async move {
+            let (mut driver, mut send_req) = h3::client::new(h3_conn).await.map_err(|e| e.to_string())?;
+            tokio::spawn(async move {
+                let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            });
+            let mut req_stream = send_req.send_request(h3_req).await.map_err(|e| e.to_string())?;
+            let sent = async {
+                if let Some(bytes) = payload {
+                    req_stream.send_data(bytes).await?;
+                }
+                req_stream.finish().await
+            }
+            .await;
+            match sent {
+                // The server wants no more of the request: it may have answered without the rest,
+                // and that answer is the call's (RFC 9114, 4.1). With none, reading it fails
+                // (FEEDBACK142.md, Q-2301; branch h3-stop).
+                Ok(()) | Err(h3::error::StreamError::RemoteTerminate { .. }) => Ok((send_req, req_stream)),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        // A server that gives no room to send is waited for no longer than one that does not
+        // answer (FEEDBACK142.md, Q-2303; branch h3-stop).
+        let (send_req, mut req_stream) = match tokio::time::timeout(op_timeout(), sending).await {
+            Ok(sent) => sent?,
+            Err(_) => return Err("timed out".into()),
+        };
         let wait = op_timeout();
         if wait.is_zero() {
             return Err("timed out".into());

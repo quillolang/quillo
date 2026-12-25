@@ -325,6 +325,16 @@ mod imp {
         }
     }
 
+    /// A request let go before its end was read (answered already, or too large) is stopped with
+    /// H3_NO_ERROR: quinn's own stop says 0, which is no HTTP/3 code (RFC 9114, 4.1 and 8.1;
+    /// FEEDBACK142.md, Q-2302; branch h3-stop). A request that has all come is told nothing, and a
+    /// code given before stays.
+    impl Drop for FastRecvStream {
+        fn drop(&mut self) {
+            let _ = self.stream.stop(quinn::VarInt::from_u32(Code::H3_NO_ERROR.value() as u32));
+        }
+    }
+
     impl<B: Buf> quic::SendStream<B> for FastSendStream<B> {
         fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
             self.drain_writing();
