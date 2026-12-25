@@ -1576,6 +1576,17 @@ fn q1060_r5_requests_never_wait_for_the_check() {
             let _ = self.0.wait();
         }
     }
+    // A session that starts before the database has its file of system tables reads each of them, this
+    // one too, and would wait for the lock with no end (seen once, on a busy machine): the file first.
+    let made = Instant::now() + Duration::from_secs(30);
+    loop {
+        let out = Command::new(pg.bin.join("psql")).args([url.as_str(), "-XqAt", "-c", "select (pg_stat_file('base/' || oid || '/pg_internal.init', true)).size > 0 from pg_database where datname = current_database()"]).output().unwrap();
+        if String::from_utf8_lossy(&out.stdout).trim() == "t" {
+            break;
+        }
+        assert!(Instant::now() < made, "no file of system tables: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let mut locker = KillLocker(Command::new(pg.bin.join("psql")).args([url.as_str(), "-X", "-q"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap(), None);
     {
         use std::io::Write;

@@ -957,3 +957,97 @@ route POST /else = <html><body><h1>else</h1></body></html>
     assert_eq!(v["target"], false, "{}", v);
     assert_eq!(v["else"], serde_json::json!(["/else", "else"]), "{}", v);
 }
+
+/// A sign-in: the session's cookie goes with the redirect, and with the answer to the runtime.
+#[test]
+fn a_form_signs_a_visitor_in_and_out() {
+    let src = r#"
+server fn sign_in(name: str) {
+    if name == "" { return err("Who?") }
+    set_session({ name })
+    redirect("/me")
+}
+server fn out() { set_session(null) }
+route GET /me = <html><body>{session().name}</body></html>
+"#;
+    let d = dir("sign-in", src);
+    let srv = support::serve_with(&d.join("main.qwe"), &[]);
+    let from = format!("http://127.0.0.1:{}/me", srv.port);
+    let send = |name: &str, script: bool, cookie: &str, who: &str| {
+        let body = String::from_utf8(multipart(&[("name", who)])).unwrap();
+        let mut h = vec![("content-type", MULTI), ("sec-fetch-site", "same-origin"), ("referer", from.as_str())];
+        h.extend(script.then_some(("x-quillo-form", "1")));
+        h.extend((!cookie.is_empty()).then_some(("cookie", cookie)));
+        support::send(srv.port, "POST", &format!("/_quillo/form/{}", name), &h, &body)
+    };
+    for script in [false, true] {
+        let a = send("sign_in", script, "", "ana");
+        if script {
+            assert_eq!((a.status, a.body.as_str()), (200, "{\"go\":\"/me\"}"));
+        } else {
+            assert_eq!((a.status, a.header("location")), (303, Some("/me")));
+        }
+        let cookie = a.header("set-cookie").expect("a session").split(';').next().unwrap().to_string();
+        assert!(support::send(srv.port, "GET", "/me", &[("cookie", &cookie)], "").body.contains("<body>ana"), "{}", cookie);
+        let a = send("out", script, &cookie, "");
+        assert!(a.status < 400 && a.header("set-cookie").is_some_and(|c| c.contains("Max-Age=0")), "{:?}", a.headers);
+        // Refused: no cookie is given.
+        let a = send("sign_in", script, "", "");
+        assert!(a.status == 422 && a.header("set-cookie").is_none(), "{} {:?}", a.status, a.headers);
+    }
+    drop(srv);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The runtime a page with such a form loads names the form key's field; it is kept by browsers as
+/// before, in a mounted program and in development too. A page with a key, and a program's own
+/// script with one, are still not.
+#[test]
+fn the_script_that_sends_a_form_is_kept_and_a_page_with_a_key_is_not() {
+    let part = r#"
+server fn add(text: str) = text
+component F() {
+    state t = ""
+    <form action={add}><input name="text" value={t}/></form>
+}
+view K() = <form idempotent action={add}><input name="text"/></form>
+route GET / = <html><body><F/></body></html>
+route GET /key = respond(200, <html><body><K/></body></html>, { "cache-control": "public, max-age=60" })
+route GET /own.js = respond(200, "const f = '_idempotency_key';", { "cache-control": "public, max-age=60", "content-type": "text/javascript" })
+"#;
+    let d = dir("kept", &format!("mount /inner = \"inner.qwe\"\n{}", part));
+    std::fs::write(d.join("inner.qwe"), part).unwrap();
+    const KEPT: Option<&str> = Some("public, max-age=31536000, immutable");
+    for how in [&[][..], &["--watch"][..]] {
+        let srv = support::serve_with(&d.join("main.qwe"), how);
+        let cache = |url: &str| {
+            let a = support::send(srv.port, "GET", url, &[], "");
+            assert_eq!(a.status, 200, "{}", url);
+            (a.header("cache-control").map(str::to_string), a.body)
+        };
+        for at in ["", "/inner"] {
+            let page = cache(&format!("{}/", at)).1;
+            let mut urls: Vec<String> = page.split('"').filter(|u| u.starts_with(&format!("{}/_quillo/", at)) && u.ends_with(".js")).map(str::to_string).collect();
+            assert!(!urls.is_empty(), "{}", page);
+            // In development the page's script loads the files by name.
+            for u in urls.clone() {
+                let js = cache(&u).1;
+                if let Some(from) = js.split("const at = \"").nth(1).and_then(|r| r.split('"').next()) {
+                    let list = js.split("for (const f of [").nth(1).and_then(|r| r.split(']').next()).unwrap();
+                    urls.extend(list.split(',').map(|f| format!("{}{}", from, f.trim().trim_matches('"'))));
+                }
+            }
+            let mut names_the_field = 0;
+            for u in &urls {
+                let (kept, js) = cache(u);
+                assert_eq!(kept.as_deref(), KEPT, "{} {:?}", u, how);
+                names_the_field += js.contains("_idempotency_key") as u32;
+            }
+            assert!(names_the_field > 0, "{:?}: the script this is about", urls);
+            for u in ["/key", "/own.js"] {
+                assert_eq!(cache(&format!("{}{}", at, u)).0.as_deref(), Some("no-store"), "{}{}", at, u);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

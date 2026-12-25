@@ -340,6 +340,12 @@ pub(crate) fn route_at(it: &Interp, path: &str) -> bool {
     })
 }
 
+/// Whether this is a script Quillo itself serves, here or in a mounted program (under its prefix):
+/// it is the same for every visitor.
+fn own_script(path: &str, resp: &HttpResponse) -> bool {
+    path.contains("/_quillo/") && resp.header("content-type").is_some_and(|c| c.starts_with("text/javascript"))
+}
+
 /// Whether an answer is a page, `text/html` in any case (`Text/HTML` too): a media type's case is
 /// no part of it (RFC 9110 §8.3.1), and a page so marked had none of Quillo's scripts, and none of
 /// its offline marks' hashes in its policy (FEEDBACK67.md, B.2, third review; branch pwa).
@@ -1442,8 +1448,10 @@ impl Interp {
                 }
             }
         }
-        // A page with a key in a form is for this visitor, this once.
-        if resp.header("cache-control").is_some_and(|c| c.contains("public") || c.contains("max-age")) && crate::idempotency::holds_form_key(&resp.body) {
+        // A page with a key in a form is for this visitor, this once. Quillo's own script only names
+        // the field (its `$form` looks for it), so it stays kept: sent `no-store`, every page view
+        // fetched the runtime again (FEEDBACK77.md, Q-1140; branch no-js).
+        if resp.header("cache-control").is_some_and(|c| c.contains("public") || c.contains("max-age")) && !own_script(path, &resp) && crate::idempotency::holds_form_key(&resp.body) {
             resp.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cache-control"));
             resp.headers.push(("cache-control".into(), "no-store".into()));
         }

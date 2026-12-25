@@ -4056,7 +4056,7 @@ In a component and in a view alike; no route is needed.
   `float`, `dec`, `date`, `bool`, a type of yours. What does not fit is said by the field's
   name ("`stars` must be a whole number"), and the function does not run. A field left empty
   is the parameter's default, or null where the type allows it. A box not ticked is false:
-  give a `bool` the default `false` or none. A `list` takes every value of its name (a group
+  give a `bool` the default `false` or none. A `list` takes every value of its name, at most 1,000 (a group
   of boxes, a `<select multiple>`), and a file is its record, as in
   [`request.files`](#routes).
 - What is not typed goes in a hidden field: `<input type="hidden" name="id" value={p.id}/>`

@@ -17,13 +17,13 @@ component Todos(initial: list) {
     state draft = ""
     state status = "idle"
     <div #todos>
-        <form @submit={() => {
+        <form action={save} @submit={() => {
             status = "saving"
             items = save(draft)
             draft = ""
             status = "saved"
         }}>
-            <input.draft bind:value={draft}/>
+            <input.draft name="text" bind:value={draft}/>
             <button>Add</button>
         </form>
         <ul>{for t in items => <li key={t}>{t}</li>}</ul>

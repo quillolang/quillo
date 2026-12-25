@@ -616,11 +616,12 @@ fn first_page(d: &Path) -> (u16, String) {
 
 // Q-1030: `quillo new` wrote `@submit`, `bind:value`, `@change` and `@click`, which the guide no
 // longer shows; both templates now write `onsubmit`, `value={draft}`, `onchange` and `onclick`,
-// still check clean and serve.
+// still check clean and serve. The form names the server function too, and its field that function's
+// parameter, so that it adds without JavaScript (FEEDBACK77.md, Q-1140; branch no-js).
 #[test]
 fn quillo_new_writes_the_guides_spelling_and_still_checks_and_serves() {
     let d = support::temp_dir("f7281-new");
-    for (args, wants) in [(&["todo"][..], &["<form onsubmit={", "<input value={draft}", "onchange={() => show(toggle(t.id))}"][..]), (&["mini", "--minimal"][..], &["<button onclick={() => { count += 1 }}>"][..])] {
+    for (args, wants) in [(&["todo"][..], &["<form action={add_todo} onsubmit={", "<input name=\"text\" value={draft}", "onchange={() => show(toggle(t.id))}"][..]), (&["mini", "--minimal"][..], &["<button onclick={() => { count += 1 }}>"][..])] {
         let p = made(&d, args);
         let mut files = Vec::new();
         walk(&p, &mut files);
