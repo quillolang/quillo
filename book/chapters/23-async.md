@@ -22,12 +22,12 @@ component Notes() {
     state notes = load_notes()          // runs on the server during SSR
     state draft = ""
     state problem = null
-    <form onsubmit={() => {
+    <form action={add_note} onsubmit={() => {   // the action: for a browser without JavaScript
         let r = add_note(draft)          // calls the server; UI stays responsive
         if is_err(r) { problem = r.error } else { notes = r; draft = ""; problem = null }
     }}>
         <ul>{for n in notes => <li key={n.id}>{n.text}</li>}</ul>
-        <input value={draft}/>
+        <input name="text" value={draft}/>
         <p>{problem}</p>
     </form>
 }

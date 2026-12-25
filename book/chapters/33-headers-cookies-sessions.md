@@ -369,25 +369,18 @@ server fn save_note(text: str) -> map {
 is set on the answer to the call, and the pages the visitor opens next carry it.
 
 ```quillo
-server fn sign_in(email: str, password: str) -> map {
+server fn sign_in(email: str, password: str) {
     let user = db.one("select * from users where email = ?", email)
     let ok = crypto.verify_password(password, user.password_hash)
     if user == null || !ok { return err("Wrong email or password") }
     set_session({ user: user.id })
-    { name: user.name }
+    redirect("/")
 }
 
 component LoginForm() {
-    state email = ""
-    state password = ""
-    state problem = null
-    <form onsubmit={() => {
-        let r = sign_in(email, password)
-        if is_err(r) { problem = r.error } else { navigate("/") }
-    }}>
-        <input name="email" value={email}/>
-        <input name="password" type="password" value={password}/>
-        <p.hint>{problem}</p>
+    <form action={sign_in}>                    // works without JavaScript too
+        <input name="email"/>
+        <input name="password" type="password"/>
         <button>Sign in</button>
     </form>
 }

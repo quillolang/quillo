@@ -5,8 +5,8 @@
 > built-in SQLite. There is no package file, no build step and no JavaScript to write.
 > `quillo run` serves the program; `quillo check` checks it without running it.
 
-This is for Quillo 0.9.12. Features marked *(since 0.7)* came in 0.7.0. On an older release,
-read its own: https://quillolang.org/v0.9.11/llms.txt, https://quillolang.org/v0.9.10/llms.txt, https://quillolang.org/v0.9.9/llms.txt, https://quillolang.org/v0.9.8/llms.txt, https://quillolang.org/v0.9.7/llms.txt, https://quillolang.org/v0.9.6/llms.txt, https://quillolang.org/v0.9.5/llms.txt, https://quillolang.org/v0.9.4/llms.txt, https://quillolang.org/v0.9.3/llms.txt, https://quillolang.org/v0.9.2/llms.txt, https://quillolang.org/v0.9.1/llms.txt, https://quillolang.org/v0.9.0/llms.txt, https://quillolang.org/v0.8.30/llms.txt, https://quillolang.org/v0.8.29/llms.txt, https://quillolang.org/v0.8.28/llms.txt, https://quillolang.org/v0.8.27/llms.txt, https://quillolang.org/v0.8.26/llms.txt, https://quillolang.org/v0.8.25/llms.txt, https://quillolang.org/v0.8.24/llms.txt, https://quillolang.org/v0.8.23/llms.txt, https://quillolang.org/v0.8.22/llms.txt, https://quillolang.org/v0.8.21/llms.txt, https://quillolang.org/v0.8.20/llms.txt, https://quillolang.org/v0.8.19/llms.txt, https://quillolang.org/v0.8.18/llms.txt, https://quillolang.org/v0.8.17/llms.txt, https://quillolang.org/v0.8.16/llms.txt, https://quillolang.org/v0.8.15/llms.txt, https://quillolang.org/v0.8.14/llms.txt, https://quillolang.org/v0.8.13/llms.txt, https://quillolang.org/v0.8.12/llms.txt, https://quillolang.org/v0.8.11/llms.txt, https://quillolang.org/v0.8.10/llms.txt, https://quillolang.org/v0.8.9/llms.txt, https://quillolang.org/v0.8.8/llms.txt, https://quillolang.org/v0.8.7/llms.txt, https://quillolang.org/v0.8.6/llms.txt, https://quillolang.org/v0.8.5/llms.txt, https://quillolang.org/v0.8.4/llms.txt, https://quillolang.org/v0.8.3/llms.txt,
+This is for Quillo 0.9.13. Features marked *(since 0.7)* came in 0.7.0. On an older release,
+read its own: https://quillolang.org/v0.9.12/llms.txt, https://quillolang.org/v0.9.11/llms.txt, https://quillolang.org/v0.9.10/llms.txt, https://quillolang.org/v0.9.9/llms.txt, https://quillolang.org/v0.9.8/llms.txt, https://quillolang.org/v0.9.7/llms.txt, https://quillolang.org/v0.9.6/llms.txt, https://quillolang.org/v0.9.5/llms.txt, https://quillolang.org/v0.9.4/llms.txt, https://quillolang.org/v0.9.3/llms.txt, https://quillolang.org/v0.9.2/llms.txt, https://quillolang.org/v0.9.1/llms.txt, https://quillolang.org/v0.9.0/llms.txt, https://quillolang.org/v0.8.30/llms.txt, https://quillolang.org/v0.8.29/llms.txt, https://quillolang.org/v0.8.28/llms.txt, https://quillolang.org/v0.8.27/llms.txt, https://quillolang.org/v0.8.26/llms.txt, https://quillolang.org/v0.8.25/llms.txt, https://quillolang.org/v0.8.24/llms.txt, https://quillolang.org/v0.8.23/llms.txt, https://quillolang.org/v0.8.22/llms.txt, https://quillolang.org/v0.8.21/llms.txt, https://quillolang.org/v0.8.20/llms.txt, https://quillolang.org/v0.8.19/llms.txt, https://quillolang.org/v0.8.18/llms.txt, https://quillolang.org/v0.8.17/llms.txt, https://quillolang.org/v0.8.16/llms.txt, https://quillolang.org/v0.8.15/llms.txt, https://quillolang.org/v0.8.14/llms.txt, https://quillolang.org/v0.8.13/llms.txt, https://quillolang.org/v0.8.12/llms.txt, https://quillolang.org/v0.8.11/llms.txt, https://quillolang.org/v0.8.10/llms.txt, https://quillolang.org/v0.8.9/llms.txt, https://quillolang.org/v0.8.8/llms.txt, https://quillolang.org/v0.8.7/llms.txt, https://quillolang.org/v0.8.6/llms.txt, https://quillolang.org/v0.8.5/llms.txt, https://quillolang.org/v0.8.4/llms.txt, https://quillolang.org/v0.8.3/llms.txt,
 https://quillolang.org/v0.8.2/llms.txt, https://quillolang.org/v0.8.1/llms.txt,
 https://quillolang.org/v0.8.0/llms.txt, https://quillolang.org/v0.7.0/llms.txt or
 https://quillolang.org/v0.6.0/llms.txt.
@@ -318,19 +318,23 @@ server fn list_tasks() -> list with db = db.query("select * from tasks order by 
 
 component Tasks() {
     state items = live(list_tasks)     // runs again when the tasks table changes, on every page
-    state draft = ""
-    state problem = null
-    <form onsubmit={() => {
-        let r = add_task(draft)
-        if is_err(r) { problem = r.error } else { draft = "" }
-    }}>
-        <input value={draft} aria-label="New task"/>
-        {problem && <p>{problem}</p>}
+    <div>
         <ul>{for t in items ?? [] => <li key={t.id}>{t.text}</li>}</ul>
-    </form>
+        <form action={add_task}>
+            <input name="text" aria-label="New task"/>
+            <button>Add</button>
+        </form>
+    </div>
 }
 ```
 
+- `<form action={add_task}>` *(since 0.9.13)* names a `server fn`, whose parameters are the
+  form's fields by `name`, each made its parameter's type. It works with and without
+  JavaScript: the page stays (without, it is drawn again), the text fields are emptied, an
+  `err(...)` is shown by the button, a `redirect(...)` is followed. For more than that, its
+  answer in a state for one, add an `onsubmit`, which runs instead where there is
+  JavaScript. A form with only an `onsubmit` that calls a `server fn` reloads the page
+  without it; `quillo check` warns.
 - `live(load, ...args)` passes the arguments after `load` to it one by one, and runs it
   again when one changes: `state found = live(search, q)` for `server fn search(q: str)`,
   not `live(search, [q])`.

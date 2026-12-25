@@ -429,11 +429,10 @@ server fn add_todo(text: str) -> map = db.exec("insert into todos (text) values 
 
 component Todos() {
     state todos = live(load_todos)      // every open page sees new todos
-    state draft = ""
     <div>
         <ul>{for t in todos => <li key={t.id}>{t.text}</li>}</ul>
-        <form onsubmit={() => { add_todo(draft); draft = "" }}>
-            <input value={draft} placeholder="Add a todo"/>
+        <form action={add_todo}>
+            <input name="text" placeholder="Add a todo"/>
         </form>
     </div>
 }

@@ -1997,7 +1997,7 @@ In a component and in a view alike; no route is needed.
 read without any. Give what changes the page an address: a link for a tab, a page number or
 a filter (`<a href="?tab=b">`, read with `url().query`), a `<form>` with no `action` for a
 search. Use a form as above for what writes, `<details>` for what opens, and keep what must
-last between pages, a cart, in the [session](#sessions) rather than in a state.
+last between pages, a cart, in the [session](#cookies-and-sessions) rather than in a state.
 
 **The latest call wins.** A handler can run again before its call has answered (a
 letter typed in a search box, a second click), and answers come back in any order. An

@@ -178,6 +178,28 @@ server fn sign_up(input: Signup) -> Signup ! list with db {
   it shows its own. `quillo check` holds the function to it: a `?` that would pass on an
   error of another kind is reported before the program runs.
 
+## Without JavaScript
+
+The form above needs JavaScript: its rules run in the browser, and `sign_up` takes a record,
+which a form's fields alone do not make. Give it an `action` as well, a `server fn` with one
+parameter for each field, and it works in a browser that runs none *(since 0.9.13)*. The
+same `sign_up` decides:
+
+```quillo
+server fn sign_up_form(name: str, email: str, plan: str = "free", seats: int = 1) {
+    let draft = Signup({ name, email, plan, seats })
+    if is_err(draft) { return draft }
+    let r = sign_up(draft)
+    if is_err(r) { return err(join(map(r.error, (p) => p.message), ". ")) }
+    redirect("/")
+}
+```
+
+The form's first line becomes `<form.signup action={sign_up_form} onsubmit={() => {`. With
+JavaScript the `onsubmit` runs, as before. Without it the browser posts the form, and
+what is wrong is said on a page with a link back. See
+[Server functions](#server-functions).
+
 ## What the server answers
 
 The page's call is `POST /_quillo/rpc/sign_up`. This is what callers that skip the page
