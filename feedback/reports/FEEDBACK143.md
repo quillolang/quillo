@@ -117,13 +117,15 @@ Over HTTP/1.1 the request was answered after 3,014 ms. Over HTTP/2 it had an emp
 
 | Impact | |
 |---|---|
-| **Functionality** | A stop waits for these requests too. `--drain` holds for them. Answers with no end of their own (a channel's events) are ended |
+| **Functionality** | A stop waits for these requests too. `--drain` holds for them. A stream's `send` fails, and a page waiting for a change is not waited for, both as over HTTP/1.1 |
 | **User** | Before: each restart of a server could cut off a visitor's request over HTTP/2 or HTTP/3 |
 | **Requests** | The connection is told with a GOAWAY and takes no new requests |
 | **Security** | No change. A client that takes nothing holds a stop for at most five minutes, or `--drain` |
 
 **Recommendation:** wait, as already decided for HTTP/1.1. The trade-off: a stop may take longer.
-**Fixed** (branch `h2-waits`).
+**Fixed** (branch `h2-waits`). The first version waited for too much: with one page waiting for a change
+over HTTP/2, a stop took 23.6 s. No test failed. It was found by asking why some of the new lines ran in no
+test.
 
 ### Q-2309. A test of the offline pages fails on a busy machine
 
@@ -145,8 +147,10 @@ at once. The test counted that as one more try.
 **Recommendation:** leave those out of the count, in the test. The five tries are still counted
 exactly. **Fixed** (branch `h2-waits`).
 
-Tests: `tests/feedback143.rs`, over HTTP/2 and HTTP/3 (12 tests; 10 of the first 11 fail on 0.9.14, and
-the other holds what must keep working).
+Tests: `tests/feedback143.rs`, over HTTP/2 and HTTP/3 (17 tests; 10 of the
+first 11 fail on 0.9.14), and one in `src/h2srv.rs`. The stand-in server of a TLS test in
+`tests/feedback123_130.rs` closed its socket too early, and failed 28 runs of 480 on a busy machine, on
+0.9.14 as well. It waits for its client now: 0 of 480.
 
 ### What it costs
 

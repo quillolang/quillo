@@ -1483,10 +1483,9 @@ pub(crate) fn hand_request(apps: &[Arc<App>], start: usize, f: Handed) -> Result
     };
     let to = (0..apps.len()).filter_map(of).find(|(_, _, b)| free(b)).or_else(|| (0..apps.len()).find_map(of));
     let Some((_, inbox, _)) = to else { return Err(f) };
-    match lock(&inbox.requests).as_mut() {
-        Some(waiting) => waiting.push(f),
-        None => return Err(f),
-    }
+    let mut requests = lock(&inbox.requests);
+    let Some(waiting) = requests.as_mut() else { return Err(f) };
+    waiting.push(f);
     let _ = inbox.waker.wake();
     Ok(())
 }

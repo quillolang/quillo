@@ -31,9 +31,10 @@ pub(crate) enum OutMsg {
         status: u16,
         headers: Vec<(String, String)>,
         end: bool,
-        /// Has no end of its own (a channel's events): a stop does not wait for it.
-        lasting: bool,
     },
+    /// First, where another thread makes the answer when it will: a stop waits for it only once it
+    /// has begun, not for a page that waits up to 25 s for a change (`/_quillo/live`).
+    Waits,
     Data(Bytes),
     Trailers(Vec<(String, String)>),
     Abort,
@@ -238,7 +239,7 @@ impl<'a, S> LazySink<'a, S> {
             (self.starter)(stream, rx);
         }
         if let Some((status, headers)) = self.head.take() {
-            let _ = tx.send(OutMsg::Head { status, headers, end: false, lasting: false });
+            let _ = tx.send(OutMsg::Head { status, headers, end: false });
         }
         if !self.buf.is_empty() {
             let data = std::mem::take(&mut self.buf);
@@ -858,12 +859,12 @@ fn answered<S>(answer: Answer, sink: &mut LazySink<'_, S>, head_req: bool) -> Op
             let (tx, rx) = out_queue();
             let _in = sink.rt.as_ref().map(|h| h.enter());
             (sink.starter)(stream, rx);
+            tx.send(OutMsg::Waits);
             let Ok((ours, theirs)) = local_pair() else {
                 tx.send(OutMsg::Head {
                     status: 500,
                     headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
                     end: false,
-                    lasting: false,
                 });
                 tx.send(OutMsg::Data(Bytes::from_static(b"no pipe for the answer\n")));
                 return None;
@@ -880,13 +881,11 @@ fn answered<S>(answer: Answer, sink: &mut LazySink<'_, S>, head_req: bool) -> Op
 /// long as it lasted (FEEDBACK143.md, Q-2304 and Q-2306; branch h2-waits).
 async fn relay_detached(pipe: Pipe, tx: OutTx, head_req: bool) {
     use tokio::io::AsyncReadExt;
-    if pipe.set_nonblocking(true).is_err() {
-        return;
-    }
     #[cfg(unix)]
-    let Ok(mut pipe) = tokio::net::UnixStream::from_std(pipe) else { return };
+    use tokio::net::UnixStream as Ours;
     #[cfg(not(unix))]
-    let Ok(mut pipe) = tokio::net::TcpStream::from_std(pipe) else { return };
+    use tokio::net::TcpStream as Ours;
+    let Ok(mut pipe) = pipe.set_nonblocking(true).and_then(|()| Ours::from_std(pipe)) else { return };
     let mut buf = Vec::with_capacity(PIPED);
     let head_end = loop {
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -903,43 +902,20 @@ async fn relay_detached(pipe: Pipe, tx: OutTx, head_req: bool) {
     };
     let status = resp.code.unwrap_or(200);
     let mut raw_headers = Vec::new();
-    let mut chunked = false;
     for h in resp.headers.iter() {
         let name = h.name.to_ascii_lowercase();
         let val = String::from_utf8_lossy(h.value).into_owned();
-        if name == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-            chunked = true;
-        }
         raw_headers.push((name, val));
     }
     let headers = clean_h2_headers(&raw_headers, None);
     let bodyless = head_req || status < 200 || status == 204 || status == 205 || status == 304;
-    let lasting = !raw_headers.iter().any(|(k, _)| k == "content-length");
-    if !tx.send(OutMsg::Head { status, headers, end: bodyless, lasting }) || bodyless {
+    if !tx.send(OutMsg::Head { status, headers, end: bodyless }) || bodyless {
         return;
     }
     buf.drain(..head_end);
     loop {
-        if chunked {
-            loop {
-                let Some(nl) = buf.windows(2).position(|w| w == b"\r\n") else { break };
-                let line = String::from_utf8_lossy(&buf[..nl]);
-                let size_hex = line.split(';').next().unwrap_or("").trim();
-                let Ok(size) = usize::from_str_radix(size_hex, 16) else { return };
-                if size == 0 {
-                    return;
-                }
-                let need = nl + 2 + size + 2;
-                if buf.len() < need {
-                    break;
-                }
-                let data = Bytes::copy_from_slice(&buf[nl + 2..nl + 2 + size]);
-                buf.drain(..need);
-                if !tx.data(data).await {
-                    return;
-                }
-            }
-        } else if !buf.is_empty() && !tx.data(Bytes::from(std::mem::replace(&mut buf, Vec::with_capacity(PIPED)))).await {
+        // Its length is known, or its end is the pipe's: nothing here is sent in chunks.
+        if !buf.is_empty() && !tx.data(Bytes::from(std::mem::replace(&mut buf, Vec::with_capacity(PIPED)))).await {
             return;
         }
         // Its client gone, the pipe is closed, which ends what writes on it.
@@ -1286,17 +1262,15 @@ impl Drop for OpenGuard {
     }
 }
 
-/// Done once the server stops, for an answer with no end of its own (`lasting`); never for others.
-pub(crate) async fn ended_by_stop(lasting: bool) {
-    if !lasting {
-        return std::future::pending().await;
-    }
+/// Done once the server stops, and an answer about to begin (a file's) has had time to.
+pub(crate) async fn stopped() {
     let stop = crate::httpd::stop_notice().notified();
     tokio::pin!(stop);
     stop.as_mut().enable();
     if !crate::httpd::stopping() {
         stop.await;
     }
+    tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
 /// A request counted among its connection's until its answer is sent, and among those a stop
@@ -1310,17 +1284,19 @@ impl ActiveStreamGuard {
         ActiveStreamGuard(active.clone(), true)
     }
 
-    /// A stop does not wait for this one: it has no end of its own.
-    pub(crate) fn lasting(&mut self) {
-        if std::mem::replace(&mut self.1, false) {
-            OWED.fetch_sub(1, Ordering::SeqCst);
-        }
+    /// Whether a stop waits for this one (`OutMsg::Waits`).
+    pub(crate) fn owe(&mut self, owed: bool) {
+        match (std::mem::replace(&mut self.1, owed), owed) {
+            (false, true) => OWED.fetch_add(1, Ordering::SeqCst),
+            (true, false) => OWED.fetch_sub(1, Ordering::SeqCst),
+            _ => 0,
+        };
     }
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        self.lasting();
+        self.owe(false);
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -1727,7 +1703,17 @@ async fn pump_h2_stream(
     is_tls: bool,
     mut active: ActiveStreamGuard,
 ) {
-    match rx.recv().await {
+    let mut first = rx.recv().await;
+    if let Some(OutMsg::Waits) = first {
+        active.owe(false);
+        first = tokio::select! {
+            m = rx.recv() => m,
+            _ = std::future::poll_fn(|cx| respond.poll_reset(cx)) => return,
+            _ = stopped() => return,
+        };
+        active.owe(true);
+    }
+    match first {
         Some(OutMsg::Complete { status, headers, body, trailers }) => {
             let Some(h2_resp) = build_h2_response(status, headers, is_tls) else {
                 let _ = send_simple(respond, 500, "invalid headers\n");
@@ -1745,10 +1731,7 @@ async fn pump_h2_stream(
                 let _ = send.send_trailers(to_trailer_map(trailers));
             }
         }
-        Some(OutMsg::Head { status, headers, end, lasting }) => {
-            if lasting {
-                active.lasting();
-            }
+        Some(OutMsg::Head { status, headers, end }) => {
             let Some(h2_resp) = build_h2_response(status, headers, is_tls) else {
                 let _ = send_simple(respond, 500, "invalid headers\n");
                 return;
@@ -1758,8 +1741,6 @@ async fn pump_h2_stream(
                 return;
             }
             let mut sent_end = false;
-            let stop = ended_by_stop(lasting);
-            tokio::pin!(stop);
             let mut tiny = Tiny::default();
             loop {
                 // A client that goes while nothing is sent (an event stream) is seen at once, not at
@@ -1768,7 +1749,6 @@ async fn pump_h2_stream(
                     biased;
                     next = rx.recv() => next,
                     _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => return,
-                    _ = &mut stop => break,
                 };
                 let Some(msg) = next else { break };
                 match msg {
@@ -1845,7 +1825,7 @@ async fn pump_h2_stream(
                         sent_end = true;
                         break;
                     }
-                    OutMsg::Head { .. } | OutMsg::Complete { .. } => {}
+                    OutMsg::Head { .. } | OutMsg::Complete { .. } | OutMsg::Waits => {}
                 }
             }
             if !sent_end {
@@ -1916,4 +1896,62 @@ fn ours_to_tcp(s: Pipe) -> std::net::TcpStream {
 #[cfg(not(unix))]
 fn ours_to_tcp(s: Pipe) -> std::net::TcpStream {
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Q-2306 (FEEDBACK143.md; branch h2-waits): with no event loop to give a request to, as when the
+    // server is stopping and they have ended, it is answered where it is; and one whose client went
+    // as it waited to be given does not run.
+    #[test]
+    fn a_request_given_to_no_loop_is_answered_here() {
+        let run = || {
+            let d = std::env::temp_dir().join(format!("quillo-h2srv-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            let path = d.join("main.qwe");
+            std::fs::write(&path, "let ran = 0\nroute writes GET /n {\n    ran = ran + 1\n    return str(ran)\n}\nroute GET /s = stream((send) => { for i in range(3) { send(repeat(str(i), 9000)) } })\n").unwrap();
+            let mut interp = crate::Interp::new(&d);
+            let shared = interp.shared.clone();
+            interp.load_file(&path).map_err(|e| e.to_string()).unwrap();
+            let app = App::new(crate::server::Loaded::Ready(interp), shared, &path, &d, false);
+            app.shared().gil.release();
+            let apps = [Arc::new(app)];
+            let ask = |url: &str, method: &str| HttpRequest { method: method.into(), url: url.into(), headers: Vec::new(), body: Vec::new(), remote: "127.0.0.1".into() };
+            static SENT: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+            let sends: fn((), OutRx) = |(), mut rx| {
+                tokio::spawn(async move {
+                    while let Some(m) = rx.recv().await {
+                        if let OutMsg::Data(b) = m {
+                            SENT.lock().unwrap().extend_from_slice(&b);
+                        }
+                    }
+                });
+            };
+            let (here, back, lost): (Gone<()>, Gone<()>, Gone<()>) = (|_, _| Poll::Pending, |_, _| Poll::Ready(true), |_, _| Poll::Ready(false));
+            let body = |r: Option<DirectResult<()>>| match r {
+                Some(DirectResult::Complete { msg: OutMsg::Complete { status, body, .. }, .. }) => Some((status, String::from_utf8(body.to_vec()).unwrap())),
+                _ => None,
+            };
+            crate::driver::runtime().block_on(async {
+                assert_eq!(body(run_on_loop(&apps, 0, ask("/n", "GET"), (), sends, here).await), Some((200, "1".into())));
+                assert_eq!(body(run_on_loop(&apps, 0, ask("/n", "GET"), (), sends, back).await), None);
+                assert_eq!(body(run_on_loop(&apps, 0, ask("/n", "GET"), (), sends, lost).await), None);
+                assert_eq!(body(run_on_loop(&apps, 0, ask("/n", "GET"), (), sends, here).await), Some((200, "2".into())));
+                assert!(matches!(run_on_loop(&apps, 0, ask("/s", "GET"), (), sends, here).await, Some(DirectResult::Streamed)));
+                for _ in 0..500 {
+                    if SENT.lock().unwrap().len() == 27_000 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(*SENT.lock().unwrap(), [vec![b'0'; 9000], vec![b'1'; 9000], vec![b'2'; 9000]].concat());
+            });
+            // A wait with no runtime of this thread's: on the drivers'.
+            assert_eq!(wait_here(async { 7 }), 7);
+            let _ = std::fs::remove_dir_all(&d);
+        };
+        std::thread::Builder::new().stack_size(crate::server::WORKER_STACK).spawn(run).unwrap().join().unwrap();
+    }
 }

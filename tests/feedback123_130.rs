@@ -4905,6 +4905,11 @@ route POST / = "peer"
                     let _ = tls.flush();
                     conn.send_close_notify();
                     let _ = conn.complete_io(&mut sock);
+                    // Closed once the client has: with something of its still to come, the system
+                    // resets the connection, and the answer is lost on the way (found with
+                    // FEEDBACK143.md on a busy machine, one run in six; branch h2-waits).
+                    let _ = sock.shutdown(std::net::Shutdown::Write);
+                    while matches!(sock.read(&mut buf), Ok(1..)) {}
                 });
             }
         });

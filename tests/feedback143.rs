@@ -22,6 +22,7 @@ let ran = 0
 let kept = crypto.hash_password("right")
 route GET / = "home"
 route GET /big = file("big.bin")
+route GET /page/n:int = repeat("0123456789", n)
 route writes GET /made-of/n:int = stream((send) => {
     made = 0
     for i in range(n) {
@@ -691,4 +692,120 @@ fn a_stop_waits_for_requests_in_progress() {
             }
         });
     }
+}
+
+/// Q-2308: a page that waits for a change (up to 25 s, where its browser has no WebSocket) holds up
+/// no stop, as over HTTP/1.1; found in review, where a stop took 23.6 s.
+#[cfg(unix)]
+#[test]
+fn a_page_waiting_for_a_change_holds_up_no_stop() {
+    for over in BOTH {
+        let d = folder(&format!("stop-live-{:?}", over));
+        let (mut g, port) = start(&d, &[], &[]);
+        on(async {
+            let c = Client::open(over, port).await;
+            let now: serde_json::Value = serde_json::from_str(&c.get("/_quillo/live?since=0").await).unwrap();
+            let mut waits = c.ask("GET", &format!("/_quillo/live?since={}&s={}", now["seq"], now["server"].as_str().unwrap())).await;
+            tokio::time::timeout(Duration::from_millis(700), waits.head()).await.expect_err("it did not wait");
+            // SAFETY: a signal to the server this test started.
+            unsafe { libc::kill(g.0.id() as i32, libc::SIGTERM) };
+            let from = Instant::now();
+            while g.0.try_wait().unwrap().is_none() {
+                assert!(from.elapsed() < Duration::from_secs(15), "{:?}: the stop waits for the page", over);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+    }
+}
+
+/// Q-2308: and one whose client leaves as it waits is let go of, others being answered.
+#[test]
+fn a_page_that_leaves_while_it_waits_is_let_go() {
+    for over in BOTH {
+        let d = folder(&format!("live-gone-{:?}", over));
+        let (_g, port) = start(&d, &[], &[]);
+        on(async {
+            let c = Client::open(over, port).await;
+            let now: serde_json::Value = serde_json::from_str(&c.get("/_quillo/live?since=0").await).unwrap();
+            let mut waits = c.ask("GET", &format!("/_quillo/live?since={}&s={}", now["seq"], now["server"].as_str().unwrap())).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            waits.take_back();
+            assert_eq!(c.get("/").await, "home");
+            drop(waits);
+            assert_eq!(c.get("/wait/200/3").await, "waited 3");
+        });
+    }
+}
+
+/// Q-2304: a whole answer of every size comes whole: at 16 KB HTTP/3 sends in another way, and in
+/// pieces of 32 KB past it. One more or less, none, and one of several MB.
+#[test]
+fn whole_answers_of_every_size() {
+    for over in BOTH {
+        let d = folder(&format!("sizes-{:?}", over));
+        let (_g, port) = start(&d, &[], &[]);
+        on(async {
+            let c = Client::open(over, port).await;
+            for n in [0, 1, 1638, 1639, 3276, 3277, 6553, 6554, 400_000] {
+                assert!(c.get(&format!("/page/{}", n)).await == "0123456789".repeat(n), "{:?}: {} bytes", over, n * 10);
+            }
+        });
+    }
+}
+
+/// Q-2304: a client that takes nothing for 30 s is cut off, and what was made for it stops.
+#[test]
+fn a_client_that_takes_nothing_is_cut_off() {
+    let waits: Vec<_> = BOTH
+        .into_iter()
+        .map(|over| {
+            std::thread::spawn(move || {
+                let d = folder(&format!("nothing-{:?}", over));
+                let (_g, port) = start(&d, &[], &[]);
+                on(async {
+                    let (a, b) = (Client::open(over, port).await, Client::open(over, port).await);
+                    // A stream, and a page made whole: each on a connection of its own.
+                    let mut stream = a.ask("GET", "/made-of/600").await;
+                    let mut page = b.ask("GET", "/page/2000000").await;
+                    assert_eq!(stream.head().await, Ok(200));
+                    assert_eq!(page.head().await, Ok(200));
+                    tokio::time::sleep(Duration::from_secs(36)).await;
+                    let c = Client::open(over, port).await;
+                    assert!(c.get("/made").await.parse::<usize>().unwrap() < 200);
+                    for (which, s) in [("stream", &mut stream), ("page", &mut page)] {
+                        let got = tokio::time::timeout(Duration::from_secs(30), s.rest()).await.expect("neither more nor an end");
+                        assert!(got.is_err(), "{:?}: the {} went on after 36 s: {} bytes", over, which, got.unwrap().len());
+                    }
+                });
+            })
+        })
+        .collect();
+    for w in waits {
+        w.join().unwrap();
+    }
+}
+
+/// Q-2307: an idle HTTP/2 client that does not even answer the server's GOAWAY is closed too.
+#[test]
+fn an_idle_client_that_answers_nothing_is_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let d = folder("mute");
+    let (_g, port) = start(&d, &[("QUILLO_IDLE_MS_FOR_TESTS", "1000")], &[]);
+    on(async {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut t = tokio_rustls::TlsConnector::from(Arc::new(tls(b"h2"))).connect(name, tcp).await.unwrap();
+        // The preface and empty settings, and never a word more, the PING after a GOAWAY included.
+        t.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00").await.unwrap();
+        let mut all = Vec::new();
+        let end = tokio::time::timeout(Duration::from_secs(90), t.read_to_end(&mut all)).await;
+        assert!(end.is_ok(), "still open after 90 s");
+        // A GOAWAY (type 7) came first.
+        let (mut at, mut types) = (0, Vec::new());
+        while at + 9 <= all.len() {
+            types.push(all[at + 3]);
+            at += 9 + ((all[at] as usize) << 16 | (all[at + 1] as usize) << 8 | all[at + 2] as usize);
+        }
+        assert!(types.contains(&7), "{:?}", types);
+    });
 }

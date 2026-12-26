@@ -943,7 +943,23 @@ mod imp {
         T::RecvStream: Send,
         T::SendStream: Send,
     {
-        match rx.recv().await {
+        let mut first = rx.recv().await;
+        if let Some(OutMsg::Waits) = first {
+            active.owe(false);
+            first = tokio::select! {
+                m = rx.recv() => m,
+                _ = async { left.as_mut().expect("asked").await }, if left.is_some() => {
+                    *left = None;
+                    return;
+                }
+                _ = crate::h2srv::stopped() => {
+                    *left = None;
+                    return;
+                }
+            };
+            active.owe(true);
+        }
+        match first {
             Some(OutMsg::Complete { status, headers, body, trailers }) => {
                 let Some(h3_resp) = build_h3_response(status, headers) else {
                     let _ = send_simple(stream, 500, "invalid headers\n").await;
@@ -961,10 +977,7 @@ mod imp {
                 }
                 let _ = stream.finish().await;
             }
-            Some(OutMsg::Head { status, headers, end, lasting }) => {
-                if lasting {
-                    active.lasting();
-                }
+            Some(OutMsg::Head { status, headers, end }) => {
                 let Some(h3_resp) = build_h3_response(status, headers) else {
                     let _ = send_simple(stream, 500, "invalid headers\n").await;
                     return;
@@ -1038,8 +1051,6 @@ mod imp {
                     *left = None;
                     return;
                 }
-                let stop = crate::h2srv::ended_by_stop(lasting);
-                tokio::pin!(stop);
                 loop {
                     // A client that goes while nothing is sent is seen at once, as over HTTP/2.
                     let next = tokio::select! {
@@ -1049,7 +1060,6 @@ mod imp {
                             *left = None;
                             return;
                         }
-                        _ = &mut stop => break,
                     };
                     let Some(msg) = next else { break };
                     match msg {
@@ -1119,7 +1129,7 @@ mod imp {
                             .await;
                             return;
                         }
-                        OutMsg::Head { .. } | OutMsg::Complete { .. } => {}
+                        OutMsg::Head { .. } | OutMsg::Complete { .. } | OutMsg::Waits => {}
                     }
                 }
                 let _ = tokio::task::unconstrained(stream.finish()).await;
