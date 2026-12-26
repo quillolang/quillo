@@ -503,11 +503,16 @@ fn many_waiting_requests_hold_up_no_other() {
             }
             for (_, streams) in &mut held {
                 for s in streams {
+                    // Its first event may come in two pieces: a QUIC packet ends where it is full.
                     let first = tokio::time::timeout(Duration::from_secs(60), async {
                         assert_eq!(s.head().await, Ok(200));
-                        s.piece().await.unwrap().unwrap()
+                        let mut got = Vec::new();
+                        while got.len() < 9 {
+                            got.extend(s.piece().await.unwrap().unwrap());
+                        }
+                        got
                     });
-                    assert!(first.await.expect("a stream did not begin").starts_with(b"data: 0\n\n"));
+                    assert_eq!(first.await.expect("a stream did not begin")[..9], *b"data: 0\n\n");
                 }
             }
             let c = Arc::new(Client::open(over, port).await);
