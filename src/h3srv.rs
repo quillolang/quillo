@@ -2,7 +2,7 @@
 
 #[cfg(feature = "realtime")]
 mod imp {
-    use crate::h2srv::{run_direct, server_config_with_alpn, to_trailer_map, DirectResult, OutMsg};
+    use crate::h2srv::{run_direct, server_config_with_alpn, to_trailer_map, ActiveStreamGuard, DirectResult, Look, OutMsg, OutRx, Quiet};
     use crate::server::App;
     use bytes::{Buf, Bytes};
     use h3::error::Code;
@@ -55,6 +55,24 @@ mod imp {
                 open_uni: None,
             }
         }
+    }
+
+    /// Done once the client wants no more of a stream: true when it took the request back, false when
+    /// the answer has all come there or the connection is lost.
+    type Left = BoxFut<bool>;
+
+    thread_local! {
+        static ASKED: Cell<bool> = const { Cell::new(false) };
+        static LEFT: Cell<Option<Left>> = const { Cell::new(None) };
+    }
+
+    /// `stream`'s `Left`. h3 keeps the QUIC stream to itself: asked for through the one call it
+    /// passes on as it is, so that only a request that has to wait pays for it.
+    fn leaving<T: h3::quic::BidiStream<Bytes>>(stream: &mut h3::server::RequestStream<T, Bytes>) -> Option<Left> {
+        ASKED.with(|a| a.set(true));
+        stream.stop_sending(Code::H3_NO_ERROR);
+        ASKED.with(|a| a.set(false));
+        LEFT.with(Cell::take)
     }
 
     struct FastOpenStreams {
@@ -406,6 +424,11 @@ mod imp {
         }
 
         fn stop_sending(&mut self, error_code: u64) {
+            if ASKED.with(|a| a.replace(false)) {
+                let stopped = self.send.stream.stopped();
+                LEFT.with(|l| l.set(Some(Box::pin(async move { matches!(stopped.await, Ok(Some(_))) }))));
+                return;
+            }
             self.recv.stop_sending(error_code);
         }
 
@@ -583,8 +606,14 @@ mod imp {
         loop {
             let incoming = tokio::select! {
                 biased;
+                // The requests being answered are answered first (`h2srv::owed`), as over HTTP/1.1:
+                // they were cut off (FEEDBACK143.md, Q-2308; branch h2-waits).
                 _ = &mut stop => {
-                    endpoint.close(0u32.into(), b"shutting down");
+                    endpoint.set_server_config(None);
+                    while crate::h2srv::owed() > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    endpoint.close(0x100u32.into(), b"shutting down");
                     break;
                 }
                 inc = endpoint.accept() => inc,
@@ -612,24 +641,64 @@ mod imp {
                 tokio::pin!(stop_conn);
                 // Its streams whose bodies wait for room in --max-bodies (see `handle_h3_stream`).
                 let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                // Closed once it has had nothing to answer for `idle`, as one over HTTP/1.1 or
+                // HTTP/2 is: the pings that keep it open in QUIC are the server's own, so its
+                // idle time there never came (FEEDBACK143.md, Q-2307; branch h2-waits).
+                let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let idle = crate::httpd::idle();
+                let mut quiet = Quiet::default();
+                let mut stopped = false;
+                let look = tokio::time::sleep(idle);
+                tokio::pin!(look);
                 loop {
                     let accepted = tokio::select! {
                         biased;
-                        _ = &mut stop_conn => {
+                        // Told, and gone on with until its answers are sent; the endpoint's stop
+                        // closes it then.
+                        _ = &mut stop_conn, if !stopped => {
+                            stopped = true;
                             let _ = server_conn.shutdown(0).await;
-                            break;
+                            continue;
                         }
                         res = server_conn.accept() => res,
+                        _ = &mut look => {
+                            let now = tokio::time::Instant::now();
+                            match quiet.look(active.load(Ordering::Relaxed)) {
+                                Look::Busy => look.as_mut().reset(now + idle),
+                                Look::Idle => {
+                                    let _ = server_conn.shutdown(0).await;
+                                    look.as_mut().reset(now + std::time::Duration::from_secs(1));
+                                }
+                                Look::Over => break,
+                            }
+                            continue;
+                        }
                     };
                     match accepted {
                         Ok(Some(resolver)) => {
+                            quiet.came();
+                            let guard = ActiveStreamGuard::new(&active);
                             let apps = apps.clone();
                             let peer_ip = peer_ip.clone();
                             let waiting = waiting.clone();
-                            tokio::spawn(async move {
-                                let Ok((req, stream)) = resolver.resolve_request().await else { return };
-                                handle_h3_stream(req, stream, apps, 0, peer_ip, waiting).await;
-                            });
+                            // Most often it has come whole: read here, not in the task, of which each
+                            // byte is copied as it starts, and with no timer made.
+                            let mut head = Box::pin(resolver.resolve_request());
+                            match std::future::poll_fn(|cx| Poll::Ready(head.as_mut().poll(cx))).await {
+                                Poll::Ready(Ok((req, stream))) => {
+                                    tokio::spawn(handle_h3_stream(req, Box::new(stream), apps, 0, peer_ip, waiting, guard));
+                                }
+                                Poll::Ready(Err(_)) => {}
+                                // It has as long to come as HTTP/1.1's: with no limit, 128 half ones
+                                // kept a connection's streams for good (FEEDBACK143.md, Q-2307;
+                                // branch h2-waits).
+                                Poll::Pending => {
+                                    tokio::spawn(async move {
+                                        let Ok(Ok((req, stream))) = tokio::time::timeout(crate::httpd::SLOW, head).await else { return };
+                                        handle_h3_stream(req, Box::new(stream), apps, 0, peer_ip, waiting, guard).await;
+                                    });
+                                }
+                            }
                         }
                         Ok(None) | Err(_) => break,
                     }
@@ -640,11 +709,12 @@ mod imp {
 
     async fn handle_h3_stream<T>(
         request: http::Request<()>,
-        mut stream: h3::server::RequestStream<T, Bytes>,
+        mut stream: Box<h3::server::RequestStream<T, Bytes>>,
         apps: Arc<Vec<Arc<App>>>,
         start: usize,
         peer_ip: Arc<str>,
         waiting: Arc<std::sync::atomic::AtomicUsize>,
+        active: ActiveStreamGuard,
     ) where
         T: h3::quic::BidiStream<Bytes> + Send + 'static,
         T::RecvStream: Send,
@@ -744,16 +814,30 @@ mod imp {
             &apps,
             start,
             req,
-            stream,
-            |mut stream, rx| {
+            (stream, None::<Left>, active),
+            |(mut stream, _, mut active), rx| {
                 tokio::spawn(async move {
-                    pump_h3_stream(&mut stream, rx).await;
+                    let mut left = leaving(&mut stream);
+                    pump_h3_stream(&mut stream, rx, &mut left, &mut active).await;
+                    all_come(left).await;
                 });
+            },
+            |(stream, left, _), cx| {
+                if left.is_none() {
+                    *left = leaving(stream);
+                }
+                let gone = match left {
+                    Some(f) => ready!(f.as_mut().poll(cx)),
+                    None => return Poll::Pending,
+                };
+                // Said once: it may be asked again on an event loop.
+                *left = Some(Box::pin(std::future::pending()));
+                Poll::Ready(gone)
             },
         )
         .await;
         match direct {
-            Some(DirectResult::Complete { mut stream, msg: OutMsg::Complete { status, headers, body, trailers } }) => {
+            Some(DirectResult::Complete { stream: (mut stream, _, _active), msg: OutMsg::Complete { status, headers, body, trailers } }) => {
                 let Some(h3_resp) = build_h3_response(status, headers) else {
                     let _ = send_simple(&mut stream, 500, "invalid headers\n").await;
                     return;
@@ -774,23 +858,30 @@ mod imp {
                         let _ = stream.finish().await;
                     })
                     .await;
+                    // The endpoint is closed once this has ended: with it sent.
+                    if crate::httpd::stopping() {
+                        let left = leaving(&mut stream);
+                        all_come(left).await;
+                    }
                 } else {
                     if stream.send_response(h3_resp).await.is_err() {
                         return;
                     }
-                    if !body.is_empty() && stream.send_data(body).await.is_err() {
+                    if !send_body(&mut stream, body).await {
                         return;
                     }
                     if !trailers.is_empty() && stream.send_trailers(to_trailer_map(trailers)).await.is_err() {
                         return;
                     }
                     let _ = stream.finish().await;
+                    let left = leaving(&mut stream);
+                    all_come(left).await;
                 }
             }
-            Some(DirectResult::Complete { mut stream, msg: OutMsg::Abort }) => {
+            Some(DirectResult::Complete { stream: (mut stream, ..), msg: OutMsg::Abort }) => {
                 stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
             }
-            Some(DirectResult::Complete { mut stream, .. }) => {
+            Some(DirectResult::Complete { stream: (mut stream, ..), .. }) => {
                 let _ = send_simple(&mut stream, 500, "internal error\n").await;
             }
             Some(DirectResult::Streamed) | None => {}
@@ -811,9 +902,42 @@ mod imp {
         Some(resp)
     }
 
+    /// A body sent a piece at a time, each within `SLOW`: false, its stream cut off, when the client
+    /// takes under about 1 KB a second, as slow as an upload may be. HTTP/3's had no limit
+    /// (FEEDBACK143.md, Q-2304; branch h2-waits).
+    async fn send_body<T>(stream: &mut h3::server::RequestStream<T, Bytes>, mut body: Bytes) -> bool
+    where
+        T: h3::quic::BidiStream<Bytes>,
+    {
+        while !body.is_empty() {
+            let piece = body.split_to(body.len().min(32 << 10));
+            match tokio::time::timeout(crate::httpd::SLOW, tokio::task::unconstrained(stream.send_data(piece))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return false,
+                Err(_) => {
+                    stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Waits until the client has all of an answer, some of which is still to be sent as it is
+    /// finished: a connection counted idle meanwhile was closed with it unsent. Five minutes at
+    /// most, for a client that takes nothing (FEEDBACK143.md, Q-2307; branch h2-waits).
+    async fn all_come(left: Option<Left>) {
+        if let Some(left) = left {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(300), left).await;
+        }
+    }
+
+    /// `left` is None where the stream was cut off: nothing of it is left to come.
     async fn pump_h3_stream<T>(
         stream: &mut h3::server::RequestStream<T, Bytes>,
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<OutMsg>,
+        mut rx: OutRx,
+        left: &mut Option<Left>,
+        active: &mut ActiveStreamGuard,
     ) where
         T: h3::quic::BidiStream<Bytes> + Send + 'static,
         T::RecvStream: Send,
@@ -828,7 +952,8 @@ mod imp {
                 if stream.send_response(h3_resp).await.is_err() {
                     return;
                 }
-                if !body.is_empty() && stream.send_data(body).await.is_err() {
+                if !send_body(stream, body).await {
+                    *left = None;
                     return;
                 }
                 if !trailers.is_empty() {
@@ -836,7 +961,10 @@ mod imp {
                 }
                 let _ = stream.finish().await;
             }
-            Some(OutMsg::Head { status, headers, end }) => {
+            Some(OutMsg::Head { status, headers, end, lasting }) => {
+                if lasting {
+                    active.lasting();
+                }
                 let Some(h3_resp) = build_h3_response(status, headers) else {
                     let _ = send_simple(stream, 500, "invalid headers\n").await;
                     return;
@@ -882,6 +1010,7 @@ mod imp {
                     if !queued_buf.is_empty() && tokio::task::unconstrained(stream.send_response(h3_resp)).await.is_ok() {
                         let _ = tokio::task::unconstrained(stream.send_data(Bytes::from(queued_buf))).await;
                     }
+                    *left = None;
                     stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                     return;
                 }
@@ -905,17 +1034,33 @@ mod imp {
                 if tokio::task::unconstrained(stream.send_response(h3_resp)).await.is_err() {
                     return;
                 }
-                if !queued_buf.is_empty() && tokio::task::unconstrained(stream.send_data(Bytes::from(queued_buf))).await.is_err() {
+                if !send_body(stream, Bytes::from(queued_buf)).await {
+                    *left = None;
                     return;
                 }
-                while let Some(msg) = rx.recv().await {
+                let stop = crate::h2srv::ended_by_stop(lasting);
+                tokio::pin!(stop);
+                loop {
+                    // A client that goes while nothing is sent is seen at once, as over HTTP/2.
+                    let next = tokio::select! {
+                        biased;
+                        next = rx.recv() => next,
+                        _ = async { left.as_mut().expect("asked").await }, if left.is_some() => {
+                            *left = None;
+                            return;
+                        }
+                        _ = &mut stop => break,
+                    };
+                    let Some(msg) = next else { break };
                     match msg {
                         OutMsg::Abort => {
+                            *left = None;
                             stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                             return;
                         }
                         OutMsg::Data(bytes) => {
-                            let mut buf: Vec<u8> = if bytes.is_empty() { Vec::new() } else { bytes.to_vec() };
+                            let mut buf: Vec<u8> = Vec::from(bytes);
+                            buf.reserve(rx.waiting().min(64 << 10));
                             let mut pending_trailers = None;
                             let mut aborted = false;
                             let mut disconnected = false;
@@ -946,10 +1091,12 @@ mod imp {
                                 if !buf.is_empty() {
                                     let _ = tokio::task::unconstrained(stream.send_data(Bytes::from(buf))).await;
                                 }
+                                *left = None;
                                 stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                                 return;
                             }
-                            if !buf.is_empty() && tokio::task::unconstrained(stream.send_data(Bytes::from(buf))).await.is_err() {
+                            if !send_body(stream, Bytes::from(buf)).await {
+                                *left = None;
                                 return;
                             }
                             if let Some(ts) = pending_trailers {
@@ -978,6 +1125,7 @@ mod imp {
                 let _ = tokio::task::unconstrained(stream.finish()).await;
             }
             Some(OutMsg::Abort) => {
+                *left = None;
                 stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
             }
             _ => {

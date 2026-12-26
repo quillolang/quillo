@@ -31,6 +31,8 @@ pub(crate) enum OutMsg {
         status: u16,
         headers: Vec<(String, String)>,
         end: bool,
+        /// Has no end of its own (a channel's events): a stop does not wait for it.
+        lasting: bool,
     },
     Data(Bytes),
     Trailers(Vec<(String, String)>),
@@ -42,10 +44,137 @@ pub(crate) enum DirectResult<S> {
     Streamed,
 }
 
-struct LazySink<S> {
-    tx: Option<mpsc::UnboundedSender<OutMsg>>,
+/// How much of a streamed answer or a file may be made and wait for its client to take it. With no
+/// limit, a client that read nothing had a 400 MB file read into memory whole, and a stream run to
+/// its end there (FEEDBACK143.md, Q-2304; branch h2-waits).
+const AHEAD: usize = 256 << 10;
+
+/// Counted for a message beside its bytes: many small ones are held to `AHEAD` too.
+const MESSAGE: usize = 64;
+
+/// What waits between an answer being made and the task that sends it.
+struct Room {
+    used: AtomicUsize,
+    /// The sending task has ended: its client went away, or takes nothing.
+    closed: std::sync::atomic::AtomicBool,
+    freed: tokio::sync::Notify,
+}
+
+impl Room {
+    /// Whether `n` more bytes may wait, with `most` in all: one message of any size may alone.
+    fn fits(&self, n: usize, most: usize) -> bool {
+        let used = self.used.load(Ordering::Acquire);
+        used == 0 || used + n <= most
+    }
+
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// Waits until `n` more may wait; false once nothing takes them. For the one side that adds.
+    async fn wait(&self, n: usize, most: usize) -> bool {
+        loop {
+            if self.closed() {
+                return false;
+            }
+            if self.fits(n, most) {
+                return true;
+            }
+            self.freed.notified().await;
+        }
+    }
+}
+
+/// An answer's way to the task that sends it, held to `AHEAD`.
+pub(crate) struct OutTx {
+    tx: mpsc::UnboundedSender<OutMsg>,
+    room: Arc<Room>,
+}
+
+pub(crate) struct OutRx {
+    rx: mpsc::UnboundedReceiver<OutMsg>,
+    room: Arc<Room>,
+}
+
+fn out_queue() -> (OutTx, OutRx) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let room = Arc::new(Room { used: AtomicUsize::new(0), closed: Default::default(), freed: tokio::sync::Notify::new() });
+    (OutTx { tx, room: room.clone() }, OutRx { rx, room })
+}
+
+impl OutTx {
+    /// Counted, whether or not there was room: who sends waits first (`Room::wait`).
+    fn send(&self, m: OutMsg) -> bool {
+        if let OutMsg::Data(b) = &m {
+            self.room.used.fetch_add(b.len() + MESSAGE, Ordering::AcqRel);
+        }
+        self.tx.send(m).is_ok()
+    }
+
+    async fn data(&self, b: Bytes) -> bool {
+        self.room.wait(b.len() + MESSAGE, AHEAD).await && self.send(OutMsg::Data(b))
+    }
+}
+
+impl OutRx {
+    #[inline]
+    fn taken(&self, m: &OutMsg) {
+        if let OutMsg::Data(b) = m {
+            let n = b.len() + MESSAGE;
+            // Half of it free first: told of each piece, who sends and who takes went turn by turn,
+            // and small pieces went out in a frame each. All of it, for a piece over that half.
+            let used = self.room.used.fetch_sub(n, Ordering::AcqRel);
+            if used == n || (used > AHEAD / 2 && used - n <= AHEAD / 2) {
+                self.room.freed.notify_one();
+            }
+        }
+    }
+
+    /// The bytes that wait, about: room for them is made once, not as they are joined.
+    pub(crate) fn waiting(&self) -> usize {
+        self.room.used.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn recv(&mut self) -> Option<OutMsg> {
+        let m = self.rx.recv().await?;
+        self.taken(&m);
+        Some(m)
+    }
+
+    pub(crate) fn try_recv(&mut self) -> Result<OutMsg, mpsc::error::TryRecvError> {
+        let m = self.rx.try_recv()?;
+        self.taken(&m);
+        Ok(m)
+    }
+}
+
+impl Drop for OutRx {
+    fn drop(&mut self) {
+        self.room.closed.store(true, Ordering::Release);
+        self.room.freed.notify_one();
+    }
+}
+
+/// Waits for `fut` on this thread, out of an event loop's coroutine or on a runtime's own thread,
+/// whose other tasks go to another meanwhile.
+pub(crate) fn wait_here<T>(fut: impl std::future::Future<Output = T>) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) => tokio::task::block_in_place(|| h.block_on(fut)),
+        Err(_) => crate::driver::runtime().block_on(fut),
+    }
+}
+
+struct LazySink<'a, S> {
+    tx: Option<OutTx>,
     stream: Option<S>,
-    starter: fn(S, mpsc::UnboundedReceiver<OutMsg>),
+    starter: fn(S, OutRx),
+    /// The instance whose lock is let go while this waits for the client; None in an event loop's
+    /// task, which pauses instead, and sends each piece as it comes.
+    lock: Option<&'a crate::shared::Shared>,
+    /// The connection's runtime, where this runs on another thread than one of its own.
+    rt: Option<tokio::runtime::Handle>,
+    /// How long it has waited in place inside a SQLite transaction (`httpd::HELD_WAIT`).
+    held: Duration,
     head: Option<(u16, Vec<(String, String)>)>,
     buf: Vec<u8>,
     started: bool,
@@ -75,12 +204,15 @@ pub(crate) fn flush_active_sink() {
     }
 }
 
-impl<S> LazySink<S> {
-    fn new(stream: S, starter: fn(S, mpsc::UnboundedReceiver<OutMsg>)) -> Self {
+impl<'a, S> LazySink<'a, S> {
+    fn new(stream: S, starter: fn(S, OutRx), lock: Option<&'a crate::shared::Shared>, rt: Option<tokio::runtime::Handle>) -> Self {
         Self {
             tx: None,
             stream: Some(stream),
             starter,
+            lock,
+            rt,
+            held: Duration::ZERO,
             head: None,
             buf: Vec::new(),
             started: false,
@@ -100,18 +232,67 @@ impl<S> LazySink<S> {
             return;
         }
         self.promoted = true;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = out_queue();
         if let Some(stream) = self.stream.take() {
+            let _in = self.rt.as_ref().map(|h| h.enter());
             (self.starter)(stream, rx);
         }
         if let Some((status, headers)) = self.head.take() {
-            let _ = tx.send(OutMsg::Head { status, headers, end: false });
+            let _ = tx.send(OutMsg::Head { status, headers, end: false, lasting: false });
         }
         if !self.buf.is_empty() {
             let data = std::mem::take(&mut self.buf);
             let _ = tx.send(OutMsg::Data(Bytes::from(data)));
         }
         self.tx = Some(tx);
+    }
+
+    /// Sends a piece once there is room for it; false when the client is gone, or has not made room
+    /// in the time it has: its stream is then cut off, as an HTTP/1.1 connection's is.
+    fn piece(&mut self, data: &[u8]) -> bool {
+        let Some(tx) = &self.tx else { return false };
+        let n = data.len() + MESSAGE;
+        if tx.room.closed() || (!tx.room.fits(n, AHEAD) && !self.wait(n)) {
+            if let Some(tx) = self.tx.take() {
+                tx.send(OutMsg::Abort);
+            }
+            return false;
+        }
+        self.tx.as_ref().is_some_and(|tx| tx.send(OutMsg::Data(Bytes::copy_from_slice(data))))
+    }
+
+    /// Waits for the client to take what was sent, while other requests run. Inside a SQLite
+    /// transaction they cannot: more is kept there, and the wait is short (`httpd::held_write`,
+    /// for HTTP/1.1).
+    #[cold]
+    #[inline(never)]
+    fn wait(&mut self, n: usize) -> bool {
+        let Some(room) = self.tx.as_ref().map(|t| t.room.clone()) else { return false };
+        if crate::httpd::held() {
+            let most = (crate::httpd::HELD_OUTPUT as u64).min(crate::httpd::value_most()) as usize;
+            let left = crate::httpd::HELD_WAIT.saturating_sub(self.held);
+            if room.fits(n, most) || left.is_zero() {
+                return room.fits(n, most);
+            }
+            let from = std::time::Instant::now();
+            let ok = wait_here(async { tokio::time::timeout(left, room.wait(n, most)).await == Ok(true) });
+            self.held += from.elapsed();
+            return ok;
+        }
+        let Some(shared) = self.lock else {
+            return matches!(crate::httpd::await_elsewhere(Box::pin(async move { room.wait(n, AHEAD).await })), Some(Ok(true)));
+        };
+        struct Relock<'a>(&'a crate::shared::Shared);
+        impl Drop for Relock<'_> {
+            fn drop(&mut self) {
+                self.0.gil.acquire();
+            }
+        }
+        // Dropped after the lock is back, as in `Interp::unlocked`.
+        let _pause = crate::httpd::pause_watched();
+        shared.gil.release();
+        let _relock = Relock(shared);
+        wait_here(room.wait(n, AHEAD))
     }
 
     fn finish_stream(&mut self) -> Option<DirectResult<S>> {
@@ -141,7 +322,7 @@ impl<S> LazySink<S> {
     }
 }
 
-impl<S> crate::stream::Sink for LazySink<S> {
+impl<S> crate::stream::Sink for LazySink<'_, S> {
     fn start(&mut self, resp: &HttpResponse, _chunked: bool) -> bool {
         let mut resp = resp.clone();
         let trailers = take_trailers(&mut resp);
@@ -152,6 +333,10 @@ impl<S> crate::stream::Sink for LazySink<S> {
         self.trailers.extend(trailers);
         self.started = true;
         self.head = Some((resp.status, headers));
+        if self.lock.is_none() {
+            self.promote();
+            return true;
+        }
         let ptr = (self as *mut Self) as *mut ();
         ACTIVE_SINK.with(|s| {
             *s.borrow_mut() = Some((ptr, Self::promote_erased));
@@ -163,8 +348,8 @@ impl<S> crate::stream::Sink for LazySink<S> {
         if data.is_empty() {
             return true;
         }
-        if let Some(ref tx) = self.tx {
-            return tx.send(OutMsg::Data(Bytes::copy_from_slice(data))).is_ok();
+        if self.promoted {
+            return self.piece(data);
         }
         self.buf.extend_from_slice(data);
         if self.buf.len() >= 16 * 1024 {
@@ -449,34 +634,183 @@ fn put_tl_worker(app: &Arc<App>, w: Worker) {
     }
 }
 
+/// Requests over HTTP/2 and HTTP/3 that may wait at once (for a `sleep`, a database, a slow
+/// client) where they run, each holding a thread of the runtime; with more, new ones go to the
+/// instances' event loops, where a wait holds none. Without this limit 512 of them held every thread
+/// the runtime may have: 600 event streams, over 5 connections, and no HTTP/2 request was answered
+/// again (FEEDBACK143.md, Q-2306; branch h2-waits).
+const IN_PLACE: usize = 32;
+
+/// A request running, or waiting where it runs.
+struct InPlace;
+static IN_PLACE_NOW: AtomicUsize = AtomicUsize::new(0);
+
+impl InPlace {
+    fn take(instances: usize) -> Option<InPlace> {
+        let taken = InPlace;
+        (IN_PLACE_NOW.fetch_add(1, Ordering::Relaxed) < IN_PLACE + instances).then_some(taken)
+    }
+}
+
+impl Drop for InPlace {
+    fn drop(&mut self) {
+        IN_PLACE_NOW.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A request that kept its thread this long, in milliseconds: others may have come meanwhile, or
+/// their clients gone.
+pub(crate) const LONG: u64 = 3;
+
+/// When one last ended (`httpd::clock`), and the one after which the network has been read since.
+static LONG_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The long run after which the network has not been read yet, if there is one.
+#[inline]
+fn unread_since() -> Option<u64> {
+    let at = LONG_AT.load(Ordering::Relaxed);
+    (at != READ_AT.load(Ordering::Relaxed)).then_some(at)
+}
+
+/// Whether a request's client has gone, asked while the request waits for its turn: true when it
+/// took the request back, false when the connection is lost.
+pub(crate) type Gone<S> = fn(&mut S, &mut Context<'_>) -> Poll<bool>;
+
+/// Whether a request whose client has gone need not run: one it took back, or one that only reads.
+/// One that may change something runs though its connection is lost, as over HTTP/1.1: its client
+/// may have sent it and left (FEEDBACK143.md, Q-2305; branch h2-waits).
+fn let_go(taken_back: bool, req: &HttpRequest) -> bool {
+    taken_back || matches!(req.method.as_str(), "GET" | "HEAD")
+}
+
 /// Runs a request with thread-local warm `Worker`, acquiring an idle `App` instance cooperatively
-/// across `apps` via `acquire_any_app` (never calling `block_in_place`) and avoiding `Arc`/`Mutex`/`mpsc`/`spawn`.
-pub(crate) async fn run_direct<S: Send>(
+/// across `apps` via `acquire_any_app` and avoiding `Arc`/`Mutex`/`mpsc`/`spawn`; or, with many
+/// waiting already, on an instance's event loop (`IN_PLACE`). None: sent already, or its client has
+/// gone.
+pub(crate) async fn run_direct<S: Send + 'static>(
     apps: &[Arc<App>],
     start: usize,
     req: HttpRequest,
-    stream: S,
-    starter: fn(S, mpsc::UnboundedReceiver<OutMsg>),
+    mut stream: S,
+    starter: fn(S, OutRx),
+    gone: Gone<S>,
 ) -> Option<DirectResult<S>> {
     if apps.is_empty() {
         return None;
     }
-    let (app, shared) = crate::server::acquire_any_app(apps, start).await;
+    // Its turn, unless its client goes first: 40 of 40 requests to a page that computes ran after
+    // their connection was closed (FEEDBACK143.md, Q-2305; branch h2-waits). Looked at only once
+    // it has to wait.
+    let (app, shared) = {
+        let turn = crate::server::acquire_any_app(apps, start);
+        tokio::pin!(turn);
+        let (mut waited, mut left) = (false, false);
+        let mut client_gone = |cx: &mut Context<'_>| {
+            if left {
+                return false;
+            }
+            let Poll::Ready(taken_back) = gone(&mut stream, cx) else { return false };
+            left = true;
+            let_go(taken_back, &req)
+        };
+        // A request that computed for long kept its thread from the network, HTTP/3's only one:
+        // what has come meanwhile is read first, or a client's leaving is not known. Once for each
+        // such request, not for each that comes after it, and again after the next one, which this
+        // one may have waited behind. What came is with its request after four turns: the socket's,
+        // the connection's, its stream's.
+        while let Some(at) = unread_since() {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+                if std::future::poll_fn(|cx| Poll::Ready(client_gone(cx))).await {
+                    return None;
+                }
+                if unread_since() != Some(at) {
+                    break;
+                }
+            }
+            if LONG_AT.load(Ordering::Relaxed) == at {
+                READ_AT.store(at, Ordering::Relaxed);
+            }
+        }
+        std::future::poll_fn(|cx| {
+            if waited && client_gone(cx) {
+                return Poll::Ready(None);
+            }
+            if let Poll::Ready(t) = std::future::Future::poll(turn.as_mut(), cx) {
+                return Poll::Ready(Some(t));
+            }
+            if !std::mem::replace(&mut waited, true) && client_gone(cx) {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
+        })
+        .await?
+    };
+    let guard = GilGuard(&shared);
+    let Some(_in_place) = InPlace::take(apps.len()) else {
+        drop(guard);
+        return Box::pin(run_on_loop(apps, start, req, stream, starter, gone)).await;
+    };
     let head_req = req.method == "HEAD";
-    let mut sink = LazySink::new(stream, starter);
+    let mut sink = LazySink::new(stream, starter, Some(&shared), None);
     let _active_guard = ActiveSinkGuard;
     thread_local! {
         static H2_WATCH: crate::httpd::Watched = crate::httpd::watched();
     }
     let mut worker = take_tl_worker(app);
-    let guard = GilGuard(&shared);
     let answer = H2_WATCH.with(|w| {
         let _watch = w.guard();
-        worker.answer(app, req, Some(&mut sink))
+        let answer = worker.answer(app, req, Some(&mut sink));
+        if let Some(now) = w.long() {
+            LONG_AT.store(now, Ordering::Relaxed);
+        }
+        answer
     });
     drop(guard);
     put_tl_worker(app, worker);
+    answered(answer, &mut sink, head_req)
+}
 
+/// `run_direct` on an event loop (`IN_PLACE`), as a task there; where none runs these apps, here.
+#[cold]
+async fn run_on_loop<S: Send + 'static>(
+    apps: &[Arc<App>],
+    start: usize,
+    req: HttpRequest,
+    mut stream: S,
+    starter: fn(S, OutRx),
+    gone: Gone<S>,
+) -> Option<DirectResult<S>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let rt = tokio::runtime::Handle::current();
+    let run: crate::httpd::Handed = Box::new(move |app, worker| {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        if let Poll::Ready(taken_back) = gone(&mut stream, &mut cx) {
+            if let_go(taken_back, &req) {
+                return;
+            }
+        }
+        let head_req = req.method == "HEAD";
+        let shared = app.shared();
+        let lock = (!crate::httpd::in_task()).then_some(&*shared);
+        let mut sink = LazySink::new(stream, starter, lock, Some(rt));
+        let _active_guard = ActiveSinkGuard;
+        let answer = worker.answer(app, req, Some(&mut sink));
+        let _ = tx.send(answered(answer, &mut sink, head_req));
+    });
+    if let Err(run) = crate::httpd::hand_request(apps, start, run) {
+        let (app, shared) = crate::server::acquire_any_app(apps, start).await;
+        let _guard = GilGuard(&shared);
+        let mut worker = take_tl_worker(app);
+        run(app, &mut worker);
+        put_tl_worker(app, worker);
+    }
+    rx.await.ok().flatten()
+}
+
+/// What is sent of a request's answer, or None where its sending has begun.
+fn answered<S>(answer: Answer, sink: &mut LazySink<'_, S>, head_req: bool) -> Option<DirectResult<S>> {
     match answer {
         Answer::Respond(mut resp) => {
             let stream = sink.stream.take()?;
@@ -521,45 +855,47 @@ pub(crate) async fn run_direct<S: Send>(
         Answer::Streamed { .. } => sink.finish_stream(),
         Answer::Detach(f) | Answer::DetachTls { plain: f, .. } => {
             let stream = sink.stream.take()?;
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = out_queue();
+            let _in = sink.rt.as_ref().map(|h| h.enter());
             (sink.starter)(stream, rx);
             let Ok((ours, theirs)) = local_pair() else {
-                let _ = tx.send(OutMsg::Head {
+                tx.send(OutMsg::Head {
                     status: 500,
                     headers: vec![("content-type".into(), "text/plain; charset=utf-8".into())],
                     end: false,
+                    lasting: false,
                 });
-                let _ = tx.send(OutMsg::Data(Bytes::from_static(b"no pipe for the answer\n")));
+                tx.send(OutMsg::Data(Bytes::from_static(b"no pipe for the answer\n")));
                 return None;
             };
             f(ours_to_tcp(theirs), Vec::new());
-            tokio::task::spawn_blocking(move || relay_detached(ours, &tx, head_req));
+            tokio::spawn(relay_detached(ours, tx, head_req));
             None
         }
     }
 }
 
-fn relay_detached(mut pipe: Pipe, tx: &mpsc::UnboundedSender<OutMsg>, head_req: bool) {
-    let mut buf = Vec::with_capacity(8192);
-    let mut tmp = [0u8; 8192];
-    let head_end;
-    loop {
-        match pipe.read(&mut tmp) {
-            Ok(0) => return,
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    head_end = pos + 4;
-                    break;
-                }
-                if buf.len() > 64 << 10 {
-                    return;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
-        }
+/// What a connection's thread writes on its pipe (a large file, a channel's events), sent on as the
+/// client takes it. A task: on a thread of the runtime's, as it was, each open one held it for as
+/// long as it lasted (FEEDBACK143.md, Q-2304 and Q-2306; branch h2-waits).
+async fn relay_detached(pipe: Pipe, tx: OutTx, head_req: bool) {
+    use tokio::io::AsyncReadExt;
+    if pipe.set_nonblocking(true).is_err() {
+        return;
     }
+    #[cfg(unix)]
+    let Ok(mut pipe) = tokio::net::UnixStream::from_std(pipe) else { return };
+    #[cfg(not(unix))]
+    let Ok(mut pipe) = tokio::net::TcpStream::from_std(pipe) else { return };
+    let mut buf = Vec::with_capacity(PIPED);
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 64 << 10 || !matches!(pipe.read_buf(&mut buf).await, Ok(1..)) {
+            return;
+        }
+    };
     let mut parsed_headers = [httparse::EMPTY_HEADER; 100];
     let mut resp = httparse::Response::new(&mut parsed_headers);
     let Ok(httparse::Status::Complete(_)) = resp.parse(&buf[..head_end]) else {
@@ -578,61 +914,47 @@ fn relay_detached(mut pipe: Pipe, tx: &mpsc::UnboundedSender<OutMsg>, head_req: 
     }
     let headers = clean_h2_headers(&raw_headers, None);
     let bodyless = head_req || status < 200 || status == 204 || status == 205 || status == 304;
-    if tx.send(OutMsg::Head { status, headers, end: bodyless }).is_err() || bodyless {
+    let lasting = !raw_headers.iter().any(|(k, _)| k == "content-length");
+    if !tx.send(OutMsg::Head { status, headers, end: bodyless, lasting }) || bodyless {
         return;
     }
-    let rest = &buf[head_end..];
-    if chunked {
-        relay_chunked(rest, pipe, tx);
-    } else {
-        if !rest.is_empty() && tx.send(OutMsg::Data(Bytes::copy_from_slice(rest))).is_err() {
+    buf.drain(..head_end);
+    loop {
+        if chunked {
+            loop {
+                let Some(nl) = buf.windows(2).position(|w| w == b"\r\n") else { break };
+                let line = String::from_utf8_lossy(&buf[..nl]);
+                let size_hex = line.split(';').next().unwrap_or("").trim();
+                let Ok(size) = usize::from_str_radix(size_hex, 16) else { return };
+                if size == 0 {
+                    return;
+                }
+                let need = nl + 2 + size + 2;
+                if buf.len() < need {
+                    break;
+                }
+                let data = Bytes::copy_from_slice(&buf[nl + 2..nl + 2 + size]);
+                buf.drain(..need);
+                if !tx.data(data).await {
+                    return;
+                }
+            }
+        } else if !buf.is_empty() && !tx.data(Bytes::from(std::mem::replace(&mut buf, Vec::with_capacity(PIPED)))).await {
             return;
         }
-        loop {
-            match pipe.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if tx.send(OutMsg::Data(Bytes::copy_from_slice(&tmp[..n]))).is_err() {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
+        // Its client gone, the pipe is closed, which ends what writes on it.
+        let got = tokio::select! {
+            got = pipe.read_buf(&mut buf) => got,
+            _ = tx.tx.closed() => return,
+        };
+        if !matches!(got, Ok(1..)) {
+            return;
         }
     }
 }
 
-fn relay_chunked(initial: &[u8], mut pipe: Pipe, tx: &mpsc::UnboundedSender<OutMsg>) {
-    let mut buf = initial.to_vec();
-    let mut tmp = [0u8; 8192];
-    loop {
-        loop {
-            let Some(nl) = buf.windows(2).position(|w| w == b"\r\n") else { break };
-            let line = String::from_utf8_lossy(&buf[..nl]);
-            let size_hex = line.split(';').next().unwrap_or("").trim();
-            let Ok(size) = usize::from_str_radix(size_hex, 16) else { return };
-            if size == 0 {
-                return;
-            }
-            let need = nl + 2 + size + 2;
-            if buf.len() < need {
-                break;
-            }
-            let data = Bytes::copy_from_slice(&buf[nl + 2..nl + 2 + size]);
-            buf.drain(..need);
-            if tx.send(OutMsg::Data(data)).is_err() {
-                return;
-            }
-        }
-        match pipe.read(&mut tmp) {
-            Ok(0) => return,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return,
-        }
-    }
-}
+/// Read from a pipe at once.
+const PIPED: usize = 64 << 10;
 
 /// Serves an HTTPS listener: TLS handshake + ALPN dispatch (`h2` natively, `http/1.1` handed directly to `httpd`).
 pub(crate) fn https_connections(
@@ -928,8 +1250,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
     }
 }
 
-const H2_IDLE: Duration = Duration::from_secs(60);
-
 /// Most streams of one connection whose bodies wait for room in --max-bodies: each may hold its
 /// window (256 KB) of the connection's (1 MB) unread, and three leave room for the streams let in
 /// (FEEDBACK110.md, Q-1730; branch feedback110).
@@ -944,9 +1264,63 @@ impl Drop for WaitingGuard {
 }
 const H2_SLOW: Duration = Duration::from_secs(30);
 
-struct ActiveStreamGuard(Arc<AtomicUsize>);
+/// The requests over HTTP/2 and HTTP/3 a stop waits for: those taken and not yet answered whole
+/// (FEEDBACK143.md, Q-2308; branch h2-waits).
+static OWED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn owed() -> usize {
+    OWED.load(Ordering::SeqCst)
+}
+
+/// HTTP/2 connections open: a stop gives each a moment to take what was just sent on it.
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn open() -> usize {
+    OPEN.load(Ordering::SeqCst)
+}
+
+struct OpenGuard;
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Done once the server stops, for an answer with no end of its own (`lasting`); never for others.
+pub(crate) async fn ended_by_stop(lasting: bool) {
+    if !lasting {
+        return std::future::pending().await;
+    }
+    let stop = crate::httpd::stop_notice().notified();
+    tokio::pin!(stop);
+    stop.as_mut().enable();
+    if !crate::httpd::stopping() {
+        stop.await;
+    }
+}
+
+/// A request counted among its connection's until its answer is sent, and among those a stop
+/// waits for (`OWED`), unless it is let go of.
+pub(crate) struct ActiveStreamGuard(Arc<AtomicUsize>, bool);
+
+impl ActiveStreamGuard {
+    pub(crate) fn new(active: &Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        OWED.fetch_add(1, Ordering::SeqCst);
+        ActiveStreamGuard(active.clone(), true)
+    }
+
+    /// A stop does not wait for this one: it has no end of its own.
+    pub(crate) fn lasting(&mut self) {
+        if std::mem::replace(&mut self.1, false) {
+            OWED.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
+        self.lasting();
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -1015,6 +1389,41 @@ pub(crate) fn normalize_h2_h3_request(
     Ok((method, url, hs, has_ce))
 }
 
+/// How long a connection has had nothing to answer, looked at now and then.
+#[derive(Default)]
+pub(crate) struct Quiet {
+    came: bool,
+    told: bool,
+}
+
+pub(crate) enum Look {
+    /// A request came since the last look, or is being answered.
+    Busy,
+    /// None since: the client is told it will be closed.
+    Idle,
+    /// Told at the last look, and none since.
+    Over,
+}
+
+impl Quiet {
+    #[inline]
+    pub(crate) fn came(&mut self) {
+        self.came = true;
+    }
+
+    pub(crate) fn look(&mut self, active: usize) -> Look {
+        // One being answered counts as having come since, at the next look too: it may end just
+        // before that.
+        if std::mem::replace(&mut self.came, active > 0) || active > 0 {
+            return Look::Busy;
+        }
+        if std::mem::replace(&mut self.told, true) {
+            return Look::Over;
+        }
+        Look::Idle
+    }
+}
+
 async fn serve_h2_io<IO>(io: IO, apps: Arc<Vec<Arc<App>>>, turn: Arc<AtomicUsize>, peer_ip: String, tls: Option<&'static str>)
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1022,55 +1431,58 @@ where
     let Ok(Ok(mut h2)) = tokio::time::timeout(Duration::from_secs(10), configured_h2_server().handshake(io)).await else {
         return;
     };
+    OPEN.fetch_add(1, Ordering::SeqCst);
+    let _open = OpenGuard;
     let active_streams = Arc::new(AtomicUsize::new(0));
     // Its streams whose bodies wait for room in --max-bodies (see `handle_h2_stream`).
     let waiting = Arc::new(AtomicUsize::new(0));
     let mut shutdown_sent = false;
     let stop = crate::httpd::stop_notice().notified();
     tokio::pin!(stop);
+    // Closed once it has had nothing to answer for `idle`, as one over HTTP/1.1 is. Looked at every
+    // `idle`, by whether a request came since: only one that never asked was closed, and one that
+    // had asked once was kept for good (FEEDBACK143.md, Q-2307; branch h2-waits).
+    let idle = crate::httpd::idle();
+    let mut quiet = Quiet::default();
+    let look = tokio::time::sleep(idle);
+    tokio::pin!(look);
     loop {
         if crate::httpd::stopping() && !shutdown_sent {
             h2.graceful_shutdown();
             shutdown_sent = true;
         }
-        let next = if !shutdown_sent && active_streams.load(Ordering::Relaxed) == 0 {
-            tokio::select! {
-                _ = &mut stop => {
-                    h2.graceful_shutdown();
-                    shutdown_sent = true;
-                    continue;
-                }
-                _ = tokio::time::sleep(H2_IDLE) => {
-                    h2.graceful_shutdown();
-                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                        while let Some(Ok(_)) = h2.accept().await {}
-                    }).await;
-                    break;
-                }
-                item = h2.accept() => item,
+        let next = tokio::select! {
+            biased;
+            item = h2.accept() => item,
+            _ = &mut stop, if !shutdown_sent => {
+                h2.graceful_shutdown();
+                shutdown_sent = true;
+                continue;
             }
-        } else {
-            tokio::select! {
-                _ = &mut stop, if !shutdown_sent => {
-                    h2.graceful_shutdown();
-                    shutdown_sent = true;
-                    continue;
+            _ = &mut look => {
+                let now = tokio::time::Instant::now();
+                match quiet.look(active_streams.load(Ordering::Relaxed)) {
+                    Look::Busy => look.as_mut().reset(now + idle),
+                    // Told; it ends once what it is still sent is taken, at the latest at the next look.
+                    Look::Idle => {
+                        h2.graceful_shutdown();
+                        shutdown_sent = true;
+                        look.as_mut().reset(now + H2_SLOW);
+                    }
+                    Look::Over => break,
                 }
-                item = h2.accept() => item,
+                continue;
             }
         };
+        quiet.came();
         let Some(res) = next else { break };
         let Ok((request, respond)) = res else { break };
         let apps = apps.clone();
         let start = if apps.len() == 1 { 0 } else { turn.fetch_add(1, Ordering::Relaxed) };
         let peer_ip = peer_ip.clone();
         let waiting = waiting.clone();
-        active_streams.fetch_add(1, Ordering::Relaxed);
-        let guard = ActiveStreamGuard(active_streams.clone());
-        tokio::spawn(async move {
-            let _guard = guard;
-            handle_h2_stream(request, respond, apps, start, peer_ip, tls, waiting).await;
-        });
+        let guard = ActiveStreamGuard::new(&active_streams);
+        tokio::spawn(handle_h2_stream(request, respond, apps, start, peer_ip, tls, waiting, guard));
     }
 }
 
@@ -1120,6 +1532,7 @@ async fn handle_h2_stream(
     peer_ip: String,
     tls: Option<&'static str>,
     waiting: Arc<AtomicUsize>,
+    active: ActiveStreamGuard,
 ) {
     let is_tls = tls.is_some();
     let (parts, mut recv_body) = request.into_parts();
@@ -1220,16 +1633,18 @@ async fn handle_h2_stream(
         &apps,
         start,
         req,
-        (respond, is_tls),
-        |(mut respond, is_tls), rx| {
+        // Counted among its connection's until its answer has been sent, streamed ones too.
+        (respond, is_tls, active),
+        |(mut respond, is_tls, active), rx| {
             tokio::spawn(async move {
-                pump_h2_stream(&mut respond, rx, is_tls).await;
+                pump_h2_stream(&mut respond, rx, is_tls, active).await;
             });
         },
+        |(respond, _, _), cx| respond.poll_reset(cx).map(|r| r.is_ok()),
     )
     .await;
     if let Some(DirectResult::Complete {
-        stream: (mut respond, is_tls),
+        stream: (mut respond, is_tls, _active),
         msg: OutMsg::Complete { status, headers, body, trailers },
     }) = direct
     {
@@ -1279,10 +1694,38 @@ async fn send_h2_body(send: &mut h2::SendStream<Bytes>, mut data: Bytes, end: bo
     true
 }
 
+/// Small frames of a stream sent one after another. Clients count those they have not read yet, and
+/// some (Rust's `h2`) end the connection past a hundred:
+/// taken as fast as a program sends them, pieces of six bytes went out in a frame each
+/// (FEEDBACK143.md, Q-2304; branch h2-waits).
+#[derive(Default)]
+struct Tiny {
+    last: Option<std::time::Instant>,
+    run: u32,
+}
+
+impl Tiny {
+    /// Whether a frame of `n` bytes is to wait a moment for more: it is small, and more than a few
+    /// such have just gone, each within a millisecond of the one before.
+    fn wait(&mut self, n: usize) -> bool {
+        const SMALL: usize = 256;
+        const FEW: u32 = 16;
+        if n >= SMALL {
+            self.run = 0;
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let quick = self.last.replace(now).is_some_and(|l| now - l < Duration::from_millis(1));
+        self.run = if quick { (self.run + 1).min(FEW) } else { 0 };
+        self.run == FEW
+    }
+}
+
 async fn pump_h2_stream(
     respond: &mut h2::server::SendResponse<Bytes>,
-    mut rx: mpsc::UnboundedReceiver<OutMsg>,
+    mut rx: OutRx,
     is_tls: bool,
+    mut active: ActiveStreamGuard,
 ) {
     match rx.recv().await {
         Some(OutMsg::Complete { status, headers, body, trailers }) => {
@@ -1302,7 +1745,10 @@ async fn pump_h2_stream(
                 let _ = send.send_trailers(to_trailer_map(trailers));
             }
         }
-        Some(OutMsg::Head { status, headers, end }) => {
+        Some(OutMsg::Head { status, headers, end, lasting }) => {
+            if lasting {
+                active.lasting();
+            }
             let Some(h2_resp) = build_h2_response(status, headers, is_tls) else {
                 let _ = send_simple(respond, 500, "invalid headers\n");
                 return;
@@ -1312,17 +1758,31 @@ async fn pump_h2_stream(
                 return;
             }
             let mut sent_end = false;
-            while let Some(msg) = rx.recv().await {
+            let stop = ended_by_stop(lasting);
+            tokio::pin!(stop);
+            let mut tiny = Tiny::default();
+            loop {
+                // A client that goes while nothing is sent (an event stream) is seen at once, not at
+                // the next piece (FEEDBACK143.md, Q-2305; branch h2-waits).
+                let next = tokio::select! {
+                    biased;
+                    next = rx.recv() => next,
+                    _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => return,
+                    _ = &mut stop => break,
+                };
+                let Some(msg) = next else { break };
                 match msg {
                     OutMsg::Abort => {
                         send.send_reset(h2::Reason::INTERNAL_ERROR);
                         return;
                     }
                     OutMsg::Data(bytes) => {
-                        let mut buf: Vec<u8> = if bytes.is_empty() { Vec::new() } else { bytes.to_vec() };
+                        let mut buf: Vec<u8> = Vec::from(bytes);
+                        buf.reserve(rx.waiting().min(64 << 10));
                         let mut pending_trailers = None;
                         let mut aborted = false;
                         let mut disconnected = false;
+                        let mut waited = false;
                         while buf.len() < 64 * 1024 {
                             match rx.try_recv() {
                                 Ok(OutMsg::Data(more)) => {
@@ -1343,7 +1803,15 @@ async fn pump_h2_stream(
                                     disconnected = true;
                                     break;
                                 }
-                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Empty) => {
+                                    if waited || !tiny.wait(buf.len()) {
+                                        break;
+                                    }
+                                    waited = true;
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                    // The next one is quick when it comes soon after this has gone.
+                                    tiny.last = Some(std::time::Instant::now());
+                                }
                             }
                         }
                         if aborted {
@@ -1414,7 +1882,18 @@ type Pipe = std::net::TcpStream;
 
 #[cfg(unix)]
 fn local_pair() -> std::io::Result<(Pipe, Pipe)> {
-    std::os::unix::net::UnixStream::pair()
+    use std::os::fd::AsRawFd;
+    let pair = std::os::unix::net::UnixStream::pair()?;
+    // macOS gives 8 KB, and a large file went through in as many turns: a quarter slower than
+    // read whole into memory, as it was (FEEDBACK143.md, Q-2304; branch h2-waits).
+    let size: libc::c_int = 256 << 10;
+    for s in [&pair.0, &pair.1] {
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            // SAFETY: an open socket and an int of the size said. Refused, it works as it did.
+            unsafe { libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, opt, (&raw const size).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+        }
+    }
+    Ok(pair)
 }
 
 #[cfg(not(unix))]

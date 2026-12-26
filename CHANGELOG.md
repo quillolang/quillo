@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A client that does not read its answer no longer fills the server's memory over HTTP/2 and HTTP/3** (`FEEDBACK143`, `Q-2304`). One request for a 400 MB file, left unread, held 432 MB, and a `stream` ran to its end in memory. Both now wait for the client, as over HTTP/1.1.
+- **A request whose client has left before its turn does not run, over HTTP/2 and HTTP/3** (`Q-2305`): a `GET`, or any request the client took back. 40 of 40 ran, one after another, for nobody.
+- **Many waiting requests over HTTP/2 or HTTP/3 no longer stop the server** (`Q-2306`). Each held a thread, and at 512 there were no more: with 600 event streams open, on five connections, no HTTP/2 request was answered. Password checks also held up every other visitor there, 472 ms with 16 at once.
+- **An idle HTTP/2 or HTTP/3 connection is closed** (`Q-2307`), after a minute or two, as an HTTP/1.1 one is. One that had asked once was kept for good. An HTTP/3 request whose head never ends is given up after 30 s.
+- **A stop waits for the requests in progress over HTTP/2 and HTTP/3** (`Q-2308`), as it does over HTTP/1.1. An HTTP/2 one was cut off with an empty answer.
+
+### Faster
+
+- A small page over HTTP/3 takes 6% fewer instructions, and a large file over HTTP/2 goes about 1.5 times as fast (`FEEDBACK143`).
+
 ## 0.9.14 (2026-12-26)
 
 ### Fixed

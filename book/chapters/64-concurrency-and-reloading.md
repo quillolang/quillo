@@ -106,6 +106,17 @@ How long a wait may last:
   start, a server whose `ulimit -u` is below what it may use says so: `quillo: the process
   limit (ulimit -u) is 30, and this server may use 74 threads: requests may wait for a
   thread; raise it, or give --workers fewer`.
+- Over HTTP/2 and HTTP/3 the first 32 waiting requests each hold a thread of their own, beside
+  `--workers`; with more, a request waits as one over HTTP/1.1 does *(since 0.9.15)*.
+- A client that takes an answer slowly: a `stream` or an `events` answer waits in its `send`, and
+  a large file is read as it is taken, over HTTP/1.1, HTTP/2 and HTTP/3 alike *(HTTP/2 and
+  HTTP/3 since 0.9.15; before, the whole of it was kept in memory)*. One that takes nothing for
+  30 s is cut off. Inside a SQLite transaction, which holds up every other request, that is 1 s
+  in all, past 4 MB, and the transaction is rolled back.
+- A connection that has nothing to answer is closed after 60 s to 2 minutes *(over HTTP/2 and
+  HTTP/3 since 0.9.15)*, and the browser opens another when it next asks. A request whose client
+  left before its turn does not run over HTTP/2 and HTTP/3, if it is a `GET` or the client took
+  it back; a `POST` whose connection was lost runs all the same.
 - `http.*`: 10 s to connect, 60 s in all (300 s between the parts of a stream). A call to
   a `service` elsewhere: 5 s to connect, 10 s for a try, or its `timeout` (see
   [Services](#services)).
@@ -138,7 +149,8 @@ How long a wait may last:
 What a server is made of, for sizing a machine: the event loop's thread (a 16 MiB
 stack; each request's coroutine reserves as much, and grows as it needs), up to
 `--workers` plus one waiting threads per instance (so `--instances 4 --workers 64` may
-reach 260 threads), one thread for PostgreSQL's pipelined connections (half the
+reach 260 threads), up to 32 more plus one per instance for requests over HTTP/2 and HTTP/3 that
+wait, one thread for PostgreSQL's pipelined connections (half the
 instances, at least two, with `--instances`), a pool of one less than the cores (at most
 31) for long lists, up to four for images, one for scheduled jobs, one for calls made
 later, one for [`--watch`](#options-of-quillo-run), one for the sockets of every page with live data or on a channel, and one for each channel and [`--with`](#options-of-quillo-run) command. Memory is not

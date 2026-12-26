@@ -1,0 +1,11 @@
+// Q-2308 a stop cuts off an HTTP/2 request in progress, with an empty answer, where one over HTTP/1.1 is answered
+// mode: script
+// script: steps.sh
+// open-when: over HTTP/2: ""
+// fixed-when: over HTTP/2: "done"
+// From FEEDBACK143.md §Q-2308 (measured on 0.9.14, 232b8eac).
+
+route GET /slow {
+    sleep(2000)
+    "done"
+}

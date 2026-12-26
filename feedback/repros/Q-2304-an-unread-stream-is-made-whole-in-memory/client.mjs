@@ -1,0 +1,12 @@
+import http2 from "node:http2";
+const open = () => http2.connect(`http://127.0.0.1:${process.argv[2]}`);
+const get = (c, p) => new Promise((r) => { const s = c.request({ ":path": p }); let b = ""; s.on("data", (d) => (b += d)); s.on("end", () => r(b)); s.on("error", () => r("")); s.end(); });
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const s = open().request({ ":path": "/big" });
+s.on("error", () => {});
+s.pause();
+s.end();
+await wait(4000);
+const made = +(await get(open(), "/made"));
+console.log(made === 2000 ? "all 2000 pieces made" : made > 0 && made < 500 ? "the stream waits for its client" : `${made} pieces made`);
+process.exit(0);

@@ -1,0 +1,15 @@
+// Q-2304 a stream whose HTTP/2 client reads nothing runs to its end, all of it kept in memory
+// mode: script
+// script: steps.sh
+// open-when: all 2000 pieces made
+// fixed-when: the stream waits for its client
+// From FEEDBACK143.md §Q-2304 (measured on 0.9.14, 232b8eac).
+
+let made = 0
+route GET /made = str(made)
+route writes GET /big = stream((send) => {
+    for i in range(2000) {
+        send(repeat("x", 65536))
+        made = made + 1
+    }
+})

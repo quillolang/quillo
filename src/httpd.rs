@@ -41,7 +41,7 @@ const IDLE: Duration = Duration::from_secs(60);
 /// seconds rather than minutes (FEEDBACK65.md, Q-942; branch feedback65). Only ever shorter: it
 /// cannot keep a connection longer. Nor under a second, taken as not given: with 0 a connection
 /// was closed before its first request was read, `adopt`'s stamp and a sweep coming in one pass.
-fn idle() -> Duration {
+pub(crate) fn idle() -> Duration {
     static IDLE_FOR_TESTS: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *IDLE_FOR_TESTS.get_or_init(|| {
         let ms = std::env::var("QUILLO_IDLE_MS_FOR_TESTS").ok().and_then(|v| v.parse::<u64>().ok());
@@ -50,7 +50,7 @@ fn idle() -> Duration {
 }
 /// A request head still arriving after this long, or a body that sends nothing for this
 /// long, is given up on.
-const SLOW: Duration = Duration::from_secs(30);
+pub(crate) const SLOW: Duration = Duration::from_secs(30);
 /// A body that keeps coming slower than this, past its first `SLOW`, is given up on: a byte
 /// every 25 s held a connection for good (FEEDBACK51.md, Q-672; branch feedback51-fixes).
 const MIN_BODY_RATE: u64 = 1024;
@@ -134,7 +134,7 @@ thread_local! {
     static WAITING: Cell<usize> = const { Cell::new(0) };
 }
 
-fn clock() -> u64 {
+pub(crate) fn clock() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
@@ -595,6 +595,12 @@ impl Watched {
         self.0.over.store(false, SeqCst);
     }
 
+    /// The time now, if what runs has kept the thread for long since it began or last waited.
+    pub(crate) fn long(&self) -> Option<u64> {
+        let (since, now) = (self.0.since.load(SeqCst), clock());
+        (since != 0 && now.saturating_sub(since) >= crate::h2srv::LONG).then_some(now)
+    }
+
     /// Runs `begin` now and `end` on drop so an unwind or early return cannot leave the thread marked busy.
     pub fn guard(&self) -> WatchedGuard<'_> {
         self.begin();
@@ -920,6 +926,8 @@ enum Wait {
 /// How a coroutine ends.
 enum End {
     Request(Done),
+    /// One that came over HTTP/2 or HTTP/3 (`Handed`): its handle on the program.
+    Handed(Box<Worker>),
     Child,
 }
 
@@ -928,6 +936,8 @@ type Task = Coroutine<(), Wait, End, DefaultStack>;
 /// What a coroutine belongs to.
 enum Owner {
     Conn(usize),
+    /// A connection the loop does not hold: HTTP/2's or HTTP/3's (`Handed`).
+    Far,
     Parent(usize),
 }
 
@@ -1443,7 +1453,42 @@ impl Pool {
 /// (`--instances`), so each instance gets its share.
 struct Inbox {
     conns: Mutex<Vec<(TcpStream, SocketAddr, bool, Option<tokio_rustls::rustls::ServerConnection>, Option<Held>)>>,
+    /// Requests that came over HTTP/2 or HTTP/3 (`hand_request`); None once the loop has ended.
+    requests: Mutex<Option<Vec<Handed>>>,
     waker: Arc<Waker>,
+}
+
+/// Most of them (`Handed`) running or waiting as tasks of one loop; more wait in its inbox. A
+/// connection brings 128, and each has a stack: address space, of which a process has only so many
+/// pieces (65,530 on Linux), as HTTP/1.1's one for each connection does not use up (FEEDBACK143.md,
+/// Q-2306, found in review; branch h2-waits).
+const HANDED: usize = 2048;
+
+/// A request that came over HTTP/2 or HTTP/3, to be answered as a task of an event loop.
+pub(crate) type Handed = Box<dyn FnOnce(&Arc<App>, &mut Worker) + Send>;
+
+/// The loops running, each with its instance (`hand_request`).
+static HANDED_TO: Mutex<Vec<(Arc<App>, Arc<Inbox>, Arc<Busy>)>> = Mutex::new(Vec::new());
+
+/// Gives a request to the event loop of one of `apps`, from the one at `start` on: the first not
+/// computing. There it waits as one over HTTP/1.1 does, without a thread for a `sleep`, a password
+/// check, a slow client or PostgreSQL. Given back where none of `apps` has a loop running
+/// (FEEDBACK143.md, Q-2306; branch h2-waits).
+pub(crate) fn hand_request(apps: &[Arc<App>], start: usize, f: Handed) -> Result<(), Handed> {
+    let loops = lock(&HANDED_TO);
+    let of = |k: usize| loops.iter().find(|(a, _, _)| Arc::ptr_eq(a, &apps[(start + k) % apps.len()]));
+    let free = |b: &Busy| {
+        let since = b.since.load(SeqCst);
+        since == 0 || clock().saturating_sub(since) < TOO_BUSY.as_millis() as u64
+    };
+    let to = (0..apps.len()).filter_map(of).find(|(_, _, b)| free(b)).or_else(|| (0..apps.len()).find_map(of));
+    let Some((_, inbox, _)) = to else { return Err(f) };
+    match lock(&inbox.requests).as_mut() {
+        Some(waiting) => waiting.push(f),
+        None => return Err(f),
+    }
+    let _ = inbox.waker.wake();
+    Ok(())
 }
 
 /// Marks a task's future done when the future ends, even by panicking.
@@ -1477,7 +1522,7 @@ pub fn serve_on(apps: Vec<Arc<App>>, listener: Listener, max_waiting: usize) -> 
     for _ in &apps {
         let poll = Poll::new().map_err(|e| e.to_string())?;
         let waker = Arc::new(Waker::new(poll.registry(), WAKER).map_err(|e| e.to_string())?);
-        inboxes.push(Arc::new(Inbox { conns: Mutex::new(Vec::new()), waker }));
+        inboxes.push(Arc::new(Inbox { conns: Mutex::new(Vec::new()), requests: Mutex::new(Some(Vec::new())), waker }));
         polls.push(poll);
     }
     let all_apps = Arc::new(apps.clone());
@@ -1543,8 +1588,14 @@ pub fn serve_on(apps: Vec<Arc<App>>, listener: Listener, max_waiting: usize) -> 
     // And the large files being sent from disk, each on a thread of its own: a download had been
     // cut off as the loops ended (the user's graceful stop, 2026-11-09; branch feedback56, found in
     // review). `--drain`'s time holds here too (main.rs's `stop_asked`).
-    while STOPPING.load(SeqCst) && crate::statics::sending() > 0 {
+    // And the requests that came over HTTP/2 and HTTP/3, which no loop holds: they were cut off,
+    // an HTTP/2 one with an empty answer (FEEDBACK143.md, Q-2308; branch h2-waits).
+    while STOPPING.load(SeqCst) && (crate::statics::sending() > 0 || crate::h2srv::owed() > 0) {
         std::thread::sleep(Duration::from_millis(20));
+    }
+    let answered = Instant::now();
+    while STOPPING.load(SeqCst) && crate::h2srv::open() > 0 && answered.elapsed() < LINGER {
+        std::thread::sleep(Duration::from_millis(5));
     }
     // A clean stop, every request answered: the pages' WebTransport sessions are told the server
     // is going, as a WebSocket's close tells them, rather than finding out from the keep-alive 20 s
@@ -1582,6 +1633,8 @@ fn run_loop(
         out: AtomicUsize::new(0),
     });
     let listed = Listed::of(&listener);
+    lock(&HANDED_TO).push((app.clone(), inbox.clone(), busy.clone()));
+    let requests = inbox.clone();
     let mut l = Loop {
         app,
         all_apps,
@@ -1591,6 +1644,7 @@ fn run_loop(
         inbox,
         busy,
         requests: 0,
+        far: 0,
         slots: Vec::new(),
         free: Vec::new(),
         ready: VecDeque::new(),
@@ -1610,6 +1664,8 @@ fn run_loop(
         chunk: vec![0u8; 16 << 10].into_boxed_slice(),
     };
     let r = l.run();
+    lock(&HANDED_TO).retain(|(_, i, _)| !Arc::ptr_eq(i, &requests));
+    lock(&requests.requests).take();
     drop(listed);
     drop(l);
     r
@@ -1628,6 +1684,8 @@ struct Loop {
     busy: Arc<Busy>,
     /// Requests started, for their numbers.
     requests: usize,
+    /// Tasks whose request came over HTTP/2 or HTTP/3 (`HANDED`).
+    far: usize,
     slots: Vec<Slot>,
     free: Vec<usize>,
     /// Connections with something to do, oldest first.
@@ -1674,6 +1732,13 @@ impl Loop {
             for (stream, peer, https, tls, held) in handed {
                 self.adopt(stream, peer, https, tls, held);
             }
+            if self.handed_waiting() {
+                let room = HANDED - self.far;
+                let handed: Vec<Handed> = lock(&self.inbox.requests).as_mut().map_or(Vec::new(), |w| w.drain(..w.len().min(room)).collect());
+                for f in handed {
+                    self.start_handed(f);
+                }
+            }
             let done = std::mem::take(&mut *lock(&self.pool.done));
             for id in done {
                 self.step(id);
@@ -1705,7 +1770,8 @@ impl Loop {
             let idle = self.ready.is_empty()
                 && self.runnable.is_empty()
                 && lock(&self.pool.done).is_empty()
-                && lock(&self.inbox.conns).is_empty();
+                && lock(&self.inbox.conns).is_empty()
+                && !self.handed_waiting();
             let r = if idle {
                 gil.release();
                 let wait = if draining.is_some() { Duration::from_millis(20) } else { Duration::from_secs(1) };
@@ -1766,7 +1832,7 @@ impl Loop {
                 if self.now.duration_since(since) >= STOP_BODY {
                     self.refuse_arriving();
                 }
-                if self.quiet() || drain().is_some_and(|d| self.now.duration_since(since) >= d) {
+                if (self.quiet() && self.none_to_come()) || drain().is_some_and(|d| self.now.duration_since(since) >= d) {
                     flush_log();
                     gil.release();
                     return Ok(());
@@ -1849,6 +1915,22 @@ impl Loop {
             return;
         }
         crate::alloc::give_back();
+    }
+
+    /// Whether a request that came over HTTP/2 or HTTP/3 is to be started now.
+    fn handed_waiting(&self) -> bool {
+        self.far < HANDED && lock(&self.inbox.requests).as_ref().is_some_and(|w| !w.is_empty())
+    }
+
+    /// Stopping: takes no more of them, once none waits. One given to a loop as it ended was lost
+    /// (FEEDBACK143.md, Q-2308, found in review; branch h2-waits).
+    fn none_to_come(&self) -> bool {
+        let mut waiting = lock(&self.inbox.requests);
+        let none = waiting.as_ref().is_none_or(Vec::is_empty);
+        if none {
+            *waiting = None;
+        }
+        none
     }
 
     /// Nothing being answered or written any more.
@@ -2234,19 +2316,7 @@ impl Loop {
     fn start(&mut self, i: usize, mut conn: Box<Conn>, items: Vec<Item>) {
         let app = self.app.clone();
         let mut worker = self.workers.pop().unwrap_or_else(|| Box::new(Worker::new(&app)));
-        let stack = match self.stacks.pop() {
-            Some(s) => {
-                self.checked = self.checked.min(self.stacks.len());
-                s
-            }
-            None => match DefaultStack::new(STACK) {
-                Ok(s) => s,
-                Err(e) => {
-                    log(format!("quillo: no stack for a request: {}\n", e));
-                    return self.close(i, conn);
-                }
-            },
-        };
+        let Some(stack) = self.request_stack() else { return self.close(i, conn) };
         let limit = crate::stack::limit_of(&stack);
         let task = Task::with_stack(stack, move |y: &Yielder<(), Wait>, ()| {
             YIELDER.with(|c| c.set(y as *const Yielder<(), Wait> as usize));
@@ -2255,6 +2325,43 @@ impl Loop {
         });
         self.requests = self.requests.wrapping_add(1);
         let id = self.new_task(Running { task, limit, owner: Owner::Conn(i), children: 0, request: self.requests });
+        self.step(id);
+    }
+
+    /// A stack for a request's coroutine; None, said in the log, when there is no memory for one.
+    #[inline(always)]
+    fn request_stack(&mut self) -> Option<DefaultStack> {
+        match self.stacks.pop() {
+            Some(s) => {
+                self.checked = self.checked.min(self.stacks.len());
+                Some(s)
+            }
+            None => match DefaultStack::new(STACK) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    log(format!("quillo: no stack for a request: {}\n", e));
+                    None
+                }
+            },
+        }
+    }
+
+    /// Answers a request that came over HTTP/2 or HTTP/3 as a task of this loop
+    /// (FEEDBACK143.md, Q-2306; branch h2-waits). Let go where there is no stack for it, which
+    /// ends its stream.
+    fn start_handed(&mut self, f: Handed) {
+        let app = self.app.clone();
+        let mut worker = self.workers.pop().unwrap_or_else(|| Box::new(Worker::new(&app)));
+        let Some(stack) = self.request_stack() else { return };
+        self.far += 1;
+        let limit = crate::stack::limit_of(&stack);
+        let task = Task::with_stack(stack, move |y: &Yielder<(), Wait>, ()| {
+            YIELDER.with(|c| c.set(y as *const Yielder<(), Wait> as usize));
+            f(&app, &mut worker);
+            End::Handed(worker)
+        });
+        self.requests = self.requests.wrapping_add(1);
+        let id = self.new_task(Running { task, limit, owner: Owner::Far, children: 0, request: self.requests });
         self.step(id);
     }
 
@@ -2341,7 +2448,7 @@ impl Loop {
                 let r = self.tasks[id].take().expect("running");
                 self.free_tasks.push(id);
                 // Its page states go with it (FEEDBACK68.md; branch global-state).
-                if matches!(r.owner, Owner::Conn(_)) {
+                if matches!(r.owner, Owner::Conn(_) | Owner::Far) {
                     crate::value::page_end(r.request);
                 }
                 match (end, r.owner) {
@@ -2382,13 +2489,20 @@ impl Loop {
                         }
                         self.finish(slot, conn, done.fate);
                     }
+                    (End::Handed(worker), _) => {
+                        self.far -= 1;
+                        if self.stacks.len() < SPARE_STACKS {
+                            self.stacks.push(r.task.into_stack());
+                        }
+                        self.workers.push(worker);
+                    }
                     (_, Owner::Parent(parent)) => {
                         if self.child_stacks.len() < SPARE_CHILD_STACKS {
                             self.child_stacks.push(r.task.into_stack());
                         }
                         self.child_ended(parent);
                     }
-                    (End::Child, Owner::Conn(_)) => unreachable!("a request ends with its answer"),
+                    (End::Child, Owner::Conn(_)) | (_, Owner::Far) => unreachable!("a request ends with its answer"),
                 }
             }
             Err(_) => {
@@ -2396,7 +2510,7 @@ impl Loop {
                 // the child), keep serving.
                 let r = self.tasks[id].take().expect("running");
                 self.free_tasks.push(id);
-                if matches!(r.owner, Owner::Conn(_)) {
+                if matches!(r.owner, Owner::Conn(_) | Owner::Far) {
                     crate::value::page_end(r.request);
                 }
                 eprintln!("quillo: internal error (a bug in Quillo) while answering a request");
@@ -2407,6 +2521,8 @@ impl Loop {
                         crate::metrics::CONNECTIONS.fetch_sub(1, SeqCst);
                     }
                     Owner::Parent(parent) => self.child_ended(parent),
+                    // Its stream ends with what it held of it.
+                    Owner::Far => self.far -= 1,
                 }
             }
         }

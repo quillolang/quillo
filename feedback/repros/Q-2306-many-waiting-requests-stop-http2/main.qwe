@@ -1,0 +1,14 @@
+// Q-2306 600 event streams open over HTTP/2, and no other HTTP/2 request is answered
+// mode: script
+// script: steps.sh
+// open-when: another page: no answer in 5 s
+// fixed-when: another page: pong
+// From FEEDBACK143.md §Q-2306 (measured on 0.9.14, 232b8eac).
+
+route GET /ping = "pong"
+route GET /ticks = events((send) => {
+    for i in range(100) {
+        send(i)
+        sleep(1000)
+    }
+})

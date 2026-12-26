@@ -258,14 +258,27 @@ pub(crate) fn hashing<T: Send + 'static>(it: &mut Interp, work: impl FnOnce() ->
         }
     }
     let _left = Left;
-    // Outside the server, or inside a SQLite transaction (which no other
-    // request may run in meanwhile): here, in turn.
-    if !crate::httpd::in_task() || it.sqlite_tx > 0 || crate::httpd::held() {
+    // Inside a SQLite transaction (which no other request may run in meanwhile): here, in turn.
+    if it.sqlite_tx > 0 || crate::httpd::held() {
         return Ok(in_turn(work));
     }
     static TURNS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let turns = || TURNS.get_or_init(|| tokio::sync::Semaphore::new(cores()));
+    // Outside a request's coroutine: here too. A request over HTTP/2 or HTTP/3 may run on a
+    // thread of the runtime (`h2srv::run_direct`): the others go on meanwhile. It held them all
+    // up: with 16 passwords checked at once, another visitor's page took 472 ms, and 14 over
+    // HTTP/1.1 (FEEDBACK143.md, Q-2306; branch h2-waits).
+    if !crate::httpd::in_task() {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Ok(in_turn(work));
+        }
+        return Ok(it.unlocked(move || {
+            let _turn = crate::h2srv::wait_here(turns().acquire());
+            work()
+        }));
+    }
     let fut = Box::pin(async move {
-        let _turn = TURNS.get_or_init(|| tokio::sync::Semaphore::new(cores())).acquire().await;
+        let _turn = turns().acquire().await;
         tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())
     });
     match crate::httpd::await_elsewhere(fut) {
