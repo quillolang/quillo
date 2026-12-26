@@ -3167,6 +3167,7 @@ for (const s of at) {
   out.versions.push(names().length);
 }
 out.old_gone = !names().includes(one[0]);
+out.refused = b.refused;
 out.kept = [...b.store.get(names()[0]).keys()].map((u) => new URL(u).pathname).filter((p) => !p.startsWith("/_quillo/"));
 console.log(JSON.stringify(out));
 "#;
@@ -3192,11 +3193,15 @@ fn b2_review2_the_precache_changes_nothing_and_gives_up_after_five_tries() {
         drop(s);
         std::fs::write(d.join("main.qwe"), PRECACHED).unwrap();
         let s = logged_at(&d, port, opts);
-        let r = page.join().unwrap();
+        let mut r = page.join().unwrap();
         let log = std::fs::read_to_string(&s.1).unwrap_or_default();
+        // A machine under load has the server refuse a prefetch as busy, which the worker asks
+        // again at once: no try of its own, so not counted (it failed so on CI for 0.9.14;
+        // FEEDBACK143.md, Q-2309; branch h2-waits).
+        let refused = r.as_object_mut().unwrap().remove("refused").expect("what the server refused as busy");
         assert_eq!(r, serde_json::json!({ "v1": 1, "after_install": 2, "old_kept": true, "versions": [2, 2, 2, 2, 2, 1, 1], "old_gone": true, "kept": ["/"] }), "{:?}: {}", opts, log);
         assert!(!d.join("marked-read.txt").exists(), "{:?}: the GET wrote", opts);
-        let count = |p: &str| log.lines().filter(|l| l.starts_with(&format!("GET {} ", p))).count();
+        let count = |p: &str| log.lines().filter(|l| l.starts_with(&format!("GET {} ", p))).count() - refused[p].as_u64().unwrap_or(0) as usize;
         assert_eq!((count("/read-all"), count("/here"), count("/away"), count("/flaky")), (1, 1, 1, 5), "{:?}: {}", opts, log);
         assert!(log.contains("GET /read-all -> 503"), "{}", log);
     }

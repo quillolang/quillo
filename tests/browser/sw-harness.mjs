@@ -67,6 +67,9 @@ export async function makeBrowser(origin, opts = {}) {
     }
     // A request sent now whose answer comes later (`browser.hold`).
     const res = await fetch(url, { method, headers, body: r.body, redirect: "manual" });
+    // What the server itself refused as busy, by path: asked again by design, so a count of what it
+    // logged leaves these out (FEEDBACK143.md, Q-2309; branch h2-waits).
+    if (res.headers.get("x-quillo-prefetch") === "busy") { const p = new URL(url).pathname; browser.refused[p] = (browser.refused[p] || 0) + 1; }
     if (browser.hold && url.endsWith(browser.hold.path)) await browser.hold.gate;
     takeCookies(res);
     if (res.status >= 300 && res.status < 400) {
@@ -104,7 +107,7 @@ export async function makeBrowser(origin, opts = {}) {
     return res;
   };
   const browser = {
-    jar, store, caches,
+    jar, store, caches, refused: {},
     set online(v) { online = v; },
     async install() { await run("install", {}); await run("activate", {}); },
     set time(v) { time = v; },
