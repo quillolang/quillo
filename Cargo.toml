@@ -34,7 +34,7 @@ indexmap = "2"
 smallvec = "1"
 stacker = "0.1"
 rusqlite = { version = "0.43", features = ["bundled", "column_decltype"] }
-ureq = "2"
+ureq = "3"
 # Reading what ureq leaves: a `br` answer, and a `Location` against its URL (FEEDBACK36.md,
 # Q-437 and Q-438).
 brotli-decompressor = "4"
