@@ -89,7 +89,7 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "
 jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 # Numeric functions compiled to machine code (src/jit.rs).
 cranelift-codegen = { version = "=0.137.5", optional = true }
-cranelift-frontend = { version = "=0.137.5", optional = true }
+cranelift-frontend = { version = "=0.138.2", optional = true }
 cranelift-jit = { version = "=0.137.5", optional = true }
 cranelift-module = { version = "=0.137.5", optional = true }
 cranelift-native = { version = "=0.137.5", optional = true }
