@@ -66,7 +66,7 @@ regex-syntax = { version = "0.8", default-features = false, features = ["std", "
 # Q-706; branch feedback55).
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 postgres = { version = "0.19", features = ["with-serde_json-1"], optional = true }
-tokio-postgres-rustls = { version = "0.13", optional = true }
+tokio-postgres-rustls = { version = "0.14", optional = true }
 # aws-lc-rs for the hybrid post-quantum key exchange, X25519MLKEM768, offered first
 # (FEEDBACK117.md, Q-1870 and Q-1871; branch feedback117): src/tls.rs.
 # 0.23.49 at least: `kx::SECP384R1MLKEM1024` is read by name (FEEDBACK125.md, Q-2037). Said here
