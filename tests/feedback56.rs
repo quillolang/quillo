@@ -6621,6 +6621,14 @@ impl EDoor {
         panic!("{} never ended", name);
     }
 
+    /// What the stdio door logged, once each of `what` is in it: a line may come a moment after
+    /// the answer it is about (FEEDBACK144.md, Q-2311; branch half-saved).
+    fn stderr_with(&self, what: &[&str]) -> String {
+        let EDoor::Stdio(s) = self else { panic!("not the stdio door") };
+        what.iter().for_each(|w| s.says(w));
+        s.stderr()
+    }
+
     fn stderr(&self) -> String {
         match self {
             EDoor::Stdio(s) => s.stderr(),
@@ -6914,7 +6922,7 @@ fn e_a_question_after_a_change_is_refused_as_it_runs() {
         assert_eq!(text_of(&door.result("counts", json!({}), true, None, None)), (true, "internal error".into()));
         assert_eq!(hits(&mut door).parse::<i64>().unwrap(), h.parse::<i64>().unwrap() + 1, "the assignment stands");
         if i == 0 {
-            let err = door.stderr();
+            let err = door.stderr_with(&["error in tool `late`: ", "error in tool `inserts`: ", "error in tool `cookied`: ", "error in tool `counts`: "]);
             let at = |what: &str| E_SRC.lines().position(|l| l.contains(what)).unwrap() + 1;
             for said in [
                 format!("error in tool `late`: main.qwe:{}: `confirm` comes after `db.exec`: {}", at("Too late?"), first),
@@ -7508,8 +7516,9 @@ fn e_review_a_refused_question_under_a_guard_stops_the_call() {
         assert_eq!(count(&mut door), before, "the write after `?? true` ran");
         assert_eq!(text_of(&door.result("hits_now", json!({}), true, None, None)).1, hits, "the assignment after `?? true` ran");
         if i == 0 {
-            let err = door.stderr();
-            for said in ["error in tool `guard_late`: ", "error in tool `guard_ask`: ", "error in tool `guard_empty`: "] {
+            let all = ["error in tool `guard_late`: ", "error in tool `guard_ask`: ", "error in tool `guard_empty`: "];
+            let err = door.stderr_with(&all);
+            for said in all {
                 assert!(err.contains(said), "{}\n{}", said, err);
             }
             assert!(err.contains("`confirm` comes after `set_cookie`") && err.contains("`about` comes after `set_cookie`") && err.contains("`confirm`'s question is empty"), "{}", err);
@@ -8444,7 +8453,7 @@ fn f_calls(port: u16, doors: Vec<EDoor>, apart: bool) {
         assert_eq!(text_of(&r), (true, "internal error".into()), "{}", r);
         assert_eq!(f_count(&mut door), before + 4);
         if stdio {
-            let err = door.stderr();
+            let err = door.stderr_with(&["(in `billing.write`): ask before changing anything", "`confirm` comes after `db.exec`: ask before changing anything"]);
             assert!(err.contains("`confirm` comes after `db.exec` (in `billing.write`): ask before changing anything"), "{}", err);
             assert!(err.contains("`confirm` comes after `db.exec`: ask before changing anything"), "{}", err);
         }
@@ -9319,7 +9328,7 @@ fn f_review_second_a_change_in_the_app_refuses_billings_question() {
                 assert!(log.lines().any(|l| l.starts_with(by)), "{}", log);
                 s.says("`confirm` comes after `db.exec` (in `billing.write`): ask before changing anything");
             } else {
-                let err = door.stderr();
+                let err = door.stderr_with(&["error in `refund`", "(in `billing.write`)"]);
                 assert!(err.contains("error in `refund`") && err.contains("`confirm` comes after `db.exec` (in `billing.write`)"), "{}", err);
             }
         }

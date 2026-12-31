@@ -483,7 +483,8 @@ about 170 MB, most of it Debian; `quillo` needs only the C library from it.
   one, and none is dropped. A version that fails to load or check does not replace the
   one running; the errors are in the log. With `--instances`, each instance loads the
   change, the first checking it, so a version that does not check reaches none. Copy
-  all files at once (`rsync -a --delay-updates`), so it does not load half of them. Global variables start
+  all files at once (`rsync -a --delay-updates`), so it does not load half of them. A file that the
+  copy has emptied and not filled yet is waited for *(since 0.9.16)*. Global variables start
   afresh; sessions, being signed cookies, stay valid.
 - **A new `quillo`.** Replace the binary and restart the service. Requests in progress
   finish first; new ones are refused for the moment it takes to start again, unless a

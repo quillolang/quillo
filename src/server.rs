@@ -5732,28 +5732,40 @@ impl App {
                     f.0 += 1;
                 }
             }
-            Err(e) => {
-                if !checked_out {
-                    eprintln!("quillo: {}", e);
-                }
-                if matches!(*slot.1, Loaded::Failed(_)) {
-                    let next = slot.0 + 1;
-                    *slot = (next, Arc::new(Loaded::Failed(e.to_string())));
-                    self.gen_atomic.store(next, std::sync::atomic::Ordering::Release);
-                } else {
-                    eprintln!("quillo: still serving the previous version");
-                    // The open pages say so, and keep what they hold (FEEDBACK54.md, Q-686;
-                    // branch hmr).
-                    let mut f = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *f = (f.0 + 1, Some(e.to_string()));
-                }
-            }
+            Err(e) => self.did_not_load(&mut slot, e.to_string(), !checked_out),
         }
         drop(slot);
         self.changed.notify_all();
         // Once the new version answers: the pages ask it (FEEDBACK43.md, Q-494; branch feedback43-drivers).
         self.shared.publish(&moved);
         loaded
+    }
+
+    /// A version that did not load, for `why`: the one that works is served still, and the open
+    /// pages say so.
+    fn did_not_load(&self, slot: &mut (u64, Arc<Loaded>), why: String, say: bool) {
+        if say {
+            eprintln!("quillo: {}", why);
+        }
+        if matches!(*slot.1, Loaded::Failed(_)) {
+            let next = slot.0 + 1;
+            *slot = (next, Arc::new(Loaded::Failed(why)));
+            self.gen_atomic.store(next, std::sync::atomic::Ordering::Release);
+        } else {
+            eprintln!("quillo: still serving the previous version");
+            // The open pages say so, and keep what they hold (FEEDBACK54.md, Q-686;
+            // branch hmr).
+            let mut f = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *f = (f.0 + 1, Some(why));
+        }
+    }
+
+    /// A save that left `file`, one of the program's, with nothing in it: not loaded (see `watch`).
+    fn emptied(&self, file: &Path) {
+        let mut slot = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.did_not_load(&mut slot, format!("{} is empty now: it is loaded once it has text", file.display()), true);
+        drop(slot);
+        self.changed.notify_all();
     }
 
     /// Waits up to `timeout` for a version newer than `seen`, a stylesheet changed after
@@ -5773,6 +5785,11 @@ impl App {
         let css = self.css_seq();
         let failed = self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         (v, (css.0 != css_seen).then_some(css), (failed.0 != failed_seen).then_some(failed))
+    }
+
+    /// Whether a watched file is part of the program's text, and not its settings or a migration.
+    fn is_source(&self, f: &Path) -> bool {
+        *f == *self.main_file || f.extension().is_some_and(|x| x == "qwe" || x == "qwer")
     }
 
     fn watched_files(&self) -> Vec<PathBuf> {
@@ -5893,6 +5910,13 @@ struct FileStamp {
     len: u64,
     hash: u64,
     canon: Option<PathBuf>,
+}
+
+impl FileStamp {
+    /// There, with nothing in it.
+    fn is_empty_file(&self) -> bool {
+        self.mtime.is_some() && self.len == 0
+    }
 }
 
 fn stamp_of(f: &Path) -> FileStamp {
@@ -6084,7 +6108,33 @@ fn watcher_of(app: Arc<App>, others: Vec<Arc<App>>) -> impl FnOnce() + Send + 's
     move || watch(app, others, files, seen)
 }
 
+/// How long a reload waits for files that are still being written.
+const WRITING: Duration = Duration::from_secs(1);
+
+/// The files once a save of them is over: the same at two looks, and none of them just emptied. A
+/// copy empties a file before it fills it, and a large one comes in pieces: read in between, a
+/// program without its routes was served (FEEDBACK144.md, Q-2310; branch half-saved).
+fn settled(files: &[PathBuf], seen: &[FileStamp]) -> Vec<FileStamp> {
+    // Editors often write in several steps; let them finish. 30 ms in all, as when there was one
+    // look: a second one after them made each save 6 ms later.
+    let start = std::time::Instant::now();
+    std::thread::sleep(Duration::from_millis(15));
+    let mut last = mtimes(files);
+    std::thread::sleep(Duration::from_millis(30).saturating_sub(start.elapsed()));
+    loop {
+        let now = mtimes(files);
+        let emptied = now.iter().zip(seen).any(|(n, s)| n.is_empty_file() && s.len > 0);
+        if (now == last && !emptied) || start.elapsed() >= WRITING {
+            return now;
+        }
+        last = now;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn watch(app: Arc<App>, others: Vec<Arc<App>>, mut files: Vec<PathBuf>, mut seen: Vec<FileStamp>) {
+    // The program's files a save left empty, and not loaded since.
+    let mut bare: Vec<PathBuf> = Vec::new();
     let mut served: std::collections::HashMap<PathBuf, FileStamp> = Default::default();
     // Told of changes by the system where it can be (see `events`); else a
     // stat of each file every 50 ms, cheap for the hundreds a program has
@@ -6115,13 +6165,27 @@ fn watch(app: Arc<App>, others: Vec<Arc<App>>, mut files: Vec<PathBuf>, mut seen
         }
         let now = mtimes(&files);
         if now != seen {
-            // Editors often write in several steps; let them finish.
-            std::thread::sleep(Duration::from_millis(30));
             // The files as the reload is about to read them: what changes while it runs (a
             // migration that arrives as the one before it is applied) is a change still, where
             // times read after it took it for seen and it waited for another change
             // (FEEDBACK62.md, Q-919, found by CI; branch cache-and-migrate).
-            let before: std::collections::HashMap<PathBuf, FileStamp> = files.iter().cloned().zip(mtimes(&files)).collect();
+            let ready = settled(&files, &seen);
+            // One of the program's own files with nothing in it, where it had text: a save cut off,
+            // or a copy that takes its time, and not a program with no routes. One that never had
+            // any is loaded as it is (FEEDBACK144.md, Q-2310; branch half-saved).
+            bare = files
+                .iter()
+                .zip(ready.iter().zip(&seen))
+                .filter(|(f, (n, s))| n.is_empty_file() && (s.len > 0 || bare.contains(f)) && app.is_source(f))
+                .map(|(f, _)| f.clone())
+                .collect();
+            if let Some(f) = bare.first() {
+                app.emptied(f);
+                seen = ready;
+                events = open(&files, &served, &mut said);
+                continue;
+            }
+            let before: std::collections::HashMap<PathBuf, FileStamp> = files.iter().cloned().zip(ready).collect();
             if app.reload() {
                 for o in &others {
                     o.reload_saying(false);

@@ -1,0 +1,8 @@
+// Q-2310 a program emptied by a copy, a moment before it is filled, is loaded with no routes under --reload
+// mode: script
+// script: steps.sh
+// open-when: while the file is empty: not found
+// fixed-when: while the file is empty: one
+// From FEEDBACK144.md §Q-2310 (measured on 0.9.15, d918543a).
+
+route GET / = "one"

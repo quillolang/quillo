@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A program caught half saved is no longer loaded with nothing in it** (`FEEDBACK144`, `Q-2310`), under `--reload` and `--watch`. A copy empties a file before it fills it, and on a slow copy every page answered `404` meanwhile. A reload now waits until the files stop changing, 1 s at most, and a program's file left empty is not loaded until it has text: the version before it is served, and the log says so. To empty a `use`d file on purpose, leave a comment in it.
+
 ## 0.9.15 (2026-12-26)
 
 ### Fixed

@@ -175,7 +175,10 @@ the old, is seen within a few milliseconds; elsewhere, or when the system cannot
 file (too many open, a network mount that tells nothing), the files' modification times
 are looked at every 50 ms, and said so once in the log. No folder is watched, so a new
 file is noticed once something loads it. A version that fails to load or check does not
-replace the one that works; the errors are printed.
+replace the one that works; the errors are printed. Nor does a file caught half
+saved, as a copy empties a file before it fills it *(since 0.9.16)*: a reload waits until the files
+stop changing (1 s at most), and a program's file left empty is not loaded until it has text, which
+the log says. To empty one on purpose, leave a comment in it.
 A reload parses only the files that changed (the others' parses are kept) and, under
 `--watch`, compiles the program for the browser on a thread of its own once the new
 version answers, so a save shows in open pages about 120 ms later for a program of a
