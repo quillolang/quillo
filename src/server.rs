@@ -7649,6 +7649,9 @@ pub fn bind_tcp(addr: &str) -> std::io::Result<std::net::TcpListener> {
     let v6 = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok();
     let found = std::cell::RefCell::new(None);
     let listener = bind_free_on_both(addr, |port| {
+        if !free_for_http3(port) {
+            return false;
+        }
         if !v6 {
             return true;
         }
@@ -7854,15 +7857,22 @@ pub(crate) fn let_go_twins() {
     HELD_TWINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
 }
 
-/// `bind_tcp`, with `free6` saying whether [::1] has room at a port.
-fn bind_free_on_both(addr: &str, free6: impl Fn(u16) -> bool) -> std::io::Result<std::net::TcpListener> {
+/// Whether UDP has room on 127.0.0.1 at `port`: HTTP/3 is served at the port of HTTPS. `--port 0`
+/// took one whose UDP side a QUIC client had, and the server said where it listens and then stopped
+/// (FEEDBACK144.md, Q-2313; branch half-saved).
+fn free_for_http3(port: u16) -> bool {
+    std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
+/// `bind_tcp`, with `free` saying whether HTTP/3 and [::1] have room at a port.
+fn bind_free_on_both(addr: &str, free: impl Fn(u16) -> bool) -> std::io::Result<std::net::TcpListener> {
     let mut listener = std::net::TcpListener::bind(addr)?;
     if addr.rsplit_once(':').is_none_or(|(_, p)| p != "0") {
         return Ok(listener);
     }
     for _ in 0..16 {
         match listener.local_addr() {
-            Ok(a) if a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && !free6(a.port()) => {
+            Ok(a) if a.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && !free(a.port()) => {
                 // The next before this one goes, so that it is another port.
                 listener = std::net::TcpListener::bind(addr)?;
             }
@@ -7904,7 +7914,27 @@ mod feedback112_tests {
         assert!(super::bind_free_on_both("0.0.0.0:0", |_| false).unwrap().local_addr().unwrap().ip().is_unspecified());
     }
 
-    /// The two tests of what is kept, one at a time: the second lets go of all that is.
+    // FEEDBACK144.md, Q-2313 (branch half-saved): a port whose UDP side another program has is not
+    // one to choose, and is again once that program lets go of it; what `--port 0` gives has both.
+    #[test]
+    fn any_port_has_room_for_http3() {
+        let _one = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = client.local_addr().unwrap().port();
+        assert!(!super::free_for_http3(port));
+        drop(client);
+        assert!(super::free_for_http3(port));
+        let l = super::bind_tcp("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert!(super::free_for_http3(port));
+        // A port asked for is bound as asked, its UDP side taken or not.
+        drop((l, super::held_twin(port)));
+        let _client = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        assert_eq!(super::bind_tcp(&format!("127.0.0.1:{}", port)).unwrap().local_addr().unwrap().port(), port);
+        drop(super::held_twin(port));
+    }
+
+    /// The tests of what is kept, one at a time: the last lets go of all that is.
     static KEPT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     // FEEDBACK112.md, Q-1771 (branch flaky-tests): the [::1] listener at the port `--port 0`

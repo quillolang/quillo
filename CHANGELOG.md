@@ -5,6 +5,8 @@
 ### Fixed
 
 - **A program caught half saved is no longer loaded with nothing in it** (`FEEDBACK144`, `Q-2310`), under `--reload` and `--watch`. A copy empties a file before it fills it, and on a slow copy every page answered `404` meanwhile. A reload now waits until the files stop changing, 1 s at most, and a program's file left empty is not loaded until it has text: the version before it is served, and the log says so. To empty a `use`d file on purpose, leave a comment in it.
+- **The first packets of an HTTP/3 answer are gathered up to 64 KB, and no further** (`Q-2312`). A program that made a `stream` faster than the server took it could have it all held in memory for a client that read nothing: the limit of 0.9.15 (`Q-2304`) did not hold there.
+- **`--port 0` with HTTPS picks a port that HTTP/3 can have too** (`Q-2313`). Where a QUIC client held its UDP side, the server said where it listens and then stopped.
 
 ## 0.9.15 (2026-12-26)
 

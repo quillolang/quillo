@@ -149,6 +149,49 @@ impl OutRx {
     }
 }
 
+/// What waited in an answer's queue as it began (`OutRx::queued`).
+pub(crate) struct Queued {
+    pub(crate) buf: Vec<u8>,
+    pub(crate) trailers: Option<Vec<(String, String)>>,
+    pub(crate) aborted: bool,
+    /// The answer ends with it.
+    pub(crate) done: bool,
+}
+
+/// The most joined into one write of an answer.
+const JOINED: usize = 64 << 10;
+
+impl OutRx {
+    /// What waits already, joined to go out with the answer's head: `JOINED` and the piece that
+    /// reaches it, at most. With no end to it, each piece taken made room for one more, and a
+    /// program that kept up was run on for a client that read nothing: 520 pieces of 64 KB, seen in
+    /// CI (FEEDBACK144.md, Q-2312; branch half-saved).
+    pub(crate) fn queued(&mut self) -> Queued {
+        let mut q = Queued { buf: Vec::new(), trailers: None, aborted: false, done: false };
+        while q.buf.len() < JOINED {
+            match self.try_recv() {
+                Ok(OutMsg::Data(more)) => q.buf.extend_from_slice(&more),
+                Ok(OutMsg::Trailers(ts)) => {
+                    q.trailers = Some(ts);
+                    q.done = true;
+                    break;
+                }
+                Ok(OutMsg::Abort) => {
+                    q.aborted = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    q.done = true;
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => break,
+            }
+        }
+        q
+    }
+}
+
 impl Drop for OutRx {
     fn drop(&mut self) {
         self.room.closed.store(true, Ordering::Release);
@@ -1953,5 +1996,56 @@ mod tests {
             let _ = std::fs::remove_dir_all(&d);
         };
         std::thread::Builder::new().stack_size(crate::server::WORKER_STACK).spawn(run).unwrap().join().unwrap();
+    }
+
+    // Q-2312 (FEEDBACK144.md; branch half-saved): what an answer begins with has an end, also while
+    // the program goes on making more, and the rest stays in order.
+    #[test]
+    fn what_an_answer_begins_with_has_an_end() {
+        let data = |n: usize| OutMsg::Data(Bytes::from(vec![b'x'; n]));
+        let got = |ms: Vec<OutMsg>, end: bool| {
+            let (tx, mut rx) = out_queue();
+            for m in ms {
+                assert!(tx.send(m));
+            }
+            let tx = (!end).then_some(tx);
+            let q = rx.queued();
+            let mut left = 0;
+            while let Ok(m) = rx.try_recv() {
+                left += if let OutMsg::Data(b) = m { b.len() } else { 0 };
+            }
+            drop(tx);
+            (q.buf.len(), q.trailers.map(|t| t.len()), q.aborted, q.done, left)
+        };
+        assert_eq!(got(vec![], false), (0, None, false, false, 0));
+        assert_eq!(got(vec![], true), (0, None, false, true, 0));
+        assert_eq!(got(vec![data(0), data(5)], true), (5, None, false, true, 0));
+        assert_eq!(got(vec![data(JOINED - 1)], true), (JOINED - 1, None, false, true, 0));
+        assert_eq!(got(vec![data(JOINED - 1), data(9)], false), (JOINED + 8, None, false, false, 0));
+        // Full: its end is read after it.
+        assert_eq!(got(vec![data(JOINED)], true), (JOINED, None, false, false, 0));
+        assert_eq!(got(vec![data(JOINED), data(7)], true), (JOINED, None, false, false, 7));
+        assert_eq!(got(vec![data(JOINED + 1), data(7)], false), (JOINED + 1, None, false, false, 7));
+        assert_eq!(got((0..100).map(|_| data(1000)).collect(), true), (66_000, None, false, false, 34_000));
+        assert_eq!(got(vec![data(3), OutMsg::Trailers(vec![("a".into(), "b".into())])], true), (3, Some(1), false, true, 0));
+        assert_eq!(got(vec![data(3), OutMsg::Waits, data(4), OutMsg::Abort], true), (7, None, true, false, 0));
+        // A program that makes a piece for each one taken.
+        let (tx, mut rx) = out_queue();
+        let made = std::thread::spawn(move || {
+            let mut n = 0;
+            while n < 2000 && !tx.room.closed() {
+                if tx.room.fits(65536 + MESSAGE, AHEAD) {
+                    tx.send(OutMsg::Data(Bytes::from(vec![b'x'; 65536])));
+                    n += 1;
+                }
+            }
+            n
+        });
+        while rx.rx.is_empty() {
+            std::thread::yield_now();
+        }
+        assert_eq!(rx.queued().buf.len(), 65536);
+        drop(rx);
+        assert!(made.join().unwrap() < 2000);
     }
 }

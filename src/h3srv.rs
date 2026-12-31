@@ -991,34 +991,7 @@ mod imp {
                     .await;
                     return;
                 }
-                let mut queued_buf: Vec<u8> = Vec::new();
-                let mut queued_trailers: Option<Vec<(String, String)>> = None;
-                let mut queued_aborted = false;
-                let mut queued_done = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(OutMsg::Data(more)) => {
-                            if !more.is_empty() {
-                                queued_buf.extend_from_slice(&more);
-                            }
-                        }
-                        Ok(OutMsg::Trailers(ts)) => {
-                            queued_trailers = Some(ts);
-                            queued_done = true;
-                            break;
-                        }
-                        Ok(OutMsg::Abort) => {
-                            queued_aborted = true;
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                            queued_done = true;
-                            break;
-                        }
-                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    }
-                }
+                let crate::h2srv::Queued { buf: queued_buf, trailers: queued_trailers, aborted: queued_aborted, done: queued_done } = rx.queued();
                 if queued_aborted {
                     if !queued_buf.is_empty() && tokio::task::unconstrained(stream.send_response(h3_resp)).await.is_ok() {
                         let _ = tokio::task::unconstrained(stream.send_data(Bytes::from(queued_buf))).await;
