@@ -2918,7 +2918,7 @@ fn answer(app: &Arc<App>, worker: &mut Worker, c: &mut Conn, items: Vec<Item>) -
 
 /// A streamed answer's way onto the connection (src/stream.rs): what is
 /// sent goes out at once; when the client reads slower than that, the
-/// request waits (on a pool thread, as for the database) until it takes more.
+/// request waits (`writable`) until it takes more.
 /// With whether the connection is kept after the answer: as the request asked, until a streamed
 /// head says otherwise; and how long it has waited for its client in place, holding the instance
 /// (`held_write`).
@@ -2956,7 +2956,7 @@ impl crate::stream::Sink for ConnSink<'_> {
                 Ok(true) => return true,
                 Ok(false) => {}
             }
-            if !writable(&c.stream) {
+            if !writable(c) {
                 return false;
             }
         }
@@ -3022,24 +3022,33 @@ fn writable_within(s: &TcpStream, wait: Duration) -> bool {
     }
 }
 
-/// Waits until the socket takes more (for up to `SLOW`); false if it does not.
-fn writable(s: &TcpStream) -> bool {
+/// Waits until the socket takes more (for up to `SLOW`); false if it does not. On the async
+/// runtime, holding no thread: each such client held one of `--workers`', for as long as it read
+/// slowly, and with 64 of them every request that waits for something else (`http.*`, MySQL, a
+/// transaction) waited for a slow client to read (FEEDBACK146.md, Q-2315; branch slow-streams).
+fn writable(c: &Conn) -> bool {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
-        let fd = s.as_raw_fd();
-        let wait = move || {
-            let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-            // SAFETY: one pollfd, of a socket the paused request keeps open.
-            unsafe { libc::poll(&mut p, 1, SLOW.as_millis() as libc::c_int) > 0 }
+        let fd = c.stream.as_raw_fd();
+        let wait = async move {
+            // SAFETY: the same open socket for as long as `s` lives: the paused request holds the
+            // connection, and carries on only once this has ended and `s` is gone.
+            let s = unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::WRITABLE) }.ok()?;
+            let ready = tokio::time::timeout(SLOW, s.writable()).await;
+            Some(matches!(ready, Ok(Ok(_))))
         };
-        wait_elsewhere(wait).unwrap_or_else(|f| f())
+        // Where the runtime cannot watch the socket, a pool thread does.
+        let s = &c.stream;
+        await_elsewhere(Box::pin(wait)).and_then(|r| r.ok().flatten()).unwrap_or_else(|| wait_elsewhere(|| writable_within(s, SLOW)).unwrap_or_else(|f| f()))
     }
+    // Looked at again every 5 ms, each time on a pool thread and not on the loop, which every
+    // other request waited for; and no longer for ever (Q-2315).
     #[cfg(not(unix))]
     {
-        let _ = s;
-        std::thread::sleep(Duration::from_millis(5));
-        true
+        let look = || std::thread::sleep(Duration::from_millis(5));
+        wait_elsewhere(look).unwrap_or_else(|f| f());
+        c.stalled.is_none_or(|since| since.elapsed() < SLOW)
     }
 }
 

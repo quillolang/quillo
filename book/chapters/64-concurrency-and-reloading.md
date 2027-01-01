@@ -110,9 +110,11 @@ How long a wait may last:
   `--workers`; with more, a request waits as one over HTTP/1.1 does *(since 0.9.15)*.
 - A client that takes an answer slowly: a `stream` or an `events` answer waits in its `send`, and
   a large file is read as it is taken, over HTTP/1.1, HTTP/2 and HTTP/3 alike *(HTTP/2 and
-  HTTP/3 since 0.9.15; before, the whole of it was kept in memory)*. One that takes nothing for
-  30 s is cut off. Inside a SQLite transaction, which holds up every other request, that is 1 s
-  in all, past 4 MB, and the transaction is rolled back.
+  HTTP/3 since 0.9.15; before, the whole of it was kept in memory)*. It takes none of the
+  `--workers` threads while it waits *(over HTTP/1.1 since 0.9.17; before, 64 slow clients held
+  up every request that waits for something else)*. One that takes nothing for 30 s is cut off.
+  Inside a SQLite transaction, which holds up every other request, that is 1 s in all, past 4 MB,
+  and the transaction is rolled back.
 - A connection that has nothing to answer is closed after 60 s to 2 minutes *(over HTTP/2 and
   HTTP/3 since 0.9.15)*, and the browser opens another when it next asks. A request whose client
   left before its turn does not run over HTTP/2 and HTTP/3, if it is a `GET` or the client took

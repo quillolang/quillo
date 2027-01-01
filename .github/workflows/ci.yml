@@ -116,7 +116,8 @@ jobs:
       # Kept-alive connections and localhost on Windows (FEEDBACK112.md, Q-1770 and Q-1771): a
       # second request on one connection was never answered there, which no test here asked.
       - name: Kept-alive connections and localhost
-        run: cargo test --release --test feedback112
+        # And slow clients, whose wait is the server's own there (FEEDBACK146.md, Q-2315).
+        run: cargo test --release --test feedback112 --test feedback146
 
   # Known vulnerabilities, licences and sources of dependencies (deny.toml).
   deny:

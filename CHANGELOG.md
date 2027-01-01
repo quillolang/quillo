@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Clients that read a `stream` or an `events` answer slowly no longer hold up other requests over HTTP/1.1** (`FEEDBACK146`, `Q-2315`). Each took one of the `--workers` threads while it was waited for: with 70 clients at 40 KB/s, every request with an `http.*` call took 2 s. They take none now, as over HTTP/2 and HTTP/3. On Windows the wait was on the server's own loop, 5 ms at a time for each, and a client that read nothing was never cut off.
+
 ## 0.9.16 (2027-01-01)
 
 ### Fixed
