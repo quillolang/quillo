@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
-  <img src="https://img.shields.io/badge/version-0.9.16-informational.svg" alt="Version 0.9.16">
+  <img src="https://img.shields.io/badge/version-0.9.17-informational.svg" alt="Version 0.9.17">
   <img src="https://img.shields.io/badge/written_in-Rust-orange.svg" alt="Written in Rust">
 </p>
 
@@ -320,16 +320,15 @@ for f in app/*.qwe tests/programs/*.qwe; do ./target/release/quillo check "$f"; 
 
 ### Test coverage
 
-**Rust: 95.76% of lines** run under the tests (142,694 lines, 6,052 not run), **95.00% of
-regions** (341,135, 17,056 not run).
+**Rust: 95.76% of lines** run under the tests (142,719 lines, 6,045 not run), **95.00% of
+regions** (341,220, 17,052 not run).
 **Browser runtime (`src/client/runtime.js`): 99.70% of lines** (8,258 lines, 25 not run).
-Both were measured together for 0.9.16, on macOS, from 6,993 tests with Chrome, PostgreSQL and
-MariaDB included; 8 failed under the run's load. 7 passed run alone, and one, of a page that
-reads as fast as it can, passed once its own reader was not being measured. The code of the
+Both were measured together for 0.9.17, on macOS, from 6,999 tests with Chrome, PostgreSQL and
+MariaDB included; 6 failed under the run's load and passed run alone. The code of the
 optional `sqlcipher` build is not in these numbers: CI tests it apart. Rust is level with
-0.9.15's 95.75%. It is under the 97.90% floor below, as 0.8.23 to 0.9.15 already were: the files
+0.9.16's 95.76%. It is under the 97.90% floor below, as 0.8.23 to 0.9.16 already were: the files
 with the most lines not run are `src/packages.rs` (643), `src/binary.rs` (507), `src/check.rs`
-(358), `src/h2srv.rs` (294), `src/udp.rs` (287) and `src/builtins.rs` (281).
+(349), `src/h2srv.rs` (293), `src/udp.rs` (287) and `src/builtins.rs` (281).
 
 Rust must stay at **97.90% of lines or above** (the aim is 99%), and runtime.js at
 **99.50% or above** on every change, and every line a change
