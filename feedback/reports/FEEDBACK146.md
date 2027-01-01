@@ -5,7 +5,7 @@
 | App | A test program: a `stream` of 64 KB pieces, an `events` answer, a page that calls `http.get`, a file |
 | Quillo | 0.9.16 (c6bdd8af) as released |
 | Model | Claude Opus 5.6 (`claude-opus-5-6`), one session, no subagents |
-| Tested with | macOS (Apple silicon), up to 200 slow clients from one machine; Windows read from the code |
+| Tested with | macOS (Apple silicon), up to 200 slow clients from one machine; Windows: what 0.9.16 did is read from the code, the fix was run by CI's tests |
 | Q-range | Q-2315 |
 
 FEEDBACK143 did this study for HTTP/2 and HTTP/3, and left HTTP/1.1 unmeasured.
@@ -70,3 +70,12 @@ Instructions for one request, the whole process, 0.9.16's code and this in turn,
 | a stream of 20 MB | 21.38 million | 21.33 million |
 
 (Each request on a connection of its own, which is most of `/text`.)
+
+### A test of FEEDBACK142 that failed at times
+
+The branch's first CI run failed in one test, `an_answer_is_kept_when_the_server_stops_a_get_that_is_ending`
+(`tests/feedback142.rs`, HTTP/3). The cause was in the test. A request's head goes out in two writes, and the
+hand-written server stopped the request at the first byte to come: where the stop fell between the two writes, no
+request was made and the call failed. With a pause of 100 ms put between the writes, it failed each time with the
+same message. The server now reads the head before it stops the request, as any server with an answer does. The test
+passes with the pause and without it, and fails on the code from before Q-2301's fix.

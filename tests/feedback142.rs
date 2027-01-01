@@ -42,7 +42,7 @@ fn call(d: &Path, port: u16, what: &str, opts: &str) -> String {
 enum Does {
     /// Reads it to its end and answers 200 `read`.
     Reads,
-    /// Answers 503 `full` with nothing read, and stops the request with this code.
+    /// Answers 503 `full` with only the head read, and stops the request with this code.
     Answers(u64),
     /// Stops the request with this code and takes back the answer.
     Refuses(u64),
@@ -57,6 +57,20 @@ fn answer(status: u8, body: &[u8]) -> Vec<u8> {
     let mut a = vec![0x01, 3, 0, 0, 0xc0 | status, 0x00, body.len() as u8];
     a.extend_from_slice(body);
     a
+}
+
+/// Reads a request's HEADERS frame, and nothing after it.
+async fn read_head(recv: &mut quinn::RecvStream) {
+    let mut b = [0; 2];
+    recv.read_exact(&mut b).await.unwrap();
+    assert_eq!(b[0], 0x01, "a HEADERS frame first");
+    let mut len = usize::from(b[1] & 0x3f);
+    if b[1] >> 6 == 1 {
+        let mut low = [0; 1];
+        recv.read_exact(&mut low).await.unwrap();
+        len = len << 8 | usize::from(low[0]);
+    }
+    recv.read_exact(&mut vec![0; len]).await.unwrap();
 }
 
 struct Far {
@@ -81,7 +95,7 @@ impl Far {
             .with_single_cert(vec![cert], key)
             .unwrap();
         tls.alpn_protocols = vec![b"h3".to_vec()];
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let _in = rt.enter();
         let ep = quinn::Endpoint::server(Far::config(&tls, 1 << 20), "127.0.0.1:0".parse().unwrap()).unwrap();
         let does = Arc::new(std::sync::Mutex::new(Does::Reads));
@@ -105,6 +119,13 @@ impl Far {
                             send.finish().unwrap();
                         }
                         Does::Answers(code) => {
+                            // The head is read first, as by any server with an answer. The client
+                            // writes it in two pieces, and a stop between them, which a busy
+                            // machine gave at times, leaves no request to answer
+                            // (FEEDBACK146.md; branch slow-streams). On the one thread there is,
+                            // the stop goes out with what the reading frees, so the client is
+                            // given no room to end the request first.
+                            read_head(&mut recv).await;
                             recv.stop(quinn::VarInt::from_u64(code).unwrap()).unwrap();
                             // The stop first, by itself: the answer half a second later is still read.
                             tokio::time::sleep(Duration::from_millis(500)).await;
