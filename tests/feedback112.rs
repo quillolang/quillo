@@ -418,7 +418,21 @@ fn any_free_port_is_free_on_ipv6_too() {
         // connection there and no one else can bind it. This line bound it a second time, which
         // is the gap another program's port fell into in CI (`localhost_over_ipv6_is_served`,
         // run 48105021912; FEEDBACK112.md, Q-1771; branch flaky-tests).
-        assert!(TcpStream::connect((Ipv6Addr::LOCALHOST, port)).is_ok(), "[::1]:{} is not the server's", port);
+        // It failed once on Windows (CI run 53102106150) and in none of 450 runs there after: should
+        // it again, the message says what was refused, and whether anything holds the port
+        // (FEEDBACK146.md; branch slow-streams).
+        if let Err(e) = TcpStream::connect((Ipv6Addr::LOCALHOST, port)) {
+            let ports = |all: Vec<std::io::Result<std::net::SocketAddr>>| all.into_iter().map(|a| a.map_or(0, |a| a.port())).collect::<Vec<_>>();
+            panic!(
+                "[::1]:{} is not the server's: {:?}; bound now: {:?}; over UDP: {:?}; connections from {:?}; chosen {:?}",
+                port,
+                e,
+                TcpListener::bind((Ipv6Addr::LOCALHOST, port)).map(|_| ()),
+                std::net::UdpSocket::bind(("127.0.0.1", port)).map(|_| ()),
+                ports(outgoing.iter().map(|c| c.local_addr()).collect()),
+                ports(held.iter().map(|l| l.local_addr()).collect())
+            );
+        }
         assert!(TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_err(), "[::1]:{} could be taken by another", port);
     }
     drop(outgoing);

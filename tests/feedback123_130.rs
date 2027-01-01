@@ -4707,6 +4707,23 @@ mod q2032_an_old_signed_catalog_is_not_taken_for_todays {
         assert_eq!((code, installed(&home).as_deref()), (Some(0), Some("1.0.0")), "{}", said);
     }
 
+    /// FEEDBACK146.md, Q-2316 (branch slow-streams): one key in 4,096 begins with `--`, and was
+    /// taken for an option. The test below failed in CI with such a key (run 53102106150).
+    #[test]
+    fn a_registry_whose_key_begins_with_two_dashes_is_installed_from() {
+        let (home, record) = home("dashes");
+        let (reg, files) = registry();
+        let signer = std::iter::repeat_with(Signer::new).find(|s| s.key().starts_with("--")).unwrap();
+        publish(&files, &signer, "1.0.0", says(now()));
+        let (code, said) = install(&home, &reg, Some(&signer.key()), Some(&record), &["hi"]);
+        assert_eq!((code, installed(&home).as_deref()), (Some(0), Some("1.0.0")), "{}", said);
+        // Checked as any key: a catalog of another's is refused.
+        publish(&files, &Signer::new(), "1.0.1", says(now()));
+        let (code, said) = install(&home, &reg, Some(&signer.key()), Some(&record), &["hi", "--force"]);
+        assert_eq!((code, installed(&home).as_deref()), (Some(1), Some("1.0.0")), "{}", said);
+        assert!(said.contains("the catalog is not signed with the registry's key"), "{}", said);
+    }
+
     #[test]
     fn a_catalog_older_than_30_days_is_taken_and_said() {
         let (home, record) = home("aged");

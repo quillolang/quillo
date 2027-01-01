@@ -94,7 +94,10 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             // `--dir --force demo`: an option is no folder, and would be made one, the option lost
             // (`--dir=--force` names one on purpose), as `run` refuses it since Q-381
             // (FEEDBACK55.md, Q-846; branch feedback55).
-            if v.starts_with("--") || matches!(v.as_str(), "-f" | "-u" | "-l" | "-h") {
+            // A key is a key whatever it begins with: one in 4,096 begins with `--` in base64url, and
+            // none is an option's name (FEEDBACK146.md, Q-2316; branch slow-streams).
+            let is_key = flag == "--registry-key" && crate::signed::Keys::given(&v).is_ok();
+            if !is_key && (v.starts_with("--") || matches!(v.as_str(), "-f" | "-u" | "-l" | "-h")) {
                 return Err(format!("`{}` needs {}, and `{}` is an option", flag, what, v));
             }
             Ok(v)
@@ -631,6 +634,30 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::net::TcpListener;
+
+    // FEEDBACK146.md, Q-2316 (branch slow-streams): a key that begins with `--` is a key; what is
+    // no whole key, or is another option's value, is an option still.
+    #[test]
+    fn q2316_a_key_may_begin_with_two_dashes() {
+        let parse = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let ed = |first: [u8; 2]| crate::crypto::b64url(&[&first[..], &[7; 30]].concat());
+        let (key, one) = (ed([0xfb, 0xef]), ed([0xfb, 0x00]));
+        assert!(key.starts_with("--") && one.starts_with("-w"), "{} {}", key, one);
+        let both = format!("{},{}", key, crate::crypto::b64url(&[9; 1952]));
+        for k in [&key, &one, &both] {
+            let o = parse(&["--registry-key", k, "--force", "hi"]).unwrap();
+            assert_eq!((o.registry_key.as_ref(), o.force, &o.names[..]), (Some(k), true, &["hi".to_string()][..]));
+            assert_eq!(parse(&[&format!("--registry-key={}", k)]).unwrap().registry_key.as_ref(), Some(k));
+        }
+        // One character fewer or more, a second key that is none, and options by name.
+        for v in [&key[..42], &format!("{}A", key), &format!("{},", key), "--force", "--unsigned", "--", "-f"] {
+            assert_eq!(parse(&["--registry-key", v]).unwrap_err(), format!("`--registry-key` needs a key, and `{}` is an option", v));
+        }
+        for flag in ["--dir", "--registry"] {
+            assert!(parse(&[flag, &key]).unwrap_err().ends_with("is an option"), "{}", flag);
+        }
+        assert_eq!(parse(&["--registry-key"]).unwrap_err(), "--registry-key takes a key");
+    }
 
     #[test]
     fn names_and_versions() {
