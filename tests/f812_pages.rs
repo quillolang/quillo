@@ -351,11 +351,17 @@ route GET / = <html><head><title>t</title></head><body><Count/></body></html>
 route POST /add = { db.exec("update c set n = n + 1 where id = 1"); return "ok" }
 "#;
 
+/// What the page sends the live endpoint, noted from its first socket on: put in before the page's
+/// scripts run. Put in by `ADDS`, once the page was complete, the runtime had at times opened its
+/// socket already, and nothing was noted though the page followed its table (failed on CI now and
+/// then, 53048630585; every time with `ADDS` 2 s late) (FEEDBACK145.md, Q-2314; branch early-socket).
+const SENT: &str = r#"window.__sent = [];
+{ const Real = WebSocket; window.WebSocket = class extends Real { constructor(u, ...a) { window.__sent.push(String(u)); super(u, ...a); } send(m) { window.__sent.push(String(m)); return super.send(m); } }; }"#;
+
 /// The script that adds one on the server and waits for the page to show it; what the page sent
-/// the live endpoint, and whether each topic went signed.
+/// the live endpoint (`SENT`), and whether each topic went signed.
 const ADDS: &str = r#"(async () => {
-  const sent = [];
-  { const Real = WebSocket; window.WebSocket = class extends Real { constructor(u, ...a) { sent.push(String(u)); super(u, ...a); } send(m) { sent.push(String(m)); return super.send(m); } }; }
+  const sent = window.__sent;
   BOOTED
   for (let i = 0; i < 100 && !sent.length; i++) await tick(50);
   const before = document.getElementById("n").textContent;
@@ -384,7 +390,7 @@ fn live_updates_and_islands_keep_working_in_chrome() {
         eprintln!("skipping the browser half: no Chrome");
         return;
     };
-    let r = in_chrome(&chrome, &format!("http://127.0.0.1:{}/", s.port), &ADDS.replace("BOOTED", BOOTED));
+    let r = in_chrome_first(&chrome, &format!("http://127.0.0.1:{}/", s.port), Some(SENT), &ADDS.replace("BOOTED", BOOTED));
     assert_eq!((r["before"].as_str(), r["after"].as_str(), r["clicks"].as_str()), (Some("0"), Some("1"), Some("1")), "{}", r);
     assert_eq!(r["ts"], serde_json::json!([signed("", None, &["db:c"]).join(",")]), "{}", r);
 }
