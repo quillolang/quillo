@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Faster
+
+- **A page whose components no page had shown yet is answered sooner in a large program** (`FEEDBACK147`, `Q-2317`). Its browser code was compiled after reading the whole program again, for some pages several times; the program is now read once. A program of 878 components took 520 ms for such a page and takes 40 ms. It took as long again once 256 other pages had been shown, since a server keeps the code of 256. Pages already shown, and small programs, are as they were.
+
 ## 0.9.17 (2027-01-02)
 
 ### Fixed

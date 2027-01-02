@@ -484,6 +484,9 @@ pub struct Interp {
     /// development, made when first asked for (see `client_js`).
     pub client_js: Arc<String>,
     client_lazy: Arc<std::sync::OnceLock<Arc<String>>>,
+    /// What the browser's compiler knows of the whole program, found once (`client::known`;
+    /// FEEDBACK147.md, Q-2317; branch known-once).
+    pub(crate) client_known: Arc<crate::client::KnownOf>,
     /// A hash of the bundle's text, kept with it (see `client_js_hash`).
     client_hash: Arc<std::sync::OnceLock<String>>,
     /// Whether the program names `db.atomic` (then transactions it left
@@ -4298,6 +4301,7 @@ impl Interp {
             program_files: Default::default(),
             client_js: Arc::new(String::new()),
             client_lazy: Default::default(),
+            client_known: Default::default(),
             client_hash: Default::default(),
             uses_atomic: false,
             bundles: Default::default(),
@@ -4465,6 +4469,7 @@ impl Interp {
             program_files: self.program_files.clone(),
             client_js: self.client_js.clone(),
             client_lazy: self.client_lazy.clone(),
+            client_known: self.client_known.clone(),
             client_hash: self.client_hash.clone(),
             uses_atomic: self.uses_atomic,
             bundles: self.bundles.clone(),
@@ -5241,6 +5246,7 @@ impl Interp {
 
     /// Compiles the program's components (and what they use) for the browser.
     pub fn build_client(&mut self) -> Result<(), QuilloError> {
+        self.client_known = Default::default();
         let Some(pool) = self.client_pool.clone() else { return self.build_client_alone() };
         // One build for the instances of a program (`client::Pool`; FEEDBACK130.md, Q-2131;
         // branch feedback123-130): the first one's, where this instance's files are the same.

@@ -525,9 +525,9 @@ fn expr_needs_dm(e: &Expr, dec: &mut bool, money: &mut bool) {
     });
 }
 
-fn needs_dec_money(it: &Interp, program: &str) -> (bool, bool) {
-    let mut money = program.contains("B.money") || program.contains("\"money\"") || program.contains("useMoney");
-    let mut dec = money || program.contains("B.dec") || program.contains("W.Dec") || program.contains("B.format_number") || program.contains("\"dec\"") || program.contains("useDec");
+/// Whether the program's own code names a decimal, and money.
+fn ast_dec_money(it: &Interp) -> (bool, bool) {
+    let (mut dec, mut money) = (false, false);
     for stmts in it.program.iter() {
         for st in stmts.iter() {
             match st {
@@ -540,6 +540,15 @@ fn needs_dec_money(it: &Interp, program: &str) -> (bool, bool) {
             }
         }
     }
+    (dec, money)
+}
+
+fn needs_dec_money(it: &Interp, known: &Known, program: &str) -> (bool, bool) {
+    let mut money = program.contains("B.money") || program.contains("\"money\"") || program.contains("useMoney");
+    let mut dec = money || program.contains("B.dec") || program.contains("W.Dec") || program.contains("B.format_number") || program.contains("\"dec\"") || program.contains("useDec");
+    let (d, m) = *known.dec_money.get_or_init(|| ast_dec_money(it));
+    dec |= d;
+    money |= m;
     if !dec && it.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(db_slot_non_sqlite) {
         dec = true;
     }
@@ -586,8 +595,11 @@ fn ast_has_tag(it: &Interp, tags: &[&str]) -> bool {
     found
 }
 
-fn push_feature_inits(it: &Interp, program: &mut String, uses_json_attr: bool, all_dom: bool) {
-    let (dec, money) = needs_dec_money(it, program);
+const SELECT_TAGS: &[&str] = &["select", "option", "optgroup"];
+const MARKED_TAGS: &[&str] = &["table", "thead", "tbody", "tfoot", "tr", "colgroup", "select", "datalist", "optgroup", "svg"];
+
+fn push_feature_inits(it: &Interp, known: &Known, program: &mut String, uses_json_attr: bool, all_dom: bool) {
+    let (dec, money) = needs_dec_money(it, known, program);
     if money { program.push_str("useMoney();\n"); }
     if dec { program.push_str("useDec();\n"); }
     if it.routes.iter().any(|r| r.offline) || program.contains("B.ask") || program.contains("B.notify") {
@@ -603,10 +615,10 @@ fn push_feature_inits(it: &Interp, program: &mut String, uses_json_attr: bool, a
     if all_dom || program.contains("\"style\"") || program.contains("W.spread") || program.contains("W.csst") || program.contains("B.css") || program.contains("W.Html") || program.contains("B.html") {
         program.push_str("useStyle();\n");
     }
-    if all_dom || program.contains("[\"select\"") || program.contains("[\"option\"") || program.contains("[\"optgroup\"") || program.contains("W.Html") || program.contains("B.html") || ast_has_tag(it, &["select", "option", "optgroup"]) {
+    if all_dom || program.contains("[\"select\"") || program.contains("[\"option\"") || program.contains("[\"optgroup\"") || program.contains("W.Html") || program.contains("B.html") || *known.select_tags.get_or_init(|| ast_has_tag(it, SELECT_TAGS)) {
         program.push_str("useSelect();\n");
     }
-    if all_dom || program.contains("[\"table\"") || program.contains("[\"thead\"") || program.contains("[\"tbody\"") || program.contains("[\"tfoot\"") || program.contains("[\"tr\"") || program.contains("[\"colgroup\"") || program.contains("[\"select\"") || program.contains("[\"datalist\"") || program.contains("[\"optgroup\"") || program.contains("[\"svg\"") || ast_has_tag(it, &["table", "thead", "tbody", "tfoot", "tr", "colgroup", "select", "datalist", "optgroup", "svg"]) {
+    if all_dom || program.contains("[\"table\"") || program.contains("[\"thead\"") || program.contains("[\"tbody\"") || program.contains("[\"tfoot\"") || program.contains("[\"tr\"") || program.contains("[\"colgroup\"") || program.contains("[\"select\"") || program.contains("[\"datalist\"") || program.contains("[\"optgroup\"") || program.contains("[\"svg\"") || *known.marked_tags.get_or_init(|| ast_has_tag(it, MARKED_TAGS)) {
         program.push_str("useMarked();\n");
     }
     if all_dom || program.contains("\"children\"") || program.contains("W.Html") || program.contains("B.html") {
@@ -648,7 +660,7 @@ fn program_text(it: &Interp, c: &Compiler, boots: bool, with_base: bool) -> Stri
     if it.site.in_place {
         program.push_str(IN_PLACE_LINE);
     }
-    push_feature_inits(it, &mut program, c.uses_json_attr, false);
+    push_feature_inits(it, &c.known, &mut program, c.uses_json_attr, false);
     if boots {
         program.push_str(&boot_line(it, c));
     }
@@ -1637,7 +1649,7 @@ mod dev {
             for b in &c.blocks { prog.push_str(b); prog.push('\n'); }
             for d in c.defs.iter().chain(c.view_defs.iter()) { prog.push_str(d); prog.push('\n'); }
             let n = prog.len();
-            super::push_feature_inits(it, &mut prog, true, true);
+            super::push_feature_inits(it, &c.known, &mut prog, true, true);
             prog.split_off(n)
         });
         // The runtime and the program's blocks in one function, as in production, whose
@@ -2051,7 +2063,7 @@ pub fn test_script(it: &Interp, name: &str) -> Result<String, QuilloError> {
         // As the development bundle names a builtin's parameters (Q-1653).
         let _ = writeln!(program, "PARAMS = {};", js_str(crate::builtin_docs::params_table()));
     }
-    push_feature_inits(it, &mut program, c.uses_json_attr, true);
+    push_feature_inits(it, &c.known, &mut program, c.uses_json_attr, true);
     let _ = writeln!(
         program,
         "try {{ console.log(W.repr({}{}())); }} catch (e) {{ console.log(\"ERROR: \" + (e instanceof Ret ? W.repr(e.v) : e.message)); }}",
@@ -3108,13 +3120,7 @@ struct Compiler<'a> {
     /// For each component being compiled, the names its code calls where it
     /// cannot wait: in markup, outside any function.
     sync_calls: Vec<HashSet<String>>,
-    assigned: HashSet<String>,
-    /// Globals read from the server's environment, files or database.
-    private: HashSet<String>,
-    /// What makes them so: the sources, plugin functions and services, and the program's functions
-    /// that read one, for the message that names which (FEEDBACK108.md, Q-1691; branch
-    /// feedback107-109).
-    private_from: HashSet<String>,
+    known: Arc<Known>,
     defs: Vec<String>,
     /// Templates (see `block` in the runtime), emitted before everything else.
     blocks: Vec<String>,
@@ -4210,6 +4216,48 @@ pub fn public_env<'a>(callee: &Expr, args: &'a [Expr]) -> Option<&'a str> {
 /// (FEEDBACK114.md, the `table` layer; branch feedback114-table).
 pub(crate) const PRIVATE_SOURCES: &[&str] = &["env", "read_file", "file", "db", "http", "args", "read_line", "stdin", "run_script", "crypto", "__site", "__table", "uuid"];
 
+/// What the browser's compiler has to know of the whole program, whichever components it compiles.
+/// Found for each page's bundle again, it was 85% of the time a program of 878 components took to
+/// answer a page whose bundle was not kept (FEEDBACK147.md, Q-2317; branch known-once).
+#[derive(Default)]
+pub(crate) struct Known {
+    /// Globals the program changes.
+    assigned: HashSet<String>,
+    /// Globals read from the server's environment, files or database.
+    private: HashSet<String>,
+    /// What makes them so: the sources, plugin functions and services, and the program's functions
+    /// that read one, for the message that names which (FEEDBACK108.md, Q-1691; branch
+    /// feedback107-109).
+    private_from: HashSet<String>,
+    /// Whether the program's code names a decimal, and money (`needs_dec_money`).
+    dec_money: std::sync::OnceLock<(bool, bool)>,
+    /// Whether its markup has one of `SELECT_TAGS`, and of `MARKED_TAGS`.
+    select_tags: std::sync::OnceLock<bool>,
+    marked_tags: std::sync::OnceLock<bool>,
+}
+
+/// Where an interpreter keeps its `Known`, with the program it was found in.
+pub(crate) type KnownOf = std::sync::Mutex<Option<(Arc<Vec<Arc<Vec<Stmt>>>>, Arc<Known>)>>;
+
+/// `it`'s `Known`, found once for its program. Held with the program itself, so that a program
+/// another file was added to is another one: what is private must never be an older program's. A
+/// build of the client forgets it too (`Interp::build_client`), for the plugins `globals` names.
+fn known(it: &Interp) -> Arc<Known> {
+    // Held while it is found: the pages asked for meanwhile need the same.
+    let mut kept = it.client_known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, k)) = kept.as_ref().filter(|(p, _)| Arc::ptr_eq(p, &it.program)) {
+        return k.clone();
+    }
+    let mut assigned = HashSet::new();
+    for stmts in it.program.iter() {
+        crate::check::global_assigned(stmts, &mut assigned);
+    }
+    let (private, private_from) = collect_private(&it.program, &native_names(it));
+    let k = Arc::new(Known { assigned, private, private_from, ..Default::default() });
+    *kept = Some((it.program.clone(), k.clone()));
+    k
+}
+
 /// Top-level variables whose value comes, directly or through other such
 /// variables, from `PRIVATE_SOURCES`, a service, or a function that uses
 /// any of them (`let CONFIG = load_config()`). Components get other
@@ -4751,11 +4799,6 @@ fn value_js(v: &Value) -> String {
 
 impl<'a> Compiler<'a> {
     fn new(it: &'a Interp) -> Self {
-        let mut assigned = HashSet::new();
-        for stmts in it.program.iter() {
-            crate::check::global_assigned(stmts, &mut assigned);
-        }
-        let (private, private_from) = collect_private(&it.program, &native_names(it));
         Compiler {
             t_keys: Some(Vec::new()),
             states: Vec::new(),
@@ -4763,9 +4806,7 @@ impl<'a> Compiler<'a> {
             fact_lists: HashMap::new(),
             fact_refs: Vec::new(),
             it,
-            assigned,
-            private,
-            private_from,
+            known: known(it),
             defs: Vec::new(),
             blocks: Vec::new(),
             mutable: HashSet::new(),
@@ -4992,7 +5033,7 @@ impl<'a> Compiler<'a> {
             )
         };
         let Some((e, _, file)) = self.definition(name) else { return self.err(generic()) };
-        let (vars, from) = (&self.private, &self.private_from);
+        let (vars, from) = (&self.known.private, &self.known.private_from);
         let Some(at) = private_at(&e, &mut |n| vars.contains(n) || from.contains(n)) else { return self.err(generic()) };
         let file = file.as_deref().map(crate::error::shown_path);
         // What made a value it is made of, followed (Q-1691's review).
@@ -5597,7 +5638,7 @@ impl<'a> Compiler<'a> {
                 Ok((js, is_async))
             }
             other => {
-                if self.assigned.contains(name) {
+                if self.known.assigned.contains(name) {
                     return self.reach_err(
                         Why::Changed(name.to_string()),
                         format!(
@@ -5607,7 +5648,7 @@ impl<'a> Compiler<'a> {
                         line,
                     );
                 }
-                if self.private.contains(name) {
+                if self.known.private.contains(name) {
                     return self.private_err(name, line);
                 }
                 if let Some(bad) = not_sendable(other) {
@@ -9929,6 +9970,84 @@ mod facts_tests {
         for i in 1..n {
             let fi = memo.done.get(&format!("q{}", i)).unwrap();
             assert!(std::sync::Arc::ptr_eq(&f0, fi), "q{} has its own copy", i);
+        }
+    }
+}
+
+/// What the compiler knows of a program is found once for it, and never an older program's
+/// (FEEDBACK147.md, Q-2317; branch known-once).
+#[cfg(test)]
+mod known_tests {
+    use super::{bundle_for, known, Arc};
+    use crate::interp::Interp;
+
+    const ONE: &str = "let rate = 2\nlet total = 0\nfn add() { total = total + 1 }\ncomponent A() { <b>{rate}</b> }\ncomponent B() { <i>{rate}</i> }\n";
+
+    fn loaded(src: &str) -> Interp {
+        let mut it = Interp::new(".");
+        it.load_source(src, "one.qwe").unwrap();
+        it
+    }
+
+    #[test]
+    fn it_is_found_once_for_every_page() {
+        let it = loaded(ONE);
+        let first = known(&it);
+        for c in ["A", "B", "A"] {
+            bundle_for(&it, &[c.to_string()], None).unwrap();
+            assert!(Arc::ptr_eq(&first, &known(&it)), "found again for {}", c);
+        }
+        assert!(first.assigned.contains("total") && !first.assigned.contains("rate"));
+        assert!(first.private.is_empty());
+        // Each program has its own.
+        assert!(!Arc::ptr_eq(&first, &known(&loaded(ONE))));
+        // And one with nothing in it.
+        let none = known(&Interp::new("."));
+        assert!(none.assigned.is_empty() && none.private.is_empty());
+    }
+
+    #[test]
+    fn a_file_loaded_later_counts() {
+        let mut it = loaded(ONE);
+        assert!(!known(&it).private.contains("key"));
+        assert!(it.load_source("let key = env(\"KEY\") ?? \"none\"\nlet copy = key\n", "two.qwe").is_ok());
+        let k = known(&it);
+        assert!(k.private.contains("key") && k.private.contains("copy") && !k.assigned.contains("rate"));
+        // Loading makes the browser's code: a file that gives a component what it may not have is
+        // refused there, and so is one that takes it from a component loaded before.
+        let said = it.load_source("component C() { <u>{copy}</u> }\n", "three.qwe").err().unwrap().to_string();
+        assert!(said.contains("`copy`"), "{}", said);
+        let mut it = loaded(ONE);
+        let said = it.load_source("fn zero() { rate = 0 }\n", "two.qwe").err().unwrap().to_string();
+        assert!(said.contains("`rate`"), "{}", said);
+        assert!(known(&it).assigned.contains("rate"));
+    }
+
+    /// A build of the client starts again: the plugins' names are the globals', not the program's.
+    #[test]
+    fn a_build_of_the_client_finds_it_again() {
+        let mut it = loaded(ONE);
+        let before = known(&it);
+        it.build_client().unwrap();
+        assert!(!Arc::ptr_eq(&before, &known(&it)));
+    }
+
+    /// What the whole program names is in every page's bundle as it was, whichever is made first.
+    #[test]
+    fn a_bundle_is_the_same_made_first_or_last() {
+        let src = "component A() { <b>{1}</b> }\ncomponent B() { <i>{2}</i> }\nfn price() = 1.50m\nfn picked() = <select><option>{1}</option></select>\n";
+        let of = |it: &Interp, c: &str| bundle_for(it, &[c.to_string()], None).unwrap().js;
+        let (x, y) = (loaded(src), loaded(src));
+        let (a, b) = (of(&x, "A"), of(&x, "B"));
+        assert_eq!((of(&y, "B"), of(&y, "A")), (b, a.clone()));
+        for feature in ["useDec()", "useSelect()", "useMarked()"] {
+            assert!(a.contains(feature), "{}", feature);
+        }
+        assert!(!a.contains("useMoney();\n"));
+        // And not where nothing names it.
+        let plain = of(&loaded("component A() { <b>{1}</b> }\n"), "A");
+        for feature in ["useDec();\n", "useSelect();\n", "useMarked();\n"] {
+            assert!(!plain.contains(feature), "{}", feature);
         }
     }
 }
